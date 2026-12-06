@@ -1,0 +1,123 @@
+//! Installed AppX/MSIX package enumeration through WinRT.
+
+use std::path::PathBuf;
+
+use bcu_core::error::ProviderError;
+use bcu_core::model::Architecture;
+use bcu_core::ports::{AppxPackageInfo, AppxPackageSource};
+use windows::ApplicationModel::{Package, PackageSignatureKind};
+use windows::Management::Deployment::PackageManager;
+use windows::System::ProcessorArchitecture;
+
+use crate::winrt;
+
+/// AppX adapter backed by `PackageManager::FindPackages`.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct Win32AppxPackages;
+
+impl Win32AppxPackages {
+    pub fn new() -> Self {
+        Self
+    }
+}
+
+impl AppxPackageSource for Win32AppxPackages {
+    fn packages(&self) -> Result<Vec<AppxPackageInfo>, ProviderError> {
+        winrt::initialize_mta();
+
+        let manager = PackageManager::new().map_err(appx_error)?;
+        let iterable = manager.FindPackages().map_err(appx_error)?;
+        let iterator = iterable.First().map_err(appx_error)?;
+        let mut packages = Vec::new();
+
+        while iterator.HasCurrent().map_err(appx_error)? {
+            let package = iterator.Current().map_err(appx_error)?;
+            if let Some(info) = package_info(&package) {
+                packages.push(info);
+            }
+            iterator.MoveNext().map_err(appx_error)?;
+        }
+
+        Ok(packages)
+    }
+}
+
+fn appx_error(error: windows::core::Error) -> ProviderError {
+    ProviderError::new("appx", error.message())
+}
+
+fn package_info(package: &Package) -> Option<AppxPackageInfo> {
+    let id = package.Id().ok()?;
+    let full_name = id.FullName().ok()?.to_string();
+    let family_name = id.FamilyName().ok()?.to_string();
+    let name = id.Name().ok()?.to_string();
+
+    let version = id
+        .Version()
+        .ok()
+        .map(|version| {
+            format!(
+                "{}.{}.{}.{}",
+                version.Major, version.Minor, version.Build, version.Revision
+            )
+        })
+        .unwrap_or_default();
+
+    let architecture = id
+        .Architecture()
+        .ok()
+        .map(map_architecture)
+        .unwrap_or(Architecture::Neutral);
+
+    let display_name = package
+        .DisplayName()
+        .ok()
+        .map(|value| value.to_string())
+        .filter(|value| !value.trim().is_empty() && !value.starts_with("ms-resource:"));
+
+    let publisher_display_name = package
+        .PublisherDisplayName()
+        .ok()
+        .map(|value| value.to_string())
+        .filter(|value| !value.trim().is_empty() && !value.starts_with("ms-resource:"));
+
+    let publisher = publisher_display_name.or_else(|| {
+        id.Publisher()
+            .ok()
+            .map(|value| value.to_string())
+            .filter(|value| !value.is_empty())
+    });
+
+    let install_location = package
+        .InstalledLocation()
+        .ok()
+        .and_then(|folder| folder.Path().ok())
+        .map(|path| PathBuf::from(path.to_string()));
+
+    Some(AppxPackageInfo {
+        full_name,
+        family_name,
+        name,
+        display_name,
+        publisher,
+        version,
+        architecture,
+        install_location,
+        is_framework: package.IsFramework().unwrap_or(false),
+        is_resource_package: package.IsResourcePackage().unwrap_or(false),
+        is_bundle: package.IsBundle().unwrap_or(false),
+        is_system: package
+            .SignatureKind()
+            .map(|kind| kind.0 == PackageSignatureKind::System.0)
+            .unwrap_or(false),
+    })
+}
+
+fn map_architecture(architecture: ProcessorArchitecture) -> Architecture {
+    match architecture {
+        ProcessorArchitecture::X64 => Architecture::X64,
+        ProcessorArchitecture::X86 => Architecture::X86,
+        ProcessorArchitecture::Arm64 => Architecture::Arm64,
+        _ => Architecture::Neutral,
+    }
+}

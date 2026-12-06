@@ -1,0 +1,1 @@
+{"nodes": [{"id": "pkg_bcu_cli", "label": "bcu-cli", "file_type": "code", "type": "package", "ecosystem": "cargo", "source_file": "crates/bcu-cli/Cargo.toml", "source_location": "L1"}], "edges": []}

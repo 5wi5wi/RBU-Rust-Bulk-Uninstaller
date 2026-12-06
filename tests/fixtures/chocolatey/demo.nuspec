@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<package xmlns="http://schemas.microsoft.com/packaging/2015/06/nuspec.xsd">
+  <metadata>
+    <id>demo</id>
+    <version>2.1.0</version>
+    <title>Demo Tool</title>
+    <authors>Demo Corp</authors>
+    <description>Fixture package for bcu-core tests.</description>
+  </metadata>
+</package>

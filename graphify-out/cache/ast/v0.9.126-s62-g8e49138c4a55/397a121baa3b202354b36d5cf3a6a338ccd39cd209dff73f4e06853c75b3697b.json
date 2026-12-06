@@ -1,0 +1,1 @@
+{"nodes": [{"id": "pkg_bcu_gui", "label": "bcu-gui", "file_type": "code", "type": "package", "ecosystem": "cargo", "source_file": "crates/bcu-gui/Cargo.toml", "source_location": "L1"}], "edges": []}

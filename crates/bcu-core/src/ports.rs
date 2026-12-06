@@ -1,0 +1,250 @@
+use std::io;
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+
+use crate::error::ProviderError;
+use crate::model::{AppEntry, Architecture, CertificateStatus};
+
+/// Registry hive containing an application entry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum RegistryHive {
+    Hklm,
+    Hkcu,
+}
+
+/// Registry view requested explicitly so 32- and 64-bit entries are both seen.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum RegistryView {
+    Native64,
+    Native32,
+}
+
+/// A registry key addressed by hive, view and path.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct RegistryKey {
+    pub hive: RegistryHive,
+    pub view: RegistryView,
+    pub path: String,
+}
+
+impl RegistryKey {
+    pub fn new(hive: RegistryHive, view: RegistryView, path: impl Into<String>) -> Self {
+        Self {
+            hive,
+            view,
+            path: path.into(),
+        }
+    }
+
+    pub fn child(&self, name: &str) -> Self {
+        Self {
+            path: format!("{}\\{}", self.path, name),
+            ..self.clone()
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum RegistryValueKind {
+    String,
+    ExpandString,
+    Dword,
+    Qword,
+    MultiString,
+    Binary,
+    Other,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RegistryData {
+    String(String),
+    Dword(u32),
+    Qword(u64),
+    MultiString(Vec<String>),
+    Binary(Vec<u8>),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RegistryValue {
+    pub name: String,
+    pub kind: RegistryValueKind,
+    pub data: RegistryData,
+}
+
+impl RegistryValue {
+    pub fn as_str(&self) -> Option<&str> {
+        match &self.data {
+            RegistryData::String(value) => Some(value),
+            _ => None,
+        }
+    }
+
+    pub fn as_u64(&self) -> Option<u64> {
+        match self.data {
+            RegistryData::Dword(value) => Some(u64::from(value)),
+            RegistryData::Qword(value) => Some(value),
+            _ => None,
+        }
+    }
+}
+
+/// Read-only registry access. The Windows implementation expands
+/// `REG_EXPAND_SZ` values and strips trailing NUL characters.
+pub trait RegistryReader: Send + Sync {
+    fn subkeys(&self, key: &RegistryKey) -> Result<Vec<String>, RegistryError>;
+    fn values(&self, key: &RegistryKey) -> Result<Vec<RegistryValue>, RegistryError>;
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+#[error("registry error {code}: {message}")]
+pub struct RegistryError {
+    pub code: i32,
+    pub message: String,
+}
+
+impl RegistryError {
+    pub fn new(code: i32, message: impl Into<String>) -> Self {
+        Self {
+            code,
+            message: message.into(),
+        }
+    }
+
+    pub fn is_access_denied(&self) -> bool {
+        self.code == 5
+    }
+}
+
+/// Minimal filesystem seam used by every provider and the orphan scanner.
+pub trait FileSystem: Send + Sync {
+    fn read_dir(&self, path: &Path) -> io::Result<Vec<DirEntryInfo>>;
+    fn read_to_string(&self, path: &Path) -> io::Result<String>;
+    fn exists(&self, path: &Path) -> bool;
+    fn is_dir(&self, path: &Path) -> bool;
+    fn file_size(&self, path: &Path) -> Option<u64>;
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DirEntryInfo {
+    pub path: PathBuf,
+    pub is_dir: bool,
+    pub is_file: bool,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct RealFileSystem;
+
+impl FileSystem for RealFileSystem {
+    fn read_dir(&self, path: &Path) -> io::Result<Vec<DirEntryInfo>> {
+        let mut entries = Vec::new();
+        for entry in std::fs::read_dir(path)? {
+            let entry = entry?;
+            let file_type = entry.file_type()?;
+            entries.push(DirEntryInfo {
+                path: entry.path(),
+                is_dir: file_type.is_dir(),
+                is_file: file_type.is_file(),
+            });
+        }
+        entries.sort_by(|a, b| a.path.cmp(&b.path));
+        Ok(entries)
+    }
+
+    fn read_to_string(&self, path: &Path) -> io::Result<String> {
+        std::fs::read_to_string(path)
+    }
+
+    fn exists(&self, path: &Path) -> bool {
+        path.exists()
+    }
+
+    fn is_dir(&self, path: &Path) -> bool {
+        path.is_dir()
+    }
+
+    fn file_size(&self, path: &Path) -> Option<u64> {
+        std::fs::metadata(path).ok().map(|metadata| metadata.len())
+    }
+}
+
+/// Verifies the Authenticode signature of an executable.
+pub trait SignatureVerifier: Send + Sync {
+    fn verify(&self, path: &Path) -> CertificateStatus;
+}
+
+/// One product reported by the Windows Installer API.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MsiProduct {
+    pub product_code: String,
+    pub name: Option<String>,
+    pub publisher: Option<String>,
+    pub version: Option<String>,
+    pub install_location: Option<PathBuf>,
+    pub install_date: Option<time::Date>,
+}
+
+pub trait MsiProductSource: Send + Sync {
+    fn products(&self) -> Result<Vec<MsiProduct>, ProviderError>;
+}
+
+/// Normalized data returned by the WinRT package manager.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AppxPackageInfo {
+    pub full_name: String,
+    pub family_name: String,
+    pub name: String,
+    pub display_name: Option<String>,
+    pub publisher: Option<String>,
+    pub version: String,
+    pub architecture: Architecture,
+    pub install_location: Option<PathBuf>,
+    pub is_framework: bool,
+    pub is_resource_package: bool,
+    pub is_bundle: bool,
+    pub is_system: bool,
+}
+
+pub trait AppxPackageSource: Send + Sync {
+    fn packages(&self) -> Result<Vec<AppxPackageInfo>, ProviderError>;
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub enum ElevationError {
+    #[error("elevation was cancelled or denied")]
+    Cancelled,
+    #[error("elevation failed: {0}")]
+    Failed(String),
+    #[error("elevated process exited with code {0}")]
+    ExitCode(u32),
+}
+
+pub trait ElevationService: Send + Sync {
+    fn is_elevated(&self) -> bool;
+    fn relaunch_elevated(&self, program: &Path, args: &[String]) -> Result<(), ElevationError>;
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+#[error("restore point failed with status {code}")]
+pub struct RestorePointError {
+    pub code: u32,
+}
+
+impl RestorePointError {
+    pub fn new(code: u32) -> Self {
+        Self { code }
+    }
+}
+
+pub trait RestorePointService: Send + Sync {
+    fn create(&self, description: &str) -> Result<(), RestorePointError>;
+}
+
+/// A source of installed applications.
+pub trait AppProvider: Send + Sync {
+    fn name(&self) -> &'static str;
+    fn discover(&self) -> Result<Vec<AppEntry>, ProviderError>;
+}
