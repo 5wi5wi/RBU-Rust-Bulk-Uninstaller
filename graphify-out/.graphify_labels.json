@@ -4,10 +4,8 @@
   "8": "src/registry.rs",
   "9": "orphan.rs",
   "11": "providers/registry.rs",
-  "12": "RegistryKey",
   "18": "manifest.json",
   "19": "opencode.json",
   "21": "bcu-gui/src/main.rs",
-  "22": "bcu-core",
-  "24": "bcu-gui"
+  "22": "bcu-core"
 }

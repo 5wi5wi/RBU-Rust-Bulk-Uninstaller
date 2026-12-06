@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 //! Engine and domain layer for bcu-rs.
 //!
 //! This crate contains no platform-specific code. All operating-system access

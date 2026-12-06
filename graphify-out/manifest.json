@@ -1,8 +1,8 @@
 {
   "Cargo.toml": {
-    "mtime": 1796582301.6502686,
-    "seen": 1796582683.7519703,
-    "ast_hash": "1532c245a5e5b9d3ea8c081d74ce6ef9",
+    "mtime": 1796586724.7563508,
+    "seen": 1796588027.5087092,
+    "ast_hash": "3ca7849a8c4bd3934443c384e2653b89",
     "semantic_hash": ""
   },
   "crates/bcu-cli/Cargo.toml": {
@@ -12,9 +12,9 @@
     "semantic_hash": ""
   },
   "crates/bcu-cli/src/main.rs": {
-    "mtime": 1796582607.1985881,
-    "seen": 1796582683.7519925,
-    "ast_hash": "41829cb92b49c1e42e790744d78f56dc",
+    "mtime": 1796587570.978899,
+    "seen": 1796588027.5087357,
+    "ast_hash": "332ff7814382569973cbe6732f7bd910",
     "semantic_hash": ""
   },
   "crates/bcu-core/Cargo.toml": {
@@ -42,9 +42,9 @@
     "semantic_hash": "2243ed752a9e4766a7acfe9d2d3e2a7e"
   },
   "crates/bcu-core/src/lib.rs": {
-    "mtime": 1796581430.9011528,
-    "seen": 1796582683.7520165,
-    "ast_hash": "ea1969d7435700cb556c2d393624653c",
+    "mtime": 1796586724.7362971,
+    "seen": 1796588027.5087564,
+    "ast_hash": "59178b82e3409bb70ecf0a18f893908d",
     "semantic_hash": ""
   },
   "crates/bcu-core/src/model.rs": {
@@ -54,9 +54,9 @@
     "semantic_hash": ""
   },
   "crates/bcu-core/src/paths.rs": {
-    "mtime": 1796582607.260217,
-    "seen": 1796582683.7520201,
-    "ast_hash": "4f7a4e4b2272cca15ceddea664315686",
+    "mtime": 1796587466.5348518,
+    "seen": 1796588027.5087593,
+    "ast_hash": "13811944bac87a504f2cc3a8c343375c",
     "semantic_hash": ""
   },
   "crates/bcu-core/src/ports.rs": {
@@ -150,21 +150,21 @@
     "semantic_hash": ""
   },
   "crates/bcu-gui/Cargo.toml": {
-    "mtime": 1796573071.1457584,
-    "seen": 1796574282.06474,
-    "ast_hash": "844b49f1c3ce751e5ccd2febe76d3cc2",
-    "semantic_hash": "844b49f1c3ce751e5ccd2febe76d3cc2"
+    "mtime": 1796586877.738938,
+    "seen": 1796588027.5087998,
+    "ast_hash": "ffc939fc258f4cd4ea193d6518935c90",
+    "semantic_hash": ""
   },
   "crates/bcu-gui/src/main.rs": {
-    "mtime": 1796573491.1712272,
-    "seen": 1796574282.064907,
-    "ast_hash": "710cc620ddc0735f7280f6b62ba56f25",
-    "semantic_hash": "710cc620ddc0735f7280f6b62ba56f25"
+    "mtime": 1796587215.8585372,
+    "seen": 1796588027.5088046,
+    "ast_hash": "7c86bb30eb2a55b14ad7b3e5674fc226",
+    "semantic_hash": ""
   },
   "crates/bcu-win32/Cargo.toml": {
-    "mtime": 1796581775.195137,
-    "seen": 1796582683.7520666,
-    "ast_hash": "fc33ed44f882d6d08f9d385cce489c80",
+    "mtime": 1796586724.7357903,
+    "seen": 1796588027.508826,
+    "ast_hash": "4e8cc32a64f83ee5857ecff1fbbfc03d",
     "semantic_hash": ""
   },
   "crates/bcu-win32/src/appx.rs": {
@@ -186,9 +186,9 @@
     "semantic_hash": ""
   },
   "crates/bcu-win32/src/lib.rs": {
-    "mtime": 1796581775.2103426,
-    "seen": 1796582683.7520776,
-    "ast_hash": "966b21bf21f55984ce4315bd64e2964e",
+    "mtime": 1796587517.7918606,
+    "seen": 1796588027.5088387,
+    "ast_hash": "7c740623abc3ef6f651e1fad2acca164",
     "semantic_hash": ""
   },
   "crates/bcu-win32/src/msi.rs": {
@@ -543,6 +543,132 @@
     "mtime": 1796583165.1630514,
     "seen": 1796583848.256026,
     "ast_hash": "57f892db514666a37f62465c8f771a8a",
+    "semantic_hash": ""
+  },
+  "crates/bcu-gui/src/app.rs": {
+    "mtime": 1796588144.1669314,
+    "seen": 1796588174.2111619,
+    "ast_hash": "834bf6ae6635054dea9ac8103f5e1d8a",
+    "semantic_hash": ""
+  },
+  "crates/bcu-gui/src/lib.rs": {
+    "mtime": 1796587215.8514912,
+    "seen": 1796588027.508803,
+    "ast_hash": "b35e276c9fcabf81d5d39ff11472da15",
+    "semantic_hash": ""
+  },
+  "crates/bcu-gui/src/persist.rs": {
+    "mtime": 1796586968.7409694,
+    "seen": 1796588027.508806,
+    "ast_hash": "f083efe1d149ff30fc104e077f51af50",
+    "semantic_hash": ""
+  },
+  "crates/bcu-gui/src/state/filters.rs": {
+    "mtime": 1796587415.1333156,
+    "seen": 1796588027.5088072,
+    "ast_hash": "6b2040f6b466df70ef5d1a959077912c",
+    "semantic_hash": ""
+  },
+  "crates/bcu-gui/src/state/mod.rs": {
+    "mtime": 1796586840.1719735,
+    "seen": 1796588027.5088086,
+    "ast_hash": "43b580e9665e8abc8e7c241f3aa1f3ab",
+    "semantic_hash": ""
+  },
+  "crates/bcu-gui/src/state/settings.rs": {
+    "mtime": 1796587502.5193076,
+    "seen": 1796588027.5088098,
+    "ast_hash": "f9bdc6a1b60352fae33fead34295dc17",
+    "semantic_hash": ""
+  },
+  "crates/bcu-gui/src/state/sort.rs": {
+    "mtime": 1796587517.7375681,
+    "seen": 1796588027.508811,
+    "ast_hash": "8520a30f8f38cbfaf2184fe9d165ff7f",
+    "semantic_hash": ""
+  },
+  "crates/bcu-gui/src/state/view_model.rs": {
+    "mtime": 1796587517.7411764,
+    "seen": 1796588027.508812,
+    "ast_hash": "32361e1ea7ba73958e69877788013db9",
+    "semantic_hash": ""
+  },
+  "crates/bcu-gui/src/state/wizard.rs": {
+    "mtime": 1796587517.7447417,
+    "seen": 1796588027.5088134,
+    "ast_hash": "c5045a121d55584970dafcd1051f7de0",
+    "semantic_hash": ""
+  },
+  "crates/bcu-gui/src/theme.rs": {
+    "mtime": 1796587316.5611486,
+    "seen": 1796588027.5088143,
+    "ast_hash": "e9365e6102447c55f9d869f1f7d9eba8",
+    "semantic_hash": ""
+  },
+  "crates/bcu-gui/src/ui/mod.rs": {
+    "mtime": 1796587096.6763282,
+    "seen": 1796588027.5088155,
+    "ast_hash": "15d29bad43fc59e64f9d802582b397cd",
+    "semantic_hash": ""
+  },
+  "crates/bcu-gui/src/ui/notes.rs": {
+    "mtime": 1796587502.5193076,
+    "seen": 1796588027.5088167,
+    "ast_hash": "5727f4a79b9a9a7f35f64894248dd5ac",
+    "semantic_hash": ""
+  },
+  "crates/bcu-gui/src/ui/startup.rs": {
+    "mtime": 1796588087.9190924,
+    "seen": 1796588121.6010396,
+    "ast_hash": "a68f85f82f7ee5b3f2efa7c295c8efb4",
+    "semantic_hash": ""
+  },
+  "crates/bcu-gui/src/ui/table.rs": {
+    "mtime": 1796588087.9575844,
+    "seen": 1796588121.601041,
+    "ast_hash": "5e48cd680f10d350b0f919d2fbfdb0c6",
+    "semantic_hash": ""
+  },
+  "crates/bcu-gui/src/ui/toolbar.rs": {
+    "mtime": 1796587517.7539601,
+    "seen": 1796588027.5088203,
+    "ast_hash": "2846648dadbc060491015f62d2a0f658",
+    "semantic_hash": ""
+  },
+  "crates/bcu-gui/src/ui/wizard_ui.rs": {
+    "mtime": 1796588087.9190924,
+    "seen": 1796588121.6010442,
+    "ast_hash": "5227eec4a4cab3b9844a9e9854721b1f",
+    "semantic_hash": ""
+  },
+  "crates/bcu-gui/src/worker/icons.rs": {
+    "mtime": 1796587805.5502005,
+    "seen": 1796588027.5088224,
+    "ast_hash": "91cf3567a6248ca0759b2c85689a7904",
+    "semantic_hash": ""
+  },
+  "crates/bcu-gui/src/worker/mod.rs": {
+    "mtime": 1796587517.7673109,
+    "seen": 1796588027.5088236,
+    "ast_hash": "51f1365d16905c1c630f9c2def76a216",
+    "semantic_hash": ""
+  },
+  "crates/bcu-gui/src/worker/runtime.rs": {
+    "mtime": 1796586968.7348235,
+    "seen": 1796588027.5088246,
+    "ast_hash": "9e6cce6b31fca3610140e44a75d8752e",
+    "semantic_hash": ""
+  },
+  "crates/bcu-win32/src/icon.rs": {
+    "mtime": 1796587517.789815,
+    "seen": 1796588027.5088346,
+    "ast_hash": "4baf5506058ee5daee8d9e633ef79831",
+    "semantic_hash": ""
+  },
+  "crates/bcu-win32/src/regedit.rs": {
+    "mtime": 1796587731.1654599,
+    "seen": 1796588027.5088437,
+    "ast_hash": "e73135c4b3abffda9c015b204a6ec58d",
     "semantic_hash": ""
   }
 }

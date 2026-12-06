@@ -1,0 +1,33 @@
+{
+  "skills": {
+    "cargo-release": {
+      "commit": "718070a7d622921b01687799a1f9613f36c6f615",
+      "computedHash": "b221a6e9f70d86e17239dde47156f923b9c00d3099a94d1b4ed8d70f2e49d681",
+      "skillPath": "toolchains/rust/ops/cargo-release/SKILL.md",
+      "source": "bobmatnyc/claude-mpm-skills",
+      "sourceType": "github"
+    },
+    "desktop-applications": {
+      "commit": "718070a7d622921b01687799a1f9613f36c6f615",
+      "computedHash": "06505d388d3421ee24b57f6fe32f0f48a65d7e77b69e5ab53c6b185c0fa32756",
+      "skillPath": "toolchains/rust/desktop-applications/SKILL.md",
+      "source": "bobmatnyc/claude-mpm-skills",
+      "sourceType": "github"
+    },
+    "rust-desktop-gui": {
+      "commit": "bc7e3129f6c89e5c01945cdd1bef9673100b54cc",
+      "computedHash": "283f75727c8adb64c35bd4d636da1219df3bfb4195fa82d33b76907e2b0bc9bb",
+      "skillPath": "skills/rust-desktop-gui/SKILL.md",
+      "source": "kerryhatcher/rusty-dev",
+      "sourceType": "github"
+    },
+    "rust-quality-gate": {
+      "commit": "718070a7d622921b01687799a1f9613f36c6f615",
+      "computedHash": "3eb96ac5907413e35d17364cf6172db545d137897dec58d4971ab73f8edf1462",
+      "skillPath": "toolchains/rust/quality/rust-quality-gate/SKILL.md",
+      "source": "bobmatnyc/claude-mpm-skills",
+      "sourceType": "github"
+    }
+  },
+  "version": 2
+}

@@ -1,0 +1,405 @@
+pub mod icons;
+pub mod runtime;
+
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::thread;
+use std::time::Duration;
+
+use bcu_core::{
+    AppEntry, CleanupOptions, CleanupReport, ConfidenceLevel, DeleteMode, DiscoveryReport,
+    JunkCandidate, JunkFailure, QueueControl, QueueEvent, QueueEvents, QueueSummary, StartupError,
+    StartupListing, UninstallQueue,
+};
+use egui::Context;
+
+use crate::state::settings::{load_state, PersistedState};
+use crate::state::wizard::{is_selectable, leftover_scan_inputs, WizardOptions};
+use runtime::GuiRuntime;
+
+pub enum GuiCommand {
+    Rescan,
+    StartUninstall {
+        app_ids: Vec<String>,
+        options: WizardOptions,
+    },
+    QueueControl(QueueControl),
+    LoadStartup,
+    SetStartup {
+        id: String,
+        enabled: bool,
+    },
+    DeleteStartup {
+        id: String,
+    },
+    Cleanup {
+        candidate_ids: Vec<String>,
+        backup_registry: bool,
+    },
+    OpenInstallDir {
+        app_id: String,
+    },
+    OpenRegedit {
+        app_id: String,
+    },
+    Shutdown,
+}
+
+pub enum GuiEvent {
+    Ready {
+        state: PersistedState,
+        state_path: std::path::PathBuf,
+        warnings: Vec<String>,
+    },
+    ScanStarted,
+    AppsLoaded(DiscoveryReport),
+    StartupLoading,
+    StartupLoaded(StartupListing),
+    StartupFailed(String),
+    Queue(QueueEvent),
+    UninstallFailed(String),
+    LeftoverScanning,
+    LeftoversReady {
+        candidates: Vec<JunkCandidate>,
+        failures: Vec<JunkFailure>,
+    },
+    CleanupStarted,
+    CleanupFinished(CleanupReport),
+    CleanupFailed(String),
+    OperationFailed(String),
+}
+
+struct ActiveQueue {
+    events: QueueEvents,
+    handle: thread::JoinHandle<QueueSummary>,
+    apps: Vec<AppEntry>,
+}
+
+struct CleanupContext {
+    candidates: Vec<JunkCandidate>,
+    uninstalled: Vec<AppEntry>,
+    remaining: Vec<AppEntry>,
+}
+
+pub fn spawn(ctx: Context) -> (Sender<GuiCommand>, Receiver<GuiEvent>) {
+    let (command_tx, command_rx) = mpsc::channel();
+    let (event_tx, event_rx) = mpsc::channel();
+    thread::spawn(move || run_worker(ctx, command_rx, event_tx));
+    (command_tx, event_rx)
+}
+
+fn run_worker(ctx: Context, commands: Receiver<GuiCommand>, events: Sender<GuiEvent>) {
+    let runtime = GuiRuntime::new();
+    let state_path = runtime.state_path();
+    let loaded = load_state(&state_path);
+    let mut warnings = runtime.warnings();
+    if let Some(warning) = loaded.warning {
+        warnings.push(warning);
+    }
+    emit(
+        &ctx,
+        &events,
+        GuiEvent::Ready {
+            state: loaded.state,
+            state_path,
+            warnings,
+        },
+    );
+
+    let mut last_apps: Vec<AppEntry> = Vec::new();
+    let mut cleanup_context: Option<CleanupContext> = None;
+    scan(
+        &runtime,
+        &ctx,
+        &events,
+        &mut last_apps,
+        &mut cleanup_context,
+    );
+
+    let mut active: Option<ActiveQueue> = None;
+    loop {
+        if let Some(active_queue) = active.as_mut() {
+            let mut finished = false;
+            loop {
+                match active_queue.events.events.try_recv() {
+                    Ok(event) => {
+                        let is_finished = matches!(event, QueueEvent::Finished { .. });
+                        emit(&ctx, &events, GuiEvent::Queue(event));
+                        if is_finished {
+                            finished = true;
+                            break;
+                        }
+                    }
+                    Err(mpsc::TryRecvError::Empty) => break,
+                    Err(mpsc::TryRecvError::Disconnected) => {
+                        finished = true;
+                        break;
+                    }
+                }
+            }
+
+            while let Ok(command) = commands.try_recv() {
+                match command {
+                    GuiCommand::QueueControl(control) => {
+                        let _ = active_queue.events.control.send(control);
+                    }
+                    GuiCommand::Shutdown => return,
+                    _ => emit(
+                        &ctx,
+                        &events,
+                        GuiEvent::OperationFailed("Another operation is running".into()),
+                    ),
+                }
+            }
+
+            if !finished {
+                thread::sleep(Duration::from_millis(20));
+                continue;
+            }
+
+            let active_queue = active.take().expect("active queue present");
+            let apps = active_queue.apps;
+            match active_queue.handle.join() {
+                Ok(summary) => {
+                    let (uninstalled, remaining) = leftover_scan_inputs(&summary, &apps);
+                    emit(&ctx, &events, GuiEvent::LeftoverScanning);
+                    let report = runtime.junk_scanner().scan(&uninstalled, &remaining);
+                    cleanup_context = Some(CleanupContext {
+                        candidates: report.candidates.clone(),
+                        uninstalled,
+                        remaining,
+                    });
+                    emit(
+                        &ctx,
+                        &events,
+                        GuiEvent::LeftoversReady {
+                            candidates: report.candidates,
+                            failures: report.failures,
+                        },
+                    );
+                }
+                Err(_) => emit(
+                    &ctx,
+                    &events,
+                    GuiEvent::UninstallFailed("Uninstall worker panicked".into()),
+                ),
+            }
+            continue;
+        }
+
+        let command = match commands.recv() {
+            Ok(command) => command,
+            Err(_) => return,
+        };
+        match command {
+            GuiCommand::Rescan => {
+                scan(
+                    &runtime,
+                    &ctx,
+                    &events,
+                    &mut last_apps,
+                    &mut cleanup_context,
+                );
+            }
+            GuiCommand::StartUninstall { app_ids, options } => {
+                let apps: Vec<AppEntry> = app_ids
+                    .iter()
+                    .filter_map(|id| last_apps.iter().find(|app| &app.id == id).cloned())
+                    .collect();
+                if apps.is_empty() {
+                    emit(
+                        &ctx,
+                        &events,
+                        GuiEvent::UninstallFailed("No selected apps are available".into()),
+                    );
+                    continue;
+                }
+                let (queue, queue_events) = UninstallQueue::new(
+                    apps.clone(),
+                    options.uninstall_options(),
+                    runtime.runner_deps(),
+                );
+                let handle = thread::spawn(move || queue.run());
+                active = Some(ActiveQueue {
+                    events: queue_events,
+                    handle,
+                    apps,
+                });
+            }
+            GuiCommand::QueueControl(_) => emit(
+                &ctx,
+                &events,
+                GuiEvent::OperationFailed("No uninstall queue is running".into()),
+            ),
+            GuiCommand::LoadStartup => {
+                emit(&ctx, &events, GuiEvent::StartupLoading);
+                emit(
+                    &ctx,
+                    &events,
+                    GuiEvent::StartupLoaded(runtime.startup.list()),
+                );
+            }
+            GuiCommand::SetStartup { id, enabled } => {
+                let result = runtime
+                    .startup
+                    .find(&id)
+                    .ok_or_else(|| StartupError::new(0, "startup entry no longer exists"))
+                    .and_then(|entry| runtime.startup.set_enabled(&entry, enabled, false));
+                finish_startup_mutation(&runtime, &ctx, &events, result);
+            }
+            GuiCommand::DeleteStartup { id } => {
+                let result = runtime
+                    .startup
+                    .find(&id)
+                    .ok_or_else(|| StartupError::new(0, "startup entry no longer exists"))
+                    .and_then(|entry| runtime.startup.delete(&entry, false));
+                finish_startup_mutation(&runtime, &ctx, &events, result);
+            }
+            GuiCommand::Cleanup {
+                candidate_ids,
+                backup_registry,
+            } => {
+                let Some(context) = cleanup_context.as_ref() else {
+                    emit(
+                        &ctx,
+                        &events,
+                        GuiEvent::CleanupFailed("No leftover scan is available".into()),
+                    );
+                    continue;
+                };
+                let selected: Vec<JunkCandidate> = context
+                    .candidates
+                    .iter()
+                    .filter(|candidate| candidate_ids.contains(&candidate.id))
+                    .filter(|candidate| is_selectable(candidate))
+                    .filter(|candidate| backup_registry || !candidate.kind.is_registry())
+                    .cloned()
+                    .collect();
+                if selected.is_empty() {
+                    emit(
+                        &ctx,
+                        &events,
+                        GuiEvent::CleanupFailed("No leftovers selected".into()),
+                    );
+                    continue;
+                }
+                let min_confidence = selected
+                    .iter()
+                    .map(|candidate| candidate.confidence)
+                    .min()
+                    .unwrap_or(ConfidenceLevel::Good);
+                let options = CleanupOptions {
+                    min_confidence,
+                    allow_questionable: min_confidence <= ConfidenceLevel::Questionable,
+                    delete_mode: DeleteMode::RecycleBin,
+                    permanent_fallback: false,
+                    backup_root: backup_registry.then(|| runtime.backup_root()).flatten(),
+                    dry_run: false,
+                };
+                emit(&ctx, &events, GuiEvent::CleanupStarted);
+                let report = runtime.cleanup_engine(options).run(
+                    &selected,
+                    &context.uninstalled,
+                    &context.remaining,
+                );
+                emit(&ctx, &events, GuiEvent::CleanupFinished(report));
+            }
+            GuiCommand::OpenInstallDir { app_id } => {
+                let Some(app) = last_apps.iter().find(|app| app.id == app_id) else {
+                    emit(
+                        &ctx,
+                        &events,
+                        GuiEvent::OperationFailed("App is no longer available".into()),
+                    );
+                    continue;
+                };
+                let Some(path) = app.install_location.as_ref() else {
+                    emit(
+                        &ctx,
+                        &events,
+                        GuiEvent::OperationFailed("App has no install directory".into()),
+                    );
+                    continue;
+                };
+                match std::process::Command::new("explorer.exe").arg(path).spawn() {
+                    Ok(_) => {}
+                    Err(error) => emit(
+                        &ctx,
+                        &events,
+                        GuiEvent::OperationFailed(format!(
+                            "Could not open {}: {error}",
+                            path.display()
+                        )),
+                    ),
+                }
+            }
+            GuiCommand::OpenRegedit { app_id } => {
+                let Some(app) = last_apps.iter().find(|app| app.id == app_id) else {
+                    emit(
+                        &ctx,
+                        &events,
+                        GuiEvent::OperationFailed("App is no longer available".into()),
+                    );
+                    continue;
+                };
+                let Some(key) = app.registry_key.as_ref() else {
+                    emit(
+                        &ctx,
+                        &events,
+                        GuiEvent::OperationFailed("App has no registry key".into()),
+                    );
+                    continue;
+                };
+                if let Err(error) = bcu_win32::open_regedit_at(key) {
+                    emit(
+                        &ctx,
+                        &events,
+                        GuiEvent::OperationFailed(format!(
+                            "Could not open Regedit at {}: {error}",
+                            key.path
+                        )),
+                    );
+                }
+            }
+            GuiCommand::Shutdown => return,
+        }
+    }
+}
+
+fn scan(
+    runtime: &GuiRuntime,
+    ctx: &Context,
+    events: &Sender<GuiEvent>,
+    last_apps: &mut Vec<AppEntry>,
+    cleanup_context: &mut Option<CleanupContext>,
+) {
+    emit(ctx, events, GuiEvent::ScanStarted);
+    let report = runtime.discovery.discover();
+    *last_apps = report.apps.clone();
+    *cleanup_context = None;
+    emit(ctx, events, GuiEvent::AppsLoaded(report));
+}
+
+fn finish_startup_mutation(
+    runtime: &GuiRuntime,
+    ctx: &Context,
+    events: &Sender<GuiEvent>,
+    result: Result<(), StartupError>,
+) {
+    match result {
+        Ok(()) => emit(ctx, events, GuiEvent::StartupLoaded(runtime.startup.list())),
+        Err(mut error) => {
+            if error.is_access_denied() {
+                error
+                    .message
+                    .push_str(" — run elevated for machine-wide entries");
+            }
+            emit(ctx, events, GuiEvent::StartupFailed(error.to_string()));
+        }
+    }
+}
+
+fn emit(ctx: &Context, events: &Sender<GuiEvent>, event: GuiEvent) {
+    if events.send(event).is_ok() {
+        ctx.request_repaint();
+    }
+}

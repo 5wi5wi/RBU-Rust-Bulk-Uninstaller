@@ -1,3 +1,6 @@
-fn main() {
-    eprintln!("bcu-gui: Phase 1 stub; the graphical interface arrives in Phase 5.");
+#![forbid(unsafe_code)]
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+fn main() -> eframe::Result {
+    bcu_gui::run()
 }
