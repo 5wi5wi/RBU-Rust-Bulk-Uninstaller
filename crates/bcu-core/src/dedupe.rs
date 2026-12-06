@@ -1,7 +1,9 @@
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Component, Path};
 
-use crate::model::{AppEntry, AppSource, Architecture, CertificateStatus, InstallerType};
+use crate::model::{
+    AppEntry, AppSource, Architecture, CertificateStatus, InstallerType, QuietSupport,
+};
 use crate::util::{normalize_name_key, normalize_path_key};
 
 /// Merge applications that describe the same installation.
@@ -89,6 +91,7 @@ fn merge_group(mut group: Vec<AppEntry>) -> AppEntry {
             &mut merged.quiet_uninstall_string,
             &other.quiet_uninstall_string,
         );
+        merge_quiet_support(&mut merged.quiet_support, other.quiet_support);
         fill(&mut merged.display_icon, &other.display_icon);
         fill(&mut merged.registry_key, &other.registry_key);
         fill(&mut merged.custom_note, &other.custom_note);
@@ -133,6 +136,21 @@ fn source_priority(source: AppSource) -> u8 {
         AppSource::Scoop => 3,
         AppSource::Steam => 2,
         AppSource::Orphaned => 1,
+    }
+}
+
+fn merge_quiet_support(current: &mut QuietSupport, candidate: QuietSupport) {
+    if quiet_support_rank(candidate) > quiet_support_rank(*current) {
+        *current = candidate;
+    }
+}
+
+fn quiet_support_rank(support: QuietSupport) -> u8 {
+    match support {
+        QuietSupport::Supported => 3,
+        QuietSupport::Uncertain => 2,
+        QuietSupport::Unsupported => 1,
+        QuietSupport::Unknown => 0,
     }
 }
 

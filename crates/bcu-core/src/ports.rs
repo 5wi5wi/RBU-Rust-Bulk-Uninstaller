@@ -1,4 +1,5 @@
 use std::io;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -123,6 +124,9 @@ impl RegistryError {
 pub trait FileSystem: Send + Sync {
     fn read_dir(&self, path: &Path) -> io::Result<Vec<DirEntryInfo>>;
     fn read_to_string(&self, path: &Path) -> io::Result<String>;
+    /// Read at most `limit` bytes from the start of a file. Used for bounded
+    /// PE string scans without loading multi-gigabyte installers.
+    fn read_prefix(&self, path: &Path, limit: usize) -> io::Result<Vec<u8>>;
     fn exists(&self, path: &Path) -> bool;
     fn is_dir(&self, path: &Path) -> bool;
     fn file_size(&self, path: &Path) -> Option<u64>;
@@ -156,6 +160,13 @@ impl FileSystem for RealFileSystem {
 
     fn read_to_string(&self, path: &Path) -> io::Result<String> {
         std::fs::read_to_string(path)
+    }
+
+    fn read_prefix(&self, path: &Path, limit: usize) -> io::Result<Vec<u8>> {
+        let file = std::fs::File::open(path)?;
+        let mut buffer = Vec::with_capacity(limit.min(64 * 1024));
+        file.take(limit as u64).read_to_end(&mut buffer)?;
+        Ok(buffer)
     }
 
     fn exists(&self, path: &Path) -> bool {

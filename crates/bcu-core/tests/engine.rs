@@ -128,6 +128,10 @@ impl FileSystem for AlwaysExists {
     fn file_size(&self, _path: &std::path::Path) -> Option<u64> {
         None
     }
+
+    fn read_prefix(&self, _path: &std::path::Path, _limit: usize) -> std::io::Result<Vec<u8>> {
+        Ok(Vec::new())
+    }
 }
 
 struct CountingVerifier {

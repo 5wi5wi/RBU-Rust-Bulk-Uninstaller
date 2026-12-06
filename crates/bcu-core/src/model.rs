@@ -47,6 +47,17 @@ pub enum CertificateStatus {
     Unchecked,
 }
 
+/// Whether an application can be uninstalled without user interaction.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum QuietSupport {
+    Supported,
+    Uncertain,
+    Unsupported,
+    #[default]
+    Unknown,
+}
+
 /// Provider that discovered an application.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -73,6 +84,7 @@ pub struct AppEntry {
     pub install_location: Option<PathBuf>,
     pub uninstall_string: Option<String>,
     pub quiet_uninstall_string: Option<String>,
+    pub quiet_support: QuietSupport,
     pub estimated_size_bytes: Option<u64>,
     pub installer_type: InstallerType,
     pub architecture: Architecture,
@@ -97,6 +109,7 @@ impl AppEntry {
             install_location: None,
             uninstall_string: None,
             quiet_uninstall_string: None,
+            quiet_support: QuietSupport::Unknown,
             estimated_size_bytes: None,
             installer_type: InstallerType::Unknown,
             architecture: Architecture::Neutral,

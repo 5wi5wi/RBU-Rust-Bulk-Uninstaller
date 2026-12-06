@@ -1,0 +1,448 @@
+//! Robust parsing and rebuilding of Windows command lines.
+
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+
+use crate::ports::FileSystem;
+use crate::util::expand_env_vars;
+
+/// A parsed uninstall command.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ParsedCommand {
+    pub program: PathBuf,
+    pub arguments: Vec<String>,
+    pub program_exists: bool,
+}
+
+/// An argument that must be passed through verbatim, without quoting.
+///
+/// NSIS requires a trailing `_?=<directory>` argument to stay unquoted even
+/// when the directory contains spaces.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum CommandArgument {
+    Quoted(String),
+    Raw(String),
+}
+
+impl CommandArgument {
+    pub fn as_str(&self) -> &str {
+        match self {
+            Self::Quoted(value) | Self::Raw(value) => value,
+        }
+    }
+
+    pub fn render(&self) -> String {
+        match self {
+            Self::Quoted(value) => quote_argument(value),
+            Self::Raw(value) => value.clone(),
+        }
+    }
+}
+
+/// A fully resolved command ready for a process launcher.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CommandSpec {
+    pub program: PathBuf,
+    pub arguments: Vec<CommandArgument>,
+    pub working_directory: Option<PathBuf>,
+}
+
+impl CommandSpec {
+    pub fn from_parsed(parsed: &ParsedCommand) -> Self {
+        let arguments = parsed
+            .arguments
+            .iter()
+            .map(|argument| {
+                if argument.trim_start().starts_with("_?=") {
+                    CommandArgument::Raw(argument.clone())
+                } else {
+                    CommandArgument::Quoted(argument.clone())
+                }
+            })
+            .collect();
+        Self {
+            program: parsed.program.clone(),
+            arguments,
+            working_directory: None,
+        }
+    }
+
+    /// Rebuild a Windows command line. The program is always quoted when needed.
+    pub fn command_line(&self) -> String {
+        let mut parts = Vec::with_capacity(self.arguments.len() + 1);
+        parts.push(quote_argument(&self.program.to_string_lossy()));
+        parts.extend(self.arguments.iter().map(CommandArgument::render));
+        parts.join(" ")
+    }
+}
+
+/// Parse a raw `UninstallString` / `QuietUninstallString`.
+///
+/// Quoted programs are taken literally. For unquoted input, the longest
+/// whitespace-delimited prefix that exists on disk is the program; this handles
+/// the common `C:\Program Files\Foo\unins000.exe /S` case. If nothing exists,
+/// the parser falls back to the first `.exe`/`.bat`/`.cmd`/`.msi` boundary and
+/// then to the first whitespace token.
+pub fn parse_command(raw: &str, fs: &dyn FileSystem) -> ParsedCommand {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return ParsedCommand {
+            program: PathBuf::new(),
+            arguments: Vec::new(),
+            program_exists: false,
+        };
+    }
+
+    let expanded = expand_env_vars(trimmed);
+
+    if trimmed.starts_with('"') {
+        return parse_quoted(&expanded, fs);
+    }
+
+    let whole = Path::new(&expanded);
+    if fs.exists(whole) && !fs.is_dir(whole) {
+        return ParsedCommand {
+            program: whole.to_path_buf(),
+            arguments: Vec::new(),
+            program_exists: true,
+        };
+    }
+
+    if let Some((program, remainder)) = longest_existing_prefix(&expanded, fs) {
+        return ParsedCommand {
+            program: PathBuf::from(program),
+            arguments: tokenize_arguments(remainder),
+            program_exists: true,
+        };
+    }
+
+    if let Some((program, remainder)) = extension_boundary(&expanded) {
+        return ParsedCommand {
+            program: PathBuf::from(program),
+            program_exists: fs.exists(Path::new(program)),
+            arguments: tokenize_arguments(remainder),
+        };
+    }
+
+    let mut tokens = tokenize_windows(&expanded);
+    if tokens.is_empty() {
+        return ParsedCommand {
+            program: PathBuf::new(),
+            arguments: Vec::new(),
+            program_exists: false,
+        };
+    }
+    let program = PathBuf::from(tokens.remove(0));
+    ParsedCommand {
+        program_exists: fs.exists(&program) && !fs.is_dir(&program),
+        program,
+        arguments: tokens,
+    }
+}
+
+fn parse_quoted(expanded: &str, fs: &dyn FileSystem) -> ParsedCommand {
+    let after_quote = &expanded[1..];
+    if let Some(end) = after_quote.find('"') {
+        let program = PathBuf::from(&after_quote[..end]);
+        let remainder = after_quote[end + 1..].trim();
+        return ParsedCommand {
+            program_exists: fs.exists(&program) && !fs.is_dir(&program),
+            program,
+            arguments: tokenize_arguments(remainder),
+        };
+    }
+
+    // Unterminated quote: keep the remainder as the program rather than
+    // dropping a potentially valid path.
+    let program = PathBuf::from(after_quote.trim());
+    ParsedCommand {
+        program_exists: fs.exists(&program) && !fs.is_dir(&program),
+        program,
+        arguments: Vec::new(),
+    }
+}
+
+fn longest_existing_prefix<'a>(input: &'a str, fs: &dyn FileSystem) -> Option<(&'a str, &'a str)> {
+    let mut boundaries: Vec<usize> = input
+        .char_indices()
+        .filter_map(|(index, ch)| ch.is_whitespace().then_some(index))
+        .collect();
+    boundaries.reverse();
+
+    for index in boundaries {
+        let candidate = input[..index].trim_end();
+        if candidate.is_empty() {
+            continue;
+        }
+        if fs.exists(Path::new(candidate)) && !fs.is_dir(Path::new(candidate)) {
+            return Some((candidate, input[index..].trim_start()));
+        }
+    }
+    None
+}
+
+fn extension_boundary(input: &str) -> Option<(&str, &str)> {
+    let lower = input.to_ascii_lowercase();
+    let mut best: Option<usize> = None;
+    for extension in [".exe", ".bat", ".cmd", ".msi"] {
+        if let Some(index) = lower.find(extension) {
+            let end = index + extension.len();
+            best = Some(best.map_or(end, |current| current.min(end)));
+        }
+    }
+    let end = best?;
+    let program = input[..end].trim();
+    let remainder = input[end..].trim_start();
+    (!program.is_empty()).then_some((program, remainder))
+}
+
+/// Split a command-line argument string with Windows `CommandLineToArgvW`
+/// rules. A trailing unquoted `_?=<dir>` is kept whole, spaces included.
+pub fn tokenize_arguments(input: &str) -> Vec<String> {
+    if let Some(index) = nsis_raw_argument_start(input) {
+        let mut arguments = tokenize_windows(input[..index].trim_end());
+        arguments.push(input[index..].trim().to_string());
+        return arguments;
+    }
+    tokenize_windows(input)
+}
+
+fn nsis_raw_argument_start(input: &str) -> Option<usize> {
+    let mut in_quotes = false;
+    let mut escaped = false;
+    let mut previous_is_space = true;
+    for (index, ch) in input.char_indices() {
+        if escaped {
+            escaped = false;
+            previous_is_space = ch.is_whitespace();
+            continue;
+        }
+        match ch {
+            '"' => {
+                in_quotes = !in_quotes;
+                previous_is_space = false;
+            }
+            '\\' if in_quotes => escaped = true,
+            _ if previous_is_space && !in_quotes && input[index..].starts_with("_?=") => {
+                return Some(index);
+            }
+            _ => previous_is_space = ch.is_whitespace(),
+        }
+    }
+    None
+}
+
+/// Tokenize with the same backslash and quote rules used by Windows.
+pub fn tokenize_windows(input: &str) -> Vec<String> {
+    let mut arguments = Vec::new();
+    let mut current = String::new();
+    let mut in_quotes = false;
+    let mut has_token = false;
+    let mut chars = input.chars().peekable();
+
+    while let Some(ch) = chars.next() {
+        match ch {
+            '\\' => {
+                let mut count = 1;
+                while chars.peek() == Some(&'\\') {
+                    chars.next();
+                    count += 1;
+                }
+                if chars.peek() == Some(&'"') {
+                    current.push_str(&"\\".repeat(count / 2));
+                    if count % 2 == 0 {
+                        chars.next();
+                        in_quotes = !in_quotes;
+                    } else {
+                        chars.next();
+                        current.push('"');
+                    }
+                    has_token = true;
+                } else {
+                    current.push_str(&"\\".repeat(count));
+                }
+            }
+            '"' => {
+                if in_quotes && chars.peek() == Some(&'"') {
+                    chars.next();
+                    current.push('"');
+                } else {
+                    in_quotes = !in_quotes;
+                }
+                has_token = true;
+            }
+            ch if ch.is_whitespace() && !in_quotes => {
+                if has_token {
+                    arguments.push(std::mem::take(&mut current));
+                    has_token = false;
+                }
+            }
+            ch => {
+                current.push(ch);
+                has_token = true;
+            }
+        }
+    }
+
+    if has_token {
+        arguments.push(current);
+    }
+    arguments
+}
+
+/// Quote one argument for `CreateProcessW` / Windows `CommandLineToArgvW`.
+pub fn quote_argument(argument: &str) -> String {
+    if !argument.is_empty() && !argument.chars().any(|ch| ch.is_whitespace() || ch == '"') {
+        return argument.to_string();
+    }
+
+    let mut quoted = String::with_capacity(argument.len() + 2);
+    quoted.push('"');
+    let mut backslashes = 0;
+    for ch in argument.chars() {
+        match ch {
+            '\\' => backslashes += 1,
+            '"' => {
+                quoted.push_str(&"\\".repeat(backslashes * 2 + 1));
+                quoted.push('"');
+                backslashes = 0;
+            }
+            _ => {
+                quoted.push_str(&"\\".repeat(backslashes));
+                backslashes = 0;
+                quoted.push(ch);
+            }
+        }
+    }
+    quoted.push_str(&"\\".repeat(backslashes * 2));
+    quoted.push('"');
+    quoted
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_support::InMemoryFileSystem;
+
+    fn fs_with(paths: &[&str]) -> InMemoryFileSystem {
+        let mut fs = InMemoryFileSystem::new();
+        for path in paths {
+            fs = fs.with_file(path, b"MZ");
+        }
+        fs
+    }
+
+    #[test]
+    fn parses_quoted_program() {
+        let fs = fs_with(&[r"C:\Program Files\Demo\unins000.exe"]);
+        let parsed = parse_command(r#""C:\Program Files\Demo\unins000.exe" /S"#, &fs);
+        assert_eq!(
+            parsed.program,
+            PathBuf::from(r"C:\Program Files\Demo\unins000.exe")
+        );
+        assert_eq!(parsed.arguments, vec!["/S"]);
+        assert!(parsed.program_exists);
+    }
+
+    #[test]
+    fn resolves_unquoted_path_with_spaces_using_filesystem() {
+        let fs = fs_with(&[r"C:\Program Files\Demo\uninstall.exe"]);
+        let parsed = parse_command(r"C:\Program Files\Demo\uninstall.exe --flag value", &fs);
+        assert_eq!(
+            parsed.program,
+            PathBuf::from(r"C:\Program Files\Demo\uninstall.exe")
+        );
+        assert_eq!(parsed.arguments, vec!["--flag", "value"]);
+        assert!(parsed.program_exists);
+    }
+
+    #[test]
+    fn falls_back_to_extension_boundary_without_filesystem() {
+        let fs = InMemoryFileSystem::new();
+        let parsed = parse_command(r"C:\Missing Folder\uninstall.exe /S", &fs);
+        assert_eq!(
+            parsed.program,
+            PathBuf::from(r"C:\Missing Folder\uninstall.exe")
+        );
+        assert_eq!(parsed.arguments, vec!["/S"]);
+        assert!(!parsed.program_exists);
+    }
+
+    #[test]
+    fn tokenizes_escaped_quotes_and_dotted_arguments() {
+        let arguments = tokenize_windows(r#"--flag "say \"hi\"" -Dfoo.bar=baz"#);
+        assert_eq!(arguments, vec!["--flag", "say \"hi\"", "-Dfoo.bar=baz"]);
+    }
+
+    #[test]
+    fn tokenizes_empty_quoted_argument() {
+        assert_eq!(
+            tokenize_windows(r#"app.exe "" --x"#),
+            vec!["app.exe", "", "--x"]
+        );
+    }
+
+    #[test]
+    fn parses_msiexec_guid_command() {
+        let fs = InMemoryFileSystem::new();
+        let parsed = parse_command(r"MsiExec.exe /X{11111111-2222-3333-4444-555555555555}", &fs);
+        assert_eq!(parsed.program, PathBuf::from("MsiExec.exe"));
+        assert_eq!(
+            parsed.arguments,
+            vec!["/X{11111111-2222-3333-4444-555555555555}"]
+        );
+    }
+
+    #[test]
+    fn keeps_whole_existing_unquoted_path() {
+        let fs = fs_with(&[r"C:\Program Files\Demo\uninstall.exe"]);
+        let parsed = parse_command(r"C:\Program Files\Demo\uninstall.exe", &fs);
+        assert_eq!(
+            parsed.program,
+            PathBuf::from(r"C:\Program Files\Demo\uninstall.exe")
+        );
+        assert!(parsed.arguments.is_empty());
+    }
+
+    #[test]
+    fn nsis_question_mark_argument_stays_raw_and_unquoted() {
+        let fs = fs_with(&[r"C:\Program Files\Demo\uninstall.exe"]);
+        let parsed = parse_command(
+            r#""C:\Program Files\Demo\uninstall.exe" /S _?=C:\Program Files\Demo"#,
+            &fs,
+        );
+        assert_eq!(
+            parsed.arguments,
+            vec!["/S".to_string(), r"_?=C:\Program Files\Demo".to_string()]
+        );
+
+        let spec = CommandSpec::from_parsed(&parsed);
+        assert_eq!(
+            spec.arguments[1],
+            CommandArgument::Raw(r"_?=C:\Program Files\Demo".to_string())
+        );
+        assert!(spec
+            .command_line()
+            .ends_with(r"/S _?=C:\Program Files\Demo"));
+    }
+
+    #[test]
+    fn quotes_only_when_needed() {
+        assert_eq!(quote_argument("--flag"), "--flag");
+        assert_eq!(quote_argument("two words"), "\"two words\"");
+        assert_eq!(quote_argument("say \"hi\""), "\"say \\\"hi\\\"\"");
+        assert_eq!(
+            quote_argument("C:\\path with space\\"),
+            "\"C:\\path with space\\\\\""
+        );
+    }
+
+    #[test]
+    fn empty_input_has_no_program() {
+        let fs = InMemoryFileSystem::new();
+        let parsed = parse_command("   ", &fs);
+        assert!(parsed.program.as_os_str().is_empty());
+        assert!(parsed.arguments.is_empty());
+    }
+}
