@@ -12,6 +12,7 @@ use crate::ports::{
 #[derive(Clone, Default)]
 pub struct MockRegistry {
     values: Arc<Mutex<HashMap<RegistryKey, Vec<RegistryValue>>>>,
+    keys: Arc<Mutex<HashSet<RegistryKey>>>,
     failures: Arc<Mutex<HashMap<RegistryKey, RegistryError>>>,
 }
 
@@ -21,6 +22,7 @@ impl MockRegistry {
     }
 
     pub fn with_key(self, key: RegistryKey, values: Vec<RegistryValue>) -> Self {
+        self.keys.lock().unwrap().insert(key.clone());
         self.values.lock().unwrap().insert(key, values);
         self
     }
@@ -38,7 +40,7 @@ impl RegistryReader for MockRegistry {
         }
         let prefix = format!("{}\\", key.path).to_lowercase();
         let mut names = BTreeSet::new();
-        for candidate in self.values.lock().unwrap().keys() {
+        for candidate in self.keys.lock().unwrap().iter() {
             if candidate.hive != key.hive || candidate.view != key.view {
                 continue;
             }
@@ -66,6 +68,13 @@ impl RegistryReader for MockRegistry {
             .cloned()
             .unwrap_or_default())
     }
+
+    fn key_exists(&self, key: &RegistryKey) -> Result<bool, RegistryError> {
+        if let Some(error) = self.failures.lock().unwrap().get(key) {
+            return Err(error.clone());
+        }
+        Ok(self.keys.lock().unwrap().contains(key))
+    }
 }
 
 pub fn string_value(name: &str, value: &str) -> RegistryValue {
@@ -89,6 +98,7 @@ pub fn dword_value(name: &str, value: u32) -> RegistryValue {
 pub struct InMemoryFileSystem {
     files: Arc<Mutex<HashMap<PathBuf, Vec<u8>>>>,
     dirs: Arc<Mutex<HashSet<PathBuf>>>,
+    reparse_points: Arc<Mutex<HashSet<PathBuf>>>,
 }
 
 impl InMemoryFileSystem {
@@ -103,6 +113,14 @@ impl InMemoryFileSystem {
 
     pub fn with_text(self, path: impl Into<PathBuf>, text: &str) -> Self {
         self.with_file(path, text.as_bytes())
+    }
+
+    pub fn with_reparse_point(self, path: impl Into<PathBuf>) -> Self {
+        let path = path.into();
+        self.add_parents(&path);
+        self.dirs.lock().unwrap().insert(path.clone());
+        self.reparse_points.lock().unwrap().insert(path);
+        self
     }
 
     fn insert_file(&self, path: PathBuf, bytes: Vec<u8>) {
@@ -184,6 +202,10 @@ impl FileSystem for InMemoryFileSystem {
             .unwrap()
             .get(path)
             .map(|bytes| bytes.len() as u64)
+    }
+
+    fn is_reparse_point(&self, path: &Path) -> bool {
+        self.reparse_points.lock().unwrap().contains(path)
     }
 }
 

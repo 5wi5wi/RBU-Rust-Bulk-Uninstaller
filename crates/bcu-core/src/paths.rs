@@ -7,10 +7,17 @@ use crate::ports::{RegistryHive, RegistryKey, RegistryReader, RegistryView};
 pub struct SystemPaths {
     pub program_files: Option<PathBuf>,
     pub program_files_x86: Option<PathBuf>,
+    pub common_program_files: Option<PathBuf>,
+    pub common_program_files_x86: Option<PathBuf>,
     pub local_appdata: Option<PathBuf>,
     pub appdata: Option<PathBuf>,
     pub program_data: Option<PathBuf>,
     pub user_profile: Option<PathBuf>,
+    pub public_root: Option<PathBuf>,
+    pub start_menu_user: Option<PathBuf>,
+    pub start_menu_common: Option<PathBuf>,
+    pub desktop_user: Option<PathBuf>,
+    pub desktop_public: Option<PathBuf>,
     pub windows_dir: Option<PathBuf>,
     pub scoop_root: Option<PathBuf>,
     pub steam_root: Option<PathBuf>,
@@ -35,13 +42,26 @@ impl SystemPaths {
                 .map(|profile| profile.join(r"AppData\Roaming"))
         });
         let program_data = env("PROGRAMDATA").or_else(|| Some(system_drive.join("ProgramData")));
+        let public_root = Some(system_drive.join(r"Users\Public"));
         let scoop_root =
             env("SCOOP").or_else(|| user_profile.as_ref().map(|profile| profile.join("scoop")));
+        let start_menu_user = appdata
+            .as_ref()
+            .map(|root| root.join(r"Microsoft\Windows\Start Menu\Programs"));
+        let start_menu_common = program_data
+            .as_ref()
+            .map(|root| root.join(r"Microsoft\Windows\Start Menu\Programs"));
+        let desktop_user = user_profile.as_ref().map(|profile| profile.join("Desktop"));
+        let desktop_public = public_root.as_ref().map(|root| root.join("Desktop"));
 
         Self {
             program_files: env("ProgramFiles").or_else(|| Some(system_drive.join("Program Files"))),
             program_files_x86: env("ProgramFiles(x86)")
                 .or_else(|| Some(system_drive.join("Program Files (x86)"))),
+            common_program_files: env("CommonProgramFiles")
+                .or_else(|| Some(system_drive.join(r"Program Files\Common Files"))),
+            common_program_files_x86: env("CommonProgramFiles(x86)")
+                .or_else(|| Some(system_drive.join(r"Program Files (x86)\Common Files"))),
             winget_packages: local_appdata
                 .as_ref()
                 .map(|root| root.join(r"Microsoft\WinGet\Packages")),
@@ -52,6 +72,11 @@ impl SystemPaths {
             appdata,
             program_data,
             user_profile,
+            public_root,
+            start_menu_user,
+            start_menu_common,
+            desktop_user,
+            desktop_public,
             windows_dir: env("SystemRoot").or_else(|| Some(system_drive.join("Windows"))),
             scoop_root,
             steam_root: None,
@@ -70,10 +95,19 @@ impl SystemPaths {
         Self {
             program_files: Some(root.join("Program Files")),
             program_files_x86: Some(root.join("Program Files (x86)")),
+            common_program_files: Some(root.join(r"Program Files\Common Files")),
+            common_program_files_x86: Some(root.join(r"Program Files (x86)\Common Files")),
             local_appdata: Some(root.join("LocalAppData")),
             appdata: Some(root.join("AppData")),
             program_data: Some(root.join("ProgramData")),
             user_profile: Some(root.join("User")),
+            public_root: Some(root.join(r"Users\Public")),
+            start_menu_user: Some(root.join(r"AppData\Microsoft\Windows\Start Menu\Programs")),
+            start_menu_common: Some(
+                root.join(r"ProgramData\Microsoft\Windows\Start Menu\Programs"),
+            ),
+            desktop_user: Some(root.join(r"User\Desktop")),
+            desktop_public: Some(root.join(r"Users\Public\Desktop")),
             windows_dir: Some(root.join("Windows")),
             scoop_root: Some(root.join("scoop")),
             steam_root: Some(root.join("Steam")),

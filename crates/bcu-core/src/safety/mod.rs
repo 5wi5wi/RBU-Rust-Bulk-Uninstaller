@@ -1,0 +1,287 @@
+//! Mandatory safety checks for every destructive cleanup candidate.
+
+mod generic;
+mod paths;
+mod registry;
+mod score;
+mod shared;
+
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+
+use crate::model::AppEntry;
+use crate::paths::SystemPaths;
+use crate::ports::{FileSystem, RegistryKey};
+
+/// Ordered from least to most trustworthy.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ConfidenceLevel {
+    Bad,
+    Questionable,
+    Good,
+    #[default]
+    VeryGood,
+}
+
+impl ConfidenceLevel {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Bad => "bad",
+            Self::Questionable => "questionable",
+            Self::Good => "good",
+            Self::VeryGood => "very good",
+        }
+    }
+}
+
+/// The shape of a filesystem candidate. Shortcut targets are supplied so the
+/// confidence rules can prove the link pointed inside the removed app.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PathRole {
+    InstallDirectory,
+    PublisherDirectory,
+    AppDataDirectory,
+    Shortcut { target: Option<PathBuf> },
+    Other,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RegistryRole {
+    UninstallKey,
+    AppKey,
+    Other,
+}
+
+/// An owned reference used by reports and revalidation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CandidateRef {
+    Path(PathBuf),
+    Registry(RegistryKey),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SafetyAssessment {
+    pub level: ConfidenceLevel,
+    pub hard_blocked: bool,
+    pub reasons: Vec<String>,
+}
+
+impl SafetyAssessment {
+    pub fn default_selected(&self) -> bool {
+        !self.hard_blocked && self.level >= ConfidenceLevel::Good
+    }
+
+    fn blocked(reason: impl Into<String>) -> Self {
+        Self {
+            level: ConfidenceLevel::Bad,
+            hard_blocked: true,
+            reasons: vec![reason.into()],
+        }
+    }
+
+    fn cap(&mut self, level: ConfidenceLevel, reason: impl Into<String>) {
+        if self.level > level {
+            self.level = level;
+        }
+        self.reasons.push(reason.into());
+    }
+}
+
+/// Shared safety engine. The scanner and the cleanup engine both call it so a
+/// candidate cannot become trusted merely by being cached in a report.
+pub struct SafetyEngine<'a> {
+    fs: &'a dyn FileSystem,
+    paths: &'a SystemPaths,
+    remaining: &'a [AppEntry],
+}
+
+impl<'a> SafetyEngine<'a> {
+    pub fn new(fs: &'a dyn FileSystem, paths: &'a SystemPaths, remaining: &'a [AppEntry]) -> Self {
+        Self {
+            fs,
+            paths,
+            remaining,
+        }
+    }
+
+    pub fn assess_path(
+        &self,
+        app: &AppEntry,
+        candidate: &Path,
+        role: &PathRole,
+    ) -> SafetyAssessment {
+        let normalized = self.normalize(candidate);
+        let key = crate::util::normalize_path_key(&normalized);
+
+        if let Some(reason) = paths::protected_path_reason(&normalized, self.paths, role) {
+            return SafetyAssessment::blocked(reason);
+        }
+        if let Some(reason) = shared::remaining_path_conflict(&key, role, self.remaining) {
+            return SafetyAssessment::blocked(reason);
+        }
+        if generic::is_generic_only(&normalized) {
+            return SafetyAssessment::blocked("name consists only of generic setup/shared tokens");
+        }
+        if self.fs.is_reparse_point(&normalized) {
+            return SafetyAssessment::blocked("candidate is a symlink or junction");
+        }
+        if paths::contains_reparse_point(self.fs, &normalized) {
+            return SafetyAssessment::blocked(
+                "candidate tree contains a symlink or junction; manual review required",
+            );
+        }
+
+        let mut assessment = score::score_path(app, &normalized, role, self.remaining);
+        let cap = score::content_risk(self.fs, &normalized, role);
+        if let Some((level, reason)) = cap {
+            assessment.cap(level, reason);
+        }
+        if assessment.reasons.is_empty() {
+            assessment
+                .reasons
+                .push("matched removed application".into());
+        }
+        assessment
+    }
+
+    pub fn assess_registry(
+        &self,
+        app: &AppEntry,
+        candidate: &RegistryKey,
+        role: RegistryRole,
+    ) -> SafetyAssessment {
+        if let Some(reason) = registry::protected_registry_reason(candidate, app, role) {
+            return SafetyAssessment::blocked(reason);
+        }
+        if role == RegistryRole::UninstallKey && app.registry_key.as_ref() != Some(candidate) {
+            return SafetyAssessment::blocked(
+                "uninstall key does not exactly match the removed application",
+            );
+        }
+        if let Some(reason) = shared::remaining_registry_conflict(candidate, self.remaining) {
+            return SafetyAssessment::blocked(reason);
+        }
+        if let Some(reason) = generic::generic_registry_reason(candidate, role) {
+            return SafetyAssessment::blocked(reason);
+        }
+
+        let mut assessment = score::score_registry(app, candidate, role);
+        if assessment.reasons.is_empty() {
+            assessment
+                .reasons
+                .push("matched removed application".into());
+        }
+        assessment
+    }
+
+    fn normalize(&self, path: &Path) -> PathBuf {
+        let resolved = if self.fs.exists(path) {
+            self.fs
+                .canonicalize(path)
+                .unwrap_or_else(|_| path.to_path_buf())
+        } else {
+            path.to_path_buf()
+        };
+        let text = resolved.to_string_lossy();
+        if let Some(rest) = text.strip_prefix(r"\\?\UNC\") {
+            return PathBuf::from(format!(r"\\{rest}"));
+        }
+        if let Some(rest) = text.strip_prefix(r"\\?\") {
+            return PathBuf::from(rest);
+        }
+        resolved
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::{AppEntry, AppSource};
+    use crate::test_support::InMemoryFileSystem;
+
+    fn app(name: &str) -> AppEntry {
+        AppEntry::new("app:1", name, AppSource::Registry)
+    }
+
+    fn engine<'a>(
+        fs: &'a InMemoryFileSystem,
+        paths: &'a SystemPaths,
+        remaining: &'a [AppEntry],
+    ) -> SafetyEngine<'a> {
+        SafetyEngine::new(fs, paths, remaining)
+    }
+
+    #[test]
+    fn confidence_levels_are_ordered() {
+        assert!(ConfidenceLevel::VeryGood > ConfidenceLevel::Good);
+        assert!(ConfidenceLevel::Questionable < ConfidenceLevel::Good);
+        assert!(ConfidenceLevel::Bad < ConfidenceLevel::Questionable);
+    }
+
+    #[test]
+    fn install_location_is_very_good() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let paths = SystemPaths::for_test(temp.path());
+        let install = paths.program_files.as_ref().unwrap().join("Demo");
+        let fs = InMemoryFileSystem::new().with_file(install.join("app.exe"), b"exe");
+        let mut entry = app("Demo");
+        entry.install_location = Some(install.clone());
+        let remaining = [];
+        let report = engine(&fs, &paths, &remaining).assess_path(
+            &entry,
+            &install,
+            &PathRole::InstallDirectory,
+        );
+        assert_eq!(report.level, ConfidenceLevel::VeryGood);
+        assert!(report.default_selected());
+    }
+
+    #[test]
+    fn system_and_runtime_roots_are_blocked() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let paths = SystemPaths::for_test(temp.path());
+        let fs = InMemoryFileSystem::new();
+        let remaining = [];
+        let safety = engine(&fs, &paths, &remaining);
+        let entry = app("Demo");
+
+        for path in [
+            paths.program_files.clone().unwrap(),
+            paths.windows_dir.clone().unwrap().join("System32"),
+            paths
+                .program_files
+                .as_ref()
+                .unwrap()
+                .join(r"Shared\Microsoft.NET\Framework64"),
+            paths
+                .program_files
+                .as_ref()
+                .unwrap()
+                .join(r"Shared\Microsoft\EdgeWebView"),
+        ] {
+            let report = safety.assess_path(&entry, &path, &PathRole::Other);
+            assert!(report.hard_blocked, "{} should be blocked", path.display());
+            assert_eq!(report.level, ConfidenceLevel::Bad);
+        }
+    }
+
+    #[test]
+    fn shared_install_location_is_blocked() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let paths = SystemPaths::for_test(temp.path());
+        let install = paths.program_files.as_ref().unwrap().join("Shared");
+        let fs = InMemoryFileSystem::new().with_file(install.join("app.exe"), b"exe");
+        let entry = app("Gone");
+        let mut remaining = app("Still here");
+        remaining.install_location = Some(install.join("child"));
+        let remaining = [remaining];
+        let report = engine(&fs, &paths, &remaining).assess_path(
+            &entry,
+            &install,
+            &PathRole::InstallDirectory,
+        );
+        assert!(report.hard_blocked);
+    }
+}

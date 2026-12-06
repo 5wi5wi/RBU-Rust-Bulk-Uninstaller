@@ -28,6 +28,14 @@ impl Win32Error {
     pub fn last() -> Self {
         Self::windows(std::io::Error::last_os_error().raw_os_error().unwrap_or(0))
     }
+
+    pub fn code(&self) -> i32 {
+        match self {
+            Self::Windows { code, .. } => *code,
+            Self::Io(error) => error.raw_os_error().unwrap_or(0),
+            Self::Message(_) => -1,
+        }
+    }
 }
 
 impl From<windows::core::Error> for Win32Error {

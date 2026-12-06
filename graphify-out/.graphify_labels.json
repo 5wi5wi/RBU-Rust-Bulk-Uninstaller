@@ -1,6 +1,4 @@
 {
-  "1": "ProviderError",
-  "2": "Architecture",
   "3": "steam.rs",
   "5": "dedupe.rs",
   "6": "bcu-win32/src/signature.rs",

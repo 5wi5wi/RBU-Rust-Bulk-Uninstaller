@@ -1,16 +1,18 @@
-//! Read-only registry access with explicit 32/64-bit views.
+//! Registry access with explicit 32/64-bit views.
 
 use bcu_core::ports::{
     RegistryData, RegistryError, RegistryHive, RegistryKey, RegistryReader, RegistryValue,
-    RegistryValueKind, RegistryView,
+    RegistryValueKind, RegistryView, RegistryWriter,
 };
 use windows::core::{PCWSTR, PWSTR};
 use windows::Win32::Foundation::{ERROR_MORE_DATA, ERROR_NO_MORE_ITEMS, ERROR_SUCCESS};
+use windows::Win32::Storage::FileSystem::DELETE;
 use windows::Win32::System::Environment::ExpandEnvironmentStringsW;
 use windows::Win32::System::Registry::{
-    RegCloseKey, RegEnumKeyExW, RegEnumValueW, RegOpenKeyExW, RegQueryValueExW, HKEY,
-    HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ, KEY_WOW64_32KEY, KEY_WOW64_64KEY, REG_BINARY,
-    REG_DWORD, REG_EXPAND_SZ, REG_MULTI_SZ, REG_NONE, REG_QWORD, REG_SZ, REG_VALUE_TYPE,
+    RegCloseKey, RegDeleteKeyExW, RegDeleteTreeW, RegEnumKeyExW, RegEnumValueW, RegOpenKeyExW,
+    RegQueryValueExW, HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_ENUMERATE_SUB_KEYS,
+    KEY_QUERY_VALUE, KEY_READ, KEY_WOW64_32KEY, KEY_WOW64_64KEY, REG_BINARY, REG_DWORD,
+    REG_EXPAND_SZ, REG_MULTI_SZ, REG_NONE, REG_QWORD, REG_SAM_FLAGS, REG_SZ, REG_VALUE_TYPE,
 };
 
 use crate::error::registry_error;
@@ -105,6 +107,14 @@ impl RegistryReader for Win32Registry {
 
         Ok(values)
     }
+
+    fn key_exists(&self, key: &RegistryKey) -> Result<bool, RegistryError> {
+        match open_key(key) {
+            Ok(_) => Ok(true),
+            Err(error) if error.code == 2 || error.code == 3 => Ok(false),
+            Err(error) => Err(error),
+        }
+    }
 }
 
 fn hive_handle(hive: RegistryHive) -> HKEY {
@@ -122,6 +132,13 @@ fn view_flags(view: RegistryView) -> windows::Win32::System::Registry::REG_SAM_F
 }
 
 fn open_key(key: &RegistryKey) -> Result<OwnedHkey, RegistryError> {
+    open_key_with_access(key, KEY_READ)
+}
+
+fn open_key_with_access(
+    key: &RegistryKey,
+    access: REG_SAM_FLAGS,
+) -> Result<OwnedHkey, RegistryError> {
     let path = to_wide(&key.path);
     let mut hkey = HKEY::default();
     // SAFETY: `path` is null-terminated for the duration of the call and `hkey`
@@ -131,7 +148,7 @@ fn open_key(key: &RegistryKey) -> Result<OwnedHkey, RegistryError> {
             hive_handle(key.hive),
             PCWSTR(path.as_ptr()),
             None,
-            KEY_READ | view_flags(key.view),
+            access | view_flags(key.view),
             &mut hkey,
         )
     };
@@ -141,6 +158,57 @@ fn open_key(key: &RegistryKey) -> Result<OwnedHkey, RegistryError> {
     }
 
     Ok(OwnedHkey(hkey))
+}
+
+/// Registry adapter that can delete a key tree after a backup exists.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct Win32RegistryWriter;
+
+impl Win32RegistryWriter {
+    pub fn new() -> Self {
+        Self
+    }
+}
+
+impl RegistryWriter for Win32RegistryWriter {
+    fn delete_tree(&self, key: &RegistryKey) -> Result<(), RegistryError> {
+        let (parent_path, leaf) = split_key_path(&key.path)
+            .ok_or_else(|| RegistryError::new(-1, "refusing to delete a registry hive root"))?;
+        let delete_access = REG_SAM_FLAGS(DELETE.0) | KEY_ENUMERATE_SUB_KEYS | KEY_QUERY_VALUE;
+        let target = open_key_with_access(key, delete_access)?;
+        // SAFETY: `target` is an open key handle with DELETE access. A null
+        // subkey pointer means the opened key itself; its tree is deleted while
+        // the handle remains valid.
+        let result = unsafe { RegDeleteTreeW(target.0, PCWSTR::null()) };
+        if result != ERROR_SUCCESS {
+            return Err(registry_error(result));
+        }
+        drop(target);
+
+        let parent = RegistryKey::new(key.hive, key.view, parent_path);
+        let parent = open_key_with_access(&parent, REG_SAM_FLAGS(DELETE.0))?;
+        let leaf = to_wide(leaf);
+        // SAFETY: `parent` is an open key with DELETE access, `leaf` is a
+        // null-terminated direct child name, and the explicit view is passed so
+        // 32/64-bit redirection matches the handle used above.
+        let result = unsafe {
+            RegDeleteKeyExW(
+                parent.0,
+                PCWSTR(leaf.as_ptr()),
+                view_flags(key.view).0,
+                None,
+            )
+        };
+        if result != ERROR_SUCCESS {
+            return Err(registry_error(result));
+        }
+        Ok(())
+    }
+}
+
+fn split_key_path(path: &str) -> Option<(&str, &str)> {
+    path.rsplit_once('\\')
+        .filter(|(parent, leaf)| !parent.is_empty() && !leaf.is_empty())
 }
 
 fn read_value(hkey: HKEY, name: &str) -> Result<RegistryValue, RegistryError> {
@@ -321,6 +389,24 @@ mod tests {
         let (kind, data) = decode_value(REG_NONE, vec![1, 2, 3]);
         assert_eq!(kind, RegistryValueKind::Other);
         assert_eq!(data, RegistryData::Binary(vec![1, 2, 3]));
+    }
+
+    #[test]
+    fn splits_only_direct_child_paths() {
+        assert_eq!(
+            split_key_path(r"Software\Microsoft\Uninstall\App"),
+            Some((r"Software\Microsoft\Uninstall", "App"))
+        );
+        assert_eq!(split_key_path("Software"), None);
+        assert_eq!(split_key_path(r"Software\"), None);
+        assert_eq!(split_key_path(""), None);
+    }
+
+    #[test]
+    fn writer_refuses_to_delete_a_hive_root() {
+        let writer = Win32RegistryWriter::new();
+        let key = RegistryKey::new(RegistryHive::Hkcu, RegistryView::Native64, "");
+        assert!(writer.delete_tree(&key).is_err());
     }
 
     #[test]

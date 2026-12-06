@@ -8,14 +8,18 @@
 
 pub mod appx;
 pub mod appx_remover;
+mod com;
 pub mod elevation;
 pub mod error;
 pub mod job;
 pub mod msi;
 pub mod process;
+pub mod recycle;
 pub mod registry;
+pub mod registry_write;
 pub mod restart_manager;
 pub mod restore;
+pub mod shortcut;
 pub mod signature;
 
 mod winrt;
@@ -26,7 +30,10 @@ pub use elevation::Win32Elevation;
 pub use error::Win32Error;
 pub use msi::Win32MsiProducts;
 pub use process::Win32ProcessLauncher;
+pub use recycle::Win32FileRemover;
 pub use registry::Win32Registry;
+pub use registry_write::Win32RegistryWriter;
 pub use restart_manager::Win32ProcessControl;
 pub use restore::Win32RestorePoint;
+pub use shortcut::Win32ShortcutResolver;
 pub use signature::Win32SignatureVerifier;

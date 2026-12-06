@@ -98,6 +98,21 @@ impl RegistryValue {
 pub trait RegistryReader: Send + Sync {
     fn subkeys(&self, key: &RegistryKey) -> Result<Vec<String>, RegistryError>;
     fn values(&self, key: &RegistryKey) -> Result<Vec<RegistryValue>, RegistryError>;
+
+    /// Whether a key exists. Implementations should distinguish "not found"
+    /// from access denied instead of treating both as missing.
+    fn key_exists(&self, key: &RegistryKey) -> Result<bool, RegistryError> {
+        match self.subkeys(key) {
+            Ok(_) => Ok(true),
+            Err(error) if error.code == 2 || error.code == 3 => Ok(false),
+            Err(error) => Err(error),
+        }
+    }
+}
+
+/// Destructive registry access. Only the cleanup engine may call this.
+pub trait RegistryWriter: Send + Sync {
+    fn delete_tree(&self, key: &RegistryKey) -> Result<(), RegistryError>;
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
@@ -130,6 +145,18 @@ pub trait FileSystem: Send + Sync {
     fn exists(&self, path: &Path) -> bool;
     fn is_dir(&self, path: &Path) -> bool;
     fn file_size(&self, path: &Path) -> Option<u64>;
+
+    /// True for symlinks, junctions and other reparse points. Safety checks
+    /// must never descend through them.
+    fn is_reparse_point(&self, path: &Path) -> bool {
+        let _ = path;
+        false
+    }
+
+    /// Resolve a path without the `\\?\` prefix. Defaults to the input.
+    fn canonicalize(&self, path: &Path) -> io::Result<PathBuf> {
+        Ok(path.to_path_buf())
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -179,6 +206,115 @@ impl FileSystem for RealFileSystem {
 
     fn file_size(&self, path: &Path) -> Option<u64> {
         std::fs::metadata(path).ok().map(|metadata| metadata.len())
+    }
+
+    fn is_reparse_point(&self, path: &Path) -> bool {
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::MetadataExt;
+            const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+            std::fs::symlink_metadata(path)
+                .map(|metadata| metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0)
+                .unwrap_or(false)
+        }
+        #[cfg(not(windows))]
+        {
+            std::fs::symlink_metadata(path)
+                .map(|metadata| metadata.file_type().is_symlink())
+                .unwrap_or(false)
+        }
+    }
+
+    fn canonicalize(&self, path: &Path) -> io::Result<PathBuf> {
+        let canonical = std::fs::canonicalize(path)?;
+        Ok(strip_verbatim_prefix(canonical))
+    }
+}
+
+fn strip_verbatim_prefix(path: PathBuf) -> PathBuf {
+    let text = path.to_string_lossy();
+    if let Some(rest) = text.strip_prefix(r"\\?\UNC\") {
+        return PathBuf::from(format!(r"\\{rest}"));
+    }
+    if let Some(rest) = text.strip_prefix(r"\\?\") {
+        return PathBuf::from(rest);
+    }
+    path
+}
+
+/// How file cleanup is performed.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DeleteMode {
+    #[default]
+    RecycleBin,
+    Permanent,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RemoveOutcome {
+    Recycled,
+    PermanentlyDeleted,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+#[error("remove error {code}: {message}")]
+pub struct RemoveError {
+    pub code: i32,
+    pub message: String,
+}
+
+impl RemoveError {
+    pub fn new(code: i32, message: impl Into<String>) -> Self {
+        Self {
+            code,
+            message: message.into(),
+        }
+    }
+}
+
+/// Deletes a file tree or returns it to the Recycle Bin.
+pub trait FileRemover: Send + Sync {
+    fn remove(&self, path: &Path, mode: DeleteMode) -> Result<RemoveOutcome, RemoveError>;
+}
+
+/// Resolves the target of a Windows shortcut.
+pub trait ShortcutResolver: Send + Sync {
+    fn resolve(&self, shortcut: &Path) -> Result<PathBuf, ShortcutError>;
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+#[error("shortcut error {code}: {message}")]
+pub struct ShortcutError {
+    pub code: i32,
+    pub message: String,
+}
+
+impl ShortcutError {
+    pub fn new(code: i32, message: impl Into<String>) -> Self {
+        Self {
+            code,
+            message: message.into(),
+        }
+    }
+}
+
+/// Small writable seam for backup and manifest files.
+pub trait FileWriter: Send + Sync {
+    fn create_dir_all(&self, path: &Path) -> io::Result<()>;
+    fn write(&self, path: &Path, bytes: &[u8]) -> io::Result<()>;
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct RealFileWriter;
+
+impl FileWriter for RealFileWriter {
+    fn create_dir_all(&self, path: &Path) -> io::Result<()> {
+        std::fs::create_dir_all(path)
+    }
+
+    fn write(&self, path: &Path, bytes: &[u8]) -> io::Result<()> {
+        std::fs::write(path, bytes)
     }
 }
 

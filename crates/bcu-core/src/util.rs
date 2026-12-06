@@ -19,6 +19,18 @@ pub fn normalize_name_key(name: &str) -> String {
         .to_lowercase()
 }
 
+/// Whether two normalized paths are equal or one contains the other.
+pub fn paths_overlap(left: &str, right: &str) -> bool {
+    left == right
+        || left.starts_with(&format!("{right}\\"))
+        || right.starts_with(&format!("{left}\\"))
+}
+
+/// Whether a normalized path is equal to or below another normalized path.
+pub fn path_is_within(path: &str, parent: &str) -> bool {
+    path == parent || path.starts_with(&format!("{parent}\\"))
+}
+
 /// FNV-1a over length-delimited parts. Stable across runs and platforms.
 pub fn stable_hash(parts: &[&str]) -> u64 {
     let mut hash = 0xcbf2_9ce4_8422_2325_u64;

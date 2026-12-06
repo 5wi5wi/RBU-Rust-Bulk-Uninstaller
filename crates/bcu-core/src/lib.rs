@@ -8,11 +8,13 @@ pub mod dedupe;
 pub mod engine;
 pub mod error;
 pub mod heuristics;
+pub mod junk;
 pub mod model;
 pub mod paths;
 pub mod ports;
 pub mod providers;
 pub mod runner;
+pub mod safety;
 pub mod signature;
 pub mod util;
 
@@ -23,19 +25,28 @@ pub use command::{parse_command, quote_argument, CommandArgument, CommandSpec, P
 pub use engine::{DiscoveryEngine, DiscoveryOptions};
 pub use error::ProviderError;
 pub use heuristics::InstallerHeuristics;
+pub use junk::{
+    CleanupEngine, CleanupOptions, CleanupReport, CleanupResult, CleanupStatus, JunkCandidate,
+    JunkFailure, JunkKind, JunkReport, JunkScanner,
+};
 pub use model::{
     AppEntry, AppSource, Architecture, CertificateStatus, DiscoveryReport, InstallerType,
     ProviderFailure, QuietSupport,
 };
 pub use paths::SystemPaths;
 pub use ports::{
-    AppProvider, AppxPackageInfo, AppxPackageSource, DirEntryInfo, ElevationError,
-    ElevationService, FileSystem, MsiProduct, MsiProductSource, RealFileSystem, RegistryData,
-    RegistryError, RegistryHive, RegistryKey, RegistryReader, RegistryValue, RegistryValueKind,
-    RegistryView, RestorePointError, RestorePointService, SignatureVerifier,
+    AppProvider, AppxPackageInfo, AppxPackageSource, DeleteMode, DirEntryInfo, ElevationError,
+    ElevationService, FileRemover, FileSystem, FileWriter, MsiProduct, MsiProductSource,
+    RealFileSystem, RealFileWriter, RegistryData, RegistryError, RegistryHive, RegistryKey,
+    RegistryReader, RegistryValue, RegistryValueKind, RegistryView, RegistryWriter, RemoveError,
+    RemoveOutcome, RestorePointError, RestorePointService, ShortcutError, ShortcutResolver,
+    SignatureVerifier,
 };
 pub use runner::{
     AppxRemover, LockingProcess, ProcessControl, ProcessLauncher, ProcessOutcome, QueueControl,
     QueueEvent, QueueEvents, QueueItemStatus, QueueResult, QueueSummary, RunnerDeps, RunnerError,
     RunningProcess, Sleeper, SystemSleeper, UninstallOptions, UninstallQueue,
+};
+pub use safety::{
+    CandidateRef, ConfidenceLevel, PathRole, RegistryRole, SafetyAssessment, SafetyEngine,
 };

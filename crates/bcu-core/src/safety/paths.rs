@@ -1,0 +1,307 @@
+//! Path denylist and junction guards.
+
+use std::path::{Path, PathBuf};
+
+use crate::paths::SystemPaths;
+use crate::ports::FileSystem;
+use crate::safety::PathRole;
+use crate::util::{normalize_path_key, path_is_within};
+
+const SHARED_RUNTIME_SEGMENTS: &[&str] = &[
+    ".net",
+    "dotnet",
+    "microsoft.net",
+    "reference assemblies",
+    "webview2",
+    "edgewebview",
+    "visual c++ redistributable",
+    "vc_redist",
+    "vcredist",
+    "microsoft visual c++",
+];
+
+const USER_DATA_FOLDERS: &[&str] = &[
+    "desktop",
+    "documents",
+    "downloads",
+    "pictures",
+    "videos",
+    "music",
+];
+
+/// Reason a candidate path must never be touched, or `None` when allowed.
+pub fn protected_path_reason(
+    candidate: &Path,
+    paths: &SystemPaths,
+    role: &PathRole,
+) -> Option<String> {
+    if matches!(role, PathRole::Shortcut { .. }) {
+        return shortcut_reason(candidate, paths);
+    }
+
+    let key = normalize_path_key(candidate);
+    if is_drive_root(&key) {
+        return Some("candidate is a drive root".into());
+    }
+
+    let critical_roots = critical_roots(paths);
+    for root in &critical_roots {
+        let root_key = normalize_path_key(root);
+        if key == root_key || (root_key.starts_with(&format!("{key}\\")) && !key.is_empty()) {
+            return Some(format!(
+                "candidate is a protected Windows or user root: {}",
+                root.display()
+            ));
+        }
+    }
+
+    if let Some(windows) = &paths.windows_dir {
+        if path_is_within(&key, &normalize_path_key(windows)) {
+            return Some("candidate is inside the Windows directory".into());
+        }
+    }
+    for shared in [
+        paths.common_program_files.as_ref(),
+        paths.common_program_files_x86.as_ref(),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        if path_is_within(&key, &normalize_path_key(shared)) {
+            return Some("candidate is inside shared Common Files".into());
+        }
+    }
+    if let Some(reason) = user_data_reason(&key, paths) {
+        return Some(reason);
+    }
+    if let Some(segment) = shared_runtime_segment(&key) {
+        return Some(format!(
+            "candidate is a shared runtime directory: {segment}"
+        ));
+    }
+    None
+}
+
+fn shortcut_reason(candidate: &Path, paths: &SystemPaths) -> Option<String> {
+    let is_lnk = candidate
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .is_some_and(|extension| extension.eq_ignore_ascii_case("lnk"));
+    if !is_lnk {
+        return Some("shortcut candidate is not a .lnk file".into());
+    }
+    let key = normalize_path_key(candidate);
+    let roots = [
+        paths.start_menu_user.as_ref(),
+        paths.start_menu_common.as_ref(),
+        paths.desktop_user.as_ref(),
+        paths.desktop_public.as_ref(),
+    ]
+    .into_iter()
+    .flatten()
+    .map(|root| normalize_path_key(root));
+    for root in roots {
+        let parent = candidate.parent().map(normalize_path_key);
+        if parent.as_deref() == Some(root.as_str()) {
+            return None;
+        }
+        if key.starts_with(&format!("{root}\\")) {
+            return None;
+        }
+    }
+    Some("shortcut is outside the known Start Menu and Desktop roots".into())
+}
+
+fn critical_roots(paths: &SystemPaths) -> Vec<PathBuf> {
+    let mut roots: Vec<PathBuf> = [
+        paths.program_files.clone(),
+        paths.program_files_x86.clone(),
+        paths.common_program_files.clone(),
+        paths.common_program_files_x86.clone(),
+        paths.program_data.clone(),
+        paths.local_appdata.clone(),
+        paths.appdata.clone(),
+        paths.user_profile.clone(),
+        paths.public_root.clone(),
+        paths.start_menu_user.clone(),
+        paths.start_menu_common.clone(),
+        paths.desktop_user.clone(),
+        paths.desktop_public.clone(),
+        paths.windows_dir.clone(),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+
+    let Some(windows) = &paths.windows_dir else {
+        return roots;
+    };
+    for relative in [
+        "System32",
+        "SysWOW64",
+        "WinSxS",
+        "Boot",
+        "Recovery",
+        "System32\\config",
+    ] {
+        roots.push(windows.join(relative));
+    }
+    if let Some(profile) = &paths.user_profile {
+        for folder in USER_DATA_FOLDERS {
+            roots.push(profile.join(folder));
+        }
+    }
+    if let Some(users) = paths.public_root.as_ref().and_then(|root| root.parent()) {
+        roots.push(users.to_path_buf());
+    }
+    roots
+}
+
+fn user_data_reason(key: &str, paths: &SystemPaths) -> Option<String> {
+    let Some(profile) = &paths.user_profile else {
+        return None;
+    };
+    let profile = normalize_path_key(profile);
+    for folder in USER_DATA_FOLDERS {
+        let root = format!("{profile}\\{folder}");
+        if path_is_within(key, &root) {
+            return Some(format!("candidate is inside protected user data: {folder}"));
+        }
+    }
+    None
+}
+
+fn shared_runtime_segment(key: &str) -> Option<String> {
+    let is_shared = key
+        .split('\\')
+        .any(|segment| SHARED_RUNTIME_SEGMENTS.contains(&segment));
+    if is_shared {
+        return key
+            .split('\\')
+            .find(|segment| SHARED_RUNTIME_SEGMENTS.contains(segment))
+            .map(str::to_string);
+    }
+    None
+}
+
+fn is_drive_root(key: &str) -> bool {
+    let bytes = key.as_bytes();
+    (bytes.len() == 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':')
+        || (bytes.len() == 3
+            && bytes[0].is_ascii_alphabetic()
+            && bytes[1] == b':'
+            && bytes[2] == b'\\')
+        || key == "\\"
+}
+
+/// Walk a candidate tree without following reparse points.
+pub fn contains_reparse_point(fs: &dyn FileSystem, path: &Path) -> bool {
+    if fs.is_reparse_point(path) {
+        return true;
+    }
+    if !fs.is_dir(path) {
+        return false;
+    }
+    walk_for_reparse(fs, path, 0)
+}
+
+fn walk_for_reparse(fs: &dyn FileSystem, path: &Path, depth: usize) -> bool {
+    if depth >= 8 {
+        return false;
+    }
+    let Ok(entries) = fs.read_dir(path) else {
+        return false;
+    };
+    if entries.len() > 10_000 {
+        return true;
+    }
+    for entry in entries {
+        if fs.is_reparse_point(&entry.path) {
+            return true;
+        }
+        if entry.is_dir && walk_for_reparse(fs, &entry.path, depth + 1) {
+            return true;
+        }
+    }
+    false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::{AppEntry, AppSource};
+    use crate::safety::SafetyEngine;
+    use crate::test_support::InMemoryFileSystem;
+
+    #[test]
+    fn blocks_system_roots_and_allows_app_subfolder() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let paths = SystemPaths::for_test(temp.path());
+        let fs = InMemoryFileSystem::new();
+        let remaining = [];
+        let safety = SafetyEngine::new(&fs, &paths, &remaining);
+        let app = AppEntry::new("a", "Demo", AppSource::Registry);
+
+        let root = paths.program_files.clone().unwrap();
+        assert!(
+            safety
+                .assess_path(&app, &root, &PathRole::Other)
+                .hard_blocked
+        );
+        assert!(
+            safety
+                .assess_path(&app, Path::new(r"C:\"), &PathRole::Other)
+                .hard_blocked
+        );
+        let app_path = root.join("Demo");
+        assert!(
+            !safety
+                .assess_path(&app, &app_path, &PathRole::InstallDirectory)
+                .hard_blocked
+        );
+    }
+
+    #[test]
+    fn protects_shared_runtimes_up_through_the_leaf() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let paths = SystemPaths::for_test(temp.path());
+        let fs = InMemoryFileSystem::new();
+        let remaining = [];
+        let safety = SafetyEngine::new(&fs, &paths, &remaining);
+        let app = AppEntry::new("a", "Demo", AppSource::Registry);
+        let program_files = paths.program_files.clone().unwrap();
+
+        for relative in [
+            r"dotnet\shared",
+            r"Microsoft.NET\Framework64",
+            r"Visual C++ Redistributable\14.0",
+            r"Microsoft\EdgeWebView\Application",
+            r"Shared\WebView2",
+        ] {
+            let path = program_files.join(relative);
+            assert!(
+                safety
+                    .assess_path(&app, &path, &PathRole::Other)
+                    .hard_blocked,
+                "{} should be blocked",
+                path.display()
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_reparse_trees() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let paths = SystemPaths::for_test(temp.path());
+        let install = paths.program_files.as_ref().unwrap().join("Demo");
+        let fs = InMemoryFileSystem::new()
+            .with_file(install.join("app.exe"), b"exe")
+            .with_reparse_point(install.join("link"));
+        let mut app = AppEntry::new("a", "Demo", AppSource::Registry);
+        app.install_location = Some(install.clone());
+        let remaining = [];
+        let safety = SafetyEngine::new(&fs, &paths, &remaining);
+        let report = safety.assess_path(&app, &install, &PathRole::InstallDirectory);
+        assert!(report.hard_blocked);
+    }
+}
