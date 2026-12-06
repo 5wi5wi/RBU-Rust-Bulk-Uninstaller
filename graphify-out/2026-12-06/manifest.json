@@ -546,9 +546,9 @@
     "semantic_hash": ""
   },
   "crates/bcu-gui/src/app.rs": {
-    "mtime": 1796587805.5790431,
-    "seen": 1796588027.5088015,
-    "ast_hash": "009d2a35d776e1a8e5800101cb8ed187",
+    "mtime": 1796588144.1669314,
+    "seen": 1796588174.2111619,
+    "ast_hash": "834bf6ae6635054dea9ac8103f5e1d8a",
     "semantic_hash": ""
   },
   "crates/bcu-gui/src/lib.rs": {
@@ -669,6 +669,72 @@
     "mtime": 1796587731.1654599,
     "seen": 1796588027.5088437,
     "ast_hash": "e73135c4b3abffda9c015b204a6ec58d",
+    "semantic_hash": ""
+  },
+  "skills-lock.json": {
+    "mtime": 1796588704.9242077,
+    "seen": 1796588797.7103028,
+    "ast_hash": "139826b7909b0c71e3bad06fccacd585",
+    "semantic_hash": ""
+  },
+  ".agents/skills/cargo-release/SKILL.md": {
+    "mtime": 1796588699.6784,
+    "seen": 1796588797.7103066,
+    "ast_hash": "dab9ca9a3ff15ed9d12c3d0552b4c3a6",
+    "semantic_hash": ""
+  },
+  ".agents/skills/desktop-applications/SKILL.md": {
+    "mtime": 1796588699.6685307,
+    "seen": 1796588797.710308,
+    "ast_hash": "18fbc5260d5122b96929d1854ce7710b",
+    "semantic_hash": ""
+  },
+  ".agents/skills/desktop-applications/references/architecture-patterns.md": {
+    "mtime": 1796588699.6695602,
+    "seen": 1796588797.7103093,
+    "ast_hash": "b6f26a71fa6e669b302db422ad53f6ec",
+    "semantic_hash": ""
+  },
+  ".agents/skills/desktop-applications/references/native-gui-frameworks.md": {
+    "mtime": 1796588699.670068,
+    "seen": 1796588797.7103105,
+    "ast_hash": "ffc34120ec96d242014f1839362bba4d",
+    "semantic_hash": ""
+  },
+  ".agents/skills/desktop-applications/references/platform-integration.md": {
+    "mtime": 1796588699.6710737,
+    "seen": 1796588797.7103117,
+    "ast_hash": "3053e8da03bcd4ad8a4a2a0c350ead78",
+    "semantic_hash": ""
+  },
+  ".agents/skills/desktop-applications/references/state-management.md": {
+    "mtime": 1796588699.6710737,
+    "seen": 1796588797.7103128,
+    "ast_hash": "898c08a6fff89bc7a77da4598992fd77",
+    "semantic_hash": ""
+  },
+  ".agents/skills/desktop-applications/references/tauri-framework.md": {
+    "mtime": 1796588699.6721077,
+    "seen": 1796588797.710314,
+    "ast_hash": "586902b39560b853a914f67ee644807d",
+    "semantic_hash": ""
+  },
+  ".agents/skills/desktop-applications/references/testing-deployment.md": {
+    "mtime": 1796588699.6726131,
+    "seen": 1796588797.7103152,
+    "ast_hash": "f440b0187161bfe9f0d8542aaf3cdc84",
+    "semantic_hash": ""
+  },
+  ".agents/skills/rust-desktop-gui/SKILL.md": {
+    "mtime": 1796588516.7035716,
+    "seen": 1796588797.7103162,
+    "ast_hash": "e4b94aa867d26a1e78d296e83eedf1d9",
+    "semantic_hash": ""
+  },
+  ".agents/skills/rust-quality-gate/SKILL.md": {
+    "mtime": 1796588699.6800003,
+    "seen": 1796588797.7103176,
+    "ast_hash": "4be014aa0b366e61c2dd8d91a8f33eb0",
     "semantic_hash": ""
   }
 }

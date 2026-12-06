@@ -1,7 +1,9 @@
 use std::sync::mpsc::Sender;
 
 use bcu_core::{AppEntry, AppSource};
-use egui::{Align, Align2, Color32, FontId, Layout, RichText, Sense, Ui, Vec2};
+use egui::{
+    Align, Align2, Color32, FontId, Layout, RichText, Sense, Ui, Vec2, WidgetInfo, WidgetType,
+};
 use egui_extras::{Column, TableBuilder};
 
 use crate::state::sort::{source_label, SortKey};
@@ -10,7 +12,7 @@ use crate::state::view_model::{
     AppListModel,
 };
 use crate::theme;
-use crate::ui::{badge, certificate_color, quiet_color};
+use crate::ui::{badge, certificate_tone, quiet_tone};
 use crate::worker::icons::{IconCache, IconRequest};
 
 pub enum RowAction {
@@ -38,21 +40,21 @@ pub fn show(
         .sense(Sense::click())
         .cell_layout(Layout::left_to_right(Align::Center))
         .column(Column::exact(28.0))
-        .column(Column::exact(30.0))
+        .column(Column::exact(28.0))
         .column(Column::initial(250.0).at_least(140.0).clip(true))
-        .column(Column::initial(160.0).at_least(90.0).clip(true))
-        .column(Column::initial(90.0).at_least(60.0).clip(true))
-        .column(Column::initial(90.0).at_least(65.0).clip(true))
-        .column(Column::initial(100.0).at_least(80.0).clip(true))
+        .column(Column::initial(150.0).at_least(90.0).clip(true))
+        .column(Column::initial(80.0).at_least(60.0).clip(true))
+        .column(Column::initial(80.0).at_least(65.0).clip(true))
+        .column(Column::initial(90.0).at_least(80.0).clip(true))
+        .column(Column::initial(80.0).at_least(70.0).clip(true))
+        .column(Column::initial(100.0).at_least(90.0).clip(true))
         .column(Column::initial(90.0).at_least(70.0).clip(true))
-        .column(Column::initial(120.0).at_least(90.0).clip(true))
-        .column(Column::initial(95.0).at_least(70.0).clip(true))
         .column(Column::remainder().at_least(120.0).clip(true));
 
     let sorted = model.sort.key;
     let ascending = model.sort.ascending;
     table
-        .header(24.0, |mut header| {
+        .header(26.0, |mut header| {
             header.col(|_| {});
             header.col(|_| {});
             sortable_header(
@@ -61,6 +63,7 @@ pub fn show(
                 SortKey::Name,
                 sorted,
                 ascending,
+                false,
                 actions,
             );
             sortable_header(
@@ -69,6 +72,7 @@ pub fn show(
                 SortKey::Publisher,
                 sorted,
                 ascending,
+                false,
                 actions,
             );
             sortable_header(
@@ -77,6 +81,7 @@ pub fn show(
                 SortKey::Version,
                 sorted,
                 ascending,
+                false,
                 actions,
             );
             sortable_header(
@@ -85,6 +90,7 @@ pub fn show(
                 SortKey::Size,
                 sorted,
                 ascending,
+                true,
                 actions,
             );
             sortable_header(
@@ -93,6 +99,7 @@ pub fn show(
                 SortKey::InstallDate,
                 sorted,
                 ascending,
+                false,
                 actions,
             );
             sortable_header(
@@ -101,6 +108,7 @@ pub fn show(
                 SortKey::Source,
                 sorted,
                 ascending,
+                false,
                 actions,
             );
             sortable_header(
@@ -109,6 +117,7 @@ pub fn show(
                 SortKey::Certificate,
                 sorted,
                 ascending,
+                false,
                 actions,
             );
             sortable_header(
@@ -117,6 +126,7 @@ pub fn show(
                 SortKey::Quiet,
                 sorted,
                 ascending,
+                false,
                 actions,
             );
             sortable_header(
@@ -125,18 +135,28 @@ pub fn show(
                 SortKey::Note,
                 sorted,
                 ascending,
+                false,
                 actions,
             );
         })
         .body(|body| {
-            body.rows(27.0, model.filtered_indices.len(), |mut row| {
+            body.rows(26.0, model.filtered_indices.len(), |mut row| {
                 let index = model.filtered_indices[row.index()];
                 let app = &model.apps[index];
                 let app_id = app.id.clone();
 
                 row.col(|ui| {
                     let mut selected = model.selected.contains(&app_id);
-                    if ui.checkbox(&mut selected, "").changed() {
+                    let response = ui.checkbox(&mut selected, "");
+                    response.widget_info(|| {
+                        WidgetInfo::selected(
+                            WidgetType::Checkbox,
+                            true,
+                            selected,
+                            "Select application",
+                        )
+                    });
+                    if response.changed() {
                         actions.push(RowAction::ToggleSelection(app_id.clone()));
                     }
                 });
@@ -147,41 +167,61 @@ pub fn show(
                     name_cell(ui, app, model);
                 });
                 row.col(|ui| {
-                    ui.add(egui::Label::new(app.publisher.as_deref().unwrap_or("—")).truncate());
+                    let publisher = app.publisher.as_deref().unwrap_or("—");
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(publisher).size(12.0).color(theme::muted(ui)),
+                        )
+                        .truncate(),
+                    )
+                    .on_hover_text(publisher);
                 });
                 row.col(|ui| {
-                    ui.label(app.version.as_deref().unwrap_or("—"));
+                    ui.label(mono(
+                        ui,
+                        app.version.as_deref().unwrap_or("—"),
+                        theme::muted(ui),
+                    ));
                 });
                 row.col(|ui| {
-                    ui.label(format_size(app.estimated_size_bytes));
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.label(mono(
+                            ui,
+                            &format_size(app.estimated_size_bytes),
+                            theme::tokens(ui).text,
+                        ))
+                        .on_hover_text("Estimated installed size");
+                    });
                 });
                 row.col(|ui| {
-                    ui.label(format_date(app.install_date));
+                    ui.label(mono(ui, &format_date(app.install_date), theme::muted(ui)));
                 });
                 row.col(|ui| {
-                    ui.label(source_label(app.source));
+                    ui.label(
+                        RichText::new(source_label(app.source))
+                            .size(11.5)
+                            .color(theme::muted(ui)),
+                    );
                 });
                 row.col(|ui| {
-                    let color = certificate_color(ui, app.certificate_status);
                     badge(
                         ui,
                         certificate_label(app.certificate_status),
-                        color,
+                        certificate_tone(app.certificate_status),
                         "Authenticode status of the uninstaller",
                     );
                 });
                 row.col(|ui| {
-                    let color = quiet_color(ui, app.quiet_support);
                     badge(
                         ui,
                         quiet_label(app.quiet_support),
-                        color,
+                        quiet_tone(app.quiet_support),
                         "Whether a silent uninstall command is known",
                     );
                 });
                 row.col(|ui| {
                     if let Some(note) = model.note_for(app) {
-                        ui.add(egui::Label::new(note).truncate())
+                        ui.add(egui::Label::new(RichText::new(note).size(12.0)).truncate())
                             .on_hover_text(note);
                     } else {
                         ui.label(RichText::new("—").color(theme::muted(ui)));
@@ -247,18 +287,45 @@ fn sortable_header(
     key: SortKey,
     current: SortKey,
     ascending: bool,
+    right_aligned: bool,
     actions: &mut Vec<RowAction>,
 ) {
     header.col(|ui| {
+        let tokens = theme::tokens(ui);
+        let sort_label = text.to_owned();
         let label = if current == key {
             format!("{text} {}", if ascending { "↑" } else { "↓" })
         } else {
             text.to_owned()
         };
-        if ui.selectable_label(false, label).clicked() {
+        let color = if current == key {
+            tokens.text
+        } else {
+            tokens.text_muted
+        };
+        let text = RichText::new(label)
+            .font(FontId::new(11.0, theme::semibold_family()))
+            .color(color);
+        let button = egui::Button::new(text).frame(false);
+        let response = if right_aligned {
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| ui.add(button))
+                .inner
+        } else {
+            ui.add(button)
+        };
+        if response
+            .on_hover_text(format!("Sort by {sort_label}"))
+            .clicked()
+        {
             actions.push(RowAction::Sort(key));
         }
     });
+}
+
+fn mono(_ui: &Ui, text: &str, color: Color32) -> RichText {
+    RichText::new(text)
+        .font(FontId::monospace(11.5))
+        .color(color)
 }
 
 fn icon_cell(
@@ -268,9 +335,9 @@ fn icon_cell(
     icon_requests: &Sender<IconRequest>,
 ) {
     if let Some(texture) = icons.texture(&app.id) {
-        ui.add(egui::Image::new(texture).fit_to_exact_size(Vec2::splat(20.0)));
+        ui.add(egui::Image::new(texture).fit_to_exact_size(Vec2::splat(18.0)));
     } else {
-        let (rect, _) = ui.allocate_exact_size(Vec2::splat(20.0), Sense::hover());
+        let (rect, _) = ui.allocate_exact_size(Vec2::splat(18.0), Sense::hover());
         let hue = app.display_name.bytes().fold(0u32, |acc, byte| {
             acc.wrapping_mul(31).wrapping_add(u32::from(byte))
         });
@@ -279,7 +346,7 @@ fn icon_cell(
             80 + ((hue / 7) % 70) as u8,
             95 + ((hue / 13) % 60) as u8,
         );
-        ui.painter().rect_filled(rect, 4.0, color);
+        ui.painter().rect_filled(rect, 3.0, color);
         let initial = app
             .display_name
             .chars()
@@ -290,7 +357,7 @@ fn icon_cell(
             rect.center(),
             Align2::CENTER_CENTER,
             initial,
-            FontId::proportional(11.0),
+            FontId::proportional(10.5),
             Color32::WHITE,
         );
         icons.request(app, icon_requests);

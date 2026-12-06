@@ -48,6 +48,7 @@ pub struct BcuApp {
 
 impl BcuApp {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
+        theme::install_fonts(&cc.egui_ctx);
         let (command_tx, event_rx) = worker::spawn(cc.egui_ctx.clone());
         let icon_service = IconService::spawn(cc.egui_ctx.clone());
         Self {
@@ -181,7 +182,11 @@ impl BcuApp {
     }
 
     fn handle_shortcuts(&mut self, ctx: &egui::Context) {
-        if self.wizard.open || self.note_editor.is_some() || self.startup.delete_target.is_some() {
+        if self.wizard.open
+            || self.wizard.consent.is_some()
+            || self.note_editor.is_some()
+            || self.startup.delete_target.is_some()
+        {
             return;
         }
 
@@ -208,88 +213,179 @@ impl BcuApp {
     }
 
     fn top_bar(&mut self, root: &mut egui::Ui) {
-        egui::Panel::top("top-bar").show(root, |ui| {
-            ui.horizontal(|ui| {
-                ui.heading("Bulk Crap Uninstaller");
-                ui.separator();
+        let tokens = *theme::tokens(root);
+        let frame = egui::Frame::new()
+            .fill(tokens.surface)
+            .inner_margin(egui::Margin::symmetric(12, 8))
+            .stroke(egui::Stroke::new(1.0, tokens.border));
+        egui::Panel::top("top-bar")
+            .frame(frame)
+            .show_separator_line(false)
+            .show(root, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(theme::semibold("Bulk Crap Uninstaller", 14.0));
+                    ui.add_space(10.0);
 
-                let apps = ui.selectable_label(self.tab == Tab::Applications, "Applications");
-                if apps.clicked() && !self.wizard.open {
-                    self.change_tab(Tab::Applications);
-                }
-                let startup = ui.selectable_label(self.tab == Tab::Startup, "Startup");
-                if startup.clicked() && !self.wizard.open {
-                    self.change_tab(Tab::Startup);
-                }
-
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let before_theme = self.theme;
-                    ui.selectable_value(&mut self.theme, ThemeSetting::Dark, "Dark");
-                    ui.selectable_value(&mut self.theme, ThemeSetting::Light, "Light");
-                    ui.selectable_value(&mut self.theme, ThemeSetting::System, "System");
-                    if before_theme != self.theme {
-                        self.settings_dirty = true;
+                    let apps = ui::chip(
+                        ui,
+                        self.tab == Tab::Applications,
+                        "Applications",
+                        "Manage installed applications",
+                    );
+                    if apps.clicked() && !self.wizard.open {
+                        self.change_tab(Tab::Applications);
+                    }
+                    let startup = ui::chip(
+                        ui,
+                        self.tab == Tab::Startup,
+                        "Startup",
+                        "Manage startup entries",
+                    );
+                    if startup.clicked() && !self.wizard.open {
+                        self.change_tab(Tab::Startup);
                     }
 
-                    if ui
-                        .add_enabled(
-                            !self.scanning && !self.wizard.open && self.tab == Tab::Applications,
-                            egui::Button::new("Rescan (F5)"),
-                        )
-                        .clicked()
-                    {
-                        self.scanning = true;
-                        let _ = self.command_tx.send(GuiCommand::Rescan);
-                    }
-                    if ui
-                        .add_enabled(
-                            !self.wizard.open
-                                && self.tab == Tab::Applications
-                                && !self.model.selected.is_empty(),
-                            egui::Button::new(format!(
-                                "Uninstall selected ({})",
-                                self.model.selected.len()
-                            )),
-                        )
-                        .clicked()
-                    {
-                        self.open_uninstall(None);
-                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let can_uninstall = !self.wizard.open
+                            && self.tab == Tab::Applications
+                            && !self.model.selected.is_empty();
+                        let uninstall = ui::primary_button(
+                            ui,
+                            format!("Uninstall selected ({})", self.model.selected.len()),
+                        );
+                        if ui.add_enabled(can_uninstall, uninstall).clicked() {
+                            self.open_uninstall(None);
+                        }
+
+                        let can_rescan =
+                            !self.scanning && !self.wizard.open && self.tab == Tab::Applications;
+                        let rescan = ui::secondary_button(ui, "Rescan (F5)");
+                        if ui
+                            .add_enabled(can_rescan, rescan)
+                            .on_hover_text("Rescan installed applications")
+                            .clicked()
+                        {
+                            self.scanning = true;
+                            let _ = self.command_tx.send(GuiCommand::Rescan);
+                        }
+
+                        ui.add_space(4.0);
+                        let before_theme = self.theme;
+                        let theme_text = match self.theme {
+                            ThemeSetting::System => "System",
+                            ThemeSetting::Light => "Light",
+                            ThemeSetting::Dark => "Dark",
+                        };
+                        egui::ComboBox::from_id_salt("theme-select")
+                            .selected_text(theme_text)
+                            .width(82.0)
+                            .show_ui(ui, |ui| {
+                                ui.selectable_value(
+                                    &mut self.theme,
+                                    ThemeSetting::System,
+                                    "System",
+                                );
+                                ui.selectable_value(&mut self.theme, ThemeSetting::Light, "Light");
+                                ui.selectable_value(&mut self.theme, ThemeSetting::Dark, "Dark");
+                            })
+                            .response
+                            .on_hover_text("Theme");
+                        if before_theme != self.theme {
+                            self.settings_dirty = true;
+                        }
+                    });
                 });
             });
-        });
     }
 
     fn bottom_bar(&mut self, root: &mut egui::Ui) {
-        egui::Panel::bottom("status-bar").show(root, |ui| {
-            ui.horizontal(|ui| {
-                ui.label(format!(
-                    "{} shown / {} total",
-                    self.model.visible_count(),
-                    self.model.apps.len()
-                ));
-                ui.separator();
-                ui.label(format!(
-                    "{} selected · {}",
-                    self.model.selected_count(),
-                    format_size(Some(self.model.selected_size_bytes()))
-                ));
-                if self.scanning {
-                    ui.separator();
-                    ui.label("Scanning installed apps…");
-                }
-                if let Some(status) = &self.status {
-                    if status.at.elapsed() < Duration::from_secs(10) {
-                        ui.separator();
-                        if status.error {
-                            ui.colored_label(theme::danger(ui), &status.text);
-                        } else {
-                            ui.colored_label(theme::success(ui), &status.text);
-                        }
+        let tokens = *theme::tokens(root);
+        let frame = egui::Frame::new()
+            .fill(tokens.sunken)
+            .inner_margin(egui::Margin::symmetric(12, 4))
+            .stroke(egui::Stroke::new(1.0, tokens.border));
+        egui::Panel::bottom("status-bar")
+            .frame(frame)
+            .show_separator_line(false)
+            .show(root, |ui| {
+                ui.set_min_height(18.0);
+                ui.horizontal(|ui| {
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "{} shown / {} total",
+                            self.model.visible_count(),
+                            self.model.apps.len()
+                        ))
+                        .size(11.0)
+                        .color(tokens.text_muted),
+                    );
+                    let selected = self.model.selected_count();
+                    if selected > 0 {
+                        ui.label(egui::RichText::new("·").size(11.0).color(tokens.text_faint));
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "{} selected · {}",
+                                selected,
+                                format_size(Some(self.model.selected_size_bytes()))
+                            ))
+                            .size(11.0)
+                            .color(tokens.text_muted),
+                        );
                     }
-                }
+                    if self.scanning {
+                        ui.add(egui::Spinner::new().size(12.0));
+                        ui.label(
+                            egui::RichText::new("Scanning installed apps…")
+                                .size(11.0)
+                                .color(tokens.accent_text),
+                        );
+                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if let Some(status) = &self.status {
+                            if status.at.elapsed() < Duration::from_secs(10) {
+                                let color = if status.error {
+                                    tokens.danger
+                                } else {
+                                    tokens.success
+                                };
+                                ui.label(egui::RichText::new("●").size(8.0).color(color));
+                                let label = egui::Label::new(
+                                    egui::RichText::new(&status.text).size(11.0).color(color),
+                                )
+                                .truncate();
+                                ui.add(label).on_hover_text(&status.text);
+                            }
+                        }
+                    });
+                });
             });
-        });
+    }
+
+    fn empty_state(ui: &mut egui::Ui, title: &str, body: &str, action: &str) -> bool {
+        let tokens = *theme::tokens(ui);
+        let mut clicked = false;
+        egui::Frame::new()
+            .fill(tokens.surface)
+            .stroke(egui::Stroke::new(1.0, tokens.border))
+            .corner_radius(6)
+            .inner_margin(egui::Margin::symmetric(16, 12))
+            .show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                ui.set_min_height(140.0);
+                ui.vertical_centered(|ui| {
+                    ui.add_space(24.0);
+                    ui.label(theme::semibold(title, 14.0));
+                    ui.add_space(2.0);
+                    ui.label(
+                        egui::RichText::new(body)
+                            .size(12.0)
+                            .color(tokens.text_muted),
+                    );
+                    ui.add_space(12.0);
+                    clicked = ui.add(ui::secondary_button(ui, action)).clicked();
+                });
+            });
+        clicked
     }
 
     fn central(&mut self, ui: &mut egui::Ui) {
@@ -300,16 +396,38 @@ impl BcuApp {
 
         match self.tab {
             Tab::Applications => {
-                let filters_changed =
-                    ui::toolbar::show(ui, &mut self.model, self.search_id, &mut self.focus_search);
+                let tokens = *theme::tokens(ui);
+                let mut filters_changed = false;
+                egui::Frame::new()
+                    .fill(tokens.surface)
+                    .stroke(egui::Stroke::new(1.0, tokens.border))
+                    .corner_radius(6)
+                    .inner_margin(egui::Margin::symmetric(10, 8))
+                    .show(ui, |ui| {
+                        ui.set_min_width(ui.available_width());
+                        ui.set_min_height(36.0);
+                        filters_changed = ui::toolbar::show(
+                            ui,
+                            &mut self.model,
+                            self.search_id,
+                            &mut self.focus_search,
+                        );
+                    });
                 if filters_changed {
                     self.settings_dirty = true;
                 }
+                ui.add_space(8.0);
                 self.show_warnings(ui);
+
                 if !self.engine_ready && self.model.apps.is_empty() {
-                    ui.horizontal(|ui| {
+                    ui.add_space(20.0);
+                    ui.vertical_centered(|ui| {
                         ui.spinner();
-                        ui.label("Starting engine…");
+                        ui.label(
+                            egui::RichText::new("Starting engine…")
+                                .size(12.0)
+                                .color(tokens.text_muted),
+                        );
                     });
                     return;
                 }
@@ -317,17 +435,40 @@ impl BcuApp {
                     ui.add(
                         egui::ProgressBar::new(0.0)
                             .animate(true)
+                            .desired_width(ui.available_width())
                             .text("Scanning installed apps…"),
                     );
-                    ui.add_space(2.0);
+                    ui.add_space(6.0);
                     if self.model.apps.is_empty() {
                         return;
                     }
                 }
                 if self.model.apps.is_empty() {
-                    ui.label("No applications discovered.");
+                    if Self::empty_state(
+                        ui,
+                        "No applications found",
+                        "The scan did not return any installed applications.",
+                        "Rescan",
+                    ) {
+                        self.scanning = true;
+                        let _ = self.command_tx.send(GuiCommand::Rescan);
+                    }
                     return;
                 }
+                if self.model.visible_count() == 0 {
+                    if Self::empty_state(
+                        ui,
+                        "No apps match these filters",
+                        "Adjust the filters or clear the search to see more apps.",
+                        "Reset filters",
+                    ) {
+                        self.model.filters = Default::default();
+                        self.model.set_search(String::new());
+                        self.settings_dirty = true;
+                    }
+                    return;
+                }
+
                 let mut actions = Vec::new();
                 ui::table::show(
                     ui,
@@ -355,13 +496,26 @@ impl BcuApp {
         if warnings.is_empty() {
             return;
         }
-        egui::CollapsingHeader::new(format!("Warnings ({})", warnings.len()))
-            .default_open(false)
+        let tokens = *theme::tokens(ui);
+        egui::Frame::new()
+            .fill(tokens.warning_soft)
+            .stroke(egui::Stroke::new(1.0, tokens.warning.gamma_multiply(0.45)))
+            .corner_radius(4)
+            .inner_margin(egui::Margin::symmetric(10, 5))
             .show(ui, |ui| {
-                for warning in warnings {
-                    ui.label(warning);
-                }
+                egui::CollapsingHeader::new(
+                    egui::RichText::new(format!("Warnings ({})", warnings.len()))
+                        .size(12.0)
+                        .color(tokens.warning),
+                )
+                .default_open(false)
+                .show(ui, |ui| {
+                    for warning in warnings {
+                        ui.label(egui::RichText::new(warning).size(12.0).color(tokens.text));
+                    }
+                });
             });
+        ui.add_space(8.0);
     }
 
     fn apply_actions(&mut self, ctx: &egui::Context, actions: Vec<RowAction>) {
@@ -384,6 +538,7 @@ impl BcuApp {
                             app_id: id,
                             app_name: app.display_name.clone(),
                             text: note,
+                            focus_pending: true,
                         });
                     }
                 }
@@ -494,7 +649,14 @@ impl eframe::App for BcuApp {
         self.handle_shortcuts(&ctx);
         self.top_bar(ui);
         self.bottom_bar(ui);
-        egui::CentralPanel::default().show(ui, |ui| self.central(ui));
+        let tokens = theme::tokens_for(ctx.style_of(ctx.theme()).visuals.dark_mode);
+        egui::CentralPanel::default()
+            .frame(
+                egui::Frame::new()
+                    .fill(tokens.canvas)
+                    .inner_margin(egui::Margin::symmetric(12, 10)),
+            )
+            .show(ui, |ui| self.central(ui));
 
         if let Some((app_id, note)) = ui::notes::show(&ctx, &mut self.note_editor) {
             self.model.set_note(&app_id, note);

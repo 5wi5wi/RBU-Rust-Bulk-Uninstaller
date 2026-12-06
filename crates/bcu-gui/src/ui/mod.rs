@@ -5,50 +5,181 @@ pub mod toolbar;
 pub mod wizard_ui;
 
 use bcu_core::{CleanupStatus, ConfidenceLevel, QueueItemStatus};
-use egui::{Color32, RichText, Ui};
+use egui::{Color32, CornerRadius, Frame, Margin, Response, RichText, Stroke, Ui};
 
 use crate::theme;
 
-pub fn badge(ui: &mut Ui, text: &str, color: Color32, tooltip: &str) {
-    let background = Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 34);
-    ui.label(
-        RichText::new(text)
-            .small()
-            .color(color)
-            .background_color(background),
-    )
-    .on_hover_text(tooltip);
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Tone {
+    Neutral,
+    Accent,
+    Success,
+    Warning,
+    Danger,
 }
 
-pub fn certificate_color(ui: &Ui, status: bcu_core::CertificateStatus) -> Color32 {
+pub fn tone_color(ui: &Ui, tone: Tone) -> Color32 {
+    let tokens = theme::tokens(ui);
+    match tone {
+        Tone::Neutral => tokens.text_muted,
+        Tone::Accent => tokens.accent_text,
+        Tone::Success => tokens.success,
+        Tone::Warning => tokens.warning,
+        Tone::Danger => tokens.danger,
+    }
+}
+
+pub fn tone_soft(ui: &Ui, tone: Tone) -> Color32 {
+    let tokens = theme::tokens(ui);
+    match tone {
+        Tone::Neutral => tokens.sunken,
+        Tone::Accent => tokens.accent_soft,
+        Tone::Success => tokens.success_soft,
+        Tone::Warning => tokens.warning_soft,
+        Tone::Danger => tokens.danger_soft,
+    }
+}
+
+pub fn badge(ui: &mut Ui, text: &str, tone: Tone, tooltip: &str) {
+    let color = tone_color(ui, tone);
+    let background = tone_soft(ui, tone);
+    let border = if tone == Tone::Neutral {
+        theme::tokens(ui).border
+    } else {
+        color.gamma_multiply(0.45)
+    };
+    Frame::new()
+        .fill(background)
+        .stroke(Stroke::new(1.0, border))
+        .corner_radius(CornerRadius::same(9))
+        .inner_margin(Margin::symmetric(6, 2))
+        .show(ui, |ui| {
+            ui.label(RichText::new(text).size(11.0).color(color));
+        })
+        .response
+        .on_hover_text(tooltip);
+}
+
+pub fn chip(ui: &mut Ui, selected: bool, text: &str, tooltip: &str) -> Response {
+    let tokens = theme::tokens(ui);
+    let (fill, stroke, color) = if selected {
+        (
+            tokens.accent_soft,
+            Stroke::new(1.0, tokens.accent_text),
+            tokens.accent_text,
+        )
+    } else {
+        (
+            Color32::TRANSPARENT,
+            Stroke::new(1.0, tokens.border),
+            tokens.text_muted,
+        )
+    };
+    ui.add(
+        egui::Button::new(RichText::new(text).size(12.0).color(color))
+            .fill(fill)
+            .stroke(stroke)
+            .corner_radius(CornerRadius::same(12))
+            .min_size(egui::vec2(0.0, 24.0))
+            .selected(selected),
+    )
+    .on_hover_text(tooltip)
+}
+
+pub fn primary_button(ui: &Ui, text: impl Into<String>) -> egui::Button<'static> {
+    let tokens = theme::tokens(ui);
+    egui::Button::new(RichText::new(text.into()).size(13.0).color(Color32::WHITE))
+        .fill(tokens.accent)
+        .stroke(Stroke::NONE)
+        .corner_radius(CornerRadius::same(4))
+        .min_size(egui::vec2(0.0, 26.0))
+}
+
+pub fn secondary_button(ui: &Ui, text: impl Into<String>) -> egui::Button<'static> {
+    let tokens = theme::tokens(ui);
+    egui::Button::new(RichText::new(text.into()).size(13.0).color(tokens.text))
+        .fill(tokens.surface)
+        .stroke(Stroke::new(1.0, tokens.border))
+        .corner_radius(CornerRadius::same(4))
+        .min_size(egui::vec2(0.0, 26.0))
+}
+
+pub fn ghost_button(ui: &Ui, text: impl Into<String>) -> egui::Button<'static> {
+    let tokens = theme::tokens(ui);
+    egui::Button::new(
+        RichText::new(text.into())
+            .size(13.0)
+            .color(tokens.text_muted),
+    )
+    .fill(Color32::TRANSPARENT)
+    .stroke(Stroke::NONE)
+    .corner_radius(CornerRadius::same(4))
+    .min_size(egui::vec2(0.0, 26.0))
+}
+
+pub fn danger_button(ui: &Ui, text: impl Into<String>) -> egui::Button<'static> {
+    let tokens = theme::tokens(ui);
+    egui::Button::new(RichText::new(text.into()).size(13.0).color(tokens.danger))
+        .fill(tokens.danger_soft)
+        .stroke(Stroke::new(1.0, tokens.danger.gamma_multiply(0.55)))
+        .corner_radius(CornerRadius::same(4))
+        .min_size(egui::vec2(0.0, 26.0))
+}
+
+pub fn card_frame(ui: &Ui) -> Frame {
+    let tokens = theme::tokens(ui);
+    Frame::new()
+        .fill(tokens.surface)
+        .stroke(Stroke::new(1.0, tokens.border))
+        .corner_radius(CornerRadius::same(6))
+        .inner_margin(Margin::same(12))
+}
+
+pub fn section_title(ui: &mut Ui, text: &str) {
+    ui.label(theme::semibold(text, 13.0));
+}
+
+pub fn notice(ui: &mut Ui, tone: Tone, text: &str) {
+    let color = tone_color(ui, tone);
+    Frame::new()
+        .fill(tone_soft(ui, tone))
+        .stroke(Stroke::new(1.0, color.gamma_multiply(0.4)))
+        .corner_radius(CornerRadius::same(4))
+        .inner_margin(Margin::symmetric(10, 7))
+        .show(ui, |ui| {
+            ui.label(RichText::new(text).size(12.0).color(color));
+        });
+}
+
+pub fn certificate_tone(status: bcu_core::CertificateStatus) -> Tone {
     use bcu_core::CertificateStatus;
     match status {
-        CertificateStatus::Valid => theme::success(ui),
-        CertificateStatus::Invalid => theme::danger(ui),
-        CertificateStatus::Unsigned => theme::warning(ui),
-        CertificateStatus::Unchecked => theme::muted(ui),
+        CertificateStatus::Valid => Tone::Success,
+        CertificateStatus::Invalid => Tone::Danger,
+        CertificateStatus::Unsigned => Tone::Warning,
+        CertificateStatus::Unchecked => Tone::Neutral,
     }
 }
 
-pub fn quiet_color(ui: &Ui, support: bcu_core::QuietSupport) -> Color32 {
+pub fn quiet_tone(support: bcu_core::QuietSupport) -> Tone {
     use bcu_core::QuietSupport;
     match support {
-        QuietSupport::Supported => theme::success(ui),
-        QuietSupport::Uncertain => theme::warning(ui),
-        QuietSupport::Unsupported => theme::danger(ui),
-        QuietSupport::Unknown => theme::muted(ui),
+        QuietSupport::Supported => Tone::Success,
+        QuietSupport::Uncertain => Tone::Warning,
+        QuietSupport::Unsupported => Tone::Danger,
+        QuietSupport::Unknown => Tone::Neutral,
     }
 }
 
-pub fn status_color(ui: &Ui, status: QueueItemStatus) -> Color32 {
+pub fn status_tone(status: QueueItemStatus) -> Tone {
     match status {
-        QueueItemStatus::Succeeded | QueueItemStatus::DryRun => theme::success(ui),
-        QueueItemStatus::RebootRequired => theme::warning(ui),
-        QueueItemStatus::Failed | QueueItemStatus::TimedOut => theme::danger(ui),
+        QueueItemStatus::Succeeded | QueueItemStatus::DryRun => Tone::Success,
+        QueueItemStatus::RebootRequired => Tone::Warning,
+        QueueItemStatus::Failed | QueueItemStatus::TimedOut => Tone::Danger,
         QueueItemStatus::Skipped | QueueItemStatus::Cancelled | QueueItemStatus::Pending => {
-            theme::muted(ui)
+            Tone::Neutral
         }
-        QueueItemStatus::Running => theme::accent(ui),
+        QueueItemStatus::Running => Tone::Accent,
     }
 }
 
@@ -66,12 +197,20 @@ pub fn status_label(status: QueueItemStatus) -> &'static str {
     }
 }
 
-pub fn confidence_color(ui: &Ui, confidence: ConfidenceLevel) -> Color32 {
+pub fn confidence_tone(confidence: ConfidenceLevel) -> Tone {
     match confidence {
-        ConfidenceLevel::VeryGood => theme::success(ui),
-        ConfidenceLevel::Good => theme::accent(ui),
-        ConfidenceLevel::Questionable => theme::warning(ui),
-        ConfidenceLevel::Bad => theme::danger(ui),
+        ConfidenceLevel::VeryGood => Tone::Success,
+        ConfidenceLevel::Good => Tone::Accent,
+        ConfidenceLevel::Questionable => Tone::Warning,
+        ConfidenceLevel::Bad => Tone::Danger,
+    }
+}
+
+pub fn cleanup_status_tone(status: CleanupStatus) -> Tone {
+    match status {
+        CleanupStatus::Cleaned | CleanupStatus::Recycled => Tone::Success,
+        CleanupStatus::Failed => Tone::Danger,
+        CleanupStatus::Skipped | CleanupStatus::DryRun => Tone::Neutral,
     }
 }
 
