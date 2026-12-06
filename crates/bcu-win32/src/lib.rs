@@ -12,6 +12,7 @@ mod com;
 pub mod elevation;
 pub mod error;
 pub mod job;
+pub mod known_folders;
 pub mod msi;
 pub mod process;
 pub mod recycle;
@@ -21,6 +22,7 @@ pub mod restart_manager;
 pub mod restore;
 pub mod shortcut;
 pub mod signature;
+pub mod startup;
 
 mod winrt;
 
@@ -28,6 +30,7 @@ pub use appx::Win32AppxPackages;
 pub use appx_remover::Win32AppxRemover;
 pub use elevation::Win32Elevation;
 pub use error::Win32Error;
+pub use known_folders::Win32KnownFolders;
 pub use msi::Win32MsiProducts;
 pub use process::Win32ProcessLauncher;
 pub use recycle::Win32FileRemover;
@@ -37,3 +40,4 @@ pub use restart_manager::Win32ProcessControl;
 pub use restore::Win32RestorePoint;
 pub use shortcut::Win32ShortcutResolver;
 pub use signature::Win32SignatureVerifier;
+pub use startup::Win32StartupStore;

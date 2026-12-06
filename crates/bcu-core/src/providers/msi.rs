@@ -41,6 +41,7 @@ fn product_to_entry(product: MsiProduct) -> Option<AppEntry> {
     app.quiet_uninstall_string = Some(format!("msiexec.exe /x {code} /qn /norestart"));
     app.installer_type = InstallerType::Msi;
     app.architecture = Architecture::Neutral;
+    app.is_system_component = product.is_system_component;
     Some(app)
 }
 
@@ -79,6 +80,7 @@ mod tests {
                 version: Some("1.2.3".into()),
                 install_location: Some(PathBuf::from(r"C:\Program Files\Demo")),
                 install_date: parse_install_date("2024-01-31"),
+                is_system_component: false,
             }
         }
     }

@@ -1,6 +1,9 @@
 use std::path::{Path, PathBuf};
 
-use crate::ports::{RegistryHive, RegistryKey, RegistryReader, RegistryView};
+use crate::ports::{
+    KnownFolder, KnownFolderError, KnownFolders, RegistryHive, RegistryKey, RegistryReader,
+    RegistryView,
+};
 
 /// Well-known filesystem roots used by discovery providers.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -16,8 +19,11 @@ pub struct SystemPaths {
     pub public_root: Option<PathBuf>,
     pub start_menu_user: Option<PathBuf>,
     pub start_menu_common: Option<PathBuf>,
+    pub startup_user: Option<PathBuf>,
+    pub startup_common: Option<PathBuf>,
     pub desktop_user: Option<PathBuf>,
     pub desktop_public: Option<PathBuf>,
+    pub documents: Option<PathBuf>,
     pub windows_dir: Option<PathBuf>,
     pub scoop_root: Option<PathBuf>,
     pub steam_root: Option<PathBuf>,
@@ -51,8 +57,13 @@ impl SystemPaths {
         let start_menu_common = program_data
             .as_ref()
             .map(|root| root.join(r"Microsoft\Windows\Start Menu\Programs"));
+        let startup_user = start_menu_user.as_ref().map(|root| root.join("Startup"));
+        let startup_common = start_menu_common.as_ref().map(|root| root.join("Startup"));
         let desktop_user = user_profile.as_ref().map(|profile| profile.join("Desktop"));
         let desktop_public = public_root.as_ref().map(|root| root.join("Desktop"));
+        let documents = user_profile
+            .as_ref()
+            .map(|profile| profile.join("Documents"));
 
         Self {
             program_files: env("ProgramFiles").or_else(|| Some(system_drive.join("Program Files"))),
@@ -75,8 +86,11 @@ impl SystemPaths {
             public_root,
             start_menu_user,
             start_menu_common,
+            startup_user,
+            startup_common,
             desktop_user,
             desktop_public,
+            documents,
             windows_dir: env("SystemRoot").or_else(|| Some(system_drive.join("Windows"))),
             scoop_root,
             steam_root: None,
@@ -88,6 +102,31 @@ impl SystemPaths {
         let mut paths = Self::detect();
         paths.steam_root = resolve_steam_root(registry);
         paths
+    }
+
+    /// Overlay shell-known folders so OneDrive redirections are protected.
+    pub fn apply_known_folders(
+        &mut self,
+        known: &dyn KnownFolders,
+    ) -> Vec<(KnownFolder, KnownFolderError)> {
+        let mut failures = Vec::new();
+        for folder in [
+            KnownFolder::Desktop,
+            KnownFolder::Documents,
+            KnownFolder::StartupUser,
+            KnownFolder::StartupCommon,
+        ] {
+            match known.path(folder) {
+                Ok(path) => match folder {
+                    KnownFolder::Desktop => self.desktop_user = Some(path),
+                    KnownFolder::Documents => self.documents = Some(path),
+                    KnownFolder::StartupUser => self.startup_user = Some(path),
+                    KnownFolder::StartupCommon => self.startup_common = Some(path),
+                },
+                Err(error) => failures.push((folder, error)),
+            }
+        }
+        failures
     }
 
     /// Deterministic layout rooted at a temporary directory for tests.
@@ -106,14 +145,75 @@ impl SystemPaths {
             start_menu_common: Some(
                 root.join(r"ProgramData\Microsoft\Windows\Start Menu\Programs"),
             ),
+            startup_user: Some(root.join(r"AppData\Microsoft\Windows\Start Menu\Programs\Startup")),
+            startup_common: Some(
+                root.join(r"ProgramData\Microsoft\Windows\Start Menu\Programs\Startup"),
+            ),
             desktop_user: Some(root.join(r"User\Desktop")),
             desktop_public: Some(root.join(r"Users\Public\Desktop")),
+            documents: Some(root.join(r"User\Documents")),
             windows_dir: Some(root.join("Windows")),
             scoop_root: Some(root.join("scoop")),
             steam_root: Some(root.join("Steam")),
             winget_packages: Some(root.join(r"LocalAppData\Microsoft\WinGet\Packages")),
             chocolatey_lib: Some(root.join(r"ProgramData\chocolatey\lib")),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_support::MockKnownFolders;
+
+    #[test]
+    fn overlays_redirected_known_folders() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let mut paths = SystemPaths::for_test(temp.path());
+        let known = MockKnownFolders::new()
+            .with_path(KnownFolder::Desktop, temp.path().join(r"OneDrive\Desktop"))
+            .with_path(
+                KnownFolder::Documents,
+                temp.path().join(r"OneDrive\Documents"),
+            )
+            .with_path(
+                KnownFolder::StartupUser,
+                temp.path().join(r"OneDrive\Startup"),
+            )
+            .with_path(
+                KnownFolder::StartupCommon,
+                temp.path().join(r"ProgramData\Startup"),
+            );
+
+        let failures = paths.apply_known_folders(&known);
+
+        assert!(failures.is_empty());
+        assert_eq!(
+            paths.desktop_user,
+            Some(temp.path().join(r"OneDrive\Desktop"))
+        );
+        assert_eq!(
+            paths.documents,
+            Some(temp.path().join(r"OneDrive\Documents"))
+        );
+        assert_eq!(
+            paths.startup_user,
+            Some(temp.path().join(r"OneDrive\Startup"))
+        );
+    }
+
+    #[test]
+    fn reports_failed_known_folders_and_keeps_fallback() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let mut paths = SystemPaths::for_test(temp.path());
+        let fallback = paths.documents.clone();
+        let known = MockKnownFolders::new()
+            .with_failure(KnownFolder::Documents, KnownFolderError::new(5, "denied"));
+
+        let failures = paths.apply_known_folders(&known);
+
+        assert_eq!(failures.len(), 4);
+        assert_eq!(paths.documents, fallback);
     }
 }
 

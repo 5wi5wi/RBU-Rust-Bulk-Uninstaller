@@ -2,8 +2,11 @@
 
 use std::path::PathBuf;
 
+use crate::registry::Win32Registry;
 use bcu_core::error::ProviderError;
-use bcu_core::ports::{MsiProduct, MsiProductSource};
+use bcu_core::ports::{
+    MsiProduct, MsiProductSource, RegistryHive, RegistryKey, RegistryReader, RegistryView,
+};
 use bcu_core::util::parse_install_date;
 use windows::core::{w, PCWSTR, PWSTR};
 use windows::Win32::Foundation::{ERROR_MORE_DATA, ERROR_NO_MORE_ITEMS, ERROR_SUCCESS};
@@ -23,6 +26,7 @@ impl Win32MsiProducts {
 
 impl MsiProductSource for Win32MsiProducts {
     fn products(&self) -> Result<Vec<MsiProduct>, ProviderError> {
+        let registry = Win32Registry::new();
         let mut products = Vec::new();
         let mut index = 0u32;
 
@@ -65,14 +69,19 @@ impl MsiProductSource for Win32MsiProducts {
             let sid = String::from_utf16_lossy(&sid[..sid_length.min(sid.len() as u32) as usize]);
             let sid = sid.trim_end_matches('\0');
 
-            products.push(read_product(&code, sid, context));
+            products.push(read_product(&code, sid, context, &registry));
         }
 
         Ok(products)
     }
 }
 
-fn read_product(product_code: &str, user_sid: &str, context: MSIINSTALLCONTEXT) -> MsiProduct {
+fn read_product(
+    product_code: &str,
+    user_sid: &str,
+    context: MSIINSTALLCONTEXT,
+    registry: &Win32Registry,
+) -> MsiProduct {
     let name = product_info(product_code, user_sid, context, w!("InstalledProductName"))
         .or_else(|| product_info(product_code, user_sid, context, w!("ProductName")));
     let publisher = product_info(product_code, user_sid, context, w!("Publisher"));
@@ -86,12 +95,31 @@ fn read_product(product_code: &str, user_sid: &str, context: MSIINSTALLCONTEXT) 
 
     MsiProduct {
         product_code: product_code.to_string(),
-        name,
+        name: name.clone(),
         publisher,
         version,
         install_location,
         install_date,
+        is_system_component: name.is_none() || is_hidden_system_component(product_code, registry),
     }
+}
+
+fn is_hidden_system_component(product_code: &str, registry: &Win32Registry) -> bool {
+    let path = format!("Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\{product_code}");
+    for hive in [RegistryHive::Hklm, RegistryHive::Hkcu] {
+        for view in [RegistryView::Native64, RegistryView::Native32] {
+            let key = RegistryKey::new(hive, view, path.clone());
+            let Ok(values) = registry.values(&key) else {
+                continue;
+            };
+            if values.iter().any(|value| {
+                value.name.eq_ignore_ascii_case("SystemComponent") && value.as_u64() == Some(1)
+            }) {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 fn product_info(
@@ -101,15 +129,19 @@ fn product_info(
     property: PCWSTR,
 ) -> Option<String> {
     let code = to_wide(product_code);
-    let sid = to_wide(user_sid);
+    let sid = (!user_sid.is_empty()).then(|| to_wide(user_sid));
+    let sid = sid
+        .as_ref()
+        .map_or(PCWSTR::null(), |sid| PCWSTR(sid.as_ptr()));
     let mut length = 0u32;
 
     // SAFETY: input strings are null-terminated for the call; a null value
-    // buffer asks for the required length.
+    // buffer asks for the required length. Machine-context products have no
+    // SID, which the API requires as a null pointer rather than an empty string.
     let result = unsafe {
         MsiGetProductInfoExW(
             PCWSTR(code.as_ptr()),
-            PCWSTR(sid.as_ptr()),
+            sid,
             context,
             property,
             None,
@@ -130,7 +162,7 @@ fn product_info(
         let result = unsafe {
             MsiGetProductInfoExW(
                 PCWSTR(code.as_ptr()),
-                PCWSTR(sid.as_ptr()),
+                sid,
                 context,
                 property,
                 Some(PWSTR(value.as_mut_ptr())),

@@ -5,14 +5,18 @@ use bcu_core::ports::{
     RegistryValueKind, RegistryView, RegistryWriter,
 };
 use windows::core::{PCWSTR, PWSTR};
-use windows::Win32::Foundation::{ERROR_MORE_DATA, ERROR_NO_MORE_ITEMS, ERROR_SUCCESS};
+use windows::Win32::Foundation::{
+    ERROR_FILE_NOT_FOUND, ERROR_MORE_DATA, ERROR_NO_MORE_ITEMS, ERROR_SUCCESS,
+};
 use windows::Win32::Storage::FileSystem::DELETE;
 use windows::Win32::System::Environment::ExpandEnvironmentStringsW;
 use windows::Win32::System::Registry::{
-    RegCloseKey, RegDeleteKeyExW, RegDeleteTreeW, RegEnumKeyExW, RegEnumValueW, RegOpenKeyExW,
-    RegQueryValueExW, HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_ENUMERATE_SUB_KEYS,
-    KEY_QUERY_VALUE, KEY_READ, KEY_WOW64_32KEY, KEY_WOW64_64KEY, REG_BINARY, REG_DWORD,
-    REG_EXPAND_SZ, REG_MULTI_SZ, REG_NONE, REG_QWORD, REG_SAM_FLAGS, REG_SZ, REG_VALUE_TYPE,
+    RegCloseKey, RegCreateKeyExW, RegDeleteKeyExW, RegDeleteTreeW, RegDeleteValueW, RegEnumKeyExW,
+    RegEnumValueW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW, HKEY, HKEY_CURRENT_USER,
+    HKEY_LOCAL_MACHINE, KEY_CREATE_SUB_KEY, KEY_ENUMERATE_SUB_KEYS, KEY_QUERY_VALUE, KEY_READ,
+    KEY_SET_VALUE, KEY_WOW64_32KEY, KEY_WOW64_64KEY, REG_BINARY, REG_DWORD, REG_EXPAND_SZ,
+    REG_MULTI_SZ, REG_NONE, REG_OPTION_NON_VOLATILE, REG_QWORD, REG_SAM_FLAGS, REG_SZ,
+    REG_VALUE_TYPE,
 };
 
 use crate::error::registry_error;
@@ -212,6 +216,39 @@ fn split_key_path(path: &str) -> Option<(&str, &str)> {
 }
 
 fn read_value(hkey: HKEY, name: &str) -> Result<RegistryValue, RegistryError> {
+    let raw = read_raw_value_from(hkey, name)?
+        .ok_or_else(|| RegistryError::new(2, format!("registry value not found: {name}")))?;
+    let (kind, data) = decode_value(raw.kind, raw.bytes);
+    Ok(RegistryValue {
+        name: name.to_string(),
+        kind,
+        data,
+    })
+}
+
+/// Raw registry value bytes, kept undecoded so startup entries can be moved
+/// between keys without changing their type or data.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct RawRegistryValue {
+    pub kind: REG_VALUE_TYPE,
+    pub bytes: Vec<u8>,
+}
+
+pub(crate) fn read_raw_value(
+    hive: RegistryHive,
+    view: RegistryView,
+    path: &str,
+    name: &str,
+) -> Result<Option<RawRegistryValue>, RegistryError> {
+    let key = RegistryKey::new(hive, view, path);
+    match open_key(&key) {
+        Ok(hkey) => read_raw_value_from(hkey.0, name),
+        Err(error) if error.code == 2 || error.code == 3 => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+fn read_raw_value_from(hkey: HKEY, name: &str) -> Result<Option<RawRegistryValue>, RegistryError> {
     let name_wide = to_wide(name);
     let mut value_type = REG_NONE;
     let mut size = 0u32;
@@ -229,6 +266,9 @@ fn read_value(hkey: HKEY, name: &str) -> Result<RegistryValue, RegistryError> {
         )
     };
 
+    if result == ERROR_FILE_NOT_FOUND {
+        return Ok(None);
+    }
     if result != ERROR_SUCCESS {
         return Err(registry_error(result));
     }
@@ -256,12 +296,77 @@ fn read_value(hkey: HKEY, name: &str) -> Result<RegistryValue, RegistryError> {
         data.truncate(read as usize);
     }
 
-    let (kind, data) = decode_value(value_type, data);
-    Ok(RegistryValue {
-        name: name.to_string(),
-        kind,
-        data,
-    })
+    Ok(Some(RawRegistryValue {
+        kind: value_type,
+        bytes: data,
+    }))
+}
+
+pub(crate) fn write_raw_value(
+    hive: RegistryHive,
+    view: RegistryView,
+    path: &str,
+    name: &str,
+    kind: REG_VALUE_TYPE,
+    bytes: &[u8],
+) -> Result<(), RegistryError> {
+    let path_wide = to_wide(path);
+    let mut hkey = HKEY::default();
+    // SAFETY: `path_wide` is null-terminated and `hkey` is a valid out pointer.
+    // The explicit view matches the caller's source key.
+    let result = unsafe {
+        RegCreateKeyExW(
+            hive_handle(hive),
+            PCWSTR(path_wide.as_ptr()),
+            None,
+            PCWSTR::null(),
+            REG_OPTION_NON_VOLATILE,
+            KEY_SET_VALUE | KEY_CREATE_SUB_KEY | view_flags(view),
+            None,
+            &mut hkey,
+            None,
+        )
+    };
+    if result != ERROR_SUCCESS {
+        return Err(registry_error(result));
+    }
+    let key = OwnedHkey(hkey);
+
+    let name_wide = to_wide(name);
+    // SAFETY: `key` is open for writing, `name_wide` is null-terminated, and
+    // `bytes` stays alive for the duration of the call.
+    let result =
+        unsafe { RegSetValueExW(key.0, PCWSTR(name_wide.as_ptr()), None, kind, Some(bytes)) };
+    if result != ERROR_SUCCESS {
+        return Err(registry_error(result));
+    }
+    Ok(())
+}
+
+pub(crate) fn delete_raw_value(
+    hive: RegistryHive,
+    view: RegistryView,
+    path: &str,
+    name: &str,
+) -> Result<(), RegistryError> {
+    let key = RegistryKey::new(hive, view, path);
+    let hkey = match open_key_with_access(&key, KEY_SET_VALUE) {
+        Ok(hkey) => hkey,
+        Err(error) if error.code == 2 || error.code == 3 => return Ok(()),
+        Err(error) => return Err(error),
+    };
+
+    let name_wide = to_wide(name);
+    // SAFETY: `hkey` is open for KEY_SET_VALUE and `name_wide` is a
+    // null-terminated value name owned by this call.
+    let result = unsafe { RegDeleteValueW(hkey.0, PCWSTR(name_wide.as_ptr())) };
+    if result == ERROR_FILE_NOT_FOUND {
+        return Ok(());
+    }
+    if result != ERROR_SUCCESS {
+        return Err(registry_error(result));
+    }
+    Ok(())
 }
 
 fn decode_value(kind: REG_VALUE_TYPE, bytes: Vec<u8>) -> (RegistryValueKind, RegistryData) {

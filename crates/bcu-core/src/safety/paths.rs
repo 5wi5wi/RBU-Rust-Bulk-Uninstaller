@@ -125,8 +125,11 @@ fn critical_roots(paths: &SystemPaths) -> Vec<PathBuf> {
         paths.public_root.clone(),
         paths.start_menu_user.clone(),
         paths.start_menu_common.clone(),
+        paths.startup_user.clone(),
+        paths.startup_common.clone(),
         paths.desktop_user.clone(),
         paths.desktop_public.clone(),
+        paths.documents.clone(),
         paths.windows_dir.clone(),
     ]
     .into_iter()
@@ -158,6 +161,16 @@ fn critical_roots(paths: &SystemPaths) -> Vec<PathBuf> {
 }
 
 fn user_data_reason(key: &str, paths: &SystemPaths) -> Option<String> {
+    for (label, root) in [
+        ("desktop", paths.desktop_user.as_ref()),
+        ("documents", paths.documents.as_ref()),
+    ] {
+        if let Some(root) = root {
+            if path_is_within(key, &normalize_path_key(root)) {
+                return Some(format!("candidate is inside protected user data: {label}"));
+            }
+        }
+    }
     let Some(profile) = &paths.user_profile else {
         return None;
     };
@@ -257,6 +270,44 @@ mod tests {
         assert!(
             !safety
                 .assess_path(&app, &app_path, &PathRole::InstallDirectory)
+                .hard_blocked
+        );
+    }
+
+    #[test]
+    fn protects_redirected_documents_and_desktop() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let mut paths = SystemPaths::for_test(temp.path());
+        paths.desktop_user = Some(temp.path().join(r"OneDrive\Desktop"));
+        paths.documents = Some(temp.path().join(r"OneDrive\Documents"));
+        let fs = InMemoryFileSystem::new();
+        let remaining = [];
+        let safety = SafetyEngine::new(&fs, &paths, &remaining);
+        let app = AppEntry::new("a", "Demo", AppSource::Registry);
+
+        for path in [
+            paths.documents.as_ref().unwrap().join("AppData"),
+            paths.desktop_user.as_ref().unwrap().join("AppData"),
+        ] {
+            assert!(
+                safety
+                    .assess_path(&app, &path, &PathRole::AppDataDirectory)
+                    .hard_blocked,
+                "{} should be blocked",
+                path.display()
+            );
+        }
+
+        let shortcut = paths.desktop_user.as_ref().unwrap().join("Demo.lnk");
+        assert!(
+            !safety
+                .assess_path(
+                    &app,
+                    &shortcut,
+                    &PathRole::Shortcut {
+                        target: Some(paths.program_files.as_ref().unwrap().join("Demo")),
+                    },
+                )
                 .hard_blocked
         );
     }

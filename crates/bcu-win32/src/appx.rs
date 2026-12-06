@@ -5,9 +5,11 @@ use std::path::PathBuf;
 use bcu_core::error::ProviderError;
 use bcu_core::model::Architecture;
 use bcu_core::ports::{AppxPackageInfo, AppxPackageSource};
+use windows::core::HSTRING;
 use windows::ApplicationModel::{Package, PackageSignatureKind};
 use windows::Management::Deployment::PackageManager;
 use windows::System::ProcessorArchitecture;
+use windows::Win32::Foundation::E_ACCESSDENIED;
 
 use crate::winrt;
 
@@ -26,7 +28,13 @@ impl AppxPackageSource for Win32AppxPackages {
         winrt::initialize_mta();
 
         let manager = PackageManager::new().map_err(appx_error)?;
-        let iterable = manager.FindPackages().map_err(appx_error)?;
+        let iterable = match manager.FindPackages() {
+            Ok(iterable) => iterable,
+            Err(error) if error.code() == E_ACCESSDENIED => manager
+                .FindPackagesByUserSecurityId(&HSTRING::new())
+                .map_err(appx_error)?,
+            Err(error) => return Err(appx_error(error)),
+        };
         let iterator = iterable.First().map_err(appx_error)?;
         let mut packages = Vec::new();
 

@@ -16,6 +16,7 @@ pub mod providers;
 pub mod runner;
 pub mod safety;
 pub mod signature;
+pub mod startup;
 pub mod util;
 
 #[cfg(test)]
@@ -36,11 +37,11 @@ pub use model::{
 pub use paths::SystemPaths;
 pub use ports::{
     AppProvider, AppxPackageInfo, AppxPackageSource, DeleteMode, DirEntryInfo, ElevationError,
-    ElevationService, FileRemover, FileSystem, FileWriter, MsiProduct, MsiProductSource,
-    RealFileSystem, RealFileWriter, RegistryData, RegistryError, RegistryHive, RegistryKey,
-    RegistryReader, RegistryValue, RegistryValueKind, RegistryView, RegistryWriter, RemoveError,
-    RemoveOutcome, RestorePointError, RestorePointService, ShortcutError, ShortcutResolver,
-    SignatureVerifier,
+    ElevationService, FileRemover, FileSystem, FileWriter, KnownFolder, KnownFolderError,
+    KnownFolders, MsiProduct, MsiProductSource, RealFileSystem, RealFileWriter, RegistryData,
+    RegistryError, RegistryHive, RegistryKey, RegistryReader, RegistryValue, RegistryValueKind,
+    RegistryView, RegistryWriter, RemoveError, RemoveOutcome, RestorePointError,
+    RestorePointService, ShortcutError, ShortcutResolver, SignatureVerifier,
 };
 pub use runner::{
     AppxRemover, LockingProcess, ProcessControl, ProcessLauncher, ProcessOutcome, QueueControl,
@@ -49,4 +50,8 @@ pub use runner::{
 };
 pub use safety::{
     CandidateRef, ConfidenceLevel, PathRole, RegistryRole, SafetyAssessment, SafetyEngine,
+};
+pub use startup::{
+    StartupEntry, StartupError, StartupFailure, StartupListing, StartupManager, StartupScope,
+    StartupSource, StartupStore,
 };

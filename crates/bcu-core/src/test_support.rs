@@ -4,8 +4,8 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use crate::ports::{
-    DirEntryInfo, FileSystem, RegistryData, RegistryError, RegistryKey, RegistryReader,
-    RegistryValue, RegistryValueKind,
+    DirEntryInfo, FileSystem, KnownFolder, KnownFolderError, KnownFolders, RegistryData,
+    RegistryError, RegistryKey, RegistryReader, RegistryValue, RegistryValueKind,
 };
 
 /// In-memory registry for deterministic provider tests.
@@ -82,6 +82,43 @@ pub fn string_value(name: &str, value: &str) -> RegistryValue {
         name: name.to_string(),
         kind: RegistryValueKind::String,
         data: RegistryData::String(value.to_string()),
+    }
+}
+
+/// In-memory shell-known folder resolver.
+#[derive(Clone, Default)]
+pub struct MockKnownFolders {
+    paths: Arc<Mutex<HashMap<KnownFolder, PathBuf>>>,
+    failures: Arc<Mutex<HashMap<KnownFolder, KnownFolderError>>>,
+}
+
+impl MockKnownFolders {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn with_path(self, folder: KnownFolder, path: impl Into<PathBuf>) -> Self {
+        self.paths.lock().unwrap().insert(folder, path.into());
+        self
+    }
+
+    pub fn with_failure(self, folder: KnownFolder, error: KnownFolderError) -> Self {
+        self.failures.lock().unwrap().insert(folder, error);
+        self
+    }
+}
+
+impl KnownFolders for MockKnownFolders {
+    fn path(&self, folder: KnownFolder) -> Result<PathBuf, KnownFolderError> {
+        if let Some(error) = self.failures.lock().unwrap().get(&folder) {
+            return Err(error.clone());
+        }
+        self.paths
+            .lock()
+            .unwrap()
+            .get(&folder)
+            .cloned()
+            .ok_or_else(|| KnownFolderError::new(-1, "folder not configured"))
     }
 }
 

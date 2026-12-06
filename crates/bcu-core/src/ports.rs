@@ -332,6 +332,7 @@ pub struct MsiProduct {
     pub version: Option<String>,
     pub install_location: Option<PathBuf>,
     pub install_date: Option<time::Date>,
+    pub is_system_component: bool,
 }
 
 pub trait MsiProductSource: Send + Sync {
@@ -388,6 +389,36 @@ impl RestorePointError {
 
 pub trait RestorePointService: Send + Sync {
     fn create(&self, description: &str) -> Result<(), RestorePointError>;
+}
+
+/// Shell-known folder needed for safety and startup discovery.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum KnownFolder {
+    Desktop,
+    Documents,
+    StartupUser,
+    StartupCommon,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+#[error("known folder error {code}: {message}")]
+pub struct KnownFolderError {
+    pub code: i32,
+    pub message: String,
+}
+
+impl KnownFolderError {
+    pub fn new(code: i32, message: impl Into<String>) -> Self {
+        Self {
+            code,
+            message: message.into(),
+        }
+    }
+}
+
+/// Resolves redirected shell folders such as OneDrive Desktop and Documents.
+pub trait KnownFolders: Send + Sync {
+    fn path(&self, folder: KnownFolder) -> Result<PathBuf, KnownFolderError>;
 }
 
 /// A source of installed applications.

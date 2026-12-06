@@ -1,6 +1,7 @@
 use rayon::prelude::*;
 
 use crate::dedupe::dedupe;
+use crate::heuristics::InstallerHeuristics;
 use crate::model::{AppEntry, DiscoveryReport, ProviderFailure};
 use crate::ports::AppProvider;
 use crate::providers::orphan::OrphanScanner;
@@ -30,6 +31,7 @@ pub struct DiscoveryEngine {
     providers: Vec<Box<dyn AppProvider>>,
     orphan_scanner: Option<OrphanScanner>,
     signature_verification: Option<SignatureVerification>,
+    heuristics: Option<InstallerHeuristics>,
     options: DiscoveryOptions,
 }
 
@@ -44,8 +46,14 @@ impl DiscoveryEngine {
             providers,
             orphan_scanner,
             signature_verification,
+            heuristics: None,
             options,
         }
+    }
+
+    pub fn with_heuristics(mut self, heuristics: InstallerHeuristics) -> Self {
+        self.heuristics = Some(heuristics);
+        self
     }
 
     pub fn discover(&self) -> DiscoveryReport {
@@ -80,6 +88,9 @@ impl DiscoveryEngine {
         }
 
         let mut apps = dedupe(apps);
+        if let Some(heuristics) = &self.heuristics {
+            heuristics.apply_all(&mut apps);
+        }
         if self.options.verify_signatures {
             if let Some(verification) = &self.signature_verification {
                 verification.apply(&mut apps);
