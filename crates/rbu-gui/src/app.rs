@@ -249,7 +249,7 @@ impl RbuApp {
                 top: 0,
                 bottom: 0,
             })
-            .stroke(egui::Stroke::new(1.0, tokens.border));
+            .stroke(egui::Stroke::new(1.0, tokens.divider));
         egui::Panel::top("top-bar")
             .frame(frame)
             .show_separator_line(false)
@@ -266,14 +266,16 @@ impl RbuApp {
                     ui.add(
                         egui::Image::new(&self.app_icon).fit_to_exact_size(egui::vec2(22.0, 22.0)),
                     );
-                    ui.add_space(7.0);
+                    ui.add_space(8.0);
                     ui.add(
                         egui::Label::new(theme::semibold("RBU - Rust Bulk Uninstaller", 14.0))
                             .selectable(false),
                     );
-                    ui.add_space(4.0);
-                    ui.separator();
-                    ui.add_space(4.0);
+                    ui.add_space(10.0);
+                    let (rule, _) =
+                        ui.allocate_exact_size(egui::vec2(1.0, 16.0), egui::Sense::hover());
+                    ui.painter().rect_filled(rule, 0.0, tokens.divider);
+                    ui.add_space(10.0);
 
                     let apps = ui::nav_tab(
                         ui,
@@ -284,6 +286,7 @@ impl RbuApp {
                     if apps.clicked() && !self.wizard.open {
                         self.change_tab(Tab::Applications);
                     }
+                    ui.add_space(2.0);
                     let startup = ui::nav_tab(
                         ui,
                         self.tab == Tab::Startup,
@@ -320,24 +323,19 @@ impl RbuApp {
                         } else {
                             "Select apps to uninstall".to_owned()
                         };
-                        let uninstall = if count > 0 {
-                            ui::primary_button(ui, label)
-                        } else {
-                            ui::secondary_button(ui, label)
-                        };
-                        if ui
-                            .add_enabled(can_uninstall, uninstall)
-                            .on_hover_text(tip)
-                            .clicked()
-                        {
+                        let uninstall = ui
+                            .add_enabled_ui(can_uninstall, |ui| ui::primary_button(ui, label))
+                            .inner;
+                        if uninstall.on_hover_text(tip).clicked() {
                             self.open_uninstall(None);
                         }
 
                         let can_rescan =
                             !self.scanning && !self.wizard.open && self.tab == Tab::Applications;
-                        let rescan = ui::secondary_button(ui, "Rescan");
-                        if ui
-                            .add_enabled(can_rescan, rescan)
+                        let rescan = ui
+                            .add_enabled_ui(can_rescan, |ui| ui::ghost_button(ui, "Rescan"))
+                            .inner;
+                        if rescan
                             .on_hover_text("Rescan installed applications (F5)")
                             .clicked()
                         {
@@ -345,32 +343,61 @@ impl RbuApp {
                             let _ = self.command_tx.send(GuiCommand::Rescan);
                         }
 
-                        ui.add_space(4.0);
+                        ui.add_space(8.0);
                         let before_theme = self.theme;
                         let theme_text = match self.theme {
                             ThemeSetting::System => "System",
                             ThemeSetting::Light => "Light",
                             ThemeSetting::Dark => "Dark",
                         };
-                        egui::ComboBox::from_id_salt("theme-select")
-                            .selected_text(theme_text)
-                            .width(82.0)
-                            .show_ui(ui, |ui| {
-                                ui.selectable_value(
-                                    &mut self.theme,
-                                    ThemeSetting::System,
-                                    "System",
-                                );
-                                ui.selectable_value(&mut self.theme, ThemeSetting::Light, "Light");
-                                ui.selectable_value(&mut self.theme, ThemeSetting::Dark, "Dark");
+                        let theme_response = ui
+                            .scope(|ui| {
+                                let widgets = &mut ui.style_mut().visuals.widgets;
+                                widgets.noninteractive.weak_bg_fill = egui::Color32::TRANSPARENT;
+                                widgets.inactive.weak_bg_fill = egui::Color32::TRANSPARENT;
+                                widgets.hovered.weak_bg_fill = tokens.overlay_hover;
+                                widgets.active.weak_bg_fill = tokens.overlay_pressed;
+                                for state in [
+                                    &mut widgets.noninteractive,
+                                    &mut widgets.inactive,
+                                    &mut widgets.hovered,
+                                    &mut widgets.active,
+                                ] {
+                                    state.bg_stroke = egui::Stroke::NONE;
+                                }
+                                egui::ComboBox::from_id_salt("theme-select")
+                                    .selected_text(
+                                        egui::RichText::new(theme_text)
+                                            .size(12.0)
+                                            .color(tokens.text_muted),
+                                    )
+                                    .width(82.0)
+                                    .show_ui(ui, |ui| {
+                                        ui.selectable_value(
+                                            &mut self.theme,
+                                            ThemeSetting::System,
+                                            "System",
+                                        );
+                                        ui.selectable_value(
+                                            &mut self.theme,
+                                            ThemeSetting::Light,
+                                            "Light",
+                                        );
+                                        ui.selectable_value(
+                                            &mut self.theme,
+                                            ThemeSetting::Dark,
+                                            "Dark",
+                                        );
+                                    })
+                                    .response
                             })
-                            .response
-                            .on_hover_text("Theme");
+                            .inner;
+                        theme_response.on_hover_text("Theme");
                         if before_theme != self.theme {
                             self.settings_dirty = true;
                         }
 
-                        ui.add_space(4.0);
+                        ui.add_space(8.0);
                         if self.elevated {
                             ui::badge(
                                 ui,
@@ -380,9 +407,12 @@ impl RbuApp {
                             );
                         } else {
                             let can_elevate = !self.wizard.open && !self.scanning;
-                            let elevate = ui::secondary_button(ui, "Restart as admin");
-                            if ui
-                                .add_enabled(can_elevate, elevate)
+                            let elevate = ui
+                                .add_enabled_ui(can_elevate, |ui| {
+                                    ui::ghost_button(ui, "Restart as admin")
+                                })
+                                .inner;
+                            if elevate
                                 .on_hover_text(
                                     "Restart with administrator rights for machine-wide apps",
                                 )
@@ -409,7 +439,7 @@ impl RbuApp {
         let frame = egui::Frame::new()
             .fill(tokens.sunken)
             .inner_margin(egui::Margin::symmetric(12, 4))
-            .stroke(egui::Stroke::new(1.0, tokens.border));
+            .stroke(egui::Stroke::new(1.0, tokens.divider));
         egui::Panel::bottom("status-bar")
             .frame(frame)
             .show_separator_line(false)
@@ -477,7 +507,7 @@ impl RbuApp {
         let mut clicked = false;
         egui::Frame::new()
             .fill(tokens.surface)
-            .stroke(egui::Stroke::new(1.0, tokens.border))
+            .stroke(egui::Stroke::new(1.0, tokens.border.gamma_multiply(0.65)))
             .corner_radius(6)
             .inner_margin(egui::Margin::symmetric(16, 12))
             .show(ui, |ui| {
@@ -493,7 +523,7 @@ impl RbuApp {
                             .color(tokens.text_muted),
                     );
                     ui.add_space(12.0);
-                    clicked = ui.add(ui::secondary_button(ui, action)).clicked();
+                    clicked = ui::secondary_button(ui, action).clicked();
                 });
             });
         clicked
@@ -508,26 +538,12 @@ impl RbuApp {
         match self.tab {
             Tab::Applications => {
                 let tokens = *theme::tokens(ui);
-                let mut filters_changed = false;
-                egui::Frame::new()
-                    .fill(tokens.surface)
-                    .stroke(egui::Stroke::new(1.0, tokens.border))
-                    .corner_radius(6)
-                    .inner_margin(egui::Margin::symmetric(10, 8))
-                    .show(ui, |ui| {
-                        ui.set_min_width(ui.available_width());
-                        ui.set_min_height(36.0);
-                        filters_changed = ui::toolbar::show(
-                            ui,
-                            &mut self.model,
-                            self.search_id,
-                            &mut self.focus_search,
-                        );
-                    });
+                let filters_changed =
+                    ui::toolbar::show(ui, &mut self.model, self.search_id, &mut self.focus_search);
                 if filters_changed {
                     self.settings_dirty = true;
                 }
-                ui.add_space(8.0);
+                ui.add_space(6.0);
                 self.show_warnings(ui);
 
                 if !self.engine_ready && self.model.apps.is_empty() {

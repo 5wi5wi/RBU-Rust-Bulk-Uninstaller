@@ -17,7 +17,7 @@ pub fn show(ctx: &Context, editor: &mut Option<NoteEditor>) -> Option<(String, S
     let tokens = theme::tokens_for(dark);
     let frame = Frame::new()
         .fill(tokens.surface)
-        .stroke(egui::Stroke::new(1.0, tokens.border))
+        .stroke(egui::Stroke::new(1.0, tokens.border.gamma_multiply(0.65)))
         .corner_radius(egui::CornerRadius::same(8))
         .inner_margin(Margin::same(16));
 
@@ -51,12 +51,10 @@ pub fn show(ctx: &Context, editor: &mut Option<NoteEditor>) -> Option<(String, S
             }
             ui.add_space(12.0);
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                let save_button = primary_button(ui, "Save");
-                if ui.add(save_button).clicked() {
+                if primary_button(ui, "Save").clicked() {
                     save = Some((edit.app_id.clone(), edit.text.clone()));
                 }
-                let cancel_button = ghost_button(ui, "Cancel");
-                if ui.add(cancel_button).clicked() {
+                if ghost_button(ui, "Cancel").clicked() {
                     cancel = true;
                 }
             });

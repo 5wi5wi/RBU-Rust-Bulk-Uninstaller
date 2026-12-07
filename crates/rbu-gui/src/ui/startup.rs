@@ -5,7 +5,7 @@ use egui_extras::{Column, TableBuilder};
 use rbu_core::{StartupListing, StartupScope};
 
 use crate::theme;
-use crate::ui::{danger_button, ghost_button, notice, secondary_button, Tone};
+use crate::ui::{danger_button, danger_ghost_button, ghost_button, notice, Tone};
 use crate::worker::GuiCommand;
 
 #[derive(Default)]
@@ -38,7 +38,8 @@ pub fn show(ui: &mut Ui, state: &mut StartupUiState, commands: &Sender<GuiComman
         }
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             if ui
-                .add_enabled(!state.loading, secondary_button(ui, "Refresh"))
+                .add_enabled_ui(!state.loading, |ui| ghost_button(ui, "Refresh"))
+                .inner
                 .on_hover_text("Reload startup entries")
                 .clicked()
             {
@@ -60,7 +61,7 @@ pub fn show(ui: &mut Ui, state: &mut StartupUiState, commands: &Sender<GuiComman
     let Some(listing) = state.listing.as_ref() else {
         egui::Frame::new()
             .fill(tokens.surface)
-            .stroke(egui::Stroke::new(1.0, tokens.border))
+            .stroke(egui::Stroke::new(1.0, tokens.border.gamma_multiply(0.65)))
             .corner_radius(6)
             .inner_margin(Margin::same(12))
             .show(ui, |ui| {
@@ -80,8 +81,8 @@ pub fn show(ui: &mut Ui, state: &mut StartupUiState, commands: &Sender<GuiComman
     if !listing.failures.is_empty() {
         egui::Frame::new()
             .fill(tokens.warning_soft)
-            .stroke(egui::Stroke::new(1.0, tokens.warning.gamma_multiply(0.45)))
-            .corner_radius(4)
+            .stroke(egui::Stroke::new(1.0, tokens.warning.gamma_multiply(0.2)))
+            .corner_radius(6)
             .inner_margin(Margin::symmetric(10, 5))
             .show(ui, |ui| {
                 egui::CollapsingHeader::new(
@@ -115,9 +116,11 @@ pub fn show(ui: &mut Ui, state: &mut StartupUiState, commands: &Sender<GuiComman
     let mut toggle = None;
     let mut delete = None;
     let mut refresh = false;
+    let table_rect = ui.max_rect();
+    let mut header_bottom = None;
     TableBuilder::new(ui)
         .id_salt("startup-table")
-        .striped(true)
+        .striped(false)
         .resizable(true)
         .sense(Sense::click())
         .cell_layout(Layout::left_to_right(Align::Center))
@@ -127,7 +130,7 @@ pub fn show(ui: &mut Ui, state: &mut StartupUiState, commands: &Sender<GuiComman
         .column(Column::initial(110.0).at_least(80.0))
         .column(Column::initial(90.0).at_least(70.0))
         .column(Column::exact(80.0))
-        .header(26.0, |mut header| {
+        .header(30.0, |mut header| {
             for label in ["Enabled", "Name", "Command", "Source", "Scope", ""] {
                 header.col(|ui| {
                     ui.label(
@@ -137,12 +140,31 @@ pub fn show(ui: &mut Ui, state: &mut StartupUiState, commands: &Sender<GuiComman
                     );
                 });
             }
+            header_bottom = Some(header.response().rect.bottom());
         })
         .body(|body| {
-            body.rows(26.0, listing.entries.len(), |mut row| {
+            body.rows(30.0, listing.entries.len(), |mut row| {
                 let entry = &listing.entries[row.index()];
                 let id = entry.id.clone();
                 row.col(|ui| {
+                    let rect = ui.max_rect();
+                    let clip = ui.clip_rect();
+                    let y = (rect.bottom() - 1.0).round();
+                    let line = egui::Rect::from_min_max(
+                        egui::pos2(table_rect.left(), y),
+                        egui::pos2(table_rect.right(), y + 1.0),
+                    );
+                    let viewport = egui::Rect::from_min_max(
+                        egui::pos2(table_rect.left(), clip.top()),
+                        egui::pos2(table_rect.right(), clip.bottom()),
+                    );
+                    if line.intersects(viewport) {
+                        ui.painter().with_clip_rect(viewport).rect_filled(
+                            line,
+                            0.0,
+                            tokens.divider,
+                        );
+                    }
                     let mut enabled = entry.enabled;
                     let response =
                         ui.add_enabled(!state.busy, egui::Checkbox::new(&mut enabled, ""));
@@ -191,10 +213,11 @@ pub fn show(ui: &mut Ui, state: &mut StartupUiState, commands: &Sender<GuiComman
                     );
                 });
                 row.col(|ui| {
-                    let button =
-                        egui::Button::new(RichText::new("Delete").size(12.0).color(tokens.danger))
-                            .frame(false);
-                    if ui.add_enabled(!state.busy, button).clicked() {
+                    if ui
+                        .add_enabled_ui(!state.busy, |ui| danger_ghost_button(ui, "Delete"))
+                        .inner
+                        .clicked()
+                    {
                         delete = Some(id.clone());
                     }
                 });
@@ -213,6 +236,18 @@ pub fn show(ui: &mut Ui, state: &mut StartupUiState, commands: &Sender<GuiComman
                 });
             });
         });
+
+    if let Some(bottom) = header_bottom {
+        let y = (bottom - 1.0).round();
+        ui.painter().rect_filled(
+            egui::Rect::from_min_max(
+                egui::pos2(table_rect.left(), y),
+                egui::pos2(table_rect.right(), y + 1.0),
+            ),
+            0.0,
+            tokens.divider,
+        );
+    }
 
     if refresh {
         state.loading = true;
@@ -243,7 +278,7 @@ pub fn show_delete_confirm(
         .frame(
             egui::Frame::new()
                 .fill(tokens.surface)
-                .stroke(egui::Stroke::new(1.0, tokens.border))
+                .stroke(egui::Stroke::new(1.0, tokens.border.gamma_multiply(0.65)))
                 .corner_radius(8)
                 .inner_margin(Margin::same(16)),
         )
@@ -264,10 +299,10 @@ pub fn show_delete_confirm(
             );
             ui.add_space(12.0);
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if ui.add(danger_button(ui, "Delete")).clicked() {
+                if danger_button(ui, "Delete").clicked() {
                     confirm = true;
                 }
-                if ui.add(ghost_button(ui, "Cancel")).clicked() {
+                if ghost_button(ui, "Cancel").clicked() {
                     ui.close();
                 }
             });
@@ -286,7 +321,7 @@ pub fn empty_hint(ui: &mut Ui) {
     let tokens = *theme::tokens(ui);
     egui::Frame::new()
         .fill(tokens.surface)
-        .stroke(egui::Stroke::new(1.0, tokens.border))
+        .stroke(egui::Stroke::new(1.0, tokens.border.gamma_multiply(0.65)))
         .corner_radius(6)
         .inner_margin(Margin::symmetric(16, 12))
         .show(ui, |ui| {

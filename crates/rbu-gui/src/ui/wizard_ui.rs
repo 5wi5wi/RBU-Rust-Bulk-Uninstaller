@@ -161,7 +161,7 @@ fn review(ui: &mut Ui, wizard: &mut WizardState) {
                         }
                     });
                     ui.with_layout(Layout::right_to_left(Align::TOP), |ui| {
-                        if ui.add(ghost_button(ui, "Remove")).clicked() {
+                        if ghost_button(ui, "Remove").clicked() {
                             remove = Some(index);
                         }
                     });
@@ -178,12 +178,13 @@ fn review(ui: &mut Ui, wizard: &mut WizardState) {
     ui.add_space(8.0);
     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
         if ui
-            .add_enabled(!wizard.apps.is_empty(), primary_button(ui, "Next"))
+            .add_enabled_ui(!wizard.apps.is_empty(), |ui| primary_button(ui, "Next"))
+            .inner
             .clicked()
         {
             wizard.begin_options();
         }
-        if ui.add(ghost_button(ui, "Cancel")).clicked() {
+        if ghost_button(ui, "Cancel").clicked() {
             wizard.close();
         }
     });
@@ -269,7 +270,7 @@ fn options(ui: &mut Ui, wizard: &mut WizardState, commands: &Sender<GuiCommand>)
 
     ui.add_space(8.0);
     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-        if ui.add(primary_button(ui, "Start uninstall")).clicked() {
+        if primary_button(ui, "Start uninstall").clicked() {
             let ids = wizard.start();
             if commands
                 .send(GuiCommand::StartUninstall {
@@ -281,10 +282,10 @@ fn options(ui: &mut Ui, wizard: &mut WizardState, commands: &Sender<GuiCommand>)
                 wizard.error = Some("The engine worker is not running".into());
             }
         }
-        if ui.add(secondary_button(ui, "Back")).clicked() {
+        if secondary_button(ui, "Back").clicked() {
             wizard.back_to_review();
         }
-        if ui.add(ghost_button(ui, "Cancel")).clicked() {
+        if ghost_button(ui, "Cancel").clicked() {
             wizard.close();
         }
     });
@@ -308,15 +309,13 @@ fn running(ui: &mut Ui, wizard: &mut WizardState, commands: &Sender<GuiCommand>)
     )));
     ui.add_space(6.0);
     ui.horizontal(|ui| {
-        if ui
-            .add(danger_button(ui, "Abort"))
+        if danger_button(ui, "Abort")
             .on_hover_text("Stop the queue after the current app")
             .clicked()
         {
             let _ = commands.send(GuiCommand::QueueControl(QueueControl::Abort));
         }
-        if ui
-            .add(secondary_button(ui, "Skip current"))
+        if secondary_button(ui, "Skip current")
             .on_hover_text("Skip the app that is running now")
             .clicked()
         {
@@ -327,7 +326,7 @@ fn running(ui: &mut Ui, wizard: &mut WizardState, commands: &Sender<GuiCommand>)
 
     egui::Frame::new()
         .fill(tokens.sunken)
-        .stroke(egui::Stroke::new(1.0, tokens.border))
+        .stroke(egui::Stroke::new(1.0, tokens.border.gamma_multiply(0.6)))
         .corner_radius(6)
         .inner_margin(Margin::same(10))
         .show(ui, |ui| {
@@ -407,7 +406,7 @@ fn leftovers(ui: &mut Ui, wizard: &mut WizardState, commands: &Sender<GuiCommand
         notice(ui, Tone::Success, "No leftover candidates found.");
         ui.add_space(8.0);
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            if ui.add(primary_button(ui, "Close")).clicked() {
+            if primary_button(ui, "Close").clicked() {
                 wizard.close();
             }
         });
@@ -423,10 +422,10 @@ fn leftovers(ui: &mut Ui, wizard: &mut WizardState, commands: &Sender<GuiCommand
         ui.add_space(8.0);
     }
     ui.horizontal(|ui| {
-        if ui.add(secondary_button(ui, "Select safe")).clicked() {
+        if secondary_button(ui, "Select safe").clicked() {
             wizard.select_safe_leftovers();
         }
-        if ui.add(ghost_button(ui, "Clear")).clicked() {
+        if ghost_button(ui, "Clear").clicked() {
             wizard.clear_leftovers();
         }
         ui.add_space(6.0);
@@ -553,10 +552,10 @@ fn leftovers(ui: &mut Ui, wizard: &mut WizardState, commands: &Sender<GuiCommand
             .collect();
         let count = candidate_ids.len();
         if ui
-            .add_enabled(
-                !candidate_ids.is_empty() && !wizard.cleanup_pending,
-                primary_button(ui, format!("Clean {count} candidate(s)")),
-            )
+            .add_enabled_ui(!candidate_ids.is_empty() && !wizard.cleanup_pending, |ui| {
+                primary_button(ui, format!("Clean {count} candidate(s)"))
+            })
+            .inner
             .clicked()
         {
             wizard.cleanup_pending = true;
@@ -573,7 +572,7 @@ fn leftovers(ui: &mut Ui, wizard: &mut WizardState, commands: &Sender<GuiCommand
                     .color(tokens.text_muted),
             );
         }
-        if ui.add(ghost_button(ui, "Close")).clicked() {
+        if ghost_button(ui, "Close").clicked() {
             wizard.close();
         }
     });
@@ -583,7 +582,7 @@ fn stat(ui: &mut Ui, label: &str, value: usize, tone: Tone) {
     let tokens = *theme::tokens(ui);
     egui::Frame::new()
         .fill(tokens.sunken)
-        .stroke(egui::Stroke::new(1.0, tokens.border))
+        .stroke(egui::Stroke::new(1.0, tokens.border.gamma_multiply(0.6)))
         .corner_radius(6)
         .inner_margin(Margin::same(10))
         .show(ui, |ui| {
@@ -743,7 +742,7 @@ fn done(ui: &mut Ui, wizard: &mut WizardState) {
     }
     ui.add_space(10.0);
     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-        if ui.add(primary_button(ui, "Close")).clicked() {
+        if primary_button(ui, "Close").clicked() {
             wizard.close();
         }
     });
@@ -760,7 +759,7 @@ fn show_consent(ctx: &egui::Context, wizard: &mut WizardState, commands: &Sender
         .frame(
             egui::Frame::new()
                 .fill(tokens.surface)
-                .stroke(egui::Stroke::new(1.0, tokens.border))
+                .stroke(egui::Stroke::new(1.0, tokens.border.gamma_multiply(0.65)))
                 .corner_radius(8)
                 .inner_margin(Margin::same(16)),
         )
@@ -780,7 +779,7 @@ fn show_consent(ctx: &egui::Context, wizard: &mut WizardState, commands: &Sender
             ui.add_space(8.0);
             egui::Frame::new()
                 .fill(tokens.sunken)
-                .stroke(egui::Stroke::new(1.0, tokens.border))
+                .stroke(egui::Stroke::new(1.0, tokens.border.gamma_multiply(0.6)))
                 .corner_radius(4)
                 .inner_margin(Margin::same(8))
                 .show(ui, |ui| {
@@ -806,23 +805,20 @@ fn show_consent(ctx: &egui::Context, wizard: &mut WizardState, commands: &Sender
             );
             ui.add_space(10.0);
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if ui
-                    .add(danger_button(ui, "End processes and continue"))
-                    .clicked()
-                {
+                if danger_button(ui, "End processes and continue").clicked() {
                     action = Some(QueueControl::AllowKill {
                         app_id: prompt.app_id.clone(),
                     });
                 }
-                if ui.add(secondary_button(ui, "Skip app")).clicked() {
+                if secondary_button(ui, "Skip app").clicked() {
                     action = Some(QueueControl::SkipApp {
                         app_id: prompt.app_id.clone(),
                     });
                 }
-                if ui.add(secondary_button(ui, "Skip current")).clicked() {
+                if secondary_button(ui, "Skip current").clicked() {
                     action = Some(QueueControl::SkipCurrent);
                 }
-                if ui.add(ghost_button(ui, "Abort")).clicked() {
+                if ghost_button(ui, "Abort").clicked() {
                     action = Some(QueueControl::Abort);
                 }
             });

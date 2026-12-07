@@ -35,6 +35,11 @@ pub struct Tokens {
     pub danger: Color32,
     pub danger_soft: Color32,
     pub stripe: Color32,
+    pub divider: Color32,
+    pub overlay_hover: Color32,
+    pub overlay_pressed: Color32,
+    pub accent_tint: Color32,
+    pub accent_pressed: Color32,
 }
 
 pub const LIGHT: Tokens = Tokens {
@@ -62,6 +67,11 @@ pub const LIGHT: Tokens = Tokens {
     danger: Color32::from_rgb(180, 35, 24),
     danger_soft: Color32::from_rgb(253, 231, 229),
     stripe: Color32::from_rgb(247, 249, 251),
+    divider: Color32::from_rgba_unmultiplied_const(26, 36, 48, 18),
+    overlay_hover: Color32::from_rgba_unmultiplied_const(26, 36, 48, 16),
+    overlay_pressed: Color32::from_rgba_unmultiplied_const(26, 36, 48, 30),
+    accent_tint: Color32::from_rgba_unmultiplied_const(15, 108, 189, 30),
+    accent_pressed: Color32::from_rgb(10, 79, 140),
 };
 
 pub const DARK: Tokens = Tokens {
@@ -89,7 +99,104 @@ pub const DARK: Tokens = Tokens {
     danger: Color32::from_rgb(239, 154, 154),
     danger_soft: Color32::from_rgb(58, 29, 29),
     stripe: Color32::from_rgb(30, 37, 47),
+    divider: Color32::from_rgba_unmultiplied_const(230, 234, 240, 14),
+    overlay_hover: Color32::from_rgba_unmultiplied_const(255, 255, 255, 16),
+    overlay_pressed: Color32::from_rgba_unmultiplied_const(255, 255, 255, 28),
+    accent_tint: Color32::from_rgba_unmultiplied_const(45, 108, 181, 60),
+    accent_pressed: Color32::from_rgb(35, 92, 158),
 };
+
+#[derive(Clone, Copy)]
+struct IconTint {
+    background: Color32,
+    foreground: Color32,
+}
+
+const ICON_TINTS_LIGHT: [IconTint; 8] = [
+    IconTint {
+        background: Color32::from_rgb(227, 238, 250),
+        foreground: Color32::from_rgb(29, 78, 122),
+    },
+    IconTint {
+        background: Color32::from_rgb(224, 241, 238),
+        foreground: Color32::from_rgb(20, 88, 79),
+    },
+    IconTint {
+        background: Color32::from_rgb(230, 242, 226),
+        foreground: Color32::from_rgb(44, 91, 34),
+    },
+    IconTint {
+        background: Color32::from_rgb(247, 238, 220),
+        foreground: Color32::from_rgb(107, 74, 16),
+    },
+    IconTint {
+        background: Color32::from_rgb(248, 231, 233),
+        foreground: Color32::from_rgb(122, 47, 59),
+    },
+    IconTint {
+        background: Color32::from_rgb(237, 232, 247),
+        foreground: Color32::from_rgb(74, 58, 120),
+    },
+    IconTint {
+        background: Color32::from_rgb(232, 237, 244),
+        foreground: Color32::from_rgb(51, 70, 92),
+    },
+    IconTint {
+        background: Color32::from_rgb(242, 236, 227),
+        foreground: Color32::from_rgb(90, 74, 51),
+    },
+];
+
+const ICON_TINTS_DARK: [IconTint; 8] = [
+    IconTint {
+        background: Color32::from_rgb(30, 52, 74),
+        foreground: Color32::from_rgb(168, 205, 239),
+    },
+    IconTint {
+        background: Color32::from_rgb(24, 58, 54),
+        foreground: Color32::from_rgb(143, 212, 200),
+    },
+    IconTint {
+        background: Color32::from_rgb(35, 58, 36),
+        foreground: Color32::from_rgb(168, 210, 161),
+    },
+    IconTint {
+        background: Color32::from_rgb(58, 47, 27),
+        foreground: Color32::from_rgb(226, 196, 142),
+    },
+    IconTint {
+        background: Color32::from_rgb(61, 36, 41),
+        foreground: Color32::from_rgb(235, 166, 175),
+    },
+    IconTint {
+        background: Color32::from_rgb(46, 39, 69),
+        foreground: Color32::from_rgb(193, 178, 232),
+    },
+    IconTint {
+        background: Color32::from_rgb(35, 47, 61),
+        foreground: Color32::from_rgb(174, 194, 216),
+    },
+    IconTint {
+        background: Color32::from_rgb(51, 44, 35),
+        foreground: Color32::from_rgb(214, 195, 165),
+    },
+];
+
+/// Deterministic, low-saturation fallback tile colors for a display name.
+pub fn icon_tint(dark: bool, name: &str) -> (Color32, Color32) {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in name.as_bytes() {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    let palette = if dark {
+        &ICON_TINTS_DARK
+    } else {
+        &ICON_TINTS_LIGHT
+    };
+    let tint = palette[(hash % palette.len() as u64) as usize];
+    (tint.background, tint.foreground)
+}
 
 pub fn tokens(ui: &Ui) -> &'static Tokens {
     tokens_for(ui.visuals().dark_mode)
@@ -321,7 +428,7 @@ fn palette(dark: bool) -> Visuals {
 
     widgets.active.bg_fill = tokens.pressed;
     widgets.active.weak_bg_fill = tokens.pressed;
-    widgets.active.bg_stroke = Stroke::new(1.0, tokens.focus);
+    widgets.active.bg_stroke = Stroke::new(1.0, tokens.border_strong);
     widgets.active.fg_stroke = Stroke::new(1.0, tokens.text);
     widgets.active.corner_radius = CornerRadius::same(4);
     widgets.active.expansion = 0.0;
@@ -400,6 +507,23 @@ mod tests {
         );
     }
 
+    fn over(foreground: Color32, background: Color32) -> Color32 {
+        let [red, green, blue, alpha] = foreground.to_srgba_unmultiplied();
+        let alpha = f32::from(alpha) / 255.0;
+        let mix = |foreground: u8, background: u8| {
+            (f32::from(foreground) * alpha + f32::from(background) * (1.0 - alpha)).round() as u8
+        };
+        Color32::from_rgb(
+            mix(red, background.r()),
+            mix(green, background.g()),
+            mix(blue, background.b()),
+        )
+    }
+
+    fn tinted(color: Color32, alpha: u8) -> Color32 {
+        Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), alpha)
+    }
+
     #[test]
     fn light_palette_meets_contrast_targets() {
         for background in [LIGHT.canvas, LIGHT.surface] {
@@ -428,5 +552,70 @@ mod tests {
         assert_contrast(DARK.warning, DARK.warning_soft, 4.5, "dark warning");
         assert_contrast(DARK.danger, DARK.danger_soft, 4.5, "dark danger");
         assert_contrast(DARK.focus, DARK.canvas, 3.0, "dark focus");
+    }
+
+    #[test]
+    fn icon_tints_meet_contrast_targets() {
+        for (dark, palette) in [(false, &ICON_TINTS_LIGHT), (true, &ICON_TINTS_DARK)] {
+            let label = if dark { "dark" } else { "light" };
+            for tint in palette {
+                assert_contrast(
+                    tint.foreground,
+                    tint.background,
+                    4.5,
+                    &format!("{label} icon tint"),
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn icon_tint_is_deterministic() {
+        assert_eq!(icon_tint(false, "Spotify"), icon_tint(false, "Spotify"));
+        assert_eq!(icon_tint(true, "Spotify"), icon_tint(true, "Spotify"));
+        let samples = ["A", "7", "Steam", "Microsoft Edge"];
+        let first = samples.map(|name| icon_tint(false, name));
+        assert!(first.windows(2).any(|pair| pair[0] != pair[1]));
+    }
+
+    #[test]
+    fn translucent_fills_keep_text_readable() {
+        for background in [LIGHT.canvas, LIGHT.surface] {
+            let accent = over(LIGHT.accent_tint, background);
+            assert_contrast(LIGHT.accent_text, accent, 4.5, "light accent tint");
+            let divider = over(LIGHT.divider, background);
+            assert!(
+                contrast(divider, background) > 1.03,
+                "light divider invisible"
+            );
+        }
+        for background in [DARK.canvas, DARK.surface] {
+            let accent = over(DARK.accent_tint, background);
+            assert_contrast(DARK.accent_text, accent, 4.5, "dark accent tint");
+            let divider = over(DARK.divider, background);
+            assert!(
+                contrast(divider, background) > 1.03,
+                "dark divider invisible"
+            );
+        }
+        for (background, alpha, tones) in [
+            (
+                LIGHT.canvas,
+                16,
+                [LIGHT.success, LIGHT.warning, LIGHT.danger],
+            ),
+            (
+                LIGHT.surface,
+                16,
+                [LIGHT.success, LIGHT.warning, LIGHT.danger],
+            ),
+            (DARK.canvas, 44, [DARK.success, DARK.warning, DARK.danger]),
+            (DARK.surface, 44, [DARK.success, DARK.warning, DARK.danger]),
+        ] {
+            for tone in tones {
+                let fill = over(tinted(tone, alpha), background);
+                assert_contrast(tone, fill, 4.5, "badge tint");
+            }
+        }
     }
 }

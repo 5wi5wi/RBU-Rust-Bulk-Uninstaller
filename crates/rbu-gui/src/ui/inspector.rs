@@ -58,8 +58,7 @@ fn body(
                 .truncate(),
             );
         });
-        if ui
-            .add(ghost_button(ui, "Close"))
+        if ghost_button(ui, "Close")
             .on_hover_text("Close details")
             .clicked()
         {
@@ -140,22 +139,26 @@ fn body(
     ui.add_space(8.0);
     ui.horizontal_wrapped(|ui| {
         if ui
-            .add_enabled(
-                app.install_location.is_some(),
-                secondary_button(ui, "Open folder"),
-            )
+            .add_enabled_ui(app.install_location.is_some(), |ui| {
+                secondary_button(ui, "Open folder")
+            })
+            .inner
             .clicked()
         {
             actions.push(RowAction::OpenInstallDir(app.id.clone()));
         }
         if ui
-            .add_enabled(app.registry_key.is_some(), secondary_button(ui, "Regedit"))
+            .add_enabled_ui(app.registry_key.is_some(), |ui| {
+                secondary_button(ui, "Regedit")
+            })
+            .inner
             .clicked()
         {
             actions.push(RowAction::OpenRegedit(app.id.clone()));
         }
         if ui
-            .add_enabled(command.is_some(), secondary_button(ui, "Copy command"))
+            .add_enabled_ui(command.is_some(), |ui| secondary_button(ui, "Copy command"))
+            .inner
             .clicked()
         {
             if let Some(command) = command {
@@ -173,24 +176,26 @@ fn body(
             ui.label(RichText::new("No note").size(12.0).color(tokens.text_faint));
         }
     }
-    if ui
-        .add(ghost_button(
-            ui,
-            if model.note_for(app).is_some() {
-                "Edit note"
-            } else {
-                "Add note"
-            },
-        ))
-        .clicked()
+    if ghost_button(
+        ui,
+        if model.note_for(app).is_some() {
+            "Edit note"
+        } else {
+            "Add note"
+        },
+    )
+    .clicked()
     {
         actions.push(RowAction::EditNote(app.id.clone()));
     }
 
     ui.add_space(12.0);
-    let uninstall = primary_button(ui, "Uninstall");
     if ui
-        .add_sized([ui.available_width(), 28.0], uninstall)
+        .with_layout(
+            egui::Layout::top_down_justified(egui::Align::Center),
+            |ui| primary_button(ui, "Uninstall"),
+        )
+        .inner
         .clicked()
     {
         actions.push(RowAction::Uninstall(app.id.clone()));
@@ -226,7 +231,7 @@ fn mono_block(ui: &mut Ui, text: &str) {
     let tokens = *theme::tokens(ui);
     egui::Frame::new()
         .fill(tokens.sunken)
-        .stroke(egui::Stroke::new(1.0, tokens.border))
+        .stroke(egui::Stroke::new(1.0, tokens.border.gamma_multiply(0.6)))
         .corner_radius(egui::CornerRadius::same(4))
         .inner_margin(egui::Margin::symmetric(7, 5))
         .show(ui, |ui| {

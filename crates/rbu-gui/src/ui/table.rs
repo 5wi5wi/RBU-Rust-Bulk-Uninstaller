@@ -1,18 +1,17 @@
 use std::sync::mpsc::Sender;
 
 use egui::{
-    Align, Color32, FontId, Layout, Rect, RichText, Sense, Ui, Vec2, WidgetInfo, WidgetType,
+    pos2, Align, Color32, FontId, Layout, Rect, RichText, Sense, Ui, Vec2, WidgetInfo, WidgetType,
 };
 use egui_extras::{Column, TableBuilder};
-use rbu_core::{AppEntry, AppSource};
+use rbu_core::{AppEntry, AppSource, CertificateStatus, QuietSupport};
 
 use crate::state::sort::{source_label, SortKey};
 use crate::state::view_model::{
-    architecture_label, certificate_label, format_date, format_size, installer_label, quiet_label,
-    AppListModel,
+    architecture_label, format_date, format_size, installer_label, quiet_label, AppListModel,
 };
 use crate::theme;
-use crate::ui::{app_icon, certificate_tone, quiet_tone, status_mark};
+use crate::ui::{app_icon, badge, certificate_tone, status_cell, Tone};
 use crate::worker::icons::{IconCache, IconRequest};
 
 pub enum RowAction {
@@ -34,10 +33,13 @@ pub fn show(
     icon_requests: &Sender<IconRequest>,
     actions: &mut Vec<RowAction>,
 ) {
-    // The table paints a divider at every column by default; row stripes already
-    // carry the rhythm, so drop the grid without changing any other separator.
+    // The table paints a divider at every column by default; row hairlines carry
+    // the rhythm, so drop the vertical grid without changing other separators.
     ui.scope(|ui| {
+        let tokens = *theme::tokens(ui);
         ui.visuals_mut().widgets.noninteractive.bg_stroke = egui::Stroke::NONE;
+        ui.visuals_mut().selection.stroke = egui::Stroke::new(1.0, tokens.text);
+        let table_rect = ui.max_rect();
         let available = ui.available_width();
         let compact = available < 900.0;
         let width_id = egui::Id::new("apps-table-width");
@@ -45,27 +47,28 @@ pub fn show(
         let resized = last.is_some_and(|last| (last - available).abs() > 1.0);
         ui.data_mut(|data| data.insert_temp(width_id, available));
 
+        let mut header_bottom = None;
         let mut builder = TableBuilder::new(ui)
             .id_salt("apps-table")
-            .striped(true)
+            .striped(false)
             .resizable(true)
             .sense(Sense::click())
             .cell_layout(Layout::left_to_right(Align::Center))
-            .column(Column::exact(28.0))
-            .column(Column::exact(28.0))
-            .column(Column::remainder().at_least(140.0).clip(true));
+            .column(Column::exact(26.0))
+            .column(Column::exact(30.0))
+            .column(Column::remainder().at_least(150.0).clip(true));
         if !compact {
-            builder = builder.column(Column::initial(126.0).at_least(90.0).clip(true));
+            builder = builder.column(Column::initial(120.0).at_least(90.0).clip(true));
         }
         builder = builder
-            .column(Column::initial(136.0).at_least(100.0).clip(true))
-            .column(Column::initial(78.0).at_least(65.0).clip(true))
-            .column(Column::initial(82.0).at_least(78.0).clip(true));
+            .column(Column::initial(112.0).at_least(96.0).clip(true))
+            .column(Column::initial(82.0).at_least(68.0).clip(true))
+            .column(Column::initial(88.0).at_least(80.0).clip(true));
         if !compact {
             builder = builder
-                .column(Column::initial(72.0).at_least(66.0).clip(true))
-                .column(Column::initial(88.0).at_least(86.0).clip(true))
-                .column(Column::initial(74.0).at_least(68.0).clip(true));
+                .column(Column::initial(68.0).at_least(62.0).clip(true))
+                .column(Column::initial(90.0).at_least(84.0).clip(true))
+                .column(Column::initial(72.0).at_least(64.0).clip(true));
         }
         let table = builder;
         if resized {
@@ -75,7 +78,7 @@ pub fn show(
         let sorted = model.sort.key;
         let ascending = model.sort.ascending;
         table
-            .header(26.0, |mut header| {
+            .header(30.0, |mut header| {
                 header.col(|_| {});
                 header.col(|_| {});
                 sortable_header(
@@ -154,9 +157,10 @@ pub fn show(
                         actions,
                     );
                 }
+                header_bottom = Some(header.response().rect.bottom());
             })
             .body(|body| {
-                body.rows(26.0, model.filtered_indices.len(), |mut row| {
+                body.rows(30.0, model.filtered_indices.len(), |mut row| {
                     let index = model.filtered_indices[row.index()];
                     let app = &model.apps[index];
                     let app_id = app.id.clone();
@@ -164,12 +168,29 @@ pub fn show(
                     row.set_selected(focused);
 
                     row.col(|ui| {
+                        let rect = ui.max_rect();
+                        let clip = ui.clip_rect();
+                        let y = (rect.bottom() - 1.0).round();
+                        let line = Rect::from_min_max(
+                            pos2(table_rect.left(), y),
+                            pos2(table_rect.right(), y + 1.0),
+                        );
+                        let viewport = Rect::from_min_max(
+                            pos2(table_rect.left(), clip.top()),
+                            pos2(table_rect.right(), clip.bottom()),
+                        );
+                        if line.intersects(viewport) {
+                            ui.painter().with_clip_rect(viewport).rect_filled(
+                                line,
+                                0.0,
+                                tokens.divider,
+                            );
+                        }
                         if model.selected.contains(&app_id) {
-                            let rect = ui.max_rect();
                             ui.painter().rect_filled(
                                 Rect::from_min_size(rect.left_top(), Vec2::new(2.0, rect.height())),
                                 0.0,
-                                theme::tokens(ui).accent,
+                                tokens.accent,
                             );
                         }
                         let mut selected = model.selected.contains(&app_id);
@@ -187,7 +208,7 @@ pub fn show(
                         }
                     });
                     row.col(|ui| {
-                        app_icon(ui, app, 18.0, icons, icon_requests);
+                        app_icon(ui, app, 20.0, icons, icon_requests);
                     });
                     row.col(|ui| {
                         name_cell(ui, app, model);
@@ -213,10 +234,11 @@ pub fn show(
                     });
                     row.col(|ui| {
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            ui.add_space(8.0);
                             ui.label(mono(
                                 ui,
                                 &format_size(app.estimated_size_bytes),
-                                theme::tokens(ui).text,
+                                tokens.text,
                             ))
                             .on_hover_text("Estimated installed size");
                         });
@@ -233,20 +255,10 @@ pub fn show(
                             );
                         });
                         row.col(|ui| {
-                            status_mark(
-                                ui,
-                                certificate_label(app.certificate_status),
-                                certificate_tone(app.certificate_status),
-                                "Authenticode status of the uninstaller",
-                            );
+                            certificate_cell(ui, app.certificate_status);
                         });
                         row.col(|ui| {
-                            status_mark(
-                                ui,
-                                quiet_label(app.quiet_support),
-                                quiet_tone(app.quiet_support),
-                                "Whether a silent uninstall command is known",
-                            );
+                            quiet_cell(ui, app.quiet_support);
                         });
                     }
 
@@ -306,6 +318,18 @@ pub fn show(
                     });
                 });
             });
+
+        if let Some(bottom) = header_bottom {
+            let y = (bottom - 1.0).round();
+            ui.painter().rect_filled(
+                Rect::from_min_max(
+                    pos2(table_rect.left(), y),
+                    pos2(table_rect.right(), y + 1.0),
+                ),
+                0.0,
+                tokens.divider,
+            );
+        }
     });
 }
 
@@ -336,8 +360,11 @@ fn sortable_header(
             .color(color);
         let button = egui::Button::new(text).frame(false);
         let response = if right_aligned {
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| ui.add(button))
-                .inner
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.add_space(8.0);
+                ui.add(button)
+            })
+            .inner
         } else {
             ui.add(button)
         };
@@ -348,6 +375,50 @@ fn sortable_header(
             actions.push(RowAction::Sort(key));
         }
     });
+}
+
+fn certificate_cell(ui: &mut Ui, status: CertificateStatus) {
+    let tone = certificate_tone(status);
+    let label = match status {
+        CertificateStatus::Valid => "Signed",
+        CertificateStatus::Invalid => "Invalid",
+        CertificateStatus::Unsigned => "Unsigned",
+        CertificateStatus::Unchecked => "Unchecked",
+    };
+    status_cell(ui, label, tone, "Authenticode status of the uninstaller");
+}
+
+fn quiet_cell(ui: &mut Ui, support: QuietSupport) {
+    match support {
+        QuietSupport::Supported => {
+            badge(
+                ui,
+                "Quiet",
+                Tone::Success,
+                "A silent uninstall command is known",
+            );
+        }
+        QuietSupport::Uncertain => {
+            badge(
+                ui,
+                "Maybe",
+                Tone::Warning,
+                "A silent uninstall command may work",
+            );
+        }
+        QuietSupport::Unsupported => {
+            ui.label(
+                RichText::new("Interactive")
+                    .size(11.0)
+                    .color(theme::muted(ui)),
+            )
+            .on_hover_text("The uninstaller requires interaction");
+        }
+        QuietSupport::Unknown => {
+            ui.label(RichText::new("Unknown").size(11.0).color(theme::faint(ui)))
+                .on_hover_text(quiet_label(support));
+        }
+    }
 }
 
 fn mono(_ui: &Ui, text: &str, color: Color32) -> RichText {
