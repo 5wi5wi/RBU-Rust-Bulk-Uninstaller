@@ -156,11 +156,10 @@ fn body(
         {
             actions.push(RowAction::OpenRegedit(app.id.clone()));
         }
-        if ui
-            .add_enabled_ui(command.is_some(), |ui| secondary_button(ui, "Copy command"))
-            .inner
-            .clicked()
-        {
+        let copy = ui
+            .add_enabled_ui(command.is_some(), |ui| secondary_button(ui, "Copy cmd"))
+            .inner;
+        if copy.on_hover_text("Copy uninstall command").clicked() {
             if let Some(command) = command {
                 actions.push(RowAction::CopyCommand(command.to_owned()));
             }

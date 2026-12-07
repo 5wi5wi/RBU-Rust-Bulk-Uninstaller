@@ -348,17 +348,21 @@ pub fn danger_button(ui: &mut Ui, text: impl Into<String>) -> Response {
 
 pub fn danger_ghost_button(ui: &mut Ui, text: impl Into<String>) -> Response {
     let tokens = *theme::tokens(ui);
-    let color = if ui.is_enabled() {
-        tokens.danger
-    } else {
-        tokens.text_faint
-    };
+    let enabled = ui.is_enabled();
     ui.scope(|ui| {
-        let widgets = &mut ui.style_mut().visuals.widgets;
+        let visuals = &mut ui.style_mut().visuals;
+        visuals.override_text_color = (!enabled).then_some(tokens.text_faint);
+        let widgets = &mut visuals.widgets;
         widgets.noninteractive.weak_bg_fill = Color32::TRANSPARENT;
         widgets.inactive.weak_bg_fill = Color32::TRANSPARENT;
         widgets.hovered.weak_bg_fill = tint(tokens.danger, 28);
         widgets.active.weak_bg_fill = tint(tokens.danger, 44);
+        if enabled {
+            widgets.noninteractive.fg_stroke = Stroke::new(1.0, tokens.text_muted);
+            widgets.inactive.fg_stroke = Stroke::new(1.0, tokens.text_muted);
+            widgets.hovered.fg_stroke = Stroke::new(1.0, tokens.danger);
+            widgets.active.fg_stroke = Stroke::new(1.0, tokens.danger);
+        }
         for state in [
             &mut widgets.noninteractive,
             &mut widgets.inactive,
@@ -368,7 +372,7 @@ pub fn danger_ghost_button(ui: &mut Ui, text: impl Into<String>) -> Response {
             state.bg_stroke = Stroke::NONE;
         }
         ui.add(
-            egui::Button::new(RichText::new(text.into()).size(13.0).color(color))
+            egui::Button::new(RichText::new(text.into()).size(13.0))
                 .frame(true)
                 .corner_radius(CornerRadius::same(4))
                 .min_size(egui::vec2(0.0, 26.0)),

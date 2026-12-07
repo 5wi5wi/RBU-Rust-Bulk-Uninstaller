@@ -194,7 +194,7 @@ pub fn show(ui: &mut Ui, state: &mut StartupUiState, commands: &Sender<GuiComman
                                 .font(egui::FontId::monospace(11.5))
                                 .color(tokens.text_muted),
                         )
-                        .truncate(),
+                        .wrap_mode(egui::TextWrapMode::Truncate),
                     )
                     .on_hover_text(&entry.command);
                 });

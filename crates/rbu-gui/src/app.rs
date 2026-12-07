@@ -332,13 +332,20 @@ impl RbuApp {
 
                         let can_rescan =
                             !self.scanning && !self.wizard.open && self.tab == Tab::Applications;
+                        let rescan_label = if self.scanning {
+                            "Scanning…"
+                        } else {
+                            "Rescan"
+                        };
+                        let rescan_tip = if self.scanning {
+                            "Scanning installed applications…"
+                        } else {
+                            "Rescan installed applications (F5)"
+                        };
                         let rescan = ui
-                            .add_enabled_ui(can_rescan, |ui| ui::ghost_button(ui, "Rescan"))
+                            .add_enabled_ui(can_rescan, |ui| ui::ghost_button(ui, rescan_label))
                             .inner;
-                        if rescan
-                            .on_hover_text("Rescan installed applications (F5)")
-                            .clicked()
-                        {
+                        if rescan.on_hover_text(rescan_tip).clicked() {
                             self.scanning = true;
                             let _ = self.command_tx.send(GuiCommand::Rescan);
                         }
@@ -446,16 +453,31 @@ impl RbuApp {
             .show(root, |ui| {
                 ui.set_min_height(18.0);
                 ui.horizontal(|ui| {
-                    ui.label(
-                        egui::RichText::new(format!(
+                    let summary = match self.tab {
+                        Tab::Applications => format!(
                             "{} shown / {} total",
                             self.model.visible_count(),
                             self.model.apps.len()
-                        ))
-                        .size(11.0)
-                        .color(tokens.text_muted),
+                        ),
+                        Tab::Startup => match &self.startup.listing {
+                            Some(listing) => format!(
+                                "{} enabled · {} startup items",
+                                listing.entries.iter().filter(|entry| entry.enabled).count(),
+                                listing.entries.len()
+                            ),
+                            None => "Loading startup entries…".to_owned(),
+                        },
+                    };
+                    ui.label(
+                        egui::RichText::new(summary)
+                            .size(11.0)
+                            .color(tokens.text_muted),
                     );
-                    let selected = self.model.selected_count();
+                    let selected = if self.tab == Tab::Applications {
+                        self.model.selected_count()
+                    } else {
+                        0
+                    };
                     if selected > 0 {
                         ui.label(egui::RichText::new("·").size(11.0).color(tokens.text_faint));
                         ui.label(
@@ -558,19 +580,10 @@ impl RbuApp {
                     });
                     return;
                 }
-                if self.scanning {
-                    ui.add(
-                        egui::ProgressBar::new(0.0)
-                            .animate(true)
-                            .desired_width(ui.available_width())
-                            .text("Scanning installed apps…"),
-                    );
-                    ui.add_space(6.0);
-                    if self.model.apps.is_empty() {
+                if self.model.apps.is_empty() {
+                    if self.scanning {
                         return;
                     }
-                }
-                if self.model.apps.is_empty() {
                     if Self::empty_state(
                         ui,
                         "No applications found",
