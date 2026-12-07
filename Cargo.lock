@@ -2537,7 +2537,6 @@ dependencies = [
  "rbu-win32",
  "serde",
  "serde_json",
- "tempfile",
  "winresource",
 ]
 

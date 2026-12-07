@@ -149,6 +149,20 @@ fn app(install: &Path, registry_key: RegistryKey) -> AppEntry {
     app
 }
 
+// SafetyEngine canonicalizes real candidates, so mocked app paths must use the
+// same long-form root or GitHub's 8.3 TEMP path breaks overlap/score matching.
+fn canonical_root(path: &Path) -> PathBuf {
+    let canonical = std::fs::canonicalize(path).unwrap();
+    let text = canonical.to_string_lossy();
+    if let Some(rest) = text.strip_prefix(r"\\?\UNC\") {
+        PathBuf::from(format!(r"\\{rest}"))
+    } else if let Some(rest) = text.strip_prefix(r"\\?\") {
+        PathBuf::from(rest)
+    } else {
+        canonical
+    }
+}
+
 fn fixture() -> (
     tempfile::TempDir,
     SystemPaths,
@@ -159,7 +173,8 @@ fn fixture() -> (
     PathBuf,
 ) {
     let temp = tempfile::TempDir::new().unwrap();
-    let paths = SystemPaths::for_test(temp.path());
+    let root = canonical_root(temp.path());
+    let paths = SystemPaths::for_test(&root);
     let install = paths
         .program_files
         .as_ref()
