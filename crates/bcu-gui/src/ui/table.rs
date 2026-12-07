@@ -2,7 +2,7 @@ use std::sync::mpsc::Sender;
 
 use bcu_core::{AppEntry, AppSource};
 use egui::{
-    Align, Align2, Color32, FontId, Layout, RichText, Sense, Ui, Vec2, WidgetInfo, WidgetType,
+    Align, Color32, FontId, Layout, Rect, RichText, Sense, Ui, Vec2, WidgetInfo, WidgetType,
 };
 use egui_extras::{Column, TableBuilder};
 
@@ -12,12 +12,13 @@ use crate::state::view_model::{
     AppListModel,
 };
 use crate::theme;
-use crate::ui::{badge, certificate_tone, quiet_tone};
+use crate::ui::{app_icon, certificate_tone, quiet_tone, status_mark};
 use crate::worker::icons::{IconCache, IconRequest};
 
 pub enum RowAction {
     ToggleSelection(String),
-    SelectOnly(String),
+    Focus(String),
+    ClearFocus,
     Sort(SortKey),
     EditNote(String),
     Uninstall(String),
@@ -33,252 +34,279 @@ pub fn show(
     icon_requests: &Sender<IconRequest>,
     actions: &mut Vec<RowAction>,
 ) {
-    let table = TableBuilder::new(ui)
-        .id_salt("apps-table")
-        .striped(true)
-        .resizable(true)
-        .sense(Sense::click())
-        .cell_layout(Layout::left_to_right(Align::Center))
-        .column(Column::exact(28.0))
-        .column(Column::exact(28.0))
-        .column(Column::initial(250.0).at_least(140.0).clip(true))
-        .column(Column::initial(150.0).at_least(90.0).clip(true))
-        .column(Column::initial(80.0).at_least(60.0).clip(true))
-        .column(Column::initial(80.0).at_least(65.0).clip(true))
-        .column(Column::initial(90.0).at_least(80.0).clip(true))
-        .column(Column::initial(80.0).at_least(70.0).clip(true))
-        .column(Column::initial(100.0).at_least(90.0).clip(true))
-        .column(Column::initial(90.0).at_least(70.0).clip(true))
-        .column(Column::remainder().at_least(120.0).clip(true));
+    // The table paints a divider at every column by default; row stripes already
+    // carry the rhythm, so drop the grid without changing any other separator.
+    ui.scope(|ui| {
+        ui.visuals_mut().widgets.noninteractive.bg_stroke = egui::Stroke::NONE;
+        let available = ui.available_width();
+        let compact = available < 900.0;
+        let width_id = egui::Id::new("apps-table-width");
+        let last: Option<f32> = ui.data(|data| data.get_temp(width_id));
+        let resized = last.is_some_and(|last| (last - available).abs() > 1.0);
+        ui.data_mut(|data| data.insert_temp(width_id, available));
 
-    let sorted = model.sort.key;
-    let ascending = model.sort.ascending;
-    table
-        .header(26.0, |mut header| {
-            header.col(|_| {});
-            header.col(|_| {});
-            sortable_header(
-                &mut header,
-                "Name",
-                SortKey::Name,
-                sorted,
-                ascending,
-                false,
-                actions,
-            );
-            sortable_header(
-                &mut header,
-                "Publisher",
-                SortKey::Publisher,
-                sorted,
-                ascending,
-                false,
-                actions,
-            );
-            sortable_header(
-                &mut header,
-                "Version",
-                SortKey::Version,
-                sorted,
-                ascending,
-                false,
-                actions,
-            );
-            sortable_header(
-                &mut header,
-                "Size",
-                SortKey::Size,
-                sorted,
-                ascending,
-                true,
-                actions,
-            );
-            sortable_header(
-                &mut header,
-                "Install date",
-                SortKey::InstallDate,
-                sorted,
-                ascending,
-                false,
-                actions,
-            );
-            sortable_header(
-                &mut header,
-                "Source",
-                SortKey::Source,
-                sorted,
-                ascending,
-                false,
-                actions,
-            );
-            sortable_header(
-                &mut header,
-                "Certificate",
-                SortKey::Certificate,
-                sorted,
-                ascending,
-                false,
-                actions,
-            );
-            sortable_header(
-                &mut header,
-                "Quiet",
-                SortKey::Quiet,
-                sorted,
-                ascending,
-                false,
-                actions,
-            );
-            sortable_header(
-                &mut header,
-                "Custom note",
-                SortKey::Note,
-                sorted,
-                ascending,
-                false,
-                actions,
-            );
-        })
-        .body(|body| {
-            body.rows(26.0, model.filtered_indices.len(), |mut row| {
-                let index = model.filtered_indices[row.index()];
-                let app = &model.apps[index];
-                let app_id = app.id.clone();
+        let mut builder = TableBuilder::new(ui)
+            .id_salt("apps-table")
+            .striped(true)
+            .resizable(true)
+            .sense(Sense::click())
+            .cell_layout(Layout::left_to_right(Align::Center))
+            .column(Column::exact(28.0))
+            .column(Column::exact(28.0))
+            .column(Column::remainder().at_least(140.0).clip(true));
+        if !compact {
+            builder = builder.column(Column::initial(126.0).at_least(90.0).clip(true));
+        }
+        builder = builder
+            .column(Column::initial(136.0).at_least(100.0).clip(true))
+            .column(Column::initial(78.0).at_least(65.0).clip(true))
+            .column(Column::initial(82.0).at_least(78.0).clip(true));
+        if !compact {
+            builder = builder
+                .column(Column::initial(72.0).at_least(66.0).clip(true))
+                .column(Column::initial(88.0).at_least(86.0).clip(true))
+                .column(Column::initial(74.0).at_least(68.0).clip(true));
+        }
+        let table = builder;
+        if resized {
+            table.reset();
+        }
 
-                row.col(|ui| {
-                    let mut selected = model.selected.contains(&app_id);
-                    let response = ui.checkbox(&mut selected, "");
-                    response.widget_info(|| {
-                        WidgetInfo::selected(
-                            WidgetType::Checkbox,
-                            true,
-                            selected,
-                            "Select application",
-                        )
+        let sorted = model.sort.key;
+        let ascending = model.sort.ascending;
+        table
+            .header(26.0, |mut header| {
+                header.col(|_| {});
+                header.col(|_| {});
+                sortable_header(
+                    &mut header,
+                    "Name",
+                    SortKey::Name,
+                    sorted,
+                    ascending,
+                    false,
+                    actions,
+                );
+                if !compact {
+                    sortable_header(
+                        &mut header,
+                        "Publisher",
+                        SortKey::Publisher,
+                        sorted,
+                        ascending,
+                        false,
+                        actions,
+                    );
+                }
+                sortable_header(
+                    &mut header,
+                    "Version",
+                    SortKey::Version,
+                    sorted,
+                    ascending,
+                    false,
+                    actions,
+                );
+                sortable_header(
+                    &mut header,
+                    "Size",
+                    SortKey::Size,
+                    sorted,
+                    ascending,
+                    true,
+                    actions,
+                );
+                sortable_header(
+                    &mut header,
+                    "Install date",
+                    SortKey::InstallDate,
+                    sorted,
+                    ascending,
+                    false,
+                    actions,
+                );
+                if !compact {
+                    sortable_header(
+                        &mut header,
+                        "Source",
+                        SortKey::Source,
+                        sorted,
+                        ascending,
+                        false,
+                        actions,
+                    );
+                    sortable_header(
+                        &mut header,
+                        "Certificate",
+                        SortKey::Certificate,
+                        sorted,
+                        ascending,
+                        false,
+                        actions,
+                    );
+                    sortable_header(
+                        &mut header,
+                        "Quiet",
+                        SortKey::Quiet,
+                        sorted,
+                        ascending,
+                        false,
+                        actions,
+                    );
+                }
+            })
+            .body(|body| {
+                body.rows(26.0, model.filtered_indices.len(), |mut row| {
+                    let index = model.filtered_indices[row.index()];
+                    let app = &model.apps[index];
+                    let app_id = app.id.clone();
+                    let focused = model.focused.as_deref() == Some(app_id.as_str());
+                    row.set_selected(focused);
+
+                    row.col(|ui| {
+                        if model.selected.contains(&app_id) {
+                            let rect = ui.max_rect();
+                            ui.painter().rect_filled(
+                                Rect::from_min_size(rect.left_top(), Vec2::new(2.0, rect.height())),
+                                0.0,
+                                theme::tokens(ui).accent,
+                            );
+                        }
+                        let mut selected = model.selected.contains(&app_id);
+                        let response = ui.checkbox(&mut selected, "");
+                        response.widget_info(|| {
+                            WidgetInfo::selected(
+                                WidgetType::Checkbox,
+                                true,
+                                selected,
+                                "Select application",
+                            )
+                        });
+                        if response.changed() {
+                            actions.push(RowAction::ToggleSelection(app_id.clone()));
+                        }
                     });
-                    if response.changed() {
-                        actions.push(RowAction::ToggleSelection(app_id.clone()));
+                    row.col(|ui| {
+                        app_icon(ui, app, 18.0, icons, icon_requests);
+                    });
+                    row.col(|ui| {
+                        name_cell(ui, app, model);
+                    });
+                    if !compact {
+                        row.col(|ui| {
+                            let publisher = app.publisher.as_deref().unwrap_or("—");
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(publisher).size(12.0).color(theme::muted(ui)),
+                                )
+                                .truncate(),
+                            )
+                            .on_hover_text(publisher);
+                        });
                     }
-                });
-                row.col(|ui| {
-                    icon_cell(ui, app, icons, icon_requests);
-                });
-                row.col(|ui| {
-                    name_cell(ui, app, model);
-                });
-                row.col(|ui| {
-                    let publisher = app.publisher.as_deref().unwrap_or("—");
-                    ui.add(
-                        egui::Label::new(
-                            RichText::new(publisher).size(12.0).color(theme::muted(ui)),
-                        )
-                        .truncate(),
-                    )
-                    .on_hover_text(publisher);
-                });
-                row.col(|ui| {
-                    ui.label(mono(
-                        ui,
-                        app.version.as_deref().unwrap_or("—"),
-                        theme::muted(ui),
-                    ));
-                });
-                row.col(|ui| {
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    row.col(|ui| {
                         ui.label(mono(
                             ui,
-                            &format_size(app.estimated_size_bytes),
-                            theme::tokens(ui).text,
-                        ))
-                        .on_hover_text("Estimated installed size");
+                            app.version.as_deref().unwrap_or("—"),
+                            theme::muted(ui),
+                        ));
+                    });
+                    row.col(|ui| {
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            ui.label(mono(
+                                ui,
+                                &format_size(app.estimated_size_bytes),
+                                theme::tokens(ui).text,
+                            ))
+                            .on_hover_text("Estimated installed size");
+                        });
+                    });
+                    row.col(|ui| {
+                        ui.label(mono(ui, &format_date(app.install_date), theme::muted(ui)));
+                    });
+                    if !compact {
+                        row.col(|ui| {
+                            ui.label(
+                                RichText::new(source_label(app.source))
+                                    .size(11.5)
+                                    .color(theme::muted(ui)),
+                            );
+                        });
+                        row.col(|ui| {
+                            status_mark(
+                                ui,
+                                certificate_label(app.certificate_status),
+                                certificate_tone(app.certificate_status),
+                                "Authenticode status of the uninstaller",
+                            );
+                        });
+                        row.col(|ui| {
+                            status_mark(
+                                ui,
+                                quiet_label(app.quiet_support),
+                                quiet_tone(app.quiet_support),
+                                "Whether a silent uninstall command is known",
+                            );
+                        });
+                    }
+
+                    let response = row.response();
+                    if response.clicked() || response.secondary_clicked() {
+                        actions.push(RowAction::Focus(app_id.clone()));
+                    }
+                    response.context_menu(|ui| {
+                        if ui.button("Show details").clicked() {
+                            actions.push(RowAction::Focus(app_id.clone()));
+                            ui.close();
+                        }
+                        ui.separator();
+                        let open_dir = app.install_location.is_some();
+                        if ui
+                            .add_enabled(open_dir, egui::Button::new("Open install dir"))
+                            .clicked()
+                        {
+                            actions.push(RowAction::OpenInstallDir(app_id.clone()));
+                            ui.close();
+                        }
+                        if ui
+                            .add_enabled(
+                                app.registry_key.is_some(),
+                                egui::Button::new("Open in Regedit"),
+                            )
+                            .clicked()
+                        {
+                            actions.push(RowAction::OpenRegedit(app_id.clone()));
+                            ui.close();
+                        }
+                        let command = app
+                            .quiet_uninstall_string
+                            .as_deref()
+                            .or(app.uninstall_string.as_deref());
+                        if ui
+                            .add_enabled(
+                                command.is_some(),
+                                egui::Button::new("Copy uninstall command"),
+                            )
+                            .clicked()
+                        {
+                            if let Some(command) = command {
+                                actions.push(RowAction::CopyCommand(command.to_owned()));
+                            }
+                            ui.close();
+                        }
+                        if ui.button("Edit custom note").clicked() {
+                            actions.push(RowAction::EditNote(app_id.clone()));
+                            ui.close();
+                        }
+                        ui.separator();
+                        if ui.button("Uninstall").clicked() {
+                            actions.push(RowAction::Uninstall(app_id.clone()));
+                            ui.close();
+                        }
                     });
                 });
-                row.col(|ui| {
-                    ui.label(mono(ui, &format_date(app.install_date), theme::muted(ui)));
-                });
-                row.col(|ui| {
-                    ui.label(
-                        RichText::new(source_label(app.source))
-                            .size(11.5)
-                            .color(theme::muted(ui)),
-                    );
-                });
-                row.col(|ui| {
-                    badge(
-                        ui,
-                        certificate_label(app.certificate_status),
-                        certificate_tone(app.certificate_status),
-                        "Authenticode status of the uninstaller",
-                    );
-                });
-                row.col(|ui| {
-                    badge(
-                        ui,
-                        quiet_label(app.quiet_support),
-                        quiet_tone(app.quiet_support),
-                        "Whether a silent uninstall command is known",
-                    );
-                });
-                row.col(|ui| {
-                    if let Some(note) = model.note_for(app) {
-                        ui.add(egui::Label::new(RichText::new(note).size(12.0)).truncate())
-                            .on_hover_text(note);
-                    } else {
-                        ui.label(RichText::new("—").color(theme::muted(ui)));
-                    }
-                });
-
-                let response = row.response();
-                if response.secondary_clicked() && !model.selected.contains(&app_id) {
-                    actions.push(RowAction::SelectOnly(app_id.clone()));
-                }
-                response.context_menu(|ui| {
-                    let open_dir = app.install_location.is_some();
-                    if ui
-                        .add_enabled(open_dir, egui::Button::new("Open install dir"))
-                        .clicked()
-                    {
-                        actions.push(RowAction::OpenInstallDir(app_id.clone()));
-                        ui.close();
-                    }
-                    if ui
-                        .add_enabled(
-                            app.registry_key.is_some(),
-                            egui::Button::new("Open in Regedit"),
-                        )
-                        .clicked()
-                    {
-                        actions.push(RowAction::OpenRegedit(app_id.clone()));
-                        ui.close();
-                    }
-                    let command = app
-                        .quiet_uninstall_string
-                        .as_deref()
-                        .or(app.uninstall_string.as_deref());
-                    if ui
-                        .add_enabled(
-                            command.is_some(),
-                            egui::Button::new("Copy uninstall command"),
-                        )
-                        .clicked()
-                    {
-                        if let Some(command) = command {
-                            actions.push(RowAction::CopyCommand(command.to_owned()));
-                        }
-                        ui.close();
-                    }
-                    if ui.button("Edit custom note").clicked() {
-                        actions.push(RowAction::EditNote(app_id.clone()));
-                        ui.close();
-                    }
-                    ui.separator();
-                    if ui.button("Uninstall").clicked() {
-                        actions.push(RowAction::Uninstall(app_id.clone()));
-                        ui.close();
-                    }
-                });
             });
-        });
+    });
 }
 
 fn sortable_header(
@@ -328,48 +356,20 @@ fn mono(_ui: &Ui, text: &str, color: Color32) -> RichText {
         .color(color)
 }
 
-fn icon_cell(
-    ui: &mut Ui,
-    app: &AppEntry,
-    icons: &mut IconCache,
-    icon_requests: &Sender<IconRequest>,
-) {
-    if let Some(texture) = icons.texture(&app.id) {
-        ui.add(egui::Image::new(texture).fit_to_exact_size(Vec2::splat(18.0)));
-    } else {
-        let (rect, _) = ui.allocate_exact_size(Vec2::splat(18.0), Sense::hover());
-        let hue = app.display_name.bytes().fold(0u32, |acc, byte| {
-            acc.wrapping_mul(31).wrapping_add(u32::from(byte))
-        });
-        let color = Color32::from_rgb(
-            70 + (hue % 80) as u8,
-            80 + ((hue / 7) % 70) as u8,
-            95 + ((hue / 13) % 60) as u8,
-        );
-        ui.painter().rect_filled(rect, 3.0, color);
-        let initial = app
-            .display_name
-            .chars()
-            .next()
-            .map(|character| character.to_uppercase().to_string())
-            .unwrap_or_else(|| "?".into());
-        ui.painter().text(
-            rect.center(),
-            Align2::CENTER_CENTER,
-            initial,
-            FontId::proportional(10.5),
-            Color32::WHITE,
-        );
-        icons.request(app, icon_requests);
-    }
-}
-
 fn name_cell(ui: &mut Ui, app: &AppEntry, model: &AppListModel) {
     let mut text = app.display_name.clone();
     if app.is_orphaned {
         text.push_str("  [orphaned]");
     }
     let response = ui.add(egui::Label::new(text).truncate());
+    if model.note_for(app).is_some() {
+        let rect = ui.max_rect();
+        ui.painter().circle_filled(
+            egui::pos2(rect.right() - 5.0, rect.center().y),
+            2.0,
+            theme::tokens(ui).accent_text,
+        );
+    }
     let mut tooltip = app
         .install_location
         .as_ref()

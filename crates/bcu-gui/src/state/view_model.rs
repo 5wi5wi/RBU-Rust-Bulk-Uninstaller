@@ -14,6 +14,8 @@ pub struct AppListModel {
     pub sort: SortSpec,
     pub filtered_indices: Vec<usize>,
     pub selected: BTreeSet<String>,
+    /// Row shown in the inspector. Distinct from the uninstall selection.
+    pub focused: Option<String>,
     pub notes: BTreeMap<String, String>,
     haystacks: Vec<String>,
 }
@@ -67,6 +69,18 @@ impl AppListModel {
             .map(|index| self.apps[*index].id.as_str())
             .collect();
         self.selected.retain(|id| visible.contains(id.as_str()));
+        self.focused = self
+            .focused
+            .take()
+            .filter(|id| visible.contains(id.as_str()));
+    }
+
+    pub fn focus(&mut self, id: &str) {
+        self.focused = Some(id.to_owned());
+    }
+
+    pub fn focused_app(&self) -> Option<&AppEntry> {
+        self.focused.as_deref().and_then(|id| self.app(id))
     }
 
     pub fn toggle_selection(&mut self, id: &str) {
@@ -327,6 +341,15 @@ mod tests {
         model.apps[0].certificate_status = CertificateStatus::Unsigned;
         model.recompute();
         assert_eq!(model.visible_count(), 1);
+    }
+
+    #[test]
+    fn focus_clears_when_filtered_out() {
+        let mut model = model();
+        model.focus("Beta");
+        assert_eq!(model.focused_app().map(|app| app.id.as_str()), Some("Beta"));
+        model.set_search("alpha".into());
+        assert!(model.focused_app().is_none());
     }
 
     #[test]

@@ -1,13 +1,21 @@
+pub mod chrome;
+pub mod inspector;
 pub mod notes;
 pub mod startup;
 pub mod table;
 pub mod toolbar;
 pub mod wizard_ui;
 
-use bcu_core::{CleanupStatus, ConfidenceLevel, QueueItemStatus};
-use egui::{Color32, CornerRadius, Frame, Margin, Response, RichText, Stroke, Ui};
+use std::sync::mpsc::Sender;
+
+use bcu_core::{AppEntry, CleanupStatus, ConfidenceLevel, QueueItemStatus};
+use egui::{
+    Align2, Color32, CornerRadius, FontId, Frame, Margin, Response, RichText, Sense, Stroke,
+    StrokeKind, Ui, Vec2,
+};
 
 use crate::theme;
+use crate::worker::icons::{IconCache, IconRequest};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Tone {
@@ -58,6 +66,83 @@ pub fn badge(ui: &mut Ui, text: &str, tone: Tone, tooltip: &str) {
         })
         .response
         .on_hover_text(tooltip);
+}
+
+/// App icon, or a neutral monogram tile while the real icon loads.
+pub fn app_icon(
+    ui: &mut Ui,
+    app: &AppEntry,
+    size: f32,
+    icons: &mut IconCache,
+    requests: &Sender<IconRequest>,
+) {
+    if let Some(texture) = icons.texture(&app.id) {
+        ui.add(egui::Image::new(texture).fit_to_exact_size(Vec2::splat(size)));
+        return;
+    }
+    let (rect, _) = ui.allocate_exact_size(Vec2::splat(size), Sense::hover());
+    let tokens = *theme::tokens(ui);
+    ui.painter().rect(
+        rect,
+        4.0,
+        tokens.sunken,
+        Stroke::new(1.0, tokens.border),
+        StrokeKind::Inside,
+    );
+    let initial = app
+        .display_name
+        .chars()
+        .find(|character| character.is_alphanumeric())
+        .map(|character| character.to_uppercase().to_string())
+        .unwrap_or_else(|| "?".into());
+    ui.painter().text(
+        rect.center(),
+        Align2::CENTER_CENTER,
+        initial,
+        FontId::new((size * 0.54).max(9.0), theme::semibold_family()),
+        tokens.text_muted,
+    );
+    icons.request(app, requests);
+}
+
+/// Compact row status: tone dot plus label, no fill. Pills stay in dialogs.
+pub fn status_mark(ui: &mut Ui, text: &str, tone: Tone, tooltip: &str) {
+    let color = tone_color(ui, tone);
+    let response = ui
+        .horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 5.0;
+            let (rect, _) = ui.allocate_exact_size(Vec2::splat(6.0), Sense::hover());
+            ui.painter().circle_filled(rect.center(), 2.5, color);
+            ui.label(RichText::new(text).size(11.0).color(color));
+        })
+        .response;
+    response.on_hover_text(tooltip);
+}
+
+pub fn nav_tab(ui: &mut Ui, selected: bool, text: &str, tooltip: &str) -> Response {
+    let tokens = *theme::tokens(ui);
+    let (fill, color, font) = if selected {
+        (
+            tokens.accent_soft,
+            tokens.accent_text,
+            FontId::new(12.5, theme::semibold_family()),
+        )
+    } else {
+        (
+            Color32::TRANSPARENT,
+            tokens.text_muted,
+            FontId::proportional(12.5),
+        )
+    };
+    ui.add(
+        egui::Button::new(RichText::new(text).font(font).color(color))
+            .fill(fill)
+            .stroke(Stroke::NONE)
+            .corner_radius(CornerRadius::same(4))
+            .min_size(egui::vec2(0.0, 26.0))
+            .selected(selected),
+    )
+    .on_hover_text(tooltip)
 }
 
 pub fn chip(ui: &mut Ui, selected: bool, text: &str, tooltip: &str) -> Response {

@@ -1,5 +1,68 @@
 {
   "skills": {
+    "a-b-test-design": {
+      "commit": "42241ae6e1f74a536a731923b4ea3ec24a3a6a43",
+      "computedHash": "a371feedf4cd43d1295334a652094c454e1bd73440718f6f22625e9f91efd11f",
+      "skillPath": "prototyping-testing/skills/a-b-test-design/SKILL.md",
+      "source": "Owl-Listener/designer-skills",
+      "sourceType": "github"
+    },
+    "accessibility-audit": {
+      "commit": "42241ae6e1f74a536a731923b4ea3ec24a3a6a43",
+      "computedHash": "1e2704be3c5660aa511b25f416d15075acec4f5bcfddb41219e4897590a6530b",
+      "skillPath": "design-systems/skills/accessibility-audit/SKILL.md",
+      "source": "Owl-Listener/designer-skills",
+      "sourceType": "github"
+    },
+    "accessibility-test-plan": {
+      "commit": "42241ae6e1f74a536a731923b4ea3ec24a3a6a43",
+      "computedHash": "d673679d4bb94405c9f0c772ec8520447dd37c978c42a424363766b83c6d315d",
+      "skillPath": "prototyping-testing/skills/accessibility-test-plan/SKILL.md",
+      "source": "Owl-Listener/designer-skills",
+      "sourceType": "github"
+    },
+    "aesthetic-usability": {
+      "commit": "42241ae6e1f74a536a731923b4ea3ec24a3a6a43",
+      "computedHash": "eaa418d9080eb6faf98a6e468ada2587ba0e5f86413eda33dc392bda13d8f5fe",
+      "skillPath": "ui-design/skills/aesthetic-usability/SKILL.md",
+      "source": "Owl-Listener/designer-skills",
+      "sourceType": "github"
+    },
+    "affinity-diagram": {
+      "commit": "42241ae6e1f74a536a731923b4ea3ec24a3a6a43",
+      "computedHash": "19fa2fec4273281ba5a929dfdf58a2a1ed72b889b7b5bb069ed2da0a8601d576",
+      "skillPath": "design-research/skills/affinity-diagram/SKILL.md",
+      "source": "Owl-Listener/designer-skills",
+      "sourceType": "github"
+    },
+    "animation-principles": {
+      "commit": "42241ae6e1f74a536a731923b4ea3ec24a3a6a43",
+      "computedHash": "f9bf5549a4511b84eeb793f36801a2dd2d4d1ca28790eeeac5ef3152a8964758",
+      "skillPath": "interaction-design/skills/animation-principles/SKILL.md",
+      "source": "Owl-Listener/designer-skills",
+      "sourceType": "github"
+    },
+    "behavioural-analytics": {
+      "commit": "42241ae6e1f74a536a731923b4ea3ec24a3a6a43",
+      "computedHash": "7b627a8b3867932eae9fae763cb21ccc0fbdadcae783e66d74a88575826f19cb",
+      "skillPath": "design-research/skills/behavioural-analytics/SKILL.md",
+      "source": "Owl-Listener/designer-skills",
+      "sourceType": "github"
+    },
+    "business-design": {
+      "commit": "42241ae6e1f74a536a731923b4ea3ec24a3a6a43",
+      "computedHash": "1e83f066f2ce779d9b33e8ed21b27d7c335e2bd6ebc9a030399cb4e3273b6163",
+      "skillPath": "ux-strategy/skills/business-design/SKILL.md",
+      "source": "Owl-Listener/designer-skills",
+      "sourceType": "github"
+    },
+    "card-sort-analysis": {
+      "commit": "42241ae6e1f74a536a731923b4ea3ec24a3a6a43",
+      "computedHash": "66c10d399cdf60b9e4db767a1a6e6a7458a05d701339544c630fc24226457afc",
+      "skillPath": "design-research/skills/card-sort-analysis/SKILL.md",
+      "source": "Owl-Listener/designer-skills",
+      "sourceType": "github"
+    },
     "cargo-release": {
       "commit": "718070a7d622921b01687799a1f9613f36c6f615",
       "computedHash": "b221a6e9f70d86e17239dde47156f923b9c00d3099a94d1b4ed8d70f2e49d681",
@@ -7,11 +70,571 @@
       "source": "bobmatnyc/claude-mpm-skills",
       "sourceType": "github"
     },
+    "case-study": {
+      "commit": "42241ae6e1f74a536a731923b4ea3ec24a3a6a43",
+      "computedHash": "3b005b7832787362c3e1baee114ce776277ce59f3f504661429ba87a1a06d787",
+      "skillPath": "designer-toolkit/skills/case-study/SKILL.md",
+      "source": "Owl-Listener/designer-skills",
+      "sourceType": "github"
+    },
+    "click-test-plan": {
+      "commit": "42241ae6e1f74a536a731923b4ea3ec24a3a6a43",
+      "computedHash": "51ea240705b565e43a09d1489e11a836343aad852008937b85ef256874584371",
+      "skillPath": "prototyping-testing/skills/click-test-plan/SKILL.md",
+      "source": "Owl-Listener/designer-skills",
+      "sourceType": "github"
+    },
+    "color-system": {
+      "commit": "42241ae6e1f74a536a731923b4ea3ec24a3a6a43",
+      "computedHash": "f550f81c7f2979c9d6cb54b5c7b0f19c912e5d3e84d81b4c9d392e5a588a1c4c",
+      "skillPath": "ui-design/skills/color-system/SKILL.md",
+      "source": "Owl-Listener/designer-skills",
+      "sourceType": "github"
+    },
+    "competitive-analysis": {
+      "commit": "42241ae6e1f74a536a731923b4ea3ec24a3a6a43",
+      "computedHash": "8904a31fe8ede0f709e7aac94af4055ab5f0b8b60ec8d38b46f4ca2646836113",
+      "skillPath": "ux-strategy/skills/competitive-analysis/SKILL.md",
+      "source": "Owl-Listener/designer-skills",
+      "sourceType": "github"
+    },
+    "component-spec": {
+      "commit": "42241ae6e1f74a536a731923b4ea3ec24a3a6a43",
+      "computedHash": "803eed873263ca345baa5e67fc5f0148e6131ac47d94645a4c2092e640d94667",
+      "skillPath": "design-systems/skills/component-spec/SKILL.md",
+      "source": "Owl-Listener/designer-skills",
+      "sourceType": "github"
+    },
+    "concept-selection": {
+      "commit": "42241ae6e1f74a536a731923b4ea3ec24a3a6a43",
+      "computedHash": "86bc9d8afc5649e2a679c850c70ca6d866e196d782bab634fe3e7523b2517120",
+      "skillPath": "prototyping-testing/skills/concept-selection/SKILL.md",
+      "source": "Owl-Listener/designer-skills",
+      "sourceType": "github"
+    },
+    "content-strategy": {
+      "commit": "42241ae6e1f74a536a731923b4ea3ec24a3a6a43",
+      "computedHash": "e5b0f768febaeaeed81b2f4e9aa418e345fdadad20640bcad10bf7b20c606a8f",
+      "skillPath": "ux-strategy/skills/content-strategy/SKILL.md",
+      "source": "Owl-Listener/designer-skills",
+      "sourceType": "github"
+    },
+    "conversational-ux": {
+      "commit": "42241ae6e1f74a536a731923b4ea3ec24a3a6a43",
+      "computedHash": "46b29b1ab70af49d7763b32908c435558e4306853cada645e99740cbd38c5f39",
+      "skillPath": "interaction-design/skills/conversational-ux/SKILL.md",
+      "source": "Owl-Listener/designer-skills",
+      "sourceType": "github"
+    },
+    "critique-affordance": {
+      "commit": "42241ae6e1f74a536a731923b4ea3ec24a3a6a43",
+      "computedHash": "65ce7ac344fb051b53aa61a19226eb565d9ffef19b024070766123de2b69f1bd",
+      "skillPath": "visual-critique/skills/critique-affordance/SKILL.md",
+      "source": "Owl-Listener/designer-skills",
+      "sourceType": "github"
+    },
+    "critique-brand-consistency": {
+      "commit": "42241ae6e1f74a536a731923b4ea3ec24a3a6a43",
+      "computedHash": "18fe69016a34b504782c0e0de2df27d423fae3db21c98469e0338c5fba59496d",
+      "skillPath": "visual-critique/skills/critique-brand-consistency/SKILL.md",
+      "source": "Owl-Listener/designer-skills",
+      "sourceType": "github"
+    },
+    "critique-color": {
+      "commit": "42241ae6e1f74a536a731923b4ea3ec24a3a6a43",
+      "computedHash": "98f7a23a5d9d814afcc478113b7f9ab219d37be1db241297c79f946ed9ceb8da",
+      "skillPath": "visual-critique/skills/critique-color/SKILL.md",
+      "source": "Owl-Listener/designer-skills",
+      "sourceType": "github"
+    },
+    "critique-composition": {
+      "commit": "42241ae6e1f74a536a731923b4ea3ec24a3a6a43",
+      "computedHash": "ffe2ee6f78400bb1f1e18aba066af4dd6f1699c4ba08ddfc0c0d6202d2cf43d1",
+      "skillPath": "visual-critique/skills/critique-composition/SKILL.md",
+      "source": "Owl-Listener/designer-skills",
+      "sourceType": "github"
+    },
+    "critique-information-density": {
+      "commit": "42241ae6e1f74a536a731923b4ea3ec24a3a6a43",
+      "computedHash": "d542f26e8d9526904c181a1e4c082caa676a88285f3a54bd56812c9977a1fee4",
+      "skillPath": "visual-critique/skills/critique-information-density/SKILL.md",
+      "source": "Owl-Listener/designer-skills",
+      "sourceType": "github"
+    },
+    "critique-typography": {
+      "commit": "42241ae6e1f74a536a731923b4ea3ec24a3a6a43",
+      "computedHash": "63e2435049402ba7f6e0746f55677b9367b9ae635ba0ce9768e453172a27a0c1",
+      "skillPath": "visual-critique/skills/critique-typography/SKILL.md",
+      "source": "Owl-Listener/designer-skills",
+      "sourceType": "github"
+    },
+    "critique-visual-hierarchy": {
+      "commit": "42241ae6e1f74a536a731923b4ea3ec24a3a6a43",
+      "computedHash": "18463307244656a17d8829e5789f69334edaefffb463ef52e3ac0917b4dc705d",
+      "skillPath": "visual-critique/skills/critique-visual-hierarchy/SKILL.md",
+      "source": "Owl-Listener/designer-skills",
+      "sourceType": "github"
+    },
+    "dark-mode-design": {
+      "commit": "42241ae6e1f74a536a731923b4ea3ec24a3a6a43",
+      "computedHash": "a04e8eb924c96d387b374cd0307037c4e15b90587301fdb193b9ecc25bf473f4",
+      "skillPath": "ui-design/skills/dark-mode-design/SKILL.md",
+      "source": "Owl-Listener/designer-skills",
+      "sourceType": "github"
+    },
+    "data-visualization": {
+      "commit": "42241ae6e1f74a536a731923b4ea3ec24a3a6a43",
+      "computedHash": "c6f41dedf0215a92caada13ff01202396a8c121cc8f778075b85b657b7f68ab4",
+      "skillPath": "ui-design/skills/data-visualization/SKILL.md",
+      "source": "Owl-Listener/designer-skills",
+      "sourceType": "github"
+    },
+    "design-brief": {
+      "commit": "42241ae6e1f74a536a731923b4ea3ec24a3a6a43",
+      "computedHash": "47984b594c2538c2613d74507d869d2db0fce843f6ef84e02aacf2e365206b9e",
+      "skillPath": "ux-strategy/skills/design-brief/SKILL.md",
+      "source": "Owl-Listener/designer-skills",
+      "sourceType": "github"
+    },
+    "design-critique": {
+      "commit": "42241ae6e1f74a536a731923b4ea3ec24a3a6a43",
+      "computedHash": "ccc56c3edfd85c1dd92f3f37a4914a05d442f3f8fb1fafc379d3a5132b1867fc",
+      "skillPath": "design-ops/skills/design-critique/SKILL.md",
+      "source": "Owl-Listener/designer-skills",
+      "sourceType": "github"
+    },
+    "design-debt-audit": {
+      "commit": "42241ae6e1f74a536a731923b4ea3ec24a3a6a43",
+      "computedHash": "b95e755885cf41e146dd0cf8ceb2687b9a4c1262a4ace4f452faed20dc04d833",
+      "skillPath": "design-ops/skills/design-debt-audit/SKILL.md",
+      "source": "Owl-Listener/designer-skills",
+      "sourceType": "github"
+    },
+    "design-impact-reporting": {
+      "commit": "42241ae6e1f74a536a731923b4ea3ec24a3a6a43",
+      "computedHash": "bbc205509b07ecda458c8051c34fa7091fc4bcb64c5f1c770744c3b0e9328c94",
+      "skillPath": "design-ops/skills/design-impact-reporting/SKILL.md",
+      "source": "Owl-Listener/designer-skills",
+      "sourceType": "github"
+    },
+    "design-negotiation": {
+      "commit": "42241ae6e1f74a536a731923b4ea3ec24a3a6a43",
+      "computedHash": "8953a9ccebb6ac96ba4045c772a7301d627b04b038542240c512f03d57d58963",
+      "skillPath": "designer-toolkit/skills/design-negotiation/SKILL.md",
+      "source": "Owl-Listener/designer-skills",
+      "sourceType": "github"
+    },
+    "design-principles": {
+      "commit": "42241ae6e1f74a536a731923b4ea3ec24a3a6a43",
+      "computedHash": "3dfae603ac622b1341a3fc4b813e0b384f2c688b1b106de12b6c4acfce09d313",
+      "skillPath": "ux-strategy/skills/design-principles/SKILL.md",
+      "source": "Owl-Listener/designer-skills",
+      "sourceType": "github"
+    },
+    "design-qa-checklist": {
+      "commit": "42241ae6e1f74a536a731923b4ea3ec24a3a6a43",
+      "computedHash": "be16d83357782d903e6302f64c2cddc1514f85865f7c55dc06303a2c8cfa8d46",
+      "skillPath": "design-ops/skills/design-qa-checklist/SKILL.md",
+      "source": "Owl-Listener/designer-skills",
+      "sourceType": "github"
+    },
+    "design-rationale": {
+      "commit": "42241ae6e1f74a536a731923b4ea3ec24a3a6a43",
+      "computedHash": "f0aec48c342a38bde4ffff649d4f25f3257f54fc0a53201c73bc26c27107d2e2",
+      "skillPath": "designer-toolkit/skills/design-rationale/SKILL.md",
+      "source": "Owl-Listener/designer-skills",
+      "sourceType": "github"
+    },
+    "design-review-process": {
+      "commit": "42241ae6e1f74a536a731923b4ea3ec24a3a6a43",
+      "computedHash": "f85e6c2ded7401389b07e15acb0ba9b0719ed23422dc68e0de60493fdcb048a9",
+      "skillPath": "design-ops/skills/design-review-process/SKILL.md",
+      "source": "Owl-Listener/designer-skills",
+      "sourceType": "github"
+    },
+    "design-sprint-plan": {
+      "commit": "42241ae6e1f74a536a731923b4ea3ec24a3a6a43",
+      "computedHash": "4fc2c3ad7d695eb4a77cc2c1da58db503c2194db944d440f9a5906707d8485e4",
+      "skillPath": "design-ops/skills/design-sprint-plan/SKILL.md",
+      "source": "Owl-Listener/designer-skills",
+      "sourceType": "github"
+    },
+    "design-system-adoption": {
+      "commit": "42241ae6e1f74a536a731923b4ea3ec24a3a6a43",
+      "computedHash": "208c18195a36e99033e17815fd2baa4096ce1b62d507f6436788532fea404b9c",
+      "skillPath": "designer-toolkit/skills/design-system-adoption/SKILL.md",
+      "source": "Owl-Listener/designer-skills",
+      "sourceType": "github"
+    },
+    "design-system-governance": {
+      "commit": "42241ae6e1f74a536a731923b4ea3ec24a3a6a43",
+      "computedHash": "71d6347ab9eca5793bf50d78135e74b4e3342d211168b57cef62ec2d238cd6a7",
+      "skillPath": "design-systems/skills/design-system-governance/SKILL.md",
+      "source": "Owl-Listener/designer-skills",
+      "sourceType": "github"
+    },
+    "design-token": {
+      "commit": "42241ae6e1f74a536a731923b4ea3ec24a3a6a43",
+      "computedHash": "3dbc113828d4d8fdc470873124306877421b4b264406420f10814709c6e6a0d0",
+      "skillPath": "design-systems/skills/design-token/SKILL.md",
+      "source": "Owl-Listener/designer-skills",
+      "sourceType": "github"
+    },
+    "design-token-audit": {
+      "commit": "42241ae6e1f74a536a731923b4ea3ec24a3a6a43",
+      "computedHash": "20f801fafe2c11f22437206440bceca240ea04a745918f1f9843a10a4fbfbe2c",
+      "skillPath": "designer-toolkit/skills/design-token-audit/SKILL.md",
+      "source": "Owl-Listener/designer-skills",
+      "sourceType": "github"
+    },
     "desktop-applications": {
       "commit": "718070a7d622921b01687799a1f9613f36c6f615",
       "computedHash": "06505d388d3421ee24b57f6fe32f0f48a65d7e77b69e5ab53c6b185c0fa32756",
       "skillPath": "toolchains/rust/desktop-applications/SKILL.md",
       "source": "bobmatnyc/claude-mpm-skills",
+      "sourceType": "github"
+    },
+    "diary-study-plan": {
+      "commit": "42241ae6e1f74a536a731923b4ea3ec24a3a6a43",
+      "computedHash": "6c034f200009bd95402256261561e0d09410acca706fd67eb1d78a761ae56c93",
+      "skillPath": "design-research/skills/diary-study-plan/SKILL.md",
+      "source": "Owl-Listener/designer-skills",
+      "sourceType": "github"
+    },
+    "documentation-template": {
+      "commit": "42241ae6e1f74a536a731923b4ea3ec24a3a6a43",
+      "computedHash": "0c79a16fe23a0f9915b8b18a6f9fba3d0a1478e3c306efb51486cf0297bbcc8c",
+      "skillPath": "design-systems/skills/documentation-template/SKILL.md",
+      "source": "Owl-Listener/designer-skills",
+      "sourceType": "github"
+    },
+    "doherty-threshold": {
+      "commit": "42241ae6e1f74a536a731923b4ea3ec24a3a6a43",
+      "computedHash": "901705109bed9a39b1f8d77d622f7648686fe2782331ad17e65b3a84ed12f1dc",
+      "skillPath": "interaction-design/skills/doherty-threshold/SKILL.md",
+      "source": "Owl-Listener/designer-skills",
+      "sourceType": "github"
+    },
+    "empathy-map": {
+      "commit": "42241ae6e1f74a536a731923b4ea3ec24a3a6a43",
+      "computedHash": "fec9e73cac5e993cb5da0b6e8299f62c80e5d748251e2ea99532b0e5583b66ee",
+      "skillPath": "design-research/skills/empathy-map/SKILL.md",
+      "source": "Owl-Listener/designer-skills",
+      "sourceType": "github"
+    },
+    "error-handling-ux": {
+      "commit": "42241ae6e1f74a536a731923b4ea3ec24a3a6a43",
+      "computedHash": "f810f7aafa8fd8442bde18550039dfd820a19edf84e6084251194fa2a1c9d521",
+      "skillPath": "interaction-design/skills/error-handling-ux/SKILL.md",
+      "source": "Owl-Listener/designer-skills",
+      "sourceType": "github"
+    },
+    "experience-map": {
+      "commit": "42241ae6e1f74a536a731923b4ea3ec24a3a6a43",
+      "computedHash": "1db2071135cb168775bfd4fe2acb874206863c0667ea904aa604b29f14886876",
+      "skillPath": "ux-strategy/skills/experience-map/SKILL.md",
+      "source": "Owl-Listener/designer-skills",
+      "sourceType": "github"
+    },
+    "feedback-patterns": {
+      "commit": "42241ae6e1f74a536a731923b4ea3ec24a3a6a43",
+      "computedHash": "fdd954c641fda1c508794e2e16d11499a1a15c10cb82b0a50a4d742c80a98264",
+      "skillPath": "interaction-design/skills/feedback-patterns/SKILL.md",
+      "source": "Owl-Listener/designer-skills",
+      "sourceType": "github"
+    },
+    "fitts-law": {
+      "commit": "42241ae6e1f74a536a731923b4ea3ec24a3a6a43",
+      "computedHash": "a3e0668796c1b007d94afb2da9c80f9f769188da47e9e94046fa5c7719e82233",
+      "skillPath": "interaction-design/skills/fitts-law/SKILL.md",
+      "source": "Owl-Listener/designer-skills",
+      "sourceType": "github"
+    },
+    "form-design": {
+      "commit": "42241ae6e1f74a536a731923b4ea3ec24a3a6a43",
+      "computedHash": "683cb7a36df743692c625e3ceb6bb9f8ce2e43423cfcb40afb9925b37082738c",
+      "skillPath": "interaction-design/skills/form-design/SKILL.md",
+      "source": "Owl-Listener/designer-skills",
+      "sourceType": "github"
+    },
+    "gesture-patterns": {
+      "commit": "42241ae6e1f74a536a731923b4ea3ec24a3a6a43",
+      "computedHash": "aec6648a2654b74494b78190652ff0eac32e6a6a8111dc59c065d23ab1e3e097",
+      "skillPath": "interaction-design/skills/gesture-patterns/SKILL.md",
+      "source": "Owl-Listener/designer-skills",
+      "sourceType": "github"
+    },
+    "handoff-spec": {
+      "commit": "42241ae6e1f74a536a731923b4ea3ec24a3a6a43",
+      "computedHash": "5343bc6ba7ae1f3b8547fcaa6c8925ef166c3db48b5222c74ceaabe11636552f",
+      "skillPath": "design-ops/skills/handoff-spec/SKILL.md",
+      "source": "Owl-Listener/designer-skills",
+      "sourceType": "github"
+    },
+    "heuristic-evaluation": {
+      "commit": "42241ae6e1f74a536a731923b4ea3ec24a3a6a43",
+      "computedHash": "0fffd830cdbdb8807363173506b34e6c856844cfa0d503f144c63282f1d265b8",
+      "skillPath": "prototyping-testing/skills/heuristic-evaluation/SKILL.md",
+      "source": "Owl-Listener/designer-skills",
+      "sourceType": "github"
+    },
+    "hicks-law": {
+      "commit": "42241ae6e1f74a536a731923b4ea3ec24a3a6a43",
+      "computedHash": "092ca063116e44075f072b109c5a179257a6ce938721d7cadedc5f049e1635ae",
+      "skillPath": "interaction-design/skills/hicks-law/SKILL.md",
+      "source": "Owl-Listener/designer-skills",
+      "sourceType": "github"
+    },
+    "icon-system": {
+      "commit": "42241ae6e1f74a536a731923b4ea3ec24a3a6a43",
+      "computedHash": "75fc280629892379def5b03807f724f070e414ec93fef3f5078c534db0d5e616",
+      "skillPath": "design-systems/skills/icon-system/SKILL.md",
+      "source": "Owl-Listener/designer-skills",
+      "sourceType": "github"
+    },
+    "illustration-style": {
+      "commit": "42241ae6e1f74a536a731923b4ea3ec24a3a6a43",
+      "computedHash": "397d27de067f053ab8fef804eb4881c65fdec9234b6ed401adb55e71c9579861",
+      "skillPath": "ui-design/skills/illustration-style/SKILL.md",
+      "source": "Owl-Listener/designer-skills",
+      "sourceType": "github"
+    },
+    "information-architecture": {
+      "commit": "42241ae6e1f74a536a731923b4ea3ec24a3a6a43",
+      "computedHash": "072cd213ecb30ad7aed7c3d2e4b7b3db904a9932b4460a6c60220122cab99725",
+      "skillPath": "ux-strategy/skills/information-architecture/SKILL.md",
+      "source": "Owl-Listener/designer-skills",
+      "sourceType": "github"
+    },
+    "interfaces-that-feel": {
+      "commit": "42241ae6e1f74a536a731923b4ea3ec24a3a6a43",
+      "computedHash": "11ca91d961a5186f47e6579aa3b31f85d82ea97a38dece93ae4a56a2e8d56f00",
+      "skillPath": "interaction-design/skills/interfaces-that-feel/SKILL.md",
+      "source": "Owl-Listener/designer-skills",
+      "sourceType": "github"
+    },
+    "interview-script": {
+      "commit": "42241ae6e1f74a536a731923b4ea3ec24a3a6a43",
+      "computedHash": "141ed72fe15942d8cb5c982c667816255d5b645ef61ef589e1b39d0b2c1ae72e",
+      "skillPath": "design-research/skills/interview-script/SKILL.md",
+      "source": "Owl-Listener/designer-skills",
+      "sourceType": "github"
+    },
+    "jakobs-law": {
+      "commit": "42241ae6e1f74a536a731923b4ea3ec24a3a6a43",
+      "computedHash": "4714ee8f51d3e07ac78f99cf66c718647b04c29d47e2f64e52d696b2086366de",
+      "skillPath": "interaction-design/skills/jakobs-law/SKILL.md",
+      "source": "Owl-Listener/designer-skills",
+      "sourceType": "github"
+    },
+    "jobs-to-be-done": {
+      "commit": "42241ae6e1f74a536a731923b4ea3ec24a3a6a43",
+      "computedHash": "831a915c4e74e154272f02742bfe4986e48fbe38fa3e6fce654bd40d14ca207b",
+      "skillPath": "design-research/skills/jobs-to-be-done/SKILL.md",
+      "source": "Owl-Listener/designer-skills",
+      "sourceType": "github"
+    },
+    "journey-map": {
+      "commit": "42241ae6e1f74a536a731923b4ea3ec24a3a6a43",
+      "computedHash": "6cc9c0c200ffeb395b6dc5d643b50a72a6c199b403d013e23a6ca008d29cc150",
+      "skillPath": "design-research/skills/journey-map/SKILL.md",
+      "source": "Owl-Listener/designer-skills",
+      "sourceType": "github"
+    },
+    "law-of-closure": {
+      "commit": "42241ae6e1f74a536a731923b4ea3ec24a3a6a43",
+      "computedHash": "5167fc136ac5ad52bf7281eafc95b24346870977ee92a48947a80d93d187556c",
+      "skillPath": "ui-design/skills/law-of-closure/SKILL.md",
+      "source": "Owl-Listener/designer-skills",
+      "sourceType": "github"
+    },
+    "law-of-common-region": {
+      "commit": "42241ae6e1f74a536a731923b4ea3ec24a3a6a43",
+      "computedHash": "653b1f2124b9ff3df104d89aa9627e92b6c87814948f537ac0782e9c43527609",
+      "skillPath": "ui-design/skills/law-of-common-region/SKILL.md",
+      "source": "Owl-Listener/designer-skills",
+      "sourceType": "github"
+    },
+    "law-of-continuity": {
+      "commit": "42241ae6e1f74a536a731923b4ea3ec24a3a6a43",
+      "computedHash": "c44eff1a985825c3086a1cb3b0bb331a64d5acc767d5985a7893ed74945c382d",
+      "skillPath": "ui-design/skills/law-of-continuity/SKILL.md",
+      "source": "Owl-Listener/designer-skills",
+      "sourceType": "github"
+    },
+    "law-of-figure-ground": {
+      "commit": "42241ae6e1f74a536a731923b4ea3ec24a3a6a43",
+      "computedHash": "08cff0675204a935cc64df0420bdcd52b766fbdc2bcc31c31bddd47877293123",
+      "skillPath": "ui-design/skills/law-of-figure-ground/SKILL.md",
+      "source": "Owl-Listener/designer-skills",
+      "sourceType": "github"
+    },
+    "law-of-proximity": {
+      "commit": "42241ae6e1f74a536a731923b4ea3ec24a3a6a43",
+      "computedHash": "5c9a354e8205d6de0c9a2a06faa4b9ed9427b10ea1d5afdff9152708d97e0e78",
+      "skillPath": "ui-design/skills/law-of-proximity/SKILL.md",
+      "source": "Owl-Listener/designer-skills",
+      "sourceType": "github"
+    },
+    "law-of-similarity": {
+      "commit": "42241ae6e1f74a536a731923b4ea3ec24a3a6a43",
+      "computedHash": "779ae9c09a715382152cfce8fa459b2bad90762ca8b1fcd2e36aa0632edfc1fb",
+      "skillPath": "ui-design/skills/law-of-similarity/SKILL.md",
+      "source": "Owl-Listener/designer-skills",
+      "sourceType": "github"
+    },
+    "layout-grid": {
+      "commit": "42241ae6e1f74a536a731923b4ea3ec24a3a6a43",
+      "computedHash": "3f8d20682ee56171e2b112674442033c7d20cb9264580a1b428f5b84f8c07aa5",
+      "skillPath": "ui-design/skills/layout-grid/SKILL.md",
+      "source": "Owl-Listener/designer-skills",
+      "sourceType": "github"
+    },
+    "loading-states": {
+      "commit": "42241ae6e1f74a536a731923b4ea3ec24a3a6a43",
+      "computedHash": "84670507ec9ceebb3411a57e202a939073d29b7035ef2b8f63a23982c2256a64",
+      "skillPath": "interaction-design/skills/loading-states/SKILL.md",
+      "source": "Owl-Listener/designer-skills",
+      "sourceType": "github"
+    },
+    "localization-design": {
+      "commit": "42241ae6e1f74a536a731923b4ea3ec24a3a6a43",
+      "computedHash": "3ba2a150217590d04ec29414a25fe95119e2c7ebb0207f76006995cf77f07915",
+      "skillPath": "design-systems/skills/localization-design/SKILL.md",
+      "source": "Owl-Listener/designer-skills",
+      "sourceType": "github"
+    },
+    "metrics-definition": {
+      "commit": "42241ae6e1f74a536a731923b4ea3ec24a3a6a43",
+      "computedHash": "890ebe604c5b57a8a15a20fd46751e49a342b1fb29b32e2b35abb1374ee9991b",
+      "skillPath": "ux-strategy/skills/metrics-definition/SKILL.md",
+      "source": "Owl-Listener/designer-skills",
+      "sourceType": "github"
+    },
+    "micro-interaction-spec": {
+      "commit": "42241ae6e1f74a536a731923b4ea3ec24a3a6a43",
+      "computedHash": "f99f80f87d9e26f8412f384f0cca109eee448b306fab81ee7b04fa6880dea853",
+      "skillPath": "interaction-design/skills/micro-interaction-spec/SKILL.md",
+      "source": "Owl-Listener/designer-skills",
+      "sourceType": "github"
+    },
+    "millers-law": {
+      "commit": "42241ae6e1f74a536a731923b4ea3ec24a3a6a43",
+      "computedHash": "66406bbe7fbf9b039cbb337bf3d9943a51e9f8c87d8b01a9551f70b268abf9a8",
+      "skillPath": "interaction-design/skills/millers-law/SKILL.md",
+      "source": "Owl-Listener/designer-skills",
+      "sourceType": "github"
+    },
+    "motion-system": {
+      "commit": "42241ae6e1f74a536a731923b4ea3ec24a3a6a43",
+      "computedHash": "e9492fe3b1e056d47b0cfd34c64657a3191b6475234b4ce0ad69bdab322c0637",
+      "skillPath": "design-systems/skills/motion-system/SKILL.md",
+      "source": "Owl-Listener/designer-skills",
+      "sourceType": "github"
+    },
+    "naming-convention": {
+      "commit": "42241ae6e1f74a536a731923b4ea3ec24a3a6a43",
+      "computedHash": "644287dea4075fc6caceac4614ebd806a78ee3886486b799922cd3db478f705a",
+      "skillPath": "design-systems/skills/naming-convention/SKILL.md",
+      "source": "Owl-Listener/designer-skills",
+      "sourceType": "github"
+    },
+    "navigation-patterns": {
+      "commit": "42241ae6e1f74a536a731923b4ea3ec24a3a6a43",
+      "computedHash": "8c3621a27652067dc10159e7013ce436f01db7e3b6b873491fdd950c353a6ba2",
+      "skillPath": "interaction-design/skills/navigation-patterns/SKILL.md",
+      "source": "Owl-Listener/designer-skills",
+      "sourceType": "github"
+    },
+    "north-star-vision": {
+      "commit": "42241ae6e1f74a536a731923b4ea3ec24a3a6a43",
+      "computedHash": "ffa2c56c9dfd57ce44b95cb60007712882fef04536d463c6f61f5fdeba108bab",
+      "skillPath": "ux-strategy/skills/north-star-vision/SKILL.md",
+      "source": "Owl-Listener/designer-skills",
+      "sourceType": "github"
+    },
+    "onboarding-design": {
+      "commit": "42241ae6e1f74a536a731923b4ea3ec24a3a6a43",
+      "computedHash": "5c2bdb7ffcfa7ba09d903ee4b01f69d9a7218e781573c690b9f06542cea823c8",
+      "skillPath": "interaction-design/skills/onboarding-design/SKILL.md",
+      "source": "Owl-Listener/designer-skills",
+      "sourceType": "github"
+    },
+    "opportunity-framework": {
+      "commit": "42241ae6e1f74a536a731923b4ea3ec24a3a6a43",
+      "computedHash": "03b7a1d7274821782a3f91db690d457e6a5c353d5e52ec320cd5794eeaab653d",
+      "skillPath": "ux-strategy/skills/opportunity-framework/SKILL.md",
+      "source": "Owl-Listener/designer-skills",
+      "sourceType": "github"
+    },
+    "parallel-concepts": {
+      "commit": "42241ae6e1f74a536a731923b4ea3ec24a3a6a43",
+      "computedHash": "0c18cf5cda93c1eb9516cbb11b3fb900955e66aa6f7e1f9f79df57e0ba9c0152",
+      "skillPath": "prototyping-testing/skills/parallel-concepts/SKILL.md",
+      "source": "Owl-Listener/designer-skills",
+      "sourceType": "github"
+    },
+    "pattern-library": {
+      "commit": "42241ae6e1f74a536a731923b4ea3ec24a3a6a43",
+      "computedHash": "674f68781b03aef0b550ff65110b3870ed84d9f1ccb30701f9bad15223f7e997",
+      "skillPath": "design-systems/skills/pattern-library/SKILL.md",
+      "source": "Owl-Listener/designer-skills",
+      "sourceType": "github"
+    },
+    "peak-end-rule": {
+      "commit": "42241ae6e1f74a536a731923b4ea3ec24a3a6a43",
+      "computedHash": "e52061f6ab63b531f3cf6a0304631c2dfacc9e00ef04978c98689702a35af485",
+      "skillPath": "interaction-design/skills/peak-end-rule/SKILL.md",
+      "source": "Owl-Listener/designer-skills",
+      "sourceType": "github"
+    },
+    "platform-conventions": {
+      "commit": "42241ae6e1f74a536a731923b4ea3ec24a3a6a43",
+      "computedHash": "4c96d7b3376baf6016a678fb65db0449c2b3cc7565c9ec9080bdcbc8867a4167",
+      "skillPath": "ui-design/skills/platform-conventions/SKILL.md",
+      "source": "Owl-Listener/designer-skills",
+      "sourceType": "github"
+    },
+    "presentation-deck": {
+      "commit": "42241ae6e1f74a536a731923b4ea3ec24a3a6a43",
+      "computedHash": "09bc874e1849767fb8003373247c4f65ed9051fe19db8030cf02682ddeec34b6",
+      "skillPath": "designer-toolkit/skills/presentation-deck/SKILL.md",
+      "source": "Owl-Listener/designer-skills",
+      "sourceType": "github"
+    },
+    "prototype-strategy": {
+      "commit": "42241ae6e1f74a536a731923b4ea3ec24a3a6a43",
+      "computedHash": "c867ff1cefff168765e2055a9e878143d1d70babde4c34a38c7de3d328094944",
+      "skillPath": "prototyping-testing/skills/prototype-strategy/SKILL.md",
+      "source": "Owl-Listener/designer-skills",
+      "sourceType": "github"
+    },
+    "qual-quant-triangulation": {
+      "commit": "42241ae6e1f74a536a731923b4ea3ec24a3a6a43",
+      "computedHash": "189bc91789dca085c3bfdc48a23189b095d20660a2222d386fc6ed93776c8f64",
+      "skillPath": "design-research/skills/qual-quant-triangulation/SKILL.md",
+      "source": "Owl-Listener/designer-skills",
+      "sourceType": "github"
+    },
+    "readable-measure": {
+      "commit": "42241ae6e1f74a536a731923b4ea3ec24a3a6a43",
+      "computedHash": "80e7e3c950b3e94a092c2816baa1ea3e0be4b7fdadd70ddf03dfba27752c9bef",
+      "skillPath": "ui-design/skills/readable-measure/SKILL.md",
+      "source": "Owl-Listener/designer-skills",
+      "sourceType": "github"
+    },
+    "research-repository": {
+      "commit": "42241ae6e1f74a536a731923b4ea3ec24a3a6a43",
+      "computedHash": "84e412e40fd1576ba9fb6c261b969560579ede799d0220dea809acc94709894f",
+      "skillPath": "design-research/skills/research-repository/SKILL.md",
+      "source": "Owl-Listener/designer-skills",
+      "sourceType": "github"
+    },
+    "responsive-design": {
+      "commit": "42241ae6e1f74a536a731923b4ea3ec24a3a6a43",
+      "computedHash": "af203889e9adda3a7961b247a12e71b258d3156caadb79bd5e7ed8af3d9d3a39",
+      "skillPath": "ui-design/skills/responsive-design/SKILL.md",
+      "source": "Owl-Listener/designer-skills",
       "sourceType": "github"
     },
     "rust-desktop-gui": {
@@ -26,6 +649,160 @@
       "computedHash": "3eb96ac5907413e35d17364cf6172db545d137897dec58d4971ab73f8edf1462",
       "skillPath": "toolchains/rust/quality/rust-quality-gate/SKILL.md",
       "source": "bobmatnyc/claude-mpm-skills",
+      "sourceType": "github"
+    },
+    "search-ux": {
+      "commit": "42241ae6e1f74a536a731923b4ea3ec24a3a6a43",
+      "computedHash": "a805cf99be0c3909fed781dac1b134194ccb5d5f24ada0952dd9a4b2fdba4c4b",
+      "skillPath": "interaction-design/skills/search-ux/SKILL.md",
+      "source": "Owl-Listener/designer-skills",
+      "sourceType": "github"
+    },
+    "serial-position-effect": {
+      "commit": "42241ae6e1f74a536a731923b4ea3ec24a3a6a43",
+      "computedHash": "ef74f0450b12bddb5f878cfbd74058464a3fedefeccddef32ab59e8a2601b072",
+      "skillPath": "interaction-design/skills/serial-position-effect/SKILL.md",
+      "source": "Owl-Listener/designer-skills",
+      "sourceType": "github"
+    },
+    "service-blueprint": {
+      "commit": "42241ae6e1f74a536a731923b4ea3ec24a3a6a43",
+      "computedHash": "f04a0f1f78b3409159c4c659ff4eea8d1be6ae98356a6b23645a9b8c6a80b371",
+      "skillPath": "ux-strategy/skills/service-blueprint/SKILL.md",
+      "source": "Owl-Listener/designer-skills",
+      "sourceType": "github"
+    },
+    "spacing-system": {
+      "commit": "42241ae6e1f74a536a731923b4ea3ec24a3a6a43",
+      "computedHash": "b2b0e0c85bae270f40829ca43b27be5e5518c649abdc47482bb162a1105d12d3",
+      "skillPath": "ui-design/skills/spacing-system/SKILL.md",
+      "source": "Owl-Listener/designer-skills",
+      "sourceType": "github"
+    },
+    "stakeholder-alignment": {
+      "commit": "42241ae6e1f74a536a731923b4ea3ec24a3a6a43",
+      "computedHash": "a2131b0c85537ea3f9d2478f767b237901b935be95f8264f9f2079566e1b22f7",
+      "skillPath": "ux-strategy/skills/stakeholder-alignment/SKILL.md",
+      "source": "Owl-Listener/designer-skills",
+      "sourceType": "github"
+    },
+    "state-machine": {
+      "commit": "42241ae6e1f74a536a731923b4ea3ec24a3a6a43",
+      "computedHash": "e6f7c4cdc7a36599522f8edcde757d07ca1da658181de2b9f32a4223ccad5b62",
+      "skillPath": "interaction-design/skills/state-machine/SKILL.md",
+      "source": "Owl-Listener/designer-skills",
+      "sourceType": "github"
+    },
+    "summarize-interview": {
+      "commit": "42241ae6e1f74a536a731923b4ea3ec24a3a6a43",
+      "computedHash": "7962e1c1e0631b7a232bed274b382e10c63a40ec1632e2d1e23824fe9d021269",
+      "skillPath": "design-research/skills/summarize-interview/SKILL.md",
+      "source": "Owl-Listener/designer-skills",
+      "sourceType": "github"
+    },
+    "survey-design": {
+      "commit": "42241ae6e1f74a536a731923b4ea3ec24a3a6a43",
+      "computedHash": "7b9618a2d030573cbc34f56b55aac8ce1871507900f473bb4c163793820042e2",
+      "skillPath": "design-research/skills/survey-design/SKILL.md",
+      "source": "Owl-Listener/designer-skills",
+      "sourceType": "github"
+    },
+    "team-workflow": {
+      "commit": "42241ae6e1f74a536a731923b4ea3ec24a3a6a43",
+      "computedHash": "978c703646852d6e0d37d9526ef7c7d4e4c574769770bef80636231fa6458458",
+      "skillPath": "design-ops/skills/team-workflow/SKILL.md",
+      "source": "Owl-Listener/designer-skills",
+      "sourceType": "github"
+    },
+    "teslers-law": {
+      "commit": "42241ae6e1f74a536a731923b4ea3ec24a3a6a43",
+      "computedHash": "92f3d3dad3cb13baeda90fd47538775211682d8096a67c558ce832a8bfb334cb",
+      "skillPath": "interaction-design/skills/teslers-law/SKILL.md",
+      "source": "Owl-Listener/designer-skills",
+      "sourceType": "github"
+    },
+    "test-scenario": {
+      "commit": "42241ae6e1f74a536a731923b4ea3ec24a3a6a43",
+      "computedHash": "79e2f543e30230646516cf15bbd19543d91825d09ae00b5bebdf0e155384739b",
+      "skillPath": "prototyping-testing/skills/test-scenario/SKILL.md",
+      "source": "Owl-Listener/designer-skills",
+      "sourceType": "github"
+    },
+    "theming-system": {
+      "commit": "42241ae6e1f74a536a731923b4ea3ec24a3a6a43",
+      "computedHash": "50c18972e2f751ba480254c8032fd27679071d69b2873fd2223c7f53ad2a2f68",
+      "skillPath": "design-systems/skills/theming-system/SKILL.md",
+      "source": "Owl-Listener/designer-skills",
+      "sourceType": "github"
+    },
+    "typography-scale": {
+      "commit": "42241ae6e1f74a536a731923b4ea3ec24a3a6a43",
+      "computedHash": "61f0458e6a23207bdb10aba692c54532493093ca2f88f76093de0c897855cc63",
+      "skillPath": "ui-design/skills/typography-scale/SKILL.md",
+      "source": "Owl-Listener/designer-skills",
+      "sourceType": "github"
+    },
+    "usability-test-plan": {
+      "commit": "42241ae6e1f74a536a731923b4ea3ec24a3a6a43",
+      "computedHash": "cf41462df1db3509f3a6a8a8218472a95ffd43edd887e96596621dbf34bfe875",
+      "skillPath": "design-research/skills/usability-test-plan/SKILL.md",
+      "source": "Owl-Listener/designer-skills",
+      "sourceType": "github"
+    },
+    "user-flow-diagram": {
+      "commit": "42241ae6e1f74a536a731923b4ea3ec24a3a6a43",
+      "computedHash": "b16eddb74cc548e817faf46c241f2ceb29bccf38c15fdbc9c55131d672c571a6",
+      "skillPath": "prototyping-testing/skills/user-flow-diagram/SKILL.md",
+      "source": "Owl-Listener/designer-skills",
+      "sourceType": "github"
+    },
+    "user-persona": {
+      "commit": "42241ae6e1f74a536a731923b4ea3ec24a3a6a43",
+      "computedHash": "08a1b2d8b029364e6439ccc1ae21a908bd2d114b458f127bd749cc4c5aa07f21",
+      "skillPath": "design-research/skills/user-persona/SKILL.md",
+      "source": "Owl-Listener/designer-skills",
+      "sourceType": "github"
+    },
+    "ux-writing": {
+      "commit": "42241ae6e1f74a536a731923b4ea3ec24a3a6a43",
+      "computedHash": "31631bd17b5aa86221d1a58a2a08b0005f663b329b73295c3086a829bce15f99",
+      "skillPath": "designer-toolkit/skills/ux-writing/SKILL.md",
+      "source": "Owl-Listener/designer-skills",
+      "sourceType": "github"
+    },
+    "version-control-strategy": {
+      "commit": "42241ae6e1f74a536a731923b4ea3ec24a3a6a43",
+      "computedHash": "4cf88e6a76ed4bedede0a0df4c8a9e8980c0d5dc958aaea75368de7b6865f67c",
+      "skillPath": "design-ops/skills/version-control-strategy/SKILL.md",
+      "source": "Owl-Listener/designer-skills",
+      "sourceType": "github"
+    },
+    "visual-hierarchy": {
+      "commit": "42241ae6e1f74a536a731923b4ea3ec24a3a6a43",
+      "computedHash": "587a321ecba609102957251f39bd4cc1ddfcbce551466a589c14f9f0898156f6",
+      "skillPath": "ui-design/skills/visual-hierarchy/SKILL.md",
+      "source": "Owl-Listener/designer-skills",
+      "sourceType": "github"
+    },
+    "von-restorff-effect": {
+      "commit": "42241ae6e1f74a536a731923b4ea3ec24a3a6a43",
+      "computedHash": "5e5a54f19f8285cffafbd17933aaafeaf379c33a941aedd8f175e75f20d290e0",
+      "skillPath": "ui-design/skills/von-restorff-effect/SKILL.md",
+      "source": "Owl-Listener/designer-skills",
+      "sourceType": "github"
+    },
+    "wireframe-spec": {
+      "commit": "42241ae6e1f74a536a731923b4ea3ec24a3a6a43",
+      "computedHash": "1ea6a01aede70b9fd177e8a4241bc923da1663c589e9b6f2ea37712b6644ea23",
+      "skillPath": "prototyping-testing/skills/wireframe-spec/SKILL.md",
+      "source": "Owl-Listener/designer-skills",
+      "sourceType": "github"
+    },
+    "zeigarnik-effect": {
+      "commit": "42241ae6e1f74a536a731923b4ea3ec24a3a6a43",
+      "computedHash": "f0e08b7bead7ed7e1059fdf3f47df9b57dbb16a826686bf60b2ee5cf293ba685",
+      "skillPath": "interaction-design/skills/zeigarnik-effect/SKILL.md",
+      "source": "Owl-Listener/designer-skills",
       "sourceType": "github"
     }
   },

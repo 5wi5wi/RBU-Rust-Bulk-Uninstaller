@@ -10,6 +10,7 @@ use crate::state::view_model::{format_size, AppListModel};
 use crate::state::wizard::WizardState;
 use crate::theme;
 use crate::ui;
+use crate::ui::chrome::WindowAction;
 use crate::ui::notes::NoteEditor;
 use crate::ui::startup::StartupUiState;
 use crate::ui::table::RowAction;
@@ -30,6 +31,7 @@ pub struct BcuApp {
     event_rx: Receiver<GuiEvent>,
     icons: IconCache,
     icon_service: IconService,
+    app_icon: egui::TextureHandle,
     persist: Option<PersistService>,
     settings_dirty: bool,
     applied_theme: Option<ThemeSetting>,
@@ -52,6 +54,19 @@ impl BcuApp {
         theme::install_fonts(&cc.egui_ctx);
         let (command_tx, event_rx) = worker::spawn(cc.egui_ctx.clone());
         let icon_service = IconService::spawn(cc.egui_ctx.clone());
+        let app_icon = {
+            let data =
+                eframe::icon_data::from_png_bytes(include_bytes!("../../../assets/bcu-256.png"))
+                    .expect("bundled app icon is a valid PNG");
+            cc.egui_ctx.load_texture(
+                "app-icon",
+                egui::ColorImage::from_rgba_unmultiplied(
+                    [data.width as usize, data.height as usize],
+                    &data.rgba,
+                ),
+                egui::TextureOptions::LINEAR,
+            )
+        };
         Self {
             model: AppListModel::default(),
             theme: ThemeSetting::System,
@@ -60,6 +75,7 @@ impl BcuApp {
             event_rx,
             icons: IconCache::default(),
             icon_service,
+            app_icon,
             persist: None,
             settings_dirty: false,
             applied_theme: None,
@@ -222,19 +238,44 @@ impl BcuApp {
 
     fn top_bar(&mut self, root: &mut egui::Ui) {
         let tokens = *theme::tokens(root);
+        let maximized = root
+            .ctx()
+            .input(|i| i.viewport().maximized.unwrap_or(false));
         let frame = egui::Frame::new()
             .fill(tokens.surface)
-            .inner_margin(egui::Margin::symmetric(12, 8))
+            .inner_margin(egui::Margin {
+                left: 10,
+                right: 0,
+                top: 0,
+                bottom: 0,
+            })
             .stroke(egui::Stroke::new(1.0, tokens.border));
         egui::Panel::top("top-bar")
             .frame(frame)
             .show_separator_line(false)
             .show(root, |ui| {
+                ui.set_height(ui::chrome::BAR_HEIGHT);
+                let drag = ui.interact(
+                    ui.max_rect(),
+                    egui::Id::new("titlebar-drag"),
+                    // Non-focusable click+drag: keeps the bar draggable without
+                    // inserting an invisible Tab stop before the real controls.
+                    egui::Sense::CLICK | egui::Sense::DRAG,
+                );
                 ui.horizontal(|ui| {
-                    ui.label(theme::semibold("Bulk Crap Uninstaller", 14.0));
-                    ui.add_space(10.0);
+                    ui.add(
+                        egui::Image::new(&self.app_icon).fit_to_exact_size(egui::vec2(22.0, 22.0)),
+                    );
+                    ui.add_space(7.0);
+                    ui.add(
+                        egui::Label::new(theme::semibold("Rust Bulk Uninstaller", 14.0))
+                            .selectable(false),
+                    );
+                    ui.add_space(4.0);
+                    ui.separator();
+                    ui.add_space(4.0);
 
-                    let apps = ui::chip(
+                    let apps = ui::nav_tab(
                         ui,
                         self.tab == Tab::Applications,
                         "Applications",
@@ -243,7 +284,7 @@ impl BcuApp {
                     if apps.clicked() && !self.wizard.open {
                         self.change_tab(Tab::Applications);
                     }
-                    let startup = ui::chip(
+                    let startup = ui::nav_tab(
                         ui,
                         self.tab == Tab::Startup,
                         "Startup",
@@ -254,23 +295,50 @@ impl BcuApp {
                     }
 
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let can_uninstall = !self.wizard.open
-                            && self.tab == Tab::Applications
-                            && !self.model.selected.is_empty();
-                        let uninstall = ui::primary_button(
-                            ui,
-                            format!("Uninstall selected ({})", self.model.selected.len()),
-                        );
-                        if ui.add_enabled(can_uninstall, uninstall).clicked() {
+                        if let Some(action) = ui::chrome::window_controls(ui, maximized) {
+                            let command = match action {
+                                WindowAction::Minimize => egui::ViewportCommand::Minimized(true),
+                                WindowAction::ToggleMaximize => {
+                                    egui::ViewportCommand::Maximized(!maximized)
+                                }
+                                WindowAction::Close => egui::ViewportCommand::Close,
+                            };
+                            ui.ctx().send_viewport_cmd(command);
+                        }
+                        ui.add_space(2.0);
+
+                        let count = self.model.selected.len();
+                        let can_uninstall =
+                            !self.wizard.open && self.tab == Tab::Applications && count > 0;
+                        let label = if count > 0 {
+                            format!("Uninstall selected ({count})")
+                        } else {
+                            "Uninstall selected".to_owned()
+                        };
+                        let tip = if count > 0 {
+                            format!("Review and uninstall {count} selected apps")
+                        } else {
+                            "Select apps to uninstall".to_owned()
+                        };
+                        let uninstall = if count > 0 {
+                            ui::primary_button(ui, label)
+                        } else {
+                            ui::secondary_button(ui, label)
+                        };
+                        if ui
+                            .add_enabled(can_uninstall, uninstall)
+                            .on_hover_text(tip)
+                            .clicked()
+                        {
                             self.open_uninstall(None);
                         }
 
                         let can_rescan =
                             !self.scanning && !self.wizard.open && self.tab == Tab::Applications;
-                        let rescan = ui::secondary_button(ui, "Rescan (F5)");
+                        let rescan = ui::secondary_button(ui, "Rescan");
                         if ui
                             .add_enabled(can_rescan, rescan)
-                            .on_hover_text("Rescan installed applications")
+                            .on_hover_text("Rescan installed applications (F5)")
                             .clicked()
                         {
                             self.scanning = true;
@@ -312,23 +380,27 @@ impl BcuApp {
                             );
                         } else {
                             let can_elevate = !self.wizard.open && !self.scanning;
-                            let elevate = ui
-                                .add_enabled_ui(can_elevate, |ui| {
-                                    ui::chip(
-                                        ui,
-                                        false,
-                                        "Restart as admin",
-                                        "Restart with administrator rights",
-                                    )
-                                })
-                                .inner;
-                            if elevate.clicked() {
+                            let elevate = ui::secondary_button(ui, "Restart as admin");
+                            if ui
+                                .add_enabled(can_elevate, elevate)
+                                .on_hover_text(
+                                    "Restart with administrator rights for machine-wide apps",
+                                )
+                                .clicked()
+                            {
                                 self.flush_persist();
                                 let _ = self.command_tx.send(GuiCommand::RestartElevated);
                             }
                         }
                     });
                 });
+                if drag.drag_started() {
+                    ui.ctx().send_viewport_cmd(egui::ViewportCommand::StartDrag);
+                }
+                if drag.double_clicked() {
+                    ui.ctx()
+                        .send_viewport_cmd(egui::ViewportCommand::Maximized(!maximized));
+                }
             });
     }
 
@@ -375,6 +447,11 @@ impl BcuApp {
                         );
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.label(
+                            egui::RichText::new("F5 rescan  ·  Ctrl+F search")
+                                .size(11.0)
+                                .color(tokens.text_faint),
+                        );
                         if let Some(status) = &self.status {
                             if status.at.elapsed() < Duration::from_secs(10) {
                                 let color = if status.error {
@@ -504,13 +581,56 @@ impl BcuApp {
                 }
 
                 let mut actions = Vec::new();
-                ui::table::show(
-                    ui,
-                    &self.model,
-                    &mut self.icons,
-                    &self.icon_service.requests,
-                    &mut actions,
-                );
+                if self.model.focused_app().is_some() {
+                    let inspector_width = 280.0;
+                    let height = ui.available_height();
+                    ui.horizontal_top(|ui| {
+                        let table_width = (ui.available_width() - inspector_width - 8.0).max(320.0);
+                        ui.allocate_ui_with_layout(
+                            egui::vec2(table_width, height),
+                            egui::Layout::top_down(egui::Align::Min),
+                            |ui| {
+                                ui::table::show(
+                                    ui,
+                                    &self.model,
+                                    &mut self.icons,
+                                    &self.icon_service.requests,
+                                    &mut actions,
+                                );
+                            },
+                        );
+                        ui.add_space(8.0);
+                        let frame = egui::Frame::new()
+                            .fill(tokens.surface)
+                            .inner_margin(egui::Margin::same(12));
+                        let panel = frame.show(ui, |ui| {
+                            ui.set_width(inspector_width - 24.0);
+                            if let Some(app) = self.model.focused_app() {
+                                ui::inspector::show(
+                                    ui,
+                                    app,
+                                    &self.model,
+                                    &mut self.icons,
+                                    &self.icon_service.requests,
+                                    &mut actions,
+                                );
+                            }
+                        });
+                        ui.painter().vline(
+                            panel.response.rect.left(),
+                            panel.response.rect.y_range(),
+                            egui::Stroke::new(1.0, tokens.border),
+                        );
+                    });
+                } else {
+                    ui::table::show(
+                        ui,
+                        &self.model,
+                        &mut self.icons,
+                        &self.icon_service.requests,
+                        &mut actions,
+                    );
+                }
                 let ctx = ui.ctx().clone();
                 self.apply_actions(&ctx, actions);
             }
@@ -558,8 +678,11 @@ impl BcuApp {
                 RowAction::ToggleSelection(id) => {
                     self.model.toggle_selection(&id);
                 }
-                RowAction::SelectOnly(id) => {
-                    self.model.select_only(&id);
+                RowAction::Focus(id) => {
+                    self.model.focus(&id);
+                }
+                RowAction::ClearFocus => {
+                    self.model.focused = None;
                 }
                 RowAction::Sort(key) => {
                     self.model.sort_by(key);
@@ -681,6 +804,7 @@ impl eframe::App for BcuApp {
             &mut self.applied_dark,
         );
         self.handle_shortcuts(&ctx);
+        ui::chrome::resize_edges(&ctx);
         self.top_bar(ui);
         self.bottom_bar(ui);
         let tokens = theme::tokens_for(ctx.style_of(ctx.theme()).visuals.dark_mode);

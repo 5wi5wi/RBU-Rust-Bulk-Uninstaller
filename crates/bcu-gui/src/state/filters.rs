@@ -27,6 +27,15 @@ impl Default for Filters {
 }
 
 impl Filters {
+    /// Toggles that differ from the defaults, for the "Clear filters" affordance.
+    pub fn active_count(&self) -> usize {
+        usize::from(!self.hide_system)
+            + usize::from(!self.show_store)
+            + usize::from(!self.show_orphaned)
+            + usize::from(self.invalid_only)
+            + usize::from(self.unsigned_only)
+    }
+
     pub fn matches(&self, app: &AppEntry) -> bool {
         if self.hide_system && app.is_system_component {
             return false;
@@ -79,6 +88,17 @@ mod tests {
         system.is_system_component = true;
         assert!(!filters.matches(&system));
         assert!(filters.matches(&app("normal")));
+        assert_eq!(filters.active_count(), 0);
+    }
+
+    #[test]
+    fn active_count_tracks_deviations_from_defaults() {
+        let filters = Filters {
+            hide_system: false,
+            unsigned_only: true,
+            ..Default::default()
+        };
+        assert_eq!(filters.active_count(), 2);
     }
 
     #[test]
