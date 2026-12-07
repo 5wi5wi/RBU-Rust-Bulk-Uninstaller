@@ -55,13 +55,13 @@ jobs:
         shell: pwsh
         run: |
           $metadata = cargo metadata --no-deps --format-version 1 --locked | ConvertFrom-Json
-          $version = ($metadata.packages | Where-Object { $_.name -eq 'bcu-gui' }).version
+          $version = ($metadata.packages | Where-Object { $_.name -eq 'rbu-gui' }).version
           if ("v$version" -ne "$env:GITHUB_REF_NAME") {
               throw "Tag $env:GITHUB_REF_NAME does not match workspace version v$version"
           }
 
       - name: Build release binaries
-        run: cargo build --locked --release --target ${{ matrix.target }} -p bcu-gui -p bcu-cli
+        run: cargo build --locked --release --target ${{ matrix.target }} -p rbu-gui -p rbu-cli
 
       - name: Package portable zip
         shell: pwsh
@@ -69,7 +69,7 @@ jobs:
 
       - uses: actions/upload-artifact@v4
         with:
-          name: bcu-rs-${{ matrix.target }}
+          name: rbu-${{ matrix.target }}
           path: dist/*.zip
           if-no-files-found: error
 
@@ -91,4 +91,4 @@ jobs:
       - name: Create GitHub release
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release create "$GITHUB_REF_NAME" dist/*.zip dist/SHA256SUMS.txt --generate-notes --title "bcu-rs $GITHUB_REF_NAME"
+        run: gh release create "$GITHUB_REF_NAME" dist/*.zip dist/SHA256SUMS.txt --generate-notes --title "RBU $GITHUB_REF_NAME"

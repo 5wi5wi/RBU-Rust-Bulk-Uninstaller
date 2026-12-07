@@ -1,5 +1,5 @@
 ---
-description: Plan and execute a specific BCU-rs implementation phase
+description: Plan and execute a specific RBU implementation phase
 ---
 We are starting **Phase $1** from @AGENTS.md.
 

@@ -1,0 +1,132 @@
+//! Composition root for the CLI.
+
+use std::sync::Arc;
+
+use rbu_core::junk::JunkScanner;
+use rbu_core::ports::{
+    AppProvider, FileRemover, FileSystem, FileWriter, KnownFolder, KnownFolderError,
+    RealFileSystem, RealFileWriter, RegistryReader, RegistryWriter, RestorePointService,
+    ShortcutResolver, SignatureVerifier,
+};
+use rbu_core::providers::{
+    AppxAppProvider, ChocolateyAppProvider, MsiAppProvider, OrphanScanner, RegistryAppProvider,
+    ScoopAppProvider, SteamAppProvider, WingetAppProvider,
+};
+use rbu_core::runner::{ProcessControl, ProcessLauncher, Sleeper, SystemSleeper};
+use rbu_core::signature::SignatureVerification;
+use rbu_core::{
+    DiscoveryEngine, DiscoveryOptions, InstallerHeuristics, StartupManager, StartupStore,
+    SystemPaths,
+};
+use rbu_win32::{
+    Win32AppxPackages, Win32AppxRemover, Win32KnownFolders, Win32MsiProducts, Win32ProcessControl,
+    Win32ProcessLauncher, Win32Registry, Win32RegistryWriter, Win32RestorePoint,
+    Win32ShortcutResolver, Win32SignatureVerifier, Win32StartupStore,
+};
+
+pub struct Context {
+    pub paths: SystemPaths,
+    pub fs: Arc<dyn FileSystem>,
+    pub registry: Arc<dyn RegistryReader>,
+    pub shortcuts: Arc<dyn ShortcutResolver>,
+    pub registry_writer: Arc<dyn RegistryWriter>,
+    pub remover: Arc<dyn FileRemover>,
+    pub writer: Arc<dyn FileWriter>,
+    pub discovery: DiscoveryEngine,
+    pub startup: StartupManager,
+    pub known_folder_failures: Vec<(KnownFolder, KnownFolderError)>,
+    pub launcher: Arc<dyn ProcessLauncher>,
+    pub restore_points: Arc<dyn RestorePointService>,
+    pub process_control: Arc<dyn ProcessControl>,
+    pub appx_remover: Arc<dyn rbu_core::AppxRemover>,
+    pub sleeper: Arc<dyn Sleeper>,
+}
+
+impl Context {
+    pub fn new() -> Self {
+        let registry = Arc::new(Win32Registry::new());
+        let mut paths = SystemPaths::detect_with_registry(registry.as_ref());
+        let known_folder_failures = paths.apply_known_folders(&Win32KnownFolders::new());
+
+        let fs: Arc<dyn FileSystem> = Arc::new(RealFileSystem);
+        let registry: Arc<dyn RegistryReader> = registry;
+        let shortcuts: Arc<dyn ShortcutResolver> = Arc::new(Win32ShortcutResolver::new());
+        let registry_writer: Arc<dyn RegistryWriter> = Arc::new(Win32RegistryWriter::new());
+        let remover: Arc<dyn FileRemover> = Arc::new(rbu_win32::Win32FileRemover::new());
+        let writer: Arc<dyn FileWriter> = Arc::new(RealFileWriter);
+
+        let providers: Vec<Box<dyn AppProvider>> = vec![
+            Box::new(RegistryAppProvider::new(registry.clone())),
+            Box::new(MsiAppProvider::new(Arc::new(Win32MsiProducts::new()))),
+            Box::new(AppxAppProvider::new(Arc::new(Win32AppxPackages::new()))),
+            Box::new(WingetAppProvider::new(
+                fs.clone(),
+                paths.winget_packages.clone(),
+            )),
+            Box::new(ScoopAppProvider::new(fs.clone(), paths.scoop_root.clone())),
+            Box::new(ChocolateyAppProvider::new(
+                fs.clone(),
+                paths.chocolatey_lib.clone(),
+            )),
+            Box::new(SteamAppProvider::new(fs.clone(), paths.steam_root.clone())),
+        ];
+
+        let orphan = OrphanScanner::new(fs.clone(), &paths);
+        let verifier: Arc<dyn SignatureVerifier> = Arc::new(Win32SignatureVerifier::new());
+        let signatures = SignatureVerification::new(fs.clone(), verifier);
+        let discovery = DiscoveryEngine::new(
+            providers,
+            Some(orphan),
+            Some(signatures),
+            DiscoveryOptions::default(),
+        )
+        .with_heuristics(InstallerHeuristics::new(fs.clone()));
+
+        let store: Arc<dyn StartupStore> = Arc::new(Win32StartupStore::new(&paths));
+        let startup = StartupManager::new(store);
+
+        Self {
+            paths,
+            fs,
+            registry,
+            shortcuts,
+            registry_writer,
+            remover,
+            writer,
+            discovery,
+            startup,
+            known_folder_failures,
+            launcher: Arc::new(Win32ProcessLauncher),
+            restore_points: Arc::new(Win32RestorePoint::new()),
+            process_control: Arc::new(Win32ProcessControl::new()),
+            appx_remover: Arc::new(Win32AppxRemover::new()),
+            sleeper: Arc::new(SystemSleeper),
+        }
+    }
+
+    pub fn runner_deps(&self) -> rbu_core::RunnerDeps {
+        rbu_core::RunnerDeps {
+            launcher: self.launcher.clone(),
+            restore_points: self.restore_points.clone(),
+            process_control: self.process_control.clone(),
+            appx_remover: self.appx_remover.clone(),
+            fs: self.fs.clone(),
+            sleeper: self.sleeper.clone(),
+        }
+    }
+
+    pub fn junk_scanner(&self) -> JunkScanner {
+        JunkScanner::new(
+            self.fs.clone(),
+            self.registry.clone(),
+            self.shortcuts.clone(),
+            self.paths.clone(),
+        )
+    }
+}
+
+impl Default for Context {
+    fn default() -> Self {
+        Self::new()
+    }
+}

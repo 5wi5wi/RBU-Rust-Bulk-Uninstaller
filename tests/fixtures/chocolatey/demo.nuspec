@@ -5,6 +5,6 @@
     <version>2.1.0</version>
     <title>Demo Tool</title>
     <authors>Demo Corp</authors>
-    <description>Fixture package for bcu-core tests.</description>
+    <description>Fixture package for rbu-core tests.</description>
   </metadata>
 </package>

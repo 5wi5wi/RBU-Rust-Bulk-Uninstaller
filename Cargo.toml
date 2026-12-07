@@ -1,10 +1,10 @@
 [workspace]
 resolver = "2"
 members = [
-    "crates/bcu-core",
-    "crates/bcu-win32",
-    "crates/bcu-cli",
-    "crates/bcu-gui",
+    "crates/rbu-core",
+    "crates/rbu-win32",
+    "crates/rbu-cli",
+    "crates/rbu-gui",
 ]
 
 [workspace.package]
@@ -12,11 +12,11 @@ version = "0.1.0"
 edition = "2021"
 rust-version = "1.92"
 license = "MIT OR Apache-2.0"
-repository = "https://github.com/5wi5wi/FBCU"
+repository = "https://github.com/5wi5wi/RBU-Rust-Bulk-Uninstaller"
 
 [workspace.dependencies]
-bcu-core = { path = "crates/bcu-core" }
-bcu-win32 = { path = "crates/bcu-win32" }
+rbu-core = { path = "crates/rbu-core" }
+rbu-win32 = { path = "crates/rbu-win32" }
 clap = { version = "4.5", features = ["derive"] }
 eframe = { version = "=0.35.0", default-features = false, features = ["default_fonts", "glow", "accesskit"] }
 egui = "=0.35.0"

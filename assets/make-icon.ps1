@@ -1,10 +1,10 @@
-# Regenerates assets/bcu.ico and assets/bcu-256.png from assets/bcu-icon.svg.
+# Regenerates assets/rbu.ico and assets/rbu-256.png from assets/rbu-icon.svg.
 # Needs Node.js and npm on PATH. sharp is installed under target/icon-tools on first run.
 $ErrorActionPreference = 'Stop'
 
 $root = Split-Path -Parent $PSScriptRoot
 $assets = Join-Path $root 'assets'
-$svg = Join-Path $assets 'bcu-icon.svg'
+$svg = Join-Path $assets 'rbu-icon.svg'
 if (-not (Test-Path $svg)) { throw "Missing $svg" }
 
 $node = Get-Command node -ErrorAction SilentlyContinue
@@ -26,7 +26,7 @@ New-Item -ItemType Directory -Force -Path $out | Out-Null
 $env:RBUI_SHARP = $sharp
 $env:RBUI_SVG = $svg
 $env:RBUI_OUT = $out
-$env:RBUI_PNG = Join-Path $assets 'bcu-256.png'
+$env:RBUI_PNG = Join-Path $assets 'rbu-256.png'
 @'
 const path = require('path');
 const sharp = require(process.env.RBUI_SHARP);
@@ -79,10 +79,10 @@ try {
         $writer.Write([byte[]]$image[1])
     }
     $writer.Flush()
-    [System.IO.File]::WriteAllBytes((Join-Path $assets 'bcu.ico'), $ico.ToArray())
+    [System.IO.File]::WriteAllBytes((Join-Path $assets 'rbu.ico'), $ico.ToArray())
 } finally {
     $writer.Dispose()
     $ico.Dispose()
 }
 
-Write-Host "Wrote assets/bcu.ico ($($images.Count) sizes) and assets/bcu-256.png"
+Write-Host "Wrote assets/rbu.ico ($($images.Count) sizes) and assets/rbu-256.png"

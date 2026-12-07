@@ -16,7 +16,7 @@ description: Architecture and UX patterns for building a fast, power-user deskto
 - Maintain a cached `filtered_indices: Vec<usize>` vector that only recomputes when the search query, filter chips, or sort column changes.
 
 ## 3. Icon Extraction & Texture Caching
-- Extract Win32 `HICON` handles asynchronously from `DisplayIcon` or the main executable, convert to RGBA8 pixel buffers in `bcu-win32`, and upload to `egui::TextureHandle` lazily on the UI thread.
+- Extract Win32 `HICON` handles asynchronously from `DisplayIcon` or the main executable, convert to RGBA8 pixel buffers in `rbu-win32`, and upload to `egui::TextureHandle` lazily on the UI thread.
 - Cache textures in a `HashMap<AppId, TextureHandle>` and fall back to a crisp built-in default icon while loading.
 
 ## 4. Visual Hierarchy & Accessibility

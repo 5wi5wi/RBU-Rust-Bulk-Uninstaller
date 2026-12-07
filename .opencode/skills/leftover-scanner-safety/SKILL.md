@@ -30,6 +30,6 @@ Every surviving `JunkItem` must be assigned a `ConfidenceLevel` and a list of `C
 Default UI selection: Pre-check **only** `VeryGood` and `Good`. Never auto-delete `Questionable` or `Bad` in automated/CLI mode unless explicitly forced by the user.
 
 ## 4. Backup & Reversible Deletion
-- **Registry:** Before deleting any registry key, serialize the key and its subkeys to a valid UTF-16 `.reg` file in `%LOCALAPPDATA%\bcu-rs\backups\<timestamp>\`.
+- **Registry:** Before deleting any registry key, serialize the key and its subkeys to a valid UTF-16 `.reg` file in `%LOCALAPPDATA%\rbu\backups\<timestamp>\`.
 - **Filesystem:** Default to moving deleted files to the Windows Recycle Bin (`IFileOperation` with `FOF_ALLOWUNDO | FOF_NOCONFIRMATION`). Only permanently delete when the user explicitly selects "Permanent Delete" or Recycle Bin fails on long paths.
 - **Symlinks / Junctions:** Never recursively follow directory junctions or symlinks during scanning or deletion—delete the reparse point itself if owned, never its target.

@@ -5,9 +5,9 @@ description: Safe patterns for Windows API FFI in Rust using the official `windo
 
 # Win32 Rust Safety Guidelines
 
-## 1. Isolate `unsafe` in `bcu-win32`
-- `bcu-core`, `bcu-cli`, and `bcu-gui` should contain zero `unsafe` blocks.
-- Every `unsafe` Win32 call in `bcu-win32` must be wrapped in a safe Rust function returning `Result<T, Win32Error>` with a `// SAFETY:` comment explaining the upheld invariants.
+## 1. Isolate `unsafe` in `rbu-win32`
+- `rbu-core`, `rbu-cli`, and `rbu-gui` should contain zero `unsafe` blocks.
+- Every `unsafe` Win32 call in `rbu-win32` must be wrapped in a safe Rust function returning `Result<T, Win32Error>` with a `// SAFETY:` comment explaining the upheld invariants.
 
 ## 2. RAII Handle Management
 - Never leave raw `HANDLE`, `HKEY`, `HICON`, or `SC_HANDLE` values unmanaged.

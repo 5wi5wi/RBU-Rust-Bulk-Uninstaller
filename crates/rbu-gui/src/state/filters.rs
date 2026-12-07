@@ -1,0 +1,149 @@
+use rbu_core::{AppEntry, AppSource, CertificateStatus};
+use serde::{Deserialize, Serialize};
+
+/// Visibility toggles for the app table.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Filters {
+    pub hide_system: bool,
+    pub show_store: bool,
+    pub show_orphaned: bool,
+    /// Diagnostic filter: when true, show only apps with no usable uninstall command.
+    pub invalid_only: bool,
+    /// Diagnostic filter: when true, show only unsigned apps.
+    pub unsigned_only: bool,
+}
+
+impl Default for Filters {
+    fn default() -> Self {
+        Self {
+            hide_system: true,
+            show_store: true,
+            show_orphaned: true,
+            invalid_only: false,
+            unsigned_only: false,
+        }
+    }
+}
+
+impl Filters {
+    /// Toggles that differ from the defaults, for the "Clear filters" affordance.
+    pub fn active_count(&self) -> usize {
+        usize::from(!self.hide_system)
+            + usize::from(!self.show_store)
+            + usize::from(!self.show_orphaned)
+            + usize::from(self.invalid_only)
+            + usize::from(self.unsigned_only)
+    }
+
+    pub fn matches(&self, app: &AppEntry) -> bool {
+        if self.hide_system && app.is_system_component {
+            return false;
+        }
+        if !self.show_store && app.source == AppSource::AppX {
+            return false;
+        }
+        if !self.show_orphaned && app.is_orphaned {
+            return false;
+        }
+        if self.invalid_only && !invalid_uninstaller(app) {
+            return false;
+        }
+        if self.unsigned_only && app.certificate_status != CertificateStatus::Unsigned {
+            return false;
+        }
+        true
+    }
+}
+
+/// AppX and Steam use provider-specific removal, so a missing command is not invalid.
+pub fn invalid_uninstaller(app: &AppEntry) -> bool {
+    if matches!(app.source, AppSource::AppX | AppSource::Steam) {
+        return false;
+    }
+    let has_normal = app
+        .uninstall_string
+        .as_deref()
+        .is_some_and(|value| !value.trim().is_empty());
+    let has_quiet = app
+        .quiet_uninstall_string
+        .as_deref()
+        .is_some_and(|value| !value.trim().is_empty());
+    !has_normal && !has_quiet
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{invalid_uninstaller, Filters};
+    use rbu_core::{AppEntry, AppSource, CertificateStatus};
+
+    fn app(name: &str) -> AppEntry {
+        AppEntry::new(name, name, AppSource::Registry)
+    }
+
+    #[test]
+    fn defaults_hide_system_but_show_categories() {
+        let filters = Filters::default();
+        let mut system = app("system");
+        system.is_system_component = true;
+        assert!(!filters.matches(&system));
+        assert!(filters.matches(&app("normal")));
+        assert_eq!(filters.active_count(), 0);
+    }
+
+    #[test]
+    fn active_count_tracks_deviations_from_defaults() {
+        let filters = Filters {
+            hide_system: false,
+            unsigned_only: true,
+            ..Default::default()
+        };
+        assert_eq!(filters.active_count(), 2);
+    }
+
+    #[test]
+    fn diagnostic_filters_narrow() {
+        let filters = Filters {
+            invalid_only: true,
+            ..Default::default()
+        };
+        assert!(filters.matches(&app("empty")));
+        let mut command = app("with-command");
+        command.uninstall_string = Some("unins000.exe".into());
+        assert!(!filters.matches(&command));
+
+        let filters = Filters {
+            unsigned_only: true,
+            ..Default::default()
+        };
+        let mut signed = app("signed");
+        signed.certificate_status = CertificateStatus::Valid;
+        assert!(!filters.matches(&signed));
+        let mut unsigned = app("unsigned");
+        unsigned.certificate_status = CertificateStatus::Unsigned;
+        assert!(filters.matches(&unsigned));
+    }
+
+    #[test]
+    fn appx_without_command_is_not_invalid() {
+        let app = AppEntry::new("appx:x", "Store", AppSource::AppX);
+        assert!(!invalid_uninstaller(&app));
+        assert!(invalid_uninstaller(&AppEntry::new(
+            "reg:x",
+            "Registry",
+            AppSource::Registry
+        )));
+    }
+
+    #[test]
+    fn category_filters_exclude() {
+        let mut store = AppEntry::new("appx:x", "Store", AppSource::AppX);
+        store.is_orphaned = true;
+        let filters = Filters {
+            show_store: false,
+            show_orphaned: false,
+            ..Default::default()
+        };
+        assert!(!filters.matches(&store));
+    }
+}

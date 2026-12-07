@@ -10,18 +10,18 @@ Push-Location $root
 try {
     if (-not $Version) {
         $metadata = cargo metadata --no-deps --format-version 1 --locked | ConvertFrom-Json
-        $Version = ($metadata.packages | Where-Object { $_.name -eq 'bcu-gui' }).version
+        $Version = ($metadata.packages | Where-Object { $_.name -eq 'rbu-gui' }).version
     }
     if (-not $Version) {
         throw 'Could not determine the workspace version.'
     }
 
     $targetDir = Join-Path $root "target\$Target\release"
-    if (-not (Test-Path (Join-Path $targetDir 'bcu-gui.exe'))) {
+    if (-not (Test-Path (Join-Path $targetDir 'rbu-gui.exe'))) {
         $targetDir = Join-Path $root 'target\release'
     }
-    $gui = Join-Path $targetDir 'bcu-gui.exe'
-    $cli = Join-Path $targetDir 'bcu-cli.exe'
+    $gui = Join-Path $targetDir 'rbu-gui.exe'
+    $cli = Join-Path $targetDir 'rbu.exe'
     foreach ($binary in @($gui, $cli)) {
         if (-not (Test-Path $binary)) {
             throw "Missing release binary: $binary"
@@ -35,7 +35,7 @@ try {
     }
     New-Item -ItemType Directory -Force -Path $out | Out-Null
 
-    $name = "bcu-rs-$Version-$Target"
+    $name = "rbu-$Version-$Target"
     $stage = Join-Path $out $name
     if (Test-Path $stage) {
         Remove-Item -Recurse -Force $stage
@@ -43,8 +43,8 @@ try {
     New-Item -ItemType Directory -Force -Path $stage | Out-Null
 
     $files = @(
-        @{ Source = $gui; Name = 'bcu-gui.exe' },
-        @{ Source = $cli; Name = 'bcu-cli.exe' },
+        @{ Source = $gui; Name = 'rbu-gui.exe' },
+        @{ Source = $cli; Name = 'rbu.exe' },
         @{ Source = (Join-Path $root 'README.md'); Name = 'README.md' },
         @{ Source = (Join-Path $root 'LICENSE-MIT'); Name = 'LICENSE-MIT' },
         @{ Source = (Join-Path $root 'LICENSE-APACHE'); Name = 'LICENSE-APACHE' }
