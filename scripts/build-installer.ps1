@@ -47,20 +47,20 @@ try {
     }
     New-Item -ItemType Directory -Force -Path $out | Out-Null
 
-    $isccCommand = Get-Command ISCC.exe -ErrorAction SilentlyContinue
-    $iscc = if ($isccCommand) { $isccCommand.Source } else { $null }
+    $candidates = @()
+    if (${env:ProgramFiles(x86)}) {
+        $candidates += Join-Path ${env:ProgramFiles(x86)} 'Inno Setup 6\ISCC.exe'
+    }
+    if ($env:ProgramFiles) {
+        $candidates += Join-Path $env:ProgramFiles 'Inno Setup 6\ISCC.exe'
+    }
+    if ($env:LOCALAPPDATA) {
+        $candidates += Join-Path $env:LOCALAPPDATA 'Programs\Inno Setup 6\ISCC.exe'
+    }
+    $iscc = $candidates | Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
     if (-not $iscc) {
-        $candidates = @()
-        if (${env:ProgramFiles(x86)}) {
-            $candidates += Join-Path ${env:ProgramFiles(x86)} 'Inno Setup 6\ISCC.exe'
-        }
-        if ($env:ProgramFiles) {
-            $candidates += Join-Path $env:ProgramFiles 'Inno Setup 6\ISCC.exe'
-        }
-        if ($env:LOCALAPPDATA) {
-            $candidates += Join-Path $env:LOCALAPPDATA 'Programs\Inno Setup 6\ISCC.exe'
-        }
-        $iscc = $candidates | Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
+        $isccCommand = Get-Command ISCC.exe -ErrorAction SilentlyContinue
+        $iscc = if ($isccCommand) { $isccCommand.Source } else { $null }
     }
     if (-not $iscc) {
         throw 'Inno Setup 6.3 or newer was not found. Install it from https://jrsoftware.org/isdl.php or run: winget install JRSoftware.InnoSetup'
@@ -69,7 +69,16 @@ try {
     $fileVersion = (Get-Item -LiteralPath $iscc).VersionInfo.FileVersion
     $numericVersion = ($fileVersion -split '\s+')[0]
     $parsedVersion = $null
-    if (-not [version]::TryParse($numericVersion, [ref]$parsedVersion) -or $parsedVersion -lt [version]'6.3') {
+    $versionParsed = [version]::TryParse($numericVersion, [ref]$parsedVersion)
+    if (-not $versionParsed -or $parsedVersion -eq [version]'0.0.0.0') {
+        $helpOutput = (& $iscc /? 2>&1 | Out-String)
+        $versionMatch = [regex]::Match($helpOutput, 'Inno Setup\s+(\d+\.\d+(?:\.\d+)?)')
+        if ($versionMatch.Success) {
+            $numericVersion = $versionMatch.Groups[1].Value
+            $versionParsed = [version]::TryParse($numericVersion, [ref]$parsedVersion)
+        }
+    }
+    if (-not $versionParsed -or $parsedVersion -lt [version]'6.3') {
         throw "Inno Setup 6.3 or newer is required; found $fileVersion at $iscc."
     }
 
