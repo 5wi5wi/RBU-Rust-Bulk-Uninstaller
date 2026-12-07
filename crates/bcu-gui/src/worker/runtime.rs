@@ -6,9 +6,9 @@ use std::sync::Arc;
 
 use bcu_core::junk::JunkScanner;
 use bcu_core::ports::{
-    AppProvider, FileRemover, FileSystem, FileWriter, KnownFolder, KnownFolderError,
-    RealFileSystem, RealFileWriter, RegistryReader, RegistryWriter, RestorePointService,
-    ShortcutResolver, SignatureVerifier,
+    AppProvider, ElevationService, FileRemover, FileSystem, FileWriter, KnownFolder,
+    KnownFolderError, RealFileSystem, RealFileWriter, RegistryReader, RegistryWriter,
+    RestorePointService, ShortcutResolver, SignatureVerifier,
 };
 use bcu_core::providers::{
     AppxAppProvider, ChocolateyAppProvider, MsiAppProvider, OrphanScanner, RegistryAppProvider,
@@ -21,9 +21,9 @@ use bcu_core::{
     StartupManager, StartupStore, SystemPaths,
 };
 use bcu_win32::{
-    Win32AppxPackages, Win32AppxRemover, Win32KnownFolders, Win32MsiProducts, Win32ProcessControl,
-    Win32ProcessLauncher, Win32Registry, Win32RegistryWriter, Win32RestorePoint,
-    Win32ShortcutResolver, Win32SignatureVerifier, Win32StartupStore,
+    Win32AppxPackages, Win32AppxRemover, Win32Elevation, Win32KnownFolders, Win32MsiProducts,
+    Win32ProcessControl, Win32ProcessLauncher, Win32Registry, Win32RegistryWriter,
+    Win32RestorePoint, Win32ShortcutResolver, Win32SignatureVerifier, Win32StartupStore,
 };
 
 pub struct GuiRuntime {
@@ -42,6 +42,8 @@ pub struct GuiRuntime {
     pub process_control: Arc<dyn ProcessControl>,
     pub appx_remover: Arc<dyn bcu_core::AppxRemover>,
     pub sleeper: Arc<dyn Sleeper>,
+    pub elevation: Arc<dyn ElevationService>,
+    pub elevated: bool,
 }
 
 impl GuiRuntime {
@@ -87,6 +89,9 @@ impl GuiRuntime {
         let store: Arc<dyn StartupStore> = Arc::new(Win32StartupStore::new(&paths));
         let startup = StartupManager::new(store);
 
+        let elevation: Arc<dyn ElevationService> = Arc::new(Win32Elevation::new());
+        let elevated = elevation.is_elevated();
+
         Self {
             paths,
             fs,
@@ -103,6 +108,8 @@ impl GuiRuntime {
             process_control: Arc::new(Win32ProcessControl::new()),
             appx_remover: Arc::new(Win32AppxRemover::new()),
             sleeper: Arc::new(SystemSleeper),
+            elevation,
+            elevated,
         }
     }
 

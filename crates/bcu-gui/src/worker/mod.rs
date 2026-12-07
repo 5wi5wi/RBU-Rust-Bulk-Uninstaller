@@ -7,8 +7,8 @@ use std::time::Duration;
 
 use bcu_core::{
     AppEntry, CleanupOptions, CleanupReport, ConfidenceLevel, DeleteMode, DiscoveryReport,
-    JunkCandidate, JunkFailure, QueueControl, QueueEvent, QueueEvents, QueueSummary, StartupError,
-    StartupListing, UninstallQueue,
+    ElevationError, JunkCandidate, JunkFailure, QueueControl, QueueEvent, QueueEvents,
+    QueueSummary, StartupError, StartupListing, UninstallQueue,
 };
 use egui::Context;
 
@@ -41,6 +41,7 @@ pub enum GuiCommand {
     OpenRegedit {
         app_id: String,
     },
+    RestartElevated,
     Shutdown,
 }
 
@@ -49,6 +50,7 @@ pub enum GuiEvent {
         state: PersistedState,
         state_path: std::path::PathBuf,
         warnings: Vec<String>,
+        elevated: bool,
     },
     ScanStarted,
     AppsLoaded(DiscoveryReport),
@@ -66,6 +68,7 @@ pub enum GuiEvent {
     CleanupFinished(CleanupReport),
     CleanupFailed(String),
     OperationFailed(String),
+    ElevationStarted,
 }
 
 struct ActiveQueue {
@@ -102,6 +105,7 @@ fn run_worker(ctx: Context, commands: Receiver<GuiCommand>, events: Sender<GuiEv
             state: loaded.state,
             state_path,
             warnings,
+            elevated: runtime.elevated,
         },
     );
 
@@ -358,6 +362,24 @@ fn run_worker(ctx: Context, commands: Receiver<GuiCommand>, events: Sender<GuiEv
                             key.path
                         )),
                     );
+                }
+            }
+            GuiCommand::RestartElevated => {
+                let result = std::env::current_exe()
+                    .map_err(|error| ElevationError::Failed(error.to_string()))
+                    .and_then(|path| runtime.elevation.spawn_elevated(&path, &[]));
+                match result {
+                    Ok(()) => emit(&ctx, &events, GuiEvent::ElevationStarted),
+                    Err(ElevationError::Cancelled) => emit(
+                        &ctx,
+                        &events,
+                        GuiEvent::OperationFailed("Elevation was cancelled.".into()),
+                    ),
+                    Err(error) => emit(
+                        &ctx,
+                        &events,
+                        GuiEvent::OperationFailed(format!("Could not restart elevated: {error}")),
+                    ),
                 }
             }
             GuiCommand::Shutdown => return,

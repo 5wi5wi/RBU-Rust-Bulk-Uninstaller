@@ -373,6 +373,7 @@ pub enum ElevationError {
 pub trait ElevationService: Send + Sync {
     fn is_elevated(&self) -> bool;
     fn relaunch_elevated(&self, program: &Path, args: &[String]) -> Result<(), ElevationError>;
+    fn spawn_elevated(&self, program: &Path, args: &[String]) -> Result<(), ElevationError>;
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Error)]

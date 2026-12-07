@@ -54,40 +54,7 @@ impl ElevationService for Win32Elevation {
     }
 
     fn relaunch_elevated(&self, program: &Path, args: &[String]) -> Result<(), ElevationError> {
-        let program = HSTRING::from(program.as_os_str().to_string_lossy().as_ref());
-        let parameters = HSTRING::from(
-            args.iter()
-                .map(|argument| quote_argument(argument))
-                .collect::<Vec<_>>()
-                .join(" "),
-        );
-
-        let mut info = SHELLEXECUTEINFOW {
-            cbSize: size_of::<SHELLEXECUTEINFOW>() as u32,
-            fMask: SEE_MASK_NOCLOSEPROCESS | SEE_MASK_NOASYNC,
-            lpVerb: w!("runas"),
-            lpFile: PCWSTR(program.as_ptr()),
-            lpParameters: PCWSTR(parameters.as_ptr()),
-            nShow: SW_SHOWNORMAL.0,
-            ..Default::default()
-        };
-
-        // SAFETY: both HSTRINGs stay alive for the call and `info` is a fully
-        // initialized SHELLEXECUTEINFOW with the right cbSize.
-        if let Err(error) = unsafe { ShellExecuteExW(&mut info) } {
-            let code = error.code().0 as u32;
-            if code == 0x8007_04C7 || code == 1223 {
-                return Err(ElevationError::Cancelled);
-            }
-            return Err(ElevationError::Failed(error.message()));
-        }
-
-        if info.hProcess.is_invalid() {
-            return Err(ElevationError::Failed(
-                "ShellExecuteExW returned no process handle".to_string(),
-            ));
-        }
-        let process = OwnedHandle(info.hProcess);
+        let process = run_as(program, args)?;
 
         // SAFETY: `process` is an owned handle from ShellExecuteExW and remains
         // valid until this guard drops.
@@ -110,6 +77,47 @@ impl ElevationService for Win32Elevation {
             Err(ElevationError::ExitCode(exit_code))
         }
     }
+
+    fn spawn_elevated(&self, program: &Path, args: &[String]) -> Result<(), ElevationError> {
+        run_as(program, args).map(drop)
+    }
+}
+
+fn run_as(program: &Path, args: &[String]) -> Result<OwnedHandle, ElevationError> {
+    let program = HSTRING::from(program.as_os_str().to_string_lossy().as_ref());
+    let parameters = HSTRING::from(
+        args.iter()
+            .map(|argument| quote_argument(argument))
+            .collect::<Vec<_>>()
+            .join(" "),
+    );
+
+    let mut info = SHELLEXECUTEINFOW {
+        cbSize: size_of::<SHELLEXECUTEINFOW>() as u32,
+        fMask: SEE_MASK_NOCLOSEPROCESS | SEE_MASK_NOASYNC,
+        lpVerb: w!("runas"),
+        lpFile: PCWSTR(program.as_ptr()),
+        lpParameters: PCWSTR(parameters.as_ptr()),
+        nShow: SW_SHOWNORMAL.0,
+        ..Default::default()
+    };
+
+    // SAFETY: both HSTRINGs stay alive for the call and `info` is a fully
+    // initialized SHELLEXECUTEINFOW with the right cbSize.
+    if let Err(error) = unsafe { ShellExecuteExW(&mut info) } {
+        let code = error.code().0 as u32;
+        if code == 0x8007_04C7 || code == 1223 {
+            return Err(ElevationError::Cancelled);
+        }
+        return Err(ElevationError::Failed(error.message()));
+    }
+
+    if info.hProcess.is_invalid() {
+        return Err(ElevationError::Failed(
+            "ShellExecuteExW returned no process handle".to_string(),
+        ));
+    }
+    Ok(OwnedHandle(info.hProcess))
 }
 
 struct OwnedHandle(HANDLE);

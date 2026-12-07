@@ -36,6 +36,7 @@ pub struct BcuApp {
     applied_dark: Option<bool>,
     scanning: bool,
     engine_ready: bool,
+    elevated: bool,
     warnings: Vec<String>,
     provider_failures: Vec<ProviderFailure>,
     status: Option<StatusMessage>,
@@ -65,6 +66,7 @@ impl BcuApp {
             applied_dark: None,
             scanning: false,
             engine_ready: false,
+            elevated: false,
             warnings: Vec::new(),
             provider_failures: Vec::new(),
             status: None,
@@ -87,6 +89,7 @@ impl BcuApp {
                     state,
                     state_path,
                     warnings,
+                    elevated,
                 } => {
                     self.model.filters = state.filters;
                     self.model.sort = state.sort;
@@ -95,6 +98,7 @@ impl BcuApp {
                     self.tab = state.last_tab;
                     self.persist = Some(PersistService::spawn(state_path));
                     self.warnings.extend(warnings);
+                    self.elevated = elevated;
                     self.engine_ready = true;
                     if self.tab == Tab::Startup {
                         self.startup.loading = true;
@@ -164,6 +168,10 @@ impl BcuApp {
                 }
                 GuiEvent::OperationFailed(message) => {
                     self.set_error(message);
+                }
+                GuiEvent::ElevationStarted => {
+                    self.flush_persist();
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                 }
             }
         }
@@ -292,6 +300,32 @@ impl BcuApp {
                             .on_hover_text("Theme");
                         if before_theme != self.theme {
                             self.settings_dirty = true;
+                        }
+
+                        ui.add_space(4.0);
+                        if self.elevated {
+                            ui::badge(
+                                ui,
+                                "Administrator",
+                                ui::Tone::Success,
+                                "Running with administrator rights",
+                            );
+                        } else {
+                            let can_elevate = !self.wizard.open && !self.scanning;
+                            let elevate = ui
+                                .add_enabled_ui(can_elevate, |ui| {
+                                    ui::chip(
+                                        ui,
+                                        false,
+                                        "Restart as admin",
+                                        "Restart with administrator rights",
+                                    )
+                                })
+                                .inner;
+                            if elevate.clicked() {
+                                self.flush_persist();
+                                let _ = self.command_tx.send(GuiCommand::RestartElevated);
+                            }
                         }
                     });
                 });

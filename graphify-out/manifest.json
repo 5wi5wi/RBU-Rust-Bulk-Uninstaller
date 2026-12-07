@@ -1,14 +1,14 @@
 {
   "Cargo.toml": {
-    "mtime": 1796586724.7563508,
-    "seen": 1796588027.5087092,
-    "ast_hash": "3ca7849a8c4bd3934443c384e2653b89",
+    "mtime": 1796615753.814359,
+    "seen": 1796616345.025207,
+    "ast_hash": "b29bc5b522473af9cb1256540a3b1963",
     "semantic_hash": ""
   },
   "crates/bcu-cli/Cargo.toml": {
-    "mtime": 1796582301.6502686,
-    "seen": 1796582683.7519763,
-    "ast_hash": "3cca862f6f7c61e30b1f74315fbb9513",
+    "mtime": 1796615759.4425426,
+    "seen": 1796616345.025211,
+    "ast_hash": "0100a70ecb5afe60722ad41c882fcea0",
     "semantic_hash": ""
   },
   "crates/bcu-cli/src/main.rs": {
@@ -60,9 +60,9 @@
     "semantic_hash": ""
   },
   "crates/bcu-core/src/ports.rs": {
-    "mtime": 1796583066.37458,
-    "seen": 1796583848.2559566,
-    "ast_hash": "d55bf4e333f74a9942f6e1e39dbdae9d",
+    "mtime": 1796615829.9671903,
+    "seen": 1796616345.025255,
+    "ast_hash": "cb08f45cfe914935bf228006dfcac405",
     "semantic_hash": ""
   },
   "crates/bcu-core/src/providers/appx.rs": {
@@ -150,9 +150,9 @@
     "semantic_hash": ""
   },
   "crates/bcu-gui/Cargo.toml": {
-    "mtime": 1796586877.738938,
-    "seen": 1796588027.5087998,
-    "ast_hash": "ffc939fc258f4cd4ea193d6518935c90",
+    "mtime": 1796615759.4425426,
+    "seen": 1796616345.025292,
+    "ast_hash": "25f2bf075f816063a0ff4ec0a0112e7f",
     "semantic_hash": ""
   },
   "crates/bcu-gui/src/main.rs": {
@@ -174,10 +174,10 @@
     "semantic_hash": ""
   },
   "crates/bcu-win32/src/elevation.rs": {
-    "mtime": 1796573961.687605,
-    "seen": 1796574282.0653806,
-    "ast_hash": "36e579cc8a691daa769030af481a769d",
-    "semantic_hash": "36e579cc8a691daa769030af481a769d"
+    "mtime": 1796615839.2115908,
+    "seen": 1796616345.0253265,
+    "ast_hash": "d29cdd0deec1b82f40f6b66399ff1a0f",
+    "semantic_hash": ""
   },
   "crates/bcu-win32/src/error.rs": {
     "mtime": 1796579122.200483,
@@ -222,10 +222,10 @@
     "semantic_hash": "46a29d693dfa80e605d61c256b92de8d"
   },
   "opencode.json": {
-    "mtime": 1796574762.2838695,
-    "seen": 1796574792.3388312,
-    "ast_hash": "f65a4c1d4bc03aa48936f4cef865015f",
-    "semantic_hash": "f65a4c1d4bc03aa48936f4cef865015f"
+    "mtime": 1796590723.7745805,
+    "seen": 1796616345.0253549,
+    "ast_hash": "bc79fac5e8f907acbc59fe1d3e2c7aed",
+    "semantic_hash": ""
   },
   "tests/fixtures/scoop/manifest.json": {
     "mtime": 1796573480.0432346,
@@ -546,15 +546,15 @@
     "semantic_hash": ""
   },
   "crates/bcu-gui/src/app.rs": {
-    "mtime": 1796590183.4437294,
-    "seen": 1796590272.287192,
-    "ast_hash": "3ba63199a752c6f2614b191798354c4a",
+    "mtime": 1796616022.1805165,
+    "seen": 1796616345.025295,
+    "ast_hash": "df631fc98df3d534ed40a08786aad5b9",
     "semantic_hash": ""
   },
   "crates/bcu-gui/src/lib.rs": {
-    "mtime": 1796587215.8514912,
-    "seen": 1796588027.508803,
-    "ast_hash": "b35e276c9fcabf81d5d39ff11472da15",
+    "mtime": 1796615822.1770222,
+    "seen": 1796616345.0252962,
+    "ast_hash": "abf91a614c301c98660586eb54718ff3",
     "semantic_hash": ""
   },
   "crates/bcu-gui/src/persist.rs": {
@@ -648,15 +648,15 @@
     "semantic_hash": ""
   },
   "crates/bcu-gui/src/worker/mod.rs": {
-    "mtime": 1796587517.7673109,
-    "seen": 1796588027.5088236,
-    "ast_hash": "51f1365d16905c1c630f9c2def76a216",
+    "mtime": 1796615949.06522,
+    "seen": 1796616345.0253189,
+    "ast_hash": "4e82dd645a995f1451ae4482d644cb23",
     "semantic_hash": ""
   },
   "crates/bcu-gui/src/worker/runtime.rs": {
-    "mtime": 1796586968.7348235,
-    "seen": 1796588027.5088246,
-    "ast_hash": "9e6cce6b31fca3610140e44a75d8752e",
+    "mtime": 1796615848.2160087,
+    "seen": 1796616345.02532,
+    "ast_hash": "2cb42b46ae963af9f2ae5ba3ead371cc",
     "semantic_hash": ""
   },
   "crates/bcu-win32/src/icon.rs": {
@@ -741,6 +741,54 @@
     "mtime": 1796590156.4746494,
     "seen": 1796590272.287281,
     "ast_hash": "6372b36d302b74c73cf85bacbbf13ba4",
+    "semantic_hash": ""
+  },
+  ".github/workflows/ci.yml": {
+    "mtime": 1796615933.7360508,
+    "seen": 1796616345.025198,
+    "ast_hash": "c8b9a792d3a63f37662dca2009322b3c",
+    "semantic_hash": ""
+  },
+  ".github/workflows/release.yml": {
+    "mtime": 1796615933.7360508,
+    "seen": 1796616345.0252032,
+    "ast_hash": "d1d88e326aeedf71a5b0aac46dd1b510",
+    "semantic_hash": ""
+  },
+  "assets/make-icon.ps1": {
+    "mtime": 1796615795.1161895,
+    "seen": 1796616345.0252092,
+    "ast_hash": "a80c37c2fed1d9e6691253f6354b7072",
+    "semantic_hash": ""
+  },
+  "crates/bcu-cli/build.rs": {
+    "mtime": 1796615769.9323819,
+    "seen": 1796616345.025213,
+    "ast_hash": "af5c8d3de7d905c381a5cc6be648d208",
+    "semantic_hash": ""
+  },
+  "crates/bcu-gui/build.rs": {
+    "mtime": 1796615769.9323819,
+    "seen": 1796616345.0252936,
+    "ast_hash": "89b1f28f77981a1dc02e0d55392e2ff8",
+    "semantic_hash": ""
+  },
+  "scripts/package.ps1": {
+    "mtime": 1796615887.3040712,
+    "seen": 1796616345.0253558,
+    "ast_hash": "c2ea67e40f99c46ad2f045ccac03593b",
+    "semantic_hash": ""
+  },
+  "README.md": {
+    "mtime": 1796615902.4325073,
+    "seen": 1796616345.0253842,
+    "ast_hash": "ce0b611417cda89f8f90f81da08781f1",
+    "semantic_hash": ""
+  },
+  "assets/bcu-256.png": {
+    "mtime": 1796615809.4429746,
+    "seen": 1796616345.0253854,
+    "ast_hash": "c664602d2c1adb986090c2f142d011fb",
     "semantic_hash": ""
   }
 }
