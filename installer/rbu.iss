@@ -1,3 +1,7 @@
+#if VER < EncodeVer(6,3,0)
+  #error Inno Setup 6.3 or newer is required to compile this script.
+#endif
+
 ; RBU - Rust Bulk Uninstaller
 ; Build with scripts/build-installer.ps1, or pass the defines to ISCC directly.
 
