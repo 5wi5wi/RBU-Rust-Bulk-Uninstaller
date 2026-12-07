@@ -402,8 +402,10 @@ fn decode_value(kind: REG_VALUE_TYPE, bytes: Vec<u8>) -> (RegistryValueKind, Reg
 
 fn utf16_string(bytes: &[u8]) -> String {
     let mut units: Vec<u16> = bytes
-        .chunks_exact(2)
-        .map(|chunk| u16::from_le_bytes([chunk[0], chunk[1]]))
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|&[lo, hi]| u16::from_le_bytes([lo, hi]))
         .collect();
     while units.last() == Some(&0) {
         units.pop();
@@ -413,8 +415,10 @@ fn utf16_string(bytes: &[u8]) -> String {
 
 fn multi_string(bytes: &[u8]) -> Vec<String> {
     let units: Vec<u16> = bytes
-        .chunks_exact(2)
-        .map(|chunk| u16::from_le_bytes([chunk[0], chunk[1]]))
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|&[lo, hi]| u16::from_le_bytes([lo, hi]))
         .collect();
 
     units

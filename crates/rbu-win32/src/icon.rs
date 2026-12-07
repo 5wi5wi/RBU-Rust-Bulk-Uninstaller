@@ -228,8 +228,10 @@ fn rgba_from_bgra(width: u32, height: u32, color: &[u8], mask: Option<&[u8]>) ->
     let pixel_count = width as usize * height as usize;
     let mut rgba = vec![0u8; pixel_count * 4];
     let has_alpha = color
-        .chunks_exact(4)
-        .any(|pixel| pixel.get(3).copied().unwrap_or(0) != 0);
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .any(|&[_, _, _, alpha]| alpha != 0);
 
     for index in 0..pixel_count {
         let offset = index * 4;
