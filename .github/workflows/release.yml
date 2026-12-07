@@ -73,8 +73,79 @@ jobs:
           path: dist/*.zip
           if-no-files-found: error
 
-  release:
+  installer:
     needs: package
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Update Inno Setup
+        shell: pwsh
+        run: |
+          choco upgrade innosetup --no-progress -y
+          if ($LASTEXITCODE -ne 0) {
+              throw "Chocolatey failed to install or upgrade Inno Setup."
+          }
+
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+
+      - name: Extract portable archives
+        shell: pwsh
+        run: |
+          $staging = Join-Path $env:RUNNER_TEMP 'rbu-installer'
+          if (Test-Path $staging) {
+              Remove-Item -Recurse -Force $staging
+          }
+
+          $zips = Get-ChildItem -Path artifacts -Filter *.zip -Recurse
+          if (-not $zips) {
+              throw 'No portable archives were downloaded.'
+          }
+          foreach ($zip in $zips) {
+              if ($zip.Name -like '*x86_64-pc-windows-msvc*') {
+                  $arch = 'x64'
+              } elseif ($zip.Name -like '*aarch64-pc-windows-msvc*') {
+                  $arch = 'arm64'
+              } else {
+                  throw "Unexpected portable archive: $($zip.Name)"
+              }
+              Expand-Archive -LiteralPath $zip.FullName -DestinationPath (Join-Path $staging $arch) -Force
+          }
+
+      - name: Build x64 installer
+        shell: pwsh
+        run: |
+          $gui = Get-ChildItem -Path (Join-Path $env:RUNNER_TEMP 'rbu-installer\x64') -Filter rbu-gui.exe -Recurse | Select-Object -First 1
+          if (-not $gui) {
+              throw 'rbu-gui.exe was not found in the x64 portable archive.'
+          }
+          ./scripts/build-installer.ps1 -Target x86_64-pc-windows-msvc -SourceDir $gui.DirectoryName -OutputDir dist -Version ($env:GITHUB_REF_NAME.TrimStart('v'))
+
+      - name: Build ARM64 installer
+        shell: pwsh
+        run: |
+          $gui = Get-ChildItem -Path (Join-Path $env:RUNNER_TEMP 'rbu-installer\arm64') -Filter rbu-gui.exe -Recurse | Select-Object -First 1
+          if (-not $gui) {
+              throw 'rbu-gui.exe was not found in the ARM64 portable archive.'
+          }
+          ./scripts/build-installer.ps1 -Target aarch64-pc-windows-msvc -SourceDir $gui.DirectoryName -OutputDir dist -Version ($env:GITHUB_REF_NAME.TrimStart('v'))
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: rbu-installer-x86_64
+          path: dist/*-x86_64-setup.exe
+          if-no-files-found: error
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: rbu-installer-aarch64
+          path: dist/*-aarch64-setup.exe
+          if-no-files-found: error
+
+  release:
+    needs: [package, installer]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/download-artifact@v4
@@ -85,10 +156,10 @@ jobs:
       - name: Write combined checksums
         run: |
           cd dist
-          sha256sum *.zip > SHA256SUMS.txt
+          sha256sum *.zip *.exe > SHA256SUMS.txt
           cat SHA256SUMS.txt
 
       - name: Create GitHub release
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" dist/*.zip dist/SHA256SUMS.txt --generate-notes --title "RBU $GITHUB_REF_NAME"
+        run: gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" dist/*.zip dist/*.exe dist/SHA256SUMS.txt --generate-notes --title "RBU $GITHUB_REF_NAME"

@@ -11,7 +11,7 @@ A memory-safe, fully offline Windows uninstaller with a native `egui` desktop ap
 
 `RBU` is a from-scratch Rust bulk uninstaller for Windows 10 and 11 (x64 and ARM64). It finds software across every major installation source, removes it in bulk with unattended-friendly options, and then offers to clean up what the vendor uninstaller left behind.
 
-The application is a single portable `.zip` with two executables: a dense native desktop UI for review and bulk selection, and a headless CLI for scripting and inventory export. Both run as ordinary user processes until you explicitly elevate.
+The application ships as a native Windows installer or a portable `.zip`, both containing two executables: a dense native desktop UI for review and bulk selection, and a headless CLI for scripting and inventory export. Both run as ordinary user processes until you explicitly elevate.
 
 **What makes it different**
 
@@ -135,11 +135,24 @@ There is no network stack in the dependency graph, no telemetry, no crash upload
 
 **SmartScreen**
 
-Release binaries are currently unsigned. Windows SmartScreen may warn on first launch. Verify the download against `SHA256SUMS.txt` before choosing **More info → Run anyway**.
+The release archives and installers are currently unsigned. Windows SmartScreen may warn when you run them. Verify the download against `SHA256SUMS.txt` before choosing **More info → Run anyway**.
 
 ## Installation & Quick Start
 
-### Portable release
+### Windows installer
+
+Download `rbu-<version>-<arch>-setup.exe` from the [releases page](https://github.com/5wi5wi/RBU-Rust-Bulk-Uninstaller/releases), where `<arch>` is `x86_64` or `aarch64`.
+
+The installer offers two scopes:
+
+- **Per-user** (default, no elevation): installs to `%LocalAppData%\Programs\RBU`.
+- **All users**: installs to `%ProgramFiles%\RBU` and requires elevation.
+
+Both scopes can create a Start Menu shortcut (selected by default), an optional Desktop shortcut, and optionally add the `rbu` CLI to `PATH` (selected by default). Remove the application from **Settings → Apps → Installed apps**.
+
+The x64 installer also runs on Windows 11 Arm64 through x64 emulation; use the `aarch64` installer for native Arm64.
+
+### Portable archive
 
 Download `rbu-<version>-<target>.zip` from the [releases page](https://github.com/5wi5wi/RBU-Rust-Bulk-Uninstaller/releases), where `<target>` is `x86_64-pc-windows-msvc` or `aarch64-pc-windows-msvc`.
 
@@ -164,10 +177,11 @@ Expand-Archive .\rbu-0.1.0-x86_64-pc-windows-msvc.zip -DestinationPath .\rbu
 
 ### Verify the download
 
-The GitHub release also publishes a combined `SHA256SUMS.txt` covering the `.zip` archives. Compare it with a locally computed hash:
+The GitHub release also publishes a combined `SHA256SUMS.txt` covering the `.zip` archives and `-setup.exe` installers. Compare it with locally computed hashes:
 
 ```powershell
 Get-FileHash .\rbu-0.1.0-x86_64-pc-windows-msvc.zip -Algorithm SHA256
+Get-FileHash .\rbu-0.1.0-x86_64-setup.exe -Algorithm SHA256
 Get-Content .\SHA256SUMS.txt
 ```
 
@@ -175,7 +189,7 @@ The `SHA256SUMS.txt` inside the extracted folder covers `rbu-gui.exe` and `rbu.e
 
 ### First run
 
-1. Launch `rbu-gui.exe`. Discovery starts in the background.
+1. Launch `rbu-gui.exe` from the Start Menu, the installation folder, or the extracted archive. Discovery starts in the background.
 2. Review the table; system components are hidden by default.
 3. Select entries and choose **Uninstall selected**.
 4. In the wizard, keep or change quiet mode, restore point, process termination, and registry backup.
@@ -184,8 +198,10 @@ The `SHA256SUMS.txt` inside the extracted folder covers `rbu-gui.exe` and `rbu.e
 For a headless inventory:
 
 ```powershell
-.\rbu.exe list --json
+rbu list --json
 ```
+
+Open a new terminal after installation so the updated `PATH` is visible. If you did not add the CLI to `PATH`, run `rbu.exe` from the installation folder or the extracted archive instead.
 
 ## CLI Reference
 
@@ -339,6 +355,23 @@ pwsh scripts/package.ps1 -Target x86_64-pc-windows-msvc
 
 The script stages the two executables with the licenses and a generated `SHA256SUMS.txt`, then writes `dist\rbu-<version>-<target>.zip`. The version defaults to the `rbu-gui` workspace package version.
 
+### Build a Windows installer
+
+Install [Inno Setup 6.3 or newer](https://jrsoftware.org/isdl.php); `winget install JRSoftware.InnoSetup` also works. Then build the binaries and run:
+
+```powershell
+pwsh scripts/build-installer.ps1 -Target x86_64-pc-windows-msvc
+```
+
+For ARM64, build the ARM64 binaries first, then run the script with the matching target:
+
+```powershell
+cargo build --release --target aarch64-pc-windows-msvc -p rbu-gui -p rbu-cli
+pwsh scripts/build-installer.ps1 -Target aarch64-pc-windows-msvc
+```
+
+The script reads the version from the `rbu-gui` package and writes `dist\rbu-<version>-x86_64-setup.exe` or `dist\rbu-<version>-aarch64-setup.exe`. It uses the portable binaries in `target\<target>\release`, falling back to `target\release`.
+
 ### Checks
 
 ```powershell
@@ -347,7 +380,7 @@ cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo test --workspace --locked
 ```
 
-CI runs the same checks on `windows-latest` and cross-checks the ARM64 target. The release workflow builds both targets on tags matching `v*`.
+CI runs the same checks on `windows-latest` and cross-checks the ARM64 target. The release workflow builds both targets and their installers on tags matching `v*`.
 
 ## License
 
