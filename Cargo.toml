@@ -8,7 +8,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 rust-version = "1.92"
 license = "MIT OR Apache-2.0"
@@ -28,6 +28,7 @@ tempfile = "3"
 thiserror = "2"
 time = { version = "0.3", features = ["parsing", "serde"] }
 tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 windows = "0.62.2"
 winresource = { version = "0.1", default-features = false }
 
@@ -37,3 +38,7 @@ lto = "fat"
 codegen-units = 1
 strip = true
 panic = "abort"
+
+[profile.profiling]
+inherits = "release"
+debug = true
