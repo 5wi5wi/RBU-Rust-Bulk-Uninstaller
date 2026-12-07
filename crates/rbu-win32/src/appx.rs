@@ -2,6 +2,7 @@
 
 use std::path::PathBuf;
 
+use rayon::prelude::*;
 use rbu_core::error::ProviderError;
 use rbu_core::model::Architecture;
 use rbu_core::ports::{AppxPackageInfo, AppxPackageSource};
@@ -26,6 +27,7 @@ impl Win32AppxPackages {
 impl AppxPackageSource for Win32AppxPackages {
     fn packages(&self) -> Result<Vec<AppxPackageInfo>, ProviderError> {
         winrt::initialize_mta();
+        let started = std::time::Instant::now();
 
         let manager = PackageManager::new().map_err(appx_error)?;
         let iterable = match manager.FindPackages() {
@@ -37,16 +39,31 @@ impl AppxPackageSource for Win32AppxPackages {
         };
         let iterator = iterable.First().map_err(appx_error)?;
         let mut packages = Vec::new();
-
         while iterator.HasCurrent().map_err(appx_error)? {
-            let package = iterator.Current().map_err(appx_error)?;
-            if let Some(info) = package_info(&package) {
-                packages.push(info);
-            }
+            packages.push(iterator.Current().map_err(appx_error)?);
             iterator.MoveNext().map_err(appx_error)?;
         }
+        drop(iterator);
+        tracing::debug!(
+            packages = packages.len(),
+            elapsed_ms = started.elapsed().as_millis() as u64,
+            "appx package enumeration"
+        );
 
-        Ok(packages)
+        let resolve_started = std::time::Instant::now();
+        let infos: Vec<AppxPackageInfo> = packages
+            .par_iter()
+            .filter_map(|package| {
+                winrt::initialize_mta();
+                package_info(package)
+            })
+            .collect();
+        tracing::debug!(
+            kept = infos.len(),
+            elapsed_ms = resolve_started.elapsed().as_millis() as u64,
+            "appx package field resolution"
+        );
+        Ok(infos)
     }
 }
 
@@ -55,6 +72,13 @@ fn appx_error(error: windows::core::Error) -> ProviderError {
 }
 
 fn package_info(package: &Package) -> Option<AppxPackageInfo> {
+    let is_framework = package.IsFramework().unwrap_or(false);
+    let is_resource_package = package.IsResourcePackage().unwrap_or(false);
+    let is_bundle = package.IsBundle().unwrap_or(false);
+    if is_resource_package || is_bundle {
+        return None;
+    }
+
     let id = package.Id().ok()?;
     let full_name = id.FullName().ok()?.to_string();
     let family_name = id.FamilyName().ok()?.to_string();
@@ -111,9 +135,9 @@ fn package_info(package: &Package) -> Option<AppxPackageInfo> {
         version,
         architecture,
         install_location,
-        is_framework: package.IsFramework().unwrap_or(false),
-        is_resource_package: package.IsResourcePackage().unwrap_or(false),
-        is_bundle: package.IsBundle().unwrap_or(false),
+        is_framework,
+        is_resource_package,
+        is_bundle,
         is_system: package
             .SignatureKind()
             .map(|kind| kind.0 == PackageSignatureKind::System.0)

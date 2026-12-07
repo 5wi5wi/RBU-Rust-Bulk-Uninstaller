@@ -15,7 +15,21 @@ use crate::cli::Cli;
 use crate::context::Context;
 use crate::exit::ExitStatus;
 
+/// Opt-in tracing: silent unless `RUST_LOG` is set. Logs go to stderr so
+/// `--json` output on stdout stays clean.
+fn init_tracing() {
+    if std::env::var_os("RUST_LOG").is_none() {
+        return;
+    }
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
+        .with_writer(std::io::stderr)
+        .with_span_events(tracing_subscriber::fmt::format::FmtSpan::CLOSE)
+        .try_init();
+}
+
 fn main() -> ExitCode {
+    init_tracing();
     let cli = match Cli::try_parse() {
         Ok(cli) => cli,
         Err(error) => {

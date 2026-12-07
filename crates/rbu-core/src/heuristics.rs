@@ -1,13 +1,22 @@
 //! Installer identification and silent-uninstall argument synthesis.
 
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
+
+use rayon::prelude::*;
 
 use crate::command::{parse_command, CommandArgument, CommandSpec, ParsedCommand};
 use crate::model::{AppEntry, AppSource, InstallerType, QuietSupport};
 use crate::ports::FileSystem;
+use crate::util::normalize_path_key;
 
 /// Only the beginning of an executable is scanned for installer markers.
-const PE_SCAN_LIMIT: usize = 1024 * 1024;
+///
+/// shortcut: 512 KiB covers the marker regions of the known stubs; if a real
+/// installer is missed, parse the PE section table and read only the
+/// marker-bearing sections and overlay instead of raising this again.
+const PE_SCAN_LIMIT: usize = 512 * 1024;
 
 const PE_MARKERS: &[&str] = &[
     "Inno Setup",
@@ -18,6 +27,11 @@ const PE_MARKERS: &[&str] = &[
     "Squirrel",
     "Velopack",
 ];
+
+enum Pending {
+    Resolved(InstallerType),
+    Inspect(Vec<ParsedCommand>),
+}
 
 /// Adds installer classification and quiet uninstall commands to discovered apps.
 pub struct InstallerHeuristics {
@@ -37,86 +51,75 @@ impl InstallerHeuristics {
     }
 
     pub fn apply_all(&self, apps: &mut [AppEntry]) {
-        for app in apps {
-            self.apply(app);
+        let pending: Vec<Pending> = apps
+            .par_iter()
+            .map(|app| {
+                if let Some(installer_type) = source_installer_type(app.source) {
+                    return Pending::Resolved(installer_type);
+                }
+                if app.installer_type != InstallerType::Unknown {
+                    return Pending::Resolved(app.installer_type);
+                }
+                if has_msi_signal(app) {
+                    return Pending::Resolved(InstallerType::Msi);
+                }
+                Pending::Inspect(self.commands(app))
+            })
+            .collect();
+
+        let mut scan_paths: Vec<(String, PathBuf)> = Vec::new();
+        let mut seen = HashSet::new();
+        for (app, pending) in apps.iter().zip(&pending) {
+            let Pending::Inspect(commands) = pending else {
+                continue;
+            };
+            if has_inno_signal(app, commands) {
+                continue;
+            }
+            for command in commands {
+                let key = normalize_path_key(&command.program);
+                if seen.insert(key.clone()) {
+                    scan_paths.push((key, command.program.clone()));
+                }
+            }
         }
+
+        let markers: HashMap<String, Vec<&'static str>> = scan_paths
+            .par_iter()
+            .map(|(key, program)| (key.clone(), self.scan_markers(program)))
+            .collect();
+
+        apps.par_iter_mut().zip(pending).for_each(|(app, pending)| {
+            if app.installer_type == InstallerType::Unknown {
+                app.installer_type = match pending {
+                    Pending::Resolved(installer_type) => installer_type,
+                    Pending::Inspect(commands) => {
+                        let found = commands
+                            .iter()
+                            .filter_map(|command| {
+                                markers.get(&normalize_path_key(&command.program))
+                            })
+                            .flatten()
+                            .copied()
+                            .collect::<Vec<_>>();
+                        classify(app, &commands, &found)
+                    }
+                };
+            }
+            self.update_quiet(app);
+        });
     }
 
     fn detect(&self, app: &AppEntry) -> InstallerType {
-        match app.source {
-            AppSource::AppX => return InstallerType::AppX,
-            AppSource::Steam => return InstallerType::Steam,
-            AppSource::Scoop => return InstallerType::Scoop,
-            AppSource::Chocolatey => return InstallerType::Chocolatey,
-            AppSource::Winget => return InstallerType::Winget,
-            AppSource::Msi => return InstallerType::Msi,
-            AppSource::Registry | AppSource::Orphaned => {}
+        if let Some(installer_type) = source_installer_type(app.source) {
+            return installer_type;
         }
         if app.installer_type != InstallerType::Unknown {
             return app.installer_type;
         }
-
         let commands = self.commands(app);
-        let text = app
-            .uninstall_string
-            .iter()
-            .chain(app.quiet_uninstall_string.iter())
-            .map(|value| value.to_ascii_lowercase())
-            .collect::<Vec<_>>()
-            .join(" ");
-        let program_text = commands
-            .iter()
-            .map(|command| command.program.to_string_lossy().to_ascii_lowercase())
-            .collect::<Vec<_>>()
-            .join(" ");
-        let registry_text = app
-            .registry_key
-            .as_ref()
-            .map(|key| key.path.to_ascii_lowercase())
-            .unwrap_or_default();
-        let publisher_text = app.publisher.as_deref().unwrap_or("").to_ascii_lowercase();
-        let file_name = commands
-            .iter()
-            .filter_map(|command| command.program.file_name())
-            .map(|name| name.to_string_lossy().to_ascii_lowercase())
-            .collect::<Vec<_>>()
-            .join(" ");
         let markers = self.pe_markers(&commands);
-
-        if text.contains("msiexec") || text.contains("windowsinstaller") || contains_msi_guid(&text)
-        {
-            return InstallerType::Msi;
-        }
-        if registry_text.ends_with("_is1")
-            || is_inno_uninstaller(&file_name)
-            || markers.contains(&"Inno Setup")
-        {
-            return InstallerType::InnoSetup;
-        }
-        if file_name == "uninstall.exe"
-            || file_name == "uninst.exe"
-            || markers.contains(&"NullsoftInst")
-        {
-            return InstallerType::Nsis;
-        }
-        if (file_name == "update.exe" && text.contains("--uninstall"))
-            || program_text.contains("squirrel")
-            || markers.contains(&"Squirrel")
-            || markers.contains(&"Velopack")
-        {
-            return InstallerType::Squirrel;
-        }
-        if publisher_text.contains("installshield")
-            || program_text.contains("installshield")
-            || markers.contains(&"InstallShield")
-            || markers.contains(&"ISSetup")
-        {
-            return InstallerType::InstallShield;
-        }
-        if markers.contains(&"WixBundle") || markers.contains(&"Burn") {
-            return InstallerType::Burn;
-        }
-        InstallerType::Unknown
+        classify(app, &commands, &markers)
     }
 
     fn update_quiet(&self, app: &mut AppEntry) {
@@ -209,21 +212,125 @@ impl InstallerHeuristics {
             .collect()
     }
 
+    fn scan_markers(&self, program: &Path) -> Vec<&'static str> {
+        let Ok(bytes) = self.fs.read_prefix(program, PE_SCAN_LIMIT) else {
+            return Vec::new();
+        };
+        PE_MARKERS
+            .iter()
+            .filter(|marker| contains_ascii(&bytes, marker) || contains_utf16le(&bytes, marker))
+            .copied()
+            .collect()
+    }
+
     fn pe_markers(&self, commands: &[ParsedCommand]) -> Vec<&'static str> {
         let mut seen = Vec::new();
+        let mut scanned = HashSet::new();
         for command in commands {
-            if let Ok(bytes) = self.fs.read_prefix(&command.program, PE_SCAN_LIMIT) {
-                for marker in PE_MARKERS {
-                    if !seen.contains(marker)
-                        && (contains_ascii(&bytes, marker) || contains_utf16le(&bytes, marker))
-                    {
-                        seen.push(*marker);
-                    }
+            if !scanned.insert(normalize_path_key(&command.program)) {
+                continue;
+            }
+            for marker in self.scan_markers(&command.program) {
+                if !seen.contains(&marker) {
+                    seen.push(marker);
                 }
             }
         }
         seen
     }
+}
+
+fn source_installer_type(source: AppSource) -> Option<InstallerType> {
+    match source {
+        AppSource::AppX => Some(InstallerType::AppX),
+        AppSource::Steam => Some(InstallerType::Steam),
+        AppSource::Scoop => Some(InstallerType::Scoop),
+        AppSource::Chocolatey => Some(InstallerType::Chocolatey),
+        AppSource::Winget => Some(InstallerType::Winget),
+        AppSource::Msi => Some(InstallerType::Msi),
+        AppSource::Registry | AppSource::Orphaned => None,
+    }
+}
+
+fn command_text(app: &AppEntry) -> String {
+    app.uninstall_string
+        .iter()
+        .chain(app.quiet_uninstall_string.iter())
+        .map(|value| value.to_ascii_lowercase())
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn has_msi_signal(app: &AppEntry) -> bool {
+    let text = command_text(app);
+    text.contains("msiexec") || text.contains("windowsinstaller") || contains_msi_guid(&text)
+}
+
+fn program_file_name(commands: &[ParsedCommand]) -> String {
+    commands
+        .iter()
+        .filter_map(|command| command.program.file_name())
+        .map(|name| name.to_string_lossy().to_ascii_lowercase())
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn has_inno_signal(app: &AppEntry, commands: &[ParsedCommand]) -> bool {
+    let registry_text = app
+        .registry_key
+        .as_ref()
+        .map(|key| key.path.to_ascii_lowercase())
+        .unwrap_or_default();
+    registry_text.ends_with("_is1") || is_inno_uninstaller(&program_file_name(commands))
+}
+
+fn classify(app: &AppEntry, commands: &[ParsedCommand], markers: &[&'static str]) -> InstallerType {
+    let text = command_text(app);
+    if text.contains("msiexec") || text.contains("windowsinstaller") || contains_msi_guid(&text) {
+        return InstallerType::Msi;
+    }
+    let registry_text = app
+        .registry_key
+        .as_ref()
+        .map(|key| key.path.to_ascii_lowercase())
+        .unwrap_or_default();
+    let file_name = program_file_name(commands);
+    if registry_text.ends_with("_is1")
+        || is_inno_uninstaller(&file_name)
+        || markers.contains(&"Inno Setup")
+    {
+        return InstallerType::InnoSetup;
+    }
+    if file_name == "uninstall.exe"
+        || file_name == "uninst.exe"
+        || markers.contains(&"NullsoftInst")
+    {
+        return InstallerType::Nsis;
+    }
+    let program_text = commands
+        .iter()
+        .map(|command| command.program.to_string_lossy().to_ascii_lowercase())
+        .collect::<Vec<_>>()
+        .join(" ");
+    if (file_name == "update.exe" && text.contains("--uninstall"))
+        || program_text.contains("squirrel")
+        || markers.contains(&"Squirrel")
+        || markers.contains(&"Velopack")
+    {
+        return InstallerType::Squirrel;
+    }
+    let publisher_text = app.publisher.as_deref().unwrap_or("").to_ascii_lowercase();
+    if publisher_text.contains("installshield")
+        || program_text.contains("installshield")
+        || markers.contains(&"InstallShield")
+        || markers.contains(&"ISSetup")
+    {
+        return InstallerType::InstallShield;
+    }
+    if markers.contains(&"WixBundle") || markers.contains(&"Burn") {
+        return InstallerType::Burn;
+    }
+    InstallerType::Unknown
 }
 
 fn contains_ascii(haystack: &[u8], needle: &str) -> bool {
@@ -471,5 +578,64 @@ mod tests {
             choco.quiet_uninstall_string.as_deref(),
             Some("choco uninstall git -y --no-progress")
         );
+    }
+
+    #[derive(Clone)]
+    struct CountingFileSystem {
+        inner: InMemoryFileSystem,
+        reads: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl FileSystem for CountingFileSystem {
+        fn read_dir(&self, path: &Path) -> std::io::Result<Vec<crate::ports::DirEntryInfo>> {
+            self.inner.read_dir(path)
+        }
+        fn read_to_string(&self, path: &Path) -> std::io::Result<String> {
+            self.inner.read_to_string(path)
+        }
+        fn read_prefix(&self, path: &Path, limit: usize) -> std::io::Result<Vec<u8>> {
+            self.reads
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            self.inner.read_prefix(path, limit)
+        }
+        fn exists(&self, path: &Path) -> bool {
+            self.inner.exists(path)
+        }
+        fn is_dir(&self, path: &Path) -> bool {
+            self.inner.is_dir(path)
+        }
+        fn file_size(&self, path: &Path) -> Option<u64> {
+            self.inner.file_size(path)
+        }
+    }
+
+    #[test]
+    fn shared_uninstaller_is_scanned_once() {
+        let reads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let fs = CountingFileSystem {
+            inner: InMemoryFileSystem::new().with_file(
+                r"C:\Program Files\Demo\setup.exe",
+                b"MZ....Inno Setup".to_vec(),
+            ),
+            reads: reads.clone(),
+        };
+        let heuristics = InstallerHeuristics::new(Arc::new(fs));
+        let mut apps = vec![
+            app(
+                "reg:6",
+                AppSource::Registry,
+                r"C:\Program Files\Demo\setup.exe",
+            ),
+            app(
+                "reg:7",
+                AppSource::Registry,
+                r#""C:\Program Files\Demo\setup.exe" /S"#,
+            ),
+        ];
+        heuristics.apply_all(&mut apps);
+        assert_eq!(reads.load(std::sync::atomic::Ordering::Relaxed), 1);
+        assert!(apps
+            .iter()
+            .all(|app| app.installer_type == InstallerType::InnoSetup));
     }
 }

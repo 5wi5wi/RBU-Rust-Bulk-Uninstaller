@@ -11,7 +11,20 @@ pub mod worker;
 
 pub use app::RbuApp;
 
+/// Opt-in tracing: silent unless `RUST_LOG` is set.
+fn init_tracing() {
+    if std::env::var_os("RUST_LOG").is_none() {
+        return;
+    }
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
+        .with_writer(std::io::stderr)
+        .with_span_events(tracing_subscriber::fmt::format::FmtSpan::CLOSE)
+        .try_init();
+}
+
 pub fn run() -> eframe::Result {
+    init_tracing();
     let icon = eframe::icon_data::from_png_bytes(include_bytes!("../../../assets/rbu-256.png"))
         .expect("bundled app icon is valid PNG");
     let options = eframe::NativeOptions {

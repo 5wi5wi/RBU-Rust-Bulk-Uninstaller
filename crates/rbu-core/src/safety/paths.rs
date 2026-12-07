@@ -29,159 +29,177 @@ const USER_DATA_FOLDERS: &[&str] = &[
     "music",
 ];
 
-/// Reason a candidate path must never be touched, or `None` when allowed.
-pub fn protected_path_reason(
-    candidate: &Path,
-    paths: &SystemPaths,
-    role: &PathRole,
-) -> Option<String> {
-    if matches!(role, PathRole::Shortcut { .. }) {
-        return shortcut_reason(candidate, paths);
-    }
-
-    let key = normalize_path_key(candidate);
-    if is_drive_root(&key) {
-        return Some("candidate is a drive root".into());
-    }
-
-    let critical_roots = critical_roots(paths);
-    for root in &critical_roots {
-        let root_key = normalize_path_key(root);
-        if key == root_key || (root_key.starts_with(&format!("{key}\\")) && !key.is_empty()) {
-            return Some(format!(
-                "candidate is a protected Windows or user root: {}",
-                root.display()
-            ));
-        }
-    }
-
-    if let Some(windows) = &paths.windows_dir {
-        if path_is_within(&key, &normalize_path_key(windows)) {
-            return Some("candidate is inside the Windows directory".into());
-        }
-    }
-    for shared in [
-        paths.common_program_files.as_ref(),
-        paths.common_program_files_x86.as_ref(),
-    ]
-    .into_iter()
-    .flatten()
-    {
-        if path_is_within(&key, &normalize_path_key(shared)) {
-            return Some("candidate is inside shared Common Files".into());
-        }
-    }
-    if let Some(reason) = user_data_reason(&key, paths) {
-        return Some(reason);
-    }
-    if let Some(segment) = shared_runtime_segment(&key) {
-        return Some(format!(
-            "candidate is a shared runtime directory: {segment}"
-        ));
-    }
-    None
+/// Pre-normalized deny list. Built once per `SafetyEngine`.
+pub struct PathProtection {
+    critical: Vec<(PathBuf, String)>,
+    windows: Option<String>,
+    common_files: Vec<String>,
+    user_data: Vec<(&'static str, String)>,
+    shortcut_roots: Vec<String>,
 }
 
-fn shortcut_reason(candidate: &Path, paths: &SystemPaths) -> Option<String> {
-    let is_lnk = candidate
-        .extension()
-        .and_then(|extension| extension.to_str())
-        .is_some_and(|extension| extension.eq_ignore_ascii_case("lnk"));
-    if !is_lnk {
-        return Some("shortcut candidate is not a .lnk file".into());
-    }
-    let key = normalize_path_key(candidate);
-    let roots = [
-        paths.start_menu_user.as_ref(),
-        paths.start_menu_common.as_ref(),
-        paths.desktop_user.as_ref(),
-        paths.desktop_public.as_ref(),
-    ]
-    .into_iter()
-    .flatten()
-    .map(|root| normalize_path_key(root));
-    for root in roots {
-        let parent = candidate.parent().map(normalize_path_key);
-        if parent.as_deref() == Some(root.as_str()) {
-            return None;
+impl PathProtection {
+    pub fn new(paths: &SystemPaths) -> Self {
+        let mut critical_paths: Vec<PathBuf> = [
+            paths.program_files.clone(),
+            paths.program_files_x86.clone(),
+            paths.common_program_files.clone(),
+            paths.common_program_files_x86.clone(),
+            paths.program_data.clone(),
+            paths.local_appdata.clone(),
+            paths.appdata.clone(),
+            paths.user_profile.clone(),
+            paths.public_root.clone(),
+            paths.start_menu_user.clone(),
+            paths.start_menu_common.clone(),
+            paths.startup_user.clone(),
+            paths.startup_common.clone(),
+            paths.desktop_user.clone(),
+            paths.desktop_public.clone(),
+            paths.documents.clone(),
+            paths.windows_dir.clone(),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
+        if let Some(windows) = &paths.windows_dir {
+            for relative in [
+                "System32",
+                "SysWOW64",
+                "WinSxS",
+                "Boot",
+                "Recovery",
+                "System32\\config",
+            ] {
+                critical_paths.push(windows.join(relative));
+            }
         }
-        if key.starts_with(&format!("{root}\\")) {
-            return None;
+        if let Some(profile) = &paths.user_profile {
+            for folder in USER_DATA_FOLDERS {
+                critical_paths.push(profile.join(folder));
+            }
+        }
+        if let Some(users) = paths.public_root.as_ref().and_then(|root| root.parent()) {
+            critical_paths.push(users.to_path_buf());
+        }
+        let critical = critical_paths
+            .into_iter()
+            .map(|root| {
+                let key = normalize_path_key(&root);
+                (root, key)
+            })
+            .collect();
+
+        let windows = paths
+            .windows_dir
+            .as_ref()
+            .map(|path| normalize_path_key(path));
+        let common_files = [
+            paths.common_program_files.as_ref(),
+            paths.common_program_files_x86.as_ref(),
+        ]
+        .into_iter()
+        .flatten()
+        .map(|path| normalize_path_key(path))
+        .collect();
+
+        let mut user_data: Vec<(&'static str, String)> = Vec::new();
+        if let Some(root) = &paths.desktop_user {
+            user_data.push(("desktop", normalize_path_key(root)));
+        }
+        if let Some(root) = &paths.documents {
+            user_data.push(("documents", normalize_path_key(root)));
+        }
+        if let Some(profile) = &paths.user_profile {
+            let profile = normalize_path_key(profile);
+            for folder in USER_DATA_FOLDERS {
+                user_data.push((folder, format!("{profile}\\{folder}")));
+            }
+        }
+
+        let shortcut_roots = [
+            paths.start_menu_user.as_ref(),
+            paths.start_menu_common.as_ref(),
+            paths.desktop_user.as_ref(),
+            paths.desktop_public.as_ref(),
+        ]
+        .into_iter()
+        .flatten()
+        .map(|root| normalize_path_key(root))
+        .collect();
+
+        Self {
+            critical,
+            windows,
+            common_files,
+            user_data,
+            shortcut_roots,
         }
     }
-    Some("shortcut is outside the known Start Menu and Desktop roots".into())
-}
 
-fn critical_roots(paths: &SystemPaths) -> Vec<PathBuf> {
-    let mut roots: Vec<PathBuf> = [
-        paths.program_files.clone(),
-        paths.program_files_x86.clone(),
-        paths.common_program_files.clone(),
-        paths.common_program_files_x86.clone(),
-        paths.program_data.clone(),
-        paths.local_appdata.clone(),
-        paths.appdata.clone(),
-        paths.user_profile.clone(),
-        paths.public_root.clone(),
-        paths.start_menu_user.clone(),
-        paths.start_menu_common.clone(),
-        paths.startup_user.clone(),
-        paths.startup_common.clone(),
-        paths.desktop_user.clone(),
-        paths.desktop_public.clone(),
-        paths.documents.clone(),
-        paths.windows_dir.clone(),
-    ]
-    .into_iter()
-    .flatten()
-    .collect();
-
-    let Some(windows) = &paths.windows_dir else {
-        return roots;
-    };
-    for relative in [
-        "System32",
-        "SysWOW64",
-        "WinSxS",
-        "Boot",
-        "Recovery",
-        "System32\\config",
-    ] {
-        roots.push(windows.join(relative));
-    }
-    if let Some(profile) = &paths.user_profile {
-        for folder in USER_DATA_FOLDERS {
-            roots.push(profile.join(folder));
+    pub fn reason(&self, candidate: &Path, role: &PathRole) -> Option<String> {
+        if matches!(role, PathRole::Shortcut { .. }) {
+            return self.shortcut_reason(candidate);
         }
-    }
-    if let Some(users) = paths.public_root.as_ref().and_then(|root| root.parent()) {
-        roots.push(users.to_path_buf());
-    }
-    roots
-}
 
-fn user_data_reason(key: &str, paths: &SystemPaths) -> Option<String> {
-    for (label, root) in [
-        ("desktop", paths.desktop_user.as_ref()),
-        ("documents", paths.documents.as_ref()),
-    ] {
-        if let Some(root) = root {
-            if path_is_within(key, &normalize_path_key(root)) {
+        let key = normalize_path_key(candidate);
+        if is_drive_root(&key) {
+            return Some("candidate is a drive root".into());
+        }
+
+        let prefix = format!("{key}\\");
+        for (root, root_key) in &self.critical {
+            if key == *root_key || (root_key.starts_with(&prefix) && !key.is_empty()) {
+                return Some(format!(
+                    "candidate is a protected Windows or user root: {}",
+                    root.display()
+                ));
+            }
+        }
+
+        if let Some(windows) = &self.windows {
+            if path_is_within(&key, windows) {
+                return Some("candidate is inside the Windows directory".into());
+            }
+        }
+        for shared in &self.common_files {
+            if path_is_within(&key, shared) {
+                return Some("candidate is inside shared Common Files".into());
+            }
+        }
+        for (label, root) in &self.user_data {
+            if path_is_within(&key, root) {
                 return Some(format!("candidate is inside protected user data: {label}"));
             }
         }
-    }
-    let Some(profile) = &paths.user_profile else {
-        return None;
-    };
-    let profile = normalize_path_key(profile);
-    for folder in USER_DATA_FOLDERS {
-        let root = format!("{profile}\\{folder}");
-        if path_is_within(key, &root) {
-            return Some(format!("candidate is inside protected user data: {folder}"));
+        if let Some(segment) = shared_runtime_segment(&key) {
+            return Some(format!(
+                "candidate is a shared runtime directory: {segment}"
+            ));
         }
+        None
     }
-    None
+
+    fn shortcut_reason(&self, candidate: &Path) -> Option<String> {
+        let is_lnk = candidate
+            .extension()
+            .and_then(|extension| extension.to_str())
+            .is_some_and(|extension| extension.eq_ignore_ascii_case("lnk"));
+        if !is_lnk {
+            return Some("shortcut candidate is not a .lnk file".into());
+        }
+        let key = normalize_path_key(candidate);
+        let parent = candidate.parent().map(normalize_path_key);
+        for root in &self.shortcut_roots {
+            if parent.as_deref() == Some(root.as_str()) {
+                return None;
+            }
+            if key.starts_with(&format!("{root}\\")) {
+                return None;
+            }
+        }
+        Some("shortcut is outside the known Start Menu and Desktop roots".into())
+    }
 }
 
 fn shared_runtime_segment(key: &str) -> Option<String> {

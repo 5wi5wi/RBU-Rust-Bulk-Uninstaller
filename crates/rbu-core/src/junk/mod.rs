@@ -45,6 +45,7 @@ impl JunkScanner {
     /// Scan leftovers from `uninstalled`, protecting anything referenced by
     /// `remaining`.
     pub fn scan(&self, uninstalled: &[AppEntry], remaining: &[AppEntry]) -> JunkReport {
+        let _span = tracing::info_span!("junk_scan").entered();
         let mut report = JunkReport::default();
         let mut candidates: BTreeMap<String, JunkCandidate> = BTreeMap::new();
         let safety = SafetyEngine::new(self.fs.as_ref(), &self.paths, remaining);

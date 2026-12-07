@@ -60,7 +60,10 @@ impl DiscoveryEngine {
         let results: Vec<Result<Vec<AppEntry>, crate::error::ProviderError>> = self
             .providers
             .par_iter()
-            .map(|provider| provider.discover())
+            .map(|provider| {
+                let _span = tracing::info_span!("provider", name = provider.name()).entered();
+                provider.discover()
+            })
             .collect();
 
         let mut apps = Vec::new();
@@ -77,6 +80,7 @@ impl DiscoveryEngine {
 
         if self.options.scan_orphans {
             if let Some(scanner) = &self.orphan_scanner {
+                let _span = tracing::info_span!("provider", name = "orphan").entered();
                 match scanner.discover(&apps) {
                     Ok(mut orphans) => apps.append(&mut orphans),
                     Err(error) => failures.push(ProviderFailure {
@@ -87,12 +91,17 @@ impl DiscoveryEngine {
             }
         }
 
-        let mut apps = dedupe(apps);
+        let mut apps = {
+            let _span = tracing::info_span!("dedupe").entered();
+            dedupe(apps)
+        };
         if let Some(heuristics) = &self.heuristics {
+            let _span = tracing::info_span!("heuristics").entered();
             heuristics.apply_all(&mut apps);
         }
         if self.options.verify_signatures {
             if let Some(verification) = &self.signature_verification {
+                let _span = tracing::info_span!("signature_verification").entered();
                 verification.apply(&mut apps);
             }
         }

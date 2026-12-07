@@ -2745,6 +2745,7 @@ dependencies = [
 name = "rbu-win32"
 version = "0.2.0"
 dependencies = [
+ "rayon",
  "rbu-core",
  "tempfile",
  "thiserror 2.0.21",

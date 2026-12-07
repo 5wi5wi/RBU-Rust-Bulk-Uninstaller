@@ -93,16 +93,18 @@ impl SafetyAssessment {
 /// candidate cannot become trusted merely by being cached in a report.
 pub struct SafetyEngine<'a> {
     fs: &'a dyn FileSystem,
-    paths: &'a SystemPaths,
     remaining: &'a [AppEntry],
+    protection: paths::PathProtection,
+    shared: shared::RemainingIndex,
 }
 
 impl<'a> SafetyEngine<'a> {
     pub fn new(fs: &'a dyn FileSystem, paths: &'a SystemPaths, remaining: &'a [AppEntry]) -> Self {
         Self {
             fs,
-            paths,
             remaining,
+            protection: paths::PathProtection::new(paths),
+            shared: shared::RemainingIndex::new(remaining),
         }
     }
 
@@ -115,10 +117,10 @@ impl<'a> SafetyEngine<'a> {
         let normalized = self.normalize(candidate);
         let key = crate::util::normalize_path_key(&normalized);
 
-        if let Some(reason) = paths::protected_path_reason(&normalized, self.paths, role) {
+        if let Some(reason) = self.protection.reason(&normalized, role) {
             return SafetyAssessment::blocked(reason);
         }
-        if let Some(reason) = shared::remaining_path_conflict(&key, role, self.remaining) {
+        if let Some(reason) = self.shared.path_conflict(&key, role) {
             return SafetyAssessment::blocked(reason);
         }
         if generic::is_generic_only(&normalized) {
@@ -160,7 +162,7 @@ impl<'a> SafetyEngine<'a> {
                 "uninstall key does not exactly match the removed application",
             );
         }
-        if let Some(reason) = shared::remaining_registry_conflict(candidate, self.remaining) {
+        if let Some(reason) = self.shared.registry_conflict(candidate) {
             return SafetyAssessment::blocked(reason);
         }
         if let Some(reason) = generic::generic_registry_reason(candidate, role) {
@@ -199,6 +201,7 @@ impl<'a> SafetyEngine<'a> {
 mod tests {
     use super::*;
     use crate::model::{AppEntry, AppSource};
+    use crate::ports::{RegistryHive, RegistryKey, RegistryView};
     use crate::test_support::InMemoryFileSystem;
 
     fn app(name: &str) -> AppEntry {
@@ -281,6 +284,48 @@ mod tests {
             &entry,
             &install,
             &PathRole::InstallDirectory,
+        );
+        assert!(report.hard_blocked);
+    }
+
+    #[test]
+    fn remaining_index_blocks_publisher_folders_and_registry_overlap() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let paths = SystemPaths::for_test(temp.path());
+        let fs = InMemoryFileSystem::new();
+        let entry = app("Gone");
+
+        let mut publisher_app = app("Other App");
+        publisher_app.publisher = Some("Shared Publisher".into());
+        let publisher_dir = paths
+            .program_files
+            .as_ref()
+            .unwrap()
+            .join("Shared Publisher");
+        let remaining = [publisher_app];
+        let report = engine(&fs, &paths, &remaining).assess_path(
+            &entry,
+            &publisher_dir,
+            &PathRole::PublisherDirectory,
+        );
+        assert!(report.hard_blocked);
+
+        let mut registry_app = app("Other App");
+        registry_app.registry_key = Some(RegistryKey {
+            hive: RegistryHive::Hkcu,
+            view: RegistryView::Native64,
+            path: r"Software\Vendor\Other".into(),
+        });
+        let candidate = RegistryKey {
+            hive: RegistryHive::Hkcu,
+            view: RegistryView::Native64,
+            path: r"Software\Vendor".into(),
+        };
+        let remaining = [registry_app];
+        let report = engine(&fs, &paths, &remaining).assess_registry(
+            &entry,
+            &candidate,
+            RegistryRole::AppKey,
         );
         assert!(report.hard_blocked);
     }
