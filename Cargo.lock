@@ -2699,7 +2699,7 @@ dependencies = [
 
 [[package]]
 name = "rbu-cli"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "clap",
  "rbu-core",
@@ -2712,7 +2712,7 @@ dependencies = [
 
 [[package]]
 name = "rbu-core"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "criterion",
  "rayon",
@@ -2726,7 +2726,7 @@ dependencies = [
 
 [[package]]
 name = "rbu-gui"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "eframe",
  "egui",
@@ -2743,7 +2743,7 @@ dependencies = [
 
 [[package]]
 name = "rbu-win32"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "rayon",
  "rbu-core",
