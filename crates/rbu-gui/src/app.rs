@@ -5,6 +5,7 @@ use egui::{Key, Modifiers};
 use rbu_core::ProviderFailure;
 
 use crate::persist::PersistService;
+use crate::state::restart::{self, RestartState, WizardResume};
 use crate::state::settings::{PersistedState, Tab, ThemeSetting};
 use crate::state::view_model::{format_size, AppListModel};
 use crate::state::wizard::WizardState;
@@ -14,6 +15,7 @@ use crate::ui::chrome::WindowAction;
 use crate::ui::notes::NoteEditor;
 use crate::ui::startup::StartupUiState;
 use crate::ui::table::RowAction;
+use crate::update::{self, UpdateInfo};
 use crate::worker::icons::{IconCache, IconService};
 use crate::worker::{self, GuiCommand, GuiEvent};
 
@@ -27,10 +29,13 @@ pub struct RbuApp {
     model: AppListModel,
     theme: ThemeSetting,
     tab: Tab,
+    pending_restore: Option<RestartState>,
     command_tx: Sender<GuiCommand>,
     event_rx: Receiver<GuiEvent>,
     icons: IconCache,
     icon_service: IconService,
+    update_rx: Receiver<UpdateInfo>,
+    update: Option<UpdateInfo>,
     app_icon: egui::TextureHandle,
     persist: Option<PersistService>,
     settings_dirty: bool,
@@ -50,10 +55,11 @@ pub struct RbuApp {
 }
 
 impl RbuApp {
-    pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
+    pub fn new(cc: &eframe::CreationContext<'_>, restore: Option<RestartState>) -> Self {
         theme::install_fonts(&cc.egui_ctx);
         let (command_tx, event_rx) = worker::spawn(cc.egui_ctx.clone());
         let icon_service = IconService::spawn(cc.egui_ctx.clone());
+        let update_rx = update::spawn_check(cc.egui_ctx.clone());
         let app_icon = {
             let data =
                 eframe::icon_data::from_png_bytes(include_bytes!("../../../assets/rbu-256.png"))
@@ -71,10 +77,13 @@ impl RbuApp {
             model: AppListModel::default(),
             theme: ThemeSetting::System,
             tab: Tab::Applications,
+            pending_restore: restore,
             command_tx,
             event_rx,
             icons: IconCache::default(),
             icon_service,
+            update_rx,
+            update: None,
             app_icon,
             persist: None,
             settings_dirty: false,
@@ -116,6 +125,22 @@ impl RbuApp {
                     self.warnings.extend(warnings);
                     self.elevated = elevated;
                     self.engine_ready = true;
+                    if let Some(restore) = &self.pending_restore {
+                        restart::apply_pre_scan(
+                            restore,
+                            &mut self.tab,
+                            &mut self.theme,
+                            &mut self.model,
+                        );
+                        // Push the overlaid theme into the context now; the frame's
+                        // regular apply call is a no-op once these are set.
+                        theme::apply(
+                            ctx,
+                            self.theme,
+                            &mut self.applied_theme,
+                            &mut self.applied_dark,
+                        );
+                    }
                     if self.tab == Tab::Startup {
                         self.startup.loading = true;
                         let _ = self.command_tx.send(GuiCommand::LoadStartup);
@@ -128,6 +153,11 @@ impl RbuApp {
                     let count = report.apps.len();
                     self.provider_failures = report.failures;
                     self.model.set_apps(report.apps);
+                    restart::apply_after_scan(
+                        &mut self.model,
+                        &mut self.wizard,
+                        &mut self.pending_restore,
+                    );
                     self.icons.clear();
                     self.scanning = false;
                     self.status = Some(StatusMessage {
@@ -265,6 +295,15 @@ impl RbuApp {
                         egui::Label::new(theme::semibold("RBU - Rust Bulk Uninstaller", 14.0))
                             .selectable(false),
                     );
+                    ui.add_space(6.0);
+                    ui.add(
+                        egui::Label::new(
+                            egui::RichText::new(format!("v{}", update::current_version()))
+                                .font(egui::FontId::monospace(11.5))
+                                .color(tokens.text_faint),
+                        )
+                        .selectable(false),
+                    );
                     ui.add_space(10.0);
                     let (rule, _) =
                         ui.allocate_exact_size(egui::vec2(1.0, 16.0), egui::Sense::hover());
@@ -303,6 +342,46 @@ impl RbuApp {
                             ui.ctx().send_viewport_cmd(command);
                         }
                         ui.add_space(2.0);
+
+                        if let Some(update) = &self.update {
+                            ui.add_space(8.0);
+                            let pill = ui
+                                .scope(|ui| {
+                                    let widgets = &mut ui.style_mut().visuals.widgets;
+                                    widgets.noninteractive.weak_bg_fill = tokens.accent_soft;
+                                    widgets.inactive.weak_bg_fill = tokens.accent_soft;
+                                    widgets.hovered.weak_bg_fill = tokens.accent_tint;
+                                    widgets.active.weak_bg_fill = tokens.accent_tint;
+                                    for state in [
+                                        &mut widgets.noninteractive,
+                                        &mut widgets.inactive,
+                                        &mut widgets.hovered,
+                                        &mut widgets.active,
+                                    ] {
+                                        state.bg_stroke = egui::Stroke::NONE;
+                                    }
+                                    ui.add(
+                                        egui::Button::new(
+                                            theme::semibold(
+                                                format!("Update v{}", update.latest),
+                                                11.5,
+                                            )
+                                            .color(tokens.accent_text),
+                                        )
+                                        .corner_radius(egui::CornerRadius::same(9))
+                                        .min_size(egui::vec2(0.0, 22.0)),
+                                    )
+                                })
+                                .inner;
+                            let tip = format!(
+                                "Update available: v{} → v{} (opens GitHub Releases)",
+                                update::current_version(),
+                                update.latest
+                            );
+                            if pill.on_hover_text(tip).clicked() {
+                                update::open_release(ui.ctx(), &update.html_url);
+                            }
+                        }
 
                         let count = self.model.selected.len();
                         let can_uninstall =
@@ -419,8 +498,7 @@ impl RbuApp {
                                 )
                                 .clicked()
                             {
-                                self.flush_persist();
-                                let _ = self.command_tx.send(GuiCommand::RestartElevated);
+                                self.restart_elevated();
                             }
                         }
                     });
@@ -547,7 +625,9 @@ impl RbuApp {
 
     fn central(&mut self, ui: &mut egui::Ui) {
         if self.wizard.open {
-            ui::wizard_ui::show(ui, &mut self.wizard, &self.command_tx, self.elevated);
+            if ui::wizard_ui::show(ui, &mut self.wizard, &self.command_tx, self.elevated) {
+                self.restart_elevated();
+            }
             return;
         }
 
@@ -782,6 +862,31 @@ impl RbuApp {
         });
     }
 
+    fn restart_elevated(&mut self) {
+        self.flush_persist();
+        let state = RestartState {
+            tab: self.tab,
+            search: self.model.search.clone(),
+            filters: self.model.filters.clone(),
+            sort: self.model.sort.clone(),
+            theme: self.theme,
+            selected: self.model.selected.iter().cloned().collect(),
+            focused: self.model.focused.clone(),
+            wizard: self.wizard.open.then(|| WizardResume {
+                app_ids: self.wizard.apps.iter().map(|app| app.id.clone()).collect(),
+                step: self.wizard.step,
+                options: self.wizard.options,
+            }),
+        };
+        if self
+            .command_tx
+            .send(GuiCommand::RestartElevated { state })
+            .is_err()
+        {
+            self.set_error("The engine worker is not running");
+        }
+    }
+
     fn snapshot(&self) -> PersistedState {
         PersistedState {
             version: crate::state::settings::STATE_VERSION,
@@ -820,6 +925,9 @@ impl eframe::App for RbuApp {
         let ctx = ui.ctx().clone();
         self.drain_events(&ctx);
         self.drain_icon_results(&ctx);
+        while let Ok(info) = self.update_rx.try_recv() {
+            self.update = Some(info);
+        }
         theme::apply(
             &ctx,
             self.theme,

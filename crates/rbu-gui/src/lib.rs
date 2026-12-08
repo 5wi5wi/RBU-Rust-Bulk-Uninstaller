@@ -7,6 +7,7 @@ pub mod persist;
 pub mod state;
 pub mod theme;
 pub mod ui;
+mod update;
 pub mod worker;
 
 pub use app::RbuApp;
@@ -25,6 +26,8 @@ fn init_tracing() {
 
 pub fn run() -> eframe::Result {
     init_tracing();
+    let restore = state::restart::restore_path_from_args(std::env::args_os().skip(1))
+        .and_then(|path| state::restart::load_once(&path));
     let icon = eframe::icon_data::from_png_bytes(include_bytes!("../../../assets/rbu-256.png"))
         .expect("bundled app icon is valid PNG");
     let options = eframe::NativeOptions {
@@ -38,6 +41,6 @@ pub fn run() -> eframe::Result {
     eframe::run_native(
         "RBU - Rust Bulk Uninstaller",
         options,
-        Box::new(|cc| Ok(Box::new(RbuApp::new(cc)))),
+        Box::new(move |cc| Ok(Box::new(RbuApp::new(cc, restore)))),
     )
 }

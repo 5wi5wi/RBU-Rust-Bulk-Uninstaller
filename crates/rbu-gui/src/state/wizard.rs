@@ -6,9 +6,12 @@ use rbu_core::{
     QueueEvent, QueueItemStatus, QueueResult, QueueSummary, RegistryHive, SystemPaths,
     UninstallOptions,
 };
+use serde::{Deserialize, Serialize};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum WizardStep {
+    #[default]
     Review,
     Options,
     Running,
@@ -16,7 +19,8 @@ pub enum WizardStep {
     Done,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct WizardOptions {
     pub quiet: bool,
     pub restore_point: bool,

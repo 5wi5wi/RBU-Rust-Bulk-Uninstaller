@@ -29,6 +29,7 @@ thiserror = "2"
 time = { version = "0.3", features = ["parsing", "serde"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+ureq = { version = "3", default-features = false, features = ["native-tls"] }
 windows = "0.62.2"
 winresource = { version = "0.1", default-features = false }
 

@@ -618,4 +618,32 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn apply_pushes_theme_to_context() {
+        let ctx = Context::default();
+        let mut applied_theme = None;
+        let mut applied_dark = None;
+
+        apply(
+            &ctx,
+            ThemeSetting::Dark,
+            &mut applied_theme,
+            &mut applied_dark,
+        );
+        assert_eq!(applied_theme, Some(ThemeSetting::Dark));
+        assert_eq!(applied_dark, Some(true));
+        assert_eq!(ctx.theme(), egui::Theme::Dark);
+        assert!(ctx.style_of(egui::Theme::Dark).visuals.dark_mode);
+
+        apply(
+            &ctx,
+            ThemeSetting::Light,
+            &mut applied_theme,
+            &mut applied_dark,
+        );
+        assert_eq!(applied_dark, Some(false));
+        assert_eq!(ctx.theme(), egui::Theme::Light);
+        assert!(!ctx.style_of(egui::Theme::Light).visuals.dark_mode);
+    }
 }

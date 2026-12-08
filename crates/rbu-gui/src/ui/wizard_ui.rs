@@ -45,7 +45,12 @@ fn step_state(step: WizardStep, candidate: WizardStep) -> StepState {
     }
 }
 
-pub fn show(ui: &mut Ui, wizard: &mut WizardState, commands: &Sender<GuiCommand>, elevated: bool) {
+pub fn show(
+    ui: &mut Ui,
+    wizard: &mut WizardState,
+    commands: &Sender<GuiCommand>,
+    elevated: bool,
+) -> bool {
     let tokens = *theme::tokens(ui);
     ui.set_max_width(980.0);
     ui.horizontal(|ui| {
@@ -75,15 +80,25 @@ pub fn show(ui: &mut Ui, wizard: &mut WizardState, commands: &Sender<GuiCommand>
     step_indicator(ui, wizard.step);
     ui.add_space(12.0);
 
-    match wizard.step {
-        WizardStep::Review => review(ui, wizard, commands, elevated),
+    let restart = match wizard.step {
+        WizardStep::Review => review(ui, wizard, elevated),
         WizardStep::Options => options(ui, wizard, commands, elevated),
-        WizardStep::Running => running(ui, wizard, commands),
-        WizardStep::Leftovers => leftovers(ui, wizard, commands),
-        WizardStep::Done => done(ui, wizard),
-    }
+        WizardStep::Running => {
+            running(ui, wizard, commands);
+            false
+        }
+        WizardStep::Leftovers => {
+            leftovers(ui, wizard, commands);
+            false
+        }
+        WizardStep::Done => {
+            done(ui, wizard);
+            false
+        }
+    };
 
     show_consent(ui.ctx(), wizard, commands);
+    restart
 }
 
 fn step_indicator(ui: &mut Ui, step: WizardStep) {
@@ -135,9 +150,9 @@ fn card(ui: &mut Ui, add: impl FnOnce(&mut Ui)) {
     });
 }
 
-fn review(ui: &mut Ui, wizard: &mut WizardState, commands: &Sender<GuiCommand>, elevated: bool) {
+fn review(ui: &mut Ui, wizard: &mut WizardState, elevated: bool) -> bool {
     let tokens = *theme::tokens(ui);
-    elevation_notice(ui, wizard, commands, elevated);
+    let restart = elevation_notice(ui, wizard, elevated);
     let mut remove = None;
     card(ui, |ui| {
         section_title(ui, "Selected apps");
@@ -189,16 +204,12 @@ fn review(ui: &mut Ui, wizard: &mut WizardState, commands: &Sender<GuiCommand>, 
             wizard.close();
         }
     });
+    restart
 }
 
-fn elevation_notice(
-    ui: &mut Ui,
-    wizard: &mut WizardState,
-    commands: &Sender<GuiCommand>,
-    elevated: bool,
-) {
+fn elevation_notice(ui: &mut Ui, wizard: &mut WizardState, elevated: bool) -> bool {
     if elevated || !wizard.options.quiet {
-        return;
+        return false;
     }
     let per_machine = wizard
         .apps
@@ -206,7 +217,7 @@ fn elevation_notice(
         .filter(|app| is_machine_wide(app))
         .count();
     if per_machine == 0 {
-        return;
+        return false;
     }
     notice(
         ui,
@@ -216,17 +227,17 @@ fn elevation_notice(
         ),
     );
     ui.add_space(4.0);
+    let mut restart = false;
     ui.horizontal(|ui| {
-        if secondary_button(ui, "Restart as admin").clicked()
-            && commands.send(GuiCommand::RestartElevated).is_err()
-        {
-            wizard.error = Some("The engine worker is not running".into());
+        if secondary_button(ui, "Restart as admin").clicked() {
+            restart = true;
         }
         if secondary_button(ui, "Use interactive mode").clicked() {
             wizard.options.quiet = false;
         }
     });
     ui.add_space(8.0);
+    restart
 }
 
 fn option_row(ui: &mut Ui, value: &mut bool, label: &str, description: &str, tooltip: &str) {
@@ -240,7 +251,12 @@ fn option_row(ui: &mut Ui, value: &mut bool, label: &str, description: &str, too
     ui.add_space(4.0);
 }
 
-fn options(ui: &mut Ui, wizard: &mut WizardState, commands: &Sender<GuiCommand>, elevated: bool) {
+fn options(
+    ui: &mut Ui,
+    wizard: &mut WizardState,
+    commands: &Sender<GuiCommand>,
+    elevated: bool,
+) -> bool {
     card(ui, |ui| {
         section_title(ui, "Uninstall behavior");
         ui.add_space(4.0);
@@ -260,7 +276,7 @@ fn options(ui: &mut Ui, wizard: &mut WizardState, commands: &Sender<GuiCommand>,
         );
     });
     ui.add_space(8.0);
-    elevation_notice(ui, wizard, commands, elevated);
+    let restart = elevation_notice(ui, wizard, elevated);
     card(ui, |ui| {
         section_title(ui, "Safety");
         ui.add_space(4.0);
@@ -329,6 +345,7 @@ fn options(ui: &mut Ui, wizard: &mut WizardState, commands: &Sender<GuiCommand>,
             wizard.close();
         }
     });
+    restart
 }
 
 fn running(ui: &mut Ui, wizard: &mut WizardState, commands: &Sender<GuiCommand>) {

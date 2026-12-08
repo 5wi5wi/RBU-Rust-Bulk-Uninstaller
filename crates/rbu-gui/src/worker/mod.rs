@@ -12,6 +12,7 @@ use rbu_core::{
     QueueSummary, StartupError, StartupListing, UninstallQueue,
 };
 
+use crate::state::restart::{self, RestartState};
 use crate::state::settings::{load_state, PersistedState};
 use crate::state::wizard::{is_selectable, leftover_scan_inputs, WizardOptions};
 use runtime::GuiRuntime;
@@ -41,7 +42,9 @@ pub enum GuiCommand {
     OpenRegedit {
         app_id: String,
     },
-    RestartElevated,
+    RestartElevated {
+        state: RestartState,
+    },
     Shutdown,
 }
 
@@ -368,10 +371,12 @@ fn run_worker(ctx: Context, commands: Receiver<GuiCommand>, events: Sender<GuiEv
                     );
                 }
             }
-            GuiCommand::RestartElevated => {
+            GuiCommand::RestartElevated { state } => {
                 let result = std::env::current_exe()
                     .map_err(|error| ElevationError::Failed(error.to_string()))
-                    .and_then(|path| runtime.elevation.spawn_elevated(&path, &[]));
+                    .and_then(|path| {
+                        restart::spawn_restart(&path, &state, runtime.elevation.as_ref())
+                    });
                 match result {
                     Ok(()) => emit(&ctx, &events, GuiEvent::ElevationStarted),
                     Err(ElevationError::Cancelled) => emit(
