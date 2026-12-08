@@ -1,392 +1,293 @@
-# RBU - Rust Bulk Uninstaller
+<div align="center">
+  <img src="assets/rbu-icon.svg" alt="RBU icon" width="112">
+  <h1>RBU — Rust Bulk Uninstaller</h1>
+  <p><strong>Bulk-uninstall Windows software, clean up what is left, and keep the machine fast.</strong></p>
+  <p>A native Rust rewrite of Bulk Crap Uninstaller for Windows 10 and 11 (x64 and Arm64).</p>
+</div>
 
-A memory-safe, fully offline Windows uninstaller with a native `egui` desktop app and a scriptable CLI — no WebView2, no telemetry, no background services.
+---
 
-[![CI](https://github.com/5wi5wi/RBU-Rust-Bulk-Uninstaller/actions/workflows/ci.yml/badge.svg)](https://github.com/5wi5wi/RBU-Rust-Bulk-Uninstaller/actions/workflows/ci.yml)
-[![Release](https://github.com/5wi5wi/RBU-Rust-Bulk-Uninstaller/actions/workflows/release.yml/badge.svg)](https://github.com/5wi5wi/RBU-Rust-Bulk-Uninstaller/actions/workflows/release.yml)
-[![Platform](https://img.shields.io/badge/platform-Windows%2010%20%7C%2011-0078D6?logo=windows&logoColor=white)](#installation--quick-start)
-[![License](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg)](#license)
+RBU is an independent, clean-room Rust rewrite of [Bulk Crap Uninstaller (BCU)](https://github.com/Klocman/Bulk-Crap-Uninstaller). It keeps the idea that made BCU useful — discover everything installed, remove many apps in one pass, then review the leftovers by confidence — and rebuilds it as a native Windows application.
 
-## Overview
+- **Fast and self-contained.** No .NET runtime, no WebView2, no background service. The executables use the static C runtime, so there is nothing else to install.
+- **Memory-safe where it counts.** `rbu-core`, `rbu-cli`, and `rbu-gui` are `#![forbid(unsafe_code)]`. Windows API calls are isolated in `rbu-win32`.
+- **Two frontends, one engine.** A Fluent-inspired `egui` desktop app and a scriptable CLI with JSON output share the same discovery, uninstall, and cleanup engine.
+- **Safe defaults.** Dry runs, System Restore points, registry backups, Recycle Bin deletion, a system-path denylist, and shared-leftover protection.
 
-`RBU` is a from-scratch Rust bulk uninstaller for Windows 10 and 11 (x64 and ARM64). It finds software across every major installation source, removes it in bulk with unattended-friendly options, and then offers to clean up what the vendor uninstaller left behind.
+> [!NOTE]
+> RBU is not affiliated with or endorsed by Klocman or the BCU project. BCU is the inspiration; RBU is a from-scratch implementation.
 
-The application ships as a native Windows installer or a portable `.zip`, both containing two executables: a dense native desktop UI for review and bulk selection, and a headless CLI for scripting and inventory export. Both run as ordinary user processes until you explicitly elevate.
+## Features
 
-**What makes it different**
+**Discovery** — scans eight sources in parallel and merges duplicates:
 
-- **Pure Rust, no WebView2.** The interface is drawn with `eframe`/`egui`; there is no HTML, CSS, Tauri, or embedded browser.
-- **100% offline.** No HTTP client, telemetry, analytics, or update pings are compiled in.
-- **Eight discovery sources**, deduplicated into one application list.
-- **Safety-gated cleanup.** Every leftover candidate is confidence-scored and filtered before it can be deleted.
-- **Portable by design.** Static CRT linking means no Visual C++ Redistributable requirement.
+- Registry uninstall keys in HKLM and HKCU, both 32- and 64-bit views
+- MSI products through the Windows Installer API
+- Microsoft Store / MSIX packages through WinRT
+- Winget, Scoop (including custom roots), and Chocolatey
+- Steam libraries and app manifests
+- Orphaned application folders that no registered provider claims
 
-## Key Features
+**Bulk uninstall** — quiet uninstall strings, installer heuristics, a command tokenizer that handles spaces and quotes, and Job Objects that track child processes to completion. MSI installs run one at a time; other installers can run in parallel. Per-app timeouts, retries, skip/abort controls, and a live event stream keep the frontends informed.
 
-### Discovery
+**Leftover cleanup** — after uninstalling, RBU can scan for:
 
-| Source | What is read |
-|---|---|
-| Registry | `Software\Microsoft\Windows\CurrentVersion\Uninstall` in HKLM/HKCU and 64/32-bit registry views |
-| MSI | Windows Installer product enumeration and product info, including hidden products |
-| MSIX / AppX | Installed packages through the WinRT `PackageManager` API |
-| Winget | Package inventory exposed by winget |
-| Scoop | Scoop applications, including custom `SCOOP` roots |
-| Chocolatey | Chocolatey package directory inventory |
-| Steam | `libraryfolders.vdf` plus each library's `appmanifest_*.acf` |
-| Orphaned folders | Executable-bearing directories under `Program Files`, `Program Files (x86)`, and `%LOCALAPPDATA%\Programs` that no provider claims |
+- Leftover install directories, empty publisher folders, and Start Menu or Desktop shortcuts
+- Files under `%APPDATA%`, `%LOCALAPPDATA%`, and `%PROGRAMDATA%`
+- Registry keys under HKCU and HKLM, including `WOW6432Node`
+- Scheduled tasks and services that point at missing executables
 
-Results are merged and deduplicated so the same product is not listed twice because it appears in both the registry and MSI. Installer type, architecture, quiet-uninstall support, and Authenticode status are attached to each entry.
+Every candidate gets a confidence level (`VeryGood`, `Good`, `Questionable`, `Bad`) and a human-readable reason.
 
-### Bulk uninstallation
+**Startup Manager** — list, disable, enable, or delete Run/RunOnce entries, Startup folder items, and scheduled tasks.
 
-- Sequential execution by default; MSI installers are always serialized because Windows Installer is single-instance.
-- Optional parallel execution for independent non-MSI uninstallers.
-- Every child process runs inside a Windows Job Object, so a bootstrapper that spawns helpers is not reported as finished early.
-- Restart Manager detects processes locking the install directory; the queue can list them, request consent, and terminate them before uninstalling.
-- Configurable per-app timeout, retry count, skip, and abort.
-- Optional System Restore point before the queue starts.
-- Structured event stream feeds both the GUI progress log and CLI JSON output.
+**GUI** — a virtualized, sortable app table; instant search and filter chips; a review-first bulk uninstall wizard; an inspector with notes; light and dark themes; and an optional elevation restart.
 
-### Leftover scanner
+**CLI** — the same engine with machine-readable output and stable exit codes for scripts and automation.
 
-After an uninstall, `rbu` inspects the former install directory, empty publisher folders, `%APPDATA%`, `%LOCALAPPDATA%`, `%PROGRAMDATA%`, Start Menu and Desktop shortcuts, registry keys under HKCU/HKLM (including `WOW6432Node`), orphaned uninstall keys, scheduled tasks, and services that point at deleted executables.
+## Screenshot
 
-Each candidate receives one of four confidence levels — `very-good`, `good`, `questionable`, or `bad` — with a human-readable reason. Only candidates at or above the requested threshold are eligible for cleanup.
+![RBU main window with the application table and filters](assets/screenshot.png)
 
-### Startup manager
-
-Lists entries from `Run`, `RunOnce`, per-user and machine Startup folders, and scheduled tasks. Entries can be disabled (moved to the disabled store), re-enabled, or deleted. The CLI mirrors the same operations.
-
-### Native desktop GUI
-
-- Virtualized, sortable table with columns for name, publisher, version, size, install date, source, certificate status, and quiet support.
-- Instant search and filter chips: Hide system, Store apps, Orphaned, Invalid uninstallers, Unsigned.
-- Docked inspector with details, notes, install path, and uninstall command.
-- Five-step uninstall wizard: Review, Options, Running, Leftovers, Done.
-- System, Light, and Dark themes.
-- Background scanning with a responsive progress bar; no modal blocking during discovery.
-
-### Headless CLI
-
-Scriptable equivalents of every major workflow, JSON output on request, and stable exit codes for automation.
-
-## Architecture
-
-The workspace separates the engine from both frontends. `rbu-core` contains no platform-specific code: all OS access goes through traits in `rbu-core::ports`, implemented by `rbu-win32`. Raw Win32/WinRT calls live only in `rbu-win32`; `rbu-core`, `rbu-cli`, and `rbu-gui` are marked `#![forbid(unsafe_code)]`.
-
-```mermaid
-flowchart LR
-    GUI["rbu-gui<br/>egui desktop UI"]
-    CLI["rbu-cli<br/>headless commands"]
-    CORE["rbu-core<br/>discovery · queue · junk · safety"]
-    PORTS["port traits<br/>registry · filesystem · processes"]
-    WIN32["rbu-win32<br/>Win32 / WinRT adapters"]
-    OS["Windows<br/>registry · MSI · AppX · Restart Manager"]
-
-    GUI --> CORE
-    CLI --> CORE
-    CORE --> PORTS
-    PORTS --> WIN32
-    WIN32 --> OS
-```
-
-| Crate | Produces | Responsibility |
-|---|---|---|
-| `rbu-core` | library | Domain model, discovery engine, heuristics, uninstall queue, junk scanner, safety engine, startup manager |
-| `rbu-win32` | library | Registry (both views), MSI, AppX, Restart Manager, Job Objects, UAC, restore points, Recycle Bin, Authenticode, shortcuts, icons |
-| `rbu-cli` | `rbu.exe` | `clap` command surface, JSON/CSV output, exit codes |
-| `rbu-gui` | `rbu-gui.exe` | `eframe`/`egui` desktop interface, wizard, themes, persistence |
-
-## Safety & Privacy Model
-
-`rbu` deletes files and registry keys for a living, so destructive actions pass through several independent gates.
-
-**Privilege model**
-
-The executable manifest requests `asInvoker`. The application starts unelevated; the GUI exposes a **Restart as admin** action that relaunches through `ShellExecuteW` with the `runas` verb. Elevation is opt-in, and the CLI does not silently elevate.
-
-**Path and registry denylists**
-
-Hardcoded guards block deletion of drive roots, `C:\Windows` and its critical subdirectories (`System32`, `SysWOW64`, `WinSxS`, `Boot`, `Recovery`, `System32\config`), the `Program Files` and `Program Files (x86)` roots, `Common Files`, the user profile and `\Users` root, `ProgramData`, `AppData`, `LocalAppData`, and known folders such as Desktop, Documents, Downloads, Pictures, Videos, Start Menu, and Startup. Because known folders are resolved through the shell, redirected locations such as a OneDrive Desktop or Documents folder fall under the same protection.
-
-Shared-runtime segments are refused as well: .NET and `Microsoft.NET` directories, Reference Assemblies, WebView2, and Visual C++ Redistributable paths.
-
-Shortcut candidates must be `.lnk` files inside a known Start Menu or Desktop root. Registry guards block critical hives while allowing the narrow uninstall-key exceptions the scanner needs.
-
-**Shared-leftover protection**
-
-Before a candidate is marked safe, it is cross-checked against every app that remains installed. Shared publisher folders, shared runtimes, and another installed version of the same product are never offered for deletion.
-
-**Generic-name guard**
-
-A candidate whose name consists only of generic tokens — `Setup`, `Installer`, `Updater`, `Common`, `Shared`, `Bin`, `App`, `Microsoft`, `Windows`, `Program Files`, and similar — is blocked even when it sits in an otherwise plausible location.
-
-**Backups and reversibility**
-
-- Registry keys are exported to a timestamped, UTF-16LE `.reg` file before any registry deletion.
-- File deletion defaults to the Windows Recycle Bin; permanent deletion is never the default.
-- `--dry-run` reports what would happen without touching the system.
-- An optional System Restore point can be created before a bulk queue runs.
-
-**Privacy**
-
-There is no network stack in the dependency graph, no telemetry, no crash uploader, and no update checker. Everything the application knows stays on the machine. Settings live in `%APPDATA%\rbu\gui-state.json`; GUI registry backups live under `%LOCALAPPDATA%\rbu\backups\`.
-
-**SmartScreen**
-
-The release archives and installers are currently unsigned. Windows SmartScreen may warn when you run them. Verify the download against `SHA256SUMS.txt` before choosing **More info → Run anyway**.
-
-## Installation & Quick Start
+## Installation
 
 ### Windows installer
 
-Download `rbu-<version>-<arch>-setup.exe` from the [releases page](https://github.com/5wi5wi/RBU-Rust-Bulk-Uninstaller/releases), where `<arch>` is `x86_64` or `aarch64`.
+Download the latest release from [GitHub Releases](https://github.com/5wi5wi/RBU-Rust-Bulk-Uninstaller/releases/latest):
 
-The installer offers two scopes:
+| Platform | Installer |
+| --- | --- |
+| Windows x64 | `rbu-<version>-x86_64-setup.exe` |
+| Windows on Arm | `rbu-<version>-aarch64-setup.exe` |
 
-- **Per-user** (default, no elevation): installs to `%LocalAppData%\Programs\RBU`.
-- **All users**: installs to `%ProgramFiles%\RBU` and requires elevation.
+The installer can install for the current user (no administrator required, into `%LocalAppData%\Programs\RBU`) or for all users (administrator required, into `%ProgramFiles%\RBU`). Start Menu and Desktop shortcuts are optional, as is adding `rbu` to `PATH`.
 
-Both scopes can create a Start Menu shortcut (selected by default), an optional Desktop shortcut, and optionally add the `rbu` CLI to `PATH` (selected by default). Remove the application from **Settings → Apps → Installed apps**.
+> [!NOTE]
+> RBU starts unelevated by design. Click **Restart as admin** in the GUI, or launch the CLI from an elevated terminal, when you need to remove all-users installs, create a restore point, modify HKLM, or clean protected locations.
 
-The x64 installer also runs on Windows 11 Arm64 through x64 emulation; use the `aarch64` installer for native Arm64.
+### Portable
 
-### Portable archive
-
-Download `rbu-<version>-<target>.zip` from the [releases page](https://github.com/5wi5wi/RBU-Rust-Bulk-Uninstaller/releases), where `<target>` is `x86_64-pc-windows-msvc` or `aarch64-pc-windows-msvc`.
-
-Each archive contains:
-
-```text
-rbu-<version>-<target>/
-├── rbu-gui.exe
-├── rbu.exe
-├── README.md
-├── LICENSE-MIT
-├── LICENSE-APACHE
-└── SHA256SUMS.txt
-```
-
-Both executables are statically linked against the C runtime, so no Visual C++ Redistributable is required. Extract anywhere and run `rbu-gui.exe` for the desktop app or `rbu.exe` for the command line.
-
-```powershell
-Expand-Archive .\rbu-0.1.0-x86_64-pc-windows-msvc.zip -DestinationPath .\rbu
-.\rbu\rbu-gui.exe
-```
+Download `rbu-<version>-x86_64-pc-windows-msvc.zip` or `rbu-<version>-aarch64-pc-windows-msvc.zip`, extract it anywhere, and run `rbu-gui.exe` or `rbu.exe`. Each archive contains both executables, this README, both license files, and `SHA256SUMS.txt`.
 
 ### Verify the download
 
-The GitHub release also publishes a combined `SHA256SUMS.txt` covering the `.zip` archives and `-setup.exe` installers. Compare it with locally computed hashes:
+Releases include `SHA256SUMS.txt`. Compare the archive hash before running it:
 
 ```powershell
-Get-FileHash .\rbu-0.1.0-x86_64-pc-windows-msvc.zip -Algorithm SHA256
-Get-FileHash .\rbu-0.1.0-x86_64-setup.exe -Algorithm SHA256
+Get-FileHash .\rbu-<version>-x86_64-pc-windows-msvc.zip -Algorithm SHA256
 Get-Content .\SHA256SUMS.txt
 ```
 
-The `SHA256SUMS.txt` inside the extracted folder covers `rbu-gui.exe` and `rbu.exe`. Hash comparisons are case-insensitive.
+You can also verify the extracted binaries against the `SHA256SUMS.txt` inside the archive.
 
-### First run
+> [!WARNING]
+> Release binaries are not code-signed yet, so Windows SmartScreen may warn when you run them. Verify the SHA-256 hash against the release's `SHA256SUMS.txt` before bypassing the warning.
 
-1. Launch `rbu-gui.exe` from the Start Menu, the installation folder, or the extracted archive. Discovery starts in the background.
-2. Review the table; system components are hidden by default.
-3. Select entries and choose **Uninstall selected**.
-4. In the wizard, keep or change quiet mode, restore point, process termination, and registry backup.
-5. Review leftover candidates by confidence, then delete or skip them.
+## Quick start
 
-For a headless inventory:
+The examples below assume `rbu` is on `PATH`. For a portable copy, use `.\rbu.exe` instead.
 
-```powershell
-rbu list --json
-```
+### GUI
 
-Open a new terminal after installation so the updated `PATH` is visible. If you did not add the CLI to `PATH`, run `rbu.exe` from the installation folder or the extracted archive instead.
+Launch `rbu-gui` from the Start Menu, or run `.\rbu-gui.exe` from a portable extraction. RBU scans on startup. Search or filter the list, select the apps you want, then choose **Uninstall selected**. The wizard walks through review, options, running, leftover review, and completion.
 
-## CLI Reference
+### CLI
 
-```text
-rbu <COMMAND>
-
-Commands:
-  list        List installed applications
-  uninstall   Uninstall one or more applications
-  scan-junk   Scan for leftover files and registry keys
-  startup     Manage startup entries
-  export      Export the application list as JSON or CSV
-```
-
-### `list`
-
-```text
-rbu list [--source <SOURCE>] [--filter <QUERY>] [--all] [--json]
-```
-
-`--source` accepts `registry`, `msi`, `appx`, `winget`, `scoop`, `chocolatey`, `steam`, or `orphaned`. `--all` (alias `--include-system`) includes hidden system components.
+App IDs are printed by `rbu list`. IDs are source-prefixed, for example `winget:Git.Git`, `scoop:7zip`, `choco:git`, `msi:{GUID}`, `appx:<package-full-name>`, or `steam:<app-id>`. Registry IDs are stable hashes, so copy those from the list rather than typing them.
 
 ```powershell
+# See everything RBU can uninstall
 rbu list
+
+# Filter by source or text
 rbu list --source winget --filter git
-rbu list --all --json
+
+# Preview a removal without changing the machine
+rbu uninstall "winget:Git.Git" --dry-run
+
+# Quiet uninstall, with a restore point and leftover cleanup
+rbu uninstall "winget:Git.Git" --quiet --restore-point --remove-junk good
+
+# Inspect leftovers for one app
+rbu scan-junk "winget:Git.Git" --min-confidence good
+
+# Startup entries and a full export
+rbu startup list
+rbu export apps.json
 ```
 
-### `uninstall`
-
-```text
-rbu uninstall [OPTIONS] <APP_ID_OR_LIST_FILE>...
-```
-
-| Option | Effect |
-|---|---|
-| `--quiet` | Prefer the vendor quiet-uninstall command |
-| `--remove-junk <CONFIDENCE>` | Delete leftovers at or above `bad`, `questionable`, `good`, or `very-good` |
-| `--restore-point` | Create a System Restore point first |
-| `--dry-run` | Print actions without executing them |
-| `--json` | Emit machine-readable results |
-
-The positional argument accepts one or more application IDs, or a file containing one ID per line.
+To remove several apps, pass multiple IDs or a text file with one ID per line:
 
 ```powershell
-rbu uninstall "Example App" --dry-run
-rbu uninstall "Example App" --quiet --restore-point
-rbu uninstall .\apps.txt --remove-junk good --json
+rbu uninstall .\apps-to-remove.txt --restore-point
 ```
 
-### `scan-junk`
+> [!TIP]
+> Use `--dry-run` first, and keep the default sequential handling for MSI products. Bulk removals are easier to review in the GUI wizard.
 
-```text
-rbu scan-junk [OPTIONS] <APP_ID>
-```
+## CLI reference
 
-`--min-confidence` defaults to `good`. The confidence parser accepts case-insensitive values with spaces, hyphens, or underscores.
+| Command | Description |
+| --- | --- |
+| `rbu list` | List discovered applications. |
+| `rbu uninstall <id-or-list-file>...` | Uninstall one or more apps, or read IDs from a file. |
+| `rbu scan-junk <id>` | Scan for leftovers belonging to one app. |
+| `rbu startup <list\|disable\|enable\|delete>` | Manage startup entries. |
+| `rbu export <path.json\|path.csv>` | Export the full discovery report. |
 
-```powershell
-rbu scan-junk "Example App"
-rbu scan-junk "Example App" --min-confidence very-good --json
-```
+### `rbu list`
 
-### `startup`
+| Option | Description |
+| --- | --- |
+| `--source <source>` | Limit results to `registry`, `msi`, `appx`, `winget`, `scoop`, `chocolatey`, `steam`, or `orphaned`. |
+| `--filter <query>` | Match against app ID, display name, or publisher. |
+| `--all`, `--include-system` | Include system components that are hidden by default. |
+| `--json` | Print JSON instead of tab-separated text. |
 
-```text
-rbu startup list [--json]
-rbu startup disable <ENTRY_ID>... [--dry-run] [--json]
-rbu startup enable  <ENTRY_ID>... [--dry-run] [--json]
-rbu startup delete  <ENTRY_ID>... [--dry-run] [--json]
-```
+### `rbu uninstall`
 
-### `export`
+| Option | Description |
+| --- | --- |
+| `--quiet` | Prefer quiet uninstall commands and synthesized silent arguments. |
+| `--remove-junk <level>` | After uninstalling, remove leftovers at or above the given confidence. |
+| `--restore-point` | Create a System Restore point before starting. Requires elevation. |
+| `--dry-run` | Resolve and report the plan without running uninstallers or deleting anything. |
+| `--json` | Print structured JSON results. |
 
-```text
-rbu export <PATH>
-```
+### `rbu scan-junk`
 
-The format is inferred from the extension: `.json` or `.csv`.
+| Option | Description |
+| --- | --- |
+| `--min-confidence <level>` | Minimum confidence to report: `bad`, `questionable`, `good`, or `very-good`. Defaults to `good`. |
+| `--json` | Print JSON instead of text. |
 
-```powershell
-rbu export .\inventory.json
-rbu export .\inventory.csv
-```
+### `rbu startup`
+
+`list` shows Run/RunOnce registry entries, Startup folder items, and scheduled tasks. `disable`, `enable`, and `delete` take one or more entry IDs and support `--dry-run` and `--json`. The CLI never prompts: if an app must be closed before removal, it skips that app instead of waiting for consent.
 
 ### Exit codes
 
 | Code | Meaning |
-|---|---|
-| `0` | Success |
-| `1` | Failure |
-| `2` | Usage error |
-| `3` | Partial success |
-| `4` | Reboot required |
+| --- | --- |
+| `0` | Success. |
+| `1` | Failure, including an aborted operation. |
+| `2` | Usage error. |
+| `3` | Partial success: one or more items failed or were skipped, or cleanup failed. |
+| `4` | Success, but a reboot is required. |
 
-When `--json` is set, errors are returned as an `{"error": ...}` object on standard output.
+In `--json` mode, errors are printed to stdout as `{"error": "..."}`. Logging, when enabled, goes to stderr.
 
-## GUI Reference
+## GUI reference
 
-### Keyboard shortcuts
+The main table shows Name, Publisher, Version, Size, Install date, Source, Certificate, and Quiet support. Use the search field or the filter chips — **Hide system**, **Store apps**, **Orphaned**, **Invalid uninstallers**, and **Unsigned** — to narrow the list.
 
 | Shortcut | Action |
-|---|---|
-| `Ctrl+F` | Focus search and switch to the Applications tab |
-| `F5` | Rescan installed software |
-| `Ctrl+A` | Select all filtered rows |
-| `Delete` | Open the uninstall wizard for the current selection |
-| `Ctrl+Enter` | Save the note editor |
-| `Esc` | Close the active modal or cancel the note editor |
+| --- | --- |
+| `Ctrl+F` | Focus the search field. |
+| `F5` | Rescan installed software. |
+| `Ctrl+A` | Select all currently visible apps. |
+| `Delete` | Open the uninstall wizard for the selection. |
+| `Ctrl+Enter` | Save the note editor. |
 
-Global shortcuts are suppressed while a modal is open or focus is inside a text field.
+Right-click an app for details, **Open install dir**, **Open in Regedit**, **Copy uninstall command**, **Edit custom note**, or **Uninstall**.
 
-### Views and actions
+The bulk wizard has four steps plus a completion screen: **Review**, **Options**, **Running**, **Leftovers**, and **Done**. Options include quiet mode, a restore point (requires elevation), registry backup, and consent to terminate processes that lock the install directory. Leftovers are grouped by confidence; registry candidates are only removed after a `.reg` backup is written.
 
-- **Applications** and **Startup** tabs in the title bar.
-- Theme selector: System, Light, Dark.
-- Filter chips: Hide system, Store apps, Orphaned, Invalid uninstallers, Unsigned; a ghost action clears all active filters.
-- Right-click menu: Show details, Open install dir, Open in Regedit, Copy uninstall command, Edit note, Uninstall.
-- Status bar: visible and total counts, selected count and size, scan progress, and transient success or error messages.
+GUI settings are stored in `%APPDATA%\rbu\gui-state.json` (falling back to `%LOCALAPPDATA%`). Recovery backups are written under `%LOCALAPPDATA%\rbu\backups\`.
 
-## Building from Source
+## Safety model
 
-### Prerequisites
+RBU treats deletion as the last step, not the first.
 
-- **Rust 1.92** or newer (workspace MSRV).
-- **Visual Studio 2022 Build Tools** with the Desktop development with C++ workload.
-- **Windows SDK** providing `rc.exe` for the embedded application manifest and icon.
+- **System denylist.** Hardcoded guards block Windows, System32, the root of Program Files, the root of Users, and other critical locations.
+- **Shared-leftover protection.** Every candidate is checked against all remaining installed apps, so shared publisher folders, runtimes, and other versions of the same app are not offered for deletion.
+- **Generic-name guard.** Generic names such as `Updater`, `Setup`, `Common`, `Bin`, and `Microsoft` are never used on their own to claim a leftover.
+- **Confidence and reasons.** Each candidate carries a level and an explanation, so questionable items can be reviewed instead of blindly deleted.
+- **Backups.** Registry keys are exported to timestamped `.reg` files before removal; files can go to the Recycle Bin instead of being permanently deleted.
+- **Reversible steps.** `--dry-run` reports the plan without acting, and System Restore points are available before bulk changes.
 
-### Build
+> [!WARNING]
+> Running process termination, restore points, and all-users uninstalls need administrator rights. RBU deliberately starts without elevation so that per-user work stays low-risk.
+
+## Architecture
+
+RBU is a Cargo workspace with a strict engine/UI split:
+
+| Crate | Responsibility |
+| --- | --- |
+| `rbu-win32` | Win32 and WinRT wrappers: registry, MSI, AppX, signatures, elevation, restore points, Job Objects, Recycle Bin, shortcuts, restart manager, and scheduled tasks. |
+| `rbu-core` | Domain model, discovery providers, deduplication, installer heuristics, uninstall queue, leftover scanner, safety rules, and startup manager. Platform access goes through traits in `ports`. |
+| `rbu-cli` | `clap` command-line frontend with JSON/CSV output and stable exit codes. |
+| `rbu-gui` | `eframe`/`egui` desktop frontend: table, filters, wizard, inspector, notes, startup tab, and persistence. |
+
+```mermaid
+flowchart LR
+    CLI[rbu-cli] --> Core[rbu-core]
+    GUI[rbu-gui] --> Core
+    Core --> Ports[ports traits]
+    Ports --> Win32[rbu-win32]
+    Win32 --> API[Windows APIs]
+```
+
+Discovery providers run in parallel through `rayon`. The engine deduplicates results, classifies installers, verifies signatures, and hands the merged list to the CLI or GUI. Uninstall jobs report progress as structured events; cleanup runs only after the uninstall queue finishes.
+
+RBU has no account system, telemetry, or update service. Scanning and uninstalling happen locally.
+
+## Building from source
+
+Requirements:
+
+- Windows 10 or 11
+- Rust 1.92 or newer with the MSVC toolchain
+- Visual Studio 2022 Build Tools with **Desktop development with C++**, plus the Windows SDK (`rc.exe` is used for the manifest and icon)
+- Inno Setup 6.3 or newer, only for building the installer
 
 ```powershell
 git clone https://github.com/5wi5wi/RBU-Rust-Bulk-Uninstaller.git
 cd RBU-Rust-Bulk-Uninstaller
-cargo build --release -p rbu-gui -p rbu-cli
+
+cargo build --release
+cargo test --workspace
+cargo fmt --check
+cargo clippy --workspace --all-targets -- -D warnings
 ```
 
-The binaries land in `target\release\rbu-gui.exe` and `target\release\rbu.exe`. `.cargo\config.toml` enables `+crt-static` for both supported MSVC targets.
+The release binaries are written to `target\release\rbu-gui.exe` and `target\release\rbu.exe`.
 
-For ARM64:
+Build a portable archive:
+
+```powershell
+.\scripts\package.ps1 -Target x86_64-pc-windows-msvc
+```
+
+Build the installer:
+
+```powershell
+.\scripts\build-installer.ps1 -Target x86_64-pc-windows-msvc
+```
+
+For Arm64, install the target first, then pass it to both scripts:
 
 ```powershell
 rustup target add aarch64-pc-windows-msvc
 cargo build --release --target aarch64-pc-windows-msvc -p rbu-gui -p rbu-cli
+.\scripts\package.ps1 -Target aarch64-pc-windows-msvc
+.\scripts\build-installer.ps1 -Target aarch64-pc-windows-msvc
 ```
 
-### Package a portable archive
+Both scripts read the version from the workspace and write their outputs to `dist\`.
+
+### Diagnostics
+
+Both frontends keep tracing off unless `RUST_LOG` is set. Logs go to stderr, so CLI JSON on stdout stays clean:
 
 ```powershell
-pwsh scripts/package.ps1 -Target x86_64-pc-windows-msvc
+$env:RUST_LOG = "rbu=debug"
+rbu list --json
 ```
 
-The script stages the two executables with the licenses and a generated `SHA256SUMS.txt`, then writes `dist\rbu-<version>-<target>.zip`. The version defaults to the `rbu-gui` workspace package version.
+Timing spans close with a duration, which is useful when investigating slow discovery or signature checks.
 
-### Build a Windows installer
+---
 
-Install [Inno Setup 6.3 or newer](https://jrsoftware.org/isdl.php); `winget install JRSoftware.InnoSetup` also works. Then build the binaries and run:
-
-```powershell
-pwsh scripts/build-installer.ps1 -Target x86_64-pc-windows-msvc
-```
-
-For ARM64, build the ARM64 binaries first, then run the script with the matching target:
-
-```powershell
-cargo build --release --target aarch64-pc-windows-msvc -p rbu-gui -p rbu-cli
-pwsh scripts/build-installer.ps1 -Target aarch64-pc-windows-msvc
-```
-
-The script reads the version from the `rbu-gui` package and writes `dist\rbu-<version>-x86_64-setup.exe` or `dist\rbu-<version>-aarch64-setup.exe`. It uses the portable binaries in `target\<target>\release`, falling back to `target\release`.
-
-### Checks
-
-```powershell
-cargo fmt --check
-cargo clippy --workspace --all-targets --locked -- -D warnings
-cargo test --workspace --locked
-```
-
-CI runs the same checks on `windows-latest` and cross-checks the ARM64 target. The release workflow builds both targets and their installers on tags matching `v*`.
-
-## License
-
-Licensed under either of:
-
-- MIT License — see [LICENSE-MIT](LICENSE-MIT)
-- Apache License, Version 2.0 — see [LICENSE-APACHE](LICENSE-APACHE)
-
-at your option. Unless you explicitly state otherwise, any contribution intentionally submitted for inclusion in this project shall be dual-licensed as above, without additional terms or conditions.
+RBU is dual-licensed under [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE), at your option.
