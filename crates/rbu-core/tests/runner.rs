@@ -226,6 +226,7 @@ fn deps(
         appx_remover,
         fs: Arc::new(RealFileSystem),
         sleeper: Arc::new(NoSleep),
+        elevated: false,
     }
 }
 
@@ -456,6 +457,40 @@ fn retries_msi_busy_then_succeeds() {
     );
     assert_eq!(summary.succeeded(), 1);
     assert_eq!(summary.results[0].attempts, 2);
+}
+
+#[test]
+fn unelevated_msi_1603_is_not_retried() {
+    let dir = tempfile::tempdir().unwrap();
+    let launcher = FakeLauncher::new([Behavior::Exit(1603), Behavior::Exit(0)]);
+    let options = UninstallOptions {
+        max_retries: 2,
+        ..base_options()
+    };
+    let summary = run(
+        vec![app(
+            dir.path(),
+            "demo",
+            InstallerType::Msi,
+            AppSource::Msi,
+            true,
+        )],
+        options,
+        deps(
+            launcher.clone(),
+            FakeRestore::ok(),
+            FakeControl::empty(),
+            FakeAppx::new(),
+        ),
+    );
+    assert_eq!(summary.results[0].status, QueueItemStatus::Failed);
+    assert_eq!(summary.results[0].attempts, 1);
+    assert_eq!(launcher.commands().len(), 1);
+    assert!(summary.results[0]
+        .message
+        .as_deref()
+        .unwrap_or_default()
+        .contains("cannot elevate"));
 }
 
 #[test]

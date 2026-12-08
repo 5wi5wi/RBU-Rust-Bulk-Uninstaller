@@ -353,6 +353,23 @@ mod tests {
     }
 
     #[test]
+    fn refresh_drops_stale_selection_and_inspector_target() {
+        let mut model = model();
+        model.select_all_filtered();
+        model.focus("Beta");
+        model.set_apps(vec![app("Alpha")]);
+        assert_eq!(
+            model
+                .selected
+                .iter()
+                .map(String::as_str)
+                .collect::<Vec<_>>(),
+            vec!["Alpha"]
+        );
+        assert!(model.focused.is_none());
+    }
+
+    #[test]
     fn notes_participate_in_search() {
         let mut model = model();
         model.set_note("Beta", "custom marker".into());

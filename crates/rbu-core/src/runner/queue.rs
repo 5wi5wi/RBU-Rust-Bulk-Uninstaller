@@ -59,6 +59,8 @@ pub struct RunnerDeps {
     pub appx_remover: Arc<dyn AppxRemover>,
     pub fs: Arc<dyn FileSystem>,
     pub sleeper: Arc<dyn Sleeper>,
+    /// Whether the current RBU process is elevated.
+    pub elevated: bool,
 }
 
 /// Bulk uninstall state machine.
@@ -336,6 +338,25 @@ fn run_one(shared: &Arc<Shared>, index: usize, app: &AppEntry) {
                             QueueItemStatus::Cancelled,
                             attempt,
                             Some("uninstall cancelled by user or installer".into()),
+                        )
+                        .with_exit(code);
+                        finish_result(shared, index, result);
+                        return;
+                    }
+                    ExitKind::Retryable
+                        if code == 1603
+                            && app.installer_type == InstallerType::Msi
+                            && !interactive
+                            && !shared.deps.elevated =>
+                    {
+                        let result = result_for(
+                            app,
+                            QueueItemStatus::Failed,
+                            attempt,
+                            Some(
+                                "Exit 1603: Windows Installer cannot elevate in /qn quiet mode — restart RBU as admin or disable Quiet mode"
+                                    .into(),
+                            ),
                         )
                         .with_exit(code);
                         finish_result(shared, index, result);

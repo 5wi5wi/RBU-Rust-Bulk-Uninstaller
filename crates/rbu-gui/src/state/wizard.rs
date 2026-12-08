@@ -1,8 +1,10 @@
 use std::collections::BTreeSet;
 
+use rbu_core::util::{normalize_path_key, path_is_within};
 use rbu_core::{
-    AppEntry, ConfidenceLevel, JunkCandidate, JunkFailure, JunkKind, LockingProcess, QueueEvent,
-    QueueItemStatus, QueueResult, QueueSummary, UninstallOptions,
+    AppEntry, CleanupStatus, ConfidenceLevel, JunkCandidate, JunkFailure, JunkKind, LockingProcess,
+    QueueEvent, QueueItemStatus, QueueResult, QueueSummary, RegistryHive, SystemPaths,
+    UninstallOptions,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -69,6 +71,8 @@ pub struct WizardState {
     pub cleanup_pending: bool,
     pub aborted: bool,
     pub error: Option<String>,
+    /// At least one uninstall or leftover cleanup succeeded.
+    pub did_modify_apps: bool,
 }
 
 impl Default for WizardState {
@@ -91,6 +95,7 @@ impl Default for WizardState {
             cleanup_pending: false,
             aborted: false,
             error: None,
+            did_modify_apps: false,
         }
     }
 }
@@ -117,6 +122,7 @@ impl WizardState {
         self.cleanup_pending = false;
         self.aborted = false;
         self.error = None;
+        self.did_modify_apps = false;
     }
 
     pub fn close(&mut self) {
@@ -124,8 +130,38 @@ impl WizardState {
         self.consent = None;
     }
 
+    /// True when the wizard closed after changing apps and no background step still runs.
+    pub fn should_rescan(&self) -> bool {
+        !self.open && self.did_modify_apps && !self.leftover_scanning && !self.cleanup_pending
+    }
+
     pub fn is_active(&self) -> bool {
         self.open
+    }
+
+    pub fn failed_results(&self) -> impl Iterator<Item = &QueueResult> {
+        self.results.iter().filter(|result| {
+            matches!(
+                result.status,
+                QueueItemStatus::Failed | QueueItemStatus::TimedOut
+            )
+        })
+    }
+
+    pub fn succeeded_count(&self) -> usize {
+        self.results
+            .iter()
+            .filter(|result| {
+                matches!(
+                    result.status,
+                    QueueItemStatus::Succeeded | QueueItemStatus::RebootRequired
+                )
+            })
+            .count()
+    }
+
+    pub fn has_failures(&self) -> bool {
+        self.failed_results().next().is_some()
     }
 
     pub fn remove_app(&mut self, index: usize) {
@@ -260,6 +296,7 @@ impl WizardState {
                 let failed = summary.failed();
                 let skipped = summary.skipped();
                 self.results = summary.results;
+                self.did_modify_apps |= succeeded > 0;
                 self.aborted = summary.aborted;
                 self.finished = self.results.len();
                 self.consent = None;
@@ -271,7 +308,9 @@ impl WizardState {
     }
 
     pub fn on_leftover_scanning(&mut self) {
-        self.step = WizardStep::Leftovers;
+        if !self.has_failures() {
+            self.step = WizardStep::Leftovers;
+        }
         self.leftover_scanning = true;
         self.leftovers.clear();
         self.leftover_selected.clear();
@@ -279,7 +318,9 @@ impl WizardState {
     }
 
     pub fn on_leftovers(&mut self, leftovers: Vec<JunkCandidate>, failures: Vec<JunkFailure>) {
-        self.step = WizardStep::Leftovers;
+        if !self.has_failures() {
+            self.step = WizardStep::Leftovers;
+        }
         self.leftover_scanning = false;
         self.leftover_selected = leftovers
             .iter()
@@ -298,6 +339,12 @@ impl WizardState {
 
     pub fn on_cleanup(&mut self, report: rbu_core::CleanupReport) {
         self.cleanup_pending = false;
+        self.did_modify_apps |= report.results.iter().any(|result| {
+            matches!(
+                result.status,
+                CleanupStatus::Cleaned | CleanupStatus::Recycled
+            )
+        });
         self.cleanup = Some(report);
         self.step = WizardStep::Done;
     }
@@ -368,6 +415,25 @@ pub fn is_selectable(candidate: &JunkCandidate) -> bool {
     !candidate.manual_only && candidate.confidence != ConfidenceLevel::Bad
 }
 
+pub fn is_machine_wide(app: &AppEntry) -> bool {
+    if app
+        .registry_key
+        .as_ref()
+        .is_some_and(|key| key.hive == RegistryHive::Hklm)
+    {
+        return true;
+    }
+    let Some(location) = app.install_location.as_deref() else {
+        return false;
+    };
+    let location = normalize_path_key(location);
+    let paths = SystemPaths::detect();
+    [paths.program_files, paths.program_files_x86]
+        .into_iter()
+        .flatten()
+        .any(|root| path_is_within(&location, &normalize_path_key(&root)))
+}
+
 pub fn leftover_scan_inputs(
     summary: &QueueSummary,
     all_apps: &[AppEntry],
@@ -421,13 +487,16 @@ pub fn sample_candidate(
 
 #[cfg(test)]
 mod tests {
+    use std::path::PathBuf;
+
     use super::{
-        is_selectable, leftover_scan_inputs, sample_candidate, WizardOptions, WizardState,
-        WizardStep,
+        is_machine_wide, is_selectable, leftover_scan_inputs, sample_candidate, WizardOptions,
+        WizardState, WizardStep,
     };
     use rbu_core::{
-        AppEntry, AppSource, ConfidenceLevel, InstallerType, JunkKind, QueueEvent, QueueItemStatus,
-        QueueResult, QueueSummary,
+        AppEntry, AppSource, CleanupReport, CleanupResult, CleanupStatus, ConfidenceLevel,
+        InstallerType, JunkKind, QueueEvent, QueueItemStatus, QueueResult, QueueSummary,
+        RegistryHive, RegistryKey, RegistryView, SystemPaths,
     };
 
     fn app(id: &str) -> AppEntry {
@@ -525,6 +594,75 @@ mod tests {
     }
 
     #[test]
+    fn rescan_only_after_closing_a_wizard_that_changed_apps() {
+        let mut changed = WizardState::default();
+        changed.open(vec![app("ok")]);
+        changed.start();
+        changed.apply_event(QueueEvent::Finished {
+            summary: QueueSummary {
+                results: vec![result("ok", QueueItemStatus::Succeeded)],
+                aborted: false,
+            },
+        });
+        assert!(!changed.should_rescan(), "still open");
+        changed.close();
+        assert!(changed.should_rescan());
+
+        let mut all_failed = WizardState::default();
+        all_failed.open(vec![app("bad")]);
+        all_failed.start();
+        all_failed.apply_event(QueueEvent::Finished {
+            summary: QueueSummary {
+                results: vec![result("bad", QueueItemStatus::Failed)],
+                aborted: true,
+            },
+        });
+        all_failed.close();
+        assert!(!all_failed.should_rescan());
+
+        let mut cancelled = WizardState::default();
+        cancelled.open(vec![app("later")]);
+        cancelled.close();
+        assert!(!cancelled.should_rescan());
+    }
+
+    #[test]
+    fn rescan_waits_for_leftover_scan_and_cleanup() {
+        let mut wizard = WizardState::default();
+        wizard.open(vec![app("ok")]);
+        wizard.start();
+        wizard.apply_event(QueueEvent::Finished {
+            summary: QueueSummary {
+                results: vec![result("ok", QueueItemStatus::Succeeded)],
+                aborted: false,
+            },
+        });
+        wizard.close();
+        wizard.leftover_scanning = true;
+        assert!(!wizard.should_rescan());
+        wizard.on_leftovers(Vec::new(), Vec::new());
+        assert!(wizard.should_rescan());
+
+        let mut cleanup = WizardState::default();
+        cleanup.open(vec![app("ok")]);
+        cleanup.close();
+        cleanup.cleanup_pending = true;
+        assert!(!cleanup.should_rescan());
+        cleanup.on_cleanup(CleanupReport {
+            results: vec![CleanupResult {
+                candidate_id: "c".into(),
+                kind: JunkKind::InstallDirectory,
+                display: "c".into(),
+                status: CleanupStatus::Cleaned,
+                message: String::new(),
+            }],
+            backup_directory: None,
+            aborted: false,
+        });
+        assert!(cleanup.should_rescan());
+    }
+
+    #[test]
     fn finished_event_sets_summary() {
         let mut wizard = WizardState::default();
         wizard.open(vec![app("a")]);
@@ -537,6 +675,64 @@ mod tests {
         });
         assert_eq!(wizard.results.len(), 1);
         assert_eq!(wizard.finished, 1);
+    }
+
+    #[test]
+    fn failures_stay_on_progress_and_keep_scan_results() {
+        let mut wizard = WizardState::default();
+        wizard.open(vec![app("failed"), app("ok")]);
+        wizard.start();
+        wizard.apply_event(QueueEvent::Finished {
+            summary: QueueSummary {
+                results: vec![
+                    result("failed", QueueItemStatus::Failed),
+                    result("ok", QueueItemStatus::Succeeded),
+                ],
+                aborted: false,
+            },
+        });
+        assert_eq!(wizard.step, WizardStep::Running);
+        assert!(wizard.has_failures());
+        assert_eq!(wizard.succeeded_count(), 1);
+
+        wizard.on_leftover_scanning();
+        assert_eq!(wizard.step, WizardStep::Running);
+        wizard.on_leftovers(
+            vec![sample_candidate(
+                "file",
+                JunkKind::InstallDirectory,
+                ConfidenceLevel::Good,
+                false,
+            )],
+            Vec::new(),
+        );
+        assert_eq!(wizard.step, WizardStep::Running);
+        assert_eq!(wizard.leftovers.len(), 1);
+    }
+
+    #[test]
+    fn machine_wide_uses_hklm_or_program_files() {
+        let mut hklm = app("hklm");
+        hklm.registry_key = Some(RegistryKey::new(
+            RegistryHive::Hklm,
+            RegistryView::Native64,
+            r"Software\Microsoft\Windows\CurrentVersion\Uninstall\Demo",
+        ));
+        assert!(is_machine_wide(&hklm));
+
+        let mut hkcu = app("hkcu");
+        hkcu.registry_key = Some(RegistryKey::new(
+            RegistryHive::Hkcu,
+            RegistryView::Native64,
+            r"Software\Microsoft\Windows\CurrentVersion\Uninstall\Demo",
+        ));
+        hkcu.install_location = Some(PathBuf::from(r"C:\Users\demo\AppData\Local\Demo"));
+        assert!(!is_machine_wide(&hkcu));
+
+        let mut program_files = app("program-files");
+        let root = SystemPaths::detect().program_files.unwrap();
+        program_files.install_location = Some(root.join("Demo"));
+        assert!(is_machine_wide(&program_files));
     }
 
     #[test]

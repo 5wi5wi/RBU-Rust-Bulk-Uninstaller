@@ -159,25 +159,19 @@ impl RbuApp {
                     self.wizard.on_leftover_failure(message);
                 }
                 GuiEvent::LeftoverScanning => {
-                    if self.wizard.open {
-                        self.wizard.on_leftover_scanning();
-                    }
+                    self.wizard.on_leftover_scanning();
                 }
                 GuiEvent::LeftoversReady {
                     candidates,
                     failures,
                 } => {
-                    if self.wizard.open {
-                        self.wizard.on_leftovers(candidates, failures);
-                    }
+                    self.wizard.on_leftovers(candidates, failures);
                 }
                 GuiEvent::CleanupStarted => {
                     self.wizard.cleanup_pending = true;
                 }
                 GuiEvent::CleanupFinished(report) => {
-                    if self.wizard.open {
-                        self.wizard.on_cleanup(report);
-                    }
+                    self.wizard.on_cleanup(report);
                 }
                 GuiEvent::CleanupFailed(message) => {
                     self.wizard.on_cleanup_failure(message);
@@ -553,7 +547,7 @@ impl RbuApp {
 
     fn central(&mut self, ui: &mut egui::Ui) {
         if self.wizard.open {
-            ui::wizard_ui::show(ui, &mut self.wizard, &self.command_tx);
+            ui::wizard_ui::show(ui, &mut self.wizard, &self.command_tx, self.elevated);
             return;
         }
 
@@ -844,6 +838,14 @@ impl eframe::App for RbuApp {
                     .inner_margin(egui::Margin::symmetric(12, 10)),
             )
             .show(ui, |ui| self.central(ui));
+
+        if self.wizard.should_rescan() {
+            self.wizard.did_modify_apps = false;
+            if !self.scanning {
+                self.scanning = true;
+                let _ = self.command_tx.send(GuiCommand::Rescan);
+            }
+        }
 
         if let Some((app_id, note)) = ui::notes::show(&ctx, &mut self.note_editor) {
             self.model.set_note(&app_id, note);

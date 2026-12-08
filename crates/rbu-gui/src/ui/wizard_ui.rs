@@ -4,7 +4,7 @@ use egui::{Align, Layout, Margin, RichText, ScrollArea, Ui};
 use rbu_core::{AppEntry, AppSource, CleanupStatus, QueueControl, QueueItemStatus};
 
 use crate::state::view_model::{format_size, installer_label, quiet_label};
-use crate::state::wizard::{is_selectable, WizardState, WizardStep};
+use crate::state::wizard::{is_machine_wide, is_selectable, WizardState, WizardStep};
 use crate::theme;
 use crate::ui::{
     badge, cleanup_status_label, cleanup_status_tone, confidence_tone, danger_button, ghost_button,
@@ -45,7 +45,7 @@ fn step_state(step: WizardStep, candidate: WizardStep) -> StepState {
     }
 }
 
-pub fn show(ui: &mut Ui, wizard: &mut WizardState, commands: &Sender<GuiCommand>) {
+pub fn show(ui: &mut Ui, wizard: &mut WizardState, commands: &Sender<GuiCommand>, elevated: bool) {
     let tokens = *theme::tokens(ui);
     ui.set_max_width(980.0);
     ui.horizontal(|ui| {
@@ -76,8 +76,8 @@ pub fn show(ui: &mut Ui, wizard: &mut WizardState, commands: &Sender<GuiCommand>
     ui.add_space(12.0);
 
     match wizard.step {
-        WizardStep::Review => review(ui, wizard),
-        WizardStep::Options => options(ui, wizard, commands),
+        WizardStep::Review => review(ui, wizard, commands, elevated),
+        WizardStep::Options => options(ui, wizard, commands, elevated),
         WizardStep::Running => running(ui, wizard, commands),
         WizardStep::Leftovers => leftovers(ui, wizard, commands),
         WizardStep::Done => done(ui, wizard),
@@ -135,8 +135,9 @@ fn card(ui: &mut Ui, add: impl FnOnce(&mut Ui)) {
     });
 }
 
-fn review(ui: &mut Ui, wizard: &mut WizardState) {
+fn review(ui: &mut Ui, wizard: &mut WizardState, commands: &Sender<GuiCommand>, elevated: bool) {
     let tokens = *theme::tokens(ui);
+    elevation_notice(ui, wizard, commands, elevated);
     let mut remove = None;
     card(ui, |ui| {
         section_title(ui, "Selected apps");
@@ -190,6 +191,44 @@ fn review(ui: &mut Ui, wizard: &mut WizardState) {
     });
 }
 
+fn elevation_notice(
+    ui: &mut Ui,
+    wizard: &mut WizardState,
+    commands: &Sender<GuiCommand>,
+    elevated: bool,
+) {
+    if elevated || !wizard.options.quiet {
+        return;
+    }
+    let per_machine = wizard
+        .apps
+        .iter()
+        .filter(|app| is_machine_wide(app))
+        .count();
+    if per_machine == 0 {
+        return;
+    }
+    notice(
+        ui,
+        Tone::Warning,
+        &format!(
+            "{per_machine} selected app(s) are per-machine installs. Quiet uninstall likely needs administrator rights; msiexec /qn cannot show an elevation prompt."
+        ),
+    );
+    ui.add_space(4.0);
+    ui.horizontal(|ui| {
+        if secondary_button(ui, "Restart as admin").clicked()
+            && commands.send(GuiCommand::RestartElevated).is_err()
+        {
+            wizard.error = Some("The engine worker is not running".into());
+        }
+        if secondary_button(ui, "Use interactive mode").clicked() {
+            wizard.options.quiet = false;
+        }
+    });
+    ui.add_space(8.0);
+}
+
 fn option_row(ui: &mut Ui, value: &mut bool, label: &str, description: &str, tooltip: &str) {
     let tokens = *theme::tokens(ui);
     ui.checkbox(value, label).on_hover_text(tooltip);
@@ -201,7 +240,7 @@ fn option_row(ui: &mut Ui, value: &mut bool, label: &str, description: &str, too
     ui.add_space(4.0);
 }
 
-fn options(ui: &mut Ui, wizard: &mut WizardState, commands: &Sender<GuiCommand>) {
+fn options(ui: &mut Ui, wizard: &mut WizardState, commands: &Sender<GuiCommand>, elevated: bool) {
     card(ui, |ui| {
         section_title(ui, "Uninstall behavior");
         ui.add_space(4.0);
@@ -221,6 +260,7 @@ fn options(ui: &mut Ui, wizard: &mut WizardState, commands: &Sender<GuiCommand>)
         );
     });
     ui.add_space(8.0);
+    elevation_notice(ui, wizard, commands, elevated);
     card(ui, |ui| {
         section_title(ui, "Safety");
         ui.add_space(4.0);
@@ -324,6 +364,58 @@ fn running(ui: &mut Ui, wizard: &mut WizardState, commands: &Sender<GuiCommand>)
     });
     ui.add_space(8.0);
 
+    let queue_finished = wizard.total > 0 && wizard.finished >= wizard.total;
+    if queue_finished {
+        let failed_count = wizard.failed_results().count();
+        let succeeded = wizard.succeeded_count();
+        if failed_count > 0 {
+            notice(
+                ui,
+                Tone::Danger,
+                &format!(
+                    "{failed_count} uninstall(s) failed. Leftovers were only scanned for apps that uninstalled successfully."
+                ),
+            );
+            ui.add_space(4.0);
+            card(ui, |ui| {
+                for result in wizard.failed_results() {
+                    let exit = result
+                        .exit_code
+                        .map(|code| format!("exit {code}"))
+                        .unwrap_or_else(|| "no exit code".into());
+                    ui.label(
+                        RichText::new(format!(
+                            "{} — {} — {}",
+                            result.display_name,
+                            exit,
+                            result.message.as_deref().unwrap_or("failed")
+                        ))
+                        .size(12.0)
+                        .color(tokens.danger),
+                    );
+                }
+            });
+            ui.add_space(6.0);
+        } else if succeeded == 0 {
+            notice(
+                ui,
+                Tone::Warning,
+                "No applications were uninstalled; leftovers were not scanned.",
+            );
+            ui.add_space(6.0);
+        }
+        let leftovers_ready = !wizard.leftover_scanning && !wizard.leftovers.is_empty();
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            if leftovers_ready && primary_button(ui, "Review leftovers").clicked() {
+                wizard.step = WizardStep::Leftovers;
+            }
+            if ghost_button(ui, "Close").clicked() {
+                wizard.close();
+            }
+        });
+        ui.add_space(8.0);
+    }
+
     egui::Frame::new()
         .fill(tokens.sunken)
         .stroke(egui::Stroke::new(1.0, tokens.border.gamma_multiply(0.6)))
@@ -402,8 +494,51 @@ fn leftovers(ui: &mut Ui, wizard: &mut WizardState, commands: &Sender<GuiCommand
         return;
     }
 
+    let failed_count = wizard.failed_results().count();
+    if failed_count > 0 {
+        notice(
+            ui,
+            Tone::Warning,
+            &format!(
+                "{failed_count} uninstall(s) failed; leftovers only cover apps that uninstalled successfully."
+            ),
+        );
+        for result in wizard.failed_results() {
+            let exit = result
+                .exit_code
+                .map(|code| format!("exit {code}"))
+                .unwrap_or_else(|| "no exit code".into());
+            ui.label(
+                RichText::new(format!(
+                    "{} — {} — {}",
+                    result.display_name,
+                    exit,
+                    result.message.as_deref().unwrap_or("failed")
+                ))
+                .size(11.0)
+                .color(tokens.danger),
+            );
+        }
+        ui.add_space(8.0);
+    }
+
     if wizard.leftovers.is_empty() {
-        notice(ui, Tone::Success, "No leftover candidates found.");
+        let succeeded = wizard.succeeded_count();
+        if succeeded == 0 {
+            notice(
+                ui,
+                Tone::Warning,
+                "No apps uninstalled successfully, so leftovers were not scanned.",
+            );
+        } else if wizard.has_failures() {
+            notice(
+                ui,
+                Tone::Warning,
+                "No leftover candidates found for the apps that uninstalled successfully, but some uninstalls failed.",
+            );
+        } else {
+            notice(ui, Tone::Success, "No leftover candidates found.");
+        }
         ui.add_space(8.0);
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             if primary_button(ui, "Close").clicked() {

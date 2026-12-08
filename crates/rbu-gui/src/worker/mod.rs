@@ -165,21 +165,25 @@ fn run_worker(ctx: Context, commands: Receiver<GuiCommand>, events: Sender<GuiEv
             match active_queue.handle.join() {
                 Ok(summary) => {
                     let (uninstalled, remaining) = leftover_scan_inputs(&summary, &apps);
-                    emit(&ctx, &events, GuiEvent::LeftoverScanning);
-                    let report = runtime.junk_scanner().scan(&uninstalled, &remaining);
-                    cleanup_context = Some(CleanupContext {
-                        candidates: report.candidates.clone(),
-                        uninstalled,
-                        remaining,
-                    });
-                    emit(
-                        &ctx,
-                        &events,
-                        GuiEvent::LeftoversReady {
-                            candidates: report.candidates,
-                            failures: report.failures,
-                        },
-                    );
+                    if uninstalled.is_empty() {
+                        cleanup_context = None;
+                    } else {
+                        emit(&ctx, &events, GuiEvent::LeftoverScanning);
+                        let report = runtime.junk_scanner().scan(&uninstalled, &remaining);
+                        cleanup_context = Some(CleanupContext {
+                            candidates: report.candidates.clone(),
+                            uninstalled,
+                            remaining,
+                        });
+                        emit(
+                            &ctx,
+                            &events,
+                            GuiEvent::LeftoversReady {
+                                candidates: report.candidates,
+                                failures: report.failures,
+                            },
+                        );
+                    }
                 }
                 Err(_) => emit(
                     &ctx,

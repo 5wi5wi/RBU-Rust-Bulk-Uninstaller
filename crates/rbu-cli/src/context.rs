@@ -15,13 +15,13 @@ use rbu_core::providers::{
 use rbu_core::runner::{ProcessControl, ProcessLauncher, Sleeper, SystemSleeper};
 use rbu_core::signature::SignatureVerification;
 use rbu_core::{
-    DiscoveryEngine, DiscoveryOptions, InstallerHeuristics, StartupManager, StartupStore,
-    SystemPaths,
+    DiscoveryEngine, DiscoveryOptions, ElevationService, InstallerHeuristics, StartupManager,
+    StartupStore, SystemPaths,
 };
 use rbu_win32::{
-    Win32AppxPackages, Win32AppxRemover, Win32KnownFolders, Win32MsiProducts, Win32ProcessControl,
-    Win32ProcessLauncher, Win32Registry, Win32RegistryWriter, Win32RestorePoint,
-    Win32ShortcutResolver, Win32SignatureVerifier, Win32StartupStore,
+    Win32AppxPackages, Win32AppxRemover, Win32Elevation, Win32KnownFolders, Win32MsiProducts,
+    Win32ProcessControl, Win32ProcessLauncher, Win32Registry, Win32RegistryWriter,
+    Win32RestorePoint, Win32ShortcutResolver, Win32SignatureVerifier, Win32StartupStore,
 };
 
 pub struct Context {
@@ -112,6 +112,7 @@ impl Context {
             appx_remover: self.appx_remover.clone(),
             fs: self.fs.clone(),
             sleeper: self.sleeper.clone(),
+            elevated: Win32Elevation::new().is_elevated(),
         }
     }
 

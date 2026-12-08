@@ -121,6 +121,7 @@ impl GuiRuntime {
             appx_remover: self.appx_remover.clone(),
             fs: self.fs.clone(),
             sleeper: self.sleeper.clone(),
+            elevated: self.elevated,
         }
     }
 
