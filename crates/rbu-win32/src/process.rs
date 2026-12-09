@@ -160,6 +160,34 @@ fn wide(value: &str) -> Vec<u16> {
     value.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
+/// Resolve a bare executable name under `%SystemRoot%\System32`.
+pub fn system32_executable(name: &str) -> Result<PathBuf, Win32Error> {
+    if name.is_empty() || name.contains('/') || name.contains('\\') || name.contains("..") {
+        return Err(Win32Error::Message(format!(
+            "invalid System32 executable name '{name}'"
+        )));
+    }
+
+    let root = std::env::var("SystemRoot").unwrap_or_else(|_| "C:\\Windows".to_string());
+    let candidate = Path::new(&root).join("System32").join(name);
+    if candidate.is_file() {
+        Ok(candidate)
+    } else {
+        Err(Win32Error::Message(format!(
+            "{} was not found under {}",
+            name,
+            candidate.parent().unwrap_or(Path::new("")).display()
+        )))
+    }
+}
+
+/// Start Disk Cleanup detached; does not wait for it to exit.
+pub fn launch_disk_cleanup() -> Result<PathBuf, Win32Error> {
+    let exe = system32_executable("cleanmgr.exe")?;
+    std::process::Command::new(&exe).spawn()?;
+    Ok(exe)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -169,6 +197,30 @@ mod tests {
     fn resolves_bare_executable_from_system32() {
         let resolved = resolve_program(Path::new("cmd.exe")).expect("cmd.exe should resolve");
         assert!(resolved.is_file());
+    }
+
+    #[test]
+    fn system32_executable_stays_under_system32() {
+        let resolved = system32_executable("cmd.exe").expect("cmd.exe should resolve");
+        let root = Path::new(&std::env::var("SystemRoot").unwrap()).join("System32");
+        assert!(resolved.starts_with(&root));
+        assert!(resolved.is_file());
+    }
+
+    #[test]
+    fn system32_executable_rejects_path_components() {
+        for name in [
+            "",
+            "..\\cmd.exe",
+            "sub/cmd.exe",
+            "sub\\cmd.exe",
+            "../cmd.exe",
+        ] {
+            assert!(
+                system32_executable(name).is_err(),
+                "{name} should be rejected"
+            );
+        }
     }
 
     #[test]

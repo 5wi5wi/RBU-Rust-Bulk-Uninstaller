@@ -157,6 +157,30 @@ pub trait FileSystem: Send + Sync {
     fn canonicalize(&self, path: &Path) -> io::Result<PathBuf> {
         Ok(path.to_path_buf())
     }
+
+    /// Read directory entries with inline type, reparse-point, and size metadata.
+    /// Avoids extra per-entry stat calls when the OS directory listing provides them.
+    fn read_dir_meta(&self, path: &Path) -> io::Result<Vec<DirEntryMeta>> {
+        let entries = self.read_dir(path)?;
+        Ok(entries
+            .into_iter()
+            .map(|entry| {
+                let is_reparse_point = self.is_reparse_point(&entry.path);
+                let file_size = if entry.is_file && !is_reparse_point {
+                    self.file_size(&entry.path).unwrap_or(0)
+                } else {
+                    0
+                };
+                DirEntryMeta {
+                    path: entry.path,
+                    is_dir: entry.is_dir,
+                    is_file: entry.is_file,
+                    is_reparse_point,
+                    file_size,
+                }
+            })
+            .collect())
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -164,6 +188,15 @@ pub struct DirEntryInfo {
     pub path: PathBuf,
     pub is_dir: bool,
     pub is_file: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DirEntryMeta {
+    pub path: PathBuf,
+    pub is_dir: bool,
+    pub is_file: bool,
+    pub is_reparse_point: bool,
+    pub file_size: u64,
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -228,6 +261,34 @@ impl FileSystem for RealFileSystem {
     fn canonicalize(&self, path: &Path) -> io::Result<PathBuf> {
         let canonical = std::fs::canonicalize(path)?;
         Ok(strip_verbatim_prefix(canonical))
+    }
+
+    fn read_dir_meta(&self, path: &Path) -> io::Result<Vec<DirEntryMeta>> {
+        let mut entries = Vec::new();
+        for entry in std::fs::read_dir(path)? {
+            let entry = entry?;
+            let meta = entry.metadata()?;
+            #[cfg(windows)]
+            let (is_reparse_point, file_size) = {
+                use std::os::windows::fs::MetadataExt;
+                const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+                (
+                    meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0,
+                    meta.file_size(),
+                )
+            };
+            #[cfg(not(windows))]
+            let (is_reparse_point, file_size) = (meta.file_type().is_symlink(), meta.len());
+
+            entries.push(DirEntryMeta {
+                path: entry.path(),
+                is_dir: meta.is_dir(),
+                is_file: meta.is_file(),
+                is_reparse_point,
+                file_size,
+            });
+        }
+        Ok(entries)
     }
 }
 

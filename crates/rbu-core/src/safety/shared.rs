@@ -6,7 +6,7 @@ use std::path::Path;
 use crate::model::AppEntry;
 use crate::ports::{RegistryHive, RegistryKey, RegistryView};
 use crate::safety::PathRole;
-use crate::util::{normalize_name_key, normalize_path_key};
+use crate::util::{exe_path_from_command, normalize_name_key, normalize_path_key};
 
 /// Pre-normalized view of the apps that stay installed. Built once per engine.
 pub struct RemainingIndex {
@@ -44,6 +44,29 @@ impl RemainingIndex {
                             .entry(ancestor.to_owned())
                             .or_insert_with(|| app.display_name.clone());
                     }
+                }
+            }
+
+            for command in [app.uninstall_string.as_deref(), app.display_icon.as_deref()]
+                .into_iter()
+                .flatten()
+            {
+                let Some(parent) = exe_path_from_command(command)
+                    .and_then(|exe| exe.parent().map(|p| p.to_path_buf()))
+                else {
+                    continue;
+                };
+                let normalized = normalize_path_key(&parent);
+                if normalized.is_empty() {
+                    continue;
+                }
+                install_exact
+                    .entry(normalized.clone())
+                    .or_insert_with(|| app.display_name.clone());
+                for ancestor in proper_ancestors(&normalized) {
+                    install_ancestors
+                        .entry(ancestor.to_owned())
+                        .or_insert_with(|| app.display_name.clone());
                 }
             }
 

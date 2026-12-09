@@ -17,6 +17,8 @@ pub struct AppListModel {
     /// Row shown in the inspector. Distinct from the uninstall selection.
     pub focused: Option<String>,
     pub notes: BTreeMap<String, String>,
+    /// Bumped whenever the visible/ordered set changes, so derived views can cache.
+    pub revision: u64,
     haystacks: Vec<String>,
 }
 
@@ -73,6 +75,7 @@ impl AppListModel {
             .focused
             .take()
             .filter(|id| visible.contains(id.as_str()));
+        self.revision = self.revision.wrapping_add(1);
     }
 
     pub fn focus(&mut self, id: &str) {
@@ -305,6 +308,20 @@ mod tests {
         system.is_system_component = true;
         model.set_apps(vec![app("Beta"), app("Alpha"), system]);
         model
+    }
+
+    #[test]
+    fn revision_tracks_visible_set_not_focus() {
+        let mut model = model();
+        let start = model.revision;
+        model.focus("Alpha");
+        model.toggle_selection("Alpha");
+        assert_eq!(model.revision, start);
+        model.set_search("alp".into());
+        assert!(model.revision > start);
+        let searched = model.revision;
+        model.sort_by(SortKey::Name);
+        assert!(model.revision > searched);
     }
 
     #[test]

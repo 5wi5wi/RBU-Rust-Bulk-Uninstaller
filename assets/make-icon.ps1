@@ -1,4 +1,4 @@
-# Regenerates assets/rbu.ico and assets/rbu-256.png from assets/rbu-icon.svg.
+# Regenerates assets/rbu.ico, assets/rbu-512.png, assets/rbu-256.png, and assets/rbu-64.png from assets/rbu-icon.svg.
 # Needs Node.js and npm on PATH. sharp is installed under target/icon-tools on first run.
 $ErrorActionPreference = 'Stop'
 
@@ -27,10 +27,12 @@ $env:RBUI_SHARP = $sharp
 $env:RBUI_SVG = $svg
 $env:RBUI_OUT = $out
 $env:RBUI_PNG = Join-Path $assets 'rbu-256.png'
+$env:RBUI_PNG_512 = Join-Path $assets 'rbu-512.png'
+$env:RBUI_PNG_64 = Join-Path $assets 'rbu-64.png'
 @'
 const path = require('path');
 const sharp = require(process.env.RBUI_SHARP);
-const sizes = [16, 20, 24, 32, 40, 48, 64, 128, 256];
+const sizes = [16, 24, 32, 48, 64, 128, 256];
 (async () => {
     for (const size of sizes) {
         await sharp(process.env.RBUI_SVG, { density: 96 })
@@ -39,9 +41,28 @@ const sizes = [16, 20, 24, 32, 40, 48, 64, 128, 256];
             .toFile(path.join(process.env.RBUI_OUT, size + '.png'));
     }
     await sharp(process.env.RBUI_SVG, { density: 96 })
+        .resize(512, 512)
+        .png()
+        .toFile(process.env.RBUI_PNG_512);
+    await sharp(process.env.RBUI_SVG, { density: 96 })
         .resize(256, 256)
         .png()
         .toFile(process.env.RBUI_PNG);
+    const master = await sharp(process.env.RBUI_SVG, { density: 96 })
+        .resize(512, 512)
+        .png()
+        .toBuffer();
+    await sharp(master)
+        .resize(60, 60, { kernel: 'lanczos3' })
+        .extend({
+            top: 2,
+            bottom: 2,
+            left: 2,
+            right: 2,
+            background: { r: 0, g: 0, b: 0, alpha: 0 },
+        })
+        .png()
+        .toFile(process.env.RBUI_PNG_64);
 })().catch((error) => {
     console.error(error);
     process.exit(1);
@@ -50,7 +71,7 @@ const sizes = [16, 20, 24, 32, 40, 48, 64, 128, 256];
 if ($LASTEXITCODE -ne 0) { throw 'SVG rasterization failed' }
 
 $images = @()
-foreach ($size in 16, 20, 24, 32, 40, 48, 64, 128, 256) {
+foreach ($size in 16, 24, 32, 48, 64, 128, 256) {
     $images += ,@($size, [System.IO.File]::ReadAllBytes((Join-Path $out "$size.png")))
 }
 
@@ -85,4 +106,4 @@ try {
     $ico.Dispose()
 }
 
-Write-Host "Wrote assets/rbu.ico ($($images.Count) sizes) and assets/rbu-256.png"
+Write-Host "Wrote assets/rbu.ico ($($images.Count) sizes), assets/rbu-512.png, assets/rbu-256.png, and assets/rbu-64.png"

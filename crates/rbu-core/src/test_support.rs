@@ -152,6 +152,13 @@ impl InMemoryFileSystem {
         self.with_file(path, text.as_bytes())
     }
 
+    pub fn with_dir(self, path: impl Into<PathBuf>) -> Self {
+        let path = path.into();
+        self.add_parents(&path);
+        self.dirs.lock().unwrap().insert(path);
+        self
+    }
+
     pub fn with_reparse_point(self, path: impl Into<PathBuf>) -> Self {
         let path = path.into();
         self.add_parents(&path);

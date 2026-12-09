@@ -21,6 +21,14 @@ pub enum ThemeSetting {
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+pub enum TreemapScale {
+    #[default]
+    Linear,
+    Balanced,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Tab {
     #[default]
     Applications,
@@ -36,6 +44,9 @@ pub struct PersistedState {
     pub sort: SortSpec,
     pub notes: BTreeMap<String, String>,
     pub last_tab: Tab,
+    pub show_treemap: bool,
+    pub treemap_scale: TreemapScale,
+    pub treemap_hide_games: bool,
 }
 
 impl Default for PersistedState {
@@ -47,6 +58,9 @@ impl Default for PersistedState {
             sort: SortSpec::default(),
             notes: BTreeMap::new(),
             last_tab: Tab::default(),
+            show_treemap: true,
+            treemap_scale: TreemapScale::default(),
+            treemap_hide_games: false,
         }
     }
 }
@@ -105,7 +119,7 @@ pub fn save_state(path: &Path, state: &PersistedState) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{load_state, save_state, PersistedState, ThemeSetting};
+    use super::{load_state, save_state, PersistedState, ThemeSetting, TreemapScale};
     use crate::state::filters::Filters;
     use std::collections::BTreeMap;
 
@@ -115,6 +129,9 @@ mod tests {
         let path = dir.path().join("gui-state.json");
         let mut state = PersistedState {
             theme: ThemeSetting::Dark,
+            show_treemap: false,
+            treemap_scale: TreemapScale::Balanced,
+            treemap_hide_games: true,
             filters: Filters {
                 invalid_only: true,
                 ..Filters::default()
@@ -129,10 +146,22 @@ mod tests {
     }
 
     #[test]
+    fn legacy_state_keeps_new_treemap_defaults() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("gui-state.json");
+        std::fs::write(&path, r#"{"version":1,"theme":"system"}"#).unwrap();
+        let loaded = load_state(&path);
+        assert!(loaded.warning.is_none());
+        assert_eq!(loaded.state.treemap_scale, TreemapScale::Linear);
+        assert!(!loaded.state.treemap_hide_games);
+    }
+
+    #[test]
     fn missing_file_uses_defaults() {
         let dir = tempfile::tempdir().unwrap();
         let loaded = load_state(&dir.path().join("missing.json"));
         assert_eq!(loaded.state, PersistedState::default());
+        assert!(loaded.state.show_treemap);
         assert!(loaded.warning.is_none());
     }
 

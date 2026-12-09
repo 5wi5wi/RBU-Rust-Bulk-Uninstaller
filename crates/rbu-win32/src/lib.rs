@@ -35,7 +35,7 @@ pub use error::Win32Error;
 pub use icon::{IconImage, Win32IconExtractor};
 pub use known_folders::Win32KnownFolders;
 pub use msi::Win32MsiProducts;
-pub use process::Win32ProcessLauncher;
+pub use process::{launch_disk_cleanup, system32_executable, Win32ProcessLauncher};
 pub use recycle::Win32FileRemover;
 pub use regedit::open_regedit_at;
 pub use registry::Win32Registry;

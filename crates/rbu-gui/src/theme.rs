@@ -198,6 +198,93 @@ pub fn icon_tint(dark: bool, name: &str) -> (Color32, Color32) {
     (tint.background, tint.foreground)
 }
 
+/// Surface and label pair for one treemap category.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TreemapTint {
+    pub background: Color32,
+    pub foreground: Color32,
+}
+
+/// Registry, MSI, Store, Steam, package managers, orphaned, other.
+pub const TREEMAP_LIGHT: [TreemapTint; 7] = [
+    TreemapTint {
+        background: Color32::from_rgb(227, 238, 250),
+        foreground: Color32::from_rgb(29, 78, 122),
+    },
+    TreemapTint {
+        background: Color32::from_rgb(224, 241, 238),
+        foreground: Color32::from_rgb(20, 88, 79),
+    },
+    TreemapTint {
+        background: Color32::from_rgb(230, 242, 226),
+        foreground: Color32::from_rgb(44, 91, 34),
+    },
+    TreemapTint {
+        background: Color32::from_rgb(247, 238, 220),
+        foreground: Color32::from_rgb(107, 74, 16),
+    },
+    TreemapTint {
+        background: Color32::from_rgb(237, 232, 247),
+        foreground: Color32::from_rgb(74, 58, 120),
+    },
+    TreemapTint {
+        background: Color32::from_rgb(248, 231, 233),
+        foreground: Color32::from_rgb(122, 47, 59),
+    },
+    TreemapTint {
+        background: Color32::from_rgb(232, 237, 244),
+        foreground: Color32::from_rgb(51, 70, 92),
+    },
+];
+
+pub const TREEMAP_DARK: [TreemapTint; 7] = [
+    TreemapTint {
+        background: Color32::from_rgb(30, 52, 74),
+        foreground: Color32::from_rgb(168, 205, 239),
+    },
+    TreemapTint {
+        background: Color32::from_rgb(24, 58, 54),
+        foreground: Color32::from_rgb(143, 212, 200),
+    },
+    TreemapTint {
+        background: Color32::from_rgb(35, 58, 36),
+        foreground: Color32::from_rgb(168, 210, 161),
+    },
+    TreemapTint {
+        background: Color32::from_rgb(58, 47, 27),
+        foreground: Color32::from_rgb(226, 196, 142),
+    },
+    TreemapTint {
+        background: Color32::from_rgb(46, 39, 69),
+        foreground: Color32::from_rgb(193, 178, 232),
+    },
+    TreemapTint {
+        background: Color32::from_rgb(61, 36, 41),
+        foreground: Color32::from_rgb(235, 166, 175),
+    },
+    TreemapTint {
+        background: Color32::from_rgb(35, 47, 61),
+        foreground: Color32::from_rgb(174, 194, 216),
+    },
+];
+
+pub fn treemap_tints(dark: bool) -> &'static [TreemapTint; 7] {
+    if dark {
+        &TREEMAP_DARK
+    } else {
+        &TREEMAP_LIGHT
+    }
+}
+
+/// Lifts a tile fill without washing out the label.
+pub fn treemap_hover(dark: bool, fill: Color32) -> Color32 {
+    if dark {
+        fill.lerp_to_gamma(Color32::WHITE, 0.08)
+    } else {
+        fill.lerp_to_gamma(Color32::BLACK, 0.06)
+    }
+}
+
 pub fn tokens(ui: &Ui) -> &'static Tokens {
     tokens_for(ui.visuals().dark_mode)
 }
@@ -564,6 +651,27 @@ mod tests {
                     tint.background,
                     4.5,
                     &format!("{label} icon tint"),
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn treemap_tints_meet_contrast_targets() {
+        for (dark, palette) in [(false, &TREEMAP_LIGHT), (true, &TREEMAP_DARK)] {
+            let label = if dark { "dark" } else { "light" };
+            for tint in palette {
+                assert_contrast(
+                    tint.foreground,
+                    tint.background,
+                    4.5,
+                    &format!("{label} treemap tile"),
+                );
+                assert_contrast(
+                    tint.foreground,
+                    treemap_hover(dark, tint.background),
+                    4.5,
+                    &format!("{label} treemap hover"),
                 );
             }
         }

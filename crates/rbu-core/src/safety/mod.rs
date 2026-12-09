@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use crate::model::AppEntry;
+use crate::model::{AppEntry, AppSource};
 use crate::paths::SystemPaths;
 use crate::ports::{FileSystem, RegistryKey};
 
@@ -114,29 +114,46 @@ impl<'a> SafetyEngine<'a> {
         candidate: &Path,
         role: &PathRole,
     ) -> SafetyAssessment {
-        let normalized = self.normalize(candidate);
-        let key = crate::util::normalize_path_key(&normalized);
+        let (normalized, key) = {
+            let _span = tracing::info_span!("cheap_pre_filters").entered();
+            let normalized = self.normalize(candidate);
+            let key = crate::util::normalize_path_key(&normalized);
 
-        if let Some(reason) = self.protection.reason(&normalized, role) {
-            return SafetyAssessment::blocked(reason);
-        }
-        if let Some(reason) = self.shared.path_conflict(&key, role) {
-            return SafetyAssessment::blocked(reason);
-        }
-        if generic::is_generic_only(&normalized) {
-            return SafetyAssessment::blocked("name consists only of generic setup/shared tokens");
-        }
-        if self.fs.is_reparse_point(&normalized) {
-            return SafetyAssessment::blocked("candidate is a symlink or junction");
-        }
-        if paths::contains_reparse_point(self.fs, &normalized) {
-            return SafetyAssessment::blocked(
-                "candidate tree contains a symlink or junction; manual review required",
-            );
-        }
+            if let Some(reason) = self.protection.reason(&normalized, role) {
+                return SafetyAssessment::blocked(reason);
+            }
+            if let Some(reason) = self.shared.path_conflict(&key, role) {
+                return SafetyAssessment::blocked(reason);
+            }
+            if generic::is_generic_only(&normalized) {
+                return SafetyAssessment::blocked(
+                    "name consists only of generic setup/shared tokens",
+                );
+            }
+            if self.fs.is_reparse_point(&normalized) {
+                return SafetyAssessment::blocked("candidate is a symlink or junction");
+            }
+            (normalized, key)
+        };
+        let _ = key;
 
+        let _inspect_span = tracing::info_span!("directory_content_inspection").entered();
         let mut assessment = score::score_path(app, &normalized, role, self.remaining);
-        let cap = score::content_risk(self.fs, &normalized, role);
+        let cap = if self.fs.is_dir(&normalized) {
+            match score::inspect_directory_tree(self.fs, &normalized, role) {
+                Ok(inspection) => {
+                    if inspection.has_reparse_point {
+                        return SafetyAssessment::blocked(
+                            "candidate tree contains a symlink or junction; manual review required",
+                        );
+                    }
+                    inspection.content_cap()
+                }
+                Err(_) => None,
+            }
+        } else {
+            score::content_risk(self.fs, &normalized, role)
+        };
         if let Some((level, reason)) = cap {
             assessment.cap(level, reason);
         }
@@ -146,6 +163,59 @@ impl<'a> SafetyEngine<'a> {
                 .push("matched removed application".into());
         }
         assessment
+    }
+
+    /// Cheap O(1) pre-filters that require no recursive filesystem walk.
+    /// Returns `Some(blocked_assessment)` if the candidate is definitely blocked.
+    pub(crate) fn pre_filter_unclaimed(&self, candidate: &Path) -> Option<SafetyAssessment> {
+        let role = PathRole::Other;
+        let key = crate::util::normalize_path_key(candidate);
+        if let Some(reason) = self.protection.reason(candidate, &role) {
+            return Some(SafetyAssessment::blocked(reason));
+        }
+        if let Some(reason) = self.shared.path_conflict(&key, &role) {
+            return Some(SafetyAssessment::blocked(reason));
+        }
+        if generic::is_generic_only(candidate) {
+            return Some(SafetyAssessment::blocked(
+                "name consists only of generic setup/shared tokens",
+            ));
+        }
+        None
+    }
+
+    /// Score an unclaimed directory that already passed pre-filters and
+    /// single-pass `inspect_directory_tree`.
+    pub(crate) fn score_unclaimed(
+        &self,
+        normalized: &Path,
+        inspection: &score::TreeInspection,
+    ) -> SafetyAssessment {
+        let app = AppEntry::new("", "", AppSource::Orphaned);
+        let mut assessment = score::score_path(&app, normalized, &PathRole::Other, self.remaining);
+        if let Some((level, reason)) = inspection.content_cap() {
+            assessment.cap(level, reason);
+        }
+        if assessment.reasons.is_empty() {
+            assessment
+                .reasons
+                .push("matched removed application".into());
+        }
+        assessment
+    }
+
+    /// Single-pass bounded inspection of an unclaimed directory tree.
+    pub(crate) fn inspect_unclaimed_tree(
+        &self,
+        path: &Path,
+    ) -> std::io::Result<score::TreeInspection> {
+        score::inspect_directory_tree(self.fs, path, &PathRole::Other)
+    }
+
+    /// Assess a path that no installed app claims, using manual-review scoring.
+    pub fn assess_unclaimed(&self, candidate: &Path) -> SafetyAssessment {
+        let app = AppEntry::new("", "", AppSource::Orphaned);
+        self.assess_path(&app, candidate, &PathRole::Other)
     }
 
     pub fn assess_registry(
@@ -178,7 +248,7 @@ impl<'a> SafetyEngine<'a> {
         assessment
     }
 
-    fn normalize(&self, path: &Path) -> PathBuf {
+    pub(crate) fn normalize(&self, path: &Path) -> PathBuf {
         let resolved = if self.fs.exists(path) {
             self.fs
                 .canonicalize(path)

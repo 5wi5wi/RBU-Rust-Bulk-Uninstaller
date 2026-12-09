@@ -4,6 +4,8 @@ pub mod notes;
 pub mod startup;
 pub mod table;
 pub mod toolbar;
+pub mod tools;
+pub mod treemap;
 pub mod wizard_ui;
 
 use std::sync::mpsc::Sender;

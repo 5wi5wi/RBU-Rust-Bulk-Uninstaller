@@ -1,9 +1,10 @@
 //! Evidence scoring and content caps.
 
+use std::io;
 use std::path::Path;
 
 use crate::model::AppEntry;
-use crate::ports::{FileSystem, RegistryKey};
+use crate::ports::{DirEntryMeta, FileSystem, RegistryKey};
 use crate::safety::{ConfidenceLevel, PathRole, RegistryRole, SafetyAssessment};
 use crate::util::{normalize_name_key, normalize_path_key, path_is_within};
 
@@ -118,6 +119,141 @@ pub fn score_registry(app: &AppEntry, key: &RegistryKey, role: RegistryRole) -> 
         level,
         hard_blocked: false,
         reasons: vec![reason.into()],
+    }
+}
+
+/// Result of a single-pass bounded directory tree inspection.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct TreeInspection {
+    pub empty: bool,
+    pub has_reparse_point: bool,
+    pub user_data: bool,
+    pub foreign_binary: bool,
+    pub stats: Option<(u64, u64)>,
+}
+
+impl TreeInspection {
+    pub(crate) fn content_cap(self) -> Option<(ConfidenceLevel, String)> {
+        if self.foreign_binary {
+            return Some((
+                ConfidenceLevel::Bad,
+                "tree contains .dll or .sys outside the app's own install directory".into(),
+            ));
+        }
+        if self.user_data {
+            return Some((
+                ConfidenceLevel::Questionable,
+                "tree contains likely user-created data files".into(),
+            ));
+        }
+        None
+    }
+}
+
+/// Inspect a directory tree in a single bounded pass, collecting reparse-point
+/// presence, content risk flags, and `(size_bytes, file_count)` without
+/// following reparse points.
+pub(crate) fn inspect_directory_tree(
+    fs: &dyn FileSystem,
+    path: &Path,
+    role: &PathRole,
+) -> io::Result<TreeInspection> {
+    let entries = fs.read_dir_meta(path)?;
+    if entries.is_empty() {
+        return Ok(TreeInspection {
+            empty: true,
+            stats: Some((0, 0)),
+            ..Default::default()
+        });
+    }
+
+    let mut state = TreeWalkState {
+        budget: 20_000,
+        stats_valid: true,
+        ..Default::default()
+    };
+    walk_tree_entries(fs, entries, role, 0, &mut state);
+
+    Ok(TreeInspection {
+        empty: false,
+        has_reparse_point: state.has_reparse_point,
+        user_data: state.risk.user_data,
+        foreign_binary: state.risk.foreign_binary,
+        stats: state
+            .stats_valid
+            .then_some((state.total_bytes, state.file_count)),
+    })
+}
+
+#[derive(Default)]
+struct TreeWalkState {
+    budget: usize,
+    stats_valid: bool,
+    total_bytes: u64,
+    file_count: u64,
+    has_reparse_point: bool,
+    risk: ContentRisk,
+}
+
+fn walk_tree_entries(
+    fs: &dyn FileSystem,
+    entries: Vec<DirEntryMeta>,
+    role: &PathRole,
+    depth: usize,
+    state: &mut TreeWalkState,
+) {
+    if depth < 8 && entries.len() > 10_000 {
+        state.has_reparse_point = true;
+        return;
+    }
+
+    for entry in entries {
+        if state.stats_valid {
+            if state.budget == 0 {
+                state.stats_valid = false;
+            } else {
+                state.budget -= 1;
+                if state.budget == 0 {
+                    state.stats_valid = false;
+                }
+            }
+        }
+
+        if entry.is_reparse_point {
+            if depth < 8 {
+                state.has_reparse_point = true;
+                return;
+            }
+            continue;
+        }
+
+        if entry.is_dir {
+            let next_depth = depth + 1;
+            if next_depth >= 16 {
+                state.stats_valid = false;
+            }
+            if next_depth < 8 || (state.stats_valid && next_depth < 16) {
+                match fs.read_dir_meta(&entry.path) {
+                    Ok(sub_entries) => {
+                        walk_tree_entries(fs, sub_entries, role, next_depth, state);
+                        if state.has_reparse_point {
+                            return;
+                        }
+                    }
+                    Err(_) => {
+                        state.stats_valid = false;
+                    }
+                }
+            }
+        } else {
+            if depth < 8 {
+                inspect_entry(&entry.path, role, &mut state.risk);
+            }
+            if state.stats_valid {
+                state.total_bytes = state.total_bytes.saturating_add(entry.file_size);
+                state.file_count = state.file_count.saturating_add(1);
+            }
+        }
     }
 }
 

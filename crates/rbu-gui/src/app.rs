@@ -6,7 +6,8 @@ use rbu_core::ProviderFailure;
 
 use crate::persist::PersistService;
 use crate::state::restart::{self, RestartState, WizardResume};
-use crate::state::settings::{PersistedState, Tab, ThemeSetting};
+use crate::state::settings::{PersistedState, Tab, ThemeSetting, TreemapScale};
+use crate::state::tools::ToolsState;
 use crate::state::view_model::{format_size, AppListModel};
 use crate::state::wizard::WizardState;
 use crate::theme;
@@ -49,9 +50,17 @@ pub struct RbuApp {
     status: Option<StatusMessage>,
     startup: StartupUiState,
     wizard: WizardState,
+    tools: ToolsState,
+    apps_loaded: bool,
     note_editor: Option<NoteEditor>,
     search_id: egui::Id,
     focus_search: bool,
+    show_treemap: bool,
+    treemap_scale: TreemapScale,
+    treemap_hide_games: bool,
+    treemap: ui::treemap::TreemapCache,
+    /// One-shot request to scroll the table to this app id.
+    scroll_to_focused: Option<String>,
 }
 
 impl RbuApp {
@@ -62,15 +71,19 @@ impl RbuApp {
         let update_rx = update::spawn_check(cc.egui_ctx.clone());
         let app_icon = {
             let data =
-                eframe::icon_data::from_png_bytes(include_bytes!("../../../assets/rbu-256.png"))
-                    .expect("bundled app icon is a valid PNG");
+                eframe::icon_data::from_png_bytes(include_bytes!("../../../assets/rbu-64.png"))
+                    .expect("bundled UI icon is a valid PNG");
             cc.egui_ctx.load_texture(
                 "app-icon",
                 egui::ColorImage::from_rgba_unmultiplied(
                     [data.width as usize, data.height as usize],
                     &data.rgba,
                 ),
-                egui::TextureOptions::LINEAR,
+                egui::TextureOptions {
+                    wrap_mode: egui::TextureWrapMode::ClampToEdge,
+                    mipmap_mode: Some(egui::TextureFilter::Linear),
+                    ..egui::TextureOptions::LINEAR
+                },
             )
         };
         Self {
@@ -97,9 +110,16 @@ impl RbuApp {
             status: None,
             startup: StartupUiState::default(),
             wizard: WizardState::default(),
+            tools: ToolsState::default(),
+            apps_loaded: false,
             note_editor: None,
             search_id: egui::Id::new("rbu-app-search"),
             focus_search: false,
+            show_treemap: true,
+            treemap_scale: TreemapScale::default(),
+            treemap_hide_games: false,
+            treemap: ui::treemap::TreemapCache::default(),
+            scroll_to_focused: None,
         }
     }
 
@@ -121,6 +141,9 @@ impl RbuApp {
                     self.model.load_notes(state.notes);
                     self.theme = state.theme;
                     self.tab = state.last_tab;
+                    self.show_treemap = state.show_treemap;
+                    self.treemap_scale = state.treemap_scale;
+                    self.treemap_hide_games = state.treemap_hide_games;
                     self.persist = Some(PersistService::spawn(state_path));
                     self.warnings.extend(warnings);
                     self.elevated = elevated;
@@ -151,6 +174,7 @@ impl RbuApp {
                 }
                 GuiEvent::AppsLoaded(report) => {
                     let count = report.apps.len();
+                    self.apps_loaded = true;
                     self.provider_failures = report.failures;
                     self.model.set_apps(report.apps);
                     restart::apply_after_scan(
@@ -205,6 +229,18 @@ impl RbuApp {
                 }
                 GuiEvent::CleanupFailed(message) => {
                     self.wizard.on_cleanup_failure(message);
+                }
+                GuiEvent::ProgramFilesReady(report) => {
+                    self.tools.program_files.on_ready(report);
+                }
+                GuiEvent::ProgramFilesFailed(message) => {
+                    self.tools.program_files.on_failed(message);
+                }
+                GuiEvent::ProgramFilesDeleted { deletions, report } => {
+                    self.tools.program_files.on_deleted(deletions, report);
+                }
+                GuiEvent::RestorePointFinished(result) => {
+                    self.tools.restore.on_finished(result);
                 }
                 GuiEvent::OperationFailed(message) => {
                     self.set_error(message);
@@ -287,6 +323,7 @@ impl RbuApp {
                     egui::Sense::CLICK | egui::Sense::DRAG,
                 );
                 ui.horizontal(|ui| {
+                    let compact = compact_top_bar(ui.available_width());
                     ui.add(
                         egui::Image::new(&self.app_icon).fit_to_exact_size(egui::vec2(22.0, 22.0)),
                     );
@@ -295,15 +332,17 @@ impl RbuApp {
                         egui::Label::new(theme::semibold("RBU - Rust Bulk Uninstaller", 14.0))
                             .selectable(false),
                     );
-                    ui.add_space(6.0);
-                    ui.add(
-                        egui::Label::new(
-                            egui::RichText::new(format!("v{}", update::current_version()))
-                                .font(egui::FontId::monospace(11.5))
-                                .color(tokens.text_faint),
-                        )
-                        .selectable(false),
-                    );
+                    if !compact {
+                        ui.add_space(6.0);
+                        ui.add(
+                            egui::Label::new(
+                                egui::RichText::new(format!("v{}", update::current_version()))
+                                    .font(egui::FontId::monospace(11.5))
+                                    .color(tokens.text_faint),
+                            )
+                            .selectable(false),
+                        );
+                    }
                     ui.add_space(10.0);
                     let (rule, _) =
                         ui.allocate_exact_size(egui::vec2(1.0, 16.0), egui::Sense::hover());
@@ -329,6 +368,14 @@ impl RbuApp {
                     if startup.clicked() && !self.wizard.open {
                         self.change_tab(Tab::Startup);
                     }
+                    ui.add_space(6.0);
+                    ui::tools::menu(
+                        ui,
+                        &mut self.tools,
+                        &self.command_tx,
+                        self.wizard.open,
+                        self.apps_loaded && !self.scanning,
+                    );
 
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if let Some(action) = ui::chrome::window_controls(ui, maximized) {
@@ -344,7 +391,7 @@ impl RbuApp {
                         ui.add_space(2.0);
 
                         if let Some(update) = &self.update {
-                            ui.add_space(8.0);
+                            ui.add_space(if compact { 6.0 } else { 8.0 });
                             let pill = ui
                                 .scope(|ui| {
                                     let widgets = &mut ui.style_mut().visuals.widgets;
@@ -360,13 +407,14 @@ impl RbuApp {
                                     ] {
                                         state.bg_stroke = egui::Stroke::NONE;
                                     }
+                                    let label = if compact {
+                                        "Update".to_owned()
+                                    } else {
+                                        format!("Update v{}", update.latest)
+                                    };
                                     ui.add(
                                         egui::Button::new(
-                                            theme::semibold(
-                                                format!("Update v{}", update.latest),
-                                                11.5,
-                                            )
-                                            .color(tokens.accent_text),
+                                            theme::semibold(label, 11.5).color(tokens.accent_text),
                                         )
                                         .corner_radius(egui::CornerRadius::same(9))
                                         .min_size(egui::vec2(0.0, 22.0)),
@@ -387,7 +435,13 @@ impl RbuApp {
                         let can_uninstall =
                             !self.wizard.open && self.tab == Tab::Applications && count > 0;
                         let label = if count > 0 {
-                            format!("Uninstall selected ({count})")
+                            if compact {
+                                format!("Uninstall ({count})")
+                            } else {
+                                format!("Uninstall selected ({count})")
+                            }
+                        } else if compact {
+                            "Uninstall".to_owned()
                         } else {
                             "Uninstall selected".to_owned()
                         };
@@ -423,7 +477,7 @@ impl RbuApp {
                             let _ = self.command_tx.send(GuiCommand::Rescan);
                         }
 
-                        ui.add_space(8.0);
+                        ui.add_space(if compact { 6.0 } else { 8.0 });
                         let before_theme = self.theme;
                         let theme_text = match self.theme {
                             ThemeSetting::System => "System",
@@ -477,19 +531,52 @@ impl RbuApp {
                             self.settings_dirty = true;
                         }
 
-                        ui.add_space(8.0);
+                        ui.add_space(if compact { 6.0 } else { 8.0 });
                         if self.elevated {
-                            ui::badge(
-                                ui,
-                                "Administrator",
-                                ui::Tone::Success,
-                                "Running with administrator rights",
+                            let font = egui::FontId::new(11.5, theme::semibold_family());
+                            let galley = ui.painter().layout_no_wrap(
+                                "Administrator".to_owned(),
+                                font.clone(),
+                                tokens.success,
                             );
+                            let dot = 6.0;
+                            let width = 9.0 + dot + 6.0 + galley.size().x + 9.0;
+                            let (rect, response) = ui
+                                .allocate_exact_size(egui::vec2(width, 22.0), egui::Sense::hover());
+                            let radius = egui::CornerRadius::same(11);
+                            ui.painter().rect_filled(rect, radius, tokens.success_soft);
+                            ui.painter().rect_stroke(
+                                rect,
+                                radius,
+                                egui::Stroke::new(1.0, tokens.success),
+                                egui::StrokeKind::Inside,
+                            );
+                            let center_y = rect.center().y;
+                            ui.painter().circle_filled(
+                                egui::pos2(rect.left() + 9.0 + dot / 2.0, center_y),
+                                dot / 2.0,
+                                tokens.success,
+                            );
+                            ui.painter().text(
+                                egui::pos2(rect.left() + 9.0 + dot + 6.0, center_y),
+                                egui::Align2::LEFT_CENTER,
+                                "Administrator",
+                                font,
+                                tokens.success,
+                            );
+                            response.on_hover_text("Running with administrator rights");
                         } else {
                             let can_elevate = !self.wizard.open && !self.scanning;
                             let elevate = ui
                                 .add_enabled_ui(can_elevate, |ui| {
-                                    ui::ghost_button(ui, "Restart as admin")
+                                    ui::ghost_button(
+                                        ui,
+                                        if compact {
+                                            "Elevate"
+                                        } else {
+                                            "Restart as admin"
+                                        },
+                                    )
                                 })
                                 .inner;
                             if elevate
@@ -684,57 +771,16 @@ impl RbuApp {
                 }
 
                 let mut actions = Vec::new();
-                if self.model.focused_app().is_some() {
-                    let inspector_width = 280.0;
-                    let height = ui.available_height();
-                    ui.horizontal_top(|ui| {
-                        let table_width = (ui.available_width() - inspector_width - 8.0).max(320.0);
-                        ui.allocate_ui_with_layout(
-                            egui::vec2(table_width, height),
-                            egui::Layout::top_down(egui::Align::Min),
-                            |ui| {
-                                ui::table::show(
-                                    ui,
-                                    &self.model,
-                                    &mut self.icons,
-                                    &self.icon_service.requests,
-                                    &mut actions,
-                                );
-                            },
-                        );
-                        ui.add_space(8.0);
-                        let frame = egui::Frame::new()
-                            .fill(tokens.surface)
-                            .inner_margin(egui::Margin::same(12));
-                        let panel = frame.show(ui, |ui| {
-                            ui.set_width(inspector_width - 24.0);
-                            if let Some(app) = self.model.focused_app() {
-                                ui::inspector::show(
-                                    ui,
-                                    app,
-                                    &self.model,
-                                    &mut self.icons,
-                                    &self.icon_service.requests,
-                                    &mut actions,
-                                );
-                            }
-                        });
-                        ui.painter().vline(
-                            panel.response.rect.left(),
-                            panel.response.rect.y_range(),
-                            egui::Stroke::new(1.0, tokens.border),
-                        );
-                    });
-                } else {
-                    ui::table::show(
-                        ui,
-                        &self.model,
-                        &mut self.icons,
-                        &self.icon_service.requests,
-                        &mut actions,
-                    );
-                }
+                ui::table::show(
+                    ui,
+                    &self.model,
+                    &mut self.icons,
+                    &self.icon_service.requests,
+                    self.scroll_to_focused.as_deref(),
+                    &mut actions,
+                );
                 let ctx = ui.ctx().clone();
+                self.scroll_to_focused = None;
                 self.apply_actions(&ctx, actions);
             }
             Tab::Startup => {
@@ -895,6 +941,9 @@ impl RbuApp {
             sort: self.model.sort.clone(),
             notes: self.model.notes.clone(),
             last_tab: self.tab,
+            show_treemap: self.show_treemap,
+            treemap_scale: self.treemap_scale,
+            treemap_hide_games: self.treemap_hide_games,
         }
     }
 
@@ -918,6 +967,86 @@ impl RbuApp {
             }
         }
     }
+    fn footprint(&mut self, root: &mut egui::Ui) {
+        let tokens = *theme::tokens(root);
+        let frame = egui::Frame::new()
+            .fill(tokens.surface)
+            .inner_margin(egui::Margin {
+                left: 12,
+                right: 12,
+                top: 6,
+                bottom: 8,
+            });
+        let mut output = ui::treemap::TreemapOutput::default();
+        egui::Panel::bottom("disk-footprint")
+            .frame(frame)
+            .resizable(false)
+            .show(root, |ui| {
+                output = ui::treemap::show(
+                    ui,
+                    &self.model,
+                    &mut self.treemap,
+                    self.show_treemap,
+                    self.treemap_scale,
+                    self.treemap_hide_games,
+                );
+            });
+        if output.toggled {
+            self.show_treemap = !self.show_treemap;
+            self.settings_dirty = true;
+        }
+        if let Some(scale) = output.set_scale {
+            if self.treemap_scale != scale {
+                self.treemap_scale = scale;
+                self.settings_dirty = true;
+            }
+        }
+        if output.toggle_games {
+            self.treemap_hide_games = !self.treemap_hide_games;
+            self.settings_dirty = true;
+        }
+        match output.action {
+            Some(ui::treemap::TreemapAction::Focus(id)) => {
+                self.model.focus(&id);
+                self.scroll_to_focused = Some(id);
+            }
+            Some(ui::treemap::TreemapAction::Toggle(id)) => self.model.toggle_selection(&id),
+            None => {}
+        }
+    }
+    fn inspector_panel(&mut self, root: &mut egui::Ui) {
+        let ctx = root.ctx().clone();
+        let Some(app) = self.model.focused_app() else {
+            return;
+        };
+        let range = ui::inspector::width_range(ctx.content_rect().width());
+        let min = *range.start();
+        let max = *range.end();
+        let default = ui::inspector::DEFAULT_WIDTH.clamp(min, max);
+        let dark = ctx.style_of(ctx.theme()).visuals.dark_mode;
+        let tokens = theme::tokens_for(dark);
+        let frame = egui::Frame::new()
+            .fill(tokens.surface)
+            .inner_margin(egui::Margin::same(12));
+        let mut actions = Vec::new();
+        egui::Panel::right("inspector-panel")
+            .resizable(true)
+            .min_size(min)
+            .max_size(max)
+            .default_size(default)
+            .frame(frame)
+            .show(root, |ui| {
+                ui::inspector::show(
+                    ui,
+                    app,
+                    &self.model,
+                    &mut self.icons,
+                    &self.icon_service.requests,
+                    &mut actions,
+                );
+            });
+        self.apply_actions(&ctx, actions);
+    }
 }
 
 impl eframe::App for RbuApp {
@@ -938,6 +1067,19 @@ impl eframe::App for RbuApp {
         ui::chrome::resize_edges(&ctx);
         self.top_bar(ui);
         self.bottom_bar(ui);
+        let has_sized = self.tab == Tab::Applications
+            && self
+                .model
+                .filtered_indices
+                .iter()
+                .any(|index| self.model.apps[*index].estimated_size_bytes.unwrap_or(0) > 0);
+        if has_sized && !self.wizard.open {
+            self.footprint(ui);
+        }
+        if self.tab == Tab::Applications && !self.wizard.open && self.model.focused_app().is_some()
+        {
+            self.inspector_panel(ui);
+        }
         let tokens = theme::tokens_for(ctx.style_of(ctx.theme()).visuals.dark_mode);
         egui::CentralPanel::default()
             .frame(
@@ -955,6 +1097,21 @@ impl eframe::App for RbuApp {
             }
         }
 
+        let tool_restart = if self.wizard.open {
+            false
+        } else {
+            ui::tools::show(
+                &ctx,
+                &mut self.tools,
+                &self.command_tx,
+                self.elevated,
+                self.apps_loaded && !self.scanning,
+            )
+        };
+        if tool_restart {
+            self.restart_elevated();
+        }
+
         if let Some((app_id, note)) = ui::notes::show(&ctx, &mut self.note_editor) {
             self.model.set_note(&app_id, note);
             self.settings_dirty = true;
@@ -970,5 +1127,21 @@ impl eframe::App for RbuApp {
         if self.scanning || self.wizard.open || self.startup.loading || self.startup.busy {
             ctx.request_repaint_after(Duration::from_millis(100));
         }
+    }
+}
+
+fn compact_top_bar(width: f32) -> bool {
+    width < 1040.0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn top_bar_goes_compact_below_1040() {
+        assert!(compact_top_bar(960.0));
+        assert!(compact_top_bar(1039.9));
+        assert!(!compact_top_bar(1040.0));
     }
 }

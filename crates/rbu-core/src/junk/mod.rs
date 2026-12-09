@@ -229,39 +229,47 @@ fn merge(candidates: &mut BTreeMap<String, JunkCandidate>, candidate: JunkCandid
 }
 
 fn directory_size(fs: &dyn FileSystem, path: &Path) -> Option<u64> {
-    if !fs.is_dir(path) {
-        return fs.file_size(path);
-    }
-    let mut total = 0_u64;
-    let mut budget = 20_000_usize;
-    walk_size(fs, path, 0, &mut total, &mut budget)
+    directory_stats(fs, path).map(|(bytes, _)| bytes)
 }
 
-fn walk_size(
+pub(crate) fn directory_stats(fs: &dyn FileSystem, path: &Path) -> Option<(u64, u64)> {
+    if !fs.is_dir(path) {
+        return fs.file_size(path).map(|size| (size, 1));
+    }
+    let mut total = 0_u64;
+    let mut files = 0_u64;
+    let mut budget = 20_000_usize;
+    walk_stats(fs, path, 0, &mut total, &mut files, &mut budget)?;
+    Some((total, files))
+}
+
+fn walk_stats(
     fs: &dyn FileSystem,
     path: &Path,
     depth: usize,
     total: &mut u64,
+    files: &mut u64,
     budget: &mut usize,
-) -> Option<u64> {
+) -> Option<()> {
     if depth >= 16 || *budget == 0 {
         return None;
     }
-    for entry in fs.read_dir(path).ok()? {
+    for entry in fs.read_dir_meta(path).ok()? {
         *budget -= 1;
         if *budget == 0 {
             return None;
         }
-        if fs.is_reparse_point(&entry.path) {
+        if entry.is_reparse_point {
             continue;
         }
         if entry.is_dir {
-            walk_size(fs, &entry.path, depth + 1, total, budget)?;
-        } else if let Some(size) = fs.file_size(&entry.path) {
-            *total = total.saturating_add(size);
+            walk_stats(fs, &entry.path, depth + 1, total, files, budget)?;
+        } else {
+            *total = total.saturating_add(entry.file_size);
+            *files = files.saturating_add(1);
         }
     }
-    Some(*total)
+    Some(())
 }
 
 fn display_for(path: &Path) -> String {

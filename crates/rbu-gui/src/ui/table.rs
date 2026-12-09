@@ -26,11 +26,114 @@ pub enum RowAction {
     CopyCommand(String),
 }
 
+const CHECKBOX_WIDTH: f32 = 26.0;
+const ICON_WIDTH: f32 = 30.0;
+const NAME_MIN: f32 = 150.0;
+const PUBLISHER_MIN: f32 = 90.0;
+const VERSION_MIN: f32 = 96.0;
+const SIZE_MIN: f32 = 68.0;
+const INSTALL_DATE_MIN: f32 = 80.0;
+const SOURCE_MIN: f32 = 62.0;
+const CERTIFICATE_MIN: f32 = 84.0;
+const QUIET_MIN: f32 = 64.0;
+/// Matches `ui.spacing().item_spacing.x` from `theme::apply`.
+const COLUMN_GAP: f32 = 8.0;
+
+/// Optional columns for one table width. Narrowing a width only ever clears
+/// flags, so the sets stay strictly nested.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct TableColumns {
+    publisher: bool,
+    version: bool,
+    install_date: bool,
+    source: bool,
+    certificate: bool,
+    quiet: bool,
+}
+
+impl TableColumns {
+    fn all() -> Self {
+        Self {
+            publisher: true,
+            version: true,
+            install_date: true,
+            source: true,
+            certificate: true,
+            quiet: true,
+        }
+    }
+
+    fn min_width(self) -> f32 {
+        let mut sum = CHECKBOX_WIDTH + ICON_WIDTH + NAME_MIN + SIZE_MIN;
+        let mut count = 4;
+        for (visible, width) in [
+            (self.publisher, PUBLISHER_MIN),
+            (self.version, VERSION_MIN),
+            (self.install_date, INSTALL_DATE_MIN),
+            (self.source, SOURCE_MIN),
+            (self.certificate, CERTIFICATE_MIN),
+            (self.quiet, QUIET_MIN),
+        ] {
+            if visible {
+                sum += width;
+                count += 1;
+            }
+        }
+        sum + COLUMN_GAP * (count - 1) as f32
+    }
+
+    #[cfg(test)]
+    fn contains(self, other: Self) -> bool {
+        self.mask() & other.mask() == other.mask()
+    }
+
+    fn mask(self) -> u32 {
+        1 | 1 << 1
+            | u32::from(self.publisher) << 2
+            | u32::from(self.version) << 3
+            | u32::from(self.install_date) << 4
+            | u32::from(self.source) << 5
+            | u32::from(self.certificate) << 6
+            | u32::from(self.quiet) << 7
+    }
+}
+
+/// Drop order is fixed: Publisher, Certificate, Source, Quiet, Install date,
+/// Version. Name and Size never drop. Widths include inter-column gaps.
+fn visible_columns(table_width: f32) -> TableColumns {
+    let mut columns = TableColumns::all();
+    if table_width >= columns.min_width() {
+        return columns;
+    }
+    for next in [
+        |c: &mut TableColumns| c.publisher = false,
+        |c: &mut TableColumns| c.certificate = false,
+        |c: &mut TableColumns| c.source = false,
+        |c: &mut TableColumns| c.quiet = false,
+        |c: &mut TableColumns| c.install_date = false,
+        |c: &mut TableColumns| c.version = false,
+    ] {
+        next(&mut columns);
+        if table_width >= columns.min_width() {
+            break;
+        }
+    }
+    columns
+}
+
+/// Publisher grows toward its DESIGN width only once every column fits at its
+/// minimum; Name (the remainder) keeps the rest.
+fn publisher_width(table_width: f32) -> f32 {
+    let min_all = TableColumns::all().min_width();
+    (PUBLISHER_MIN + (table_width - min_all).clamp(0.0, 30.0)).min(120.0)
+}
+
 pub fn show(
     ui: &mut Ui,
     model: &AppListModel,
     icons: &mut IconCache,
     icon_requests: &Sender<IconRequest>,
+    scroll_to: Option<&str>,
     actions: &mut Vec<RowAction>,
 ) {
     // The table paints a divider at every column by default; row hairlines carry
@@ -41,7 +144,7 @@ pub fn show(
         ui.visuals_mut().selection.stroke = egui::Stroke::new(1.0, tokens.text);
         let table_rect = ui.max_rect();
         let available = ui.available_width();
-        let compact = available < 900.0;
+        let columns = visible_columns(available);
         let width_id = egui::Id::new("apps-table-width");
         let last: Option<f32> = ui.data(|data| data.get_temp(width_id));
         let resized = last.is_some_and(|last| (last - available).abs() > 1.0);
@@ -49,31 +152,63 @@ pub fn show(
 
         let mut header_bottom = None;
         let mut builder = TableBuilder::new(ui)
-            .id_salt("apps-table")
+            .id_salt(("apps-table", columns.mask()))
             .striped(false)
             .resizable(true)
+            .auto_shrink([false, false])
             .sense(Sense::click())
             .cell_layout(Layout::left_to_right(Align::Center))
-            .column(Column::exact(26.0))
-            .column(Column::exact(30.0))
-            .column(Column::remainder().at_least(150.0).clip(true));
-        if !compact {
-            builder = builder.column(Column::initial(120.0).at_least(90.0).clip(true));
+            .column(Column::exact(CHECKBOX_WIDTH))
+            .column(Column::exact(ICON_WIDTH))
+            .column(Column::remainder().at_least(NAME_MIN).clip(true));
+        if columns.publisher {
+            builder = builder.column(
+                Column::initial(publisher_width(available))
+                    .at_least(PUBLISHER_MIN)
+                    .clip(true),
+            );
         }
         builder = builder
-            .column(Column::initial(112.0).at_least(96.0).clip(true))
-            .column(Column::initial(82.0).at_least(68.0).clip(true))
-            .column(Column::initial(88.0).at_least(80.0).clip(true));
-        if !compact {
-            builder = builder
-                .column(Column::initial(68.0).at_least(62.0).clip(true))
-                .column(Column::initial(90.0).at_least(84.0).clip(true))
-                .column(Column::initial(72.0).at_least(64.0).clip(true));
+            .column(
+                Column::initial(VERSION_MIN)
+                    .at_least(VERSION_MIN)
+                    .clip(true),
+            )
+            .column(Column::initial(SIZE_MIN).at_least(SIZE_MIN).clip(true));
+        if columns.install_date {
+            builder = builder.column(
+                Column::initial(INSTALL_DATE_MIN)
+                    .at_least(INSTALL_DATE_MIN)
+                    .clip(true),
+            );
+        }
+        if columns.source {
+            builder = builder.column(Column::initial(SOURCE_MIN).at_least(SOURCE_MIN).clip(true));
+        }
+        if columns.certificate {
+            builder = builder.column(
+                Column::initial(CERTIFICATE_MIN)
+                    .at_least(CERTIFICATE_MIN)
+                    .clip(true),
+            );
+        }
+        if columns.quiet {
+            builder = builder.column(Column::initial(QUIET_MIN).at_least(QUIET_MIN).clip(true));
         }
         let table = builder;
         if resized {
             table.reset();
         }
+        let scroll_row = scroll_to.and_then(|id| {
+            model
+                .filtered_indices
+                .iter()
+                .position(|index| model.apps[*index].id == id)
+        });
+        let table = match scroll_row {
+            Some(row) => table.scroll_to_row(row, Some(Align::Center)),
+            None => table,
+        };
 
         let sorted = model.sort.key;
         let ascending = model.sort.ascending;
@@ -90,7 +225,7 @@ pub fn show(
                     false,
                     actions,
                 );
-                if !compact {
+                if columns.publisher {
                     sortable_header(
                         &mut header,
                         "Publisher",
@@ -128,7 +263,7 @@ pub fn show(
                     false,
                     actions,
                 );
-                if !compact {
+                if columns.source {
                     sortable_header(
                         &mut header,
                         "Source",
@@ -138,6 +273,8 @@ pub fn show(
                         false,
                         actions,
                     );
+                }
+                if columns.certificate {
                     sortable_header(
                         &mut header,
                         "Certificate",
@@ -147,6 +284,8 @@ pub fn show(
                         false,
                         actions,
                     );
+                }
+                if columns.quiet {
                     sortable_header(
                         &mut header,
                         "Quiet",
@@ -213,7 +352,7 @@ pub fn show(
                     row.col(|ui| {
                         name_cell(ui, app, model);
                     });
-                    if !compact {
+                    if columns.publisher {
                         row.col(|ui| {
                             let publisher = app.publisher.as_deref().unwrap_or("—");
                             ui.add(
@@ -243,10 +382,12 @@ pub fn show(
                             .on_hover_text("Estimated installed size");
                         });
                     });
-                    row.col(|ui| {
-                        ui.label(mono(ui, &format_date(app.install_date), theme::muted(ui)));
-                    });
-                    if !compact {
+                    if columns.install_date {
+                        row.col(|ui| {
+                            ui.label(mono(ui, &format_date(app.install_date), theme::muted(ui)));
+                        });
+                    }
+                    if columns.source {
                         row.col(|ui| {
                             ui.label(
                                 RichText::new(source_label(app.source))
@@ -254,9 +395,13 @@ pub fn show(
                                     .color(theme::muted(ui)),
                             );
                         });
+                    }
+                    if columns.certificate {
                         row.col(|ui| {
                             certificate_cell(ui, app.certificate_status);
                         });
+                    }
+                    if columns.quiet {
                         row.col(|ui| {
                             quiet_cell(ui, app.quiet_support);
                         });
@@ -462,4 +607,55 @@ fn name_cell(ui: &mut Ui, app: &AppEntry, model: &AppListModel) {
         tooltip.push_str(note);
     }
     response.on_hover_text(tooltip);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn visible_columns_is_strictly_nested() {
+        let mut previous = visible_columns(400.0);
+        for width in 401..=1600 {
+            let current = visible_columns(width as f32);
+            assert!(
+                current.contains(previous),
+                "width {width} lost a column that was visible at {}",
+                width - 1
+            );
+            previous = current;
+        }
+        assert_eq!(visible_columns(1600.0), TableColumns::all());
+    }
+
+    #[test]
+    fn minimum_widths_never_exceed_the_table() {
+        for width in 400..=1600 {
+            let columns = visible_columns(width as f32);
+            assert!(
+                columns.min_width() <= width as f32 + 0.01,
+                "width {width}: set needs {:.1}",
+                columns.min_width()
+            );
+        }
+    }
+
+    #[test]
+    fn version_size_and_date_survive_inspector_widths() {
+        for width in [800.0, 850.0, 900.0, 950.0] {
+            let columns = visible_columns(width);
+            assert!(columns.version, "Version hidden at {width}");
+            assert!(columns.install_date, "Install date hidden at {width}");
+            assert!(width >= columns.min_width());
+        }
+        assert!(visible_columns(950.0).publisher);
+    }
+
+    #[test]
+    fn publisher_grows_only_after_minimums_fit() {
+        let all_min = TableColumns::all().min_width();
+        assert_eq!(publisher_width(all_min), PUBLISHER_MIN);
+        assert!(publisher_width(1200.0) > PUBLISHER_MIN);
+        assert!(publisher_width(4000.0) <= 120.0);
+    }
 }

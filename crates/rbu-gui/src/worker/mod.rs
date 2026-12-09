@@ -1,6 +1,7 @@
 pub mod icons;
 pub mod runtime;
 
+use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread;
 use std::time::Duration;
@@ -8,8 +9,9 @@ use std::time::Duration;
 use egui::Context;
 use rbu_core::{
     AppEntry, CleanupOptions, CleanupReport, ConfidenceLevel, DeleteMode, DiscoveryReport,
-    ElevationError, JunkCandidate, JunkFailure, QueueControl, QueueEvent, QueueEvents,
-    QueueSummary, StartupError, StartupListing, UninstallQueue,
+    ElevationError, JunkCandidate, JunkFailure, ProgramFilesReport, ProgramFilesScanner,
+    QueueControl, QueueEvent, QueueEvents, QueueSummary, RemoveOutcome, SafetyEngine, StartupError,
+    StartupListing, UninstallQueue,
 };
 
 use crate::state::restart::{self, RestartState};
@@ -42,6 +44,17 @@ pub enum GuiCommand {
     OpenRegedit {
         app_id: String,
     },
+    ScanProgramFilesCleanup,
+    DeleteProgramFilesFolders {
+        paths: Vec<PathBuf>,
+    },
+    StartDiskCleanup,
+    CreateRestorePoint {
+        description: String,
+    },
+    OpenFolder {
+        path: PathBuf,
+    },
     RestartElevated {
         state: RestartState,
     },
@@ -70,8 +83,21 @@ pub enum GuiEvent {
     CleanupStarted,
     CleanupFinished(CleanupReport),
     CleanupFailed(String),
+    ProgramFilesReady(ProgramFilesReport),
+    ProgramFilesFailed(String),
+    ProgramFilesDeleted {
+        deletions: Vec<FolderDeletion>,
+        report: ProgramFilesReport,
+    },
+    RestorePointFinished(Result<(), String>),
     OperationFailed(String),
     ElevationStarted,
+}
+
+pub struct FolderDeletion {
+    pub path: PathBuf,
+    pub outcome: Option<RemoveOutcome>,
+    pub error: Option<String>,
 }
 
 struct ActiveQueue {
@@ -114,6 +140,7 @@ fn run_worker(ctx: Context, commands: Receiver<GuiCommand>, events: Sender<GuiEv
 
     let mut last_apps: Vec<AppEntry> = Vec::new();
     let mut cleanup_context: Option<CleanupContext> = None;
+    let discovery_loaded = true;
     scan(
         &runtime,
         &ctx,
@@ -121,6 +148,7 @@ fn run_worker(ctx: Context, commands: Receiver<GuiCommand>, events: Sender<GuiEv
         &mut last_apps,
         &mut cleanup_context,
     );
+    let _ = discovery_loaded;
 
     let mut active: Option<ActiveQueue> = None;
     loop {
@@ -202,6 +230,85 @@ fn run_worker(ctx: Context, commands: Receiver<GuiCommand>, events: Sender<GuiEv
             Err(_) => return,
         };
         match command {
+            GuiCommand::ScanProgramFilesCleanup => {
+                if !discovery_loaded {
+                    emit(
+                        &ctx,
+                        &events,
+                        GuiEvent::ProgramFilesFailed(
+                            "Wait for the application scan to finish before cleaning Program Files"
+                                .into(),
+                        ),
+                    );
+                    continue;
+                }
+                let report =
+                    ProgramFilesScanner::new(runtime.fs.clone(), &runtime.paths).scan(&last_apps);
+                emit(&ctx, &events, GuiEvent::ProgramFilesReady(report));
+            }
+            GuiCommand::DeleteProgramFilesFolders { paths } => {
+                if !discovery_loaded {
+                    emit(
+                        &ctx,
+                        &events,
+                        GuiEvent::ProgramFilesFailed(
+                            "Wait for the application scan to finish before deleting folders"
+                                .into(),
+                        ),
+                    );
+                    continue;
+                }
+                let deletions = delete_program_files(&runtime, &last_apps, &paths);
+                let report =
+                    ProgramFilesScanner::new(runtime.fs.clone(), &runtime.paths).scan(&last_apps);
+                emit(
+                    &ctx,
+                    &events,
+                    GuiEvent::ProgramFilesDeleted { deletions, report },
+                );
+            }
+            GuiCommand::StartDiskCleanup => {
+                if let Err(error) = rbu_win32::launch_disk_cleanup() {
+                    emit(
+                        &ctx,
+                        &events,
+                        GuiEvent::OperationFailed(format!("Could not start Disk Cleanup: {error}")),
+                    );
+                }
+            }
+            GuiCommand::CreateRestorePoint { description } => {
+                let result = runtime
+                    .restore_points
+                    .create(&description)
+                    .map_err(|error| crate::state::tools::restore_point_error(error.code));
+                emit(&ctx, &events, GuiEvent::RestorePointFinished(result));
+            }
+            GuiCommand::OpenFolder { path } => {
+                if !path.is_dir() {
+                    emit(
+                        &ctx,
+                        &events,
+                        GuiEvent::OperationFailed(format!(
+                            "{} is no longer available",
+                            path.display()
+                        )),
+                    );
+                    continue;
+                }
+                if let Err(error) = std::process::Command::new("explorer.exe")
+                    .arg(&path)
+                    .spawn()
+                {
+                    emit(
+                        &ctx,
+                        &events,
+                        GuiEvent::OperationFailed(format!(
+                            "Could not open {}: {error}",
+                            path.display()
+                        )),
+                    );
+                }
+            }
             GuiCommand::Rescan => {
                 scan(
                     &runtime,
@@ -394,6 +501,52 @@ fn run_worker(ctx: Context, commands: Receiver<GuiCommand>, events: Sender<GuiEv
             GuiCommand::Shutdown => return,
         }
     }
+}
+
+fn delete_program_files(
+    runtime: &GuiRuntime,
+    remaining: &[AppEntry],
+    paths: &[PathBuf],
+) -> Vec<FolderDeletion> {
+    let engine = SafetyEngine::new(runtime.fs.as_ref(), &runtime.paths, remaining);
+    let roots: Vec<&std::path::Path> = [
+        runtime.paths.program_files.as_deref(),
+        runtime.paths.program_files_x86.as_deref(),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+
+    paths
+        .iter()
+        .map(|path| {
+            let failure = |message: String| FolderDeletion {
+                path: path.clone(),
+                outcome: None,
+                error: Some(message),
+            };
+            if !path.is_dir() {
+                return failure("folder no longer exists".into());
+            }
+            if !roots.iter().any(|root| path.parent() == Some(*root)) {
+                return failure("folder is not a direct child of Program Files".into());
+            }
+            if runtime.fs.is_reparse_point(path) {
+                return failure("folder is a reparse point".into());
+            }
+            if engine.assess_unclaimed(path).hard_blocked {
+                return failure("folder failed the safety review".into());
+            }
+            match runtime.remover.remove(path, DeleteMode::RecycleBin) {
+                Ok(outcome) => FolderDeletion {
+                    path: path.clone(),
+                    outcome: Some(outcome),
+                    error: None,
+                },
+                Err(error) => failure(error.message),
+            }
+        })
+        .collect()
 }
 
 fn scan(

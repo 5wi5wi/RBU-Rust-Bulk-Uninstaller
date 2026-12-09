@@ -3,7 +3,6 @@
 use std::path::{Path, PathBuf};
 
 use crate::paths::SystemPaths;
-use crate::ports::FileSystem;
 use crate::safety::PathRole;
 use crate::util::{normalize_path_key, path_is_within};
 
@@ -29,9 +28,32 @@ const USER_DATA_FOLDERS: &[&str] = &[
     "music",
 ];
 
+const PROTECTED_PROGRAM_CHILDREN: &[&str] = &[
+    "common files",
+    "internet explorer",
+    "microsoft",
+    "microsoft office",
+    "microsoft shared",
+    "modifiablewindowsapps",
+    "msbuild",
+    "reference assemblies",
+    "uninstall information",
+    "windows defender",
+    "windows mail",
+    "windows media player",
+    "windows multimedia platform",
+    "windows nt",
+    "windows photo viewer",
+    "windows portable devices",
+    "windows powershell",
+    "windows security",
+    "windowsapps",
+];
+
 /// Pre-normalized deny list. Built once per `SafetyEngine`.
 pub struct PathProtection {
     critical: Vec<(PathBuf, String)>,
+    program_roots: Vec<String>,
     windows: Option<String>,
     common_files: Vec<String>,
     user_data: Vec<(&'static str, String)>,
@@ -94,6 +116,16 @@ impl PathProtection {
             .windows_dir
             .as_ref()
             .map(|path| normalize_path_key(path));
+        let mut program_roots: Vec<String> = [
+            paths.program_files.as_ref(),
+            paths.program_files_x86.as_ref(),
+        ]
+        .into_iter()
+        .flatten()
+        .map(|path| normalize_path_key(path))
+        .collect();
+        program_roots.sort();
+        program_roots.dedup();
         let common_files = [
             paths.common_program_files.as_ref(),
             paths.common_program_files_x86.as_ref(),
@@ -130,6 +162,7 @@ impl PathProtection {
 
         Self {
             critical,
+            program_roots,
             windows,
             common_files,
             user_data,
@@ -154,6 +187,14 @@ impl PathProtection {
                     "candidate is a protected Windows or user root: {}",
                     root.display()
                 ));
+            }
+        }
+
+        if let Some((parent, child)) = key.rsplit_once('\\') {
+            if self.program_roots.iter().any(|root| root == parent)
+                && PROTECTED_PROGRAM_CHILDREN.contains(&child)
+            {
+                return Some("candidate is a protected Program Files system folder".into());
             }
         }
 
@@ -223,38 +264,6 @@ fn is_drive_root(key: &str) -> bool {
             && bytes[1] == b':'
             && bytes[2] == b'\\')
         || key == "\\"
-}
-
-/// Walk a candidate tree without following reparse points.
-pub fn contains_reparse_point(fs: &dyn FileSystem, path: &Path) -> bool {
-    if fs.is_reparse_point(path) {
-        return true;
-    }
-    if !fs.is_dir(path) {
-        return false;
-    }
-    walk_for_reparse(fs, path, 0)
-}
-
-fn walk_for_reparse(fs: &dyn FileSystem, path: &Path, depth: usize) -> bool {
-    if depth >= 8 {
-        return false;
-    }
-    let Ok(entries) = fs.read_dir(path) else {
-        return false;
-    };
-    if entries.len() > 10_000 {
-        return true;
-    }
-    for entry in entries {
-        if fs.is_reparse_point(&entry.path) {
-            return true;
-        }
-        if entry.is_dir && walk_for_reparse(fs, &entry.path, depth + 1) {
-            return true;
-        }
-    }
-    false
 }
 
 #[cfg(test)]

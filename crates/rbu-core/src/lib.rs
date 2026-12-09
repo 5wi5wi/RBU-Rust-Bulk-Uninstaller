@@ -14,6 +14,7 @@ pub mod junk;
 pub mod model;
 pub mod paths;
 pub mod ports;
+pub mod program_files;
 pub mod providers;
 pub mod runner;
 pub mod safety;
@@ -38,12 +39,15 @@ pub use model::{
 };
 pub use paths::SystemPaths;
 pub use ports::{
-    AppProvider, AppxPackageInfo, AppxPackageSource, DeleteMode, DirEntryInfo, ElevationError,
-    ElevationService, FileRemover, FileSystem, FileWriter, KnownFolder, KnownFolderError,
-    KnownFolders, MsiProduct, MsiProductSource, RealFileSystem, RealFileWriter, RegistryData,
-    RegistryError, RegistryHive, RegistryKey, RegistryReader, RegistryValue, RegistryValueKind,
-    RegistryView, RegistryWriter, RemoveError, RemoveOutcome, RestorePointError,
+    AppProvider, AppxPackageInfo, AppxPackageSource, DeleteMode, DirEntryInfo, DirEntryMeta,
+    ElevationError, ElevationService, FileRemover, FileSystem, FileWriter, KnownFolder,
+    KnownFolderError, KnownFolders, MsiProduct, MsiProductSource, RealFileSystem, RealFileWriter,
+    RegistryData, RegistryError, RegistryHive, RegistryKey, RegistryReader, RegistryValue,
+    RegistryValueKind, RegistryView, RegistryWriter, RemoveError, RemoveOutcome, RestorePointError,
     RestorePointService, ShortcutError, ShortcutResolver, SignatureVerifier,
+};
+pub use program_files::{
+    ProgramFilesCandidate, ProgramFilesFailure, ProgramFilesReport, ProgramFilesScanner,
 };
 pub use runner::{
     AppxRemover, LockingProcess, ProcessControl, ProcessLauncher, ProcessOutcome, QueueControl,

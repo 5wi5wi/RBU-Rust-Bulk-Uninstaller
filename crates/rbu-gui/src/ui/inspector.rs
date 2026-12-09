@@ -1,6 +1,7 @@
+use std::ops::RangeInclusive;
 use std::sync::mpsc::Sender;
 
-use egui::{FontId, RichText, Ui};
+use egui::{FontId, Layout, RichText, Ui};
 use rbu_core::{AppEntry, RegistryHive, RegistryView};
 
 use crate::state::sort::source_label;
@@ -16,6 +17,19 @@ use crate::ui::{
 };
 use crate::worker::icons::{IconCache, IconRequest};
 
+pub const MIN_WIDTH: f32 = 300.0;
+pub const DEFAULT_WIDTH: f32 = 320.0;
+pub const MAX_WIDTH: f32 = 420.0;
+const TABLE_FLOOR: f32 = 480.0;
+const PAGE_GUTTER: f32 = 24.0;
+
+/// Panel range for the current viewport; clamps the cap so the table keeps a
+/// usable width on a 960px window.
+pub fn width_range(viewport_width: f32) -> RangeInclusive<f32> {
+    let max = (viewport_width - TABLE_FLOOR - PAGE_GUTTER).clamp(MIN_WIDTH, MAX_WIDTH);
+    MIN_WIDTH..=max
+}
+
 pub fn show(
     ui: &mut Ui,
     app: &AppEntry,
@@ -24,14 +38,12 @@ pub fn show(
     requests: &Sender<IconRequest>,
     actions: &mut Vec<RowAction>,
 ) {
-    ui.vertical(|ui| {
-        egui::ScrollArea::vertical()
-            .auto_shrink([false, false])
-            .show(ui, |ui| {
-                ui.set_min_width(ui.available_width());
-                body(ui, app, model, icons, requests, actions);
-            });
-    });
+    egui::ScrollArea::vertical()
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            body(ui, app, model, icons, requests, actions);
+        });
 }
 
 fn body(
@@ -44,26 +56,30 @@ fn body(
 ) {
     let tokens = *theme::tokens(ui);
     ui.horizontal(|ui| {
-        app_icon(ui, app, 32.0, icons, requests);
-        ui.vertical(|ui| {
-            ui.set_max_width(156.0);
-            ui.add(egui::Label::new(theme::semibold(&app.display_name, 14.0)).truncate())
-                .on_hover_text(&app.display_name);
-            ui.add(
-                egui::Label::new(
-                    RichText::new(app.publisher.as_deref().unwrap_or("Unknown publisher"))
-                        .size(11.5)
-                        .color(tokens.text_muted),
-                )
-                .truncate(),
-            );
+        ui.with_layout(Layout::right_to_left(egui::Align::Center), |ui| {
+            if ghost_button(ui, "Close")
+                .on_hover_text("Close details")
+                .clicked()
+            {
+                actions.push(RowAction::ClearFocus);
+            }
+            ui.with_layout(Layout::left_to_right(egui::Align::Center), |ui| {
+                app_icon(ui, app, 32.0, icons, requests);
+                ui.vertical(|ui| {
+                    ui.set_max_width(ui.available_width());
+                    ui.add(egui::Label::new(theme::semibold(&app.display_name, 14.0)).truncate())
+                        .on_hover_text(&app.display_name);
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(app.publisher.as_deref().unwrap_or("Unknown publisher"))
+                                .size(11.5)
+                                .color(tokens.text_muted),
+                        )
+                        .truncate(),
+                    );
+                });
+            });
         });
-        if ghost_button(ui, "Close")
-            .on_hover_text("Close details")
-            .clicked()
-        {
-            actions.push(RowAction::ClearFocus);
-        }
     });
     ui.add_space(10.0);
     ui.horizontal_wrapped(|ui| {
@@ -221,7 +237,8 @@ fn field(ui: &mut Ui, label: &str, value: &str, mono: bool) {
         } else {
             RichText::new(value).size(12.0).color(tokens.text)
         };
-        ui.add(egui::Label::new(text).truncate())
+        let width = ui.available_width();
+        ui.add_sized([width, 18.0], egui::Label::new(text).truncate())
             .on_hover_text(value);
     });
 }
@@ -234,8 +251,11 @@ fn mono_block(ui: &mut Ui, text: &str) {
         .corner_radius(egui::CornerRadius::same(4))
         .inner_margin(egui::Margin::symmetric(7, 5))
         .show(ui, |ui| {
-            ui.set_min_width(ui.available_width());
-            ui.add(
+            let width = ui.available_width();
+            ui.set_min_width(width);
+            ui.set_max_width(width);
+            ui.add_sized(
+                [width, 18.0],
                 egui::Label::new(
                     RichText::new(text)
                         .font(FontId::monospace(10.5))
@@ -258,4 +278,28 @@ fn registry_path(app: &AppEntry) -> Option<String> {
         RegistryView::Native32 => " (32-bit)",
     };
     Some(format!("{hive}{view}\\{}", key.path))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{width_range, DEFAULT_WIDTH, MAX_WIDTH, MIN_WIDTH};
+
+    #[test]
+    fn width_range_keeps_panel_and_table_usable() {
+        for viewport in [720.0, 800.0, 960.0, 1200.0, 1920.0] {
+            let range = width_range(viewport);
+            assert_eq!(*range.start(), MIN_WIDTH);
+            assert!(range.start() <= range.end(), "inverted range at {viewport}");
+            assert!(*range.end() <= MAX_WIDTH);
+            let default = DEFAULT_WIDTH.clamp(*range.start(), *range.end());
+            assert!(
+                range.contains(&default),
+                "default {default} outside range at {viewport}"
+            );
+        }
+        assert_eq!(*width_range(960.0).end(), MAX_WIDTH);
+        assert_eq!(*width_range(800.0).end(), MIN_WIDTH);
+        assert_eq!(*width_range(720.0).end(), MIN_WIDTH);
+        assert_eq!(*width_range(1920.0).end(), MAX_WIDTH);
+    }
 }

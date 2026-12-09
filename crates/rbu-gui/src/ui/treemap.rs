@@ -1,0 +1,976 @@
+//! Disk Footprint strip: a squarified treemap of the visible apps, painted in
+//! one pass. Tiles hit-test manually so the whole strip costs one widget.
+
+use egui::{
+    pos2, vec2, Align, Align2, Color32, CursorIcon, FontId, Layout, Pos2, Rect, Sense, Shape,
+    Stroke, StrokeKind, Ui, Vec2,
+};
+use rbu_core::{AppEntry, AppSource};
+
+use crate::state::settings::TreemapScale;
+use crate::state::view_model::{format_size, source_name, AppListModel};
+use crate::theme;
+
+pub const MAX_TILES: usize = 56;
+pub const STRIP_HEIGHT: f32 = 56.0;
+const HEADER_HINT_WIDTH: f32 = 1180.0;
+const INSET: f32 = 1.25;
+const RADIUS: f32 = 3.0;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OtherGroup {
+    pub count: usize,
+    pub bytes: u64,
+    pub samples: Vec<(String, u64)>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct TreemapTile {
+    /// `None` only for the aggregate `Other` tile.
+    pub app_id: Option<String>,
+    pub label: String,
+    pub bytes: u64,
+    /// Palette index `0..=6`; see [`theme::treemap_tints`].
+    pub tone: usize,
+    /// Local strip coordinates; translate by the strip origin when painting.
+    pub rect: Rect,
+    pub other: Option<OtherGroup>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TreemapAction {
+    Focus(String),
+    Toggle(String),
+}
+
+#[derive(Default)]
+pub struct TreemapOutput {
+    pub action: Option<TreemapAction>,
+    pub toggled: bool,
+    pub set_scale: Option<TreemapScale>,
+    pub toggle_games: bool,
+}
+
+#[derive(Default)]
+pub struct TreemapCache {
+    revision: u64,
+    width: u32,
+    height: u32,
+    scale: TreemapScale,
+    hide_games: bool,
+    tiles: Vec<TreemapTile>,
+    /// Test hook: number of squarified layouts computed.
+    recomputes: u32,
+}
+
+impl TreemapCache {
+    pub fn tiles(
+        &mut self,
+        model: &AppListModel,
+        size: Vec2,
+        scale: TreemapScale,
+        hide_games: bool,
+    ) -> &[TreemapTile] {
+        let width = size.x.max(0.0).round() as u32;
+        let height = size.y.max(0.0).round() as u32;
+        if width == 0 || height == 0 {
+            self.tiles.clear();
+            self.revision = model.revision;
+            self.width = width;
+            self.height = height;
+            self.scale = scale;
+            self.hide_games = hide_games;
+            return &self.tiles;
+        }
+        let stale = self.revision != model.revision
+            || self.width != width
+            || self.height != height
+            || self.scale != scale
+            || self.hide_games != hide_games;
+        if stale {
+            let bounds = Rect::from_min_size(Pos2::ZERO, vec2(width as f32, height as f32));
+            self.tiles = build(model, bounds, scale, hide_games);
+            self.revision = model.revision;
+            self.width = width;
+            self.height = height;
+            self.scale = scale;
+            self.hide_games = hide_games;
+            self.recomputes += 1;
+        }
+        &self.tiles
+    }
+}
+
+struct Sized<'a> {
+    app: &'a AppEntry,
+    bytes: u64,
+}
+
+fn weight(bytes: u64, scale: TreemapScale) -> f64 {
+    match scale {
+        TreemapScale::Linear => bytes as f64,
+        // Power-law compression; keeps order but gives small installs a readable tile.
+        TreemapScale::Balanced => (bytes as f64).powf(0.4),
+    }
+}
+
+fn build(
+    model: &AppListModel,
+    bounds: Rect,
+    scale: TreemapScale,
+    hide_games: bool,
+) -> Vec<TreemapTile> {
+    let mut apps: Vec<Sized<'_>> = model
+        .filtered_indices
+        .iter()
+        .filter_map(|index| {
+            let app = &model.apps[*index];
+            if hide_games && is_game(app) {
+                return None;
+            }
+            let bytes = app.estimated_size_bytes.filter(|bytes| *bytes > 0)?;
+            Some(Sized { app, bytes })
+        })
+        .collect();
+    apps.sort_unstable_by(|a, b| b.bytes.cmp(&a.bytes));
+    if apps.is_empty() {
+        return Vec::new();
+    }
+    let total_weight: f64 = apps.iter().map(|item| weight(item.bytes, scale)).sum();
+    if total_weight <= 0.0 {
+        return Vec::new();
+    }
+
+    let area = f64::from(bounds.width()) * f64::from(bounds.height());
+    let strip_height = f64::from(bounds.height()).max(1.0);
+    let mut keep = 0usize;
+    for (index, item) in apps.iter().enumerate() {
+        let projected = weight(item.bytes, scale) / total_weight * area;
+        if index >= MAX_TILES || projected < 40.0 || projected / strip_height < 6.0 {
+            keep = index;
+            break;
+        }
+        keep = index + 1;
+    }
+
+    let remainder = &apps[keep..];
+    let mut other = None;
+    // A lone remainder reads better as itself than as "Other (1 app)".
+    if remainder.len() == 1 {
+        keep += 1;
+    } else if !remainder.is_empty() {
+        other = Some(OtherGroup {
+            count: remainder.len(),
+            bytes: remainder.iter().map(|item| item.bytes).sum(),
+            samples: remainder
+                .iter()
+                .take(3)
+                .map(|item| (item.app.display_name.clone(), item.bytes))
+                .collect(),
+        });
+    }
+
+    let mut weights: Vec<f64> = apps[..keep]
+        .iter()
+        .map(|item| weight(item.bytes, scale))
+        .collect();
+    if let Some(group) = &other {
+        weights.push(weight(group.bytes, scale));
+    }
+    let rects = squarify(&weights, bounds);
+
+    let mut tiles = Vec::with_capacity(weights.len());
+    for (index, item) in apps[..keep].iter().enumerate() {
+        tiles.push(TreemapTile {
+            app_id: Some(item.app.id.clone()),
+            label: item.app.display_name.clone(),
+            bytes: item.bytes,
+            tone: tone_index(item.app),
+            rect: rects.get(index).copied().unwrap_or(Rect::NOTHING),
+            other: None,
+        });
+    }
+    if let Some(group) = other {
+        tiles.push(TreemapTile {
+            app_id: None,
+            label: "Other".to_owned(),
+            bytes: group.bytes,
+            tone: 6,
+            rect: rects.last().copied().unwrap_or(Rect::NOTHING),
+            other: Some(group),
+        });
+    }
+    tiles
+}
+
+/// Games often land under `Registry`; match launcher commands and install paths
+/// instead of trusting the source provider alone.
+pub fn is_game(app: &AppEntry) -> bool {
+    if app.source == AppSource::Steam {
+        return true;
+    }
+    let command = [
+        app.uninstall_string.as_deref(),
+        app.quiet_uninstall_string.as_deref(),
+    ]
+    .into_iter()
+    .flatten()
+    .collect::<Vec<_>>()
+    .join(" ")
+    .to_lowercase();
+    const COMMAND_MARKERS: [&str; 7] = [
+        "steam://uninstall/",
+        "com.epicgames.launcher",
+        "origin://",
+        "eadesktop",
+        "uplay://",
+        "riotclient",
+        "battle.net",
+    ];
+    if COMMAND_MARKERS
+        .iter()
+        .any(|marker| command.contains(marker))
+    {
+        return true;
+    }
+    if let Some(location) = &app.install_location {
+        let path = location.to_string_lossy().to_lowercase();
+        const PATH_MARKERS: [&str; 8] = [
+            "\\steamapps\\",
+            "\\epic games\\",
+            "\\ea games\\",
+            "\\origin games\\",
+            "\\ubisoft game launcher\\games\\",
+            "\\riot games\\",
+            "\\gog galaxy\\games\\",
+            "\\xboxgames\\",
+        ];
+        if PATH_MARKERS.iter().any(|marker| path.contains(marker)) {
+            return true;
+        }
+    }
+    app.id.to_lowercase().contains("steam app ")
+}
+
+fn tone_index(app: &AppEntry) -> usize {
+    if is_game(app) {
+        return 3;
+    }
+    if app.is_orphaned || app.source == AppSource::Orphaned {
+        return 5;
+    }
+    match app.source {
+        AppSource::Registry => 0,
+        AppSource::Msi => 1,
+        AppSource::AppX => 2,
+        AppSource::Steam => 3,
+        AppSource::Winget | AppSource::Scoop | AppSource::Chocolatey => 4,
+        AppSource::Orphaned => 5,
+    }
+}
+
+fn tint(dark: bool, tone: usize) -> theme::TreemapTint {
+    theme::treemap_tints(dark)[tone]
+}
+
+/// Bruls et al. squarified treemap. Rects are local to `bounds`.
+pub fn squarify(weights: &[f64], bounds: Rect) -> Vec<Rect> {
+    let mut rects = vec![Rect::NOTHING; weights.len()];
+    let total: f64 = weights.iter().filter(|w| w.is_finite() && **w > 0.0).sum();
+    let area = f64::from(bounds.width()) * f64::from(bounds.height());
+    if weights.is_empty() || total <= 0.0 || !total.is_finite() || area <= 0.0 {
+        return rects;
+    }
+    let scaled: Vec<f64> = weights
+        .iter()
+        .map(|weight| {
+            if weight.is_finite() && *weight > 0.0 {
+                weight / total * area
+            } else {
+                0.0
+            }
+        })
+        .collect();
+
+    let mut free = bounds;
+    let mut start = 0;
+    while start < scaled.len() {
+        let side = f64::from(free.width().min(free.height()));
+        if side <= 0.0 {
+            break;
+        }
+        let mut end = start + 1;
+        let mut best = worst(&scaled[start..end], side);
+        while end < scaled.len() {
+            let candidate = worst(&scaled[start..=end], side);
+            if candidate > best {
+                break;
+            }
+            best = candidate;
+            end += 1;
+        }
+        let row_sum: f64 = scaled[start..end].iter().sum();
+        if row_sum <= 0.0 {
+            break;
+        }
+
+        if free.width() <= free.height() {
+            let row_height = (row_sum / f64::from(free.width())) as f32;
+            let mut x = free.left();
+            for value in &scaled[start..end] {
+                let width = (*value / row_sum * f64::from(free.width())) as f32;
+                rects[start] = Rect::from_min_size(pos2(x, free.top()), vec2(width, row_height));
+                start += 1;
+                x += width;
+            }
+            free = Rect::from_min_max(pos2(free.left(), free.top() + row_height), free.max);
+            start = end;
+        } else {
+            let row_width = (row_sum / f64::from(free.height())) as f32;
+            let mut y = free.top();
+            for value in &scaled[start..end] {
+                let height = (*value / row_sum * f64::from(free.height())) as f32;
+                rects[start] = Rect::from_min_size(pos2(free.left(), y), vec2(row_width, height));
+                start += 1;
+                y += height;
+            }
+            free = Rect::from_min_max(pos2(free.left() + row_width, free.top()), free.max);
+            start = end;
+        }
+    }
+    rects
+}
+
+fn worst(row: &[f64], side: f64) -> f64 {
+    let sum: f64 = row.iter().sum();
+    let max = row.iter().copied().fold(f64::MIN, f64::max);
+    let min = row.iter().copied().fold(f64::MAX, f64::min);
+    if sum <= 0.0 || min <= 0.0 {
+        return f64::INFINITY;
+    }
+    let side2 = side * side;
+    (side2 * max / (sum * sum)).max(sum * sum / (side2 * min))
+}
+
+pub fn show(
+    ui: &mut Ui,
+    model: &AppListModel,
+    cache: &mut TreemapCache,
+    expanded: bool,
+    scale: TreemapScale,
+    hide_games: bool,
+) -> TreemapOutput {
+    let mut output = TreemapOutput::default();
+    let all: Vec<&AppEntry> = model
+        .filtered_indices
+        .iter()
+        .map(|index| &model.apps[*index])
+        .filter(|app| app.estimated_size_bytes.unwrap_or(0) > 0)
+        .collect();
+    if all.is_empty() {
+        return output;
+    }
+
+    let tokens = *theme::tokens(ui);
+    let width = ui.available_width();
+    let hidden = if hide_games {
+        all.iter().filter(|app| is_game(app)).count()
+    } else {
+        0
+    };
+    let shown_count = all.len() - hidden;
+    let total: u64 = all
+        .iter()
+        .filter(|app| !(hide_games && is_game(app)))
+        .filter_map(|app| app.estimated_size_bytes)
+        .sum();
+    let filtered =
+        !model.search.is_empty() || model.filters.active_count() > 0 || (hide_games && hidden > 0);
+
+    ui.horizontal(|ui| {
+        if chevron(ui, expanded) {
+            output.toggled = true;
+        }
+        let title = if filtered {
+            "Filtered Footprint"
+        } else {
+            "Disk Footprint"
+        };
+        ui.label(theme::semibold(title, 12.5).color(tokens.text));
+        let mut summary = format!("· {} across {} apps", format_size(Some(total)), shown_count);
+        if hidden > 0 {
+            summary.push_str(&format!(" · {hidden} games hidden"));
+        }
+        ui.label(
+            egui::RichText::new(summary)
+                .size(11.0)
+                .color(tokens.text_muted),
+        );
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            if crate::ui::chip(
+                ui,
+                scale == TreemapScale::Balanced,
+                "Balanced",
+                "Compress tile areas so small installs stay readable; sizes stay exact",
+            )
+            .clicked()
+            {
+                output.set_scale = Some(TreemapScale::Balanced);
+            }
+            if crate::ui::chip(
+                ui,
+                scale == TreemapScale::Linear,
+                "Linear",
+                "Tile area is proportional to bytes",
+            )
+            .clicked()
+            {
+                output.set_scale = Some(TreemapScale::Linear);
+            }
+            if crate::ui::chip(
+                ui,
+                hide_games,
+                "Hide games",
+                "Exclude game installs from the footprint; the table is unchanged",
+            )
+            .clicked()
+            {
+                output.toggle_games = true;
+            }
+            if width >= HEADER_HINT_WIDTH {
+                ui.label(
+                    egui::RichText::new("Click to inspect · Ctrl+Click selects")
+                        .size(10.5)
+                        .color(tokens.text_faint),
+                );
+            }
+        });
+    });
+    if !expanded || shown_count == 0 {
+        return output;
+    }
+
+    ui.add_space(4.0);
+    let (strip, response) = ui.allocate_exact_size(vec2(width, STRIP_HEIGHT), Sense::click());
+    let offset = strip.min.to_vec2();
+    let tiles = cache.tiles(model, strip.size(), scale, hide_games);
+    let painter = ui.painter().with_clip_rect(strip);
+
+    let pointer = ui.ctx().pointer_hover_pos();
+    let hovered = response
+        .hovered()
+        .then_some(pointer)
+        .flatten()
+        .and_then(|pointer| {
+            tiles
+                .iter()
+                .position(|tile| tile.rect.translate(offset).contains(pointer))
+        });
+    let dark = ui.visuals().dark_mode;
+
+    for (index, tile) in tiles.iter().enumerate() {
+        let rect = tile.rect.translate(offset);
+        if !rect.is_positive() {
+            continue;
+        }
+        let tint = tint(dark, tile.tone);
+        let fill = if hovered == Some(index) {
+            theme::treemap_hover(dark, tint.background)
+        } else {
+            tint.background
+        };
+        let inset = rect.shrink(INSET);
+        painter.rect_filled(inset, RADIUS, fill);
+
+        let focused = tile
+            .app_id
+            .as_deref()
+            .is_some_and(|id| model.focused.as_deref() == Some(id));
+        let selected = tile
+            .app_id
+            .as_deref()
+            .is_some_and(|id| model.selected.contains(id));
+        if focused {
+            painter.rect_stroke(
+                inset.shrink(0.75),
+                RADIUS,
+                Stroke::new(2.0, tokens.focus),
+                StrokeKind::Inside,
+            );
+        } else if selected {
+            // accent_text holds 3:1 against every tile fill in both themes.
+            painter.rect_stroke(
+                inset.shrink(0.5),
+                RADIUS,
+                Stroke::new(1.5, tokens.accent_text),
+                StrokeKind::Inside,
+            );
+        } else if hovered == Some(index) {
+            painter.rect_stroke(
+                inset.shrink(0.5),
+                RADIUS,
+                Stroke::new(1.0, tokens.border_strong),
+                StrokeKind::Inside,
+            );
+        }
+
+        let foreground = tint.foreground;
+        draw_label(ui, &painter, inset, &tile.label, tile.bytes, foreground);
+    }
+
+    if hovered.is_some() {
+        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+    }
+
+    if response.clicked() {
+        if let Some(pointer) = response.interact_pointer_pos() {
+            if let Some(tile) = tiles
+                .iter()
+                .find(|tile| tile.rect.translate(offset).contains(pointer))
+            {
+                if let Some(id) = &tile.app_id {
+                    let toggle = ui.input(|input| input.modifiers.ctrl);
+                    output.action = Some(if toggle {
+                        TreemapAction::Toggle(id.clone())
+                    } else {
+                        TreemapAction::Focus(id.clone())
+                    });
+                }
+            }
+        }
+    }
+
+    if let (Some(index), Some(pointer)) = (hovered, pointer) {
+        show_tooltip(ui, model, &tiles[index], total, scale, pointer);
+    }
+
+    output
+}
+
+fn chevron(ui: &mut Ui, expanded: bool) -> bool {
+    let (rect, response) = ui.allocate_exact_size(vec2(18.0, 18.0), Sense::click());
+    let tokens = *theme::tokens(ui);
+    if response.hovered() {
+        ui.painter().rect_filled(rect, 4.0, tokens.overlay_hover);
+    }
+    let color = if response.hovered() {
+        tokens.text
+    } else {
+        tokens.text_muted
+    };
+    let center = rect.center();
+    let points = if expanded {
+        vec![
+            center + vec2(-4.0, -2.0),
+            center + vec2(4.0, -2.0),
+            center + vec2(0.0, 3.0),
+        ]
+    } else {
+        vec![
+            center + vec2(-2.0, -4.0),
+            center + vec2(3.0, 0.0),
+            center + vec2(-2.0, 4.0),
+        ]
+    };
+    ui.painter()
+        .add(Shape::convex_polygon(points, color, Stroke::NONE));
+    response.clicked()
+}
+
+fn draw_label(
+    ui: &Ui,
+    painter: &egui::Painter,
+    rect: Rect,
+    label: &str,
+    bytes: u64,
+    foreground: Color32,
+) {
+    let width = rect.width();
+    let height = rect.height();
+    if width < 54.0 || height < 20.0 {
+        return;
+    }
+    let clipped = painter.with_clip_rect(rect.shrink(4.0));
+    let inner = (width - 10.0).max(0.0);
+    let font = FontId::new(12.0, theme::semibold_family());
+    let name = elide(ui, label, &font, inner);
+    clipped.text(
+        rect.left_top() + vec2(5.0, 4.0),
+        Align2::LEFT_TOP,
+        name,
+        font,
+        foreground,
+    );
+    if width >= 76.0 && height >= 34.0 {
+        clipped.text(
+            rect.left_top() + vec2(5.0, 19.0),
+            Align2::LEFT_TOP,
+            format_size(Some(bytes)),
+            FontId::new(10.5, egui::FontFamily::Proportional),
+            foreground,
+        );
+    }
+}
+
+/// Character-wise ellipsis. Only large tiles call this, so the O(n^2) measure
+/// cost is bounded.
+fn elide(ui: &Ui, text: &str, font: &FontId, max_width: f32) -> String {
+    let measure = |candidate: &str| {
+        ui.ctx().fonts_mut(|fonts| {
+            fonts
+                .layout_no_wrap(candidate.to_owned(), font.clone(), Color32::WHITE)
+                .size()
+                .x
+        })
+    };
+    if measure(text) <= max_width {
+        return text.to_owned();
+    }
+    let mut out = String::new();
+    for ch in text.chars() {
+        let mut candidate = out.clone();
+        candidate.push(ch);
+        candidate.push('…');
+        if measure(&candidate) > max_width {
+            break;
+        }
+        out.push(ch);
+    }
+    out.push('…');
+    out
+}
+
+fn show_tooltip(
+    ui: &Ui,
+    model: &AppListModel,
+    tile: &TreemapTile,
+    total: u64,
+    scale: TreemapScale,
+    pointer: Pos2,
+) {
+    let tokens = *theme::tokens(ui);
+    let percent = if total == 0 {
+        0.0
+    } else {
+        tile.bytes as f64 / total as f64 * 100.0
+    };
+    egui::Area::new(egui::Id::new("treemap-tooltip"))
+        .order(egui::Order::Tooltip)
+        .fixed_pos(pointer + vec2(0.0, -12.0))
+        .pivot(Align2::LEFT_BOTTOM)
+        .constrain(true)
+        .interactable(false)
+        .show(ui.ctx(), |ui| {
+            egui::Frame::popup(ui.style()).show(ui, |ui| {
+                ui.set_max_width(320.0);
+                match &tile.other {
+                    Some(group) => {
+                        ui.label(theme::semibold("Other", 12.0).color(tokens.text));
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "{} · {:.1}% of shown footprint",
+                                format_size(Some(group.bytes)),
+                                percent
+                            ))
+                            .size(11.0)
+                            .color(tokens.text_muted),
+                        );
+                        ui.label(
+                            egui::RichText::new(format!("{} apps", group.count))
+                                .size(10.5)
+                                .color(tokens.text_faint),
+                        );
+                        for (name, bytes) in &group.samples {
+                            ui.label(
+                                egui::RichText::new(format!(
+                                    "{name} — {}",
+                                    format_size(Some(*bytes))
+                                ))
+                                .size(10.5)
+                                .color(tokens.text_faint),
+                            );
+                        }
+                    }
+                    None => {
+                        let source = tile
+                            .app_id
+                            .as_deref()
+                            .and_then(|id| model.app(id))
+                            .map_or("Other", |app| source_name(app.source));
+                        ui.label(theme::semibold(&tile.label, 12.0).color(tokens.text));
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "{} · {:.1}% of shown footprint",
+                                format_size(Some(tile.bytes)),
+                                percent
+                            ))
+                            .size(11.0)
+                            .color(tokens.text_muted),
+                        );
+                        ui.label(
+                            egui::RichText::new(source)
+                                .size(10.5)
+                                .color(tokens.text_faint),
+                        );
+                        ui.label(
+                            egui::RichText::new("Click to inspect · Ctrl+Click selects")
+                                .size(10.5)
+                                .color(tokens.text_faint),
+                        );
+                        if scale == TreemapScale::Balanced {
+                            ui.label(
+                                egui::RichText::new(
+                                    "Areas scaled for readability · sizes and % are exact",
+                                )
+                                .size(10.5)
+                                .color(tokens.text_faint),
+                            );
+                        }
+                    }
+                }
+            });
+        });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn bounds() -> Rect {
+        Rect::from_min_size(Pos2::ZERO, vec2(1000.0, STRIP_HEIGHT))
+    }
+
+    fn model_with(sizes: &[u64]) -> AppListModel {
+        let mut model = AppListModel::default();
+        model.set_apps(
+            sizes
+                .iter()
+                .enumerate()
+                .map(|(index, size)| {
+                    let mut app = AppEntry::new(
+                        format!("app-{index}"),
+                        format!("App {index}"),
+                        AppSource::Registry,
+                    );
+                    app.estimated_size_bytes = Some(*size);
+                    app
+                })
+                .collect(),
+        );
+        model
+    }
+
+    #[test]
+    fn squarify_handles_degenerate_inputs() {
+        assert!(squarify(&[], bounds()).is_empty());
+        let single = squarify(&[42.0], bounds());
+        assert_eq!(single.len(), 1);
+        assert!((single[0].width() - 1000.0).abs() < 0.01);
+        assert!((single[0].height() - STRIP_HEIGHT).abs() < 0.01);
+        let zero = squarify(&[0.0, 0.0], bounds());
+        assert_eq!(zero.len(), 2);
+        assert!(zero.iter().all(|rect| !rect.is_positive()));
+        let nan = squarify(&[f64::NAN, f64::INFINITY], bounds());
+        assert!(nan.iter().all(|rect| !rect.is_positive()));
+    }
+
+    #[test]
+    fn squarify_stays_in_bounds_without_overlap() {
+        let weights: Vec<f64> = (1..=30).map(|value| f64::from(value * value)).collect();
+        let rects = squarify(&weights, bounds());
+        let total_area = f64::from(bounds().width()) * f64::from(bounds().height());
+        let mut painted = 0.0;
+        for rect in &rects {
+            assert!(rect.min.x >= -0.01 && rect.min.y >= -0.01);
+            assert!(rect.max.x <= 1000.01 && rect.max.y <= STRIP_HEIGHT + 0.01);
+            painted += f64::from(rect.width()) * f64::from(rect.height());
+        }
+        for (index, first) in rects.iter().enumerate() {
+            for second in &rects[index + 1..] {
+                let overlap = first.intersect(*second);
+                if overlap.is_positive() {
+                    assert!(
+                        f64::from(overlap.width()) * f64::from(overlap.height()) < 0.01,
+                        "tiles overlap"
+                    );
+                }
+            }
+        }
+        assert!((painted - total_area).abs() / total_area < 0.01);
+    }
+
+    #[test]
+    fn tail_aggregates_exact_totals() {
+        let sizes: Vec<u64> = (0..500).map(|index| 1000 - index as u64).collect();
+        let expected: u64 = sizes.iter().sum();
+        let model = model_with(&sizes);
+        let mut cache = TreemapCache::default();
+        let tiles = cache.tiles(&model, bounds().size(), TreemapScale::Linear, false);
+        assert!(tiles.len() <= MAX_TILES + 1);
+        let emitted: u64 = tiles.iter().map(|tile| tile.bytes).sum();
+        assert_eq!(emitted, expected);
+        let other = tiles
+            .iter()
+            .find(|tile| tile.other.is_some())
+            .expect("tail should aggregate");
+        let group = other.other.as_ref().unwrap();
+        let individual = tiles.len() - 1;
+        assert_eq!(group.count, sizes.len() - individual);
+        assert_eq!(
+            group.bytes
+                + tiles
+                    .iter()
+                    .filter(|tile| tile.other.is_none())
+                    .map(|tile| tile.bytes)
+                    .sum::<u64>(),
+            expected
+        );
+    }
+
+    #[test]
+    fn single_remainder_is_not_other() {
+        let sizes = vec![100; MAX_TILES + 1];
+        let model = model_with(&sizes);
+        let mut cache = TreemapCache::default();
+        let tiles = cache.tiles(&model, bounds().size(), TreemapScale::Linear, false);
+        assert_eq!(tiles.len(), MAX_TILES + 1);
+        assert!(tiles.iter().all(|tile| tile.other.is_none()));
+    }
+
+    #[test]
+    fn cache_reuses_layout_until_key_changes() {
+        let mut model = model_with(&[500, 400, 300, 200, 100]);
+        let mut cache = TreemapCache::default();
+        cache.tiles(&model, bounds().size(), TreemapScale::Linear, false);
+        cache.tiles(&model, bounds().size(), TreemapScale::Linear, false);
+        assert_eq!(cache.recomputes, 1);
+        model.set_search("App".into());
+        cache.tiles(&model, bounds().size(), TreemapScale::Linear, false);
+        assert_eq!(cache.recomputes, 2);
+        cache.tiles(
+            &model,
+            vec2(900.0, STRIP_HEIGHT),
+            TreemapScale::Linear,
+            false,
+        );
+        assert_eq!(cache.recomputes, 3);
+        cache.tiles(
+            &model,
+            vec2(900.0, STRIP_HEIGHT),
+            TreemapScale::Balanced,
+            false,
+        );
+        assert_eq!(cache.recomputes, 4);
+        cache.tiles(
+            &model,
+            vec2(900.0, STRIP_HEIGHT),
+            TreemapScale::Balanced,
+            true,
+        );
+        assert_eq!(cache.recomputes, 5);
+    }
+
+    #[test]
+    fn is_game_matches_launchers_without_false_positives() {
+        let steam = AppEntry::new("steam:730", "Counter-Strike 2", AppSource::Steam);
+        assert!(is_game(&steam));
+
+        let mut registry_steam =
+            AppEntry::new("registry:cs2", "Counter-Strike 2", AppSource::Registry);
+        registry_steam.uninstall_string = Some("steam://uninstall/730".into());
+        assert!(is_game(&registry_steam));
+
+        let mut epic = AppEntry::new("registry:epic-game", "Alan Wake 2", AppSource::Registry);
+        epic.install_location = Some(r"C:\Program Files\Epic Games\AlanWake2".into());
+        assert!(is_game(&epic));
+
+        let mut ea = AppEntry::new("registry:ea-game", "Battlefield", AppSource::Registry);
+        ea.install_location = Some(r"C:\Program Files\EA Games\Battlefield".into());
+        assert!(is_game(&ea));
+
+        let mut xbox = AppEntry::new("registry:xbox-game", "Forza", AppSource::Registry);
+        xbox.install_location = Some(r"C:\XboxGames\Forza".into());
+        assert!(is_game(&xbox));
+
+        let mut visual_studio =
+            AppEntry::new("msi:vs", "Visual Studio Community 2022", AppSource::Msi);
+        visual_studio.install_location =
+            Some(r"C:\Program Files\Microsoft Visual Studio\2022\Community".into());
+        visual_studio.uninstall_string =
+            Some(r"C:\Program Files (x86)\Microsoft Visual Studio\Installer\setup.exe".into());
+        assert!(!is_game(&visual_studio));
+
+        let mut steam_client = AppEntry::new("registry:steam", "Steam", AppSource::Registry);
+        steam_client.install_location = Some(r"C:\Program Files (x86)\Steam".into());
+        steam_client.uninstall_string = Some(r"C:\Program Files (x86)\Steam\uninstall.exe".into());
+        assert!(!is_game(&steam_client));
+
+        let mut tool = AppEntry::new("registry:7zip", "7-Zip", AppSource::Registry);
+        tool.install_location = Some(r"C:\Program Files\7-Zip".into());
+        assert!(!is_game(&tool));
+    }
+
+    #[test]
+    fn balanced_scale_enlarges_small_tiles_but_keeps_true_bytes() {
+        let mut sizes = vec![1_000_000_000u64; 10];
+        sizes.insert(0, 180_000_000_000);
+        let model = model_with(&sizes);
+        let strip = vec2(1920.0, STRIP_HEIGHT);
+
+        let mut linear_cache = TreemapCache::default();
+        let linear = linear_cache
+            .tiles(&model, strip, TreemapScale::Linear, false)
+            .to_vec();
+        let mut balanced_cache = TreemapCache::default();
+        let balanced = balanced_cache
+            .tiles(&model, strip, TreemapScale::Balanced, false)
+            .to_vec();
+
+        let area = |tiles: &[TreemapTile]| {
+            tiles
+                .iter()
+                .find(|tile| tile.label == "App 1")
+                .map(|tile| tile.rect.width() * tile.rect.height())
+                .unwrap()
+        };
+        assert!(
+            area(&balanced) > area(&linear) * 5.0,
+            "balanced {} vs linear {}",
+            area(&balanced),
+            area(&linear)
+        );
+        for (tiles, expected) in [(&linear, &sizes), (&balanced, &sizes)] {
+            for tile in tiles.iter().filter(|tile| tile.other.is_none()) {
+                let index: usize = tile.label.trim_start_matches("App ").parse().unwrap();
+                assert_eq!(tile.bytes, expected[index], "tile bytes stay linear");
+            }
+        }
+    }
+
+    #[test]
+    fn games_use_the_amber_tone() {
+        let mut registry_game =
+            AppEntry::new("registry:cs2", "Counter-Strike 2", AppSource::Registry);
+        registry_game.uninstall_string = Some("steam://uninstall/730".into());
+        assert_eq!(tone_index(&registry_game), 3);
+        let tool = AppEntry::new("registry:7zip", "7-Zip", AppSource::Registry);
+        assert_eq!(tone_index(&tool), 0);
+    }
+
+    #[test]
+    fn hide_games_removes_games_from_layout() {
+        let mut model = model_with(&[10_000_000_000, 500_000_000]);
+        model.apps[0].install_location = Some(r"C:\Program Files\Epic Games\BigGame".into());
+        model.recompute();
+        let mut cache = TreemapCache::default();
+        let shown = cache
+            .tiles(&model, bounds().size(), TreemapScale::Linear, false)
+            .to_vec();
+        assert_eq!(shown.len(), 2);
+        let hidden = cache
+            .tiles(&model, bounds().size(), TreemapScale::Linear, true)
+            .to_vec();
+        assert_eq!(hidden.len(), 1);
+        assert_eq!(hidden[0].label, "App 1");
+    }
+}
