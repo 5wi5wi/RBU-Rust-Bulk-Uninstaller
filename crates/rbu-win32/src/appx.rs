@@ -26,6 +26,13 @@ impl Win32AppxPackages {
 
 impl AppxPackageSource for Win32AppxPackages {
     fn packages(&self) -> Result<Vec<AppxPackageInfo>, ProviderError> {
+        self.packages_filtered(true)
+    }
+
+    fn packages_filtered(
+        &self,
+        include_frameworks: bool,
+    ) -> Result<Vec<AppxPackageInfo>, ProviderError> {
         winrt::initialize_mta();
         let started = std::time::Instant::now();
 
@@ -55,7 +62,7 @@ impl AppxPackageSource for Win32AppxPackages {
             .par_iter()
             .filter_map(|package| {
                 winrt::initialize_mta();
-                package_info(package)
+                package_info(package, include_frameworks)
             })
             .collect();
         tracing::debug!(
@@ -71,11 +78,17 @@ fn appx_error(error: windows::core::Error) -> ProviderError {
     ProviderError::new("appx", error.message())
 }
 
-fn package_info(package: &Package) -> Option<AppxPackageInfo> {
-    let is_framework = package.IsFramework().unwrap_or(false);
+fn package_info(package: &Package, include_frameworks: bool) -> Option<AppxPackageInfo> {
     let is_resource_package = package.IsResourcePackage().unwrap_or(false);
+    if is_resource_package {
+        return None;
+    }
     let is_bundle = package.IsBundle().unwrap_or(false);
-    if is_resource_package || is_bundle {
+    if is_bundle {
+        return None;
+    }
+    let is_framework = package.IsFramework().unwrap_or(false);
+    if is_framework && !include_frameworks {
         return None;
     }
 

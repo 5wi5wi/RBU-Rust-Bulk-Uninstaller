@@ -358,6 +358,13 @@ pub struct AppxPackageInfo {
 
 pub trait AppxPackageSource: Send + Sync {
     fn packages(&self) -> Result<Vec<AppxPackageInfo>, ProviderError>;
+
+    fn packages_filtered(
+        &self,
+        _include_frameworks: bool,
+    ) -> Result<Vec<AppxPackageInfo>, ProviderError> {
+        self.packages()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Error)]

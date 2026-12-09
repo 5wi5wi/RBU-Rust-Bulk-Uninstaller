@@ -1,6 +1,8 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use rayon::prelude::*;
+
 use crate::error::ProviderError;
 use crate::model::{AppEntry, AppSource, Architecture};
 use crate::ports::{AppProvider, RegistryKey, RegistryReader, RegistryValue, RegistryView};
@@ -26,48 +28,73 @@ impl AppProvider for RegistryAppProvider {
     }
 
     fn discover(&self) -> Result<Vec<AppEntry>, ProviderError> {
-        let mut apps = Vec::new();
+        const ROOTS: [(&str, crate::ports::RegistryHive, &str, RegistryView); 4] = [
+            (
+                "hklm",
+                crate::ports::RegistryHive::Hklm,
+                "64",
+                RegistryView::Native64,
+            ),
+            (
+                "hklm",
+                crate::ports::RegistryHive::Hklm,
+                "32",
+                RegistryView::Native32,
+            ),
+            (
+                "hkcu",
+                crate::ports::RegistryHive::Hkcu,
+                "64",
+                RegistryView::Native64,
+            ),
+            (
+                "hkcu",
+                crate::ports::RegistryHive::Hkcu,
+                "32",
+                RegistryView::Native32,
+            ),
+        ];
 
-        for (hive_tag, hive) in [
-            ("hklm", crate::ports::RegistryHive::Hklm),
-            ("hkcu", crate::ports::RegistryHive::Hkcu),
-        ] {
-            for (view_tag, view) in [
-                ("64", RegistryView::Native64),
-                ("32", RegistryView::Native32),
-            ] {
+        let root_results: Vec<Result<Vec<AppEntry>, ProviderError>> = ROOTS
+            .par_iter()
+            .map(|&(hive_tag, hive, view_tag, view)| {
                 let root = RegistryKey::new(hive, view, UNINSTALL_ROOT);
                 let subkeys = match self.registry.subkeys(&root) {
                     Ok(subkeys) => subkeys,
                     Err(error) if error.is_access_denied() => {
                         tracing::debug!(path = %root.path, "skipping access-denied uninstall root");
-                        continue;
+                        return Ok(Vec::new());
                     }
                     Err(error) => {
                         return Err(ProviderError::new("registry", error));
                     }
                 };
 
-                for subkey in subkeys {
-                    let key = root.child(&subkey);
-                    match self.registry.values(&key) {
-                        Ok(values) => {
-                            if let Some(app) = entry_from_values(&key, &values, hive_tag, view_tag)
-                            {
-                                apps.push(app);
+                let apps: Vec<AppEntry> = subkeys
+                    .par_iter()
+                    .filter_map(|subkey| {
+                        let key = root.child(subkey);
+                        match self.registry.values(&key) {
+                            Ok(values) => entry_from_values(&key, &values, hive_tag, view_tag),
+                            Err(error) if error.is_access_denied() => {
+                                tracing::debug!(path = %key.path, "skipping access-denied uninstall key");
+                                None
+                            }
+                            Err(error) => {
+                                tracing::warn!(path = %key.path, error = %error, "failed to read uninstall key");
+                                None
                             }
                         }
-                        Err(error) if error.is_access_denied() => {
-                            tracing::debug!(path = %key.path, "skipping access-denied uninstall key");
-                        }
-                        Err(error) => {
-                            tracing::warn!(path = %key.path, error = %error, "failed to read uninstall key");
-                        }
-                    }
-                }
-            }
-        }
+                    })
+                    .collect();
+                Ok(apps)
+            })
+            .collect();
 
+        let mut apps = Vec::new();
+        for result in root_results {
+            apps.extend(result?);
+        }
         Ok(apps)
     }
 }

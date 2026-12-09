@@ -29,6 +29,30 @@ impl Win32Registry {
     pub fn new() -> Self {
         Self
     }
+
+    pub(crate) fn query_dword(&self, key: &RegistryKey, name: &str) -> Option<u32> {
+        let hkey = open_key(key).ok()?;
+        let name_wide = to_wide(name);
+        let mut value_type = REG_NONE;
+        let mut buf = [0u8; 4];
+        let mut size = 4u32;
+        // SAFETY: `name_wide` is null-terminated and `buf` holds 4 bytes.
+        let result = unsafe {
+            RegQueryValueExW(
+                hkey.0,
+                PCWSTR(name_wide.as_ptr()),
+                None,
+                Some(&mut value_type as *mut REG_VALUE_TYPE),
+                Some(buf.as_mut_ptr()),
+                Some(&mut size as *mut u32),
+            )
+        };
+        if result == ERROR_SUCCESS && value_type == REG_DWORD && size == 4 {
+            Some(u32::from_le_bytes(buf))
+        } else {
+            None
+        }
+    }
 }
 
 impl RegistryReader for Win32Registry {
@@ -74,36 +98,46 @@ impl RegistryReader for Win32Registry {
     fn values(&self, key: &RegistryKey) -> Result<Vec<RegistryValue>, RegistryError> {
         let hkey = open_key(key)?;
         let mut values = Vec::new();
-        let mut buffer = vec![0u16; 512];
+        let mut name_buf = vec![0u16; 256];
+        let mut data_buf = vec![0u8; 512];
         let mut index = 0u32;
 
         loop {
-            let mut name_length = buffer.len() as u32;
-            let mut data_length = 0u32;
-            // SAFETY: `buffer` is valid for `name_length` UTF-16 elements. No data
-            // buffer is supplied; the API only fills in the name and data length.
+            let mut name_length = name_buf.len() as u32;
+            let mut value_type = REG_NONE;
+            let mut data_length = data_buf.len() as u32;
+            // SAFETY: `name_buf` and `data_buf` are valid for `name_length` UTF-16
+            // units and `data_length` bytes respectively.
             let result = unsafe {
                 RegEnumValueW(
                     hkey.0,
                     index,
-                    Some(PWSTR(buffer.as_mut_ptr())),
+                    Some(PWSTR(name_buf.as_mut_ptr())),
                     &mut name_length,
                     None,
-                    None,
-                    None,
-                    Some(&mut data_length as *mut u32),
+                    Some(&mut value_type.0),
+                    Some(data_buf.as_mut_ptr()),
+                    Some(&mut data_length),
                 )
             };
 
             match result {
                 ERROR_SUCCESS => {
-                    let name = String::from_utf16_lossy(&buffer[..name_length as usize]);
-                    values.push(read_value(hkey.0, &name)?);
+                    let name = String::from_utf16_lossy(&name_buf[..name_length as usize]);
+                    let len = (data_length as usize).min(data_buf.len());
+                    let (kind, data) = decode_value_slice(value_type, &data_buf[..len]);
+                    values.push(RegistryValue { name, kind, data });
                     index += 1;
                 }
                 ERROR_NO_MORE_ITEMS => break,
-                ERROR_MORE_DATA if buffer.len() < 32_768 => {
-                    buffer.resize(buffer.len() * 2, 0);
+                ERROR_MORE_DATA => {
+                    if (data_length as usize) > data_buf.len() {
+                        data_buf.resize(data_length as usize, 0);
+                    } else if name_buf.len() < 32_768 {
+                        name_buf.resize(name_buf.len() * 2, 0);
+                    } else {
+                        return Err(registry_error(result));
+                    }
                 }
                 other => return Err(registry_error(other)),
             }
@@ -213,17 +247,6 @@ impl RegistryWriter for Win32RegistryWriter {
 fn split_key_path(path: &str) -> Option<(&str, &str)> {
     path.rsplit_once('\\')
         .filter(|(parent, leaf)| !parent.is_empty() && !leaf.is_empty())
-}
-
-fn read_value(hkey: HKEY, name: &str) -> Result<RegistryValue, RegistryError> {
-    let raw = read_raw_value_from(hkey, name)?
-        .ok_or_else(|| RegistryError::new(2, format!("registry value not found: {name}")))?;
-    let (kind, data) = decode_value(raw.kind, raw.bytes);
-    Ok(RegistryValue {
-        name: name.to_string(),
-        kind,
-        data,
-    })
 }
 
 /// Raw registry value bytes, kept undecoded so startup entries can be moved
@@ -369,15 +392,15 @@ pub(crate) fn delete_raw_value(
     Ok(())
 }
 
-fn decode_value(kind: REG_VALUE_TYPE, bytes: Vec<u8>) -> (RegistryValueKind, RegistryData) {
+fn decode_value_slice(kind: REG_VALUE_TYPE, bytes: &[u8]) -> (RegistryValueKind, RegistryData) {
     match kind {
         REG_SZ => (
             RegistryValueKind::String,
-            RegistryData::String(utf16_string(&bytes)),
+            RegistryData::String(utf16_string(bytes)),
         ),
         REG_EXPAND_SZ => (
             RegistryValueKind::ExpandString,
-            RegistryData::String(expand_environment(&utf16_string(&bytes))),
+            RegistryData::String(expand_environment(&utf16_string(bytes))),
         ),
         REG_DWORD if bytes.len() >= 4 => (
             RegistryValueKind::Dword,
@@ -393,10 +416,16 @@ fn decode_value(kind: REG_VALUE_TYPE, bytes: Vec<u8>) -> (RegistryValueKind, Reg
         ),
         REG_MULTI_SZ => (
             RegistryValueKind::MultiString,
-            RegistryData::MultiString(multi_string(&bytes)),
+            RegistryData::MultiString(multi_string(bytes)),
         ),
-        REG_BINARY => (RegistryValueKind::Binary, RegistryData::Binary(bytes)),
-        _ => (RegistryValueKind::Other, RegistryData::Binary(bytes)),
+        REG_BINARY => (
+            RegistryValueKind::Binary,
+            RegistryData::Binary(bytes.to_vec()),
+        ),
+        _ => (
+            RegistryValueKind::Other,
+            RegistryData::Binary(bytes.to_vec()),
+        ),
     }
 }
 
@@ -495,7 +524,7 @@ mod tests {
 
     #[test]
     fn unknown_value_type_becomes_binary() {
-        let (kind, data) = decode_value(REG_NONE, vec![1, 2, 3]);
+        let (kind, data) = decode_value_slice(REG_NONE, &[1, 2, 3]);
         assert_eq!(kind, RegistryValueKind::Other);
         assert_eq!(data, RegistryData::Binary(vec![1, 2, 3]));
     }

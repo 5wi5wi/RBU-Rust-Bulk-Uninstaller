@@ -31,7 +31,7 @@ impl AppProvider for AppxAppProvider {
     }
 
     fn discover(&self) -> Result<Vec<AppEntry>, ProviderError> {
-        let packages = self.source.packages()?;
+        let packages = self.source.packages_filtered(self.include_frameworks)?;
         let mut seen_families = HashSet::new();
         let mut apps = Vec::new();
 

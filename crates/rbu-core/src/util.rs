@@ -122,6 +122,20 @@ pub fn exe_path_from_command(command: &str) -> Option<PathBuf> {
     (!path.is_empty()).then(|| PathBuf::from(path))
 }
 
+/// Case-insensitive string comparison without allocating in the common ASCII case.
+pub fn cmp_ignore_case(left: &str, right: &str) -> std::cmp::Ordering {
+    if left.is_ascii() && right.is_ascii() {
+        for (a, b) in left.bytes().zip(right.bytes()) {
+            let ord = a.to_ascii_lowercase().cmp(&b.to_ascii_lowercase());
+            if ord != std::cmp::Ordering::Equal {
+                return ord;
+            }
+        }
+        return left.len().cmp(&right.len());
+    }
+    left.to_lowercase().cmp(&right.to_lowercase())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -176,5 +190,14 @@ mod tests {
     fn stable_ids_are_deterministic_and_separated() {
         assert_eq!(stable_id("x", &["a", "b"]), stable_id("x", &["a", "b"]));
         assert_ne!(stable_id("x", &["a", "b"]), stable_id("x", &["ab"]));
+    }
+
+    #[test]
+    fn cmp_ignore_case_matches_lowercase_order() {
+        use std::cmp::Ordering;
+        assert_eq!(cmp_ignore_case("Alpha", "alpha"), Ordering::Equal);
+        assert_eq!(cmp_ignore_case("app", "AppB"), Ordering::Less);
+        assert_eq!(cmp_ignore_case("Zebra", "apple"), Ordering::Greater);
+        assert_eq!(cmp_ignore_case("Über", "über"), Ordering::Equal);
     }
 }

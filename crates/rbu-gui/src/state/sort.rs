@@ -62,7 +62,7 @@ pub fn sort_indices(
             ordering.reverse()
         };
         ordering
-            .then_with(|| name_key(left).cmp(&name_key(right)))
+            .then_with(|| rbu_core::util::cmp_ignore_case(&left.display_name, &right.display_name))
             .then_with(|| left.id.cmp(&right.id))
     });
 }
@@ -74,7 +74,7 @@ fn compare(
     notes: &BTreeMap<String, String>,
 ) -> Ordering {
     match key {
-        SortKey::Name => name_key(left).cmp(&name_key(right)),
+        SortKey::Name => rbu_core::util::cmp_ignore_case(&left.display_name, &right.display_name),
         SortKey::Publisher => optional_text(left.publisher.as_deref(), right.publisher.as_deref()),
         SortKey::Version => optional_text(left.version.as_deref(), right.version.as_deref()),
         SortKey::Size => optional_value(left.estimated_size_bytes, right.estimated_size_bytes),
@@ -87,10 +87,6 @@ fn compare(
     }
 }
 
-fn name_key(app: &AppEntry) -> String {
-    app.display_name.to_lowercase()
-}
-
 fn note<'a>(app: &'a AppEntry, notes: &'a BTreeMap<String, String>) -> Option<&'a str> {
     notes
         .get(&app.id)
@@ -101,7 +97,7 @@ fn note<'a>(app: &'a AppEntry, notes: &'a BTreeMap<String, String>) -> Option<&'
 
 fn optional_text(left: Option<&str>, right: Option<&str>) -> Ordering {
     match (left, right) {
-        (Some(left), Some(right)) => left.to_lowercase().cmp(&right.to_lowercase()),
+        (Some(left), Some(right)) => rbu_core::util::cmp_ignore_case(left, right),
         (Some(_), None) => Ordering::Less,
         (None, Some(_)) => Ordering::Greater,
         (None, None) => Ordering::Equal,

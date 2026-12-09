@@ -90,6 +90,7 @@ impl InstallerHeuristics {
             .collect();
 
         apps.par_iter_mut().zip(pending).for_each(|(app, pending)| {
+            let mut pre_parsed = None;
             if app.installer_type == InstallerType::Unknown {
                 app.installer_type = match pending {
                     Pending::Resolved(installer_type) => installer_type,
@@ -102,11 +103,15 @@ impl InstallerHeuristics {
                             .flatten()
                             .copied()
                             .collect::<Vec<_>>();
-                        classify(app, &commands, &found)
+                        let detected = classify(app, &commands, &found);
+                        if app.quiet_uninstall_string.is_none() && commands.len() == 1 {
+                            pre_parsed = commands.into_iter().next();
+                        }
+                        detected
                     }
                 };
             }
-            self.update_quiet(app);
+            self.update_quiet_with_parsed(app, pre_parsed);
         });
     }
 
@@ -123,6 +128,10 @@ impl InstallerHeuristics {
     }
 
     fn update_quiet(&self, app: &mut AppEntry) {
+        self.update_quiet_with_parsed(app, None);
+    }
+
+    fn update_quiet_with_parsed(&self, app: &mut AppEntry, pre_parsed: Option<ParsedCommand>) {
         if app.installer_type == InstallerType::AppX {
             app.quiet_support = QuietSupport::Supported;
             return;
@@ -140,44 +149,7 @@ impl InstallerHeuristics {
             return;
         }
 
-        let Some(raw) = app.uninstall_string.clone() else {
-            return;
-        };
-        let parsed = parse_command(&raw, self.fs.as_ref());
         let quiet = match app.installer_type {
-            InstallerType::Msi => synthesize_msi(&parsed),
-            InstallerType::InnoSetup => append_arguments(
-                &parsed,
-                &["/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/SP-"],
-            ),
-            InstallerType::Nsis => append_nsis_switch(&parsed),
-            InstallerType::InstallShield => {
-                app.quiet_support = QuietSupport::Uncertain;
-                append_raw_arguments(&parsed, &["/s", "/v\"/qn /norestart\""])
-            }
-            InstallerType::Squirrel => {
-                let mut spec = CommandSpec::from_parsed(&parsed);
-                if !spec
-                    .arguments
-                    .iter()
-                    .any(|argument| argument.as_str() == "--uninstall")
-                {
-                    spec.arguments
-                        .push(CommandArgument::Quoted("--uninstall".to_string()));
-                }
-                if !spec
-                    .arguments
-                    .iter()
-                    .any(|argument| argument.as_str() == "-s")
-                {
-                    spec.arguments
-                        .push(CommandArgument::Quoted("-s".to_string()));
-                }
-                Some(spec.command_line())
-            }
-            InstallerType::Burn => {
-                append_arguments(&parsed, &["/uninstall", "/quiet", "/norestart"])
-            }
             InstallerType::Winget => app.id.strip_prefix("winget:").map(|id| {
                 format!("winget uninstall --id {id} --silent --accept-source-agreements")
             }),
@@ -193,6 +165,58 @@ impl InstallerHeuristics {
             | InstallerType::Steam
             | InstallerType::Portable
             | InstallerType::Unknown => None,
+            InstallerType::Msi
+            | InstallerType::InnoSetup
+            | InstallerType::Nsis
+            | InstallerType::InstallShield
+            | InstallerType::Squirrel
+            | InstallerType::Burn => {
+                let parsed = match pre_parsed {
+                    Some(parsed) => parsed,
+                    None => {
+                        let Some(raw) = app.uninstall_string.as_deref() else {
+                            return;
+                        };
+                        parse_command(raw, self.fs.as_ref())
+                    }
+                };
+                match app.installer_type {
+                    InstallerType::Msi => synthesize_msi(&parsed),
+                    InstallerType::InnoSetup => append_arguments(
+                        &parsed,
+                        &["/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/SP-"],
+                    ),
+                    InstallerType::Nsis => append_nsis_switch(&parsed),
+                    InstallerType::InstallShield => {
+                        app.quiet_support = QuietSupport::Uncertain;
+                        append_raw_arguments(&parsed, &["/s", "/v\"/qn /norestart\""])
+                    }
+                    InstallerType::Squirrel => {
+                        let mut spec = CommandSpec::from_parsed(&parsed);
+                        if !spec
+                            .arguments
+                            .iter()
+                            .any(|argument| argument.as_str() == "--uninstall")
+                        {
+                            spec.arguments
+                                .push(CommandArgument::Quoted("--uninstall".to_string()));
+                        }
+                        if !spec
+                            .arguments
+                            .iter()
+                            .any(|argument| argument.as_str() == "-s")
+                        {
+                            spec.arguments
+                                .push(CommandArgument::Quoted("-s".to_string()));
+                        }
+                        Some(spec.command_line())
+                    }
+                    InstallerType::Burn => {
+                        append_arguments(&parsed, &["/uninstall", "/quiet", "/norestart"])
+                    }
+                    _ => None,
+                }
+            }
         };
 
         if let Some(quiet) = quiet {

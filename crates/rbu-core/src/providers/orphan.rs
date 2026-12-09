@@ -1,6 +1,8 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use rayon::prelude::*;
+
 use crate::error::ProviderError;
 use crate::model::{AppEntry, AppSource, InstallerType};
 use crate::paths::SystemPaths;
@@ -68,14 +70,23 @@ impl OrphanScanner {
 
     /// Scan after the provider pass so claimed install locations can be excluded.
     pub fn discover(&self, known: &[AppEntry]) -> Result<Vec<AppEntry>, ProviderError> {
+        let normalized_roots: Vec<String> = self
+            .roots
+            .iter()
+            .map(|root| normalize_path_key(root))
+            .collect();
         let mut claimed: Vec<String> = known
             .iter()
             .filter_map(|app| app.install_location.as_deref())
             .map(normalize_path_key)
             .collect();
         for app in known {
-            self.claim_command_parent(&mut claimed, app.uninstall_string.as_deref());
-            self.claim_command_parent(&mut claimed, app.display_icon.as_deref());
+            self.claim_command_parent(
+                &mut claimed,
+                &normalized_roots,
+                app.uninstall_string.as_deref(),
+            );
+            self.claim_command_parent(&mut claimed, &normalized_roots, app.display_icon.as_deref());
         }
 
         let known_names: Vec<(String, String)> = known
@@ -89,59 +100,66 @@ impl OrphanScanner {
             .filter(|(name, _)| !name.is_empty())
             .collect();
 
-        let mut orphans = Vec::new();
-        for root in &self.roots {
-            if !self.fs.is_dir(root) {
-                continue;
-            }
-            let entries = match self.fs.read_dir(root) {
+        let candidates: Vec<(PathBuf, String, String)> = self
+            .roots
+            .iter()
+            .filter(|root| self.fs.is_dir(root))
+            .flat_map(|root| match self.fs.read_dir(root) {
                 Ok(entries) => entries,
                 Err(error) => {
                     tracing::warn!(path = %root.display(), error = %error, "failed to scan orphan root");
-                    continue;
+                    Vec::new()
                 }
-            };
-
-            for entry in entries {
+            })
+            .filter_map(|entry| {
                 if !entry.is_dir {
-                    continue;
+                    return None;
                 }
-                let Some(name) = entry.path.file_name().and_then(|name| name.to_str()) else {
-                    continue;
-                };
-                if name.starts_with('.') || is_generic_directory(name) {
-                    continue;
+                let name = entry.path.file_name().and_then(|name| name.to_str())?.to_string();
+                if name.starts_with('.') || is_generic_directory(&name) {
+                    return None;
                 }
-                if matches_known_name(name, &known_names) {
-                    continue;
+                if matches_known_name(&name, &known_names) {
+                    return None;
                 }
                 let candidate = normalize_path_key(&entry.path);
                 if claimed
                     .iter()
                     .any(|claimed_path| paths_overlap(claimed_path, &candidate))
                 {
-                    continue;
+                    return None;
                 }
-                if !self.contains_executable(&entry.path, 2) {
-                    continue;
-                }
+                Some((entry.path, name, candidate))
+            })
+            .collect();
 
+        let orphans = candidates
+            .into_par_iter()
+            .filter_map(|(path, name, candidate)| {
+                if !self.contains_executable(&path, 2) {
+                    return None;
+                }
                 let mut app = AppEntry::new(
                     stable_id("orphan", &[&candidate]),
-                    name.to_string(),
+                    name,
                     AppSource::Orphaned,
                 );
-                app.install_location = Some(entry.path);
+                app.install_location = Some(path);
                 app.is_orphaned = true;
                 app.installer_type = InstallerType::Unknown;
-                orphans.push(app);
-            }
-        }
+                Some(app)
+            })
+            .collect();
 
         Ok(orphans)
     }
 
-    fn claim_command_parent(&self, claimed: &mut Vec<String>, command: Option<&str>) {
+    fn claim_command_parent(
+        &self,
+        claimed: &mut Vec<String>,
+        normalized_roots: &[String],
+        command: Option<&str>,
+    ) {
         let Some(executable) = command.and_then(exe_path_from_command) else {
             return;
         };
@@ -152,10 +170,9 @@ impl OrphanScanner {
         if parent.is_empty() {
             return;
         }
-        let inside_root = self.roots.iter().any(|root| {
-            let root = normalize_path_key(root);
-            parent != root && path_is_within(&parent, &root)
-        });
+        let inside_root = normalized_roots
+            .iter()
+            .any(|root| parent != *root && path_is_within(&parent, root));
         if inside_root {
             claimed.push(parent);
         }

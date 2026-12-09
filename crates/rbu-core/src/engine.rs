@@ -107,9 +107,7 @@ impl DiscoveryEngine {
         }
 
         apps.sort_by(|left, right| {
-            left.display_name
-                .to_lowercase()
-                .cmp(&right.display_name.to_lowercase())
+            crate::util::cmp_ignore_case(&left.display_name, &right.display_name)
                 .then_with(|| left.id.cmp(&right.id))
         });
 
