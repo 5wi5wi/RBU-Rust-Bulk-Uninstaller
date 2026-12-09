@@ -132,7 +132,7 @@ fn build(
             Some(Sized { app, bytes })
         })
         .collect();
-    apps.sort_unstable_by(|a, b| b.bytes.cmp(&a.bytes));
+    apps.sort_unstable_by_key(|a| std::cmp::Reverse(a.bytes));
     if apps.is_empty() {
         return Vec::new();
     }
