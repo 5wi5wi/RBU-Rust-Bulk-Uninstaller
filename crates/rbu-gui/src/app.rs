@@ -227,10 +227,7 @@ impl RbuApp {
                     self.startup.loading = true;
                 }
                 GuiEvent::StartupLoaded(listing) => {
-                    self.startup.listing = Some(listing);
-                    self.startup.loading = false;
-                    self.startup.busy = false;
-                    self.startup.error = None;
+                    self.startup.set_listing(listing);
                 }
                 GuiEvent::StartupFailed(message) => {
                     self.startup.loading = false;
@@ -312,8 +309,13 @@ impl RbuApp {
         }
 
         if ctx.input_mut(|input| input.consume_key(Modifiers::CTRL, Key::F)) {
-            self.change_tab(Tab::Applications);
-            self.focus_search = true;
+            // Ctrl+F searches the tab in front of the user.
+            if self.tab == Tab::Startup {
+                self.startup.focus_search = true;
+            } else {
+                self.change_tab(Tab::Applications);
+                self.focus_search = true;
+            }
         }
 
         if !self.scanning && ctx.input_mut(|input| input.consume_key(Modifiers::NONE, Key::F5)) {
@@ -682,13 +684,17 @@ impl RbuApp {
                             self.model.visible_count(),
                             self.model.apps.len()
                         ),
-                        Tab::Startup => match &self.startup.listing {
-                            Some(listing) => format!(
-                                "{} enabled · {} startup items",
-                                listing.entries.iter().filter(|entry| entry.enabled).count(),
-                                listing.entries.len()
-                            ),
+                        Tab::Startup => match self.startup.listing.as_ref() {
                             None => "Loading startup entries…".to_owned(),
+                            Some(listing) => {
+                                let enabled =
+                                    listing.entries.iter().filter(|entry| entry.enabled).count();
+                                let total = listing.entries.len();
+                                let filtered = !self.startup.query.is_empty()
+                                    || self.startup.filters.active_count() > 0;
+                                let shown = self.startup.row_count();
+                                startup_summary(shown, total, enabled, filtered)
+                            }
                         },
                         Tab::Hidden => format!(
                             "{} hidden · {} shown",
@@ -804,7 +810,27 @@ impl RbuApp {
                 self.app_table(ui);
             }
             Tab::Startup => {
-                ui::startup::show(ui, &mut self.startup, &self.command_tx);
+                let mut actions = Vec::new();
+                ui::startup::show(
+                    ui,
+                    &mut self.startup,
+                    &self.command_tx,
+                    self.elevated,
+                    &mut actions,
+                );
+                for action in actions {
+                    match action {
+                        ui::startup::StartupAction::Copy { label, text } => {
+                            ui.ctx().copy_text(text);
+                            self.set_status(format!("Copied {label} to clipboard"));
+                        }
+                        ui::startup::StartupAction::OpenLocation { command } => {
+                            let _ = self
+                                .command_tx
+                                .send(GuiCommand::OpenStartupLocation { command });
+                        }
+                    }
+                }
             }
         }
     }
@@ -1447,6 +1473,16 @@ enum TopBarDensity {
     Tight,
 }
 
+/// Startup status line. A filtered view leads with how many rows survived the
+/// chips and the search; an unfiltered one keeps the plain totals.
+fn startup_summary(shown: usize, total: usize, enabled: usize, filtered: bool) -> String {
+    if filtered {
+        format!("{shown} shown / {total} startup items · {enabled} enabled")
+    } else {
+        format!("{enabled} enabled · {total} startup items")
+    }
+}
+
 fn top_bar_density(width: f32) -> TopBarDensity {
     if width >= FULL_TOP_BAR_WIDTH {
         TopBarDensity::Full
@@ -1499,6 +1535,25 @@ mod tests {
         assert!(compact_top_bar(960.0));
         assert!(compact_top_bar(1179.9));
         assert!(!compact_top_bar(1180.0));
+    }
+
+    #[test]
+    fn startup_summary_leads_with_shown_rows_only_when_filtered() {
+        // Unfiltered keeps the documented total.
+        assert_eq!(
+            startup_summary(50, 50, 44, false),
+            "44 enabled · 50 startup items"
+        );
+        // Filtered leads with what survived the chips and search.
+        assert_eq!(
+            startup_summary(12, 50, 44, true),
+            "12 shown / 50 startup items · 44 enabled"
+        );
+        // A filtered view that matches nothing still states the totals.
+        assert_eq!(
+            startup_summary(0, 50, 44, true),
+            "0 shown / 50 startup items · 44 enabled"
+        );
     }
 
     #[test]

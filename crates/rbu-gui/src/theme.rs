@@ -112,6 +112,25 @@ struct IconTint {
     foreground: Color32,
 }
 
+/// Muted category tones for metadata pills.
+///
+/// Deliberately outside the status tones: a startup source or scope says what
+/// an entry *is*, not whether it is healthy, so it must never borrow
+/// success/warning/danger.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PillTone {
+    Quiet,
+    Accent,
+}
+
+/// Fill and text for a [`PillTone`], both taken from the active palette.
+pub fn pill(tokens: &Tokens, tone: PillTone) -> (Color32, Color32) {
+    match tone {
+        PillTone::Quiet => (tokens.sunken, tokens.text_muted),
+        PillTone::Accent => (tokens.accent_soft, tokens.accent_text),
+    }
+}
+
 const ICON_TINTS_LIGHT: [IconTint; 8] = [
     IconTint {
         background: Color32::from_rgb(227, 238, 250),
@@ -672,6 +691,38 @@ mod tests {
                     treemap_hover(dark, tint.background),
                     4.5,
                     &format!("{label} treemap hover"),
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn startup_pill_colors_meet_contrast_targets() {
+        for (palette, label) in [(&LIGHT, "light"), (&DARK, "dark")] {
+            for tone in [PillTone::Quiet, PillTone::Accent] {
+                let (fill, text) = pill(palette, tone);
+                assert_contrast(text, fill, 4.5, &format!("{label} startup pill {tone:?}"));
+            }
+            // Disabled startup rows swap the tinted avatar for this flat tile.
+            assert_contrast(
+                palette.text_muted,
+                palette.sunken,
+                4.5,
+                &format!("{label} disabled startup avatar"),
+            );
+            // Disabled rows and command cells keep muted text while the row is
+            // hovered or pressed, so those fills must stay readable too.
+            for fill in [
+                palette.canvas,
+                palette.surface,
+                palette.hover,
+                palette.pressed,
+            ] {
+                assert_contrast(
+                    palette.text_muted,
+                    fill,
+                    4.5,
+                    &format!("{label} startup row text"),
                 );
             }
         }

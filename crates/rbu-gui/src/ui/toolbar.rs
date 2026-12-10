@@ -1,9 +1,104 @@
-use egui::{pos2, CornerRadius, FontId, Margin, Stroke, StrokeKind, TextEdit, Ui, Vec2};
+use egui::{pos2, CornerRadius, FontId, Margin, Response, Stroke, StrokeKind, TextEdit, Ui, Vec2};
 
 use crate::state::filters::Filters;
 use crate::state::view_model::AppListModel;
 use crate::theme;
 use crate::ui::{chip, ghost_button};
+
+/// Sunken search field with a painted magnifier and the `Ctrl+F` keycap hint.
+///
+/// Shared by the Applications, Hidden and Startup toolbars so the field reads
+/// the same everywhere. Callers react to `changed()` and to "Clear" themselves.
+pub fn search_field(
+    ui: &mut Ui,
+    id: egui::Id,
+    text: &mut String,
+    hint: &str,
+    focus: &mut bool,
+) -> Response {
+    let tokens = *theme::tokens(ui);
+    let width = if ui.available_width() >= 760.0 {
+        300.0
+    } else {
+        240.0
+    };
+    let response = ui
+        .scope(|ui| {
+            let widgets = &mut ui.style_mut().visuals.widgets;
+            for state in [
+                &mut widgets.noninteractive,
+                &mut widgets.inactive,
+                &mut widgets.hovered,
+                &mut widgets.active,
+            ] {
+                state.bg_stroke = Stroke::NONE;
+                state.corner_radius = CornerRadius::same(6);
+            }
+            ui.add(
+                TextEdit::singleline(text)
+                    .id(id)
+                    .hint_text(hint)
+                    .background_color(tokens.sunken)
+                    .margin(Margin {
+                        left: 26,
+                        right: 10,
+                        top: 4,
+                        bottom: 4,
+                    })
+                    .desired_width(width),
+            )
+        })
+        .inner;
+
+    if *focus {
+        response.request_focus();
+        *focus = false;
+    }
+
+    let rect = response.rect;
+    let glyph_color = if response.has_focus() {
+        tokens.accent
+    } else {
+        tokens.text_faint
+    };
+    let center = pos2(rect.left() + 13.0, rect.center().y);
+    let glyph = Stroke::new(1.4, glyph_color);
+    ui.painter().circle_stroke(center, 3.4, glyph);
+    ui.painter().line_segment(
+        [
+            pos2(center.x + 2.6, center.y + 2.6),
+            pos2(center.x + 5.6, center.y + 5.6),
+        ],
+        glyph,
+    );
+
+    if text.is_empty() && !response.has_focus() {
+        let galley = ui.painter().layout_no_wrap(
+            "Ctrl+F".to_owned(),
+            FontId::proportional(10.0),
+            tokens.text_faint,
+        );
+        let size = Vec2::new(galley.size().x + 10.0, 16.0);
+        let key_rect = egui::Rect::from_center_size(
+            pos2(rect.right() - 8.0 - size.x / 2.0, rect.center().y),
+            size,
+        );
+        ui.painter().rect(
+            key_rect,
+            3.0,
+            tokens.surface,
+            Stroke::new(1.0, tokens.border),
+            StrokeKind::Inside,
+        );
+        ui.painter().galley(
+            key_rect.center() - galley.size() / 2.0,
+            galley,
+            tokens.text_faint,
+        );
+    }
+
+    response
+}
 
 /// Returns true when a persisted filter changed.
 pub fn show(
@@ -14,90 +109,17 @@ pub fn show(
 ) -> bool {
     let mut filters_changed = false;
     let before = model.filters.clone();
-    let search_width = if ui.available_width() >= 760.0 {
-        300.0
-    } else {
-        240.0
-    };
 
     ui.horizontal_wrapped(|ui| {
-        let tokens = *theme::tokens(ui);
-        let response = ui
-            .scope(|ui| {
-                let widgets = &mut ui.style_mut().visuals.widgets;
-                for state in [
-                    &mut widgets.noninteractive,
-                    &mut widgets.inactive,
-                    &mut widgets.hovered,
-                    &mut widgets.active,
-                ] {
-                    state.bg_stroke = Stroke::NONE;
-                    state.corner_radius = CornerRadius::same(6);
-                }
-                ui.add(
-                    TextEdit::singleline(&mut model.search)
-                        .id(search_id)
-                        .hint_text("Search apps, publishers, paths…")
-                        .background_color(tokens.sunken)
-                        .margin(Margin {
-                            left: 26,
-                            right: 10,
-                            top: 4,
-                            bottom: 4,
-                        })
-                        .desired_width(search_width),
-                )
-            })
-            .inner;
-
-        if *focus_search {
-            response.request_focus();
-            *focus_search = false;
-        }
+        let response = search_field(
+            ui,
+            search_id,
+            &mut model.search,
+            "Search apps, publishers, paths…",
+            focus_search,
+        );
         if response.changed() {
             model.recompute();
-        }
-
-        let rect = response.rect;
-        let glyph_color = if response.has_focus() {
-            tokens.accent
-        } else {
-            tokens.text_faint
-        };
-        let center = pos2(rect.left() + 13.0, rect.center().y);
-        let glyph = Stroke::new(1.4, glyph_color);
-        ui.painter().circle_stroke(center, 3.4, glyph);
-        ui.painter().line_segment(
-            [
-                pos2(center.x + 2.6, center.y + 2.6),
-                pos2(center.x + 5.6, center.y + 5.6),
-            ],
-            glyph,
-        );
-
-        if model.search.is_empty() && !response.has_focus() {
-            let galley = ui.painter().layout_no_wrap(
-                "Ctrl+F".to_owned(),
-                FontId::proportional(10.0),
-                tokens.text_faint,
-            );
-            let size = Vec2::new(galley.size().x + 10.0, 16.0);
-            let key_rect = egui::Rect::from_center_size(
-                pos2(rect.right() - 8.0 - size.x / 2.0, rect.center().y),
-                size,
-            );
-            ui.painter().rect(
-                key_rect,
-                3.0,
-                tokens.surface,
-                Stroke::new(1.0, tokens.border),
-                StrokeKind::Inside,
-            );
-            ui.painter().galley(
-                key_rect.center() - galley.size() / 2.0,
-                galley,
-                tokens.text_faint,
-            );
         }
 
         if !model.search.is_empty() && ghost_button(ui, "Clear").clicked() {

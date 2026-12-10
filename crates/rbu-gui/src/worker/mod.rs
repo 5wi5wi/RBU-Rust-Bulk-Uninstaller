@@ -12,8 +12,8 @@ use rbu_core::{
     is_dead_registry_entry, remove_dead_registry_entries, AppEntry, CleanupOptions, CleanupReport,
     ConfidenceLevel, DeadRegistryRemovalResult, DeleteMode, DiscoveryReport, ElevationError,
     JunkCandidate, JunkFailure, ProgramFilesReport, ProgramFilesScanner, QueueControl, QueueEvent,
-    QueueEvents, QueueSummary, RemoveOutcome, SafetyEngine, StartupError, StartupListing,
-    UninstallQueue,
+    QueueEvents, QueueSummary, RealFileSystem, RemoveOutcome, SafetyEngine, StartupError,
+    StartupListing, UninstallQueue,
 };
 
 use crate::state::restart::{self, RestartState};
@@ -59,6 +59,10 @@ pub enum GuiCommand {
     },
     OpenFolder {
         path: PathBuf,
+    },
+    /// Open the folder that holds the executable named by a startup command.
+    OpenStartupLocation {
+        command: String,
     },
     RestartElevated {
         state: RestartState,
@@ -312,6 +316,49 @@ fn run_worker(ctx: Context, commands: Receiver<GuiCommand>, events: Sender<GuiEv
                         GuiEvent::OperationFailed(format!(
                             "Could not open {}: {error}",
                             path.display()
+                        )),
+                    );
+                }
+            }
+            GuiCommand::OpenStartupLocation { command } => {
+                // The same tokenizer the runner uses, so quoted paths, env vars
+                // and unquoted paths with spaces all resolve predictably.
+                let parsed = rbu_core::parse_command(&command, &RealFileSystem);
+                let parent = parsed
+                    .program
+                    .parent()
+                    .filter(|parent| !parent.as_os_str().is_empty());
+                let Some(parent) = parent else {
+                    emit(
+                        &ctx,
+                        &events,
+                        GuiEvent::OperationFailed(format!(
+                            "Could not resolve a file location from {command}"
+                        )),
+                    );
+                    continue;
+                };
+                if !parent.is_dir() {
+                    emit(
+                        &ctx,
+                        &events,
+                        GuiEvent::OperationFailed(format!(
+                            "{} is no longer available",
+                            parent.display()
+                        )),
+                    );
+                    continue;
+                }
+                if let Err(error) = std::process::Command::new("explorer.exe")
+                    .arg(parent)
+                    .spawn()
+                {
+                    emit(
+                        &ctx,
+                        &events,
+                        GuiEvent::OperationFailed(format!(
+                            "Could not open {}: {error}",
+                            parent.display()
                         )),
                     );
                 }

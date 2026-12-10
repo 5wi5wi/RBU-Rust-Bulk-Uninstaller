@@ -12,7 +12,7 @@ use crate::state::view_model::{
     AppListModel,
 };
 use crate::theme;
-use crate::ui::{app_icon, badge, certificate_tone, status_cell, Tone};
+use crate::ui::{app_icon, badge, certificate_tone, sort_chevron, status_cell, Tone};
 use crate::worker::icons::{IconCache, IconRequest};
 
 pub enum RowAction {
@@ -634,29 +634,45 @@ fn sortable_header(
     header.col(|ui| {
         let tokens = theme::tokens(ui);
         let sort_label = text.to_owned();
-        let label = if current == key {
-            format!("{text} {}", if ascending { "↑" } else { "↓" })
-        } else {
-            text.to_owned()
-        };
-        let color = if current == key {
+        let active = current == key;
+        let color = if active {
             tokens.text
         } else {
             tokens.text_muted
         };
-        let text = RichText::new(label)
+        let label = RichText::new(text)
             .font(FontId::new(11.0, theme::semibold_family()))
             .color(color);
-        let button = egui::Button::new(text).frame(false);
+        let button = egui::Button::new(label).frame(false);
+        // The chevron is painted in the same 7x4 triangle the Startup table
+        // uses, so both tables share one sort indicator and no font glyph.
+        let mut chevron = None;
         let response = if right_aligned {
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.add_space(8.0);
+                if active {
+                    chevron = Some(
+                        ui.allocate_exact_size(Vec2::new(8.0, 14.0), Sense::hover())
+                            .0,
+                    );
+                }
                 ui.add(button)
             })
             .inner
         } else {
-            ui.add(button)
+            let response = ui.add(button);
+            if active {
+                ui.add_space(4.0);
+                chevron = Some(
+                    ui.allocate_exact_size(Vec2::new(8.0, 14.0), Sense::hover())
+                        .0,
+                );
+            }
+            response
         };
+        if let Some(rect) = chevron {
+            sort_chevron(ui, rect, ascending, color);
+        }
         if response
             .on_hover_text(format!("Sort by {sort_label}"))
             .clicked()
@@ -793,6 +809,90 @@ mod tests {
             assert!(width >= columns.min_width());
         }
         assert!(visible_columns(950.0).publisher);
+    }
+
+    /// Paints the real table headlessly: the painted sort chevron must appear
+    /// for both the left-aligned and the right-aligned (Size) header and no
+    /// header label may be cut by its cell.
+    #[test]
+    fn header_chevron_paints_without_clipping_labels() {
+        use crate::state::settings::ThemeSetting;
+        use crate::worker::icons::{IconCache, IconRequest};
+        use rbu_core::{AppEntry, AppSource};
+        use std::sync::mpsc;
+
+        for theme_setting in [ThemeSetting::Light, ThemeSetting::Dark] {
+            for sort in [
+                crate::state::sort::SortSpec {
+                    key: crate::state::sort::SortKey::Name,
+                    ascending: true,
+                },
+                crate::state::sort::SortSpec {
+                    key: crate::state::sort::SortKey::Size,
+                    ascending: false,
+                },
+            ] {
+                let ctx = egui::Context::default();
+                theme::install_fonts(&ctx);
+                let mut applied_theme = None;
+                let mut applied_dark = None;
+                theme::apply(&ctx, theme_setting, &mut applied_theme, &mut applied_dark);
+
+                let mut model = AppListModel::default();
+                model.apps = vec![
+                    AppEntry::new("a", "Alpha", AppSource::Registry),
+                    AppEntry::new("b", "Beta", AppSource::Msi),
+                ];
+                model.sort = sort.clone();
+                model.recompute();
+                let mut icons = IconCache::default();
+                let (requests, _service) = mpsc::channel::<IconRequest>();
+                let mut actions = Vec::new();
+                let mut chevrons = 0;
+                let mut clipped = Vec::new();
+                for _ in 0..2 {
+                    let input = egui::RawInput {
+                        screen_rect: Some(egui::Rect::from_min_size(
+                            egui::Pos2::ZERO,
+                            egui::vec2(960.0, 600.0),
+                        )),
+                        ..Default::default()
+                    };
+                    let output = ctx.run_ui(input, |ui| {
+                        egui::Frame::new()
+                            .inner_margin(egui::Margin::symmetric(12, 10))
+                            .show(ui, |ui| {
+                                show(ui, &model, &mut icons, &requests, None, false, &mut actions);
+                            });
+                    });
+                    chevrons = output
+                        .shapes
+                        .iter()
+                        .filter(|clipped_shape| {
+                            matches!(&clipped_shape.shape,
+                                egui::Shape::Path(path) if path.closed && path.points.len() == 3)
+                        })
+                        .count();
+                    for clipped_shape in &output.shapes {
+                        let egui::Shape::Text(text) = &clipped_shape.shape else {
+                            continue;
+                        };
+                        let rect = egui::Rect::from_min_size(text.pos, text.galley.size());
+                        if rect.right() > clipped_shape.clip_rect.right() + 0.5 {
+                            clipped.push(text.galley.text().to_owned());
+                        }
+                    }
+                }
+                assert_eq!(
+                    chevrons, 1,
+                    "{theme_setting:?} painted {chevrons} sort chevrons"
+                );
+                assert!(
+                    clipped.is_empty(),
+                    "{theme_setting:?} cut header text: {clipped:?}"
+                );
+            }
+        }
     }
 
     #[test]

@@ -19,6 +19,30 @@ pub enum SortKey {
     Note,
 }
 
+/// Direction of a column sort.
+///
+/// [`SortSpec`] keeps its `ascending` bool for persisted compatibility; new
+/// sortable views spell the same state out so a direction can be compared.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum SortDirection {
+    #[default]
+    Asc,
+    Desc,
+}
+
+impl SortDirection {
+    pub fn is_ascending(self) -> bool {
+        matches!(self, Self::Asc)
+    }
+
+    pub fn toggled(self) -> Self {
+        match self {
+            Self::Asc => Self::Desc,
+            Self::Desc => Self::Asc,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct SortSpec {
