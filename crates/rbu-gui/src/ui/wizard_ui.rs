@@ -1,3 +1,4 @@
+use std::collections::BTreeSet;
 use std::sync::mpsc::Sender;
 
 use egui::{Align, Layout, Margin, RichText, ScrollArea, Ui};
@@ -45,12 +46,18 @@ fn step_state(step: WizardStep, candidate: WizardStep) -> StepState {
     }
 }
 
+pub struct WizardOutput {
+    pub restart: bool,
+    pub remove_dead: Vec<String>,
+}
+
 pub fn show(
     ui: &mut Ui,
     wizard: &mut WizardState,
     commands: &Sender<GuiCommand>,
     elevated: bool,
-) -> bool {
+    dead: &BTreeSet<String>,
+) -> WizardOutput {
     let tokens = *theme::tokens(ui);
     ui.set_max_width(980.0);
     ui.horizontal(|ui| {
@@ -80,25 +87,24 @@ pub fn show(
     step_indicator(ui, wizard.step);
     ui.add_space(12.0);
 
-    let restart = match wizard.step {
-        WizardStep::Review => review(ui, wizard, elevated),
-        WizardStep::Options => options(ui, wizard, commands, elevated),
-        WizardStep::Running => {
-            running(ui, wizard, commands);
-            false
-        }
-        WizardStep::Leftovers => {
-            leftovers(ui, wizard, commands);
-            false
-        }
-        WizardStep::Done => {
-            done(ui, wizard);
-            false
-        }
+    let mut output = WizardOutput {
+        restart: false,
+        remove_dead: Vec::new(),
     };
+    match wizard.step {
+        WizardStep::Review => {
+            output.restart = review(ui, wizard, elevated, dead, &mut output.remove_dead)
+        }
+        WizardStep::Options => output.restart = options(ui, wizard, commands, elevated),
+        WizardStep::Running => {
+            output.remove_dead = running(ui, wizard, commands, dead).unwrap_or_default()
+        }
+        WizardStep::Leftovers => leftovers(ui, wizard, commands),
+        WizardStep::Done => output.remove_dead = done(ui, wizard, dead).unwrap_or_default(),
+    }
 
     show_consent(ui.ctx(), wizard, commands);
-    restart
+    output
 }
 
 fn step_indicator(ui: &mut Ui, step: WizardStep) {
@@ -143,6 +149,14 @@ fn step_indicator(ui: &mut Ui, step: WizardStep) {
     });
 }
 
+fn dead_action_label(count: usize) -> String {
+    if count == 1 {
+        "Remove dead registry entry…".to_string()
+    } else {
+        format!("Remove {count} dead registry entries…")
+    }
+}
+
 fn card(ui: &mut Ui, add: impl FnOnce(&mut Ui)) {
     crate::ui::card_frame(ui).show(ui, |ui| {
         ui.set_min_width(ui.available_width());
@@ -150,7 +164,13 @@ fn card(ui: &mut Ui, add: impl FnOnce(&mut Ui)) {
     });
 }
 
-fn review(ui: &mut Ui, wizard: &mut WizardState, elevated: bool) -> bool {
+fn review(
+    ui: &mut Ui,
+    wizard: &mut WizardState,
+    elevated: bool,
+    dead: &BTreeSet<String>,
+    remove_dead: &mut Vec<String>,
+) -> bool {
     let tokens = *theme::tokens(ui);
     let restart = elevation_notice(ui, wizard, elevated);
     let mut remove = None;
@@ -190,6 +210,19 @@ fn review(ui: &mut Ui, wizard: &mut WizardState, elevated: bool) -> bool {
     });
     if let Some(index) = remove {
         wizard.remove_app(index);
+    }
+    let dead_ids = wizard.dead_registry_queued_ids(dead);
+    if !dead_ids.is_empty() {
+        ui.add_space(6.0);
+        notice(
+            ui,
+            Tone::Warning,
+            "Some selected apps have no uninstaller executable and cannot run normally.",
+        );
+        if secondary_button(ui, "Remove dead entries instead…").clicked() {
+            remove_dead.extend(dead_ids);
+            wizard.close();
+        }
     }
     ui.add_space(8.0);
     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -348,8 +381,15 @@ fn options(
     restart
 }
 
-fn running(ui: &mut Ui, wizard: &mut WizardState, commands: &Sender<GuiCommand>) {
+fn running(
+    ui: &mut Ui,
+    wizard: &mut WizardState,
+    commands: &Sender<GuiCommand>,
+    dead: &BTreeSet<String>,
+) -> Option<Vec<String>> {
     let tokens = *theme::tokens(ui);
+    let queue_finished = wizard.queue_finished();
+    let mut remove_dead = None;
     let fraction = if wizard.total == 0 {
         0.0
     } else {
@@ -365,26 +405,28 @@ fn running(ui: &mut Ui, wizard: &mut WizardState, commands: &Sender<GuiCommand>)
         wizard.finished, wizard.total
     )));
     ui.add_space(6.0);
-    ui.horizontal(|ui| {
-        if danger_button(ui, "Abort")
-            .on_hover_text("Stop the queue after the current app")
-            .clicked()
-        {
-            let _ = commands.send(GuiCommand::QueueControl(QueueControl::Abort));
-        }
-        if secondary_button(ui, "Skip current")
-            .on_hover_text("Skip the app that is running now")
-            .clicked()
-        {
-            let _ = commands.send(GuiCommand::QueueControl(QueueControl::SkipCurrent));
-        }
-    });
+    if !queue_finished {
+        ui.horizontal(|ui| {
+            if danger_button(ui, "Abort")
+                .on_hover_text("Stop the queue after the current app")
+                .clicked()
+            {
+                let _ = commands.send(GuiCommand::QueueControl(QueueControl::Abort));
+            }
+            if secondary_button(ui, "Skip current")
+                .on_hover_text("Skip the app that is running now")
+                .clicked()
+            {
+                let _ = commands.send(GuiCommand::QueueControl(QueueControl::SkipCurrent));
+            }
+        });
+    }
     ui.add_space(8.0);
 
-    let queue_finished = wizard.total > 0 && wizard.finished >= wizard.total;
     if queue_finished {
         let failed_count = wizard.failed_results().count();
         let succeeded = wizard.succeeded_count();
+        let dead_failed = wizard.dead_registry_failed_ids(dead);
         if failed_count > 0 {
             notice(
                 ui,
@@ -428,6 +470,13 @@ fn running(ui: &mut Ui, wizard: &mut WizardState, commands: &Sender<GuiCommand>)
             }
             if ghost_button(ui, "Close").clicked() {
                 wizard.close();
+            }
+            if !dead_failed.is_empty() {
+                let label = dead_action_label(dead_failed.len());
+                if secondary_button(ui, label).clicked() {
+                    wizard.close();
+                    remove_dead = Some(dead_failed);
+                }
             }
         });
         ui.add_space(8.0);
@@ -493,6 +542,7 @@ fn running(ui: &mut Ui, wizard: &mut WizardState, commands: &Sender<GuiCommand>)
                 });
         });
     }
+    remove_dead
 }
 
 fn leftovers(ui: &mut Ui, wizard: &mut WizardState, commands: &Sender<GuiCommand>) {
@@ -748,8 +798,9 @@ fn stat(ui: &mut Ui, label: &str, value: usize, tone: Tone) {
         });
 }
 
-fn done(ui: &mut Ui, wizard: &mut WizardState) {
+fn done(ui: &mut Ui, wizard: &mut WizardState, dead: &BTreeSet<String>) -> Option<Vec<String>> {
     let tokens = *theme::tokens(ui);
+    let mut remove_dead = None;
     if let Some(report) = &wizard.cleanup {
         let recycled = report
             .results
@@ -842,7 +893,7 @@ fn done(ui: &mut Ui, wizard: &mut WizardState) {
             .filter(|result| {
                 matches!(
                     result.status,
-                    QueueItemStatus::Failed | QueueItemStatus::TimedOut
+                    QueueItemStatus::Failed | QueueItemStatus::TimedOut | QueueItemStatus::Skipped
                 )
             })
             .count();
@@ -871,7 +922,7 @@ fn done(ui: &mut Ui, wizard: &mut WizardState) {
             .filter(|result| {
                 matches!(
                     result.status,
-                    QueueItemStatus::Failed | QueueItemStatus::TimedOut
+                    QueueItemStatus::Failed | QueueItemStatus::TimedOut | QueueItemStatus::Skipped
                 )
             })
             .collect();
@@ -897,7 +948,16 @@ fn done(ui: &mut Ui, wizard: &mut WizardState) {
         if primary_button(ui, "Close").clicked() {
             wizard.close();
         }
+        let dead_failed = wizard.dead_registry_failed_ids(dead);
+        if !dead_failed.is_empty() {
+            let label = dead_action_label(dead_failed.len());
+            if secondary_button(ui, label).clicked() {
+                wizard.close();
+                remove_dead = Some(dead_failed);
+            }
+        }
     });
+    remove_dead
 }
 
 fn show_consent(ctx: &egui::Context, wizard: &mut WizardState, commands: &Sender<GuiCommand>) {

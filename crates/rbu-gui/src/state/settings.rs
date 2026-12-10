@@ -1,14 +1,25 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
+use rbu_core::SystemPaths;
 use serde::{Deserialize, Serialize};
 
 use crate::state::filters::Filters;
 use crate::state::sort::SortSpec;
 
 pub const STATE_VERSION: u32 = 1;
+
+const MIN_WINDOW_WIDTH: f32 = 960.0;
+const MIN_WINDOW_HEIGHT: f32 = 600.0;
+/// Windows clamps the virtual desktop to ±32767; keep a wide margin so a stale
+/// placement from a disconnected monitor cannot restore an unreachable window.
+const SAFE_WINDOW_COORD: f32 = 16_384.0;
+/// At least this much of the window must land inside the safe coordinate range.
+const MIN_VISIBLE_COORD: f32 = 120.0;
+/// Windows reports roughly -32000 for a minimized window.
+const MINIMIZED_WINDOW_COORD: f32 = -30_000.0;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -33,9 +44,47 @@ pub enum Tab {
     #[default]
     Applications,
     Startup,
+    Hidden,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// Last window rectangle in egui points: `x`/`y` are the outer top-left corner,
+/// `width`/`height` the inner (content) size.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct WindowPlacement {
+    pub x: f32,
+    pub y: f32,
+    pub width: f32,
+    pub height: f32,
+    pub maximized: bool,
+}
+
+impl WindowPlacement {
+    /// `None` when the saved rectangle cannot describe a reachable window:
+    /// NaN/infinite values, the Windows minimized sentinel, out-of-range sizes,
+    /// or a position that leaves almost nothing inside the virtual desktop.
+    #[must_use]
+    pub fn sanitized(self) -> Option<Self> {
+        let finite = [self.x, self.y, self.width, self.height]
+            .iter()
+            .all(|value| value.is_finite());
+        if !finite
+            || self.x <= MINIMIZED_WINDOW_COORD
+            || self.y <= MINIMIZED_WINDOW_COORD
+            || !(MIN_WINDOW_WIDTH..=SAFE_WINDOW_COORD).contains(&self.width)
+            || !(MIN_WINDOW_HEIGHT..=SAFE_WINDOW_COORD).contains(&self.height)
+        {
+            return None;
+        }
+        let visible_width =
+            (self.x + self.width).min(SAFE_WINDOW_COORD) - self.x.max(-SAFE_WINDOW_COORD);
+        let visible_height =
+            (self.y + self.height).min(SAFE_WINDOW_COORD) - self.y.max(-SAFE_WINDOW_COORD);
+        (visible_width >= MIN_VISIBLE_COORD && visible_height >= MIN_VISIBLE_COORD).then_some(self)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct PersistedState {
     pub version: u32,
@@ -47,6 +96,11 @@ pub struct PersistedState {
     pub show_treemap: bool,
     pub treemap_scale: TreemapScale,
     pub treemap_hide_games: bool,
+    /// Apps the user chose to keep out of the main list; pruned only by the user.
+    #[serde(default)]
+    pub hidden_app_ids: BTreeSet<String>,
+    #[serde(default)]
+    pub window: Option<WindowPlacement>,
 }
 
 impl Default for PersistedState {
@@ -61,14 +115,32 @@ impl Default for PersistedState {
             show_treemap: true,
             treemap_scale: TreemapScale::default(),
             treemap_hide_games: false,
+            hidden_app_ids: BTreeSet::new(),
+            window: None,
         }
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct LoadOutcome {
     pub state: PersistedState,
     pub warning: Option<String>,
+}
+
+/// `%APPDATA%\rbu\gui-state.json`, the same location the engine worker saves to.
+/// Resolved from the environment so window placement can be read before the GUI
+/// starts and before the engine graph exists.
+pub fn state_path() -> PathBuf {
+    let SystemPaths {
+        appdata,
+        local_appdata,
+        ..
+    } = SystemPaths::detect();
+    appdata
+        .or(local_appdata)
+        .unwrap_or_else(std::env::temp_dir)
+        .join("rbu")
+        .join("gui-state.json")
 }
 
 pub fn load_state(path: &Path) -> LoadOutcome {
@@ -119,9 +191,21 @@ pub fn save_state(path: &Path, state: &PersistedState) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{load_state, save_state, PersistedState, ThemeSetting, TreemapScale};
+    use super::{
+        load_state, save_state, PersistedState, ThemeSetting, TreemapScale, WindowPlacement,
+    };
     use crate::state::filters::Filters;
-    use std::collections::BTreeMap;
+    use std::collections::{BTreeMap, BTreeSet};
+
+    fn placement() -> WindowPlacement {
+        WindowPlacement {
+            x: 240.0,
+            y: 160.0,
+            width: 1280.0,
+            height: 800.0,
+            maximized: false,
+        }
+    }
 
     #[test]
     fn round_trips_state() {
@@ -136,6 +220,11 @@ mod tests {
                 invalid_only: true,
                 ..Filters::default()
             },
+            hidden_app_ids: BTreeSet::from(["Beta".to_string(), "Gamma".to_string()]),
+            window: Some(WindowPlacement {
+                maximized: true,
+                ..placement()
+            }),
             ..PersistedState::default()
         };
         state.notes.insert("app".into(), "note".into());
@@ -143,6 +232,8 @@ mod tests {
         let loaded = load_state(&path);
         assert!(loaded.warning.is_none());
         assert_eq!(loaded.state, state);
+        assert_eq!(loaded.state.hidden_app_ids.len(), 2);
+        assert!(loaded.state.window.is_some_and(|window| window.maximized));
     }
 
     #[test]
@@ -154,6 +245,110 @@ mod tests {
         assert!(loaded.warning.is_none());
         assert_eq!(loaded.state.treemap_scale, TreemapScale::Linear);
         assert!(!loaded.state.treemap_hide_games);
+    }
+
+    #[test]
+    fn legacy_state_without_hidden_or_window_fields_uses_defaults() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("gui-state.json");
+        std::fs::write(
+            &path,
+            r#"{"version":1,"theme":"dark","show_treemap":false,"last_tab":"applications"}"#,
+        )
+        .unwrap();
+        let loaded = load_state(&path);
+        assert!(loaded.warning.is_none());
+        assert_eq!(loaded.state.theme, ThemeSetting::Dark);
+        assert!(!loaded.state.show_treemap);
+        assert!(loaded.state.hidden_app_ids.is_empty());
+        assert!(loaded.state.window.is_none());
+    }
+
+    #[test]
+    fn window_placement_accepts_a_reachable_rect() {
+        assert_eq!(placement().sanitized(), Some(placement()));
+        let maximized = WindowPlacement {
+            maximized: true,
+            ..placement()
+        };
+        assert_eq!(maximized.sanitized(), Some(maximized));
+    }
+
+    #[test]
+    fn window_placement_rejects_the_minimized_sentinel() {
+        for (x, y) in [(-32000.0, 100.0), (100.0, -32000.0), (-32000.0, -32000.0)] {
+            let minimized = WindowPlacement {
+                x,
+                y,
+                ..placement()
+            };
+            assert_eq!(minimized.sanitized(), None, "{x},{y}");
+        }
+    }
+
+    #[test]
+    fn window_placement_rejects_non_finite_values() {
+        for (x, y, width, height) in [
+            (f32::NAN, 100.0, 1280.0, 800.0),
+            (100.0, f32::NAN, 1280.0, 800.0),
+            (100.0, 100.0, f32::INFINITY, 800.0),
+            (100.0, 100.0, 1280.0, f32::NEG_INFINITY),
+        ] {
+            let broken = WindowPlacement {
+                x,
+                y,
+                width,
+                height,
+                maximized: false,
+            };
+            assert_eq!(broken.sanitized(), None, "{x},{y},{width},{height}");
+        }
+    }
+
+    #[test]
+    fn window_placement_rejects_undersized_and_oversized_dimensions() {
+        let too_small = WindowPlacement {
+            width: 959.0,
+            height: 600.0,
+            ..placement()
+        };
+        assert_eq!(too_small.sanitized(), None);
+        let too_short = WindowPlacement {
+            width: 1280.0,
+            height: 599.0,
+            ..placement()
+        };
+        assert_eq!(too_short.sanitized(), None);
+        let too_large = WindowPlacement {
+            width: 20_000.0,
+            height: 800.0,
+            ..placement()
+        };
+        assert_eq!(too_large.sanitized(), None);
+    }
+
+    #[test]
+    fn window_placement_rejects_positions_off_the_virtual_desktop() {
+        // A monitor that is gone leaves the window past the safe coordinate range.
+        let off_screen = WindowPlacement {
+            x: 20_000.0,
+            y: 200.0,
+            ..placement()
+        };
+        assert_eq!(off_screen.sanitized(), None);
+        let below = WindowPlacement {
+            x: 200.0,
+            y: 20_000.0,
+            ..placement()
+        };
+        assert_eq!(below.sanitized(), None);
+        // A window that legitimately hangs off the left edge stays usable.
+        let partly_off = WindowPlacement {
+            x: -600.0,
+            y: 0.0,
+            ..placement()
+        };
+        assert_eq!(partly_off.sanitized(), Some(partly_off));
     }
 
     #[test]

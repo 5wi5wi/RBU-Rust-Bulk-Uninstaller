@@ -223,7 +223,24 @@ fn encode_reg(text: &str) -> Vec<u8> {
 }
 
 fn registry_path(key: &RegistryKey) -> String {
-    format!("{}\\{}", hive_tag(key.hive), key.path)
+    let mut path = key.path.clone();
+    if key.hive == RegistryHive::Hklm && key.view == RegistryView::Native32 {
+        // Native32 keys are stored logically without WOW6432Node; the export
+        // must name the physical key or restoring it would hit the 64-bit view.
+        if let Some(rest) = path
+            .get(..9)
+            .filter(|prefix| prefix.eq_ignore_ascii_case("Software\\"))
+            .map(|_| &path[9..])
+        {
+            if !rest
+                .get(..12)
+                .is_some_and(|prefix| prefix.eq_ignore_ascii_case("WOW6432Node\\"))
+            {
+                path = format!("{}\\WOW6432Node\\{}", &path[..8], rest);
+            }
+        }
+    }
+    format!("{}\\{}", hive_tag(key.hive), path)
 }
 
 fn hive_tag(hive: RegistryHive) -> &'static str {
@@ -329,6 +346,56 @@ mod tests {
             RegistryBackup::build(&registry, &writer, Path::new(r"C:\Backup"), &[key]).unwrap_err();
         assert_eq!(error.code, 5);
         assert!(writer.files.lock().unwrap().is_empty());
+    }
+
+    fn reg_text(files: &std::collections::HashMap<PathBuf, Vec<u8>>) -> String {
+        let bytes = files
+            .iter()
+            .find(|(path, _)| path.extension().is_some_and(|ext| ext == "reg"))
+            .map(|(_, bytes)| bytes)
+            .unwrap();
+        String::from_utf16(
+            &bytes[2..]
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|&[lo, hi]| u16::from_le_bytes([lo, hi]))
+                .collect::<Vec<_>>(),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn hklm_native32_export_names_wow6432node_key() {
+        let key = RegistryKey::new(
+            RegistryHive::Hklm,
+            RegistryView::Native32,
+            r"Software\Microsoft\Windows\CurrentVersion\Uninstall\Gone",
+        );
+        let registry = MockRegistry::new().with_key(key.clone(), vec![]);
+        let writer = MemoryWriter::default();
+        RegistryBackup::build(&registry, &writer, Path::new(r"C:\Backup"), &[key]).unwrap();
+        let text = reg_text(&writer.files.lock().unwrap());
+        assert!(text.contains(
+            r"[HKEY_LOCAL_MACHINE\Software\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\Gone]"
+        ));
+    }
+
+    #[test]
+    fn hkcu_native32_export_stays_in_shared_software_view() {
+        let key = RegistryKey::new(
+            RegistryHive::Hkcu,
+            RegistryView::Native32,
+            r"Software\Microsoft\Windows\CurrentVersion\Uninstall\Gone",
+        );
+        let registry = MockRegistry::new().with_key(key.clone(), vec![]);
+        let writer = MemoryWriter::default();
+        RegistryBackup::build(&registry, &writer, Path::new(r"C:\Backup"), &[key]).unwrap();
+        let text = reg_text(&writer.files.lock().unwrap());
+        assert!(text.contains(
+            r"[HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Uninstall\Gone]"
+        ));
+        assert!(!text.contains("HKEY_CURRENT_USER\\Software\\WOW6432Node"));
     }
 
     #[test]

@@ -118,6 +118,8 @@ pub fn show(ui: &mut Ui, state: &mut StartupUiState, commands: &Sender<GuiComman
     let mut refresh = false;
     let table_rect = ui.max_rect();
     let mut header_bottom = None;
+    // Rows are click targets, not text: dragging must never select cell text.
+    ui.style_mut().interaction.selectable_labels = false;
     TableBuilder::new(ui)
         .id_salt("startup-table")
         .striped(false)

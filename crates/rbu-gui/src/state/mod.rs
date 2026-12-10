@@ -1,3 +1,4 @@
+pub mod dead_registry;
 pub mod filters;
 pub mod restart;
 pub mod settings;

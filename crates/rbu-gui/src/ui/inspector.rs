@@ -2,18 +2,18 @@ use std::ops::RangeInclusive;
 use std::sync::mpsc::Sender;
 
 use egui::{FontId, Layout, RichText, Ui};
-use rbu_core::{AppEntry, RegistryHive, RegistryView};
+use rbu_core::AppEntry;
 
 use crate::state::sort::source_label;
 use crate::state::view_model::{
     architecture_label, certificate_label, format_date, format_size, installer_label, quiet_label,
-    AppListModel,
+    registry_path, AppListModel,
 };
 use crate::theme;
 use crate::ui::table::RowAction;
 use crate::ui::{
-    app_icon, badge, certificate_tone, ghost_button, primary_button, quiet_tone, secondary_button,
-    section_title, Tone,
+    app_icon, badge, certificate_tone, danger_ghost_button, ghost_button, primary_button,
+    quiet_tone, secondary_button, section_title, Tone,
 };
 use crate::worker::icons::{IconCache, IconRequest};
 
@@ -36,13 +36,14 @@ pub fn show(
     model: &AppListModel,
     icons: &mut IconCache,
     requests: &Sender<IconRequest>,
+    can_remove: bool,
     actions: &mut Vec<RowAction>,
 ) {
     egui::ScrollArea::vertical()
         .auto_shrink([false, false])
         .show(ui, |ui| {
             ui.set_min_width(ui.available_width());
-            body(ui, app, model, icons, requests, actions);
+            body(ui, app, model, icons, requests, can_remove, actions);
         });
 }
 
@@ -52,6 +53,7 @@ fn body(
     model: &AppListModel,
     icons: &mut IconCache,
     requests: &Sender<IconRequest>,
+    can_remove: bool,
     actions: &mut Vec<RowAction>,
 ) {
     let tokens = *theme::tokens(ui);
@@ -177,10 +179,50 @@ fn body(
             .inner;
         if copy.on_hover_text("Copy uninstall command").clicked() {
             if let Some(command) = command {
-                actions.push(RowAction::CopyCommand(command.to_owned()));
+                actions.push(RowAction::Copy {
+                    label: "uninstall command".to_owned(),
+                    text: command.to_owned(),
+                });
             }
         }
+        // `ghost_button` pins TextWrapMode::Extend, so the label never wraps mid-word
+        // at MIN_WIDTH; it wraps to the next line instead.
+        let hide_label = if model.show_hidden {
+            "Unhide app"
+        } else {
+            "Hide app"
+        };
+        let hide_tip = if model.show_hidden {
+            "Return this app to the Applications list"
+        } else {
+            "Keep this app out of the Applications list"
+        };
+        if ghost_button(ui, hide_label)
+            .on_hover_text(hide_tip)
+            .clicked()
+        {
+            actions.push(if model.show_hidden {
+                RowAction::UnhideApps(vec![app.id.clone()])
+            } else {
+                RowAction::HideApps(vec![app.id.clone()])
+            });
+        }
     });
+
+    if model.is_dead_registry(&app.id) {
+        ui.add_space(6.0);
+        let remove = ui
+            .add_enabled_ui(can_remove, |ui| {
+                danger_ghost_button(ui, "Remove dead entry…")
+            })
+            .inner;
+        if remove
+            .on_hover_text("Delete the orphaned uninstall registry key")
+            .clicked()
+        {
+            actions.push(RowAction::RemoveDeadRegistry(app.id.clone()));
+        }
+    }
 
     section(ui, "Note");
     match model.note_for(app) {
@@ -205,12 +247,18 @@ fn body(
     }
 
     ui.add_space(12.0);
-    if ui
-        .with_layout(
-            egui::Layout::top_down_justified(egui::Align::Center),
-            |ui| primary_button(ui, "Uninstall"),
-        )
-        .inner
+    // The Hidden tab is a management view: unhide before uninstalling.
+    let uninstall = ui
+        .add_enabled_ui(!model.show_hidden, |ui| {
+            ui.with_layout(
+                egui::Layout::top_down_justified(egui::Align::Center),
+                |ui| primary_button(ui, "Uninstall"),
+            )
+            .inner
+        })
+        .inner;
+    if uninstall
+        .on_hover_text("Unhide the app to uninstall it")
         .clicked()
     {
         actions.push(RowAction::Uninstall(app.id.clone()));
@@ -265,19 +313,6 @@ fn mono_block(ui: &mut Ui, text: &str) {
             )
             .on_hover_text(text);
         });
-}
-
-fn registry_path(app: &AppEntry) -> Option<String> {
-    let key = app.registry_key.as_ref()?;
-    let hive = match key.hive {
-        RegistryHive::Hklm => "HKLM",
-        RegistryHive::Hkcu => "HKCU",
-    };
-    let view = match key.view {
-        RegistryView::Native64 => "",
-        RegistryView::Native32 => " (32-bit)",
-    };
-    Some(format!("{hive}{view}\\{}", key.path))
 }
 
 #[cfg(test)]

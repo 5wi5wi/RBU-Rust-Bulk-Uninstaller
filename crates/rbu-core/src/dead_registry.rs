@@ -1,0 +1,379 @@
+//! Removal of orphaned uninstall keys for applications that are already gone.
+//!
+//! A key only qualifies when it is a direct child of a Windows uninstall root
+//! and every recorded uninstall command points at a missing executable.
+
+use std::path::{Path, PathBuf};
+
+use crate::command::parse_command;
+use crate::junk::RegistryBackup;
+use crate::model::{AppEntry, AppSource, InstallerType};
+use crate::ports::{
+    FileSystem, FileWriter, RegistryError, RegistryHive, RegistryKey, RegistryReader,
+    RegistryWriter,
+};
+use crate::util::stable_id;
+
+const UNINSTALL_ROOT: &str = r"Software\Microsoft\Windows\CurrentVersion\Uninstall";
+const UNINSTALL_ROOT_WOW: &str = r"Software\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall";
+
+/// One app considered for dead-key removal.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeadRegistryRemovalResult {
+    pub app_id: String,
+    pub display_name: String,
+    pub key_path: String,
+    pub backup_path: Option<PathBuf>,
+    pub error: Option<String>,
+}
+
+/// True when the app is a Registry entry whose uninstall key is a direct child
+/// of one of the four uninstall roots and whose uninstaller is missing.
+pub fn is_dead_registry_entry(app: &AppEntry, fs: &dyn FileSystem) -> bool {
+    if app.source != AppSource::Registry {
+        return false;
+    }
+    if matches!(
+        app.installer_type,
+        InstallerType::Msi | InstallerType::AppX | InstallerType::Steam
+    ) {
+        return false;
+    }
+    let Some(key) = app.registry_key.as_ref() else {
+        return false;
+    };
+    if uninstall_subkey(key).is_none() {
+        return false;
+    }
+    uninstaller_missing(app, fs)
+}
+
+/// HKLM writes need an elevated process; HKCU does not.
+pub fn requires_elevation(app: &AppEntry) -> bool {
+    app.registry_key
+        .as_ref()
+        .is_some_and(|key| key.hive == RegistryHive::Hklm)
+}
+
+/// Remove validated dead keys. Each key is backed up first; if its backup
+/// fails the key is left untouched.
+pub fn remove_dead_registry_entries(
+    apps: &[AppEntry],
+    fs: &dyn FileSystem,
+    reader: &dyn RegistryReader,
+    writer: &dyn RegistryWriter,
+    backup_writer: &dyn FileWriter,
+    backup_root: &Path,
+) -> Vec<DeadRegistryRemovalResult> {
+    apps.iter()
+        .map(|app| remove_one(app, fs, reader, writer, backup_writer, backup_root))
+        .collect()
+}
+
+fn remove_one(
+    app: &AppEntry,
+    fs: &dyn FileSystem,
+    reader: &dyn RegistryReader,
+    writer: &dyn RegistryWriter,
+    backup_writer: &dyn FileWriter,
+    backup_root: &Path,
+) -> DeadRegistryRemovalResult {
+    let mut result = DeadRegistryRemovalResult {
+        app_id: app.id.clone(),
+        display_name: app.display_name.clone(),
+        key_path: app
+            .registry_key
+            .as_ref()
+            .map_or_else(String::new, |key| key.path.clone()),
+        backup_path: None,
+        error: None,
+    };
+    if !is_dead_registry_entry(app, fs) {
+        result.error = Some("entry is no longer a dead registry key".into());
+        return result;
+    }
+    let key = app
+        .registry_key
+        .as_ref()
+        .expect("dead registry entry has a key");
+    match reader.key_exists(key) {
+        Ok(true) => {}
+        Ok(false) => {
+            result.error = Some("registry key no longer exists".into());
+            return result;
+        }
+        Err(error) => {
+            result.error = Some(registry_error(&error));
+            return result;
+        }
+    }
+
+    let directory = backup_root.join(stable_id("dead", &[&app.id]));
+    let backup =
+        match RegistryBackup::build(reader, backup_writer, &directory, std::slice::from_ref(key)) {
+            Ok(backup) => backup,
+            Err(error) => {
+                result.error = Some(format!(
+                    "backup failed, key not removed: {}",
+                    registry_error(&error)
+                ));
+                return result;
+            }
+        };
+    let Some(entry) = backup.entries.first() else {
+        result.error = Some("backup produced no entry, key not removed".into());
+        return result;
+    };
+    result.backup_path = Some(backup.directory.join(&entry.file));
+
+    if let Err(error) = writer.delete_tree(key) {
+        result.error = Some(registry_error(&error));
+    }
+    result
+}
+
+fn registry_error(error: &RegistryError) -> String {
+    format!("{} ({})", error.message, error.code)
+}
+
+/// Return the uninstall subkey name when `key` is exactly one level below a
+/// known root. Rejects traversal and empty segments before matching.
+fn uninstall_subkey(key: &RegistryKey) -> Option<&str> {
+    let path = key.path.as_str();
+    if path.is_empty() || path.starts_with('\\') || path.ends_with('\\') || path.contains("\\\\") {
+        return None;
+    }
+    let segments: Vec<&str> = path.split('\\').collect();
+    if segments
+        .iter()
+        .any(|segment| segment.is_empty() || *segment == "." || *segment == "..")
+    {
+        return None;
+    }
+    for root in [UNINSTALL_ROOT, UNINSTALL_ROOT_WOW] {
+        let root_len = root.split('\\').count();
+        if segments.len() != root_len + 1 {
+            continue;
+        }
+        let matches = root
+            .split('\\')
+            .zip(segments.iter())
+            .all(|(expected, actual)| expected.eq_ignore_ascii_case(actual));
+        if matches {
+            return segments.last().copied();
+        }
+    }
+    None
+}
+
+fn uninstaller_missing(app: &AppEntry, fs: &dyn FileSystem) -> bool {
+    let commands: Vec<&str> = [&app.uninstall_string, &app.quiet_uninstall_string]
+        .into_iter()
+        .filter_map(|command| command.as_deref())
+        .filter(|command| !command.trim().is_empty())
+        .collect();
+    if commands.is_empty() {
+        return true;
+    }
+    commands.iter().all(|command| command_missing(command, fs))
+}
+
+fn command_missing(command: &str, fs: &dyn FileSystem) -> bool {
+    let parsed = parse_command(command, fs);
+    if parsed.program.as_os_str().is_empty() {
+        return true;
+    }
+    if parsed.program_exists {
+        return false;
+    }
+    // A bare command is resolved through PATH and may still work; only a
+    // concrete, unexpanded path proves the uninstaller was deleted.
+    parsed.program.components().count() > 1 && !command.contains('%')
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ports::{RegistryValue, RegistryView};
+    use crate::test_support::{InMemoryFileSystem, MockRegistry};
+    use std::collections::HashMap;
+    use std::sync::{Arc, Mutex};
+
+    fn key(hive: RegistryHive, view: RegistryView, path: &str) -> RegistryKey {
+        RegistryKey::new(hive, view, path)
+    }
+
+    fn app(key: RegistryKey) -> AppEntry {
+        let mut app = AppEntry::new("reg:test", "Ghost Game", AppSource::Registry);
+        app.registry_key = Some(key);
+        app.uninstall_string = Some(r"C:\Games\Gone\unins000.exe".into());
+        app
+    }
+
+    #[derive(Default)]
+    struct RecordingWriter {
+        deleted: Arc<Mutex<Vec<RegistryKey>>>,
+    }
+
+    impl RegistryWriter for RecordingWriter {
+        fn delete_tree(&self, key: &RegistryKey) -> Result<(), RegistryError> {
+            self.deleted.lock().unwrap().push(key.clone());
+            Ok(())
+        }
+    }
+
+    struct FailingWriter;
+
+    impl FileWriter for FailingWriter {
+        fn create_dir_all(&self, _path: &Path) -> std::io::Result<()> {
+            Err(std::io::Error::other("disk full"))
+        }
+
+        fn write(&self, _path: &Path, _bytes: &[u8]) -> std::io::Result<()> {
+            Err(std::io::Error::other("disk full"))
+        }
+    }
+
+    #[derive(Default)]
+    struct MemoryWriter {
+        files: Arc<Mutex<HashMap<PathBuf, Vec<u8>>>>,
+    }
+
+    impl FileWriter for MemoryWriter {
+        fn create_dir_all(&self, _path: &Path) -> std::io::Result<()> {
+            Ok(())
+        }
+
+        fn write(&self, path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+            self.files
+                .lock()
+                .unwrap()
+                .insert(path.to_path_buf(), bytes.to_vec());
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn accepts_dead_direct_children_of_all_four_roots() {
+        let fs = InMemoryFileSystem::new();
+        for hive in [RegistryHive::Hklm, RegistryHive::Hkcu] {
+            for view in [RegistryView::Native64, RegistryView::Native32] {
+                for root in [UNINSTALL_ROOT, UNINSTALL_ROOT_WOW] {
+                    let mut entry = app(key(hive, view, &format!(r"{root}\{{1234-ABCD}}")));
+                    entry.uninstall_string = Some(r"C:\Games\Gone\unins000.exe".into());
+                    assert!(
+                        is_dead_registry_entry(&entry, &fs),
+                        "{hive:?} {view:?} {root}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn rejects_valid_uninstallers_and_non_registry_sources() {
+        let path = r"C:\Games\Gone\unins000.exe";
+        let fs = InMemoryFileSystem::new().with_file(path, Vec::new());
+        let entry = app(key(
+            RegistryHive::Hklm,
+            RegistryView::Native64,
+            &format!(r"{UNINSTALL_ROOT}\Gone"),
+        ));
+        assert!(!is_dead_registry_entry(&entry, &fs));
+
+        let mut other = entry;
+        other.source = AppSource::Msi;
+        let missing = InMemoryFileSystem::new();
+        assert!(!is_dead_registry_entry(&other, &missing));
+    }
+
+    #[test]
+    fn rejects_roots_nested_keys_and_outside_paths() {
+        let fs = InMemoryFileSystem::new();
+        for path in [
+            UNINSTALL_ROOT.to_string(),
+            format!(r"{UNINSTALL_ROOT}\Parent\Child"),
+            r"Software\Microsoft\Windows\CurrentVersion\Uninstall"
+                .replace("Uninstall", "Elsewhere"),
+            format!(r"{UNINSTALL_ROOT}\..\Escape"),
+            format!(r"{UNINSTALL_ROOT}\"),
+            format!(r"{UNINSTALL_ROOT}\\Empty"),
+        ] {
+            let entry = app(key(RegistryHive::Hklm, RegistryView::Native64, &path));
+            assert!(!is_dead_registry_entry(&entry, &fs), "should reject {path}");
+        }
+    }
+
+    #[test]
+    fn requires_elevation_for_hklm_only() {
+        assert!(requires_elevation(&app(key(
+            RegistryHive::Hklm,
+            RegistryView::Native64,
+            &format!(r"{UNINSTALL_ROOT}\A"),
+        ))));
+        assert!(!requires_elevation(&app(key(
+            RegistryHive::Hkcu,
+            RegistryView::Native32,
+            &format!(r"{UNINSTALL_ROOT}\A"),
+        ))));
+    }
+
+    #[test]
+    fn backup_failure_never_deletes() {
+        let key = key(
+            RegistryHive::Hklm,
+            RegistryView::Native32,
+            &format!(r"{UNINSTALL_ROOT}\Gone"),
+        );
+        let registry = MockRegistry::new().with_key(
+            key.clone(),
+            vec![RegistryValue {
+                name: "DisplayName".into(),
+                kind: crate::ports::RegistryValueKind::String,
+                data: crate::ports::RegistryData::String("Ghost".into()),
+            }],
+        );
+        let writer = RecordingWriter::default();
+        let results = remove_dead_registry_entries(
+            &[app(key.clone())],
+            &InMemoryFileSystem::new(),
+            &registry,
+            &writer,
+            &FailingWriter,
+            Path::new(r"C:\Backup"),
+        );
+        assert!(results[0]
+            .error
+            .as_deref()
+            .unwrap()
+            .contains("backup failed"));
+        assert!(writer.deleted.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn happy_path_backs_up_then_deletes_exact_key() {
+        let key = key(
+            RegistryHive::Hklm,
+            RegistryView::Native32,
+            &format!(r"{UNINSTALL_ROOT}\Gone"),
+        );
+        let registry = MockRegistry::new().with_key(key.clone(), vec![]);
+        let writer = RecordingWriter::default();
+        let files = MemoryWriter::default();
+        let results = remove_dead_registry_entries(
+            &[app(key.clone())],
+            &InMemoryFileSystem::new(),
+            &registry,
+            &writer,
+            &files,
+            Path::new(r"C:\Backup"),
+        );
+        assert!(results[0].error.is_none());
+        assert_eq!(*writer.deleted.lock().unwrap(), vec![key]);
+        assert!(results[0].backup_path.as_ref().is_some_and(|path| files
+            .files
+            .lock()
+            .unwrap()
+            .contains_key(path)));
+    }
+}

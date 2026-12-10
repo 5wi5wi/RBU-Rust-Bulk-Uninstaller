@@ -1,6 +1,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 
-use rbu_core::{AppEntry, AppSource, Architecture, CertificateStatus, InstallerType, QuietSupport};
+use rbu_core::{
+    AppEntry, AppSource, Architecture, CertificateStatus, InstallerType, QuietSupport,
+    RegistryHive, RegistryView,
+};
 use time::Date;
 
 use crate::state::filters::Filters;
@@ -17,6 +20,12 @@ pub struct AppListModel {
     /// Row shown in the inspector. Distinct from the uninstall selection.
     pub focused: Option<String>,
     pub notes: BTreeMap<String, String>,
+    /// Registry-sourced apps whose uninstaller is missing; drives the removal action.
+    pub dead_registry: BTreeSet<String>,
+    /// Apps the user hid from the Applications list.
+    pub hidden: BTreeSet<String>,
+    /// `true` while the Hidden tab owns the table: the filter flips to hidden-only.
+    pub show_hidden: bool,
     /// Bumped whenever the visible/ordered set changes, so derived views can cache.
     pub revision: u64,
     haystacks: Vec<String>,
@@ -29,7 +38,57 @@ impl AppListModel {
         self.rebuild_haystacks();
         let existing: BTreeSet<&str> = self.apps.iter().map(|app| app.id.as_str()).collect();
         self.selected.retain(|id| existing.contains(id.as_str()));
+        self.dead_registry
+            .retain(|id| existing.contains(id.as_str()));
         self.recompute();
+    }
+
+    pub fn set_dead_registry(&mut self, ids: BTreeSet<String>) {
+        let existing: BTreeSet<&str> = self.apps.iter().map(|app| app.id.as_str()).collect();
+        self.dead_registry = ids
+            .into_iter()
+            .filter(|id| existing.contains(id.as_str()))
+            .collect();
+        self.recompute();
+    }
+
+    pub fn is_dead_registry(&self, id: &str) -> bool {
+        self.dead_registry.contains(id)
+    }
+
+    pub fn set_hidden(&mut self, hidden: BTreeSet<String>) {
+        self.hidden = hidden;
+        self.recompute();
+    }
+
+    pub fn is_hidden(&self, id: &str) -> bool {
+        self.hidden.contains(id)
+    }
+
+    /// Hides installed apps and drops them from the selection so a bulk uninstall
+    /// can never reach an app the user just removed from the list.
+    pub fn hide_apps(&mut self, ids: &[String]) {
+        let existing: BTreeSet<&str> = self.apps.iter().map(|app| app.id.as_str()).collect();
+        for id in ids.iter().filter(|id| existing.contains(id.as_str())) {
+            self.hidden.insert(id.clone());
+            self.selected.remove(id);
+        }
+        self.recompute();
+    }
+
+    pub fn unhide_apps(&mut self, ids: &[String]) {
+        for id in ids {
+            self.hidden.remove(id);
+        }
+        self.recompute();
+    }
+
+    /// Hidden apps that are currently installed; drives the tab count.
+    pub fn hidden_count(&self) -> usize {
+        self.apps
+            .iter()
+            .filter(|app| self.hidden.contains(&app.id))
+            .count()
     }
 
     pub fn set_search(&mut self, search: String) {
@@ -51,7 +110,10 @@ impl AppListModel {
         self.filtered_indices = (0..self.apps.len())
             .filter(|index| {
                 let app = &self.apps[*index];
-                self.filters.matches(app)
+                self.hidden.contains(&app.id) == self.show_hidden
+                    && self
+                        .filters
+                        .matches_with_dead(app, self.dead_registry.contains(&app.id))
                     && terms.iter().all(|term| {
                         self.haystacks
                             .get(*index)
@@ -292,6 +354,20 @@ pub fn source_name(source: AppSource) -> &'static str {
     source_label(source)
 }
 
+/// Registry location behind a registry-sourced app, formatted for copy and display.
+pub fn registry_path(app: &AppEntry) -> Option<String> {
+    let key = app.registry_key.as_ref()?;
+    let hive = match key.hive {
+        RegistryHive::Hklm => "HKLM",
+        RegistryHive::Hkcu => "HKCU",
+    };
+    let view = match key.view {
+        RegistryView::Native64 => "",
+        RegistryView::Native32 => " (32-bit)",
+    };
+    Some(format!("{hive}{view}\\{}", key.path))
+}
+
 #[cfg(test)]
 mod tests {
     use super::{format_size, AppListModel};
@@ -361,6 +437,18 @@ mod tests {
     }
 
     #[test]
+    fn dead_registry_entries_join_invalid_filter() {
+        let mut model = model();
+        model.apps[0].uninstall_string = Some("unins000.exe".into());
+        model.filters.invalid_only = true;
+        model.recompute();
+        assert_eq!(model.visible_count(), 1);
+        model.set_dead_registry(["Beta".to_string()].into_iter().collect());
+        assert!(model.is_dead_registry("Beta"));
+        assert_eq!(model.visible_count(), 2);
+    }
+
+    #[test]
     fn focus_clears_when_filtered_out() {
         let mut model = model();
         model.focus("Beta");
@@ -399,5 +487,66 @@ mod tests {
         assert_eq!(format_size(None), "—");
         assert_eq!(format_size(Some(512)), "512 B");
         assert_eq!(format_size(Some(1536)), "1.5 KB");
+    }
+
+    #[test]
+    fn hiding_an_app_removes_it_from_the_applications_view() {
+        let mut model = model();
+        let before = model.revision;
+        model.select_all_filtered();
+        model.focus("Beta");
+
+        model.hide_apps(&["Beta".to_string()]);
+
+        assert!(model.is_hidden("Beta"));
+        assert_eq!(model.hidden_count(), 1);
+        assert_eq!(model.visible_count(), 1);
+        assert_eq!(model.apps[model.filtered_indices[0]].id, "Alpha");
+        assert!(!model.selected.contains("Beta"));
+        assert!(model.focused.is_none());
+        assert!(model.revision > before, "derived views must see the change");
+    }
+
+    #[test]
+    fn hidden_view_lists_only_hidden_installed_apps() {
+        let mut model = model();
+        model.hide_apps(&["Beta".to_string()]);
+        model.show_hidden = true;
+        model.recompute();
+
+        assert_eq!(model.visible_count(), 1);
+        assert_eq!(model.apps[model.filtered_indices[0]].id, "Beta");
+
+        // A persisted id whose app is no longer installed stays out of the table.
+        model.hidden.insert("Gone".into());
+        model.recompute();
+        assert_eq!(model.visible_count(), 1);
+        assert_eq!(model.hidden_count(), 1);
+    }
+
+    #[test]
+    fn unhiding_returns_the_app_to_the_applications_view() {
+        let mut model = model();
+        model.hide_apps(&["Beta".to_string()]);
+        model.show_hidden = true;
+        model.recompute();
+
+        model.unhide_apps(&["Beta".to_string()]);
+
+        assert!(!model.is_hidden("Beta"));
+        assert_eq!(model.visible_count(), 0, "the Hidden tab is empty again");
+
+        model.show_hidden = false;
+        model.recompute();
+        assert_eq!(model.visible_count(), 2);
+        assert_eq!(model.hidden_count(), 0);
+    }
+
+    #[test]
+    fn hiding_a_row_that_is_not_installed_is_a_no_op() {
+        let mut model = model();
+        model.hide_apps(&["Ghost".to_string()]);
+        assert!(!model.is_hidden("Ghost"));
+        assert_eq!(model.hidden_count(), 0);
     }
 }

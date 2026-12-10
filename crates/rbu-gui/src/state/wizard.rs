@@ -64,6 +64,7 @@ pub struct WizardState {
     pub options: WizardOptions,
     pub log: Vec<String>,
     pub results: Vec<QueueResult>,
+    skipped: Vec<QueueResult>,
     pub total: usize,
     pub finished: usize,
     pub consent: Option<ConsentPrompt>,
@@ -88,6 +89,7 @@ impl Default for WizardState {
             options: WizardOptions::default(),
             log: Vec::new(),
             results: Vec::new(),
+            skipped: Vec::new(),
             total: 0,
             finished: 0,
             consent: None,
@@ -115,6 +117,7 @@ impl WizardState {
         self.options = WizardOptions::default();
         self.log.clear();
         self.results.clear();
+        self.skipped.clear();
         self.total = 0;
         self.finished = 0;
         self.consent = None;
@@ -147,7 +150,7 @@ impl WizardState {
         self.results.iter().filter(|result| {
             matches!(
                 result.status,
-                QueueItemStatus::Failed | QueueItemStatus::TimedOut
+                QueueItemStatus::Failed | QueueItemStatus::TimedOut | QueueItemStatus::Skipped
             )
         })
     }
@@ -166,6 +169,39 @@ impl WizardState {
 
     pub fn has_failures(&self) -> bool {
         self.failed_results().next().is_some()
+    }
+
+    pub fn queue_finished(&self) -> bool {
+        self.total > 0 && self.finished >= self.total
+    }
+
+    /// Queued apps whose uninstaller is dead, in queue order.
+    pub fn dead_registry_queued_ids(&self, dead: &BTreeSet<String>) -> Vec<String> {
+        self.apps
+            .iter()
+            .filter(|app| dead.contains(&app.id))
+            .map(|app| app.id.clone())
+            .collect()
+    }
+
+    /// Failed or skipped apps that can be cleaned up as dead registry entries.
+    pub fn dead_registry_failed_ids(&self, dead: &BTreeSet<String>) -> Vec<String> {
+        let mut ids: Vec<String> = self
+            .results
+            .iter()
+            .chain(self.skipped.iter())
+            .filter(|result| {
+                matches!(
+                    result.status,
+                    QueueItemStatus::Failed | QueueItemStatus::TimedOut | QueueItemStatus::Skipped
+                )
+            })
+            .map(|result| result.app_id.clone())
+            .filter(|id| dead.contains(id))
+            .collect();
+        ids.sort();
+        ids.dedup();
+        ids
     }
 
     pub fn remove_app(&mut self, index: usize) {
@@ -189,6 +225,7 @@ impl WizardState {
         self.total = self.apps.len();
         self.finished = 0;
         self.results.clear();
+        self.skipped.clear();
         self.log.clear();
         self.aborted = false;
         self.error = None;
@@ -288,6 +325,20 @@ impl WizardState {
                     self.consent = None;
                 }
                 self.finished = self.finished.saturating_add(1);
+                let (display_name, installer_type) = self
+                    .apps
+                    .iter()
+                    .find(|app| app.id == app_id)
+                    .map(|app| (app.display_name.clone(), app.installer_type))
+                    .unwrap_or((app_id.clone(), rbu_core::InstallerType::default()));
+                let mut result = QueueResult::new(
+                    app_id.clone(),
+                    display_name,
+                    installer_type,
+                    QueueItemStatus::Skipped,
+                );
+                result.message = Some(reason.clone());
+                self.skipped.push(result);
                 self.log.push(format!("Skipped {app_id}: {reason}"));
             }
             QueueEvent::QueueAborted { reason } => {
@@ -300,6 +351,15 @@ impl WizardState {
                 let failed = summary.failed();
                 let skipped = summary.skipped();
                 self.results = summary.results;
+                for result in self.skipped.drain(..) {
+                    if !self
+                        .results
+                        .iter()
+                        .any(|existing| existing.app_id == result.app_id)
+                    {
+                        self.results.push(result);
+                    }
+                }
                 self.did_modify_apps |= succeeded > 0;
                 self.aborted = summary.aborted;
                 self.finished = self.results.len();
@@ -751,5 +811,57 @@ mod tests {
         assert!(!mapped.quiet);
         assert!(!mapped.create_restore_point);
         assert!(mapped.auto_kill_locking_processes);
+    }
+
+    #[test]
+    fn finished_run_gates_controls_and_preserves_skips() {
+        let mut wizard = WizardState::default();
+        wizard.open(vec![app("gone")]);
+        assert!(!wizard.queue_finished());
+        wizard.start();
+        assert!(!wizard.queue_finished());
+        wizard.apply_event(QueueEvent::AppSkipped {
+            app_id: "gone".into(),
+            reason: "uninstaller executable missing".into(),
+        });
+        assert!(wizard.queue_finished());
+        assert!(wizard.failed_results().next().is_none());
+        wizard.apply_event(QueueEvent::Finished {
+            summary: QueueSummary {
+                results: Vec::new(),
+                aborted: false,
+            },
+        });
+        assert_eq!(wizard.results.len(), 1);
+        assert_eq!(wizard.results[0].status, QueueItemStatus::Skipped);
+        assert_eq!(
+            wizard.results[0].message.as_deref(),
+            Some("uninstaller executable missing")
+        );
+        assert!(wizard.has_failures());
+    }
+
+    #[test]
+    fn dead_registry_helpers_intersect_wizard_items() {
+        let mut wizard = WizardState::default();
+        wizard.open(vec![app("a"), app("b"), app("c")]);
+        let dead: std::collections::BTreeSet<String> =
+            ["a", "c"].into_iter().map(String::from).collect();
+        assert_eq!(wizard.dead_registry_queued_ids(&dead), vec!["a", "c"]);
+        wizard.start();
+        wizard.apply_event(QueueEvent::AppFinished {
+            result: result("a", QueueItemStatus::Failed),
+        });
+        wizard.apply_event(QueueEvent::AppFinished {
+            result: result("b", QueueItemStatus::Succeeded),
+        });
+        wizard.apply_event(QueueEvent::AppSkipped {
+            app_id: "c".into(),
+            reason: "uninstaller executable missing".into(),
+        });
+        assert_eq!(wizard.dead_registry_failed_ids(&dead), vec!["a", "c"]);
+        let only_c: std::collections::BTreeSet<String> =
+            ["c"].into_iter().map(String::from).collect();
+        assert_eq!(wizard.dead_registry_failed_ids(&only_c), vec!["c"]);
     }
 }

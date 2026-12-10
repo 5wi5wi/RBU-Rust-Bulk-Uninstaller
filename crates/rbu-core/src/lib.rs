@@ -6,6 +6,7 @@
 //! is expressed through the traits in [`ports`] and implemented by `rbu-win32`.
 
 pub mod command;
+pub mod dead_registry;
 pub mod dedupe;
 pub mod engine;
 pub mod error;
@@ -26,6 +27,10 @@ pub mod util;
 pub(crate) mod test_support;
 
 pub use command::{parse_command, quote_argument, CommandArgument, CommandSpec, ParsedCommand};
+pub use dead_registry::{
+    is_dead_registry_entry, remove_dead_registry_entries, requires_elevation,
+    DeadRegistryRemovalResult,
+};
 pub use engine::{DiscoveryEngine, DiscoveryOptions};
 pub use error::ProviderError;
 pub use heuristics::InstallerHeuristics;

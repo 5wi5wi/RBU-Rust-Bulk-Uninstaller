@@ -8,7 +8,8 @@ use rbu_core::{AppEntry, AppSource, CertificateStatus, QuietSupport};
 
 use crate::state::sort::{source_label, SortKey};
 use crate::state::view_model::{
-    architecture_label, format_date, format_size, installer_label, quiet_label, AppListModel,
+    architecture_label, format_date, format_size, installer_label, quiet_label, registry_path,
+    AppListModel,
 };
 use crate::theme;
 use crate::ui::{app_icon, badge, certificate_tone, status_cell, Tone};
@@ -23,7 +24,10 @@ pub enum RowAction {
     Uninstall(String),
     OpenInstallDir(String),
     OpenRegedit(String),
-    CopyCommand(String),
+    Copy { label: String, text: String },
+    HideApps(Vec<String>),
+    UnhideApps(Vec<String>),
+    RemoveDeadRegistry(String),
 }
 
 const CHECKBOX_WIDTH: f32 = 26.0;
@@ -134,12 +138,15 @@ pub fn show(
     icons: &mut IconCache,
     icon_requests: &Sender<IconRequest>,
     scroll_to: Option<&str>,
+    can_remove: bool,
     actions: &mut Vec<RowAction>,
 ) {
     // The table paints a divider at every column by default; row hairlines carry
     // the rhythm, so drop the vertical grid without changing other separators.
     ui.scope(|ui| {
         let tokens = *theme::tokens(ui);
+        // Rows are click targets, not text: dragging must never select cell text.
+        ui.style_mut().interaction.selectable_labels = false;
         ui.visuals_mut().widgets.noninteractive.bg_stroke = egui::Stroke::NONE;
         ui.visuals_mut().selection.stroke = egui::Stroke::new(1.0, tokens.text);
         let table_rect = ui.max_rect();
@@ -435,28 +442,119 @@ pub fn show(
                             actions.push(RowAction::OpenRegedit(app_id.clone()));
                             ui.close();
                         }
-                        let command = app
-                            .quiet_uninstall_string
-                            .as_deref()
-                            .or(app.uninstall_string.as_deref());
-                        if ui
-                            .add_enabled(
-                                command.is_some(),
-                                egui::Button::new("Copy uninstall command"),
-                            )
-                            .clicked()
-                        {
-                            if let Some(command) = command {
-                                actions.push(RowAction::CopyCommand(command.to_owned()));
-                            }
-                            ui.close();
-                        }
+                        ui.menu_button("Copy", |ui| {
+                            let location = app
+                                .install_location
+                                .as_ref()
+                                .map(|path| path.display().to_string());
+                            let command = app
+                                .quiet_uninstall_string
+                                .as_deref()
+                                .or(app.uninstall_string.as_deref());
+                            let registry = registry_path(app);
+                            copy_item(ui, "Name", "Name", Some(&app.display_name), actions);
+                            copy_item(
+                                ui,
+                                "Publisher",
+                                "Publisher",
+                                app.publisher.as_deref(),
+                                actions,
+                            );
+                            copy_item(ui, "Version", "Version", app.version.as_deref(), actions);
+                            copy_item(
+                                ui,
+                                "Install location",
+                                "install location",
+                                location.as_deref(),
+                                actions,
+                            );
+                            copy_item(
+                                ui,
+                                "Uninstall command",
+                                "uninstall command",
+                                command,
+                                actions,
+                            );
+                            copy_item(
+                                ui,
+                                "Registry key",
+                                "registry key",
+                                registry.as_deref(),
+                                actions,
+                            );
+                            copy_item(ui, "App ID", "App ID", Some(&app.id), actions);
+                            ui.separator();
+                            copy_item(
+                                ui,
+                                "Copy summary",
+                                "summary",
+                                Some(&copy_summary(app, location.as_deref())),
+                                actions,
+                            );
+                        });
                         if ui.button("Edit custom note").clicked() {
                             actions.push(RowAction::EditNote(app_id.clone()));
                             ui.close();
                         }
+
+                        // Hiding is bulk-aware: right-clicking inside a multi-row
+                        // selection acts on the whole selection.
+                        let bulk = model.selected.contains(&app_id) && model.selected.len() > 1;
+                        let targets: Vec<String> = if bulk {
+                            model.selected.iter().cloned().collect()
+                        } else {
+                            vec![app_id.clone()]
+                        };
+                        let count = targets.len();
+                        if model.show_hidden {
+                            let label = if count > 1 {
+                                format!("Unhide {count} selected apps")
+                            } else {
+                                "Unhide app".to_owned()
+                            };
+                            if ui.button(label).clicked() {
+                                actions.push(RowAction::UnhideApps(targets));
+                                ui.close();
+                            }
+                        } else {
+                            let label = if count > 1 {
+                                format!("Hide {count} selected apps")
+                            } else {
+                                "Hide app".to_owned()
+                            };
+                            if ui.button(label).clicked() {
+                                actions.push(RowAction::HideApps(targets));
+                                ui.close();
+                            }
+                        }
+
+                        if model.is_dead_registry(&app_id) {
+                            let selected_dead = if model.selected.contains(&app_id) {
+                                model
+                                    .selected
+                                    .iter()
+                                    .filter(|id| model.is_dead_registry(id))
+                                    .count()
+                            } else {
+                                0
+                            };
+                            let label = if selected_dead > 1 {
+                                format!("Remove {selected_dead} dead registry entries…")
+                            } else {
+                                "Remove dead registry entry…".to_owned()
+                            };
+                            if ui
+                                .add_enabled(can_remove, egui::Button::new(label))
+                                .clicked()
+                            {
+                                actions.push(RowAction::RemoveDeadRegistry(app_id.clone()));
+                                ui.close();
+                            }
+                        }
                         ui.separator();
-                        if ui.button("Uninstall").clicked() {
+                        // The Hidden tab is a management view: an app has to be
+                        // unhidden before it can be uninstalled.
+                        if !model.show_hidden && ui.button("Uninstall").clicked() {
                             actions.push(RowAction::Uninstall(app_id.clone()));
                             ui.close();
                         }
@@ -476,6 +574,52 @@ pub fn show(
             );
         }
     });
+}
+
+/// Menu entry that copies `value`. Blank values keep the menu shape stable but
+/// are disabled; `noun` feeds the status-bar confirmation.
+fn copy_item(
+    ui: &mut egui::Ui,
+    label: &str,
+    noun: &str,
+    value: Option<&str>,
+    actions: &mut Vec<RowAction>,
+) {
+    let value = value.filter(|value| !value.trim().is_empty());
+    if ui
+        .add_enabled(value.is_some(), egui::Button::new(label))
+        .clicked()
+    {
+        if let Some(value) = value {
+            actions.push(RowAction::Copy {
+                label: noun.to_owned(),
+                text: value.to_owned(),
+            });
+        }
+        ui.close();
+    }
+}
+
+fn copy_summary(app: &AppEntry, location: Option<&str>) -> String {
+    let command = app
+        .quiet_uninstall_string
+        .as_deref()
+        .or(app.uninstall_string.as_deref());
+    let or_dash = |value: Option<&str>| {
+        value
+            .filter(|value| !value.trim().is_empty())
+            .unwrap_or("—")
+            .to_owned()
+    };
+    format!(
+        "Name: {}\nPublisher: {}\nVersion: {}\nSource: {}\nLocation: {}\nUninstall: {}",
+        app.display_name,
+        or_dash(app.publisher.as_deref()),
+        or_dash(app.version.as_deref()),
+        source_label(app.source),
+        or_dash(location),
+        or_dash(command),
+    )
 }
 
 fn sortable_header(

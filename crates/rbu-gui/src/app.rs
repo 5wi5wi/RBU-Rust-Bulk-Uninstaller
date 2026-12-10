@@ -5,8 +5,9 @@ use egui::{Key, Modifiers};
 use rbu_core::ProviderFailure;
 
 use crate::persist::PersistService;
+use crate::state::dead_registry::{DeadRegistryState, DeadRegistryTarget};
 use crate::state::restart::{self, RestartState, WizardResume};
-use crate::state::settings::{PersistedState, Tab, ThemeSetting, TreemapScale};
+use crate::state::settings::{PersistedState, Tab, ThemeSetting, TreemapScale, WindowPlacement};
 use crate::state::tools::ToolsState;
 use crate::state::view_model::{format_size, AppListModel};
 use crate::state::wizard::WizardState;
@@ -51,6 +52,7 @@ pub struct RbuApp {
     startup: StartupUiState,
     wizard: WizardState,
     tools: ToolsState,
+    dead_registry: DeadRegistryState,
     apps_loaded: bool,
     note_editor: Option<NoteEditor>,
     search_id: egui::Id,
@@ -61,10 +63,19 @@ pub struct RbuApp {
     treemap: ui::treemap::TreemapCache,
     /// One-shot request to scroll the table to this app id.
     scroll_to_focused: Option<String>,
+    /// Last reported window rectangle; `maximized` mirrors the live state while the
+    /// coordinates keep the last non-maximized geometry.
+    window: Option<WindowPlacement>,
+    /// When the live rectangle last changed, so saves stay debounced.
+    window_dirty_at: Option<Instant>,
 }
 
 impl RbuApp {
-    pub fn new(cc: &eframe::CreationContext<'_>, restore: Option<RestartState>) -> Self {
+    pub fn new(
+        cc: &eframe::CreationContext<'_>,
+        restore: Option<RestartState>,
+        window: Option<WindowPlacement>,
+    ) -> Self {
         theme::install_fonts(&cc.egui_ctx);
         let (command_tx, event_rx) = worker::spawn(cc.egui_ctx.clone());
         let icon_service = IconService::spawn(cc.egui_ctx.clone());
@@ -111,6 +122,7 @@ impl RbuApp {
             startup: StartupUiState::default(),
             wizard: WizardState::default(),
             tools: ToolsState::default(),
+            dead_registry: DeadRegistryState::default(),
             apps_loaded: false,
             note_editor: None,
             search_id: egui::Id::new("rbu-app-search"),
@@ -120,6 +132,8 @@ impl RbuApp {
             treemap_hide_games: false,
             treemap: ui::treemap::TreemapCache::default(),
             scroll_to_focused: None,
+            window,
+            window_dirty_at: None,
         }
     }
 
@@ -144,6 +158,8 @@ impl RbuApp {
                     self.show_treemap = state.show_treemap;
                     self.treemap_scale = state.treemap_scale;
                     self.treemap_hide_games = state.treemap_hide_games;
+                    self.model.show_hidden = self.tab == Tab::Hidden;
+                    self.model.set_hidden(state.hidden_app_ids);
                     self.persist = Some(PersistService::spawn(state_path));
                     self.warnings.extend(warnings);
                     self.elevated = elevated;
@@ -189,6 +205,23 @@ impl RbuApp {
                         error: false,
                         at: Instant::now(),
                     });
+                }
+                GuiEvent::DeadRegistryReady(ids) => {
+                    self.model.set_dead_registry(ids);
+                }
+                GuiEvent::DeadRegistryEntriesRemoved(results) => {
+                    let removed = results
+                        .iter()
+                        .filter(|result| result.error.is_none())
+                        .count();
+                    self.dead_registry.on_removed(results);
+                    if removed > 0 {
+                        self.status = Some(StatusMessage {
+                            text: format!("Removed {removed} dead registry entries"),
+                            error: false,
+                            at: Instant::now(),
+                        });
+                    }
                 }
                 GuiEvent::StartupLoading => {
                     self.startup.loading = true;
@@ -243,10 +276,13 @@ impl RbuApp {
                     self.tools.restore.on_finished(result);
                 }
                 GuiEvent::OperationFailed(message) => {
+                    if self.dead_registry.busy {
+                        self.dead_registry.on_failed(message.clone());
+                    }
                     self.set_error(message);
                 }
                 GuiEvent::ElevationStarted => {
-                    self.flush_persist();
+                    self.flush_persist(true);
                     ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                 }
             }
@@ -270,6 +306,7 @@ impl RbuApp {
             || self.wizard.consent.is_some()
             || self.note_editor.is_some()
             || self.startup.delete_target.is_some()
+            || self.dead_registry.open
         {
             return;
         }
@@ -323,16 +360,27 @@ impl RbuApp {
                     egui::Sense::CLICK | egui::Sense::DRAG,
                 );
                 ui.horizontal(|ui| {
-                    let compact = compact_top_bar(ui.available_width());
+                    let density = top_bar_density(ui.available_width());
+                    let compact = density != TopBarDensity::Full;
                     ui.add(
                         egui::Image::new(&self.app_icon).fit_to_exact_size(egui::vec2(22.0, 22.0)),
                     );
                     ui.add_space(8.0);
-                    ui.add(
-                        egui::Label::new(theme::semibold("RBU - Rust Bulk Uninstaller", 14.0))
-                            .selectable(false),
+                    let brand = ui.add(
+                        egui::Label::new(theme::semibold(
+                            if density == TopBarDensity::Tight {
+                                "RBU"
+                            } else {
+                                "RBU - Rust Bulk Uninstaller"
+                            },
+                            14.0,
+                        ))
+                        .selectable(false),
                     );
-                    if !compact {
+                    if density == TopBarDensity::Tight {
+                        brand.on_hover_text("RBU - Rust Bulk Uninstaller");
+                    }
+                    if density == TopBarDensity::Full {
                         ui.add_space(6.0);
                         ui.add(
                             egui::Label::new(
@@ -367,6 +415,22 @@ impl RbuApp {
                     );
                     if startup.clicked() && !self.wizard.open {
                         self.change_tab(Tab::Startup);
+                    }
+                    ui.add_space(2.0);
+                    let hidden_count = self.model.hidden_count();
+                    let hidden_label = if hidden_count > 0 {
+                        format!("Hidden · {hidden_count}")
+                    } else {
+                        "Hidden".to_owned()
+                    };
+                    let hidden = ui::nav_tab(
+                        ui,
+                        self.tab == Tab::Hidden,
+                        &hidden_label,
+                        "Apps you hid from the main list",
+                    );
+                    if hidden.clicked() && !self.wizard.open {
+                        self.change_tab(Tab::Hidden);
                     }
                     ui.add_space(6.0);
                     ui::tools::menu(
@@ -626,13 +690,18 @@ impl RbuApp {
                             ),
                             None => "Loading startup entries…".to_owned(),
                         },
+                        Tab::Hidden => format!(
+                            "{} hidden · {} shown",
+                            self.model.hidden_count(),
+                            self.model.visible_count()
+                        ),
                     };
                     ui.label(
                         egui::RichText::new(summary)
                             .size(11.0)
                             .color(tokens.text_muted),
                     );
-                    let selected = if self.tab == Tab::Applications {
+                    let selected = if matches!(self.tab, Tab::Applications | Tab::Hidden) {
                         self.model.selected_count()
                     } else {
                         0
@@ -712,81 +781,170 @@ impl RbuApp {
 
     fn central(&mut self, ui: &mut egui::Ui) {
         if self.wizard.open {
-            if ui::wizard_ui::show(ui, &mut self.wizard, &self.command_tx, self.elevated) {
+            let output = ui::wizard_ui::show(
+                ui,
+                &mut self.wizard,
+                &self.command_tx,
+                self.elevated,
+                &self.model.dead_registry,
+            );
+            if output.restart {
                 self.restart_elevated();
+            }
+            if !output.remove_dead.is_empty() {
+                self.open_dead_registry_for(output.remove_dead);
             }
             return;
         }
 
         match self.tab {
-            Tab::Applications => {
-                let tokens = *theme::tokens(ui);
-                let filters_changed =
-                    ui::toolbar::show(ui, &mut self.model, self.search_id, &mut self.focus_search);
-                if filters_changed {
-                    self.settings_dirty = true;
-                }
-                ui.add_space(6.0);
-                self.show_warnings(ui);
-
-                if !self.engine_ready && self.model.apps.is_empty() {
-                    ui.add_space(20.0);
-                    ui.vertical_centered(|ui| {
-                        ui.spinner();
-                        ui.label(
-                            egui::RichText::new("Starting engine…")
-                                .size(12.0)
-                                .color(tokens.text_muted),
-                        );
-                    });
-                    return;
-                }
-                if self.model.apps.is_empty() {
-                    if self.scanning {
-                        return;
-                    }
-                    if Self::empty_state(
-                        ui,
-                        "No applications found",
-                        "The scan did not return any installed applications.",
-                        "Rescan",
-                    ) {
-                        self.scanning = true;
-                        let _ = self.command_tx.send(GuiCommand::Rescan);
-                    }
-                    return;
-                }
-                if self.model.visible_count() == 0 {
-                    if Self::empty_state(
-                        ui,
-                        "No apps match these filters",
-                        "Adjust the filters or clear the search to see more apps.",
-                        "Reset filters",
-                    ) {
-                        self.model.filters = Default::default();
-                        self.model.set_search(String::new());
-                        self.settings_dirty = true;
-                    }
-                    return;
-                }
-
-                let mut actions = Vec::new();
-                ui::table::show(
-                    ui,
-                    &self.model,
-                    &mut self.icons,
-                    &self.icon_service.requests,
-                    self.scroll_to_focused.as_deref(),
-                    &mut actions,
-                );
-                let ctx = ui.ctx().clone();
-                self.scroll_to_focused = None;
-                self.apply_actions(&ctx, actions);
+            Tab::Applications => self.app_table(ui),
+            Tab::Hidden => {
+                self.hidden_header(ui);
+                self.app_table(ui);
             }
             Tab::Startup => {
                 ui::startup::show(ui, &mut self.startup, &self.command_tx);
             }
         }
+    }
+
+    /// Search bar, warnings, empty states, and the virtualized table shared by the
+    /// Applications and Hidden views.
+    fn app_table(&mut self, ui: &mut egui::Ui) {
+        let tokens = *theme::tokens(ui);
+        let filters_changed =
+            ui::toolbar::show(ui, &mut self.model, self.search_id, &mut self.focus_search);
+        if filters_changed {
+            self.settings_dirty = true;
+        }
+        ui.add_space(6.0);
+        if self.tab == Tab::Applications {
+            self.show_warnings(ui);
+        }
+
+        if !self.engine_ready && self.model.apps.is_empty() {
+            ui.add_space(20.0);
+            ui.vertical_centered(|ui| {
+                ui.spinner();
+                ui.label(
+                    egui::RichText::new("Starting engine…")
+                        .size(12.0)
+                        .color(tokens.text_muted),
+                );
+            });
+            return;
+        }
+        if self.model.apps.is_empty() {
+            if self.scanning {
+                return;
+            }
+            if Self::empty_state(
+                ui,
+                "No applications found",
+                "The scan did not return any installed applications.",
+                "Rescan",
+            ) {
+                self.scanning = true;
+                let _ = self.command_tx.send(GuiCommand::Rescan);
+            }
+            return;
+        }
+        if self.tab == Tab::Hidden && self.model.hidden_count() == 0 {
+            if Self::empty_state(
+                ui,
+                "No hidden apps",
+                "Right-click any application or use the Inspector to hide it from the main list.",
+                "Back to Applications",
+            ) {
+                self.change_tab(Tab::Applications);
+            }
+            return;
+        }
+        if self.model.visible_count() == 0 {
+            if Self::empty_state(
+                ui,
+                "No apps match these filters",
+                "Adjust the filters or clear the search to see more apps.",
+                "Reset filters",
+            ) {
+                self.model.filters = Default::default();
+                self.model.set_search(String::new());
+                self.settings_dirty = true;
+            }
+            return;
+        }
+
+        let mut actions = Vec::new();
+        ui::table::show(
+            ui,
+            &self.model,
+            &mut self.icons,
+            &self.icon_service.requests,
+            self.scroll_to_focused.as_deref(),
+            self.apps_loaded && !self.scanning,
+            &mut actions,
+        );
+        let ctx = ui.ctx().clone();
+        self.scroll_to_focused = None;
+        self.apply_actions(&ctx, actions);
+    }
+
+    /// Header and bulk actions for the Hidden tab.
+    fn hidden_header(&mut self, ui: &mut egui::Ui) {
+        let tokens = *theme::tokens(ui);
+        let hidden_count = self.model.hidden_count();
+        let all_hidden: Vec<String> = self
+            .model
+            .apps
+            .iter()
+            .filter(|app| self.model.is_hidden(&app.id))
+            .map(|app| app.id.clone())
+            .collect();
+        ui.horizontal(|ui| {
+            ui.label(theme::semibold("Hidden apps", 13.0));
+            if hidden_count > 0 {
+                ui.label(
+                    egui::RichText::new(if hidden_count == 1 {
+                        "1 app".to_owned()
+                    } else {
+                        format!("{hidden_count} apps")
+                    })
+                    .size(11.0)
+                    .color(tokens.text_faint),
+                );
+            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let selected = self.model.selected_count();
+                let label = if selected > 1 {
+                    format!("Unhide selected ({selected})")
+                } else {
+                    "Unhide selected".to_owned()
+                };
+                let unhide_selected = ui
+                    .add_enabled_ui(selected > 0, |ui| ui::secondary_button(ui, label))
+                    .inner;
+                if unhide_selected
+                    .on_hover_text("Return the selected apps to Applications")
+                    .clicked()
+                {
+                    let ids: Vec<String> = self.model.selected.iter().cloned().collect();
+                    self.apply_unhide(ids);
+                }
+                let unhide_all = ui
+                    .add_enabled_ui(!all_hidden.is_empty(), |ui| {
+                        ui::ghost_button(ui, "Unhide all")
+                    })
+                    .inner;
+                if unhide_all
+                    .on_hover_text("Return every hidden app to Applications")
+                    .clicked()
+                {
+                    self.apply_unhide(all_hidden);
+                }
+            });
+        });
+        ui.add_space(6.0);
     }
 
     fn show_warnings(&self, ui: &mut egui::Ui) {
@@ -859,16 +1017,83 @@ impl RbuApp {
                 RowAction::OpenRegedit(id) => {
                     let _ = self.command_tx.send(GuiCommand::OpenRegedit { app_id: id });
                 }
-                RowAction::CopyCommand(command) => {
-                    ctx.copy_text(command.clone());
-                    self.status = Some(StatusMessage {
-                        text: "Uninstall command copied".into(),
-                        error: false,
-                        at: Instant::now(),
-                    });
+                RowAction::Copy { label, text } => {
+                    ctx.copy_text(text);
+                    self.set_status(format!("Copied {label} to clipboard"));
+                }
+                RowAction::HideApps(ids) => self.apply_hide(ids),
+                RowAction::UnhideApps(ids) => self.apply_unhide(ids),
+                RowAction::RemoveDeadRegistry(id) => {
+                    let ids: Vec<String> = if self.model.selected.contains(&id) {
+                        self.model
+                            .selected
+                            .iter()
+                            .filter(|selected| self.model.is_dead_registry(selected))
+                            .cloned()
+                            .collect()
+                    } else {
+                        vec![id]
+                    };
+                    self.open_dead_registry_for(ids);
                 }
             }
         }
+    }
+
+    fn set_status(&mut self, text: impl Into<String>) {
+        self.status = Some(StatusMessage {
+            text: text.into(),
+            error: false,
+            at: Instant::now(),
+        });
+    }
+
+    fn apply_hide(&mut self, ids: Vec<String>) {
+        if ids.is_empty() {
+            return;
+        }
+        self.model.hide_apps(&ids);
+        self.settings_dirty = true;
+        let count = ids.len();
+        self.set_status(if count == 1 {
+            "App hidden".to_owned()
+        } else {
+            format!("{count} apps hidden")
+        });
+    }
+
+    fn apply_unhide(&mut self, ids: Vec<String>) {
+        if ids.is_empty() {
+            return;
+        }
+        self.model.unhide_apps(&ids);
+        self.settings_dirty = true;
+        let count = ids.len();
+        self.set_status(if count == 1 {
+            "App unhidden".to_owned()
+        } else {
+            format!("{count} apps unhidden")
+        });
+    }
+
+    /// The Hidden tab and the Applications tab share one model; the view flag flips
+    /// which side of `hidden` the table, selection, and treemap see.
+    fn sync_hidden_view(&mut self) {
+        let show_hidden = self.tab == Tab::Hidden;
+        if self.model.show_hidden != show_hidden {
+            self.model.show_hidden = show_hidden;
+            self.model.recompute();
+        }
+    }
+
+    fn open_dead_registry_for(&mut self, ids: Vec<String>) {
+        let targets: Vec<DeadRegistryTarget> = ids
+            .iter()
+            .filter(|id| self.model.is_dead_registry(id))
+            .filter_map(|id| self.model.app(id))
+            .filter_map(DeadRegistryTarget::from_app)
+            .collect();
+        self.dead_registry.begin(targets);
     }
 
     fn open_uninstall(&mut self, app_id: Option<&str>) {
@@ -894,6 +1119,7 @@ impl RbuApp {
         }
         self.tab = tab;
         self.settings_dirty = true;
+        self.sync_hidden_view();
         if tab == Tab::Startup {
             self.startup.loading = true;
             let _ = self.command_tx.send(GuiCommand::LoadStartup);
@@ -909,7 +1135,7 @@ impl RbuApp {
     }
 
     fn restart_elevated(&mut self) {
-        self.flush_persist();
+        self.flush_persist(true);
         let state = RestartState {
             tab: self.tab,
             search: self.model.search.clone(),
@@ -944,10 +1170,52 @@ impl RbuApp {
             show_treemap: self.show_treemap,
             treemap_scale: self.treemap_scale,
             treemap_hide_games: self.treemap_hide_games,
+            hidden_app_ids: self.model.hidden.clone(),
+            window: self.window,
         }
     }
 
-    fn flush_persist(&mut self) {
+    /// Tracks the live window rectangle so the next launch restores it. Minimized
+    /// frames report ~-32000 on Windows, so they never reach the saved rect.
+    fn track_window(&mut self, ctx: &egui::Context) {
+        let (outer, inner, maximized, minimized) = ctx.input(|input| {
+            let viewport = input.viewport();
+            (
+                viewport.outer_rect,
+                viewport.inner_rect,
+                viewport.maximized.unwrap_or(false),
+                viewport.minimized.unwrap_or(false),
+            )
+        });
+        if minimized {
+            return;
+        }
+        let mut placement = self.window.unwrap_or_default();
+        if !maximized {
+            if let (Some(outer), Some(inner)) = (outer, inner) {
+                placement.x = outer.min.x;
+                placement.y = outer.min.y;
+                placement.width = inner.width();
+                placement.height = inner.height();
+            }
+        }
+        placement.maximized = maximized;
+        if Some(placement) != self.window {
+            self.window = Some(placement);
+            self.window_dirty_at = Some(Instant::now());
+            // An idle window draws no further frames, so the debounced save needs a nudge.
+            ctx.request_repaint_after(WINDOW_SAVE_DEBOUNCE);
+        }
+        if self
+            .window_dirty_at
+            .is_some_and(|at| at.elapsed() >= WINDOW_SAVE_DEBOUNCE)
+        {
+            self.window_dirty_at = None;
+            self.settings_dirty = true;
+        }
+    }
+
+    fn flush_persist(&mut self, closing: bool) {
         if let Some(error) = self
             .persist
             .as_ref()
@@ -955,11 +1223,22 @@ impl RbuApp {
         {
             self.set_error(format!("Could not save settings: {error}"));
         }
+        let mut save_error = None;
         if self.settings_dirty {
             if let Some(persist) = &self.persist {
-                persist.save(self.snapshot());
+                let state = self.snapshot();
+                if closing {
+                    // A closing window gets no further frame, so the background
+                    // writer may never run: write through synchronously.
+                    save_error = persist.save_now(&state).err();
+                } else {
+                    persist.save(state);
+                }
                 self.settings_dirty = false;
             }
+        }
+        if let Some(error) = save_error {
+            self.set_error(format!("Could not save settings: {error}"));
         }
         if let Some(status) = &self.status {
             if status.at.elapsed() > Duration::from_secs(12) {
@@ -1042,6 +1321,7 @@ impl RbuApp {
                     &self.model,
                     &mut self.icons,
                     &self.icon_service.requests,
+                    self.apps_loaded && !self.scanning,
                     &mut actions,
                 );
             });
@@ -1052,7 +1332,9 @@ impl RbuApp {
 impl eframe::App for RbuApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
+        let closing = ctx.input(|input| input.viewport().close_requested());
         self.drain_events(&ctx);
+        self.sync_hidden_view();
         self.drain_icon_results(&ctx);
         while let Ok(info) = self.update_rx.try_recv() {
             self.update = Some(info);
@@ -1065,6 +1347,7 @@ impl eframe::App for RbuApp {
         );
         self.handle_shortcuts(&ctx);
         ui::chrome::resize_edges(&ctx);
+        self.track_window(&ctx);
         self.top_bar(ui);
         self.bottom_bar(ui);
         let has_sized = self.tab == Tab::Applications
@@ -1076,7 +1359,9 @@ impl eframe::App for RbuApp {
         if has_sized && !self.wizard.open {
             self.footprint(ui);
         }
-        if self.tab == Tab::Applications && !self.wizard.open && self.model.focused_app().is_some()
+        if matches!(self.tab, Tab::Applications | Tab::Hidden)
+            && !self.wizard.open
+            && self.model.focused_app().is_some()
         {
             self.inspector_panel(ui);
         }
@@ -1112,6 +1397,17 @@ impl eframe::App for RbuApp {
             self.restart_elevated();
         }
 
+        let dead_restart = ui::dead_registry::show(
+            &ctx,
+            &mut self.dead_registry,
+            &self.command_tx,
+            self.elevated,
+            self.apps_loaded && !self.scanning,
+        );
+        if dead_restart {
+            self.restart_elevated();
+        }
+
         if let Some((app_id, note)) = ui::notes::show(&ctx, &mut self.note_editor) {
             self.model.set_note(&app_id, note);
             self.settings_dirty = true;
@@ -1122,7 +1418,11 @@ impl eframe::App for RbuApp {
             });
         }
         ui::startup::show_delete_confirm(&ctx, &mut self.startup, &self.command_tx);
-        self.flush_persist();
+        if closing && self.window_dirty_at.is_some() {
+            // Skip the debounce: the frame after this one may never come.
+            self.settings_dirty = true;
+        }
+        self.flush_persist(closing);
 
         if self.scanning || self.wizard.open || self.startup.loading || self.startup.busy {
             ctx.request_repaint_after(Duration::from_millis(100));
@@ -1130,8 +1430,64 @@ impl eframe::App for RbuApp {
     }
 }
 
+/// Width at which the version label fits next to the full product name.
+const FULL_TOP_BAR_WIDTH: f32 = 1180.0;
+/// Width at which the full product name still fits without the version label.
+const TIGHT_TOP_BAR_WIDTH: f32 = 1080.0;
+/// Debounce before a moved or resized window is written to disk.
+const WINDOW_SAVE_DEBOUNCE: Duration = Duration::from_millis(600);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TopBarDensity {
+    /// Product name, version, and every control.
+    Full,
+    /// Product name, no version label.
+    Compact,
+    /// Product monogram, for the 960px minimum window width.
+    Tight,
+}
+
+fn top_bar_density(width: f32) -> TopBarDensity {
+    if width >= FULL_TOP_BAR_WIDTH {
+        TopBarDensity::Full
+    } else if width >= TIGHT_TOP_BAR_WIDTH {
+        TopBarDensity::Compact
+    } else {
+        TopBarDensity::Tight
+    }
+}
+
+/// Compact-mode predicate; production reads [`TopBarDensity`] directly, the
+/// threshold tests use this name.
+#[cfg(test)]
 fn compact_top_bar(width: f32) -> bool {
-    width < 1040.0
+    top_bar_density(width) != TopBarDensity::Full
+}
+
+/// Approximate width of the title bar at each density, in points, including the
+/// worst-case update pill. The tests keep it under the width it claims to fit so a
+/// new tab or control cannot silently clip the 960px window.
+#[cfg(test)]
+fn top_bar_budget(density: TopBarDensity) -> f32 {
+    let brand = match density {
+        TopBarDensity::Tight => 44.0,
+        TopBarDensity::Full | TopBarDensity::Compact => 204.0,
+    };
+    let version = if density == TopBarDensity::Full {
+        62.0
+    } else {
+        0.0
+    };
+    let update_pill = if density == TopBarDensity::Full {
+        90.0
+    } else {
+        72.0
+    };
+    let chrome = 22.0 + 8.0 + 10.0 + 1.0 + 10.0 + 10.0 + 2.0 + 6.0;
+    let tabs = 74.0 + 56.0 + 62.0;
+    let tools = 58.0;
+    let right_group = 138.0 + 8.0 + 60.0 + 8.0 + 90.0 + 8.0 + 62.0 + 8.0 + 88.0;
+    brand + version + chrome + tabs + tools + right_group + update_pill
 }
 
 #[cfg(test)]
@@ -1139,9 +1495,37 @@ mod tests {
     use super::*;
 
     #[test]
-    fn top_bar_goes_compact_below_1040() {
+    fn top_bar_goes_compact_below_1180() {
         assert!(compact_top_bar(960.0));
-        assert!(compact_top_bar(1039.9));
-        assert!(!compact_top_bar(1040.0));
+        assert!(compact_top_bar(1179.9));
+        assert!(!compact_top_bar(1180.0));
+    }
+
+    #[test]
+    fn minimum_window_width_uses_the_tight_bar() {
+        assert_eq!(top_bar_density(960.0), TopBarDensity::Tight);
+        assert_eq!(top_bar_density(1079.9), TopBarDensity::Tight);
+        assert_eq!(top_bar_density(1080.0), TopBarDensity::Compact);
+        assert_eq!(top_bar_density(1180.0), TopBarDensity::Full);
+    }
+
+    #[test]
+    fn hidden_tab_fits_every_density_budget() {
+        // Applications | Startup | Hidden · N plus the full right group at 960px.
+        assert!(
+            top_bar_budget(TopBarDensity::Tight) <= 960.0,
+            "tight bar needs {:.0}px",
+            top_bar_budget(TopBarDensity::Tight)
+        );
+        assert!(
+            top_bar_budget(TopBarDensity::Compact) <= TIGHT_TOP_BAR_WIDTH,
+            "compact bar needs {:.0}px",
+            top_bar_budget(TopBarDensity::Compact)
+        );
+        assert!(
+            top_bar_budget(TopBarDensity::Full) <= FULL_TOP_BAR_WIDTH,
+            "full bar needs {:.0}px",
+            top_bar_budget(TopBarDensity::Full)
+        );
     }
 }

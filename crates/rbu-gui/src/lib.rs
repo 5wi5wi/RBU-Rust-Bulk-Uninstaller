@@ -28,19 +28,31 @@ pub fn run() -> eframe::Result {
     init_tracing();
     let restore = state::restart::restore_path_from_args(std::env::args_os().skip(1))
         .and_then(|path| state::restart::load_once(&path));
+    // The window is created before the engine worker exists, so its placement is
+    // read here and applied to the viewport builder; the worker loads the rest.
+    let window = state::settings::load_state(&state::settings::state_path())
+        .state
+        .window
+        .and_then(state::settings::WindowPlacement::sanitized);
     let icon = eframe::icon_data::from_png_bytes(include_bytes!("../../../assets/rbu-256.png"))
         .expect("bundled app icon is valid PNG");
+    let size = window.map_or([1280.0, 800.0], |window| [window.width, window.height]);
+    let mut viewport = egui::ViewportBuilder::default()
+        .with_inner_size(size)
+        .with_min_inner_size([960.0, 600.0])
+        .with_maximized(window.is_some_and(|window| window.maximized))
+        .with_decorations(false)
+        .with_icon(icon);
+    if let Some(window) = window {
+        viewport = viewport.with_position([window.x, window.y]);
+    }
     let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_inner_size([1280.0, 800.0])
-            .with_min_inner_size([960.0, 600.0])
-            .with_decorations(false)
-            .with_icon(icon),
+        viewport,
         ..Default::default()
     };
     eframe::run_native(
         "RBU - Rust Bulk Uninstaller",
         options,
-        Box::new(move |cc| Ok(Box::new(RbuApp::new(cc, restore)))),
+        Box::new(move |cc| Ok(Box::new(RbuApp::new(cc, restore, window)))),
     )
 }

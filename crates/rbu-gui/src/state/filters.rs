@@ -37,6 +37,10 @@ impl Filters {
     }
 
     pub fn matches(&self, app: &AppEntry) -> bool {
+        self.matches_with_dead(app, false)
+    }
+
+    pub fn matches_with_dead(&self, app: &AppEntry, is_dead: bool) -> bool {
         if self.hide_system && app.is_system_component {
             return false;
         }
@@ -46,7 +50,7 @@ impl Filters {
         if !self.show_orphaned && app.is_orphaned {
             return false;
         }
-        if self.invalid_only && !invalid_uninstaller(app) {
+        if self.invalid_only && !(invalid_uninstaller(app) || is_dead) {
             return false;
         }
         if self.unsigned_only && app.certificate_status != CertificateStatus::Unsigned {
@@ -111,6 +115,7 @@ mod tests {
         let mut command = app("with-command");
         command.uninstall_string = Some("unins000.exe".into());
         assert!(!filters.matches(&command));
+        assert!(filters.matches_with_dead(&command, true));
 
         let filters = Filters {
             unsigned_only: true,

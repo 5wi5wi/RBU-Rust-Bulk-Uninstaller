@@ -146,21 +146,19 @@ impl GuiRuntime {
         )
     }
 
-    pub fn state_path(&self) -> PathBuf {
-        self.paths
-            .appdata
-            .clone()
-            .or_else(|| self.paths.local_appdata.clone())
-            .unwrap_or_else(std::env::temp_dir)
-            .join("rbu")
-            .join("gui-state.json")
-    }
-
     pub fn backup_root(&self) -> Option<PathBuf> {
         self.paths.local_appdata.clone().map(|root| {
             root.join("rbu")
                 .join("backups")
                 .join(format!("gui-uninstall-{}", now_seconds()))
+        })
+    }
+
+    pub fn dead_registry_backup_root(&self) -> Option<PathBuf> {
+        self.paths.local_appdata.clone().map(|root| {
+            root.join("rbu")
+                .join("backups")
+                .join(format!("dead-registry-{}", now_seconds()))
         })
     }
 

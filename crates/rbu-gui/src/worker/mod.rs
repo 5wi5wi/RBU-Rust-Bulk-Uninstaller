@@ -1,6 +1,7 @@
 pub mod icons;
 pub mod runtime;
 
+use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread;
@@ -8,14 +9,15 @@ use std::time::Duration;
 
 use egui::Context;
 use rbu_core::{
-    AppEntry, CleanupOptions, CleanupReport, ConfidenceLevel, DeleteMode, DiscoveryReport,
-    ElevationError, JunkCandidate, JunkFailure, ProgramFilesReport, ProgramFilesScanner,
-    QueueControl, QueueEvent, QueueEvents, QueueSummary, RemoveOutcome, SafetyEngine, StartupError,
-    StartupListing, UninstallQueue,
+    is_dead_registry_entry, remove_dead_registry_entries, AppEntry, CleanupOptions, CleanupReport,
+    ConfidenceLevel, DeadRegistryRemovalResult, DeleteMode, DiscoveryReport, ElevationError,
+    JunkCandidate, JunkFailure, ProgramFilesReport, ProgramFilesScanner, QueueControl, QueueEvent,
+    QueueEvents, QueueSummary, RemoveOutcome, SafetyEngine, StartupError, StartupListing,
+    UninstallQueue,
 };
 
 use crate::state::restart::{self, RestartState};
-use crate::state::settings::{load_state, PersistedState};
+use crate::state::settings::{load_state, state_path, PersistedState};
 use crate::state::wizard::{is_selectable, leftover_scan_inputs, WizardOptions};
 use runtime::GuiRuntime;
 
@@ -44,6 +46,9 @@ pub enum GuiCommand {
     OpenRegedit {
         app_id: String,
     },
+    RemoveDeadRegistryEntries {
+        app_ids: Vec<String>,
+    },
     ScanProgramFilesCleanup,
     DeleteProgramFilesFolders {
         paths: Vec<PathBuf>,
@@ -70,6 +75,8 @@ pub enum GuiEvent {
     },
     ScanStarted,
     AppsLoaded(DiscoveryReport),
+    DeadRegistryReady(BTreeSet<String>),
+    DeadRegistryEntriesRemoved(Vec<DeadRegistryRemovalResult>),
     StartupLoading,
     StartupLoaded(StartupListing),
     StartupFailed(String),
@@ -121,7 +128,7 @@ pub fn spawn(ctx: Context) -> (Sender<GuiCommand>, Receiver<GuiEvent>) {
 
 fn run_worker(ctx: Context, commands: Receiver<GuiCommand>, events: Sender<GuiEvent>) {
     let runtime = GuiRuntime::new();
-    let state_path = runtime.state_path();
+    let state_path = state_path();
     let loaded = load_state(&state_path);
     let mut warnings = runtime.warnings();
     if let Some(warning) = loaded.warning {
@@ -478,6 +485,49 @@ fn run_worker(ctx: Context, commands: Receiver<GuiCommand>, events: Sender<GuiEv
                     );
                 }
             }
+            GuiCommand::RemoveDeadRegistryEntries { app_ids } => {
+                let apps: Vec<AppEntry> = app_ids
+                    .iter()
+                    .filter_map(|id| last_apps.iter().find(|app| &app.id == id).cloned())
+                    .collect();
+                let Some(backup_root) = runtime.dead_registry_backup_root() else {
+                    emit(
+                        &ctx,
+                        &events,
+                        GuiEvent::OperationFailed(
+                            "Could not resolve a backup folder for the registry export".into(),
+                        ),
+                    );
+                    continue;
+                };
+                if apps.is_empty() {
+                    emit(
+                        &ctx,
+                        &events,
+                        GuiEvent::OperationFailed("No selected apps are available".into()),
+                    );
+                    continue;
+                }
+                let results = remove_dead_registry_entries(
+                    &apps,
+                    runtime.fs.as_ref(),
+                    runtime.registry.as_ref(),
+                    runtime.registry_writer.as_ref(),
+                    runtime.writer.as_ref(),
+                    &backup_root,
+                );
+                let removed = results.iter().any(|result| result.error.is_none());
+                emit(&ctx, &events, GuiEvent::DeadRegistryEntriesRemoved(results));
+                if removed {
+                    scan(
+                        &runtime,
+                        &ctx,
+                        &events,
+                        &mut last_apps,
+                        &mut cleanup_context,
+                    );
+                }
+            }
             GuiCommand::RestartElevated { state } => {
                 let result = std::env::current_exe()
                     .map_err(|error| ElevationError::Failed(error.to_string()))
@@ -558,9 +608,16 @@ fn scan(
 ) {
     emit(ctx, events, GuiEvent::ScanStarted);
     let report = runtime.discovery.discover();
+    let dead: BTreeSet<String> = report
+        .apps
+        .iter()
+        .filter(|app| is_dead_registry_entry(app, runtime.fs.as_ref()))
+        .map(|app| app.id.clone())
+        .collect();
     *last_apps = report.apps.clone();
     *cleanup_context = None;
     emit(ctx, events, GuiEvent::AppsLoaded(report));
+    emit(ctx, events, GuiEvent::DeadRegistryReady(dead));
 }
 
 fn finish_startup_mutation(

@@ -1,4 +1,5 @@
 pub mod chrome;
+pub mod dead_registry;
 pub mod inspector;
 pub mod notes;
 pub mod startup;
@@ -237,6 +238,7 @@ pub fn primary_button(ui: &mut Ui, text: impl Into<String>) -> Response {
             egui::Button::new(RichText::new(text.into()).size(13.0).color(color))
                 .frame(true)
                 .corner_radius(CornerRadius::same(4))
+                .wrap_mode(egui::TextWrapMode::Extend)
                 .min_size(egui::vec2(0.0, 26.0)),
         )
     })
@@ -275,6 +277,7 @@ pub fn secondary_button(ui: &mut Ui, text: impl Into<String>) -> Response {
             egui::Button::new(RichText::new(text.into()).size(13.0).color(color))
                 .frame(true)
                 .corner_radius(CornerRadius::same(4))
+                .wrap_mode(egui::TextWrapMode::Extend)
                 .min_size(egui::vec2(0.0, 26.0)),
         )
     })
@@ -306,6 +309,7 @@ pub fn ghost_button(ui: &mut Ui, text: impl Into<String>) -> Response {
             egui::Button::new(RichText::new(text.into()).size(13.0).color(color))
                 .frame(true)
                 .corner_radius(CornerRadius::same(4))
+                .wrap_mode(egui::TextWrapMode::Extend)
                 .min_size(egui::vec2(0.0, 26.0)),
         )
     })
@@ -342,6 +346,7 @@ pub fn danger_button(ui: &mut Ui, text: impl Into<String>) -> Response {
             egui::Button::new(RichText::new(text.into()).size(13.0).color(color))
                 .frame(true)
                 .corner_radius(CornerRadius::same(4))
+                .wrap_mode(egui::TextWrapMode::Extend)
                 .min_size(egui::vec2(0.0, 26.0)),
         )
     })
@@ -377,6 +382,7 @@ pub fn danger_ghost_button(ui: &mut Ui, text: impl Into<String>) -> Response {
             egui::Button::new(RichText::new(text.into()).size(13.0))
                 .frame(true)
                 .corner_radius(CornerRadius::same(4))
+                .wrap_mode(egui::TextWrapMode::Extend)
                 .min_size(egui::vec2(0.0, 26.0)),
         )
     })
