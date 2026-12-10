@@ -17,6 +17,7 @@ use crate::ui::chrome::WindowAction;
 use crate::ui::notes::NoteEditor;
 use crate::ui::startup::StartupUiState;
 use crate::ui::table::RowAction;
+use crate::ui::update::UpdateUiState;
 use crate::update::{self, UpdateInfo};
 use crate::worker::icons::{IconCache, IconService};
 use crate::worker::{self, GuiCommand, GuiEvent};
@@ -38,6 +39,7 @@ pub struct RbuApp {
     icon_service: IconService,
     update_rx: Receiver<UpdateInfo>,
     update: Option<UpdateInfo>,
+    update_ui: UpdateUiState,
     app_icon: egui::TextureHandle,
     persist: Option<PersistService>,
     settings_dirty: bool,
@@ -108,6 +110,7 @@ impl RbuApp {
             icon_service,
             update_rx,
             update: None,
+            update_ui: UpdateUiState::default(),
             app_icon,
             persist: None,
             settings_dirty: false,
@@ -282,6 +285,28 @@ impl RbuApp {
                     self.flush_persist(true);
                     ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                 }
+                GuiEvent::UpdateDownloadProgress {
+                    downloaded_bytes,
+                    total_bytes,
+                } => {
+                    self.update_ui.on_progress(downloaded_bytes, total_bytes);
+                }
+                GuiEvent::UpdateReady { prepared } => {
+                    // A cancelled download can still finish its last chunk; never
+                    // apply an update the user backed out of.
+                    if self.update_ui.on_ready() {
+                        let _ = self.command_tx.send(GuiCommand::ApplyPreparedUpdate);
+                        tracing::info!(version = %prepared.plan.version, "update verified");
+                    }
+                }
+                GuiEvent::UpdateFailed(message) => {
+                    self.update_ui.on_failed(message);
+                }
+                GuiEvent::UpdateApplied => {
+                    // The updater owns the binaries now; exit before it replaces them.
+                    self.flush_persist(true);
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                }
             }
         }
         if self.engine_ready && self.scanning {
@@ -304,6 +329,7 @@ impl RbuApp {
             || self.note_editor.is_some()
             || self.startup.delete_target.is_some()
             || self.dead_registry.open
+            || self.update_ui.open
         {
             return;
         }
@@ -488,12 +514,13 @@ impl RbuApp {
                                 })
                                 .inner;
                             let tip = format!(
-                                "Update available: v{} → v{} (opens GitHub Releases)",
+                                "Update available: v{} → v{} (opens the update window)",
                                 update::current_version(),
                                 update.latest
                             );
                             if pill.on_hover_text(tip).clicked() {
-                                update::open_release(ui.ctx(), &update.html_url);
+                                let info = update.clone();
+                                self.update_ui.begin(info);
                             }
                         }
 
@@ -1444,6 +1471,7 @@ impl eframe::App for RbuApp {
             });
         }
         ui::startup::show_delete_confirm(&ctx, &mut self.startup, &self.command_tx);
+        ui::update::show(&ctx, &mut self.update_ui, &self.command_tx);
         if closing && self.window_dirty_at.is_some() {
             // Skip the debounce: the frame after this one may never come.
             self.settings_dirty = true;

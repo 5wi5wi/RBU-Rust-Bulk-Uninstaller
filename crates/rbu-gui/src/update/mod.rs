@@ -1,13 +1,25 @@
+//! Update checking and the verified in-app update flow.
+
+mod apply;
+mod download;
+
 use std::fmt;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::{channel, Receiver};
 use std::time::Duration;
 
+use rbu_core::update::{
+    detect_install_mode, detect_scope, Arch, InstallMode, InstallScope, ReleaseAsset,
+};
 use serde::Deserialize;
+
+pub use apply::apply_update;
+pub use download::{prepare, PrepareError, PreparedUpdate};
 
 const API_URL: &str =
     "https://api.github.com/repos/5wi5wi/RBU-Rust-Bulk-Uninstaller/releases/latest";
 const RELEASES_URL: &str = "https://github.com/5wi5wi/RBU-Rust-Bulk-Uninstaller/releases/";
-const MAX_BODY_BYTES: u64 = 256 * 1024;
+const MAX_BODY_BYTES: u64 = 512 * 1024;
 const TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -48,6 +60,21 @@ impl fmt::Display for Version {
 pub struct UpdateInfo {
     pub latest: Version,
     pub html_url: String,
+    /// Release body, shown verbatim in the update modal.
+    pub notes: String,
+    pub assets: Vec<ReleaseAsset>,
+}
+
+impl UpdateInfo {
+    /// Release notes trimmed to what the modal scrolls through.
+    pub fn summary(&self, limit: usize) -> String {
+        let notes = self.notes.trim();
+        if notes.chars().count() <= limit {
+            return notes.to_owned();
+        }
+        let clipped: String = notes.chars().take(limit).collect();
+        format!("{clipped}…")
+    }
 }
 
 #[derive(Deserialize)]
@@ -58,6 +85,61 @@ struct Release {
     draft: bool,
     #[serde(default)]
     prerelease: bool,
+    #[serde(default)]
+    body: String,
+    #[serde(default)]
+    assets: Vec<ReleaseAsset>,
+}
+
+/// Where this copy lives, which decides what an update replaces.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UpdateTarget {
+    pub arch: Arch,
+    pub mode: InstallMode,
+    pub scope: InstallScope,
+    pub dir: PathBuf,
+}
+
+impl UpdateTarget {
+    /// Short label for the modal, e.g. `Installer (x64)`.
+    pub fn label(&self) -> String {
+        format!(
+            "{} ({})",
+            match self.mode {
+                InstallMode::Installed => "Installer",
+                InstallMode::Portable => "Portable",
+            },
+            match self.arch {
+                Arch::X86_64 => "x64",
+                Arch::Aarch64 => "ARM64",
+            }
+        )
+    }
+}
+
+/// Detect architecture, install mode and install scope of this copy.
+pub fn detect_target() -> Result<UpdateTarget, String> {
+    let exe = std::env::current_exe()
+        .map_err(|error| format!("could not locate rbu-gui.exe: {error}"))?;
+    let dir = exe
+        .parent()
+        .ok_or_else(|| "rbu-gui.exe has no parent folder".to_owned())?
+        .to_path_buf();
+    let arch = Arch::detect().map_err(|error| error.to_string())?;
+    let mode = detect_install_mode(&dir);
+    let roots: Vec<PathBuf> = ["ProgramFiles", "ProgramFiles(x86)", "ProgramW6432"]
+        .into_iter()
+        .filter_map(std::env::var_os)
+        .map(PathBuf::from)
+        .collect();
+    let root_refs: Vec<&Path> = roots.iter().map(PathBuf::as_path).collect();
+    let scope = detect_scope(&dir, &root_refs);
+    Ok(UpdateTarget {
+        arch,
+        mode,
+        scope,
+        dir,
+    })
 }
 
 pub fn current_version() -> Version {
@@ -87,10 +169,13 @@ fn parse_latest(json: &str, current: Version) -> Option<UpdateInfo> {
     (latest > current).then_some(UpdateInfo {
         latest,
         html_url: release.html_url,
+        notes: release.body,
+        assets: release.assets,
     })
 }
 
-fn check(current: Version) -> Option<UpdateInfo> {
+/// HTTP client shared by the release check and the download.
+pub(crate) fn agent(current: Version) -> ureq::Agent {
     let tls = ureq::tls::TlsConfig::builder()
         .provider(ureq::tls::TlsProvider::NativeTls)
         .root_certs(ureq::tls::RootCerts::PlatformVerifier)
@@ -101,8 +186,11 @@ fn check(current: Version) -> Option<UpdateInfo> {
         .http_status_as_error(true)
         .user_agent(format!("RBU/{current}"))
         .build();
-    let agent = ureq::Agent::new_with_config(config);
+    ureq::Agent::new_with_config(config)
+}
 
+fn check(current: Version) -> Option<UpdateInfo> {
+    let agent = agent(current);
     let mut response = match agent.get(API_URL).call() {
         Ok(response) => response,
         Err(error) => {
@@ -160,6 +248,13 @@ mod tests {
             "html_url": url,
             "draft": draft,
             "prerelease": prerelease,
+            "body": "Fixes and improvements",
+            "assets": [
+                {
+                    "name": "rbu-0.4.0-x86_64-setup.exe",
+                    "browser_download_url": "https://github.com/5wi5wi/RBU-Rust-Bulk-Uninstaller/releases/download/v0.4.0/rbu-0.4.0-x86_64-setup.exe"
+                }
+            ],
         })
         .to_string()
     }
@@ -205,6 +300,20 @@ mod tests {
         let info = parse_latest(&json, version("0.2.1")).expect("newer release");
         assert_eq!(info.latest, version("0.3.0"));
         assert_eq!(info.html_url, RELEASE_URL);
+        assert_eq!(info.assets.len(), 1);
+        assert_eq!(info.notes, "Fixes and improvements");
+    }
+
+    #[test]
+    fn keeps_release_notes_within_the_summary_limit() {
+        let info = UpdateInfo {
+            latest: version("0.3.0"),
+            html_url: RELEASE_URL.to_owned(),
+            notes: "abcdef".to_owned(),
+            assets: Vec::new(),
+        };
+        assert_eq!(info.summary(6), "abcdef");
+        assert_eq!(info.summary(3), "abc…");
     }
 
     #[test]
@@ -248,5 +357,23 @@ mod tests {
         assert!(parse_latest("{}", current).is_none());
         let json = release_json("0.3", RELEASE_URL, false, false);
         assert!(parse_latest(&json, current).is_none());
+    }
+
+    #[test]
+    fn target_labels_name_the_install_mode_and_architecture() {
+        let target = |mode, arch| UpdateTarget {
+            arch,
+            mode,
+            scope: InstallScope::PerUser,
+            dir: PathBuf::from(r"C:\RBU"),
+        };
+        assert_eq!(
+            target(InstallMode::Installed, Arch::X86_64).label(),
+            "Installer (x64)"
+        );
+        assert_eq!(
+            target(InstallMode::Portable, Arch::Aarch64).label(),
+            "Portable (ARM64)"
+        );
     }
 }

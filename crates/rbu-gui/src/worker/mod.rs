@@ -3,7 +3,9 @@ pub mod runtime;
 
 use std::collections::BTreeSet;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
@@ -19,6 +21,7 @@ use rbu_core::{
 use crate::state::restart::{self, RestartState};
 use crate::state::settings::{load_state, state_path, PersistedState};
 use crate::state::wizard::{is_selectable, leftover_scan_inputs, WizardOptions};
+use crate::update::{self, PrepareError, PreparedUpdate, UpdateInfo};
 use runtime::GuiRuntime;
 
 pub enum GuiCommand {
@@ -67,6 +70,12 @@ pub enum GuiCommand {
     RestartElevated {
         state: RestartState,
     },
+    /// Download and verify the release asset for this copy.
+    DownloadAndPrepareUpdate(Box<UpdateInfo>),
+    /// Stop an in-flight download and delete its partial file.
+    CancelUpdateDownload,
+    /// Hand the verified update to the installer or the portable file swap.
+    ApplyPreparedUpdate,
     Shutdown,
 }
 
@@ -103,6 +112,16 @@ pub enum GuiEvent {
     RestorePointFinished(Result<(), String>),
     OperationFailed(String),
     ElevationStarted,
+    UpdateDownloadProgress {
+        downloaded_bytes: u64,
+        total_bytes: u64,
+    },
+    UpdateReady {
+        prepared: Box<PreparedUpdate>,
+    },
+    UpdateFailed(String),
+    /// The update helper owns the binaries now; the window must exit.
+    UpdateApplied,
 }
 
 pub struct FolderDeletion {
@@ -115,6 +134,18 @@ struct ActiveQueue {
     events: QueueEvents,
     handle: thread::JoinHandle<QueueSummary>,
     apps: Vec<AppEntry>,
+}
+
+/// An update download running on its own thread so it can be cancelled.
+struct UpdateJob {
+    cancel: Arc<AtomicBool>,
+    handle: thread::JoinHandle<()>,
+}
+
+impl UpdateJob {
+    fn is_running(&self) -> bool {
+        !self.handle.is_finished()
+    }
 }
 
 struct CleanupContext {
@@ -162,6 +193,9 @@ fn run_worker(ctx: Context, commands: Receiver<GuiCommand>, events: Sender<GuiEv
     let _ = discovery_loaded;
 
     let mut active: Option<ActiveQueue> = None;
+    let mut update_job: Option<UpdateJob> = None;
+    // The verified payload stays here; the GUI only needs it to render progress.
+    let prepared_slot: Arc<Mutex<Option<PreparedUpdate>>> = Arc::new(Mutex::new(None));
     loop {
         if let Some(active_queue) = active.as_mut() {
             let mut finished = false;
@@ -593,6 +627,96 @@ fn run_worker(ctx: Context, commands: Receiver<GuiCommand>, events: Sender<GuiEv
                         &events,
                         GuiEvent::OperationFailed(format!("Could not restart elevated: {error}")),
                     ),
+                }
+            }
+            GuiCommand::DownloadAndPrepareUpdate(info) => {
+                if update_job.as_ref().is_some_and(UpdateJob::is_running) {
+                    emit(
+                        &ctx,
+                        &events,
+                        GuiEvent::UpdateFailed("An update download is already running.".into()),
+                    );
+                    continue;
+                }
+                if let Some(job) = update_job.take() {
+                    let _ = job.handle.join();
+                }
+                if let Ok(mut slot) = prepared_slot.lock() {
+                    *slot = None;
+                }
+                let target = match update::detect_target() {
+                    Ok(target) => target,
+                    Err(message) => {
+                        emit(&ctx, &events, GuiEvent::UpdateFailed(message));
+                        continue;
+                    }
+                };
+                let cancel = Arc::new(AtomicBool::new(false));
+                let thread_cancel = Arc::clone(&cancel);
+                let thread_ctx = ctx.clone();
+                let thread_events = events.clone();
+                let thread_slot = Arc::clone(&prepared_slot);
+                let handle = thread::spawn(move || {
+                    let result = update::prepare(
+                        &info,
+                        &target,
+                        &thread_cancel,
+                        |downloaded_bytes, total_bytes| {
+                            emit(
+                                &thread_ctx,
+                                &thread_events,
+                                GuiEvent::UpdateDownloadProgress {
+                                    downloaded_bytes,
+                                    total_bytes,
+                                },
+                            );
+                        },
+                    );
+                    match result {
+                        Ok(prepared) => {
+                            if let Ok(mut slot) = thread_slot.lock() {
+                                *slot = Some(prepared.clone());
+                            }
+                            emit(
+                                &thread_ctx,
+                                &thread_events,
+                                GuiEvent::UpdateReady {
+                                    prepared: Box::new(prepared),
+                                },
+                            );
+                        }
+                        // The GUI already shows the cancelled state.
+                        Err(PrepareError::Cancelled) => {}
+                        Err(PrepareError::Failed(message)) => {
+                            emit(&thread_ctx, &thread_events, GuiEvent::UpdateFailed(message));
+                        }
+                    }
+                });
+                update_job = Some(UpdateJob { cancel, handle });
+            }
+            GuiCommand::CancelUpdateDownload => {
+                if let Some(job) = &update_job {
+                    job.cancel.store(true, Ordering::Relaxed);
+                }
+            }
+            GuiCommand::ApplyPreparedUpdate => {
+                let prepared = prepared_slot.lock().ok().and_then(|mut slot| slot.take());
+                let Some(prepared) = prepared else {
+                    emit(
+                        &ctx,
+                        &events,
+                        GuiEvent::UpdateFailed("No verified update is ready.".into()),
+                    );
+                    continue;
+                };
+                match update::apply_update(&prepared, runtime.elevated) {
+                    Ok(()) => emit(&ctx, &events, GuiEvent::UpdateApplied),
+                    Err(message) => {
+                        if let Ok(mut slot) = prepared_slot.lock() {
+                            *slot = Some(prepared);
+                        }
+                        emit(&ctx, &events, GuiEvent::UpdateFailed(message));
+                    }
                 }
             }
             GuiCommand::Shutdown => return,

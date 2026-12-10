@@ -188,6 +188,26 @@ pub fn launch_disk_cleanup() -> Result<PathBuf, Win32Error> {
     Ok(exe)
 }
 
+/// `DETACHED_PROCESS`: no inherited console; `CREATE_NO_WINDOW`: no console at
+/// all; `CREATE_NEW_PROCESS_GROUP`: Ctrl+C in the parent never reaches it.
+const DETACHED_PROCESS: u32 = 0x0000_0008;
+const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+/// Start `program` so it outlives this process, and return its id.
+///
+/// The updater replaces the running binaries, so it must survive RBU exiting and
+/// must never inherit RBU's console.
+pub fn spawn_detached(program: &Path, arguments: &[&std::ffi::OsStr]) -> Result<u32, Win32Error> {
+    use std::os::windows::process::CommandExt;
+
+    let mut command = std::process::Command::new(program);
+    command
+        .args(arguments)
+        .creation_flags(DETACHED_PROCESS | CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP);
+    Ok(command.spawn()?.id())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

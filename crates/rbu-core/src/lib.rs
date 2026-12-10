@@ -21,6 +21,7 @@ pub mod runner;
 pub mod safety;
 pub mod signature;
 pub mod startup;
+pub mod update;
 pub mod util;
 
 #[cfg(test)]
