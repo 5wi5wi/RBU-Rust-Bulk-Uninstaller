@@ -49,6 +49,10 @@ Every candidate gets a confidence level (`VeryGood`, `Good`, `Questionable`, `Ba
 
 ![RBU main window with the application table and filters](assets/screenshot.png)
 
+### RBU vs BCU comparison
+
+https://github.com/user-attachments/assets/d515ce5a-6b83-4256-a82d-e5e6eee54c26
+
 ## Installation
 
 ### Windows installer
