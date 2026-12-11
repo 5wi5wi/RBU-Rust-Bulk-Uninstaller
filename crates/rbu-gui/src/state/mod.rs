@@ -1,5 +1,6 @@
 pub mod dead_registry;
 pub mod filters;
+pub mod history;
 pub mod restart;
 pub mod settings;
 pub mod sort;

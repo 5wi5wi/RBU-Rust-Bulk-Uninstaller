@@ -1,5 +1,6 @@
 pub mod chrome;
 pub mod dead_registry;
+pub mod history;
 pub mod inspector;
 pub mod notes;
 pub mod startup;

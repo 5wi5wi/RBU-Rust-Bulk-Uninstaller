@@ -1,4 +1,4 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use rbu_core::util::{normalize_path_key, path_is_within};
 use rbu_core::{
@@ -7,6 +7,9 @@ use rbu_core::{
     UninstallOptions,
 };
 use serde::{Deserialize, Serialize};
+
+use crate::state::history::{now_seconds, RemovalOutcome, UninstallHistoryEntry};
+use crate::state::sort::source_label;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -78,6 +81,8 @@ pub struct WizardState {
     pub error: Option<String>,
     /// At least one uninstall or leftover cleanup succeeded.
     pub did_modify_apps: bool,
+    /// The finished run was already appended to the Uninstall History log.
+    history_recorded: bool,
 }
 
 impl Default for WizardState {
@@ -102,6 +107,7 @@ impl Default for WizardState {
             aborted: false,
             error: None,
             did_modify_apps: false,
+            history_recorded: false,
         }
     }
 }
@@ -130,6 +136,7 @@ impl WizardState {
         self.aborted = false;
         self.error = None;
         self.did_modify_apps = false;
+        self.history_recorded = false;
     }
 
     pub fn close(&mut self) {
@@ -418,6 +425,91 @@ impl WizardState {
         self.error = Some(message);
     }
 
+    /// History entries for the run that just ended, exactly once.
+    ///
+    /// Empty while the wizard is open before the Done screen, and while a
+    /// leftover scan or cleanup it started is still reporting, so the recorded
+    /// byte totals include the leftovers that were actually deleted.
+    pub fn take_history(&mut self) -> Vec<UninstallHistoryEntry> {
+        let terminal = !self.open || self.step == WizardStep::Done;
+        if !terminal
+            || self.history_recorded
+            || self.leftover_scanning
+            || self.cleanup_pending
+            || self.results.is_empty()
+        {
+            return Vec::new();
+        }
+        self.history_recorded = true;
+
+        // Attribute deleted leftover bytes to the apps that own each candidate.
+        // A shared candidate splits its size evenly so the sum stays accurate.
+        let mut leftover_bytes: BTreeMap<String, u64> = BTreeMap::new();
+        let mut partial: BTreeSet<String> = BTreeSet::new();
+        if let Some(report) = &self.cleanup {
+            for result in &report.results {
+                let Some(candidate) = self
+                    .leftovers
+                    .iter()
+                    .find(|candidate| candidate.id == result.candidate_id)
+                else {
+                    continue;
+                };
+                match result.status {
+                    CleanupStatus::Cleaned | CleanupStatus::Recycled => {
+                        let bytes = candidate.size_bytes.unwrap_or(0);
+                        let owners = candidate.app_ids.len().max(1) as u64;
+                        for (index, app_id) in candidate.app_ids.iter().enumerate() {
+                            let share = bytes / owners + u64::from((index as u64) < bytes % owners);
+                            *leftover_bytes.entry(app_id.clone()).or_default() += share;
+                        }
+                    }
+                    CleanupStatus::Failed => partial.extend(candidate.app_ids.iter().cloned()),
+                    CleanupStatus::Skipped | CleanupStatus::DryRun => {}
+                }
+            }
+        }
+
+        let timestamp = now_seconds();
+        self.results
+            .iter()
+            .filter_map(|result| {
+                let app = self.apps.iter().find(|app| app.id == result.app_id);
+                let (outcome, reclaimed_bytes) = match result.status {
+                    QueueItemStatus::Succeeded | QueueItemStatus::RebootRequired => {
+                        let estimated = app.and_then(|app| app.estimated_size_bytes).unwrap_or(0);
+                        let leftovers = leftover_bytes
+                            .get(&result.app_id)
+                            .copied()
+                            .unwrap_or_default();
+                        let outcome = if partial.contains(&result.app_id) {
+                            RemovalOutcome::PartialCleanup
+                        } else {
+                            RemovalOutcome::Uninstalled
+                        };
+                        (outcome, estimated.saturating_add(leftovers))
+                    }
+                    QueueItemStatus::Failed | QueueItemStatus::TimedOut => {
+                        (RemovalOutcome::Failed, 0)
+                    }
+                    _ => return None,
+                };
+                Some(UninstallHistoryEntry {
+                    timestamp,
+                    display_name: result.display_name.clone(),
+                    publisher: app.and_then(|app| app.publisher.clone()),
+                    version: app.and_then(|app| app.version.clone()),
+                    source: app.map_or_else(
+                        || "Unknown".to_owned(),
+                        |app| source_label(app.source).to_owned(),
+                    ),
+                    reclaimed_bytes,
+                    outcome,
+                })
+            })
+            .collect()
+    }
+
     pub fn groups(&self) -> Vec<(ConfidenceLevel, Vec<usize>)> {
         [
             ConfidenceLevel::VeryGood,
@@ -557,6 +649,7 @@ mod tests {
         is_machine_wide, is_selectable, leftover_scan_inputs, sample_candidate, WizardOptions,
         WizardState, WizardStep,
     };
+    use crate::state::history::RemovalOutcome;
     use rbu_core::{
         AppEntry, AppSource, CleanupReport, CleanupResult, CleanupStatus, ConfidenceLevel,
         InstallerType, JunkKind, QueueEvent, QueueItemStatus, QueueResult, QueueSummary,
@@ -739,6 +832,168 @@ mod tests {
         });
         assert_eq!(wizard.results.len(), 1);
         assert_eq!(wizard.finished, 1);
+    }
+
+    #[test]
+    fn history_records_each_finished_run_once() {
+        let mut ok = app("ok");
+        ok.publisher = Some("Publisher".into());
+        ok.version = Some("2.0".into());
+        ok.estimated_size_bytes = Some(4_096);
+        let mut failed = app("bad");
+        failed.estimated_size_bytes = Some(9_999);
+
+        let mut wizard = WizardState::default();
+        wizard.open(vec![ok, failed]);
+        wizard.start();
+        wizard.apply_event(QueueEvent::Finished {
+            summary: QueueSummary {
+                results: vec![
+                    result("ok", QueueItemStatus::Succeeded),
+                    result("bad", QueueItemStatus::Failed),
+                ],
+                aborted: false,
+            },
+        });
+
+        assert!(
+            wizard.take_history().is_empty(),
+            "an open wizard has not finished"
+        );
+
+        wizard.close();
+        let entries = wizard.take_history();
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].display_name, "ok");
+        assert_eq!(entries[0].outcome, RemovalOutcome::Uninstalled);
+        assert_eq!(entries[0].reclaimed_bytes, 4_096);
+        assert_eq!(entries[0].publisher.as_deref(), Some("Publisher"));
+        assert_eq!(entries[0].version.as_deref(), Some("2.0"));
+        assert_eq!(entries[0].source, "Registry");
+        assert!(entries[0].timestamp > 0);
+        assert_eq!(entries[1].outcome, RemovalOutcome::Failed);
+        assert_eq!(entries[1].reclaimed_bytes, 0);
+
+        assert!(
+            wizard.take_history().is_empty(),
+            "the same run is never recorded twice"
+        );
+        wizard.open(vec![app("next")]);
+        wizard.start();
+        wizard.apply_event(QueueEvent::Finished {
+            summary: QueueSummary {
+                results: vec![result("next", QueueItemStatus::Succeeded)],
+                aborted: false,
+            },
+        });
+        wizard.close();
+        assert_eq!(wizard.take_history().len(), 1, "a new run records again");
+    }
+
+    #[test]
+    fn history_adds_deleted_leftover_bytes() {
+        let mut installed = app("app");
+        installed.estimated_size_bytes = Some(1_000);
+        let mut wizard = WizardState::default();
+        wizard.open(vec![installed]);
+        wizard.start();
+        wizard.apply_event(QueueEvent::Finished {
+            summary: QueueSummary {
+                results: vec![result("app", QueueItemStatus::Succeeded)],
+                aborted: false,
+            },
+        });
+        wizard.close();
+
+        let mut candidate = sample_candidate(
+            "file",
+            JunkKind::InstallDirectory,
+            ConfidenceLevel::Good,
+            false,
+        );
+        candidate.size_bytes = Some(500);
+        wizard.on_leftovers(vec![candidate], Vec::new());
+        wizard.on_cleanup(CleanupReport {
+            results: vec![CleanupResult {
+                candidate_id: "file".into(),
+                kind: JunkKind::InstallDirectory,
+                display: "file".into(),
+                status: CleanupStatus::Cleaned,
+                message: String::new(),
+            }],
+            backup_directory: None,
+            aborted: false,
+        });
+
+        let entries = wizard.take_history();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].reclaimed_bytes, 1_500);
+        assert_eq!(entries[0].outcome, RemovalOutcome::Uninstalled);
+    }
+
+    #[test]
+    fn history_records_at_the_done_step_without_closing() {
+        let mut installed = app("app");
+        installed.estimated_size_bytes = Some(2_048);
+        let mut wizard = WizardState::default();
+        wizard.open(vec![installed]);
+        wizard.start();
+        wizard.apply_event(QueueEvent::Finished {
+            summary: QueueSummary {
+                results: vec![result("app", QueueItemStatus::Succeeded)],
+                aborted: false,
+            },
+        });
+        wizard.on_leftovers(Vec::new(), Vec::new());
+        wizard.on_cleanup(CleanupReport::default());
+        assert_eq!(wizard.step, WizardStep::Done);
+        assert!(wizard.open, "the Done screen is still open");
+
+        let entries = wizard.take_history();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].reclaimed_bytes, 2_048);
+        assert_eq!(entries[0].outcome, RemovalOutcome::Uninstalled);
+    }
+
+    #[test]
+    fn history_marks_a_failed_leftover_cleanup_as_partial() {
+        let mut installed = app("app");
+        installed.estimated_size_bytes = Some(750);
+        let mut wizard = WizardState::default();
+        wizard.open(vec![installed]);
+        wizard.start();
+        wizard.apply_event(QueueEvent::Finished {
+            summary: QueueSummary {
+                results: vec![result("app", QueueItemStatus::Succeeded)],
+                aborted: false,
+            },
+        });
+        wizard.close();
+
+        let mut candidate = sample_candidate(
+            "file",
+            JunkKind::InstallDirectory,
+            ConfidenceLevel::Good,
+            false,
+        );
+        candidate.size_bytes = Some(500);
+        wizard.on_leftovers(vec![candidate], Vec::new());
+        wizard.on_cleanup(CleanupReport {
+            results: vec![CleanupResult {
+                candidate_id: "file".into(),
+                kind: JunkKind::InstallDirectory,
+                display: "file".into(),
+                status: CleanupStatus::Failed,
+                message: "access denied".into(),
+            }],
+            backup_directory: None,
+            aborted: false,
+        });
+
+        let entries = wizard.take_history();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].outcome, RemovalOutcome::PartialCleanup);
+        assert_eq!(entries[0].reclaimed_bytes, 750);
     }
 
     #[test]

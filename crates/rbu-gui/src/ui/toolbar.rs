@@ -40,6 +40,22 @@ pub fn search_field(
     hint: &str,
     focus: &mut bool,
 ) -> Response {
+    field(ui, id, text, hint, Some(focus), true)
+}
+
+/// The same field inside a modal, where no global shortcut focuses it.
+pub fn filter_field(ui: &mut Ui, id: egui::Id, text: &mut String, hint: &str) -> Response {
+    field(ui, id, text, hint, None, false)
+}
+
+fn field(
+    ui: &mut Ui,
+    id: egui::Id,
+    text: &mut String,
+    hint: &str,
+    focus: Option<&mut bool>,
+    keycap: bool,
+) -> Response {
     let tokens = *theme::tokens(ui);
     let width = if ui.available_width() >= 760.0 {
         300.0
@@ -74,9 +90,11 @@ pub fn search_field(
         })
         .inner;
 
-    if *focus {
-        response.request_focus();
-        *focus = false;
+    if let Some(focus) = focus {
+        if *focus {
+            response.request_focus();
+            *focus = false;
+        }
     }
 
     let rect = response.rect;
@@ -111,7 +129,7 @@ pub fn search_field(
         glyph,
     );
 
-    if text.is_empty() && !response.has_focus() {
+    if keycap && text.is_empty() && !response.has_focus() {
         let galley = ui.painter().layout_no_wrap(
             "Ctrl+F".to_owned(),
             FontId::proportional(10.0),

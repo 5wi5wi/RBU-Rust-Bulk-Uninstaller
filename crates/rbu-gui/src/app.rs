@@ -6,14 +6,19 @@ use rbu_core::ProviderFailure;
 
 use crate::persist::PersistService;
 use crate::state::dead_registry::{DeadRegistryState, DeadRegistryTarget};
+use crate::state::history::{
+    now_seconds, RemovalOutcome, UninstallHistory, UninstallHistoryEntry, HISTORY_FILE,
+};
 use crate::state::restart::{self, RestartState, WizardResume};
 use crate::state::settings::{PersistedState, Tab, ThemeSetting, TreemapScale, WindowPlacement};
+use crate::state::sort::source_label;
 use crate::state::tools::ToolsState;
 use crate::state::view_model::{format_size, AppListModel};
 use crate::state::wizard::WizardState;
 use crate::theme;
 use crate::ui;
 use crate::ui::chrome::WindowAction;
+use crate::ui::history::HistoryUiState;
 use crate::ui::notes::NoteEditor;
 use crate::ui::startup::StartupUiState;
 use crate::ui::table::{RowAction, ScrollRequest};
@@ -42,6 +47,9 @@ pub struct RbuApp {
     update_ui: UpdateUiState,
     app_icon: egui::TextureHandle,
     persist: Option<PersistService>,
+    /// Completed removals, loaded beside `gui-state.json` once the worker reports its path.
+    history: Option<UninstallHistory>,
+    history_ui: HistoryUiState,
     settings_dirty: bool,
     applied_theme: Option<ThemeSetting>,
     applied_dark: Option<bool>,
@@ -113,6 +121,8 @@ impl RbuApp {
             update_ui: UpdateUiState::default(),
             app_icon,
             persist: None,
+            history: None,
+            history_ui: HistoryUiState::default(),
             settings_dirty: false,
             applied_theme: None,
             applied_dark: None,
@@ -163,6 +173,11 @@ impl RbuApp {
                     self.treemap_hide_games = state.treemap_hide_games;
                     self.model.show_hidden = self.tab == Tab::Hidden;
                     self.model.set_hidden(state.hidden_app_ids);
+                    let history = UninstallHistory::load(state_path.with_file_name(HISTORY_FILE));
+                    if let Some(warning) = history.warning() {
+                        self.warnings.push(warning.to_owned());
+                    }
+                    self.history = Some(history);
                     self.persist = Some(PersistService::spawn(state_path));
                     self.warnings.extend(warnings);
                     self.elevated = elevated;
@@ -237,6 +252,7 @@ impl RbuApp {
                         .iter()
                         .filter(|result| result.error.is_none())
                         .count();
+                    self.record_dead_registry_history(&results);
                     self.dead_registry.on_removed(results);
                     if removed > 0 {
                         self.status = Some(StatusMessage {
@@ -351,6 +367,7 @@ impl RbuApp {
             || self.startup.delete_target.is_some()
             || self.dead_registry.open
             || self.update_ui.open
+            || self.history_ui.open
     }
 
     /// Whether the table may act on keys this frame.
@@ -553,6 +570,7 @@ impl RbuApp {
                         ui::tools::menu(
                             ui,
                             &mut self.tools,
+                            &mut self.history_ui,
                             &self.command_tx,
                             self.wizard.open,
                             self.apps_loaded && !self.scanning,
@@ -1414,6 +1432,51 @@ impl RbuApp {
         }
     }
 
+    /// Append the finished wizard run to the history log, once.
+    fn record_wizard_history(&mut self) {
+        let entries = self.wizard.take_history();
+        if entries.is_empty() {
+            return;
+        }
+        if let Some(history) = self.history.as_mut() {
+            if let Err(error) = history.record(entries) {
+                self.set_error(format!("Could not save uninstall history: {error}"));
+            }
+        }
+    }
+
+    /// Dead registry keys remove no files, so their entries reclaim zero bytes.
+    fn record_dead_registry_history(&mut self, results: &[rbu_core::DeadRegistryRemovalResult]) {
+        let timestamp = now_seconds();
+        let entries: Vec<UninstallHistoryEntry> = results
+            .iter()
+            .filter(|result| result.error.is_none())
+            .map(|result| {
+                let app = self.model.app(&result.app_id);
+                UninstallHistoryEntry {
+                    timestamp,
+                    display_name: result.display_name.clone(),
+                    publisher: app.and_then(|app| app.publisher.clone()),
+                    version: app.and_then(|app| app.version.clone()),
+                    source: app.map_or_else(
+                        || source_label(rbu_core::AppSource::Registry).to_owned(),
+                        |app| source_label(app.source).to_owned(),
+                    ),
+                    reclaimed_bytes: 0,
+                    outcome: RemovalOutcome::DeadEntryRemoved,
+                }
+            })
+            .collect();
+        if entries.is_empty() {
+            return;
+        }
+        if let Some(history) = self.history.as_mut() {
+            if let Err(error) = history.record(entries) {
+                self.set_error(format!("Could not save uninstall history: {error}"));
+            }
+        }
+    }
+
     fn flush_persist(&mut self, closing: bool) {
         if let Some(error) = self
             .persist
@@ -1540,6 +1603,7 @@ impl eframe::App for RbuApp {
         let ctx = ui.ctx().clone();
         let closing = ctx.input(|input| input.viewport().close_requested());
         self.drain_events(&ctx);
+        self.record_wizard_history();
         self.sync_hidden_view();
         self.drain_icon_results(&ctx);
         while let Ok(info) = self.update_rx.try_recv() {
@@ -1624,7 +1688,13 @@ impl eframe::App for RbuApp {
             });
         }
         ui::startup::show_delete_confirm(&ctx, &mut self.startup, &self.command_tx);
+        if let Some(history) = self.history.as_mut() {
+            ui::history::show(&ctx, &mut self.history_ui, history);
+        }
         ui::update::show(&ctx, &mut self.update_ui, &self.command_tx);
+        // Closing the wizard happens inside this frame; record it before the
+        // frame ends so a quick window close cannot drop the entry.
+        self.record_wizard_history();
         if closing && self.window_dirty_at.is_some() {
             // Skip the debounce: the frame after this one may never come.
             self.settings_dirty = true;

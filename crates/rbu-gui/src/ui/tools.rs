@@ -6,6 +6,7 @@ use rbu_core::{ConfidenceLevel, ProgramFilesCandidate, ProgramFilesReport, Remov
 use crate::state::tools::{is_selectable, ToolsState};
 use crate::state::view_model::format_size;
 use crate::theme;
+use crate::ui::history::HistoryUiState;
 use crate::ui::{
     self, badge, confidence_tone, danger_button, ghost_button, notice, secondary_button,
     section_title, Tone,
@@ -16,6 +17,7 @@ enum MenuAction {
     Cleanup,
     DiskCleanup,
     RestorePoint,
+    History,
 }
 
 const TRIGGER_HEIGHT: f32 = 28.0;
@@ -26,6 +28,7 @@ const ITEM_HEIGHT: f32 = 30.0;
 pub fn menu(
     ui: &mut egui::Ui,
     tools: &mut ToolsState,
+    history: &mut HistoryUiState,
     commands: &std::sync::mpsc::Sender<GuiCommand>,
     wizard_open: bool,
     can_scan: bool,
@@ -151,13 +154,16 @@ pub fn menu(
                 action = Some(MenuAction::RestorePoint);
                 ui.close();
             }
+            if ui.add(menu_item("Uninstall history…")).clicked() {
+                action = Some(MenuAction::History);
+                ui.close();
+            }
         });
 
-    if wizard_open {
-        return false;
-    }
-
     match action {
+        // Reading the history log stays available while the wizard is open.
+        Some(MenuAction::History) => history.begin(),
+        _ if wizard_open => {}
         Some(MenuAction::Cleanup) => {
             tools.program_files.begin();
             commands.send(GuiCommand::ScanProgramFilesCleanup).ok();
@@ -572,7 +578,14 @@ mod tests {
                 ..Default::default()
             };
             let _ = ctx.run_ui(input, |ui| {
-                menu(ui, &mut tools, &commands, false, true);
+                menu(
+                    ui,
+                    &mut tools,
+                    &mut HistoryUiState::default(),
+                    &commands,
+                    false,
+                    true,
+                );
             });
         };
 
