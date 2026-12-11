@@ -6,7 +6,9 @@ use std::path::Path;
 
 use rbu_core::ports::{ElevationError, ElevationService};
 use windows::core::{w, HSTRING, PCWSTR};
-use windows::Win32::Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0};
+use windows::Win32::Foundation::{
+    CloseHandle, GetLastError, ERROR_CANCELLED, HANDLE, WAIT_OBJECT_0,
+};
 use windows::Win32::Security::{GetTokenInformation, TokenElevation, TOKEN_ELEVATION, TOKEN_QUERY};
 use windows::Win32::System::Threading::{
     GetCurrentProcess, GetExitCodeProcess, OpenProcessToken, WaitForSingleObject, INFINITE,
@@ -105,8 +107,13 @@ fn run_as(program: &Path, args: &[String]) -> Result<OwnedHandle, ElevationError
     // SAFETY: both HSTRINGs stay alive for the call and `info` is a fully
     // initialized SHELLEXECUTEINFOW with the right cbSize.
     if let Err(error) = unsafe { ShellExecuteExW(&mut info) } {
+        // SAFETY: `GetLastError` reads the calling thread's last-error code and
+        // touches no memory.
+        let last = unsafe { GetLastError() };
         let code = error.code().0 as u32;
-        if code == 0x8007_04C7 || code == 1223 {
+        // A cancelled UAC prompt surfaces either as HRESULT_FROM_WIN32(1223) or
+        // as a bare `ERROR_CANCELLED` last-error, depending on the shell version.
+        if last == ERROR_CANCELLED || code == 0x8007_04C7 || code == ERROR_CANCELLED.0 {
             return Err(ElevationError::Cancelled);
         }
         return Err(ElevationError::Failed(error.message()));

@@ -5,7 +5,7 @@ use std::sync::mpsc::Sender;
 use egui::{Align, Id, Layout, RichText, Stroke};
 
 use crate::theme;
-use crate::ui::{badge, ghost_button, notice, primary_button, secondary_button, Tone};
+use crate::ui::{badge, ghost_button, hairline, notice, primary_button, secondary_button, Tone};
 use crate::update::{self, UpdateInfo, UpdateTarget};
 use crate::worker::GuiCommand;
 
@@ -134,7 +134,9 @@ pub fn show(ctx: &egui::Context, state: &mut UpdateUiState, commands: &Sender<Gu
                 notes(ui, &info, tokens);
                 ui.add_space(10.0);
                 status(ui, state, tokens);
-                ui.separator();
+                ui.add_space(8.0);
+                hairline(ui, tokens.divider);
+                ui.add_space(8.0);
                 footer(ui, state, &info, commands);
             });
         });
@@ -177,6 +179,7 @@ fn notes(ui: &mut egui::Ui, info: &UpdateInfo, tokens: &theme::Tokens) {
     ui.add_space(3.0);
     egui::Frame::new()
         .fill(tokens.sunken)
+        .stroke(Stroke::new(1.0, tokens.border))
         .corner_radius(egui::CornerRadius::same(6))
         .inner_margin(egui::Margin::symmetric(10, 8))
         .show(ui, |ui| {
@@ -405,5 +408,72 @@ mod tests {
         state.on_ready();
         state.cancel(&commands);
         assert_eq!(state.phase, UpdatePhase::Applying);
+    }
+
+    /// Painted audit against DESIGN.md § Modals: 500px surface card, radius 8,
+    /// 16px padding, a sunken well for the notes, an opaque footer hairline, and
+    /// the three footer actions at 28px.
+    #[test]
+    fn update_modal_matches_the_modal_spec_in_both_themes() {
+        use crate::test_support::{
+            hairline_rects, is_opaque, paint, rects_with_radius, text_color, texts, THEMES,
+        };
+
+        for theme_setting in THEMES {
+            let mut state = state();
+            let (commands, _rx) = channel();
+            let shapes = paint(900.0, 700.0, theme_setting, |ui| {
+                super::show(ui.ctx(), &mut state, &commands);
+            });
+
+            // The 500px modal plus 16px padding on both sides.
+            let cards = rects_with_radius(&shapes, 8);
+            assert!(
+                cards.iter().any(|rect| (rect.width() - 532.0).abs() <= 2.0),
+                "{theme_setting:?}: no 500px radius-8 modal card, got {cards:?}"
+            );
+            // The notes block is a radius-6 well.
+            assert!(
+                !rects_with_radius(&shapes, 6).is_empty(),
+                "{theme_setting:?}: the notes well is missing"
+            );
+
+            // Structural lines are opaque tokens.
+            let hairlines = hairline_rects(&shapes);
+            assert!(
+                !hairlines.is_empty(),
+                "{theme_setting:?}: the footer hairline is missing"
+            );
+            for (rect, color) in hairlines {
+                assert!(
+                    is_opaque(color),
+                    "{theme_setting:?}: translucent hairline {color:?} at {rect:?}"
+                );
+            }
+
+            // Title is 16 semibold: taller than the 12px body text.
+            let title = texts(&shapes)
+                .into_iter()
+                .find(|(text, _)| text == "Update available")
+                .expect("modal title painted");
+            assert!(
+                title.1.height() > 16.0,
+                "{theme_setting:?}: title is only {:.1}px tall",
+                title.1.height()
+            );
+
+            // Footer actions. The primary label follows the detected install mode,
+            // which is "Portable" when the tests run straight out of target/.
+            let primary = match state.target.as_ref().map(|target| target.mode) {
+                Some(rbu_core::update::InstallMode::Portable) => "Download & Restart",
+                _ => "Download & Install",
+            };
+            for label in [primary, "Open on GitHub", "Later"] {
+                assert!(
+                    text_color(&shapes, label).is_some(),
+                    "{theme_setting:?}: {label} is missing from the footer"
+                );
+            }
+        }
     }
 }

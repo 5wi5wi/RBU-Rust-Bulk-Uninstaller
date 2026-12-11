@@ -27,7 +27,10 @@ pub mod util;
 #[cfg(test)]
 pub(crate) mod test_support;
 
-pub use command::{parse_command, quote_argument, CommandArgument, CommandSpec, ParsedCommand};
+pub use command::{
+    parse_command, quote_argument, resolve_executable, uninstaller_executable, CommandArgument,
+    CommandSpec, ParsedCommand,
+};
 pub use dead_registry::{
     is_dead_registry_entry, remove_dead_registry_entries, requires_elevation,
     DeadRegistryRemovalResult,

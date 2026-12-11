@@ -16,7 +16,7 @@ use crate::ui;
 use crate::ui::chrome::WindowAction;
 use crate::ui::notes::NoteEditor;
 use crate::ui::startup::StartupUiState;
-use crate::ui::table::RowAction;
+use crate::ui::table::{RowAction, ScrollRequest};
 use crate::ui::update::UpdateUiState;
 use crate::update::{self, UpdateInfo};
 use crate::worker::icons::{IconCache, IconService};
@@ -64,7 +64,7 @@ pub struct RbuApp {
     treemap_hide_games: bool,
     treemap: ui::treemap::TreemapCache,
     /// One-shot request to scroll the table to this app id.
-    scroll_to_focused: Option<String>,
+    scroll_to_focused: Option<ScrollRequest>,
     /// Last reported window rectangle; `maximized` mirrors the live state while the
     /// coordinates keep the last non-maximized geometry.
     window: Option<WindowPlacement>,
@@ -212,6 +212,26 @@ impl RbuApp {
                 GuiEvent::DeadRegistryReady(ids) => {
                     self.model.set_dead_registry(ids);
                 }
+                GuiEvent::UninstallerPaths(paths) => {
+                    self.model.set_uninstaller_paths(paths);
+                }
+                GuiEvent::SignatureVerified { app_id, status } => {
+                    let name = self
+                        .model
+                        .app(&app_id)
+                        .map(|app| app.display_name.clone())
+                        .unwrap_or_else(|| app_id.clone());
+                    if self.model.set_certificate_status(&app_id, status) {
+                        self.set_status(format!(
+                            "{name}: {}",
+                            crate::state::view_model::certificate_label(status)
+                        ));
+                    }
+                }
+                GuiEvent::UninstallerDigest { digest, .. } => {
+                    ctx.copy_text(digest);
+                    self.set_status("Copied the uninstaller SHA-256 to the clipboard");
+                }
                 GuiEvent::DeadRegistryEntriesRemoved(results) => {
                     let removed = results
                         .iter()
@@ -323,14 +343,27 @@ impl RbuApp {
         }
     }
 
-    fn handle_shortcuts(&mut self, ctx: &egui::Context) {
-        if self.wizard.open
+    /// A modal, wizard, or confirmation dialog owns the keyboard.
+    fn modal_open(&self) -> bool {
+        self.wizard.open
             || self.wizard.consent.is_some()
             || self.note_editor.is_some()
             || self.startup.delete_target.is_some()
             || self.dead_registry.open
             || self.update_ui.open
-        {
+    }
+
+    /// Whether the table may act on keys this frame.
+    ///
+    /// See [`crate::state::table_nav::table_keys_available`]: no modal/wizard or
+    /// popup, and no widget owning the keyboard (search field, note editor, a
+    /// Tab-focused control).
+    fn table_keys_available(&self, ctx: &egui::Context) -> bool {
+        crate::state::table_nav::table_keys_available(ctx, self.modal_open())
+    }
+
+    fn handle_shortcuts(&mut self, ctx: &egui::Context) {
+        if self.modal_open() {
             return;
         }
 
@@ -349,14 +382,59 @@ impl RbuApp {
             let _ = self.command_tx.send(GuiCommand::Rescan);
         }
 
-        if !ctx.egui_wants_keyboard_input() && self.tab == Tab::Applications && !self.scanning {
-            if ctx.input_mut(|input| input.consume_key(Modifiers::CTRL, Key::A)) {
-                self.model.select_all_filtered();
+        if !self.table_keys_available(ctx) {
+            return;
+        }
+        self.table_keys(ctx);
+    }
+
+    /// Row navigation and selection for the table in front of the user.
+    ///
+    /// `Up`/`Down` step the visible rows and request a one-shot minimum scroll;
+    /// `Space` toggles the focused checkbox; `Ctrl+A` and `Delete` keep their
+    /// existing meaning. Startup only takes the arrows: its enable/disable toggle
+    /// stays click-only so a stray keypress never changes what starts with Windows.
+    fn table_keys(&mut self, ctx: &egui::Context) {
+        match self.tab {
+            Tab::Startup => {
+                if ctx.input_mut(|input| input.consume_key(Modifiers::NONE, Key::ArrowDown)) {
+                    let _ = self.startup.step_focus(1);
+                }
+                if ctx.input_mut(|input| input.consume_key(Modifiers::NONE, Key::ArrowUp)) {
+                    let _ = self.startup.step_focus(-1);
+                }
             }
-            if !self.model.selected.is_empty()
-                && ctx.input_mut(|input| input.consume_key(Modifiers::NONE, Key::Delete))
-            {
-                self.open_uninstall(None);
+            Tab::Applications | Tab::Hidden => {
+                if ctx.input_mut(|input| input.consume_key(Modifiers::NONE, Key::ArrowDown)) {
+                    if let Some(id) = self.model.step_focus(1) {
+                        // `None` alignment: only scroll a row that is off screen, so
+                        // a keyboard walk never re-centers the table.
+                        self.scroll_to_focused = Some(ScrollRequest::minimal(id));
+                    }
+                }
+                if ctx.input_mut(|input| input.consume_key(Modifiers::NONE, Key::ArrowUp)) {
+                    if let Some(id) = self.model.step_focus(-1) {
+                        self.scroll_to_focused = Some(ScrollRequest::minimal(id));
+                    }
+                }
+                if let Some(id) = self.model.focused.clone() {
+                    if ctx.input_mut(|input| input.consume_key(Modifiers::NONE, Key::Space)) {
+                        self.model.toggle_selection(&id);
+                    }
+                }
+                // Selecting all and opening the wizard stay Applications-only: the
+                // Hidden tab is a management view and never offers an uninstall.
+                if self.tab != Tab::Applications || self.scanning {
+                    return;
+                }
+                if ctx.input_mut(|input| input.consume_key(Modifiers::CTRL, Key::A)) {
+                    self.model.select_all_filtered();
+                }
+                if !self.model.selected.is_empty()
+                    && ctx.input_mut(|input| input.consume_key(Modifiers::NONE, Key::Delete))
+                {
+                    self.open_uninstall(None);
+                }
             }
         }
     }
@@ -796,7 +874,7 @@ impl RbuApp {
         let mut clicked = false;
         egui::Frame::new()
             .fill(tokens.surface)
-            .stroke(egui::Stroke::new(1.0, tokens.border.gamma_multiply(0.65)))
+            .stroke(egui::Stroke::new(1.0, tokens.border))
             .corner_radius(6)
             .inner_margin(egui::Margin::symmetric(16, 12))
             .show(ui, |ui| {
@@ -957,7 +1035,7 @@ impl RbuApp {
             &self.model,
             &mut self.icons,
             &self.icon_service.requests,
-            self.scroll_to_focused.as_deref(),
+            self.scroll_to_focused.as_ref(),
             self.apps_loaded && !self.scanning,
             &mut actions,
         );
@@ -1036,7 +1114,7 @@ impl RbuApp {
         let tokens = *theme::tokens(ui);
         egui::Frame::new()
             .fill(tokens.warning_soft)
-            .stroke(egui::Stroke::new(1.0, tokens.warning.gamma_multiply(0.45)))
+            .stroke(egui::Stroke::new(1.0, tokens.warning_border))
             .corner_radius(4)
             .inner_margin(egui::Margin::symmetric(10, 5))
             .show(ui, |ui| {
@@ -1058,8 +1136,15 @@ impl RbuApp {
     fn apply_actions(&mut self, ctx: &egui::Context, actions: Vec<RowAction>) {
         for action in actions {
             match action {
-                RowAction::ToggleSelection(id) => {
-                    self.model.toggle_selection(&id);
+                RowAction::ToggleSelection { id, extend } => {
+                    if extend {
+                        // A Shift+Click on the row is still a row click: it takes the
+                        // keyboard back from the search field.
+                        ctx.memory_mut(|memory| memory.stop_text_input());
+                        self.model.extend_selection_to(&id);
+                    } else {
+                        self.model.toggle_selection(&id);
+                    }
                 }
                 RowAction::SelectAllFiltered => {
                     self.model.select_all_filtered();
@@ -1068,6 +1153,9 @@ impl RbuApp {
                     self.model.clear_selection();
                 }
                 RowAction::Focus(id) => {
+                    // Clicking a row hands the keyboard back to the table, so the
+                    // arrows work right after typing in the search field.
+                    ctx.memory_mut(|memory| memory.stop_text_input());
                     self.model.focus(&id);
                 }
                 RowAction::ClearFocus => {
@@ -1076,6 +1164,35 @@ impl RbuApp {
                 RowAction::Sort(key) => {
                     self.model.sort_by(key);
                     self.settings_dirty = true;
+                }
+                RowAction::VerifySignature(id) => {
+                    if self.model.has_uninstaller(&id) && !self.model.is_verifying(&id) {
+                        self.model.mark_verifying(&id);
+                        let name = self
+                            .model
+                            .app(&id)
+                            .map(|app| app.display_name.clone())
+                            .unwrap_or_else(|| id.clone());
+                        self.set_status(format!("Verifying the signature of {name}…"));
+                        let _ = self
+                            .command_tx
+                            .send(GuiCommand::VerifySignature { app_id: id });
+                    }
+                }
+                RowAction::CopyUninstallerDigest(id) => {
+                    if self.model.has_uninstaller(&id) {
+                        self.set_status("Computing the uninstaller SHA-256…");
+                        let _ = self
+                            .command_tx
+                            .send(GuiCommand::CopyUninstallerDigest { app_id: id });
+                    }
+                }
+                RowAction::SearchWeb(id) => {
+                    if let Some(app) = self.model.app(&id) {
+                        let url = crate::state::view_model::web_search_url(app);
+                        // Same browser-launch helper the update modal uses.
+                        ctx.open_url(egui::OpenUrl::new_tab(url));
+                    }
                 }
                 RowAction::EditNote(id) => {
                     if let Some(app) = self.model.app(&id) {
@@ -1370,7 +1487,7 @@ impl RbuApp {
         match output.action {
             Some(ui::treemap::TreemapAction::Focus(id)) => {
                 self.model.focus(&id);
-                self.scroll_to_focused = Some(id);
+                self.scroll_to_focused = Some(ScrollRequest::centered(id));
             }
             Some(ui::treemap::TreemapAction::Toggle(id)) => self.model.toggle_selection(&id),
             None => {}

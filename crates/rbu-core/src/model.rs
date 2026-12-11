@@ -122,6 +122,21 @@ impl AppEntry {
             custom_note: None,
         }
     }
+
+    /// The command RBU would actually run, preferring the silent form.
+    ///
+    /// On-demand checks (signature, uninstaller digest) use this so an app that
+    /// only records a `QuietUninstallString` is still verifiable.
+    pub fn uninstaller_command(&self) -> Option<&str> {
+        self.quiet_uninstall_string
+            .as_deref()
+            .filter(|value| !value.trim().is_empty())
+            .or_else(|| {
+                self.uninstall_string
+                    .as_deref()
+                    .filter(|value| !value.trim().is_empty())
+            })
+    }
 }
 
 /// Result of a full discovery run.

@@ -4,6 +4,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+use crate::model::AppEntry;
 use crate::ports::FileSystem;
 use crate::util::expand_env_vars;
 
@@ -139,6 +140,26 @@ pub fn parse_command(raw: &str, fs: &dyn FileSystem) -> ParsedCommand {
         program,
         arguments: tokens,
     }
+}
+
+/// Resolve the executable a command line would start, if it exists on disk.
+///
+/// The tokenizer owns the quoting and path-with-space rules; the extra
+/// `exe_path_from_command` pass covers commands whose program token is missing
+/// or is a bare wrapper (for example a `QuietUninstallString` that only names
+/// the uninstaller further along the line). Both paths must be a real file.
+pub fn resolve_executable(command: &str, fs: &dyn FileSystem) -> Option<PathBuf> {
+    let parsed = parse_command(command, fs);
+    if parsed.program_exists && !parsed.program.as_os_str().is_empty() {
+        return Some(parsed.program);
+    }
+    let candidate = crate::util::exe_path_from_command(command)?;
+    (fs.exists(&candidate) && !fs.is_dir(&candidate)).then_some(candidate)
+}
+
+/// The executable behind an app's uninstaller, resolved through the tokenizer.
+pub fn uninstaller_executable(app: &AppEntry, fs: &dyn FileSystem) -> Option<PathBuf> {
+    resolve_executable(app.uninstaller_command()?, fs)
 }
 
 fn parse_quoted(expanded: &str, fs: &dyn FileSystem) -> ParsedCommand {
@@ -444,5 +465,70 @@ mod tests {
         let parsed = parse_command("   ", &fs);
         assert!(parsed.program.as_os_str().is_empty());
         assert!(parsed.arguments.is_empty());
+    }
+
+    #[test]
+    fn resolves_the_executable_behind_an_uninstall_command() {
+        let fs = fs_with(&[r"C:\Program Files\Demo\unins000.exe"]);
+        assert_eq!(
+            resolve_executable(r#""C:\Program Files\Demo\unins000.exe" /S"#, &fs),
+            Some(PathBuf::from(r"C:\Program Files\Demo\unins000.exe"))
+        );
+        // No quoting: the tokenizer still has to find the longest existing prefix.
+        assert_eq!(
+            resolve_executable(r"C:\Program Files\Demo\unins000.exe /SILENT", &fs),
+            Some(PathBuf::from(r"C:\Program Files\Demo\unins000.exe"))
+        );
+    }
+
+    #[test]
+    fn resolve_executable_reports_a_missing_program() {
+        let fs = InMemoryFileSystem::new();
+        assert_eq!(
+            resolve_executable(r#""C:\Gone\uninstall.exe" /S"#, &fs),
+            None
+        );
+        assert_eq!(resolve_executable("", &fs), None);
+    }
+
+    #[test]
+    fn resolve_executable_never_returns_a_directory() {
+        let fs = InMemoryFileSystem::new()
+            .with_file(r"C:\Demo\uninstall.exe", b"MZ")
+            .with_dir(r"C:\Demo\uninstall.d");
+        assert_eq!(
+            resolve_executable(r#""C:\Demo\uninstall.exe""#, &fs),
+            Some(PathBuf::from(r"C:\Demo\uninstall.exe"))
+        );
+        assert_eq!(
+            resolve_executable(r#""C:\Demo\uninstall.d""#, &fs),
+            None,
+            "a directory is not an uninstaller"
+        );
+    }
+
+    #[test]
+    fn uninstaller_executable_prefers_the_quiet_command() {
+        let fs = fs_with(&[r"C:\Demo\uninstall.exe", r"C:\Demo\quiet-uninstall.exe"]);
+        let mut app = AppEntry::new("demo", "Demo", crate::AppSource::Registry);
+        app.uninstall_string = Some(r#""C:\Demo\uninstall.exe""#.to_owned());
+        assert_eq!(
+            uninstaller_executable(&app, &fs),
+            Some(PathBuf::from(r"C:\Demo\uninstall.exe"))
+        );
+
+        app.quiet_uninstall_string = Some(r#""C:\Demo\quiet-uninstall.exe" /S"#.to_owned());
+        assert_eq!(
+            uninstaller_executable(&app, &fs),
+            Some(PathBuf::from(r"C:\Demo\quiet-uninstall.exe")),
+            "the silent command is what RBU would run"
+        );
+    }
+
+    #[test]
+    fn uninstaller_executable_is_none_without_a_command() {
+        let fs = InMemoryFileSystem::new();
+        let app = AppEntry::new("demo", "Demo", crate::AppSource::Registry);
+        assert_eq!(uninstaller_executable(&app, &fs), None);
     }
 }

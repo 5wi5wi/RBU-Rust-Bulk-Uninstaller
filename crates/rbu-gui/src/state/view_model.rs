@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::PathBuf;
 
 use rbu_core::{
     AppEntry, AppSource, Architecture, CertificateStatus, InstallerType, QuietSupport,
@@ -8,6 +9,18 @@ use time::Date;
 
 use crate::state::filters::Filters;
 use crate::state::sort::{sort_indices, source_label, SortKey, SortSpec};
+use crate::state::table_nav::{range_bounds, step_row};
+
+/// Which rule a `Shift+Click` used, so the caller can report or log it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RangeSelection {
+    /// The anchor was missing or filtered out; a single row was toggled instead.
+    Single,
+    /// A contiguous visible slice was selected.
+    Range,
+    /// The clicked row is not visible, so nothing changed.
+    Ignored,
+}
 
 #[derive(Default)]
 pub struct AppListModel {
@@ -19,11 +32,18 @@ pub struct AppListModel {
     pub selected: BTreeSet<String>,
     /// Row shown in the inspector. Distinct from the uninstall selection.
     pub focused: Option<String>,
+    /// Last clicked or toggled app id: the fixed end of a `Shift+Click` range.
+    pub anchor: Option<String>,
     pub notes: BTreeMap<String, String>,
     /// Registry-sourced apps whose uninstaller is missing; drives the removal action.
     pub dead_registry: BTreeSet<String>,
     /// Apps the user hid from the Applications list.
     pub hidden: BTreeSet<String>,
+    /// Apps whose Authenticode check is running on the worker.
+    pub verifying: BTreeSet<String>,
+    /// Uninstaller executables that resolved at scan time, so row actions can be
+    /// enabled without touching the filesystem from the UI thread.
+    pub uninstaller_paths: BTreeMap<String, PathBuf>,
     /// `true` while the Hidden tab owns the table: the filter flips to hidden-only.
     pub show_hidden: bool,
     /// Bumped whenever the visible/ordered set changes, so derived views can cache.
@@ -40,6 +60,11 @@ impl AppListModel {
         self.selected.retain(|id| existing.contains(id.as_str()));
         self.dead_registry
             .retain(|id| existing.contains(id.as_str()));
+        self.verifying.retain(|id| existing.contains(id.as_str()));
+        self.anchor = self
+            .anchor
+            .take()
+            .filter(|id| existing.contains(id.as_str()));
         self.recompute();
     }
 
@@ -137,6 +162,12 @@ impl AppListModel {
             .focused
             .take()
             .filter(|id| visible.contains(id.as_str()));
+        // A filtered-out anchor can no longer extend a range: Shift+Click then
+        // falls back to a plain toggle.
+        self.anchor = self
+            .anchor
+            .take()
+            .filter(|id| visible.contains(id.as_str()));
         self.revision = self.revision.wrapping_add(1);
     }
 
@@ -148,12 +179,70 @@ impl AppListModel {
         self.focused.as_deref().and_then(|id| self.app(id))
     }
 
+    /// Row position of the focused app inside the current visible order.
+    pub fn focused_index(&self) -> Option<usize> {
+        let id = self.focused.as_deref()?;
+        self.row_index(id)
+    }
+
+    /// Row position of an app inside the current visible order.
+    pub fn row_index(&self, id: &str) -> Option<usize> {
+        self.filtered_indices
+            .iter()
+            .position(|index| self.apps[*index].id == id)
+    }
+
+    /// App id for a visible row, so keyboard stepping can mirror the table.
+    pub fn row_app(&self, row: usize) -> Option<&AppEntry> {
+        let index = *self.filtered_indices.get(row)?;
+        self.apps.get(index)
+    }
+
+    /// Move the inspector target by `delta` visible rows.
+    ///
+    /// Returns the new target, or `None` when the table is empty. The caller
+    /// decides whether to scroll, so mouse scrolling is never fought.
+    pub fn step_focus(&mut self, delta: i32) -> Option<String> {
+        let len = self.filtered_indices.len();
+        let row = step_row(self.focused_index(), len, delta)?;
+        let id = self.row_app(row)?.id.clone();
+        self.focused = Some(id.clone());
+        Some(id)
+    }
+
     pub fn toggle_selection(&mut self, id: &str) {
+        // Every plain click or toggle re-seats the range anchor.
+        self.anchor = Some(id.to_owned());
         if self.selected.contains(id) {
             self.selected.remove(id);
         } else {
             self.selected.insert(id.to_owned());
         }
+    }
+
+    /// `Shift+Click` selection over the visible slice between the anchor and `id`.
+    ///
+    /// Adds every row in the range to the selection and moves the inspector there.
+    /// When the anchor is missing or filtered out the click degrades to the normal
+    /// single-row toggle; the return value reports which rule ran.
+    pub fn extend_selection_to(&mut self, id: &str) -> RangeSelection {
+        let Some(target) = self.row_index(id) else {
+            return RangeSelection::Ignored;
+        };
+        let anchor = self.anchor.as_deref().and_then(|id| self.row_index(id));
+        let len = self.filtered_indices.len();
+        let Some(bounds) = range_bounds(anchor, target, len) else {
+            self.toggle_selection(id);
+            return RangeSelection::Single;
+        };
+        for row in bounds {
+            if let Some(app) = self.row_app(row) {
+                self.selected.insert(app.id.clone());
+            }
+        }
+        self.focused = Some(id.to_owned());
+        // A range keeps the original anchor so repeated Shift+Clicks pivot on it.
+        RangeSelection::Range
     }
 
     pub fn select_only(&mut self, id: &str) {
@@ -169,6 +258,38 @@ impl AppListModel {
 
     pub fn clear_selection(&mut self) {
         self.selected.clear();
+    }
+
+    /// Record the uninstaller executables resolved by the last scan.
+    pub fn set_uninstaller_paths(&mut self, paths: BTreeMap<String, PathBuf>) {
+        self.uninstaller_paths = paths;
+    }
+
+    /// Whether an on-demand signature check or digest has a local file to read.
+    pub fn has_uninstaller(&self, id: &str) -> bool {
+        self.uninstaller_paths.contains_key(id)
+    }
+
+    pub fn mark_verifying(&mut self, id: &str) {
+        self.verifying.insert(id.to_owned());
+    }
+
+    pub fn is_verifying(&self, id: &str) -> bool {
+        self.verifying.contains(id)
+    }
+
+    pub fn finish_verifying(&mut self, id: &str) {
+        self.verifying.remove(id);
+    }
+
+    /// Apply one on-demand Authenticode result without rescanning the list.
+    pub fn set_certificate_status(&mut self, id: &str, status: CertificateStatus) -> bool {
+        self.verifying.remove(id);
+        let Some(app) = self.apps.iter_mut().find(|app| app.id == id) else {
+            return false;
+        };
+        app.certificate_status = status;
+        true
     }
 
     pub fn visible_count(&self) -> usize {
@@ -354,6 +475,59 @@ pub fn source_name(source: AppSource) -> &'static str {
     source_label(source)
 }
 
+/// Search engine used by the row and inspector `Search web` actions.
+///
+/// `https` only, and the query is percent-encoded below, so a display name can
+/// never smuggle a second parameter or a different host into the URL.
+pub const WEB_SEARCH_BASE: &str = "https://www.bing.com/search?q=";
+
+/// Terms sent to the browser: name, publisher when known, then the platform.
+pub fn web_search_query(app: &AppEntry) -> String {
+    let mut query = app.display_name.trim().to_owned();
+    if let Some(publisher) = app
+        .publisher
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        query.push(' ');
+        query.push_str(publisher);
+    }
+    if !query.is_empty() {
+        query.push(' ');
+    }
+    query.push_str("windows");
+    query
+}
+
+/// RFC 3986 percent-encoding of one query component.
+///
+/// Unreserved characters stay as-is; everything else becomes upper-case `%XX`, so
+/// UTF-8 names (`Café`, `日本語`) round-trip. Space becomes `%20`, which every
+/// search endpoint accepts unambiguously.
+pub fn percent_encode(input: &str) -> String {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let mut encoded = String::with_capacity(input.len());
+    for byte in input.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~') {
+            encoded.push(byte as char);
+        } else {
+            encoded.push('%');
+            encoded.push(HEX[(byte >> 4) as usize] as char);
+            encoded.push(HEX[(byte & 0x0F) as usize] as char);
+        }
+    }
+    encoded
+}
+
+/// A fully encoded, `https`-only search URL for one app.
+pub fn web_search_url(app: &AppEntry) -> String {
+    format!(
+        "{WEB_SEARCH_BASE}{}",
+        percent_encode(&web_search_query(app))
+    )
+}
+
 /// Registry location behind a registry-sourced app, formatted for copy and display.
 pub fn registry_path(app: &AppEntry) -> Option<String> {
     let key = app.registry_key.as_ref()?;
@@ -370,7 +544,10 @@ pub fn registry_path(app: &AppEntry) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{format_size, AppListModel};
+    use std::collections::BTreeMap;
+    use std::path::PathBuf;
+
+    use super::{format_size, AppListModel, RangeSelection};
     use crate::state::sort::SortKey;
     use rbu_core::{AppEntry, AppSource, CertificateStatus};
 
@@ -548,5 +725,250 @@ mod tests {
         model.hide_apps(&["Ghost".to_string()]);
         assert!(!model.is_hidden("Ghost"));
         assert_eq!(model.hidden_count(), 0);
+    }
+
+    fn visible_ids(model: &AppListModel) -> Vec<String> {
+        model
+            .filtered_indices
+            .iter()
+            .map(|index| model.apps[*index].id.clone())
+            .collect()
+    }
+
+    #[test]
+    fn shift_click_selects_the_visible_range_between_anchor_and_target() {
+        let mut model = model();
+        let ids = visible_ids(&model);
+        assert_eq!(ids.len(), 2);
+        model.toggle_selection(&ids[0]);
+        assert_eq!(model.anchor.as_deref(), Some(ids[0].as_str()));
+
+        assert_eq!(model.extend_selection_to(&ids[1]), RangeSelection::Range);
+        assert_eq!(model.selected_count(), 2, "both visible rows are selected");
+        assert_eq!(model.focused.as_deref(), Some(ids[1].as_str()));
+        assert_eq!(
+            model.anchor.as_deref(),
+            Some(ids[0].as_str()),
+            "a range keeps its anchor so repeated Shift+Clicks pivot on it"
+        );
+    }
+
+    #[test]
+    fn shift_click_range_follows_the_filtered_order_not_the_app_order() {
+        let mut model = AppListModel::default();
+        model.set_apps(vec![
+            app("Alpha"),
+            app("Bravo"),
+            app("Charlie"),
+            app("Delta"),
+        ]);
+        // Sort by name descending so the visible order is the reverse of the vector.
+        model.sort = crate::state::sort::SortSpec {
+            key: SortKey::Name,
+            ascending: false,
+        };
+        model.recompute();
+        let ids = visible_ids(&model);
+        assert_eq!(ids, vec!["Delta", "Charlie", "Bravo", "Alpha"]);
+
+        model.toggle_selection("Delta");
+        assert_eq!(model.extend_selection_to("Bravo"), RangeSelection::Range);
+        assert_eq!(
+            model.selected.iter().cloned().collect::<Vec<_>>(),
+            vec![
+                "Bravo".to_string(),
+                "Charlie".to_string(),
+                "Delta".to_string()
+            ],
+            "the range covers visible rows only, in visible order"
+        );
+        assert!(!model.selected.contains("Alpha"));
+    }
+
+    #[test]
+    fn shift_click_without_an_anchor_toggles_one_row() {
+        let mut model = model();
+        let ids = visible_ids(&model);
+        assert_eq!(model.extend_selection_to(&ids[0]), RangeSelection::Single);
+        assert_eq!(model.selected_count(), 1);
+        assert!(model.selected.contains(&ids[0]));
+        assert_eq!(
+            model.anchor.as_deref(),
+            Some(ids[0].as_str()),
+            "the fallback seats a fresh anchor"
+        );
+    }
+
+    #[test]
+    fn shift_click_with_a_filtered_out_anchor_falls_back_to_a_single_toggle() {
+        let mut model = model();
+        model.toggle_selection("Beta");
+        model.set_search("alpha".into());
+        assert_eq!(
+            model.anchor, None,
+            "a filtered-out anchor is dropped rather than kept stale"
+        );
+        assert_eq!(model.extend_selection_to("Alpha"), RangeSelection::Single);
+        assert_eq!(
+            model
+                .selected
+                .iter()
+                .map(String::as_str)
+                .collect::<Vec<_>>(),
+            vec!["Alpha"]
+        );
+    }
+
+    #[test]
+    fn shift_click_on_a_hidden_row_is_ignored() {
+        let mut model = model();
+        let before = model.selected_count();
+        assert_eq!(
+            model.extend_selection_to("Not-Installed"),
+            RangeSelection::Ignored
+        );
+        assert_eq!(model.selected_count(), before);
+    }
+
+    #[test]
+    fn arrow_stepping_walks_the_visible_rows_without_wrapping() {
+        let mut model = AppListModel::default();
+        model.set_apps(vec![app("Alpha"), app("Bravo"), app("Charlie")]);
+        let ids = visible_ids(&model);
+        assert_eq!(ids.len(), 3);
+
+        // Nothing focused: Down starts at the first row, Up at the last.
+        assert_eq!(model.step_focus(1).as_deref(), Some(ids[0].as_str()));
+        assert_eq!(model.step_focus(1).as_deref(), Some(ids[1].as_str()));
+        assert_eq!(model.step_focus(1).as_deref(), Some(ids[2].as_str()));
+        assert_eq!(
+            model.step_focus(1).as_deref(),
+            Some(ids[2].as_str()),
+            "Down clamps on the last row"
+        );
+        assert_eq!(model.step_focus(-1).as_deref(), Some(ids[1].as_str()));
+
+        model.focused = None;
+        assert_eq!(model.step_focus(-1).as_deref(), Some(ids[2].as_str()));
+        for _ in 0..5 {
+            model.step_focus(-1);
+        }
+        assert_eq!(model.focused.as_deref(), Some(ids[0].as_str()));
+    }
+
+    #[test]
+    fn arrow_stepping_on_an_empty_table_keeps_no_focus() {
+        let mut model = AppListModel::default();
+        model.set_apps(Vec::new());
+        assert_eq!(model.step_focus(1), None);
+        assert_eq!(model.step_focus(-1), None);
+        assert!(model.focused.is_none());
+    }
+
+    #[test]
+    fn arrow_stepping_ignores_rows_removed_by_a_filter() {
+        let mut model = AppListModel::default();
+        model.set_apps(vec![app("Alpha"), app("Bravo")]);
+        model.focus("Bravo");
+        model.set_search("alpha".into());
+        assert!(model.focused.is_none(), "the filter dropped the target");
+        assert_eq!(
+            model.step_focus(1).as_deref(),
+            Some("Alpha"),
+            "stepping restarts from the only visible row"
+        );
+    }
+
+    #[test]
+    fn on_demand_verification_updates_one_app_in_place() {
+        let mut model = model();
+        let before = model.revision;
+        model.mark_verifying("Beta");
+        assert!(model.is_verifying("Beta"));
+
+        assert!(model.set_certificate_status("Beta", CertificateStatus::Valid));
+        assert!(!model.is_verifying("Beta"), "the pending flag clears");
+        assert_eq!(
+            model.app("Beta").map(|app| app.certificate_status),
+            Some(CertificateStatus::Valid)
+        );
+        assert_eq!(
+            model.app("Alpha").map(|app| app.certificate_status),
+            Some(CertificateStatus::Unchecked),
+            "no other row is touched"
+        );
+        assert_eq!(
+            model.revision, before,
+            "an in-place update must not invalidate the ordered view"
+        );
+        assert!(!model.set_certificate_status("Gone", CertificateStatus::Valid));
+    }
+
+    #[test]
+    fn refresh_drops_verifying_and_anchor_state_for_vanished_apps() {
+        let mut model = model();
+        model.mark_verifying("Beta");
+        model.toggle_selection("Beta");
+        model.set_apps(vec![app("Alpha")]);
+        assert!(!model.is_verifying("Beta"));
+        assert_eq!(model.anchor, None);
+    }
+
+    #[test]
+    fn uninstaller_paths_gate_the_row_actions() {
+        let mut model = model();
+        assert!(!model.has_uninstaller("Beta"));
+        let mut paths = BTreeMap::new();
+        paths.insert("Beta".to_string(), PathBuf::from(r"C:\Demo\unins000.exe"));
+        model.set_uninstaller_paths(paths);
+        assert!(model.has_uninstaller("Beta"));
+        assert!(!model.has_uninstaller("Alpha"));
+    }
+
+    #[test]
+    fn percent_encode_keeps_only_unreserved_characters() {
+        assert_eq!(
+            super::percent_encode("Rust-Bulk_Uninstaller.1~2"),
+            "Rust-Bulk_Uninstaller.1~2"
+        );
+        assert_eq!(super::percent_encode("a b"), "a%20b");
+        assert_eq!(super::percent_encode("C++"), "C%2B%2B");
+        assert_eq!(super::percent_encode("say \"hi\""), "say%20%22hi%22");
+        assert_eq!(super::percent_encode("a&b=c#d"), "a%26b%3Dc%23d");
+        assert_eq!(super::percent_encode("100%"), "100%25");
+        assert_eq!(super::percent_encode("Café"), "Caf%C3%A9");
+        assert_eq!(
+            super::percent_encode("日本語"),
+            "%E6%97%A5%E6%9C%AC%E8%AA%9E"
+        );
+        assert_eq!(super::percent_encode(""), "");
+    }
+
+    #[test]
+    fn web_search_url_is_https_and_fully_encoded() {
+        let mut beta = app("Notepad++");
+        beta.publisher = Some("Don Ho & Friends".to_owned());
+        let url = super::web_search_url(&beta);
+        assert!(url.starts_with("https://"), "only https URLs are opened");
+        assert_eq!(
+            url,
+            "https://www.bing.com/search?q=Notepad%2B%2B%20Don%20Ho%20%26%20Friends%20windows"
+        );
+        assert!(
+            !url.contains(' '),
+            "an unencoded space would truncate the query"
+        );
+        assert_eq!(url.matches('?').count(), 1, "one query string only");
+        assert_eq!(url.matches('&').count(), 0, "no smuggled parameter");
+    }
+
+    #[test]
+    fn web_search_url_omits_an_absent_or_blank_publisher() {
+        let plain = app("Alpha");
+        assert_eq!(super::web_search_query(&plain), "Alpha windows".to_owned());
+
+        let mut blank = app("Bravo");
+        blank.publisher = Some("   ".to_owned());
+        assert_eq!(super::web_search_query(&blank), "Bravo windows".to_owned());
     }
 }

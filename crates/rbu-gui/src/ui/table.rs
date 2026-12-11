@@ -19,7 +19,11 @@ use crate::ui::{
 use crate::worker::icons::{IconCache, IconRequest};
 
 pub enum RowAction {
-    ToggleSelection(String),
+    /// Selection checkbox click. `extend` is the `Shift` state at click time.
+    ToggleSelection {
+        id: String,
+        extend: bool,
+    },
     SelectAllFiltered,
     ClearSelection,
     Focus(String),
@@ -29,10 +33,44 @@ pub enum RowAction {
     Uninstall(String),
     OpenInstallDir(String),
     OpenRegedit(String),
-    Copy { label: String, text: String },
+    VerifySignature(String),
+    CopyUninstallerDigest(String),
+    SearchWeb(String),
+    Copy {
+        label: String,
+        text: String,
+    },
     HideApps(Vec<String>),
     UnhideApps(Vec<String>),
     RemoveDeadRegistry(String),
+}
+
+/// One-shot request to bring a row into view.
+///
+/// `align` is `Some(..)` for an explicit jump (clicking a treemap tile) and
+/// `None` for keyboard stepping, where `TableBuilder::scroll_to_row(idx, None)`
+/// only scrolls when the row is actually off screen.
+#[derive(Clone, Debug)]
+pub struct ScrollRequest {
+    pub id: String,
+    pub align: Option<Align>,
+}
+
+impl ScrollRequest {
+    pub fn centered(id: impl Into<String>) -> Self {
+        Self {
+            id: id.into(),
+            align: Some(Align::Center),
+        }
+    }
+
+    /// Keyboard stepping: minimal scroll, never a forced re-centering.
+    pub fn minimal(id: impl Into<String>) -> Self {
+        Self {
+            id: id.into(),
+            align: None,
+        }
+    }
 }
 
 const HEADER_HEIGHT: f32 = 32.0;
@@ -168,7 +206,7 @@ pub fn show(
     model: &AppListModel,
     icons: &mut IconCache,
     icon_requests: &Sender<IconRequest>,
-    scroll_to: Option<&str>,
+    scroll_to: Option<&ScrollRequest>,
     can_remove: bool,
     actions: &mut Vec<RowAction>,
 ) {
@@ -219,6 +257,9 @@ pub fn show(
         let some_selected = selected_visible > 0 && selected_visible < total;
 
         let mut header_bottom = None;
+        // Read the modifier once: `ui` is mutably borrowed by the builder below, so
+        // the row closures cannot query input themselves.
+        let shift_held = ui.input(|input| input.modifiers.shift);
         let mut builder = TableBuilder::new(ui)
             .id_salt(("apps-table", columns.mask()))
             .striped(false)
@@ -276,14 +317,15 @@ pub fn show(
         if resized {
             table.reset();
         }
-        let scroll_row = scroll_to.and_then(|id| {
+        let scroll_row = scroll_to.and_then(|scroll| {
             model
                 .filtered_indices
                 .iter()
-                .position(|index| model.apps[*index].id == id)
+                .position(|index| model.apps[*index].id == scroll.id)
+                .map(|row| (row, scroll.align))
         });
         let table = match scroll_row {
-            Some(row) => table.scroll_to_row(row, Some(Align::Center)),
+            Some((row, align)) => table.scroll_to_row(row, align),
             None => table,
         };
 
@@ -440,7 +482,10 @@ pub fn show(
                         pad_checkbox(ui);
                         let response = fluent_checkbox(ui, selected, false, "Select application");
                         if response.clicked() {
-                            actions.push(RowAction::ToggleSelection(app_id.clone()));
+                            actions.push(RowAction::ToggleSelection {
+                                id: app_id.clone(),
+                                extend: shift_held,
+                            });
                         }
                     });
                     row.col(|ui| {
@@ -554,7 +599,11 @@ pub fn show(
                     }
                     if columns.certificate {
                         row.col(|ui| {
-                            certificate_cell(ui, app.certificate_status);
+                            certificate_cell(
+                                ui,
+                                app.certificate_status,
+                                model.is_verifying(&app_id),
+                            );
                         });
                     }
                     if columns.quiet {
@@ -565,7 +614,16 @@ pub fn show(
 
                     let response = row.response();
                     if response.clicked() || response.secondary_clicked() {
-                        actions.push(RowAction::Focus(app_id.clone()));
+                        // A Shift+Click anywhere on the row extends the range from
+                        // the anchor; a plain click only moves the inspector.
+                        if shift_held {
+                            actions.push(RowAction::ToggleSelection {
+                                id: app_id.clone(),
+                                extend: true,
+                            });
+                        } else {
+                            actions.push(RowAction::Focus(app_id.clone()));
+                        }
                     }
                     response.context_menu(|ui| {
                         if ui.button("Show details").clicked() {
@@ -591,15 +649,40 @@ pub fn show(
                             actions.push(RowAction::OpenRegedit(app_id.clone()));
                             ui.close();
                         }
+                        // On-demand Authenticode check for this one row: enabled
+                        // whenever a local uninstaller resolved at scan time.
+                        let has_uninstaller = model.has_uninstaller(&app_id);
+                        let verifying = model.is_verifying(&app_id);
+                        let verify_label = if verifying {
+                            "Verifying signature…"
+                        } else {
+                            "Verify signature"
+                        };
+                        if ui
+                            .add_enabled(
+                                has_uninstaller && !verifying,
+                                egui::Button::new(verify_label),
+                            )
+                            .on_hover_text(if has_uninstaller {
+                                "Check the Authenticode signature of the uninstaller"
+                            } else {
+                                "No local uninstaller executable was found"
+                            })
+                            .clicked()
+                        {
+                            actions.push(RowAction::VerifySignature(app_id.clone()));
+                            ui.close();
+                        }
+                        if ui.button("Search web").clicked() {
+                            actions.push(RowAction::SearchWeb(app_id.clone()));
+                            ui.close();
+                        }
                         ui.menu_button("Copy", |ui| {
                             let location = app
                                 .install_location
                                 .as_ref()
                                 .map(|path| path.display().to_string());
-                            let command = app
-                                .quiet_uninstall_string
-                                .as_deref()
-                                .or(app.uninstall_string.as_deref());
+                            let command = app.uninstaller_command();
                             let registry = registry_path(app);
                             copy_item(ui, "Name", "Name", Some(&app.display_name), actions);
                             copy_item(
@@ -624,6 +707,23 @@ pub fn show(
                                 command,
                                 actions,
                             );
+                            // The digest needs a real file, so it is disabled when
+                            // the tokenizer resolved nothing.
+                            if ui
+                                .add_enabled(
+                                    has_uninstaller,
+                                    egui::Button::new("Uninstaller SHA-256"),
+                                )
+                                .on_hover_text(if has_uninstaller {
+                                    "Copy the lower-case SHA-256 of the uninstaller executable"
+                                } else {
+                                    "No local uninstaller executable was found"
+                                })
+                                .clicked()
+                            {
+                                actions.push(RowAction::CopyUninstallerDigest(app_id.clone()));
+                                ui.close();
+                            }
                             copy_item(
                                 ui,
                                 "Registry key",
@@ -750,10 +850,7 @@ fn copy_item(
 }
 
 fn copy_summary(app: &AppEntry, location: Option<&str>) -> String {
-    let command = app
-        .quiet_uninstall_string
-        .as_deref()
-        .or(app.uninstall_string.as_deref());
+    let command = app.uninstaller_command();
     let or_dash = |value: Option<&str>| {
         value
             .filter(|value| !value.trim().is_empty())
@@ -836,8 +933,20 @@ fn sortable_header(
     });
 }
 
-fn certificate_cell(ui: &mut Ui, status: CertificateStatus) {
+fn certificate_cell(ui: &mut Ui, status: CertificateStatus, verifying: bool) {
     let tokens = *theme::tokens(ui);
+    // Inline progress for the one row being checked; the tone dot keeps the cell
+    // readable while the worker runs WinVerifyTrust off the UI thread.
+    if verifying {
+        status_dot_label(
+            ui,
+            tokens.accent,
+            "Checking…",
+            tokens.text_muted,
+            "Verifying the Authenticode signature of the uninstaller",
+        );
+        return;
+    }
     match status {
         CertificateStatus::Valid => status_dot_label(
             ui,
@@ -991,6 +1100,61 @@ fn name_cell(ui: &mut Ui, app: &AppEntry, model: &AppListModel) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn scroll_requests_choose_centered_or_minimal() {
+        // A treemap jump centers the row; a keyboard step must not, so a normal
+        // mouse scroll is never fought.
+        assert_eq!(ScrollRequest::centered("alpha").align, Some(Align::Center));
+        assert_eq!(ScrollRequest::minimal("alpha").align, None);
+        assert_eq!(ScrollRequest::minimal("alpha").id, "alpha");
+    }
+
+    /// The Hidden tab reuses this table: a hidden-mode paint must show the hidden
+    /// rows (and only those) without letting text escape the card.
+    #[test]
+    fn hidden_mode_paints_only_the_hidden_rows() {
+        use crate::test_support::{paint, text_color, text_past, texts, THEMES};
+        use crate::worker::icons::{IconCache, IconRequest};
+        use std::sync::mpsc;
+
+        for theme_setting in THEMES {
+            let mut model = AppListModel::default();
+            model.set_apps(vec![
+                AppEntry::new("alpha", "Alpha", AppSource::Registry),
+                AppEntry::new("beta", "Beta", AppSource::Msi),
+            ]);
+            model.hide_apps(&["beta".to_string()]);
+            model.show_hidden = true;
+            model.recompute();
+            assert_eq!(model.visible_count(), 1);
+
+            let mut icons = IconCache::default();
+            let (requests, _service) = mpsc::channel::<IconRequest>();
+            let mut actions = Vec::new();
+            let shapes = paint(960.0, 600.0, theme_setting, |ui| {
+                egui::Frame::new()
+                    .inner_margin(egui::Margin::symmetric(12, 10))
+                    .show(ui, |ui| {
+                        show(ui, &model, &mut icons, &requests, None, false, &mut actions);
+                    });
+            });
+
+            assert!(
+                text_color(&shapes, "Beta").is_some(),
+                "{theme_setting:?}: the hidden row is missing"
+            );
+            assert!(
+                !texts(&shapes).iter().any(|(text, _)| text == "Alpha"),
+                "{theme_setting:?}: the Applications row leaked into the Hidden view"
+            );
+            assert!(
+                text_past(&shapes, 960.0).is_empty(),
+                "{theme_setting:?}: the Hidden table painted past the window"
+            );
+            assert!(actions.is_empty(), "a static render requests no action");
+        }
+    }
 
     #[test]
     fn visible_columns_is_strictly_nested() {

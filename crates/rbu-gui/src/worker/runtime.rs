@@ -43,6 +43,9 @@ pub struct GuiRuntime {
     pub appx_remover: Arc<dyn rbu_core::AppxRemover>,
     pub sleeper: Arc<dyn Sleeper>,
     pub elevation: Arc<dyn ElevationService>,
+    /// Kept alongside [`DiscoveryEngine`] so a single row can be verified
+    /// on demand without re-running discovery.
+    pub signature_verifier: Arc<dyn SignatureVerifier>,
     pub elevated: bool,
 }
 
@@ -77,7 +80,7 @@ impl GuiRuntime {
 
         let orphan = OrphanScanner::new(fs.clone(), &paths);
         let verifier: Arc<dyn SignatureVerifier> = Arc::new(Win32SignatureVerifier::new());
-        let signatures = SignatureVerification::new(fs.clone(), verifier);
+        let signatures = SignatureVerification::new(fs.clone(), verifier.clone());
         let discovery = DiscoveryEngine::new(
             providers,
             Some(orphan),
@@ -109,6 +112,7 @@ impl GuiRuntime {
             appx_remover: Arc::new(Win32AppxRemover::new()),
             sleeper: Arc::new(SystemSleeper),
             elevation,
+            signature_verifier: verifier,
             elevated,
         }
     }

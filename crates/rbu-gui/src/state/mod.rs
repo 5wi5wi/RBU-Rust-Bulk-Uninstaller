@@ -4,6 +4,7 @@ pub mod restart;
 pub mod settings;
 pub mod sort;
 pub mod startup;
+pub mod table_nav;
 pub mod tools;
 pub mod view_model;
 pub mod wizard;

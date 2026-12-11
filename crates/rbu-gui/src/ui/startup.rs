@@ -49,6 +49,7 @@ pub enum StartupAction {
 /// Row-level requests collected during a paint, applied once the table is done.
 #[derive(Default)]
 struct RowOutcome {
+    focus: Option<String>,
     toggle: Option<(String, bool)>,
     delete: Option<String>,
     refresh: bool,
@@ -66,6 +67,11 @@ pub struct StartupUiState {
     pub filters: StartupFilters,
     pub sort: StartupSort,
     pub focus_search: bool,
+    /// Keyboard row focus. Distinct from the search field's `focus_search`.
+    pub focused: Option<String>,
+    /// One-shot request to scroll the table to this row, set by keyboard stepping
+    /// so a mouse scroll is never fought.
+    pub scroll_to: Option<String>,
     /// Bumped whenever the listing is replaced so [`StartupView`] invalidates.
     revision: u64,
     view: StartupView,
@@ -96,6 +102,51 @@ impl StartupUiState {
     pub fn row_count(&mut self) -> usize {
         self.sync_view();
         self.view.indices().len()
+    }
+
+    /// Row position of the keyboard-focused entry inside the visible order.
+    pub fn focused_row(&mut self) -> Option<usize> {
+        self.sync_view();
+        let id = self.focused.as_deref()?;
+        self.view
+            .indices()
+            .iter()
+            .position(|index| self.entry_id(*index) == Some(id))
+    }
+
+    fn entry_id(&self, index: usize) -> Option<&str> {
+        self.listing
+            .as_ref()?
+            .entries
+            .get(index)
+            .map(|entry| entry.id.as_str())
+    }
+
+    /// Move the keyboard focus by `delta` visible rows.
+    ///
+    /// Returns the new entry id; `scroll_to` is set so the caller's frame scrolls
+    /// exactly once. Stepping clamps at both ends, matching the app table.
+    pub fn step_focus(&mut self, delta: i32) -> Option<String> {
+        self.sync_view();
+        let indices: Vec<usize> = self.view.indices().to_vec();
+        let current = self.focused.as_deref().and_then(|id| {
+            indices
+                .iter()
+                .position(|index| self.entry_id(*index) == Some(id))
+        });
+        let row = crate::state::table_nav::step_row(current, indices.len(), delta)?;
+        let id = self.entry_id(*indices.get(row)?)?.to_owned();
+        self.focused = Some(id.clone());
+        self.scroll_to = Some(id.clone());
+        Some(id)
+    }
+
+    /// Drop a focus target that the current filter no longer shows.
+    fn prune_focus(&mut self) {
+        if self.focused.is_some() && self.focused_row().is_none() {
+            self.focused = None;
+            self.scroll_to = None;
+        }
     }
 }
 
@@ -156,6 +207,7 @@ pub fn show(
         filtered_empty(ui, state, &tokens);
         return;
     }
+    state.prune_focus();
 
     ui.add_space(6.0);
     let indices = state.view.indices();
@@ -163,10 +215,27 @@ pub fn show(
         .listing
         .as_ref()
         .map_or(&[], |listing| listing.entries.as_slice());
+    // One-shot: a keyboard step scrolls this frame and never again, so a manual
+    // mouse scroll is not immediately undone.
+    let scroll_to = state.scroll_to.take();
+    let focused = state.focused.clone();
     let outcome = table(
-        ui, indices, entries, state.sort, state.busy, elevated, actions,
+        ui,
+        TableView {
+            indices,
+            entries,
+            sort: state.sort,
+            busy: state.busy,
+            elevated,
+            focused: focused.as_deref(),
+            scroll_to: scroll_to.as_deref(),
+        },
+        actions,
     );
 
+    if let Some(id) = outcome.focus {
+        state.focused = Some(id);
+    }
     if let Some(column) = outcome.sort {
         state.sort.toggle(column);
     }
@@ -230,7 +299,7 @@ fn header(
 fn loading_card(ui: &mut Ui, tokens: &theme::Tokens) {
     egui::Frame::new()
         .fill(tokens.surface)
-        .stroke(egui::Stroke::new(1.0, tokens.border.gamma_multiply(0.65)))
+        .stroke(egui::Stroke::new(1.0, tokens.border))
         .corner_radius(6)
         .inner_margin(Margin::same(12))
         .show(ui, |ui| {
@@ -249,7 +318,7 @@ fn loading_card(ui: &mut Ui, tokens: &theme::Tokens) {
 fn warnings(ui: &mut Ui, listing: &StartupListing, tokens: &theme::Tokens) {
     egui::Frame::new()
         .fill(tokens.warning_soft)
-        .stroke(egui::Stroke::new(1.0, tokens.warning.gamma_multiply(0.2)))
+        .stroke(egui::Stroke::new(1.0, tokens.warning_border))
         .corner_radius(6)
         .inner_margin(Margin::symmetric(10, 5))
         .show(ui, |ui| {
@@ -343,8 +412,8 @@ fn filtered_empty(ui: &mut Ui, state: &mut StartupUiState, tokens: &theme::Token
     let mut cleared = false;
     egui::Frame::new()
         .fill(tokens.surface)
-        .stroke(egui::Stroke::new(1.0, tokens.border.gamma_multiply(0.65)))
-        .corner_radius(6)
+        .stroke(egui::Stroke::new(1.0, tokens.border))
+        .corner_radius(8)
         .inner_margin(Margin::symmetric(16, 12))
         .show(ui, |ui| {
             ui.set_min_width(ui.available_width());
@@ -370,15 +439,28 @@ fn filtered_empty(ui: &mut Ui, state: &mut StartupUiState, tokens: &theme::Token
     }
 }
 
-fn table(
-    ui: &mut Ui,
-    indices: &[usize],
-    entries: &[StartupEntry],
+/// Everything one paint of the startup table needs, grouped so the signature
+/// stays readable.
+struct TableView<'a> {
+    indices: &'a [usize],
+    entries: &'a [StartupEntry],
     sort: StartupSort,
     busy: bool,
     elevated: bool,
-    actions: &mut Vec<StartupAction>,
-) -> RowOutcome {
+    focused: Option<&'a str>,
+    scroll_to: Option<&'a str>,
+}
+
+fn table(ui: &mut Ui, view: TableView<'_>, actions: &mut Vec<StartupAction>) -> RowOutcome {
+    let TableView {
+        indices,
+        entries,
+        sort,
+        busy,
+        elevated,
+        focused,
+        scroll_to,
+    } = view;
     let tokens = *theme::tokens(ui);
     let mut outcome = RowOutcome::default();
     let mut header_bottom = None;
@@ -409,7 +491,9 @@ fn table(
             tokens.surface_subtle,
         );
 
-        TableBuilder::new(ui)
+        let scroll_row =
+            scroll_to.and_then(|id| indices.iter().position(|index| entries[*index].id == id));
+        let mut builder = TableBuilder::new(ui)
             .id_salt("startup-table")
             .striped(false)
             .resizable(true)
@@ -421,7 +505,13 @@ fn table(
             .column(Column::remainder().at_least(COMMAND_MIN).clip(true))
             .column(Column::initial(96.0).at_least(SOURCE_MIN))
             .column(Column::initial(92.0).at_least(SCOPE_MIN))
-            .column(Column::exact(DELETE_WIDTH))
+            .column(Column::exact(DELETE_WIDTH));
+        // `None` keeps a keyboard step from re-centering the view; only an
+        // off-screen row scrolls.
+        if let Some(row) = scroll_row {
+            builder = builder.scroll_to_row(row, None);
+        }
+        builder
             .header(HEADER_HEIGHT, |mut header| {
                 for column in [
                     StartupSortColumn::Enabled,
@@ -444,6 +534,9 @@ fn table(
                     let entry = &entries[indices[row.index()]];
                     let id = entry.id.clone();
                     let dim = !entry.enabled;
+                    // The focused row renders with the same selection fill the
+                    // Applications table uses, so Up/Down has a visible target.
+                    row.set_selected(focused == Some(id.as_str()));
 
                     row.col(|ui| {
                         divider(ui, table_rect, &tokens);
@@ -508,7 +601,13 @@ fn table(
                         });
                     });
 
-                    row.response().context_menu(|ui| {
+                    let response = row.response();
+                    if response.clicked() {
+                        // Clicking a row seats the keyboard focus there, so the
+                        // arrows continue from what the user last touched.
+                        outcome.focus = Some(id.clone());
+                    }
+                    response.context_menu(|ui| {
                         let label = if entry.enabled { "Disable" } else { "Enable" };
                         if ui.add_enabled(!busy, egui::Button::new(label)).clicked() {
                             outcome.toggle = Some((id.clone(), !entry.enabled));
@@ -725,7 +824,7 @@ pub fn show_delete_confirm(
         .frame(
             egui::Frame::new()
                 .fill(tokens.surface)
-                .stroke(egui::Stroke::new(1.0, tokens.border.gamma_multiply(0.65)))
+                .stroke(egui::Stroke::new(1.0, tokens.border))
                 .corner_radius(8)
                 .inner_margin(Margin::same(16)),
         )
@@ -772,7 +871,7 @@ pub fn empty_hint(ui: &mut Ui) {
     let tokens = *theme::tokens(ui);
     egui::Frame::new()
         .fill(tokens.surface)
-        .stroke(egui::Stroke::new(1.0, tokens.border.gamma_multiply(0.65)))
+        .stroke(egui::Stroke::new(1.0, tokens.border))
         .corner_radius(6)
         .inner_margin(Margin::symmetric(16, 12))
         .show(ui, |ui| {
@@ -1006,5 +1105,83 @@ mod tests {
         let painted = paint(960.0, 600.0, ThemeSetting::Dark, &mut state);
         assert_eq!(painted.rows, 0);
         assert!(painted.escaped.is_empty());
+    }
+
+    #[test]
+    fn keyboard_focus_walks_the_visible_rows_and_clamps() {
+        let mut state = StartupUiState::default();
+        state.set_listing(listing());
+
+        // Down from no focus starts on the first row and asks for a scroll each
+        // step; four rows means four distinct landings.
+        let mut seen = Vec::new();
+        for _ in 0..4 {
+            let id = state.step_focus(1).expect("a visible startup row");
+            assert_eq!(
+                state.scroll_to.as_deref(),
+                Some(id.as_str()),
+                "every keyboard step requests a one-shot scroll"
+            );
+            assert_eq!(state.focused.as_deref(), Some(id.as_str()));
+            if seen.last() != Some(&id) {
+                seen.push(id);
+            }
+        }
+        assert_eq!(seen.len(), 4, "each step landed on a new row");
+
+        let last = state.step_focus(1);
+        assert_eq!(last, state.focused, "Down clamps on the last row");
+        assert_eq!(
+            state.focused_row(),
+            Some(3),
+            "the focus stays on the last of the four rows"
+        );
+
+        // Up clamps at the top the same way.
+        for _ in 0..6 {
+            state.step_focus(-1);
+        }
+        let top = state.focused.clone();
+        assert_eq!(state.step_focus(-1), top, "Up clamps on the first row");
+        assert_eq!(state.focused_row(), Some(0));
+    }
+
+    #[test]
+    fn keyboard_focus_restarts_when_a_filter_hides_the_target() {
+        let mut state = StartupUiState::default();
+        state.set_listing(listing());
+        state.step_focus(1).expect("first row focused");
+
+        // Only the Adobe entry survives this query.
+        state.query = "adobe".into();
+        let id = state.step_focus(1).expect("the remaining row");
+        assert_eq!(state.focused.as_deref(), Some(id.as_str()));
+        assert_eq!(state.focused_row(), Some(0));
+    }
+
+    #[test]
+    fn keyboard_focus_on_an_empty_listing_stays_absent() {
+        let mut state = StartupUiState::default();
+        assert_eq!(state.step_focus(1), None);
+        state.set_listing(StartupListing::default());
+        state.step_focus(1);
+        assert_eq!(state.focused, None);
+        assert_eq!(state.scroll_to, None);
+    }
+
+    #[test]
+    fn the_keyboard_scroll_request_is_consumed_by_one_paint() {
+        let mut state = StartupUiState::default();
+        state.set_listing(listing());
+        let id = state.step_focus(1).expect("row");
+        assert_eq!(state.scroll_to.as_deref(), Some(id.as_str()));
+
+        let _ = paint(960.0, 600.0, ThemeSetting::Light, &mut state);
+
+        assert_eq!(
+            state.scroll_to, None,
+            "a manual scroll after the keyboard step must not be fought"
+        );
+        assert_eq!(state.focused.as_deref(), Some(id.as_str()));
     }
 }

@@ -203,7 +203,7 @@ fn review(
                     });
                 });
                 if index + 1 < wizard.apps.len() {
-                    ui.separator();
+                    crate::ui::hairline(ui, tokens.divider);
                 }
             }
         });
@@ -484,7 +484,7 @@ fn running(
 
     egui::Frame::new()
         .fill(tokens.sunken)
-        .stroke(egui::Stroke::new(1.0, tokens.border.gamma_multiply(0.6)))
+        .stroke(egui::Stroke::new(1.0, tokens.border))
         .corner_radius(6)
         .inner_margin(Margin::same(10))
         .show(ui, |ui| {
@@ -784,7 +784,7 @@ fn stat(ui: &mut Ui, label: &str, value: usize, tone: Tone) {
     let tokens = *theme::tokens(ui);
     egui::Frame::new()
         .fill(tokens.sunken)
-        .stroke(egui::Stroke::new(1.0, tokens.border.gamma_multiply(0.6)))
+        .stroke(egui::Stroke::new(1.0, tokens.border))
         .corner_radius(6)
         .inner_margin(Margin::same(10))
         .show(ui, |ui| {
@@ -971,7 +971,7 @@ fn show_consent(ctx: &egui::Context, wizard: &mut WizardState, commands: &Sender
         .frame(
             egui::Frame::new()
                 .fill(tokens.surface)
-                .stroke(egui::Stroke::new(1.0, tokens.border.gamma_multiply(0.65)))
+                .stroke(egui::Stroke::new(1.0, tokens.border))
                 .corner_radius(8)
                 .inner_margin(Margin::same(16)),
         )
@@ -991,8 +991,8 @@ fn show_consent(ctx: &egui::Context, wizard: &mut WizardState, commands: &Sender
             ui.add_space(8.0);
             egui::Frame::new()
                 .fill(tokens.sunken)
-                .stroke(egui::Stroke::new(1.0, tokens.border.gamma_multiply(0.6)))
-                .corner_radius(4)
+                .stroke(egui::Stroke::new(1.0, tokens.border))
+                .corner_radius(6)
                 .inner_margin(Margin::same(8))
                 .show(ui, |ui| {
                     ui.set_min_width(ui.available_width());
@@ -1081,6 +1081,7 @@ impl AppSourceLabel for AppEntry {
 mod tests {
     use super::{step_state, StepState};
     use crate::state::wizard::WizardStep;
+    use rbu_core::{AppEntry, AppSource};
 
     #[test]
     fn step_states_track_current_progress() {
@@ -1113,6 +1114,110 @@ mod tests {
                 step_state(WizardStep::Done, step),
                 StepState::Complete,
                 "done state should complete {step:?}"
+            );
+        }
+    }
+
+    fn sample_apps() -> Vec<AppEntry> {
+        let mut alpha = AppEntry::new("alpha", "Alpha Suite", AppSource::Registry);
+        alpha.publisher = Some("Alpha Corp".into());
+        alpha.version = Some("1.2.3".into());
+        alpha.install_location = Some(std::path::PathBuf::from(r"C:\Program Files\Alpha"));
+        alpha.uninstall_string = Some(r#""C:\Program Files\Alpha\unins000.exe" /S"#.into());
+        alpha.estimated_size_bytes = Some(48_000_000);
+        let mut beta = AppEntry::new("beta", "Beta Tools", AppSource::Msi);
+        beta.install_location = Some(std::path::PathBuf::from(r"C:\Program Files\Beta"));
+        beta.uninstall_string = Some(r"msiexec.exe /X{GUID}".into());
+        vec![alpha, beta]
+    }
+
+    /// Painted audit of the wizard: no text escapes the 980px content column, the
+    /// step indicator and cards paint, and every structural hairline is opaque in
+    /// both themes.
+    #[test]
+    fn wizard_review_and_options_paint_inside_the_content_column() {
+        use crate::state::wizard::WizardState;
+        use crate::test_support::{
+            hairline_rects, is_opaque, paint, text_color, text_past, THEMES,
+        };
+        use std::collections::BTreeSet;
+        use std::sync::mpsc;
+
+        for theme_setting in THEMES {
+            for options in [false, true] {
+                let mut wizard = WizardState::default();
+                wizard.open(sample_apps());
+                if options {
+                    wizard.begin_options();
+                }
+                let (commands, _rx) = mpsc::channel();
+                let dead = BTreeSet::new();
+                let shapes = paint(1100.0, 900.0, theme_setting, |ui| {
+                    super::show(ui, &mut wizard, &commands, true, &dead);
+                });
+
+                assert!(
+                    text_color(&shapes, "Bulk Uninstall").is_some(),
+                    "{theme_setting:?}: the wizard header is missing"
+                );
+                for label in ["Review", "Options", "Progress", "Leftovers"] {
+                    assert!(
+                        text_color(&shapes, label).is_some(),
+                        "{theme_setting:?}: step {label} is missing"
+                    );
+                }
+                // The footer primary belongs to the current step.
+                let primary = if options { "Start uninstall" } else { "Next" };
+                assert!(
+                    text_color(&shapes, primary).is_some(),
+                    "{theme_setting:?}: {primary} is missing from the footer"
+                );
+                assert!(
+                    text_past(&shapes, 1100.0).is_empty(),
+                    "{theme_setting:?}: text escaped the wizard column"
+                );
+                for (rect, color) in hairline_rects(&shapes) {
+                    assert!(
+                        is_opaque(color),
+                        "{theme_setting:?}: translucent hairline {color:?} at {rect:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// The consent modal is part of the wizard and uses the shared modal chrome at
+    /// the documented scrim alpha.
+    #[test]
+    fn consent_modal_paints_over_the_wizard() {
+        use crate::state::wizard::{ConsentPrompt, WizardState};
+        use crate::test_support::{paint, text_color, THEMES};
+        use std::collections::BTreeSet;
+        use std::sync::mpsc;
+
+        for theme_setting in THEMES {
+            let mut wizard = WizardState::default();
+            wizard.open(sample_apps());
+            wizard.consent = Some(ConsentPrompt {
+                app_id: "alpha".into(),
+                processes: vec![rbu_core::runner::LockingProcess {
+                    name: "alpha.exe".into(),
+                    pid: 4242,
+                }],
+                timeout_ms: 30_000,
+            });
+            let (commands, _rx) = mpsc::channel();
+            let dead = BTreeSet::new();
+            let shapes = paint(1100.0, 900.0, theme_setting, |ui| {
+                super::show(ui, &mut wizard, &commands, true, &dead);
+            });
+            assert!(
+                text_color(&shapes, "Processes are locking files").is_some(),
+                "{theme_setting:?}: the consent modal did not paint"
+            );
+            assert!(
+                text_color(&shapes, "End processes and continue").is_some(),
+                "{theme_setting:?}: the destructive consent action is missing"
             );
         }
     }

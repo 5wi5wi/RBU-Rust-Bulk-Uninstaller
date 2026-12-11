@@ -1,7 +1,7 @@
 pub mod icons;
 pub mod runtime;
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -49,6 +49,14 @@ pub enum GuiCommand {
     OpenRegedit {
         app_id: String,
     },
+    /// Check one app's uninstaller signature without rescanning the list.
+    VerifySignature {
+        app_id: String,
+    },
+    /// Hash one app's uninstaller executable and hand the hex digest back.
+    CopyUninstallerDigest {
+        app_id: String,
+    },
     RemoveDeadRegistryEntries {
         app_ids: Vec<String>,
     },
@@ -88,6 +96,9 @@ pub enum GuiEvent {
     },
     ScanStarted,
     AppsLoaded(DiscoveryReport),
+    /// Uninstaller executables that resolved for the last scan, so row actions can
+    /// be enabled without touching the filesystem from `App::ui`.
+    UninstallerPaths(BTreeMap<String, PathBuf>),
     DeadRegistryReady(BTreeSet<String>),
     DeadRegistryEntriesRemoved(Vec<DeadRegistryRemovalResult>),
     StartupLoading,
@@ -111,6 +122,16 @@ pub enum GuiEvent {
     },
     RestorePointFinished(Result<(), String>),
     OperationFailed(String),
+    /// One app's Authenticode result, applied in place by the GUI.
+    SignatureVerified {
+        app_id: String,
+        status: rbu_core::CertificateStatus,
+    },
+    /// Lower-case SHA-256 of one app's uninstaller executable.
+    UninstallerDigest {
+        app_id: String,
+        digest: String,
+    },
     ElevationStarted,
     UpdateDownloadProgress {
         downloaded_bytes: u64,
@@ -179,6 +200,13 @@ fn run_worker(ctx: Context, commands: Receiver<GuiCommand>, events: Sender<GuiEv
             elevated: runtime.elevated,
         },
     );
+
+    // Best-effort cleanup of updater staging left by an earlier run. This thread
+    // is already off the UI path, and a locked entry is skipped silently.
+    let removed = rbu_win32::cleanup_stale_update_temp();
+    if removed > 0 {
+        tracing::debug!(removed, "removed stale updater temp entries");
+    }
 
     let mut last_apps: Vec<AppEntry> = Vec::new();
     let mut cleanup_context: Option<CleanupContext> = None;
@@ -566,6 +594,71 @@ fn run_worker(ctx: Context, commands: Receiver<GuiCommand>, events: Sender<GuiEv
                     );
                 }
             }
+            GuiCommand::VerifySignature { app_id } => {
+                let Some(app) = last_apps.iter().find(|app| app.id == app_id) else {
+                    emit(
+                        &ctx,
+                        &events,
+                        GuiEvent::OperationFailed("App is no longer available".into()),
+                    );
+                    continue;
+                };
+                // The tokenizer owns the path rules; the same resolution the runner
+                // uses so the verified file is the one that would actually run.
+                let Some(path) = rbu_core::uninstaller_executable(app, runtime.fs.as_ref()) else {
+                    emit(
+                        &ctx,
+                        &events,
+                        GuiEvent::OperationFailed(format!(
+                            "No local uninstaller executable was found for {}",
+                            app.display_name
+                        )),
+                    );
+                    continue;
+                };
+                let status = runtime.signature_verifier.verify(&path);
+                emit(
+                    &ctx,
+                    &events,
+                    GuiEvent::SignatureVerified { app_id, status },
+                );
+            }
+            GuiCommand::CopyUninstallerDigest { app_id } => {
+                let Some(app) = last_apps.iter().find(|app| app.id == app_id) else {
+                    emit(
+                        &ctx,
+                        &events,
+                        GuiEvent::OperationFailed("App is no longer available".into()),
+                    );
+                    continue;
+                };
+                let Some(path) = rbu_core::uninstaller_executable(app, runtime.fs.as_ref()) else {
+                    emit(
+                        &ctx,
+                        &events,
+                        GuiEvent::OperationFailed(format!(
+                            "No local uninstaller executable was found for {}",
+                            app.display_name
+                        )),
+                    );
+                    continue;
+                };
+                match rbu_core::update::sha256_file(&path) {
+                    Ok(digest) => emit(
+                        &ctx,
+                        &events,
+                        GuiEvent::UninstallerDigest { app_id, digest },
+                    ),
+                    Err(error) => emit(
+                        &ctx,
+                        &events,
+                        GuiEvent::OperationFailed(format!(
+                            "Could not read {}: {error}",
+                            path.display()
+                        )),
+                    ),
+                }
+            }
             GuiCommand::RemoveDeadRegistryEntries { app_ids } => {
                 let apps: Vec<AppEntry> = app_ids
                     .iter()
@@ -785,9 +878,20 @@ fn scan(
         .filter(|app| is_dead_registry_entry(app, runtime.fs.as_ref()))
         .map(|app| app.id.clone())
         .collect();
+    // Resolve uninstaller executables on this thread: the row actions need the
+    // answer but `App::ui` must never stat the filesystem.
+    let paths: BTreeMap<String, PathBuf> = report
+        .apps
+        .iter()
+        .filter_map(|app| {
+            rbu_core::uninstaller_executable(app, runtime.fs.as_ref())
+                .map(|path| (app.id.clone(), path))
+        })
+        .collect();
     *last_apps = report.apps.clone();
     *cleanup_context = None;
     emit(ctx, events, GuiEvent::AppsLoaded(report));
+    emit(ctx, events, GuiEvent::UninstallerPaths(paths));
     emit(ctx, events, GuiEvent::DeadRegistryReady(dead));
 }
 

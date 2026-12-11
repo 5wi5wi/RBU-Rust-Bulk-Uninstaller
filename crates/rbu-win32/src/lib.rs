@@ -46,4 +46,8 @@ pub use restore::Win32RestorePoint;
 pub use shortcut::Win32ShortcutResolver;
 pub use signature::Win32SignatureVerifier;
 pub use startup::Win32StartupStore;
-pub use update::{installer_arguments, launch_installer, spawn_portable_update};
+pub use update::{
+    cleanup_stale_update_temp, cleanup_stale_update_temp_in, installer_arguments, installer_launch,
+    launch_installer, launch_installer_checked, spawn_portable_update, InstallerLaunch,
+    UpdateLaunchError,
+};

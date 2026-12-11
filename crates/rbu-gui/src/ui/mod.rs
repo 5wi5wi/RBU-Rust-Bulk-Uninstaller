@@ -553,6 +553,77 @@ pub fn fluent_checkbox(
     response
 }
 
+/// Widget visuals for a row of secondary buttons, applied to `ui` in place.
+///
+/// The stateful helpers below wrap their work in `ui.scope`, and a `scope` claims
+/// the remaining width of a wrapping row — so a `horizontal_wrapped` row built
+/// from them never wraps and its tail is culled past the panel edge. A row that
+/// must wrap applies this once and then adds [`row_action_button`]s, which report
+/// their true size and therefore wrap.
+pub fn secondary_visuals(ui: &mut Ui) {
+    let tokens = *theme::tokens(ui);
+    let border = tint(tokens.border, 170);
+    let border_hover = tint(tokens.border_strong, 210);
+    let widgets = &mut ui.style_mut().visuals.widgets;
+    widgets.noninteractive.weak_bg_fill = tokens.sunken;
+    widgets.noninteractive.bg_stroke = Stroke::NONE;
+    widgets.inactive.weak_bg_fill = tokens.surface;
+    widgets.inactive.bg_stroke = Stroke::new(1.0, border);
+    widgets.hovered.weak_bg_fill = tokens.hover;
+    widgets.hovered.bg_stroke = Stroke::new(1.0, border_hover);
+    widgets.active.weak_bg_fill = tokens.pressed;
+    widgets.active.bg_stroke = Stroke::new(1.0, border_hover);
+}
+
+/// Widget visuals for ghost controls, applied to `ui` in place.
+pub fn ghost_visuals(ui: &mut Ui) {
+    let tokens = *theme::tokens(ui);
+    let widgets = &mut ui.style_mut().visuals.widgets;
+    widgets.noninteractive.weak_bg_fill = Color32::TRANSPARENT;
+    widgets.inactive.weak_bg_fill = Color32::TRANSPARENT;
+    widgets.hovered.weak_bg_fill = tokens.overlay_hover;
+    widgets.active.weak_bg_fill = tokens.overlay_pressed;
+    for state in [
+        &mut widgets.noninteractive,
+        &mut widgets.inactive,
+        &mut widgets.hovered,
+        &mut widgets.active,
+    ] {
+        state.bg_stroke = Stroke::NONE;
+    }
+}
+
+/// The shared 28px / radius-6 / padding-10x4 button shape.
+fn button_28(text: String, color: Color32) -> egui::Button<'static> {
+    egui::Button::new(RichText::new(text).size(13.0).color(color))
+        .frame(true)
+        .corner_radius(CornerRadius::same(6))
+        .wrap_mode(egui::TextWrapMode::Extend)
+        .min_size(egui::vec2(0.0, 28.0))
+}
+
+/// Secondary-shaped button that reports its true size to a wrapping row.
+pub fn row_action_button(ui: &Ui, text: impl Into<String>, enabled: bool) -> egui::Button<'static> {
+    let tokens = theme::tokens(ui);
+    let color = if enabled {
+        tokens.text
+    } else {
+        tokens.text_faint
+    };
+    button_28(text.into(), color)
+}
+
+/// Ghost-shaped button that reports its true size to a wrapping row.
+pub fn row_ghost_button(ui: &Ui, text: impl Into<String>, enabled: bool) -> egui::Button<'static> {
+    let tokens = theme::tokens(ui);
+    let color = if enabled {
+        tokens.text_muted
+    } else {
+        tokens.text_faint
+    };
+    button_28(text.into(), color)
+}
+
 pub fn primary_button(ui: &mut Ui, text: impl Into<String>) -> Response {
     let tokens = *theme::tokens(ui);
     let enabled = ui.is_enabled();
@@ -606,33 +677,10 @@ pub fn secondary_button(ui: &mut Ui, text: impl Into<String>) -> Response {
     } else {
         tokens.text_faint
     };
-    let border = tint(tokens.border, 170);
-    let border_hover = tint(tokens.border_strong, 210);
+    let text = text.into();
     ui.scope(|ui| {
-        let widgets = &mut ui.style_mut().visuals.widgets;
-        widgets.noninteractive.weak_bg_fill = tokens.sunken;
-        widgets.noninteractive.bg_stroke = Stroke::NONE;
-        widgets.inactive.weak_bg_fill = if enabled {
-            tokens.surface
-        } else {
-            tokens.sunken
-        };
-        widgets.inactive.bg_stroke = if enabled {
-            Stroke::new(1.0, border)
-        } else {
-            Stroke::NONE
-        };
-        widgets.hovered.weak_bg_fill = tokens.hover;
-        widgets.hovered.bg_stroke = Stroke::new(1.0, border_hover);
-        widgets.active.weak_bg_fill = tokens.pressed;
-        widgets.active.bg_stroke = Stroke::new(1.0, border_hover);
-        ui.add(
-            egui::Button::new(RichText::new(text.into()).size(13.0).color(color))
-                .frame(true)
-                .corner_radius(CornerRadius::same(6))
-                .wrap_mode(egui::TextWrapMode::Extend)
-                .min_size(egui::vec2(0.0, 28.0)),
-        )
+        secondary_visuals(ui);
+        ui.add(button_28(text, color))
     })
     .inner
 }
@@ -644,27 +692,10 @@ pub fn ghost_button(ui: &mut Ui, text: impl Into<String>) -> Response {
     } else {
         tokens.text_faint
     };
+    let text = text.into();
     ui.scope(|ui| {
-        let widgets = &mut ui.style_mut().visuals.widgets;
-        widgets.noninteractive.weak_bg_fill = Color32::TRANSPARENT;
-        widgets.inactive.weak_bg_fill = Color32::TRANSPARENT;
-        widgets.hovered.weak_bg_fill = tokens.overlay_hover;
-        widgets.active.weak_bg_fill = tokens.overlay_pressed;
-        for state in [
-            &mut widgets.noninteractive,
-            &mut widgets.inactive,
-            &mut widgets.hovered,
-            &mut widgets.active,
-        ] {
-            state.bg_stroke = Stroke::NONE;
-        }
-        ui.add(
-            egui::Button::new(RichText::new(text.into()).size(13.0).color(color))
-                .frame(true)
-                .corner_radius(CornerRadius::same(6))
-                .wrap_mode(egui::TextWrapMode::Extend)
-                .min_size(egui::vec2(0.0, 28.0)),
-        )
+        ghost_visuals(ui);
+        ui.add(button_28(text, color))
     })
     .inner
 }
@@ -740,6 +771,16 @@ pub fn danger_ghost_button(ui: &mut Ui, text: impl Into<String>) -> Response {
         )
     })
     .inner
+}
+
+/// Opaque 1px structural hairline across the available width.
+///
+/// `ui.separator()` paints with the theme's non-interactive stroke, which is
+/// translucent; DESIGN.md requires opaque `tokens.divider`/`tokens.border` for
+/// every structural line, so separators inside cards and modals use this instead.
+pub fn hairline(ui: &mut Ui, color: Color32) {
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 1.0), Sense::hover());
+    ui.painter().rect_filled(rect, 0.0, color);
 }
 
 pub fn card_frame(ui: &Ui) -> Frame {

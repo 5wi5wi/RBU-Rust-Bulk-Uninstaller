@@ -5,6 +5,8 @@
 pub mod app;
 pub mod persist;
 pub mod state;
+#[cfg(test)]
+pub(crate) mod test_support;
 pub mod theme;
 pub mod ui;
 mod update;

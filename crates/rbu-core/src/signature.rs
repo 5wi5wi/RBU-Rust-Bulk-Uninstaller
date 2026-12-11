@@ -2,10 +2,9 @@ use std::sync::Arc;
 
 use rayon::prelude::*;
 
-use crate::command::parse_command;
+use crate::command::resolve_executable;
 use crate::model::AppEntry;
 use crate::ports::{FileSystem, SignatureVerifier};
-use crate::util::exe_path_from_command;
 
 /// Fills [`AppEntry::certificate_status`] from the uninstaller executable.
 pub struct SignatureVerification {
@@ -25,15 +24,7 @@ impl SignatureVerification {
             let Some(command) = app.uninstall_string.as_deref() else {
                 return;
             };
-            let parsed = parse_command(command, self.fs.as_ref());
-            let path = if parsed.program_exists {
-                parsed.program
-            } else if let Some(path) = exe_path_from_command(command) {
-                if !self.fs.exists(&path) {
-                    return;
-                }
-                path
-            } else {
+            let Some(path) = resolve_executable(command, self.fs.as_ref()) else {
                 return;
             };
             app.certificate_status = self.verifier.verify(&path);

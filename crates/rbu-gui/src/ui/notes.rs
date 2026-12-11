@@ -17,7 +17,7 @@ pub fn show(ctx: &Context, editor: &mut Option<NoteEditor>) -> Option<(String, S
     let tokens = theme::tokens_for(dark);
     let frame = Frame::new()
         .fill(tokens.surface)
-        .stroke(egui::Stroke::new(1.0, tokens.border.gamma_multiply(0.65)))
+        .stroke(egui::Stroke::new(1.0, tokens.border))
         .corner_radius(egui::CornerRadius::same(8))
         .inner_margin(Margin::same(16));
 

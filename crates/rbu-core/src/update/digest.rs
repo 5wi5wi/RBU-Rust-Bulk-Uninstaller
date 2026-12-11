@@ -94,4 +94,19 @@ mod tests {
         std::fs::write(&path, b"").expect("write file");
         assert_eq!(sha256_file(&path).expect("digest"), EMPTY);
     }
+
+    #[test]
+    fn missing_file_is_an_error_not_an_empty_digest() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let missing = dir.path().join("uninstaller.exe");
+        let error = sha256_file(&missing).expect_err("a missing file must not hash");
+        assert_eq!(error.kind(), std::io::ErrorKind::NotFound);
+        assert!(
+            sha256_file(&missing).is_err(),
+            "the empty digest must never stand in for a missing uninstaller"
+        );
+        // A directory is readable by `File::open` on Windows; hashing must fail
+        // rather than report the digest of nothing.
+        assert!(sha256_file(dir.path()).is_err());
+    }
 }

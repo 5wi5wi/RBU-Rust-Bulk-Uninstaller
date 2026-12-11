@@ -16,7 +16,7 @@ use crate::theme;
 use crate::ui::table::RowAction;
 use crate::ui::{
     app_icon, badge, certificate_tone, danger_ghost_button, ghost_button, quiet_tone,
-    secondary_button, section_title, Tone,
+    row_action_button, row_ghost_button, section_title, Tone,
 };
 use crate::worker::icons::{IconCache, IconRequest};
 
@@ -52,12 +52,17 @@ pub fn show(
         .inner_margin(Margin::same(14));
     card.show(ui, |ui| {
         ui.set_min_width(ui.available_width());
+        // A vertical `ScrollArea` hands its content an unbounded width, so a
+        // `horizontal_wrapped` row would never wrap and the last action buttons
+        // would be culled past the panel edge. Pin the content width to the card.
+        let content_width = ui.available_width();
         let scroll_height = (ui.available_height() - FOOTER_HEIGHT).max(120.0);
         egui::ScrollArea::vertical()
             .auto_shrink([false, false])
             .max_height(scroll_height)
             .show(ui, |ui| {
-                ui.set_min_width(ui.available_width());
+                ui.set_min_width(content_width);
+                ui.set_max_width(content_width);
                 body(ui, app, model, icons, requests, can_remove, actions);
             });
 
@@ -166,10 +171,7 @@ fn body(
     mono_block(ui, location.as_deref().unwrap_or("Not recorded"));
 
     section(ui, "Uninstall");
-    let command = app
-        .quiet_uninstall_string
-        .as_deref()
-        .or(app.uninstall_string.as_deref());
+    let command = app.uninstaller_command();
     ui.label(
         RichText::new(if app.quiet_uninstall_string.is_some() {
             "Silent command"
@@ -190,35 +192,81 @@ fn body(
     mono_block(ui, registry.as_deref().unwrap_or("Not recorded"));
 
     ui.add_space(8.0);
+    let verifying = model.is_verifying(&app.id);
+    let has_uninstaller = model.has_uninstaller(&app.id);
+    if verifying {
+        // Inline indicator while WinVerifyTrust runs on the worker thread.
+        ui.horizontal(|ui| {
+            ui.spinner();
+            ui.label(
+                RichText::new("Checking the uninstaller signature…")
+                    .size(11.5)
+                    .color(tokens.text_muted),
+            );
+        });
+        ui.add_space(4.0);
+    }
     ui.horizontal_wrapped(|ui| {
+        // The row must wrap at MIN_WIDTH, so it uses in-place visuals plus plain
+        // buttons: a scoped helper would claim the rest of the row and never wrap.
+        super::secondary_visuals(ui);
+        let open = app.install_location.is_some();
         if ui
-            .add_enabled_ui(app.install_location.is_some(), |ui| {
-                secondary_button(ui, "Open folder")
-            })
-            .inner
+            .add_enabled(open, row_action_button(ui, "Open folder", open))
             .clicked()
         {
             actions.push(RowAction::OpenInstallDir(app.id.clone()));
         }
+        let regedit = app.registry_key.is_some();
         if ui
-            .add_enabled_ui(app.registry_key.is_some(), |ui| {
-                secondary_button(ui, "Regedit")
-            })
-            .inner
+            .add_enabled(regedit, row_action_button(ui, "Regedit", regedit))
             .clicked()
         {
             actions.push(RowAction::OpenRegedit(app.id.clone()));
         }
+        let has_command = command.is_some();
         let copy = ui
-            .add_enabled_ui(command.is_some(), |ui| secondary_button(ui, "Copy cmd"))
-            .inner;
-        if copy.on_hover_text("Copy uninstall command").clicked() {
+            .add_enabled(has_command, row_action_button(ui, "Copy cmd", has_command))
+            .on_hover_text("Copy uninstall command");
+        if copy.clicked() {
             if let Some(command) = command {
                 actions.push(RowAction::Copy {
                     label: "uninstall command".to_owned(),
                     text: command.to_owned(),
                 });
             }
+        }
+        // On-demand Authenticode check: only needs a local executable, so it also
+        // works for entries the scan left `Unchecked`.
+        let verify_label = if verifying {
+            "Verifying…"
+        } else {
+            "Verify signature"
+        };
+        let can_verify = has_uninstaller && !verifying;
+        let verify = ui
+            .add_enabled(can_verify, row_action_button(ui, verify_label, can_verify))
+            .on_hover_text("Check the Authenticode signature of the uninstaller")
+            .on_disabled_hover_text("No local uninstaller executable was found");
+        if verify.clicked() {
+            actions.push(RowAction::VerifySignature(app.id.clone()));
+        }
+        let digest = ui
+            .add_enabled(
+                has_uninstaller,
+                row_action_button(ui, "SHA-256", has_uninstaller),
+            )
+            .on_hover_text("Copy the SHA-256 of the uninstaller executable")
+            .on_disabled_hover_text("No local uninstaller executable was found");
+        if digest.clicked() {
+            actions.push(RowAction::CopyUninstallerDigest(app.id.clone()));
+        }
+        if ui
+            .add(row_action_button(ui, "Search web", true))
+            .on_hover_text("Search the web for this app")
+            .clicked()
+        {
+            actions.push(RowAction::SearchWeb(app.id.clone()));
         }
         // `ghost_button` pins TextWrapMode::Extend, so the label never wraps mid-word
         // at MIN_WIDTH; it wraps to the next line instead.
@@ -232,7 +280,9 @@ fn body(
         } else {
             "Keep this app out of the Applications list"
         };
-        if ghost_button(ui, hide_label)
+        super::ghost_visuals(ui);
+        if ui
+            .add(row_ghost_button(ui, hide_label, true))
             .on_hover_text(hide_tip)
             .clicked()
         {
@@ -439,6 +489,145 @@ fn mono_block(ui: &mut Ui, text: &str) {
 #[cfg(test)]
 mod tests {
     use super::{width_range, DEFAULT_WIDTH, MAX_WIDTH, MIN_WIDTH};
+    use crate::state::settings::ThemeSetting;
+    use crate::state::view_model::AppListModel;
+    use crate::test_support::{
+        hairline_rects, is_opaque, paint, rects_with_radius, text_color, text_past, texts, THEMES,
+    };
+    use crate::theme;
+    use crate::ui::table::RowAction;
+    use crate::worker::icons::{IconCache, IconRequest};
+    use rbu_core::{AppEntry, AppSource, CertificateStatus, QuietSupport};
+    use std::path::PathBuf;
+    use std::sync::mpsc;
+
+    fn sample_app() -> AppEntry {
+        let mut app = AppEntry::new("alpha", "Alpha Suite", AppSource::Registry);
+        app.publisher = Some("Alpha Corp".into());
+        app.version = Some("1.2.3".into());
+        app.install_location = Some(PathBuf::from(r"C:\Program Files\Alpha"));
+        app.uninstall_string = Some(r#""C:\Program Files\Alpha\unins000.exe" /S"#.into());
+        app.certificate_status = CertificateStatus::Unchecked;
+        app.quiet_support = QuietSupport::Supported;
+        app.estimated_size_bytes = Some(12_000_000);
+        app
+    }
+
+    /// Paints the real inspector card and audits it against DESIGN.md: an
+    /// elevated `surface` card, `well` mono blocks, opaque `divider` hairlines, and
+    /// no text painted past the panel.
+    #[test]
+    fn inspector_card_matches_the_design_tokens_in_both_themes() {
+        let app = sample_app();
+        let mut model = AppListModel::default();
+        model.set_apps(vec![app.clone()]);
+        let mut icons = IconCache::default();
+        let (requests, _service) = mpsc::channel::<IconRequest>();
+
+        for theme_setting in THEMES {
+            let mut actions: Vec<RowAction> = Vec::new();
+            let shapes = paint(DEFAULT_WIDTH, 1400.0, theme_setting, |ui| {
+                super::show(ui, &app, &model, &mut icons, &requests, true, &mut actions);
+            });
+
+            // Card: radius 8. Wells (Location, Uninstall command, Registry key):
+            // radius 6.
+            assert!(
+                !rects_with_radius(&shapes, 8).is_empty(),
+                "{theme_setting:?}: the inspector lost its radius-8 card"
+            );
+            assert!(
+                rects_with_radius(&shapes, 6).len() >= 2,
+                "{theme_setting:?}: expected the radius-6 mono wells"
+            );
+
+            // Every structural hairline is an opaque token, never a translucent
+            // wash.
+            let hairlines = hairline_rects(&shapes);
+            assert!(
+                !hairlines.is_empty(),
+                "{theme_setting:?}: the inspector paints no divider hairlines"
+            );
+            for (rect, color) in hairlines {
+                assert!(
+                    is_opaque(color),
+                    "{theme_setting:?}: translucent hairline {color:?} at {rect:?}"
+                );
+            }
+
+            // Nothing paints past the panel.
+            assert!(
+                text_past(&shapes, DEFAULT_WIDTH).is_empty(),
+                "{theme_setting:?}: text escaped the panel"
+            );
+
+            // The pinned CTA and the new row actions are all painted.
+            for label in [
+                "Uninstall",
+                "Open folder",
+                "Regedit",
+                "Copy cmd",
+                "Verify signature",
+                "SHA-256",
+                "Search web",
+            ] {
+                assert!(
+                    texts(&shapes).iter().any(|(text, _)| text == label),
+                    "{theme_setting:?}: {label} is missing"
+                );
+            }
+            assert!(actions.is_empty(), "a static paint requests no action");
+        }
+    }
+
+    /// `Verify signature` and `SHA-256` are disabled until a local uninstaller
+    /// resolves, so the buttons are painted faint rather than accent.
+    #[test]
+    fn uninstaller_actions_are_disabled_without_a_resolved_path() {
+        let app = sample_app();
+        let mut model = AppListModel::default();
+        model.set_apps(vec![app.clone()]);
+        let mut icons = IconCache::default();
+        let (requests, _service) = mpsc::channel::<IconRequest>();
+        let tokens = theme::tokens_for(false);
+
+        let shapes = paint(DEFAULT_WIDTH, 1400.0, ThemeSetting::Light, |ui| {
+            super::show(
+                ui,
+                &app,
+                &model,
+                &mut icons,
+                &requests,
+                true,
+                &mut Vec::new(),
+            );
+        });
+        let disabled = text_color(&shapes, "SHA-256").expect("the digest action is painted");
+        assert!(
+            disabled.a() < 255,
+            "the digest action must read as disabled, got {disabled:?}"
+        );
+
+        let mut paths = std::collections::BTreeMap::new();
+        paths.insert("alpha".to_string(), PathBuf::from(r"C:\Alpha\unins000.exe"));
+        model.set_uninstaller_paths(paths);
+        let shapes = paint(DEFAULT_WIDTH, 1400.0, ThemeSetting::Light, |ui| {
+            super::show(
+                ui,
+                &app,
+                &model,
+                &mut icons,
+                &requests,
+                true,
+                &mut Vec::new(),
+            );
+        });
+        assert_eq!(
+            text_color(&shapes, "SHA-256"),
+            Some(tokens.text),
+            "a resolved uninstaller enables the digest action"
+        );
+    }
 
     #[test]
     fn width_range_keeps_panel_and_table_usable() {

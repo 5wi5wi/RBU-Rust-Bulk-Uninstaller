@@ -2,8 +2,8 @@
 
 use std::fs;
 
-use rbu_core::ports::ElevationService;
 use rbu_core::update::{extract_zip, AssetKind};
+use rbu_win32::UpdateLaunchError;
 
 use super::PreparedUpdate;
 
@@ -19,26 +19,24 @@ pub fn apply_update(prepared: &PreparedUpdate, elevated: bool) -> Result<(), Str
     }
 }
 
-fn launch_installer(prepared: &PreparedUpdate, elevated: bool) -> Result<(), String> {
-    if prepared.scope == rbu_core::update::InstallScope::Machine && !elevated {
-        // A machine-wide install needs UAC; Inno Setup cannot raise the prompt by
-        // itself when it was started unelevated with `/ALLUSERS`.
-        let arguments: Vec<String> = rbu_win32::installer_arguments(prepared.scope)
-            .iter()
-            .map(|argument| (*argument).to_owned())
-            .collect();
-        return rbu_win32::Win32Elevation::new()
-            .spawn_elevated(&prepared.payload, &arguments)
-            .map_err(|error| match error {
-                rbu_core::ports::ElevationError::Cancelled => {
-                    "Administrator approval was cancelled".to_owned()
-                }
-                other => format!("could not start the installer: {other}"),
-            });
+/// Wording for a failed handoff. A dismissed UAC prompt is a retryable state, not
+/// a dead end, so it says so explicitly.
+pub(crate) fn launch_error_message(error: UpdateLaunchError) -> String {
+    match error {
+        UpdateLaunchError::Cancelled => {
+            "Administrator approval was cancelled. Choose Retry to install the update.".to_owned()
+        }
+        UpdateLaunchError::Failed(message) => message,
     }
-    rbu_win32::launch_installer(&prepared.payload, prepared.scope)
+}
+
+fn launch_installer(prepared: &PreparedUpdate, elevated: bool) -> Result<(), String> {
+    // rbu-win32 owns the decision: an all-users update from an unelevated process
+    // goes through ShellExecuteExW + `runas` so Windows raises the UAC prompt
+    // instead of CreateProcess failing with ERROR_ELEVATION_REQUIRED.
+    rbu_win32::launch_installer_checked(&prepared.payload, prepared.scope, elevated)
         .map(drop)
-        .map_err(|error| format!("could not start the installer: {error}"))
+        .map_err(launch_error_message)
 }
 
 fn launch_portable(prepared: &PreparedUpdate, elevated: bool) -> Result<(), String> {
@@ -58,4 +56,28 @@ fn launch_portable(prepared: &PreparedUpdate, elevated: bool) -> Result<(), Stri
     rbu_win32::spawn_portable_update(&staged, &prepared.target_dir, &gui, std::process::id())
         .map(drop)
         .map_err(|error| format!("could not start the file update: {error}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::launch_error_message;
+    use rbu_win32::UpdateLaunchError;
+
+    #[test]
+    fn a_cancelled_prompt_is_retryable_not_fatal() {
+        let message = launch_error_message(UpdateLaunchError::Cancelled);
+        assert!(message.contains("cancelled"));
+        assert!(
+            message.contains("Retry"),
+            "the update modal must offer a retry: {message}"
+        );
+    }
+
+    #[test]
+    fn other_failures_keep_their_detail() {
+        assert_eq!(
+            launch_error_message(UpdateLaunchError::Failed("could not start".into())),
+            "could not start"
+        );
+    }
 }

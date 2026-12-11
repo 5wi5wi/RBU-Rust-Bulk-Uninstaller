@@ -5,7 +5,7 @@ use egui::{Align, Id, Layout, RichText, ScrollArea, Stroke};
 use crate::state::dead_registry::DeadRegistryState;
 use crate::state::view_model::format_size;
 use crate::theme;
-use crate::ui::{danger_button, ghost_button, notice, secondary_button, section_title, Tone};
+use crate::ui::{danger_button, ghost_button, hairline, notice, secondary_button, Tone};
 use crate::worker::GuiCommand;
 
 /// Shows the dead-registry dialog. Returns `true` when a restart as admin was requested.
@@ -28,6 +28,7 @@ pub fn show(
     let mut restart = false;
     let modal = egui::Modal::new(Id::new("rbu-dead-registry-modal"))
         .frame(frame)
+        .backdrop_color(egui::Color32::from_black_alpha(128))
         .show(ctx, |ui| {
             ui.set_width(460.0);
             ui.horizontal(|ui| {
@@ -36,13 +37,15 @@ pub fn show(
                 } else {
                     "Remove dead registry entries"
                 };
-                section_title(ui, title);
+                // Modal titles are 16 semibold, matching the update modal.
+                ui.label(theme::semibold(title, 16.0));
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if state.busy {
                         ui.spinner();
                     }
                 });
             });
+            ui.add_space(6.0);
 
             let total: u64 = state
                 .targets
@@ -64,27 +67,37 @@ pub fn show(
             );
             ui.add_space(8.0);
 
-            ScrollArea::vertical()
-                .max_height(180.0)
+            // Recessed well: opaque border, radius 6. A well never sits directly on
+            // the canvas, and modal bodies are cards.
+            egui::Frame::new()
+                .fill(tokens.well)
+                .stroke(Stroke::new(1.0, tokens.border))
+                .corner_radius(6)
+                .inner_margin(egui::Margin::symmetric(10, 8))
                 .show(ui, |ui| {
-                    for target in &state.targets {
-                        ui.label(
-                            RichText::new(&target.display_name)
-                                .size(12.5)
-                                .color(tokens.text),
-                        );
-                        ui.add(
-                            egui::Label::new(
-                                RichText::new(&target.key_path)
-                                    .monospace()
-                                    .size(11.5)
-                                    .color(tokens.text_muted),
-                            )
-                            .truncate(),
-                        )
-                        .on_hover_text(&target.key_path);
-                        ui.add_space(6.0);
-                    }
+                    ui.set_min_width(ui.available_width());
+                    ScrollArea::vertical()
+                        .max_height(180.0)
+                        .show(ui, |ui| {
+                            for target in &state.targets {
+                                ui.label(
+                                    RichText::new(&target.display_name)
+                                        .size(12.5)
+                                        .color(tokens.text),
+                                );
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(&target.key_path)
+                                            .monospace()
+                                            .size(11.5)
+                                            .color(tokens.text_muted),
+                                    )
+                                    .truncate(),
+                                )
+                                .on_hover_text(&target.key_path);
+                                ui.add_space(6.0);
+                            }
+                        });
                 });
 
             let hklm = state.targets.iter().any(|target| target.requires_elevation);
@@ -127,8 +140,8 @@ pub fn show(
                 );
             } else if let Some(results) = &state.results {
                 ui.add_space(8.0);
-                ui.separator();
-                ui.add_space(6.0);
+                hairline(ui, tokens.divider);
+                ui.add_space(8.0);
                 let removed = state.removed_count();
                 notice(
                     ui,
@@ -163,7 +176,10 @@ pub fn show(
                 notice(ui, Tone::Danger, error);
             }
 
+            // Pinned footer: the confirmation actions never scroll with the body.
             ui.add_space(10.0);
+            hairline(ui, tokens.divider);
+            ui.add_space(8.0);
             ui.horizontal(|ui| {
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if state.results.is_some() {
@@ -210,4 +226,83 @@ pub fn show(
         state.close();
     }
     restart
+}
+
+#[cfg(test)]
+mod tests {
+    use super::show;
+    use crate::state::dead_registry::{DeadRegistryState, DeadRegistryTarget};
+    use crate::test_support::{
+        clipped_text, hairline_rects, is_opaque, paint, rects_with_radius, text_color, texts,
+        THEMES,
+    };
+    use std::sync::mpsc;
+
+    fn target() -> DeadRegistryTarget {
+        DeadRegistryTarget {
+            app_id: "dead:alpha".into(),
+            display_name: "Alpha Suite".into(),
+            key_path: r"HKLM\Software\Microsoft\Windows\CurrentVersion\Uninstall\Alpha".into(),
+            size_bytes: Some(1024),
+            install_location_exists: false,
+            requires_elevation: true,
+        }
+    }
+
+    /// Painted audit: 460px radius-8 surface card, 16 semibold title, a sunken
+    /// well for the entries, an opaque footer hairline, and 28px footer buttons.
+    #[test]
+    fn dead_registry_modal_matches_the_modal_spec_in_both_themes() {
+        for theme_setting in THEMES {
+            let mut state = DeadRegistryState::default();
+            state.begin(vec![target()]);
+            let (commands, _rx) = mpsc::channel();
+            let shapes = paint(900.0, 700.0, theme_setting, |ui| {
+                show(ui.ctx(), &mut state, &commands, true, true);
+            });
+
+            let cards = rects_with_radius(&shapes, 8);
+            assert!(
+                cards.iter().any(|rect| (rect.width() - 492.0).abs() <= 2.0),
+                "{theme_setting:?}: no 460px radius-8 modal card, got {cards:?}"
+            );
+            assert!(
+                !rects_with_radius(&shapes, 6).is_empty(),
+                "{theme_setting:?}: the entry well is missing"
+            );
+
+            let hairlines = hairline_rects(&shapes);
+            assert!(
+                !hairlines.is_empty(),
+                "{theme_setting:?}: the pinned footer hairline is missing"
+            );
+            for (rect, color) in hairlines {
+                assert!(
+                    is_opaque(color),
+                    "{theme_setting:?}: translucent hairline {color:?} at {rect:?}"
+                );
+            }
+
+            let title = texts(&shapes)
+                .into_iter()
+                .find(|(text, _)| text == "Remove dead registry entry")
+                .expect("modal title painted");
+            assert!(
+                title.1.height() > 16.0,
+                "{theme_setting:?}: the title is a pre-redesign 13px, {:.1}px tall",
+                title.1.height()
+            );
+
+            for label in ["Remove entry", "Cancel"] {
+                assert!(
+                    text_color(&shapes, label).is_some(),
+                    "{theme_setting:?}: {label} is missing from the pinned footer"
+                );
+            }
+            assert!(
+                clipped_text(&shapes).is_empty(),
+                "{theme_setting:?}: clipped text in the dead-registry modal"
+            );
+        }
+    }
 }
