@@ -184,11 +184,10 @@ impl ProgramFilesScanner {
             }
         }
 
-        report.candidates.sort_by(|left, right| {
-            right
-                .empty
-                .cmp(&left.empty)
-                .then_with(|| normalize_path_key(&left.path).cmp(&normalize_path_key(&right.path)))
+        // `sort_by_cached_key` normalizes each candidate path once; normalizing
+        // inside a comparator re-normalized both sides on every comparison.
+        report.candidates.sort_by_cached_key(|candidate| {
+            (!candidate.empty, normalize_path_key(&candidate.path))
         });
         report
     }

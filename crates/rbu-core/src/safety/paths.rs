@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 
 use crate::paths::SystemPaths;
 use crate::safety::PathRole;
-use crate::util::{normalize_path_key, path_is_within};
+use crate::util::{is_path_child, normalize_path_key, path_is_within};
 
 const SHARED_RUNTIME_SEGMENTS: &[&str] = &[
     ".net",
@@ -54,6 +54,9 @@ const PROTECTED_PROGRAM_CHILDREN: &[&str] = &[
 pub struct PathProtection {
     critical: Vec<(PathBuf, String)>,
     program_roots: Vec<String>,
+    /// `<program root>\<protected child>` for every pair, built once so a scan
+    /// does not allocate a temporary string per candidate.
+    program_children: Vec<String>,
     windows: Option<String>,
     common_files: Vec<String>,
     user_data: Vec<(&'static str, String)>,
@@ -126,6 +129,14 @@ impl PathProtection {
         .collect();
         program_roots.sort();
         program_roots.dedup();
+        let program_children: Vec<String> = program_roots
+            .iter()
+            .flat_map(|root| {
+                PROTECTED_PROGRAM_CHILDREN
+                    .iter()
+                    .map(move |child| format!("{root}\\{child}"))
+            })
+            .collect();
         let common_files = [
             paths.common_program_files.as_ref(),
             paths.common_program_files_x86.as_ref(),
@@ -163,6 +174,7 @@ impl PathProtection {
         Self {
             critical,
             program_roots,
+            program_children,
             windows,
             common_files,
             user_data,
@@ -170,24 +182,27 @@ impl PathProtection {
         }
     }
 
-    pub fn reason(&self, candidate: &Path, role: &PathRole) -> Option<String> {
+    /// Why a path is protected, or `None` when it is a legitimate candidate.
+    ///
+    /// `key` must be the caller's [`normalize_path_key`] of `candidate`; the
+    /// safety engine already normalizes every candidate, so passing the key in
+    /// avoids normalizing the same path twice per assessment.
+    pub fn reason_with_key(&self, key: &str, candidate: &Path, role: &PathRole) -> Option<String> {
         if matches!(role, PathRole::Shortcut { .. }) {
             return self.shortcut_reason(candidate);
         }
 
-        let key = normalize_path_key(candidate);
         if key.starts_with(r"\\?\") || key.starts_with(r"\\.\") {
             return Some(
                 "candidate is a device-namespace path without a normal-path equivalent".into(),
             );
         }
-        if is_drive_root(&key) {
+        if is_drive_root(key) {
             return Some("candidate is a drive, volume, or share root".into());
         }
 
-        let prefix = format!("{key}\\");
         for (root, root_key) in &self.critical {
-            if key == *root_key || (root_key.starts_with(&prefix) && !key.is_empty()) {
+            if key == root_key.as_str() || (!key.is_empty() && is_path_child(root_key, key)) {
                 return Some(format!(
                     "candidate is a protected Windows or user root: {}",
                     root.display()
@@ -202,32 +217,28 @@ impl PathProtection {
                 return Some("candidate is a protected Program Files system folder".into());
             }
         }
-        for root in &self.program_roots {
-            for child in PROTECTED_PROGRAM_CHILDREN {
-                if path_is_within(&key, &format!("{root}\\{child}")) {
-                    return Some(
-                        "candidate is inside a protected Program Files system folder".into(),
-                    );
-                }
+        for protected in &self.program_children {
+            if path_is_within(key, protected) {
+                return Some("candidate is inside a protected Program Files system folder".into());
             }
         }
 
         if let Some(windows) = &self.windows {
-            if path_is_within(&key, windows) {
+            if path_is_within(key, windows) {
                 return Some("candidate is inside the Windows directory".into());
             }
         }
         for shared in &self.common_files {
-            if path_is_within(&key, shared) {
+            if path_is_within(key, shared) {
                 return Some("candidate is inside shared Common Files".into());
             }
         }
         for (label, root) in &self.user_data {
-            if path_is_within(&key, root) {
+            if path_is_within(key, root) {
                 return Some(format!("candidate is inside protected user data: {label}"));
             }
         }
-        if let Some(segment) = shared_runtime_segment(&key) {
+        if let Some(segment) = shared_runtime_segment(key) {
             return Some(format!(
                 "candidate is a shared runtime directory: {segment}"
             ));
@@ -249,7 +260,7 @@ impl PathProtection {
             if parent.as_deref() == Some(root.as_str()) {
                 return None;
             }
-            if key.starts_with(&format!("{root}\\")) {
+            if is_path_child(&key, root) {
                 return None;
             }
         }

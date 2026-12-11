@@ -28,9 +28,15 @@ const PE_MARKERS: &[&str] = &[
     "Velopack",
 ];
 
+/// Work deferred to the second pass. The normalized command keys are computed
+/// once here: the marker scan needs them, and so does the classification pass,
+/// which used to re-normalize every command's program path.
 enum Pending {
     Resolved(InstallerType),
-    Inspect(Vec<ParsedCommand>),
+    Inspect {
+        commands: Vec<ParsedCommand>,
+        keys: Vec<String>,
+    },
 }
 
 /// Adds installer classification and quiet uninstall commands to discovered apps.
@@ -63,23 +69,27 @@ impl InstallerHeuristics {
                 if has_msi_signal(app) {
                     return Pending::Resolved(InstallerType::Msi);
                 }
-                Pending::Inspect(self.commands(app))
+                let commands = self.commands(app);
+                let keys = commands
+                    .iter()
+                    .map(|command| normalize_path_key(&command.program))
+                    .collect();
+                Pending::Inspect { commands, keys }
             })
             .collect();
 
         let mut scan_paths: Vec<(String, PathBuf)> = Vec::new();
-        let mut seen = HashSet::new();
+        let mut seen: HashSet<&str> = HashSet::new();
         for (app, pending) in apps.iter().zip(&pending) {
-            let Pending::Inspect(commands) = pending else {
+            let Pending::Inspect { commands, keys } = pending else {
                 continue;
             };
             if has_inno_signal(app, commands) {
                 continue;
             }
-            for command in commands {
-                let key = normalize_path_key(&command.program);
-                if seen.insert(key.clone()) {
-                    scan_paths.push((key, command.program.clone()));
+            for (command, key) in commands.iter().zip(keys) {
+                if seen.insert(key.as_str()) {
+                    scan_paths.push((key.clone(), command.program.clone()));
                 }
             }
         }
@@ -94,12 +104,10 @@ impl InstallerHeuristics {
             if app.installer_type == InstallerType::Unknown {
                 app.installer_type = match pending {
                     Pending::Resolved(installer_type) => installer_type,
-                    Pending::Inspect(commands) => {
-                        let found = commands
+                    Pending::Inspect { commands, keys } => {
+                        let found = keys
                             .iter()
-                            .filter_map(|command| {
-                                markers.get(&normalize_path_key(&command.program))
-                            })
+                            .filter_map(|key| markers.get(key))
                             .flatten()
                             .copied()
                             .collect::<Vec<_>>();

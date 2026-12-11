@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::path::{Path, PathBuf};
 
 use time::{Date, Month};
@@ -11,8 +12,13 @@ use time::{Date, Month};
 /// the trailing dots or spaces that Win32 strips from each component are all
 /// normalized away without touching the filesystem.
 pub fn normalize_path_key(path: &Path) -> String {
-    let raw = path.to_string_lossy().replace('/', "\\");
-    let mut key = resolve_lexical_path(&strip_win32_namespace(&raw)).to_lowercase();
+    let raw = path.to_string_lossy();
+    let raw: Cow<'_, str> = if raw.contains('/') {
+        Cow::Owned(raw.replace('/', "\\"))
+    } else {
+        raw
+    };
+    let mut key = resolve_key(&strip_win32_namespace_borrowed(&raw));
     while key.ends_with('\\') && key.len() > 3 {
         key.pop();
     }
@@ -25,95 +31,121 @@ pub fn normalize_path_key(path: &Path) -> String {
 /// `\\server\share`. Device paths such as `\\?\Volume{...}` have no normal-path
 /// equivalent and are left intact so callers can recognize and reject them.
 pub(crate) fn strip_win32_namespace(path: &str) -> String {
+    strip_win32_namespace_borrowed(path).into_owned()
+}
+
+/// Borrowing form of [`strip_win32_namespace`]: the common case allocates nothing.
+fn strip_win32_namespace_borrowed(path: &str) -> Cow<'_, str> {
     if let Some(rest) = path.strip_prefix(r"\\?\UNC\") {
-        return format!(r"\\{rest}");
+        return Cow::Owned(format!(r"\\{rest}"));
     }
     for prefix in [r"\\?\", r"\\.\"] {
         if let Some(rest) = path.strip_prefix(prefix) {
             let bytes = rest.as_bytes();
             if bytes.len() >= 2 && bytes[1] == b':' && bytes[0].is_ascii_alphabetic() {
-                return rest.to_string();
+                return Cow::Borrowed(rest);
             }
-            return path.to_string();
+            return Cow::Borrowed(path);
         }
     }
-    path.to_string()
+    Cow::Borrowed(path)
 }
 
 /// Collapse `.`/`..` and redundant separators, keeping the root prefix intact.
-fn resolve_lexical_path(path: &str) -> String {
-    let (prefix, rest) = if let Some(rest) = path.strip_prefix(r"\\") {
-        let mut parts = rest.splitn(3, '\\');
+///
+/// The key is written straight into one buffer, so a call costs a single
+/// allocation instead of a prefix copy, a component list, and a full-string
+/// `to_lowercase` copy.
+fn resolve_key(path: &str) -> String {
+    let mut out = String::with_capacity(path.len());
+    let rest: &str = if let Some(after) = path.strip_prefix(r"\\") {
+        let mut parts = after.splitn(3, '\\');
         let server = parts.next().unwrap_or_default();
         let share = parts.next().unwrap_or_default();
-        let remainder = parts.next().unwrap_or_default();
-        let prefix = if share.is_empty() {
-            format!(r"\\{server}")
-        } else {
-            format!(r"\\{server}\{share}")
-        };
-        (prefix, remainder.to_string())
+        out.push_str(r"\\");
+        out.push_str(server);
+        if !share.is_empty() {
+            out.push('\\');
+            out.push_str(share);
+        }
+        parts.next().unwrap_or_default()
     } else if path.len() >= 2
         && path.as_bytes()[1] == b':'
         && path.as_bytes()[0].is_ascii_alphabetic()
     {
-        (
-            path[..2].to_string(),
-            path[2..].trim_start_matches('\\').to_string(),
-        )
-    } else if let Some(rest) = path.strip_prefix('\\') {
-        ("\\".to_string(), rest.to_string())
+        out.push_str(&path[..2]);
+        out.push('\\');
+        path[2..].trim_start_matches('\\')
+    } else if let Some(after) = path.strip_prefix('\\') {
+        out.push('\\');
+        after
     } else {
-        (String::new(), path.to_string())
+        path
     };
 
-    let mut components: Vec<&str> = Vec::new();
+    let base = out.len();
     for component in rest.split('\\') {
         if component.is_empty() || component == "." {
             continue;
         }
         if component == ".." {
-            components.pop();
+            // Pop the trailing component, never the root prefix written above.
+            let pop_to = out[base..].rfind('\\').map(|index| base + index);
+            out.truncate(pop_to.unwrap_or(base));
             continue;
         }
         let component = component.trim_end_matches([' ', '.']);
-        if !component.is_empty() {
-            components.push(component);
+        if component.is_empty() {
+            continue;
         }
+        if !out.is_empty() && !out.ends_with('\\') {
+            out.push('\\');
+        }
+        out.push_str(component);
     }
 
-    let mut resolved = String::with_capacity(path.len());
-    resolved.push_str(&prefix);
-    if prefix.ends_with(':') {
-        resolved.push('\\');
+    if out.is_ascii() {
+        out.make_ascii_lowercase();
+        out
+    } else {
+        out.to_lowercase()
     }
-    for component in components {
-        if !resolved.is_empty() && !resolved.ends_with('\\') {
-            resolved.push('\\');
-        }
-        resolved.push_str(component);
-    }
-    resolved
 }
 
 /// Case- and whitespace-insensitive name used for conservative matching.
 pub fn normalize_name_key(name: &str) -> String {
-    name.split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
-        .to_lowercase()
+    let mut out = String::with_capacity(name.len());
+    for word in name.split_whitespace() {
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        out.push_str(word);
+    }
+    if out.is_ascii() {
+        out.make_ascii_lowercase();
+        out
+    } else {
+        out.to_lowercase()
+    }
 }
 
 /// Whether two normalized paths are equal or one contains the other.
 pub fn paths_overlap(left: &str, right: &str) -> bool {
-    left == right
-        || left.starts_with(&format!("{right}\\"))
-        || right.starts_with(&format!("{left}\\"))
+    left == right || is_path_child(left, right) || is_path_child(right, left)
 }
 
 /// Whether a normalized path is equal to or below another normalized path.
 pub fn path_is_within(path: &str, parent: &str) -> bool {
-    path == parent || path.starts_with(&format!("{parent}\\"))
+    path == parent || is_path_child(path, parent)
+}
+
+/// Whether `child` sits strictly below `parent` in the component tree.
+///
+/// Allocation-free replacement for `child.starts_with(&format!("{parent}\\"))`.
+pub(crate) fn is_path_child(child: &str, parent: &str) -> bool {
+    child.len() > parent.len()
+        && child.as_bytes()[parent.len()] == b'\\'
+        && child.as_bytes().starts_with(parent.as_bytes())
 }
 
 /// FNV-1a over length-delimited parts. Stable across runs and platforms.

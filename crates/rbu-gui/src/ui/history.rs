@@ -33,6 +33,10 @@ pub struct HistoryUiState {
     /// First click on `Clear history` arms the inline confirmation.
     pub clear_armed: bool,
     pub error: Option<String>,
+    /// Filtered row indices, rebuilt only when the query or the data changes.
+    visible: Vec<usize>,
+    visible_query: String,
+    visible_generation: u64,
 }
 
 impl HistoryUiState {
@@ -47,6 +51,30 @@ impl HistoryUiState {
     pub fn close(&mut self) {
         self.open = false;
         self.clear_armed = false;
+    }
+
+    /// Row indices that match `query`.
+    ///
+    /// The modal repaints on every pointer move, so the filter must not re-run
+    /// unless the query or the history actually changed.
+    fn visible(&mut self, history: &UninstallHistory) -> &[usize] {
+        let stale =
+            self.visible_generation != history.generation() || self.visible_query != self.query;
+        if stale {
+            let query = self.query.trim().to_lowercase();
+            self.visible.clear();
+            self.visible.extend(
+                history
+                    .entries()
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, entry)| entry.matches_lower(&query))
+                    .map(|(index, _)| index),
+            );
+            self.visible_query = self.query.clone();
+            self.visible_generation = history.generation();
+        }
+        &self.visible
     }
 }
 
@@ -86,11 +114,10 @@ pub fn show(ctx: &egui::Context, state: &mut HistoryUiState, history: &mut Unins
                 }
             });
 
-            let visible: Vec<&UninstallHistoryEntry> = history
-                .entries()
-                .iter()
-                .filter(|entry| entry.matches(&state.query))
-                .collect();
+            let indices: Vec<usize> = state.visible(history).to_vec();
+            let entries = history.entries();
+            let visible: Vec<&UninstallHistoryEntry> =
+                indices.iter().map(|index| &entries[*index]).collect();
 
             ui.add_space(8.0);
             if visible.is_empty() {

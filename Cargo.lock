@@ -2936,6 +2936,7 @@ dependencies = [
 name = "rbu-gui"
 version = "0.3.3"
 dependencies = [
+ "criterion",
  "eframe",
  "egui",
  "egui_extras",

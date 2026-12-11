@@ -93,7 +93,6 @@ impl SafetyAssessment {
 /// candidate cannot become trusted merely by being cached in a report.
 pub struct SafetyEngine<'a> {
     fs: &'a dyn FileSystem,
-    remaining: &'a [AppEntry],
     protection: paths::PathProtection,
     shared: shared::RemainingIndex,
 }
@@ -102,7 +101,6 @@ impl<'a> SafetyEngine<'a> {
     pub fn new(fs: &'a dyn FileSystem, paths: &'a SystemPaths, remaining: &'a [AppEntry]) -> Self {
         Self {
             fs,
-            remaining,
             protection: paths::PathProtection::new(paths),
             shared: shared::RemainingIndex::new(remaining),
         }
@@ -119,7 +117,7 @@ impl<'a> SafetyEngine<'a> {
             let normalized = self.normalize(candidate);
             let key = crate::util::normalize_path_key(&normalized);
 
-            if let Some(reason) = self.protection.reason(&normalized, role) {
+            if let Some(reason) = self.protection.reason_with_key(&key, &normalized, role) {
                 return SafetyAssessment::blocked(reason);
             }
             if let Some(reason) = self.shared.path_conflict(&key, role) {
@@ -138,7 +136,7 @@ impl<'a> SafetyEngine<'a> {
         let _ = key;
 
         let _inspect_span = tracing::info_span!("directory_content_inspection").entered();
-        let mut assessment = score::score_path(app, &normalized, role, self.remaining);
+        let mut assessment = score::score_path_with_key(app, &normalized, &key, role);
         let cap = if self.fs.is_dir(&normalized) {
             match score::inspect_directory_tree(self.fs, &normalized, role) {
                 Ok(inspection) => {
@@ -170,7 +168,7 @@ impl<'a> SafetyEngine<'a> {
     pub(crate) fn pre_filter_unclaimed(&self, candidate: &Path) -> Option<SafetyAssessment> {
         let role = PathRole::Other;
         let key = crate::util::normalize_path_key(candidate);
-        if let Some(reason) = self.protection.reason(candidate, &role) {
+        if let Some(reason) = self.protection.reason_with_key(&key, candidate, &role) {
             return Some(SafetyAssessment::blocked(reason));
         }
         if let Some(reason) = self.shared.path_conflict(&key, &role) {
@@ -192,7 +190,8 @@ impl<'a> SafetyEngine<'a> {
         inspection: &score::TreeInspection,
     ) -> SafetyAssessment {
         let app = AppEntry::new("", "", AppSource::Orphaned);
-        let mut assessment = score::score_path(&app, normalized, &PathRole::Other, self.remaining);
+        let key = crate::util::normalize_path_key(normalized);
+        let mut assessment = score::score_path_with_key(&app, normalized, &key, &PathRole::Other);
         if let Some((level, reason)) = inspection.content_cap() {
             assessment.cap(level, reason);
         }

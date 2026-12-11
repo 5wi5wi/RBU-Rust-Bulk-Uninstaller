@@ -23,4 +23,9 @@ ureq.workspace = true
 winresource.workspace = true
 
 [dev-dependencies]
+criterion = { version = "0.8", features = ["html_reports"] }
 tempfile.workspace = true
+
+[[bench]]
+name = "gui_frames"
+harness = false

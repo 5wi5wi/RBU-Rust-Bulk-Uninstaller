@@ -372,7 +372,12 @@ pub fn tokens_for(dark: bool) -> &'static Tokens {
 }
 
 pub fn semibold_family() -> FontFamily {
-    FontFamily::Name(Arc::from("semibold"))
+    // Called for every visible row and pill, so the name must not be rebuilt:
+    // `Arc::from("semibold")` allocates a fresh string on each call.
+    static SEMIBOLD: std::sync::OnceLock<FontFamily> = std::sync::OnceLock::new();
+    SEMIBOLD
+        .get_or_init(|| FontFamily::Name(Arc::from("semibold")))
+        .clone()
 }
 
 pub fn semibold(text: impl Into<String>, size: f32) -> RichText {

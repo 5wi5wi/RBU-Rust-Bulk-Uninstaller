@@ -48,6 +48,10 @@ pub struct AppListModel {
     pub show_hidden: bool,
     /// Bumped whenever the visible/ordered set changes, so derived views can cache.
     pub revision: u64,
+    /// Hidden apps that are still installed; drives the tab label and count.
+    hidden_installed: usize,
+    /// Visible apps that report a size, so the footprint panel needs no scan.
+    sized_visible: usize,
     haystacks: Vec<String>,
 }
 
@@ -90,6 +94,15 @@ impl AppListModel {
         self.hidden.contains(id)
     }
 
+    /// Selected apps that are currently visible.
+    ///
+    /// [`Self::recompute`] prunes `selected` to the visible set, so the answer is
+    /// a length. The table header used to derive it by scanning every filtered
+    /// index in the paint path.
+    pub fn selected_visible(&self) -> usize {
+        self.selected.len()
+    }
+
     /// Hides installed apps and drops them from the selection so a bulk uninstall
     /// can never reach an app the user just removed from the list.
     pub fn hide_apps(&mut self, ids: &[String]) {
@@ -109,11 +122,17 @@ impl AppListModel {
     }
 
     /// Hidden apps that are currently installed; drives the tab count.
+    ///
+    /// Cached in [`Self::recompute`]: the top bar, the Hidden tab and the empty
+    /// state all read it, and `hidden` only changes through methods that
+    /// recompute.
     pub fn hidden_count(&self) -> usize {
-        self.apps
-            .iter()
-            .filter(|app| self.hidden.contains(&app.id))
-            .count()
+        self.hidden_installed
+    }
+
+    /// Visible apps that report a size; the footprint panel's visibility test.
+    pub fn has_sized(&self) -> bool {
+        self.sized_visible > 0
     }
 
     pub fn set_search(&mut self, search: String) {
@@ -127,6 +146,11 @@ impl AppListModel {
     }
 
     pub fn recompute(&mut self) {
+        self.hidden_installed = self
+            .apps
+            .iter()
+            .filter(|app| self.hidden.contains(&app.id))
+            .count();
         let terms: Vec<String> = self
             .search
             .split_whitespace()
@@ -146,6 +170,11 @@ impl AppListModel {
                     })
             })
             .collect();
+        self.sized_visible = self
+            .filtered_indices
+            .iter()
+            .filter(|index| self.apps[**index].estimated_size_bytes.unwrap_or(0) > 0)
+            .count();
         sort_indices(
             &self.apps,
             &mut self.filtered_indices,

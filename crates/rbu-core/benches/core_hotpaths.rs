@@ -14,6 +14,7 @@ use rbu_core::paths::SystemPaths;
 use rbu_core::ports::{RealFileSystem, RegistryHive, RegistryKey, RegistryView};
 use rbu_core::providers::steam_vdf;
 use rbu_core::safety::{PathRole, RegistryRole, SafetyEngine};
+use rbu_core::util::{normalize_name_key, normalize_path_key, path_is_within};
 
 const APP_COUNT: usize = 500;
 
@@ -104,6 +105,46 @@ fn library_vdf(libraries: usize) -> String {
     }
     document.push_str("}\n");
     document
+}
+
+fn bench_key_normalization(c: &mut Criterion) {
+    let paths: Vec<PathBuf> = (0..APP_COUNT)
+        .map(|index| {
+            PathBuf::from(format!(
+                r"C:\Program Files\Vendor {}\VendorSuite{index:04}\app.exe",
+                index % 73
+            ))
+        })
+        .collect();
+    let names: Vec<String> = (0..APP_COUNT)
+        .map(|index| format!("Vendor  Suite {index:04}  Edition"))
+        .collect();
+
+    c.bench_function("normalize_path_key_500_paths", |b| {
+        b.iter(|| {
+            for path in &paths {
+                black_box(normalize_path_key(black_box(path)));
+            }
+        })
+    });
+    c.bench_function("normalize_name_key_500_names", |b| {
+        b.iter(|| {
+            for name in &names {
+                black_box(normalize_name_key(black_box(name)));
+            }
+        })
+    });
+    c.bench_function("path_is_within_500_pairs", |b| {
+        b.iter(|| {
+            for path in &paths {
+                let key = normalize_path_key(path);
+                black_box(path_is_within(
+                    black_box(&key),
+                    black_box("c:\\program files"),
+                ));
+            }
+        })
+    });
 }
 
 fn bench_dedupe(c: &mut Criterion) {
@@ -231,6 +272,7 @@ fn bench_junk_safety(c: &mut Criterion) {
 
 criterion_group!(
     hotpaths,
+    bench_key_normalization,
     bench_dedupe,
     bench_command_and_heuristics,
     bench_steam_vdf,

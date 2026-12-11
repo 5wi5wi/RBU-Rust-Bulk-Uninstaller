@@ -1620,12 +1620,7 @@ impl eframe::App for RbuApp {
         self.track_window(&ctx);
         self.top_bar(ui);
         self.bottom_bar(ui);
-        let has_sized = self.tab == Tab::Applications
-            && self
-                .model
-                .filtered_indices
-                .iter()
-                .any(|index| self.model.apps[*index].estimated_size_bytes.unwrap_or(0) > 0);
+        let has_sized = self.tab == Tab::Applications && self.model.has_sized();
         if has_sized && !self.wizard.open {
             self.footprint(ui);
         }
@@ -1701,7 +1696,11 @@ impl eframe::App for RbuApp {
         }
         self.flush_persist(closing);
 
-        if self.scanning || self.wizard.open || self.startup.loading || self.startup.busy {
+        if self.scanning
+            || (self.wizard.is_active() && self.wizard.is_busy())
+            || self.startup.loading
+            || self.startup.busy
+        {
             ctx.request_repaint_after(Duration::from_millis(100));
         }
     }

@@ -13,13 +13,16 @@ const USER_DATA_EXTENSIONS: &[&str] = &[
     "psd", "odt", "ods", "odp",
 ];
 
-pub fn score_path(
+/// Score a path against the removed app.
+///
+/// `key` is the caller's [`normalize_path_key`] of `path`; passing it in avoids
+/// re-normalizing a candidate that the safety engine already keyed.
+pub fn score_path_with_key(
     app: &AppEntry,
     path: &Path,
+    key: &str,
     role: &PathRole,
-    _remaining: &[AppEntry],
 ) -> SafetyAssessment {
-    let key = normalize_path_key(path);
     let install = app
         .install_location
         .as_deref()
@@ -39,7 +42,7 @@ pub fn score_path(
 
     let (level, reason) = match role {
         PathRole::InstallDirectory => {
-            if !install.is_empty() && key == install {
+            if !install.is_empty() && key == install.as_str() {
                 (
                     ConfidenceLevel::VeryGood,
                     "exact install location of removed app",

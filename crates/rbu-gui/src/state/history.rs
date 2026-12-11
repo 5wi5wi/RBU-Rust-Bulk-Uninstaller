@@ -65,8 +65,15 @@ pub struct UninstallHistoryEntry {
 impl UninstallHistoryEntry {
     /// Case-insensitive match over the fields the history table shows.
     pub fn matches(&self, query: &str) -> bool {
-        let query = query.trim().to_lowercase();
-        if query.is_empty() {
+        self.matches_lower(&query.trim().to_lowercase())
+    }
+
+    /// Same as [`Self::matches`] for a query the caller already lowered.
+    ///
+    /// The modal filters on every painted frame, so the query must be lowered
+    /// once per frame instead of once per entry.
+    pub fn matches_lower(&self, query_lower: &str) -> bool {
+        if query_lower.is_empty() {
             return true;
         }
         let timestamp = format_timestamp(self.timestamp);
@@ -80,7 +87,7 @@ impl UninstallHistoryEntry {
         ];
         haystacks
             .iter()
-            .any(|value| value.to_lowercase().contains(&query))
+            .any(|value| value.to_lowercase().contains(query_lower))
     }
 }
 
@@ -196,6 +203,8 @@ pub struct UninstallHistory {
     path: PathBuf,
     entries: Vec<UninstallHistoryEntry>,
     warning: Option<String>,
+    /// Bumped whenever `entries` changes, so derived views can cache.
+    generation: u64,
 }
 
 impl UninstallHistory {
@@ -205,7 +214,13 @@ impl UninstallHistory {
             path,
             entries,
             warning,
+            generation: 0,
         }
+    }
+
+    /// Changes every time [`Self::entries`] can return different data.
+    pub fn generation(&self) -> u64 {
+        self.generation
     }
 
     /// Setup warning (unreadable, malformed, or newer-than-supported file).
@@ -228,11 +243,13 @@ impl UninstallHistory {
         entries.append(&mut self.entries);
         entries.truncate(HISTORY_LIMIT);
         self.entries = entries;
+        self.generation = self.generation.wrapping_add(1);
         save_history(&self.path, &self.entries)
     }
 
     pub fn clear(&mut self) -> Result<(), String> {
         self.entries.clear();
+        self.generation = self.generation.wrapping_add(1);
         save_history(&self.path, &self.entries)
     }
 

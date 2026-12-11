@@ -153,6 +153,14 @@ impl WizardState {
         self.open
     }
 
+    /// A background step whose progress only the wizard's own frames show.
+    ///
+    /// Everything else arrives as a worker event, and each event requests its
+    /// own repaint, so an open but idle wizard must not hold a frame timer.
+    pub fn is_busy(&self) -> bool {
+        self.leftover_scanning || self.cleanup_pending
+    }
+
     pub fn failed_results(&self) -> impl Iterator<Item = &QueueResult> {
         self.results.iter().filter(|result| {
             matches!(

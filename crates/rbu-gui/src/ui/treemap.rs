@@ -53,6 +53,26 @@ pub struct TreemapOutput {
     pub toggle_games: bool,
 }
 
+/// Header figures for the footprint strip, computed once per model revision.
+///
+/// `is_game` lowercases several strings per call, so recounting it for the
+/// header on every frame costs more than the tiles themselves.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TreemapSummary {
+    /// Visible apps with a positive size, before the games filter.
+    pub sized: usize,
+    /// Games excluded from the layout, or `0` while the filter is off.
+    pub hidden_games: usize,
+    /// Sum of the bytes the layout shows.
+    pub total_bytes: u64,
+}
+
+impl TreemapSummary {
+    pub fn shown(&self) -> usize {
+        self.sized - self.hidden_games
+    }
+}
+
 #[derive(Default)]
 pub struct TreemapCache {
     revision: u64,
@@ -61,11 +81,46 @@ pub struct TreemapCache {
     scale: TreemapScale,
     hide_games: bool,
     tiles: Vec<TreemapTile>,
+    summary_revision: u64,
+    summary_hide_games: bool,
+    summary_valid: bool,
+    summary: TreemapSummary,
     /// Test hook: number of squarified layouts computed.
     recomputes: u32,
 }
 
 impl TreemapCache {
+    /// Header figures for `hide_games`, cached until the visible set changes.
+    pub fn summary(&mut self, model: &AppListModel, hide_games: bool) -> TreemapSummary {
+        if self.summary_valid
+            && self.summary_revision == model.revision
+            && self.summary_hide_games == hide_games
+        {
+            return self.summary;
+        }
+        let mut summary = TreemapSummary::default();
+        for index in &model.filtered_indices {
+            let app = &model.apps[*index];
+            let Some(bytes) = app.estimated_size_bytes.filter(|bytes| *bytes > 0) else {
+                continue;
+            };
+            if hide_games && is_game(app) {
+                summary.hidden_games += 1;
+                continue;
+            }
+            summary.sized += 1;
+            summary.total_bytes = summary.total_bytes.saturating_add(bytes);
+        }
+        if hide_games {
+            summary.sized += summary.hidden_games;
+        }
+        self.summary = summary;
+        self.summary_revision = model.revision;
+        self.summary_hide_games = hide_games;
+        self.summary_valid = true;
+        summary
+    }
+
     pub fn tiles(
         &mut self,
         model: &AppListModel,
@@ -366,13 +421,8 @@ pub fn show(
     hide_games: bool,
 ) -> TreemapOutput {
     let mut output = TreemapOutput::default();
-    let all: Vec<&AppEntry> = model
-        .filtered_indices
-        .iter()
-        .map(|index| &model.apps[*index])
-        .filter(|app| app.estimated_size_bytes.unwrap_or(0) > 0)
-        .collect();
-    if all.is_empty() {
+    let summary = cache.summary(model, hide_games);
+    if summary.sized == 0 {
         return output;
     }
 
@@ -386,17 +436,9 @@ pub fn show(
     let output = card
         .show(ui, |ui| {
             let width = ui.available_width();
-            let hidden = if hide_games {
-                all.iter().filter(|app| is_game(app)).count()
-            } else {
-                0
-            };
-            let shown_count = all.len() - hidden;
-            let total: u64 = all
-                .iter()
-                .filter(|app| !(hide_games && is_game(app)))
-                .filter_map(|app| app.estimated_size_bytes)
-                .sum();
+            let hidden = summary.hidden_games;
+            let shown_count = summary.shown();
+            let total = summary.total_bytes;
             let filtered = !model.search.is_empty()
                 || model.filters.active_count() > 0
                 || (hide_games && hidden > 0);

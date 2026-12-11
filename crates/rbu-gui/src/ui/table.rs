@@ -248,11 +248,7 @@ pub fn show(
         );
 
         let total = model.filtered_indices.len();
-        let selected_visible = model
-            .filtered_indices
-            .iter()
-            .filter(|index| model.selected.contains(&model.apps[**index].id))
-            .count();
+        let selected_visible = model.selected_visible();
         let all_selected = total > 0 && selected_visible == total;
         let some_selected = selected_visible > 0 && selected_visible < total;
 
