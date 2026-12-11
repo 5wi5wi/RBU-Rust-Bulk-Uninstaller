@@ -9,7 +9,7 @@ use crate::ports::{
     FileWriter, RegistryData, RegistryError, RegistryHive, RegistryKey, RegistryReader,
     RegistryValue, RegistryValueKind, RegistryView,
 };
-use crate::util::stable_id;
+use crate::util::stable_path_id;
 
 const MAX_KEYS: usize = 20_000;
 
@@ -50,13 +50,14 @@ impl RegistryBackup {
             let mut lines = String::from("Windows Registry Editor Version 5.00\r\n\r\n");
             let mut key_count = 0;
             export_tree(reader, key, &mut lines, &mut key_count)?;
+            // Keys and view tags come from the registry, so the file name must
+            // be derived only from the path-safe stable hash.
             let name = format!(
                 "{}.reg",
-                stable_id(
+                stable_path_id(
                     "backup",
                     &[&key.path, hive_tag(key.hive), view_tag(key.view)]
                 )
-                .replace(':', "-")
             );
             files.push((backup_root.join(&name), encode_reg(&lines)));
             entries.push(BackupEntry {

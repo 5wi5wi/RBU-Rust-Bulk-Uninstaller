@@ -12,7 +12,7 @@ use crate::ports::{
     FileSystem, FileWriter, RegistryError, RegistryHive, RegistryKey, RegistryReader,
     RegistryWriter,
 };
-use crate::util::stable_id;
+use crate::util::stable_path_id;
 
 const UNINSTALL_ROOT: &str = r"Software\Microsoft\Windows\CurrentVersion\Uninstall";
 const UNINSTALL_ROOT_WOW: &str = r"Software\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall";
@@ -108,7 +108,9 @@ fn remove_one(
         }
     }
 
-    let directory = backup_root.join(stable_id("dead", &[&app.id]));
+    // `stable_id` embeds `:`, which Windows rejects in a path segment; the
+    // path-safe sibling keeps one backup directory per app id.
+    let directory = backup_root.join(stable_path_id("dead", &[&app.id]));
     let backup =
         match RegistryBackup::build(reader, backup_writer, &directory, std::slice::from_ref(key)) {
             Ok(backup) => backup,
@@ -196,8 +198,8 @@ fn command_missing(command: &str, fs: &dyn FileSystem) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ports::{RegistryValue, RegistryView};
-    use crate::test_support::{InMemoryFileSystem, MockRegistry};
+    use crate::ports::{RealFileWriter, RegistryValue, RegistryView};
+    use crate::test_support::{string_value, InMemoryFileSystem, MockRegistry};
     use std::collections::HashMap;
     use std::sync::{Arc, Mutex};
 
@@ -392,5 +394,66 @@ mod tests {
             .lock()
             .unwrap()
             .contains_key(path)));
+    }
+
+    /// Regression: the backup directory name used to come from `stable_id`,
+    /// whose `prefix:hash` form embeds a colon. Windows rejects that in a path
+    /// segment, so the whole removal failed with `os error 267` before the
+    /// registry key was touched. An Inno Setup GUID key must back up on the
+    /// real filesystem.
+    #[test]
+    fn inno_guid_key_writes_a_real_reg_backup_on_disk() {
+        const INNO_KEY: &str = "{823CC7C2-4138-46DE-9110-F6B0958B3F8F}_is1";
+        let root = RegistryKey::new(RegistryHive::Hklm, RegistryView::Native32, UNINSTALL_ROOT);
+        let key = root.child(INNO_KEY);
+        let registry = MockRegistry::new()
+            .with_key(key.clone(), vec![string_value("DisplayName", "Ghost Game")]);
+        let registry_writer = RecordingWriter::default();
+        let temp = tempfile::TempDir::new().unwrap();
+
+        let results = remove_dead_registry_entries(
+            &[app(key.clone())],
+            &InMemoryFileSystem::new(),
+            &registry,
+            &registry_writer,
+            &RealFileWriter,
+            temp.path(),
+        );
+
+        assert_eq!(results.len(), 1);
+        assert!(results[0].error.is_none(), "{:?}", results[0].error);
+        assert_eq!(*registry_writer.deleted.lock().unwrap(), vec![key]);
+
+        let backup_path = results[0].backup_path.as_ref().expect("backup path");
+        assert!(backup_path.is_file(), "{}", backup_path.display());
+        let directory = backup_path.parent().unwrap();
+        assert_eq!(
+            directory.parent().unwrap(),
+            temp.path(),
+            "backup directory must sit directly below the backup root"
+        );
+        let name = directory.file_name().unwrap().to_str().unwrap();
+        assert_eq!(name, stable_path_id("dead", &["reg:test"]));
+        assert!(!name.contains(':'), "{name}");
+
+        let bytes = std::fs::read(backup_path).unwrap();
+        assert_eq!(&bytes[..2], &[0xff, 0xfe], "UTF-16LE BOM");
+        let text = String::from_utf16(
+            &bytes[2..]
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|&[lo, hi]| u16::from_le_bytes([lo, hi]))
+                .collect::<Vec<_>>(),
+        )
+        .unwrap();
+        assert!(
+            text.contains("Windows Registry Editor Version 5.00"),
+            "{text}"
+        );
+        assert!(text.contains("HKEY_LOCAL_MACHINE"), "{text}");
+        assert!(text.contains("WOW6432Node"), "{text}");
+        assert!(text.contains(INNO_KEY), "{text}");
+        assert!(text.contains("DisplayName"), "{text}");
     }
 }

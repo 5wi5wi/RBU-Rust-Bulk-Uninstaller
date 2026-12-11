@@ -167,6 +167,27 @@ pub fn stable_id(prefix: &str, parts: &[&str]) -> String {
     format!("{prefix}:{:016x}", stable_hash(parts))
 }
 
+/// Windows forbids these characters in a single file or directory name, and
+/// treats control characters the same way.
+fn is_illegal_segment_char(ch: char) -> bool {
+    ch.is_control() || matches!(ch, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*')
+}
+
+/// [`stable_id`] formatted as one Windows-safe file or directory name.
+///
+/// The `prefix:hash` separator is illegal in a Windows path segment (it makes
+/// `CreateDirectoryW`/`CreateFileW` fail with `os error 267`), so this sibling
+/// uses `-` instead and replaces every character Windows rejects in a name.
+/// The trailing hash keeps the segment clear of the trailing dot and space
+/// rules. Identifiers that never reach disk must keep using [`stable_id`].
+pub fn stable_path_id(prefix: &str, parts: &[&str]) -> String {
+    let prefix: String = prefix
+        .chars()
+        .map(|ch| if is_illegal_segment_char(ch) { '-' } else { ch })
+        .collect();
+    format!("{prefix}-{:016x}", stable_hash(parts))
+}
+
 /// Expand `%VAR%` references, leaving unknown variables untouched.
 pub fn expand_env_vars(input: &str) -> String {
     let mut output = String::with_capacity(input.len());
@@ -352,6 +373,30 @@ mod tests {
     fn stable_ids_are_deterministic_and_separated() {
         assert_eq!(stable_id("x", &["a", "b"]), stable_id("x", &["a", "b"]));
         assert_ne!(stable_id("x", &["a", "b"]), stable_id("x", &["ab"]));
+    }
+
+    #[test]
+    fn stable_path_ids_never_carry_windows_illegal_characters() {
+        // Windows rejects these in one path segment; a directory named after the
+        // identifier would fail with os error 267.
+        const ILLEGAL: [char; 9] = ['<', '>', ':', '"', '/', '\\', '|', '?', '*'];
+
+        let id = stable_path_id("dead", &["reg:test", "a/b\\c"]);
+        assert!(!id.contains(':'), "{id}");
+        assert!(id.starts_with("dead-"), "{id}");
+        assert_eq!(id, stable_path_id("dead", &["reg:test", "a/b\\c"]));
+        assert_ne!(id, stable_path_id("dead", &["reg:other", "a/b\\c"]));
+
+        let hostile = stable_path_id("<a:b/\\\\c|d?*e", &["x"]);
+        assert!(
+            !hostile.chars().any(|ch| ILLEGAL.contains(&ch)),
+            "{hostile}"
+        );
+        assert!(!hostile.contains(char::is_control));
+        assert!(
+            !hostile.ends_with('.') && !hostile.ends_with(' '),
+            "{hostile}"
+        );
     }
 
     #[test]

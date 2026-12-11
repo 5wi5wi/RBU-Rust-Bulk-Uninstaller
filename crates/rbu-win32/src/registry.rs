@@ -208,15 +208,34 @@ impl Win32RegistryWriter {
     }
 }
 
+/// Access rights needed on the key whose tree `RegDeleteTreeW` removes.
+///
+/// `RegDeleteTreeW` deletes the target's values before its subkeys, and
+/// deleting a value requires `KEY_SET_VALUE` on the key that owns it. Without
+/// that right a populated key fails with `ERROR_ACCESS_DENIED` (5).
+fn delete_tree_access() -> REG_SAM_FLAGS {
+    REG_SAM_FLAGS(DELETE.0) | KEY_ENUMERATE_SUB_KEYS | KEY_QUERY_VALUE | KEY_SET_VALUE
+}
+
+/// Access rights needed on the parent handle passed to `RegDeleteKeyExW`.
+///
+/// The API opens the named child itself with `DELETE`; the parent handle is
+/// only there to address it, so it needs no delete right of its own. Asking
+/// for `DELETE` on the parent needlessly fails when the caller may delete the
+/// child but not the container.
+fn delete_key_parent_access() -> REG_SAM_FLAGS {
+    KEY_QUERY_VALUE
+}
+
 impl RegistryWriter for Win32RegistryWriter {
     fn delete_tree(&self, key: &RegistryKey) -> Result<(), RegistryError> {
         let (parent_path, leaf) = split_key_path(&key.path)
             .ok_or_else(|| RegistryError::new(-1, "refusing to delete a registry hive root"))?;
-        let delete_access = REG_SAM_FLAGS(DELETE.0) | KEY_ENUMERATE_SUB_KEYS | KEY_QUERY_VALUE;
-        let target = open_key_with_access(key, delete_access)?;
-        // SAFETY: `target` is an open key handle with DELETE access. A null
-        // subkey pointer means the opened key itself; its tree is deleted while
-        // the handle remains valid.
+        let target = open_key_with_access(key, delete_tree_access())?;
+        // SAFETY: `target` is an open key handle carrying DELETE, KEY_SET_VALUE,
+        // KEY_ENUMERATE_SUB_KEYS and KEY_QUERY_VALUE. A null subkey pointer means
+        // the opened key itself; its values and subkeys are deleted while the
+        // handle remains valid.
         let result = unsafe { RegDeleteTreeW(target.0, PCWSTR::null()) };
         if result != ERROR_SUCCESS {
             return Err(registry_error(result));
@@ -224,11 +243,13 @@ impl RegistryWriter for Win32RegistryWriter {
         drop(target);
 
         let parent = RegistryKey::new(key.hive, key.view, parent_path);
-        let parent = open_key_with_access(&parent, REG_SAM_FLAGS(DELETE.0))?;
+        let parent = open_key_with_access(&parent, delete_key_parent_access())?;
         let leaf = to_wide(leaf);
-        // SAFETY: `parent` is an open key with DELETE access, `leaf` is a
+        // SAFETY: `parent` is an open ancestor handle, `leaf` is a
         // null-terminated direct child name, and the explicit view is passed so
-        // 32/64-bit redirection matches the handle used above.
+        // 32/64-bit redirection matches the handle used above. `RegDeleteKeyExW`
+        // opens that child itself with DELETE, so the parent handle's rights do
+        // not take part in the deletion.
         let result = unsafe {
             RegDeleteKeyExW(
                 parent.0,
@@ -557,5 +578,93 @@ mod tests {
         );
         let values = reader.values(&key).expect("read CurrentVersion");
         assert!(values.iter().any(|value| value.name == "ProductName"));
+    }
+
+    #[test]
+    fn delete_tree_mask_covers_values_and_subkeys() {
+        let access = delete_tree_access().0;
+        assert_eq!(access & DELETE.0, DELETE.0, "delete_tree needs DELETE");
+        assert_eq!(
+            access & KEY_SET_VALUE.0,
+            KEY_SET_VALUE.0,
+            "RegDeleteTreeW removes values, which needs KEY_SET_VALUE"
+        );
+        assert_eq!(access & KEY_ENUMERATE_SUB_KEYS.0, KEY_ENUMERATE_SUB_KEYS.0);
+        assert_eq!(access & KEY_QUERY_VALUE.0, KEY_QUERY_VALUE.0);
+    }
+
+    #[test]
+    fn delete_key_parent_handle_does_not_request_delete() {
+        let access = delete_key_parent_access().0;
+        assert_eq!(access, KEY_QUERY_VALUE.0);
+        assert_eq!(
+            access & DELETE.0,
+            0,
+            "RegDeleteKeyExW opens the child itself; the parent must not ask for DELETE"
+        );
+    }
+
+    /// Regression: `RegDeleteTreeW` failed with `ERROR_ACCESS_DENIED` (5) on a
+    /// key holding values when the handle lacked `KEY_SET_VALUE`, so dead-key
+    /// removal aborted after a successful backup. Uses a scratch key in the
+    /// current user's hive and removes everything it creates.
+    #[test]
+    fn delete_tree_removes_a_populated_key_with_values_and_a_subkey() {
+        let writer = Win32RegistryWriter::new();
+        let reader = Win32Registry::new();
+        let unique = format!(
+            "rbu-win32-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |elapsed| elapsed.as_nanos())
+        );
+        let root = RegistryKey::new(
+            RegistryHive::Hkcu,
+            RegistryView::Native64,
+            format!(r"Software\{unique}"),
+        );
+        let key = root.child("Leaf");
+        let nested = key.child("Nested");
+
+        // The leaf and root appear as a side effect of creating their values.
+        write_raw_value(
+            RegistryHive::Hkcu,
+            RegistryView::Native64,
+            &key.path,
+            "Ghost",
+            REG_SZ,
+            &utf16_bytes("Ghost App"),
+        )
+        .expect("seed a value on the leaf key");
+        write_raw_value(
+            RegistryHive::Hkcu,
+            RegistryView::Native64,
+            &nested.path,
+            "Flag",
+            REG_DWORD,
+            &7u32.to_le_bytes(),
+        )
+        .expect("seed a value on the nested key");
+        assert!(reader.key_exists(&key).expect("probe leaf"));
+        assert!(reader.key_exists(&nested).expect("probe nested"));
+
+        let deleted = writer.delete_tree(&key);
+        // Remove the scratch root even when the delete above failed, so a
+        // regression cannot leave test keys behind.
+        let _ = writer.delete_tree(&root);
+        deleted.expect("delete_tree must remove a populated key");
+
+        assert!(!reader.key_exists(&key).expect("probe removed leaf"));
+        assert!(!reader.key_exists(&nested).expect("probe removed nested"));
+        assert!(!reader.key_exists(&root).expect("probe removed root"));
+    }
+
+    fn utf16_bytes(text: &str) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        for unit in text.encode_utf16().chain(std::iter::once(0)) {
+            bytes.extend_from_slice(&unit.to_le_bytes());
+        }
+        bytes
     }
 }
