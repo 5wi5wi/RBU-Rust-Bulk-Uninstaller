@@ -13,8 +13,8 @@ pub mod wizard_ui;
 use std::sync::mpsc::Sender;
 
 use egui::{
-    pos2, Align2, Color32, CornerRadius, FontId, Frame, Margin, Rect, Response, RichText, Sense,
-    Stroke, Ui, Vec2,
+    pos2, Align2, Color32, CornerRadius, FontId, Frame, Key, Margin, Rect, Response, RichText,
+    Sense, Stroke, StrokeKind, Ui, Vec2, WidgetInfo, WidgetType,
 };
 use rbu_core::{AppEntry, CleanupStatus, ConfidenceLevel, QueueItemStatus};
 
@@ -52,27 +52,81 @@ pub fn tone_soft(ui: &Ui, tone: Tone) -> Color32 {
     }
 }
 
+/// Opaque hairline that pairs with [`tone_soft`] for toned chips and badges.
+pub fn tone_border(ui: &Ui, tone: Tone) -> Color32 {
+    let tokens = theme::tokens(ui);
+    match tone {
+        Tone::Neutral => tokens.border_strong,
+        Tone::Accent => tokens.accent_border,
+        Tone::Success => tokens.success_border,
+        Tone::Warning => tokens.warning_border,
+        Tone::Danger => tokens.danger_border,
+    }
+}
+
 fn tint(color: Color32, alpha: u8) -> Color32 {
     Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), alpha)
 }
 
+/// Height of every painted badge or neutral pill.
+///
+/// Explicit because a `Frame` cannot keep this height inside a centered table
+/// cell: `egui` grows a frame's content rect to the whole frame rect there,
+/// which stretched the pill to the full 34px row.
+const PILL_HEIGHT: f32 = 20.0;
+/// Horizontal text padding inside a pill. With the 1px inside stroke this keeps
+/// the outer width a 7px margin plus stroke produced before.
+const PILL_PADDING_X: f32 = 8.0;
+
 pub fn badge(ui: &mut Ui, text: &str, tone: Tone, tooltip: &str) -> Response {
+    // Neutral states stay plain text: a pill would read as a status tone.
     if tone == Tone::Neutral {
         return ui
             .label(RichText::new(text).size(11.0).color(theme::faint(ui)))
             .on_hover_text(tooltip);
     }
-    let color = tone_color(ui, tone);
-    let alpha = if ui.visuals().dark_mode { 44 } else { 16 };
-    Frame::new()
-        .fill(tint(color, alpha))
-        .corner_radius(CornerRadius::same(9))
-        .inner_margin(Margin::symmetric(6, 2))
-        .show(ui, |ui| {
-            ui.label(RichText::new(text).size(11.0).color(color));
-        })
-        .response
-        .on_hover_text(tooltip)
+    painted_pill(
+        ui,
+        text,
+        tone_soft(ui, tone),
+        tone_border(ui, tone),
+        tone_color(ui, tone),
+        tooltip,
+    )
+}
+
+/// Compact painted pill with an explicit height and a width hugging the text.
+///
+/// Painted rather than framed so it stays [`PILL_HEIGHT`] tall and horizontally
+/// centered inside a 34px table row.
+fn painted_pill(
+    ui: &mut Ui,
+    text: &str,
+    fill: Color32,
+    border: Color32,
+    color: Color32,
+    tooltip: &str,
+) -> Response {
+    let galley = ui.painter().layout_no_wrap(
+        text.to_owned(),
+        FontId::new(11.0, theme::semibold_family()),
+        color,
+    );
+    let width = (galley.size().x + 2.0 * PILL_PADDING_X).ceil();
+    let (rect, response) = ui.allocate_exact_size(Vec2::new(width, PILL_HEIGHT), Sense::hover());
+    let radius = CornerRadius::same(9);
+    ui.painter().rect_filled(rect, radius, fill);
+    ui.painter()
+        .rect_stroke(rect, radius, Stroke::new(1.0, border), StrokeKind::Inside);
+    ui.painter().galley(
+        pos2(
+            rect.center().x - galley.size().x / 2.0,
+            rect.center().y - galley.size().y / 2.0,
+        ),
+        galley,
+        color,
+    );
+    response.on_hover_text(tooltip)
 }
 
 /// Table/inspector status: quiet neutral text, compact pill only for real states.
@@ -199,44 +253,304 @@ pub fn nav_tab(ui: &mut Ui, selected: bool, text: &str, tooltip: &str) -> Respon
     response.on_hover_text(tooltip)
 }
 
-pub fn chip(ui: &mut Ui, selected: bool, text: &str, tooltip: &str) -> Response {
+/// Shared painted-chip shell: 26px capsule with an optional 8px leading check.
+struct ChipVisual {
+    active: bool,
+    fill: Color32,
+    hover_fill: Color32,
+    border: Color32,
+    text: Color32,
+    check: Option<Color32>,
+}
+
+fn paint_check(ui: &Ui, center: egui::Pos2, color: Color32, width: f32) {
+    let stroke = Stroke::new(width, color);
+    ui.painter().line_segment(
+        [
+            pos2(center.x - 3.6, center.y + 0.1),
+            pos2(center.x - 1.0, center.y + 2.6),
+        ],
+        stroke,
+    );
+    ui.painter().line_segment(
+        [
+            pos2(center.x - 1.0, center.y + 2.6),
+            pos2(center.x + 3.8, center.y - 2.8),
+        ],
+        stroke,
+    );
+}
+
+fn painted_chip(ui: &mut Ui, text: &str, tooltip: &str, visual: ChipVisual) -> Response {
     let tokens = *theme::tokens(ui);
-    let color = if selected {
-        tokens.accent_text
-    } else {
-        tokens.text_muted
-    };
-    let font = if selected {
+    let font = if visual.active {
         FontId::new(12.0, theme::semibold_family())
     } else {
         FontId::proportional(12.0)
     };
+    let galley = ui
+        .painter()
+        .layout_no_wrap(text.to_owned(), font, visual.text);
+    let check_width = visual.check.map_or(0.0, |_| 8.0 + 5.0);
+    let width = (10.0 + check_width + galley.size().x + 10.0).ceil();
+    let (rect, response) = ui.allocate_exact_size(Vec2::new(width, 26.0), Sense::click());
+    let hovered = response.hovered();
+    let fill = if hovered && !visual.active {
+        visual.hover_fill
+    } else {
+        visual.fill
+    };
+    let radius = CornerRadius::same(13);
+    ui.painter().rect_filled(rect, radius, fill);
+    ui.painter().rect_stroke(
+        rect,
+        radius,
+        Stroke::new(
+            1.0,
+            if hovered {
+                tokens.control_border_hover
+            } else {
+                visual.border
+            },
+        ),
+        StrokeKind::Inside,
+    );
+    let mut text_left = rect.left() + 10.0;
+    if let Some(check_color) = visual.check {
+        paint_check(ui, pos2(text_left + 4.0, rect.center().y), check_color, 1.4);
+        text_left += 8.0 + 5.0;
+    }
+    ui.painter().galley(
+        pos2(text_left, rect.center().y - galley.size().y / 2.0),
+        galley,
+        visual.text,
+    );
+    response.widget_info(|| WidgetInfo::selected(WidgetType::Checkbox, true, visual.active, text));
+    response.on_hover_text(tooltip)
+}
+
+/// Fluent capsule chip for neutral boolean toggles (Hide system, Store apps…).
+pub fn neutral_toggle_chip(ui: &mut Ui, active: bool, text: &str, tooltip: &str) -> Response {
+    let tokens = *theme::tokens(ui);
+    painted_chip(
+        ui,
+        text,
+        tooltip,
+        ChipVisual {
+            active,
+            fill: if active {
+                tokens.chip_on_bg
+            } else {
+                Color32::TRANSPARENT
+            },
+            hover_fill: tokens.overlay_hover,
+            border: if active {
+                tokens.chip_on_border
+            } else {
+                tokens.border
+            },
+            text: if active {
+                tokens.text
+            } else {
+                tokens.text_muted
+            },
+            check: active.then_some(tokens.text_muted),
+        },
+    )
+}
+
+/// Toned capsule chip; `chip` keeps the accent tone for legacy callers.
+pub fn chip_toned(ui: &mut Ui, active: bool, tone: Tone, text: &str, tooltip: &str) -> Response {
+    let tokens = *theme::tokens(ui);
+    painted_chip(
+        ui,
+        text,
+        tooltip,
+        ChipVisual {
+            active,
+            fill: if active {
+                tone_soft(ui, tone)
+            } else {
+                Color32::TRANSPARENT
+            },
+            hover_fill: tokens.overlay_hover,
+            border: if active {
+                tone_border(ui, tone)
+            } else {
+                tokens.border
+            },
+            text: if active {
+                tone_color(ui, tone)
+            } else {
+                tokens.text_muted
+            },
+            check: None,
+        },
+    )
+}
+
+pub fn chip(ui: &mut Ui, selected: bool, text: &str, tooltip: &str) -> Response {
+    chip_toned(ui, selected, Tone::Accent, text, tooltip)
+}
+
+/// Sunken two-segment track; returns the option the user picked this frame.
+pub fn segmented_toggle<T: PartialEq + Copy>(
+    ui: &mut Ui,
+    current: T,
+    options: &[(T, &str, &str)],
+) -> Option<T> {
+    let tokens = *theme::tokens(ui);
+    let mut picked = None;
+    Frame::new()
+        .fill(tokens.sunken)
+        .stroke(Stroke::new(1.0, tokens.border))
+        .corner_radius(CornerRadius::same(6))
+        .inner_margin(Margin::same(2))
+        .show(ui, |ui| {
+            ui.spacing_mut().item_spacing.x = 2.0;
+            ui.horizontal(|ui| {
+                for (value, label, tooltip) in options {
+                    let active = *value == current;
+                    let response = ui
+                        .scope(|ui| {
+                            let widgets = &mut ui.style_mut().visuals.widgets;
+                            for state in [
+                                &mut widgets.noninteractive,
+                                &mut widgets.inactive,
+                                &mut widgets.hovered,
+                                &mut widgets.active,
+                            ] {
+                                state.weak_bg_fill = if active {
+                                    tokens.raised
+                                } else {
+                                    Color32::TRANSPARENT
+                                };
+                                state.bg_stroke = if active {
+                                    Stroke::new(1.0, tokens.border)
+                                } else {
+                                    Stroke::NONE
+                                };
+                                state.corner_radius = CornerRadius::same(4);
+                            }
+                            widgets.hovered.weak_bg_fill = if active {
+                                tokens.raised
+                            } else {
+                                tokens.overlay_hover
+                            };
+                            widgets.active.weak_bg_fill = tokens.pressed;
+                            ui.spacing_mut().button_padding = Vec2::new(10.0, 0.0);
+                            let text = if active {
+                                theme::semibold(*label, 11.5).color(tokens.text)
+                            } else {
+                                RichText::new(*label).size(11.5).color(tokens.text_muted)
+                            };
+                            ui.add(
+                                egui::Button::new(text)
+                                    .frame(true)
+                                    .corner_radius(CornerRadius::same(4))
+                                    .min_size(Vec2::new(0.0, 22.0)),
+                            )
+                        })
+                        .inner;
+                    if response.on_hover_text(*tooltip).clicked() {
+                        picked = Some(*value);
+                    }
+                }
+            });
+        });
+    picked
+}
+
+/// Small tone dot with a text label; status is never dot-only.
+pub fn status_dot_label(
+    ui: &mut Ui,
+    dot_color: Color32,
+    text: &str,
+    text_color: Color32,
+    tooltip: &str,
+) {
     ui.scope(|ui| {
-        ui.visuals_mut().selection.bg_fill = tokens.accent_tint;
-        ui.visuals_mut().selection.stroke = Stroke::NONE;
-        let widgets = &mut ui.style_mut().visuals.widgets;
-        widgets.noninteractive.weak_bg_fill = tokens.sunken;
-        widgets.inactive.weak_bg_fill = tokens.sunken;
-        widgets.hovered.weak_bg_fill = tokens.overlay_hover;
-        widgets.active.weak_bg_fill = tokens.overlay_pressed;
-        for state in [
-            &mut widgets.noninteractive,
-            &mut widgets.inactive,
-            &mut widgets.hovered,
-            &mut widgets.active,
-        ] {
-            state.bg_stroke = Stroke::NONE;
-        }
-        ui.add(
-            egui::Button::new(RichText::new(text).font(font).color(color))
-                .frame(true)
-                .corner_radius(CornerRadius::same(12))
-                .min_size(egui::vec2(0.0, 24.0))
-                .selected(selected),
-        )
+        ui.spacing_mut().item_spacing.x = 6.0;
+        let (rect, _) = ui.allocate_exact_size(Vec2::splat(6.0), Sense::hover());
+        ui.painter().circle_filled(rect.center(), 3.0, dot_color);
+        ui.label(RichText::new(text).size(11.5).color(text_color));
     })
-    .inner
-    .on_hover_text(tooltip)
+    .response
+    .on_hover_text(tooltip);
+}
+
+/// 16px Fluent checkbox with an explicit indeterminate state.
+///
+/// Painted rather than themed so the box keeps a 4px radius, a 1.25px control
+/// outline and a crisp vector checkmark in both themes.
+pub fn fluent_checkbox(
+    ui: &mut Ui,
+    checked: bool,
+    indeterminate: bool,
+    access_label: &str,
+) -> Response {
+    let tokens = *theme::tokens(ui);
+    let enabled = ui.is_enabled();
+    let (rect, mut response) = ui.allocate_exact_size(Vec2::splat(16.0), Sense::click());
+    let hovered = response.hovered();
+    let radius = CornerRadius::same(4);
+    let marked = checked || indeterminate;
+    if marked {
+        let fill = if hovered {
+            tokens.accent_hover
+        } else {
+            tokens.accent
+        };
+        ui.painter().rect_filled(rect, radius, fill);
+    } else {
+        ui.painter().rect_filled(
+            rect,
+            radius,
+            if hovered {
+                tokens.hover
+            } else {
+                tokens.surface
+            },
+        );
+        ui.painter().rect_stroke(
+            rect,
+            radius,
+            Stroke::new(
+                1.25,
+                if hovered {
+                    tokens.control_border_hover
+                } else {
+                    tokens.control_border
+                },
+            ),
+            StrokeKind::Inside,
+        );
+    }
+    if checked && !indeterminate {
+        paint_check(ui, rect.center(), Color32::WHITE, 1.6);
+    } else if indeterminate {
+        ui.painter().line_segment(
+            [
+                pos2(rect.center().x - 4.0, rect.center().y),
+                pos2(rect.center().x + 4.0, rect.center().y),
+            ],
+            Stroke::new(1.6, Color32::WHITE),
+        );
+    }
+    if response.has_focus() {
+        ui.painter().rect_stroke(
+            rect.expand(1.5),
+            CornerRadius::same(5),
+            Stroke::new(1.5, tokens.focus),
+            StrokeKind::Outside,
+        );
+    }
+    response
+        .widget_info(|| WidgetInfo::selected(WidgetType::Checkbox, enabled, marked, access_label));
+    if response.has_focus() && enabled && ui.input(|input| input.key_pressed(Key::Space)) {
+        response.mark_changed();
+    }
+    response
 }
 
 pub fn primary_button(ui: &mut Ui, text: impl Into<String>) -> Response {
@@ -276,9 +590,9 @@ pub fn primary_button(ui: &mut Ui, text: impl Into<String>) -> Response {
         ui.add(
             egui::Button::new(RichText::new(text.into()).size(13.0).color(color))
                 .frame(true)
-                .corner_radius(CornerRadius::same(4))
+                .corner_radius(CornerRadius::same(6))
                 .wrap_mode(egui::TextWrapMode::Extend)
-                .min_size(egui::vec2(0.0, 26.0)),
+                .min_size(egui::vec2(0.0, 28.0)),
         )
     })
     .inner
@@ -315,9 +629,9 @@ pub fn secondary_button(ui: &mut Ui, text: impl Into<String>) -> Response {
         ui.add(
             egui::Button::new(RichText::new(text.into()).size(13.0).color(color))
                 .frame(true)
-                .corner_radius(CornerRadius::same(4))
+                .corner_radius(CornerRadius::same(6))
                 .wrap_mode(egui::TextWrapMode::Extend)
-                .min_size(egui::vec2(0.0, 26.0)),
+                .min_size(egui::vec2(0.0, 28.0)),
         )
     })
     .inner
@@ -347,9 +661,9 @@ pub fn ghost_button(ui: &mut Ui, text: impl Into<String>) -> Response {
         ui.add(
             egui::Button::new(RichText::new(text.into()).size(13.0).color(color))
                 .frame(true)
-                .corner_radius(CornerRadius::same(4))
+                .corner_radius(CornerRadius::same(6))
                 .wrap_mode(egui::TextWrapMode::Extend)
-                .min_size(egui::vec2(0.0, 26.0)),
+                .min_size(egui::vec2(0.0, 28.0)),
         )
     })
     .inner
@@ -384,9 +698,9 @@ pub fn danger_button(ui: &mut Ui, text: impl Into<String>) -> Response {
         ui.add(
             egui::Button::new(RichText::new(text.into()).size(13.0).color(color))
                 .frame(true)
-                .corner_radius(CornerRadius::same(4))
+                .corner_radius(CornerRadius::same(6))
                 .wrap_mode(egui::TextWrapMode::Extend)
-                .min_size(egui::vec2(0.0, 26.0)),
+                .min_size(egui::vec2(0.0, 28.0)),
         )
     })
     .inner
@@ -420,9 +734,9 @@ pub fn danger_ghost_button(ui: &mut Ui, text: impl Into<String>) -> Response {
         ui.add(
             egui::Button::new(RichText::new(text.into()).size(13.0))
                 .frame(true)
-                .corner_radius(CornerRadius::same(4))
+                .corner_radius(CornerRadius::same(6))
                 .wrap_mode(egui::TextWrapMode::Extend)
-                .min_size(egui::vec2(0.0, 26.0)),
+                .min_size(egui::vec2(0.0, 28.0)),
         )
     })
     .inner
@@ -432,7 +746,7 @@ pub fn card_frame(ui: &Ui) -> Frame {
     let tokens = theme::tokens(ui);
     Frame::new()
         .fill(tokens.surface)
-        .stroke(Stroke::new(1.0, tint(tokens.border, 170)))
+        .stroke(Stroke::new(1.0, tokens.border))
         .corner_radius(CornerRadius::same(6))
         .inner_margin(Margin::same(12))
 }

@@ -1,7 +1,8 @@
 use std::sync::mpsc::Sender;
 
 use egui::{
-    pos2, Align, Color32, FontId, Layout, Rect, RichText, Sense, Ui, Vec2, WidgetInfo, WidgetType,
+    pos2, Align, Align2, Color32, CornerRadius, FontId, Layout, Rect, RichText, Sense, Stroke,
+    StrokeKind, Ui, Vec2,
 };
 use egui_extras::{Column, TableBuilder};
 use rbu_core::{AppEntry, AppSource, CertificateStatus, QuietSupport};
@@ -12,11 +13,15 @@ use crate::state::view_model::{
     AppListModel,
 };
 use crate::theme;
-use crate::ui::{app_icon, badge, certificate_tone, sort_chevron, status_cell, Tone};
+use crate::ui::{
+    app_icon, badge, fluent_checkbox, painted_pill, sort_chevron, status_dot_label, Tone,
+};
 use crate::worker::icons::{IconCache, IconRequest};
 
 pub enum RowAction {
     ToggleSelection(String),
+    SelectAllFiltered,
+    ClearSelection,
     Focus(String),
     ClearFocus,
     Sort(SortKey),
@@ -30,18 +35,33 @@ pub enum RowAction {
     RemoveDeadRegistry(String),
 }
 
-const CHECKBOX_WIDTH: f32 = 26.0;
-const ICON_WIDTH: f32 = 30.0;
-const NAME_MIN: f32 = 150.0;
-const PUBLISHER_MIN: f32 = 90.0;
-const VERSION_MIN: f32 = 96.0;
-const SIZE_MIN: f32 = 68.0;
-const INSTALL_DATE_MIN: f32 = 80.0;
-const SOURCE_MIN: f32 = 62.0;
-const CERTIFICATE_MIN: f32 = 84.0;
-const QUIET_MIN: f32 = 64.0;
+const HEADER_HEIGHT: f32 = 32.0;
+const ROW_HEIGHT: f32 = 34.0;
+/// Wide enough to center the 16px checkbox with even space between it and
+/// the card's left border.
+const CHECKBOX_WIDTH: f32 = 42.0;
+const ICON_WIDTH: f32 = 26.0;
+const NAME_MIN: f32 = 160.0;
+const PUBLISHER_MIN: f32 = 104.0;
+const PUBLISHER_MAX: f32 = 360.0;
+const VERSION_MIN: f32 = 104.0;
+const VERSION_MAX: f32 = 176.0;
+const SIZE_MIN: f32 = 84.0;
+const SIZE_INITIAL: f32 = 90.0;
+/// Right-hand gutter between the right-aligned Size and the Install date cell.
+const SIZE_GUTTER: f32 = 18.0;
+const INSTALL_DATE_MIN: f32 = 84.0;
+const INSTALL_DATE_INITIAL: f32 = 88.0;
+const SOURCE_MIN: f32 = 72.0;
+const SOURCE_MAX: f32 = 92.0;
+const CERTIFICATE_MIN: f32 = 82.0;
+const CERTIFICATE_INITIAL: f32 = 86.0;
+const QUIET_MIN: f32 = 70.0;
+const QUIET_INITIAL: f32 = 76.0;
 /// Matches `ui.spacing().item_spacing.x` from `theme::apply`.
 const COLUMN_GAP: f32 = 8.0;
+/// Width below which no weighted slack is distributed to secondary columns.
+const MIN_ALL: f32 = 890.0;
 
 /// Optional columns for one table width. Narrowing a width only ever clears
 /// flags, so the sets stay strictly nested.
@@ -125,11 +145,22 @@ fn visible_columns(table_width: f32) -> TableColumns {
     columns
 }
 
-/// Publisher grows toward its DESIGN width only once every column fits at its
-/// minimum; Name (the remainder) keeps the rest.
-fn publisher_width(table_width: f32) -> f32 {
-    let min_all = TableColumns::all().min_width();
-    (PUBLISHER_MIN + (table_width - min_all).clamp(0.0, 30.0)).min(120.0)
+/// Weighted slack for the columns that grow with the window. Name stays the
+/// remainder; these three absorb the rest in fixed proportions.
+#[derive(Clone, Copy, Debug)]
+struct ColumnWidths {
+    publisher: f32,
+    version: f32,
+    source: f32,
+}
+
+fn column_widths(table_width: f32) -> ColumnWidths {
+    let slack = (table_width - MIN_ALL).max(0.0);
+    ColumnWidths {
+        publisher: (PUBLISHER_MIN + slack * 0.34).min(PUBLISHER_MAX),
+        version: (VERSION_MIN + slack * 0.16).min(VERSION_MAX),
+        source: (SOURCE_MIN + slack * 0.04).min(SOURCE_MAX),
+    }
 }
 
 pub fn show(
@@ -141,21 +172,51 @@ pub fn show(
     can_remove: bool,
     actions: &mut Vec<RowAction>,
 ) {
-    // The table paints a divider at every column by default; row hairlines carry
-    // the rhythm, so drop the vertical grid without changing other separators.
-    ui.scope(|ui| {
-        let tokens = *theme::tokens(ui);
+    let tokens = *theme::tokens(ui);
+    let card = egui::Frame::new()
+        .fill(tokens.surface)
+        .stroke(egui::Stroke::new(1.0, tokens.border))
+        .corner_radius(egui::CornerRadius::same(8))
+        .inner_margin(egui::Margin::ZERO);
+    card.show(ui, |ui| {
+        // Flush rows: vertical item spacing would open dead hover gaps.
+        ui.spacing_mut().item_spacing = Vec2::new(COLUMN_GAP, 0.0);
         // Rows are click targets, not text: dragging must never select cell text.
         ui.style_mut().interaction.selectable_labels = false;
         ui.visuals_mut().widgets.noninteractive.bg_stroke = egui::Stroke::NONE;
         ui.visuals_mut().selection.stroke = egui::Stroke::new(1.0, tokens.text);
+
         let table_rect = ui.max_rect();
         let available = ui.available_width();
         let columns = visible_columns(available);
+        let widths = column_widths(available);
         let width_id = egui::Id::new("apps-table-width");
         let last: Option<f32> = ui.data(|data| data.get_temp(width_id));
         let resized = last.is_some_and(|last| (last - available).abs() > 1.0);
         ui.data_mut(|data| data.insert_temp(width_id, available));
+
+        // Header band: inside the card stroke, so only the top corners round.
+        let band =
+            Rect::from_min_size(table_rect.min, Vec2::new(table_rect.width(), HEADER_HEIGHT));
+        ui.painter().rect_filled(
+            band,
+            egui::CornerRadius {
+                nw: 7,
+                ne: 7,
+                sw: 0,
+                se: 0,
+            },
+            tokens.surface_subtle,
+        );
+
+        let total = model.filtered_indices.len();
+        let selected_visible = model
+            .filtered_indices
+            .iter()
+            .filter(|index| model.selected.contains(&model.apps[**index].id))
+            .count();
+        let all_selected = total > 0 && selected_visible == total;
+        let some_selected = selected_visible > 0 && selected_visible < total;
 
         let mut header_bottom = None;
         let mut builder = TableBuilder::new(ui)
@@ -170,37 +231,46 @@ pub fn show(
             .column(Column::remainder().at_least(NAME_MIN).clip(true));
         if columns.publisher {
             builder = builder.column(
-                Column::initial(publisher_width(available))
+                Column::initial(widths.publisher)
                     .at_least(PUBLISHER_MIN)
                     .clip(true),
             );
         }
-        builder = builder
-            .column(
-                Column::initial(VERSION_MIN)
+        if columns.version {
+            builder = builder.column(
+                Column::initial(widths.version)
                     .at_least(VERSION_MIN)
                     .clip(true),
-            )
-            .column(Column::initial(SIZE_MIN).at_least(SIZE_MIN).clip(true));
+            );
+        }
+        builder = builder.column(Column::initial(SIZE_INITIAL).at_least(SIZE_MIN).clip(true));
         if columns.install_date {
             builder = builder.column(
-                Column::initial(INSTALL_DATE_MIN)
+                Column::initial(INSTALL_DATE_INITIAL)
                     .at_least(INSTALL_DATE_MIN)
                     .clip(true),
             );
         }
         if columns.source {
-            builder = builder.column(Column::initial(SOURCE_MIN).at_least(SOURCE_MIN).clip(true));
+            builder = builder.column(
+                Column::initial(widths.source)
+                    .at_least(SOURCE_MIN)
+                    .clip(true),
+            );
         }
         if columns.certificate {
             builder = builder.column(
-                Column::initial(CERTIFICATE_MIN)
+                Column::initial(CERTIFICATE_INITIAL)
                     .at_least(CERTIFICATE_MIN)
                     .clip(true),
             );
         }
         if columns.quiet {
-            builder = builder.column(Column::initial(QUIET_MIN).at_least(QUIET_MIN).clip(true));
+            builder = builder.column(
+                Column::initial(QUIET_INITIAL)
+                    .at_least(QUIET_MIN)
+                    .clip(true),
+            );
         }
         let table = builder;
         if resized {
@@ -220,8 +290,27 @@ pub fn show(
         let sorted = model.sort.key;
         let ascending = model.sort.ascending;
         table
-            .header(30.0, |mut header| {
-                header.col(|_| {});
+            .header(HEADER_HEIGHT, |mut header| {
+                header.col(|ui| {
+                    pad_checkbox(ui);
+                    let response = fluent_checkbox(
+                        ui,
+                        all_selected,
+                        some_selected,
+                        if all_selected {
+                            "Clear selection"
+                        } else {
+                            "Select all shown applications"
+                        },
+                    );
+                    if response.clicked() {
+                        actions.push(if all_selected {
+                            RowAction::ClearSelection
+                        } else {
+                            RowAction::SelectAllFiltered
+                        });
+                    }
+                });
                 header.col(|_| {});
                 sortable_header(
                     &mut header,
@@ -243,15 +332,17 @@ pub fn show(
                         actions,
                     );
                 }
-                sortable_header(
-                    &mut header,
-                    "Version",
-                    SortKey::Version,
-                    sorted,
-                    ascending,
-                    false,
-                    actions,
-                );
+                if columns.version {
+                    sortable_header(
+                        &mut header,
+                        "Version",
+                        SortKey::Version,
+                        sorted,
+                        ascending,
+                        false,
+                        actions,
+                    );
+                }
                 sortable_header(
                     &mut header,
                     "Size",
@@ -261,15 +352,17 @@ pub fn show(
                     true,
                     actions,
                 );
-                sortable_header(
-                    &mut header,
-                    "Install date",
-                    SortKey::InstallDate,
-                    sorted,
-                    ascending,
-                    false,
-                    actions,
-                );
+                if columns.install_date {
+                    sortable_header(
+                        &mut header,
+                        "Install date",
+                        SortKey::InstallDate,
+                        sorted,
+                        ascending,
+                        false,
+                        actions,
+                    );
+                }
                 if columns.source {
                     sortable_header(
                         &mut header,
@@ -306,7 +399,7 @@ pub fn show(
                 header_bottom = Some(header.response().rect.bottom());
             })
             .body(|body| {
-                body.rows(30.0, model.filtered_indices.len(), |mut row| {
+                body.rows(ROW_HEIGHT, model.filtered_indices.len(), |mut row| {
                     let index = model.filtered_indices[row.index()];
                     let app = &model.apps[index];
                     let app_id = app.id.clone();
@@ -332,24 +425,21 @@ pub fn show(
                                 tokens.divider,
                             );
                         }
-                        if model.selected.contains(&app_id) {
+                        let selected = model.selected.contains(&app_id);
+                        if selected {
+                            // Inset 1px so the accent rail never covers the card stroke.
                             ui.painter().rect_filled(
-                                Rect::from_min_size(rect.left_top(), Vec2::new(2.0, rect.height())),
+                                Rect::from_min_size(
+                                    pos2(table_rect.left() + 1.0, rect.top()),
+                                    Vec2::new(3.0, rect.height()),
+                                ),
                                 0.0,
                                 tokens.accent,
                             );
                         }
-                        let mut selected = model.selected.contains(&app_id);
-                        let response = ui.checkbox(&mut selected, "");
-                        response.widget_info(|| {
-                            WidgetInfo::selected(
-                                WidgetType::Checkbox,
-                                true,
-                                selected,
-                                "Select application",
-                            )
-                        });
-                        if response.changed() {
+                        pad_checkbox(ui);
+                        let response = fluent_checkbox(ui, selected, false, "Select application");
+                        if response.clicked() {
                             actions.push(RowAction::ToggleSelection(app_id.clone()));
                         }
                     });
@@ -361,37 +451,96 @@ pub fn show(
                     });
                     if columns.publisher {
                         row.col(|ui| {
-                            let publisher = app.publisher.as_deref().unwrap_or("—");
-                            ui.add(
-                                egui::Label::new(
-                                    RichText::new(publisher).size(12.0).color(theme::muted(ui)),
-                                )
-                                .truncate(),
-                            )
-                            .on_hover_text(publisher);
+                            match app
+                                .publisher
+                                .as_deref()
+                                .filter(|value| !value.trim().is_empty())
+                            {
+                                Some(publisher) => {
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(publisher)
+                                                .size(12.0)
+                                                .color(tokens.text_muted),
+                                        )
+                                        .truncate(),
+                                    )
+                                    .on_hover_text(publisher);
+                                }
+                                None => {
+                                    ui.label(
+                                        RichText::new("—").size(12.0).color(tokens.placeholder),
+                                    );
+                                }
+                            }
+                        });
+                    }
+                    if columns.version {
+                        row.col(|ui| {
+                            match app
+                                .version
+                                .as_deref()
+                                .filter(|value| !value.trim().is_empty())
+                            {
+                                Some(version) => {
+                                    ui.label(mono(ui, version, tokens.text_muted));
+                                }
+                                None => {
+                                    ui.label(
+                                        RichText::new("—").size(11.5).color(tokens.placeholder),
+                                    );
+                                }
+                            }
                         });
                     }
                     row.col(|ui| {
-                        ui.label(mono(
-                            ui,
-                            app.version.as_deref().unwrap_or("—"),
-                            theme::muted(ui),
-                        ));
-                    });
-                    row.col(|ui| {
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            ui.add_space(8.0);
-                            ui.label(mono(
-                                ui,
-                                &format_size(app.estimated_size_bytes),
+                        // Right-aligned numeric cell painted exactly, with the same
+                        // gutter as its header; an RTL label would overshoot the cell
+                        // clip.
+                        let (color, font, text, tip) = match app.estimated_size_bytes {
+                            Some(_) => (
                                 tokens.text,
-                            ))
-                            .on_hover_text("Estimated installed size");
-                        });
+                                FontId::monospace(11.5),
+                                format_size(app.estimated_size_bytes),
+                                "Estimated installed size",
+                            ),
+                            None => (
+                                tokens.placeholder,
+                                FontId::proportional(11.5),
+                                "—".to_owned(),
+                                "No size reported",
+                            ),
+                        };
+                        let galley = ui.painter().layout_no_wrap(text, font, color);
+                        let (rect, response) = ui.allocate_exact_size(
+                            Vec2::new(ui.available_width(), 16.0),
+                            Sense::hover(),
+                        );
+                        ui.painter().galley(
+                            pos2(
+                                rect.right() - SIZE_GUTTER - galley.size().x,
+                                rect.center().y - galley.size().y / 2.0,
+                            ),
+                            galley,
+                            color,
+                        );
+                        response.on_hover_text(tip);
                     });
                     if columns.install_date {
                         row.col(|ui| {
-                            ui.label(mono(ui, &format_date(app.install_date), theme::muted(ui)));
+                            if app.install_date.is_some() {
+                                ui.label(mono(
+                                    ui,
+                                    &format_date(app.install_date),
+                                    tokens.text_muted,
+                                ));
+                            } else {
+                                ui.label(
+                                    RichText::new(format_date(app.install_date))
+                                        .size(11.5)
+                                        .color(tokens.placeholder),
+                                );
+                            }
                         });
                     }
                     if columns.source {
@@ -399,7 +548,7 @@ pub fn show(
                             ui.label(
                                 RichText::new(source_label(app.source))
                                     .size(11.5)
-                                    .color(theme::muted(ui)),
+                                    .color(tokens.text_muted),
                             );
                         });
                     }
@@ -563,14 +712,14 @@ pub fn show(
             });
 
         if let Some(bottom) = header_bottom {
-            let y = (bottom - 1.0).round();
+            let y = (bottom - 0.5).round();
             ui.painter().rect_filled(
                 Rect::from_min_max(
                     pos2(table_rect.left(), y),
                     pos2(table_rect.right(), y + 1.0),
                 ),
                 0.0,
-                tokens.divider,
+                tokens.border,
             );
         }
     });
@@ -622,6 +771,11 @@ fn copy_summary(app: &AppEntry, location: Option<&str>) -> String {
     )
 }
 
+/// Centers the 16px checkbox inside its column so it never hugs the card edge.
+fn pad_checkbox(ui: &mut Ui) {
+    ui.add_space(((ui.available_width() - 16.0) * 0.5).max(0.0));
+}
+
 fn sortable_header(
     header: &mut egui_extras::TableRow<'_, '_>,
     text: &str,
@@ -649,7 +803,7 @@ fn sortable_header(
         let mut chevron = None;
         let response = if right_aligned {
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                ui.add_space(8.0);
+                ui.add_space(SIZE_GUTTER);
                 if active {
                     chevron = Some(
                         ui.allocate_exact_size(Vec2::new(8.0, 14.0), Sense::hover())
@@ -683,25 +837,48 @@ fn sortable_header(
 }
 
 fn certificate_cell(ui: &mut Ui, status: CertificateStatus) {
-    let tone = certificate_tone(status);
-    let label = match status {
-        CertificateStatus::Valid => "Signed",
-        CertificateStatus::Invalid => "Invalid",
-        CertificateStatus::Unsigned => "Unsigned",
-        CertificateStatus::Unchecked => "Unchecked",
-    };
-    status_cell(ui, label, tone, "Authenticode status of the uninstaller");
+    let tokens = *theme::tokens(ui);
+    match status {
+        CertificateStatus::Valid => status_dot_label(
+            ui,
+            tokens.success,
+            "Signed",
+            tokens.text_muted,
+            "Authenticode status of the uninstaller",
+        ),
+        CertificateStatus::Unsigned => {
+            badge(
+                ui,
+                "Unsigned",
+                Tone::Warning,
+                "The uninstaller is not code-signed",
+            );
+        }
+        CertificateStatus::Invalid => {
+            badge(
+                ui,
+                "Invalid",
+                Tone::Danger,
+                "The uninstaller signature is invalid",
+            );
+        }
+        CertificateStatus::Unchecked => {
+            ui.label(
+                RichText::new("Unchecked")
+                    .size(11.0)
+                    .color(tokens.text_faint),
+            )
+            .on_hover_text("Authenticode status has not been checked yet");
+        }
+    }
 }
 
 fn quiet_cell(ui: &mut Ui, support: QuietSupport) {
+    let tokens = *theme::tokens(ui);
     match support {
         QuietSupport::Supported => {
-            badge(
-                ui,
-                "Quiet",
-                Tone::Success,
-                "A silent uninstall command is known",
-            );
+            ui.label(RichText::new("Quiet").size(11.5).color(tokens.text_muted))
+                .on_hover_text("A silent uninstall command is known");
         }
         QuietSupport::Uncertain => {
             badge(
@@ -712,15 +889,18 @@ fn quiet_cell(ui: &mut Ui, support: QuietSupport) {
             );
         }
         QuietSupport::Unsupported => {
-            ui.label(
-                RichText::new("Interactive")
-                    .size(11.0)
-                    .color(theme::muted(ui)),
-            )
-            .on_hover_text("The uninstaller requires interaction");
+            // A category, not a status: recessed neutral pill, no tone.
+            painted_pill(
+                ui,
+                "Interactive",
+                tokens.surface_subtle,
+                tokens.border,
+                tokens.text_muted,
+                "The uninstaller requires interaction",
+            );
         }
         QuietSupport::Unknown => {
-            ui.label(RichText::new("Unknown").size(11.0).color(theme::faint(ui)))
+            ui.label(RichText::new("Unknown").size(11.0).color(tokens.text_faint))
                 .on_hover_text(quiet_label(support));
         }
     }
@@ -733,17 +913,53 @@ fn mono(_ui: &Ui, text: &str, color: Color32) -> RichText {
 }
 
 fn name_cell(ui: &mut Ui, app: &AppEntry, model: &AppListModel) {
-    let mut text = app.display_name.clone();
+    let tokens = *theme::tokens(ui);
+    let pill_width = 58.0;
+    let reserved = if app.is_orphaned {
+        pill_width + 6.0
+    } else {
+        0.0
+    };
+    let available = ui.available_width();
+    let font = FontId::new(12.5, theme::semibold_family());
+    let measured = ui
+        .painter()
+        .layout_no_wrap(app.display_name.clone(), font, tokens.text)
+        .size()
+        .x;
+    let text_width = measured.min((available - reserved).max(20.0));
+    let response = ui.add_sized(
+        [text_width, 18.0],
+        egui::Label::new(theme::semibold(&app.display_name, 12.5).color(tokens.text)).truncate(),
+    );
     if app.is_orphaned {
-        text.push_str("  [orphaned]");
+        // Compact amber pill inline after the truncated name, never a suffix.
+        let pill = Rect::from_min_size(
+            pos2(response.rect.right() + 6.0, response.rect.center().y - 8.5),
+            Vec2::new(pill_width, 17.0),
+        );
+        ui.painter()
+            .rect_filled(pill, CornerRadius::same(4), tokens.warning_soft);
+        ui.painter().rect_stroke(
+            pill,
+            CornerRadius::same(4),
+            Stroke::new(1.0, tokens.warning_border),
+            StrokeKind::Inside,
+        );
+        ui.painter().text(
+            pill.center(),
+            Align2::CENTER_CENTER,
+            "Orphaned",
+            FontId::new(10.0, theme::semibold_family()),
+            tokens.warning,
+        );
     }
-    let response = ui.add(egui::Label::new(text).truncate());
     if model.note_for(app).is_some() {
-        let rect = ui.max_rect();
+        let cell = ui.max_rect();
         ui.painter().circle_filled(
-            egui::pos2(rect.right() - 5.0, rect.center().y),
+            pos2(cell.right() - 5.0, cell.center().y),
             2.0,
-            theme::tokens(ui).accent_text,
+            tokens.accent_text,
         );
     }
     let mut tooltip = app
@@ -751,6 +967,9 @@ fn name_cell(ui: &mut Ui, app: &AppEntry, model: &AppListModel) {
         .as_ref()
         .map(|path| path.display().to_string())
         .unwrap_or_else(|| app.id.clone());
+    if app.is_orphaned {
+        tooltip.push_str("\nNo registered install location");
+    }
     if app.is_system_component {
         tooltip.push_str("\nSystem component");
     }
@@ -897,9 +1116,140 @@ mod tests {
 
     #[test]
     fn publisher_grows_only_after_minimums_fit() {
-        let all_min = TableColumns::all().min_width();
-        assert_eq!(publisher_width(all_min), PUBLISHER_MIN);
-        assert!(publisher_width(1200.0) > PUBLISHER_MIN);
-        assert!(publisher_width(4000.0) <= 120.0);
+        assert_eq!(column_widths(MIN_ALL).publisher, PUBLISHER_MIN);
+        assert!(column_widths(1200.0).publisher > PUBLISHER_MIN);
+        assert!(column_widths(4000.0).publisher <= 360.0);
+        // Weighted caps: Publisher absorbs the largest share, then Version/Source.
+        assert_eq!(column_widths(4000.0).publisher, PUBLISHER_MAX);
+        assert_eq!(column_widths(4000.0).version, VERSION_MAX);
+        assert_eq!(column_widths(4000.0).source, SOURCE_MAX);
+    }
+
+    /// Painted-geometry guard for the table spacing polish: pills stay compact
+    /// instead of inheriting the 34px row, the checkbox clears the card edge and
+    /// shares one x between header and body, and Size keeps its right gutter.
+    #[test]
+    fn polish_spacing_holds_in_painted_table() {
+        use crate::state::settings::ThemeSetting;
+        use crate::worker::icons::{IconCache, IconRequest};
+        use std::sync::mpsc;
+
+        let ctx = egui::Context::default();
+        theme::install_fonts(&ctx);
+        let mut applied_theme = None;
+        let mut applied_dark = None;
+        theme::apply(
+            &ctx,
+            ThemeSetting::Light,
+            &mut applied_theme,
+            &mut applied_dark,
+        );
+
+        let mut model = AppListModel::default();
+        let mut app = AppEntry::new("a", "Alpha", AppSource::Registry);
+        app.estimated_size_bytes = Some(132_276_000);
+        app.install_date = Some(
+            time::Date::from_calendar_date(2026, time::Month::November, 13).expect("valid date"),
+        );
+        app.certificate_status = CertificateStatus::Unsigned;
+        app.quiet_support = QuietSupport::Uncertain;
+        model.apps = vec![app];
+        model.recompute();
+        let mut icons = IconCache::default();
+        let (requests, _service) = mpsc::channel::<IconRequest>();
+        let mut actions = Vec::new();
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(960.0, 600.0),
+            )),
+            ..Default::default()
+        };
+        let output = ctx.run_ui(input, |ui| {
+            egui::Frame::new()
+                .inner_margin(egui::Margin::symmetric(12, 10))
+                .show(ui, |ui| {
+                    show(ui, &model, &mut icons, &requests, None, false, &mut actions);
+                });
+        });
+
+        let mut header_band = None;
+        let mut pills = Vec::new();
+        let mut checkboxes = Vec::new();
+        let mut size_header = None;
+        let mut size_text = None;
+        let mut size_cell = None;
+        for shape in &output.shapes {
+            match &shape.shape {
+                egui::Shape::Rect(rect) => {
+                    if rect.corner_radius.nw == 7 {
+                        header_band = Some(rect.rect);
+                    } else if rect.corner_radius.nw == 9 {
+                        pills.push(rect.rect);
+                    } else if rect.corner_radius.nw == 4 && rect.rect.width() == 16.0 {
+                        checkboxes.push(rect.rect);
+                    }
+                }
+                egui::Shape::Text(text) => {
+                    if text.galley.text() == "Size" {
+                        size_header = Some(egui::Rect::from_min_size(text.pos, text.galley.size()));
+                    } else if text.galley.text() == format_size(Some(132_276_000)) {
+                        size_text = Some(egui::Rect::from_min_size(text.pos, text.galley.size()));
+                        size_cell = Some(shape.clip_rect);
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        let header_band = header_band.expect("header band was painted");
+        // Two badges, each painted as a fill plus an inside stroke.
+        assert_eq!(pills.len(), 4, "expected the Unsigned and Maybe badges");
+        for pill in &pills {
+            assert!(
+                (pill.height() - 20.0).abs() <= 0.01,
+                "badge height {} is not compact",
+                pill.height()
+            );
+        }
+        assert_eq!(
+            checkboxes.len(),
+            4,
+            "header and row checkbox fill + stroke expected"
+        );
+        let checkbox_x = checkboxes[0].left();
+        for checkbox in &checkboxes {
+            assert!(
+                (checkbox.left() - checkbox_x).abs() <= 0.01,
+                "checkbox column drifted: {checkboxes:?}"
+            );
+        }
+        assert!(
+            checkbox_x - header_band.left() >= 10.0,
+            "checkbox hugs the card border: {checkbox_x} vs {}",
+            header_band.left()
+        );
+        let row_center = header_band.bottom() + ROW_HEIGHT / 2.0;
+        for pill in &pills {
+            assert!(
+                (pill.center().y - row_center).abs() <= 0.01,
+                "badge is not vertically centered in the row: {} vs {row_center}",
+                pill.center().y
+            );
+        }
+        let size_text = size_text.expect("size text was painted");
+        let size_cell = size_cell.expect("size cell clip was painted");
+        let gutter = size_cell.right() - size_text.right();
+        assert!(
+            (gutter - SIZE_GUTTER).abs() <= 0.6,
+            "size gutter {gutter} != {SIZE_GUTTER}"
+        );
+        let size_header = size_header.expect("Size header was painted");
+        assert!(
+            (size_header.right() - size_text.right()).abs() <= 0.6,
+            "Size header and body right edges disagree: {} vs {}",
+            size_header.right(),
+            size_text.right()
+        );
     }
 }

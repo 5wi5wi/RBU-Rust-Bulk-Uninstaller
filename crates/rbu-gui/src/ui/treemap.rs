@@ -11,11 +11,13 @@ use crate::state::settings::TreemapScale;
 use crate::state::view_model::{format_size, source_name, AppListModel};
 use crate::theme;
 
-pub const MAX_TILES: usize = 56;
-pub const STRIP_HEIGHT: f32 = 56.0;
+pub const MAX_TILES: usize = 24;
+pub const STRIP_HEIGHT: f32 = 64.0;
 const HEADER_HINT_WIDTH: f32 = 1180.0;
-const INSET: f32 = 1.25;
-const RADIUS: f32 = 3.0;
+const INSET: f32 = 1.5;
+const RADIUS: f32 = 4.0;
+const MIN_PROJECTED_AREA: f64 = 480.0;
+const MIN_PROJECTED_WIDTH: f64 = 8.0;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct OtherGroup {
@@ -146,7 +148,10 @@ fn build(
     let mut keep = 0usize;
     for (index, item) in apps.iter().enumerate() {
         let projected = weight(item.bytes, scale) / total_weight * area;
-        if index >= MAX_TILES || projected < 40.0 || projected / strip_height < 6.0 {
+        if index >= MAX_TILES
+            || projected < MIN_PROJECTED_AREA
+            || projected / strip_height < MIN_PROJECTED_WIDTH
+        {
             keep = index;
             break;
         }
@@ -372,178 +377,206 @@ pub fn show(
     }
 
     let tokens = *theme::tokens(ui);
-    let width = ui.available_width();
-    let hidden = if hide_games {
-        all.iter().filter(|app| is_game(app)).count()
-    } else {
-        0
-    };
-    let shown_count = all.len() - hidden;
-    let total: u64 = all
-        .iter()
-        .filter(|app| !(hide_games && is_game(app)))
-        .filter_map(|app| app.estimated_size_bytes)
-        .sum();
-    let filtered =
-        !model.search.is_empty() || model.filters.active_count() > 0 || (hide_games && hidden > 0);
+    // The panel sits on the canvas; the footprint content lives in one card.
+    let card = egui::Frame::new()
+        .fill(tokens.surface)
+        .stroke(Stroke::new(1.0, tokens.border))
+        .corner_radius(egui::CornerRadius::same(8))
+        .inner_margin(egui::Margin::symmetric(12, 8));
+    let output = card
+        .show(ui, |ui| {
+            let width = ui.available_width();
+            let hidden = if hide_games {
+                all.iter().filter(|app| is_game(app)).count()
+            } else {
+                0
+            };
+            let shown_count = all.len() - hidden;
+            let total: u64 = all
+                .iter()
+                .filter(|app| !(hide_games && is_game(app)))
+                .filter_map(|app| app.estimated_size_bytes)
+                .sum();
+            let filtered = !model.search.is_empty()
+                || model.filters.active_count() > 0
+                || (hide_games && hidden > 0);
 
-    ui.horizontal(|ui| {
-        if chevron(ui, expanded) {
-            output.toggled = true;
-        }
-        let title = if filtered {
-            "Filtered Footprint"
-        } else {
-            "Disk Footprint"
-        };
-        ui.label(theme::semibold(title, 12.5).color(tokens.text));
-        let mut summary = format!("· {} across {} apps", format_size(Some(total)), shown_count);
-        if hidden > 0 {
-            summary.push_str(&format!(" · {hidden} games hidden"));
-        }
-        ui.label(
-            egui::RichText::new(summary)
-                .size(11.0)
-                .color(tokens.text_muted),
-        );
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            if crate::ui::chip(
-                ui,
-                scale == TreemapScale::Balanced,
-                "Balanced",
-                "Compress tile areas so small installs stay readable; sizes stay exact",
-            )
-            .clicked()
-            {
-                output.set_scale = Some(TreemapScale::Balanced);
-            }
-            if crate::ui::chip(
-                ui,
-                scale == TreemapScale::Linear,
-                "Linear",
-                "Tile area is proportional to bytes",
-            )
-            .clicked()
-            {
-                output.set_scale = Some(TreemapScale::Linear);
-            }
-            if crate::ui::chip(
-                ui,
-                hide_games,
-                "Hide games",
-                "Exclude game installs from the footprint; the table is unchanged",
-            )
-            .clicked()
-            {
-                output.toggle_games = true;
-            }
-            if width >= HEADER_HINT_WIDTH {
+            ui.horizontal(|ui| {
+                if chevron(ui, expanded) {
+                    output.toggled = true;
+                }
+                let title = if filtered {
+                    "Filtered Footprint"
+                } else {
+                    "Disk Footprint"
+                };
+                ui.label(theme::semibold(title, 12.5).color(tokens.text));
+                let mut summary =
+                    format!("· {} across {} apps", format_size(Some(total)), shown_count);
+                if hidden > 0 {
+                    summary.push_str(&format!(" · {hidden} games hidden"));
+                }
                 ui.label(
-                    egui::RichText::new("Click to inspect · Ctrl+Click selects")
-                        .size(10.5)
-                        .color(tokens.text_faint),
+                    egui::RichText::new(summary)
+                        .size(11.0)
+                        .color(tokens.text_muted),
                 );
-            }
-        });
-    });
-    if !expanded || shown_count == 0 {
-        return output;
-    }
-
-    ui.add_space(4.0);
-    let (strip, response) = ui.allocate_exact_size(vec2(width, STRIP_HEIGHT), Sense::click());
-    let offset = strip.min.to_vec2();
-    let tiles = cache.tiles(model, strip.size(), scale, hide_games);
-    let painter = ui.painter().with_clip_rect(strip);
-
-    let pointer = ui.ctx().pointer_hover_pos();
-    let hovered = response
-        .hovered()
-        .then_some(pointer)
-        .flatten()
-        .and_then(|pointer| {
-            tiles
-                .iter()
-                .position(|tile| tile.rect.translate(offset).contains(pointer))
-        });
-    let dark = ui.visuals().dark_mode;
-
-    for (index, tile) in tiles.iter().enumerate() {
-        let rect = tile.rect.translate(offset);
-        if !rect.is_positive() {
-            continue;
-        }
-        let tint = tint(dark, tile.tone);
-        let fill = if hovered == Some(index) {
-            theme::treemap_hover(dark, tint.background)
-        } else {
-            tint.background
-        };
-        let inset = rect.shrink(INSET);
-        painter.rect_filled(inset, RADIUS, fill);
-
-        let focused = tile
-            .app_id
-            .as_deref()
-            .is_some_and(|id| model.focused.as_deref() == Some(id));
-        let selected = tile
-            .app_id
-            .as_deref()
-            .is_some_and(|id| model.selected.contains(id));
-        if focused {
-            painter.rect_stroke(
-                inset.shrink(0.75),
-                RADIUS,
-                Stroke::new(2.0, tokens.focus),
-                StrokeKind::Inside,
-            );
-        } else if selected {
-            // accent_text holds 3:1 against every tile fill in both themes.
-            painter.rect_stroke(
-                inset.shrink(0.5),
-                RADIUS,
-                Stroke::new(1.5, tokens.accent_text),
-                StrokeKind::Inside,
-            );
-        } else if hovered == Some(index) {
-            painter.rect_stroke(
-                inset.shrink(0.5),
-                RADIUS,
-                Stroke::new(1.0, tokens.border_strong),
-                StrokeKind::Inside,
-            );
-        }
-
-        let foreground = tint.foreground;
-        draw_label(ui, &painter, inset, &tile.label, tile.bytes, foreground);
-    }
-
-    if hovered.is_some() {
-        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-    }
-
-    if response.clicked() {
-        if let Some(pointer) = response.interact_pointer_pos() {
-            if let Some(tile) = tiles
-                .iter()
-                .find(|tile| tile.rect.translate(offset).contains(pointer))
-            {
-                if let Some(id) = &tile.app_id {
-                    let toggle = ui.input(|input| input.modifiers.ctrl);
-                    output.action = Some(if toggle {
-                        TreemapAction::Toggle(id.clone())
-                    } else {
-                        TreemapAction::Focus(id.clone())
-                    });
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if crate::ui::neutral_toggle_chip(
+                        ui,
+                        hide_games,
+                        "Hide games",
+                        "Exclude game installs from the footprint; the table is unchanged",
+                    )
+                    .clicked()
+                    {
+                        output.toggle_games = true;
+                    }
+                    if let Some(picked) = crate::ui::segmented_toggle(
+                ui,
+                scale,
+                &[
+                    (
+                        TreemapScale::Linear,
+                        "Linear",
+                        "Tile area is proportional to bytes",
+                    ),
+                    (
+                        TreemapScale::Balanced,
+                        "Balanced",
+                        "Compress tile areas so small installs stay readable; sizes stay exact",
+                    ),
+                ],
+            ) {
+                if picked != scale {
+                    output.set_scale = Some(picked);
                 }
             }
-        }
-    }
+                    if width >= HEADER_HINT_WIDTH {
+                        ui.label(
+                            egui::RichText::new("Click to inspect · Ctrl+Click selects")
+                                .size(10.5)
+                                .color(tokens.text_faint),
+                        );
+                    }
+                });
+            });
+            if !expanded || shown_count == 0 {
+                return output;
+            }
 
-    if let (Some(index), Some(pointer)) = (hovered, pointer) {
-        show_tooltip(ui, model, &tiles[index], total, scale, pointer);
-    }
+            ui.add_space(4.0);
+            egui::Frame::new()
+                .fill(tokens.well)
+                .stroke(Stroke::new(1.0, tokens.border))
+                .corner_radius(egui::CornerRadius::same(6))
+                .inner_margin(egui::Margin::same(2))
+                .show(ui, |ui| {
+                    let strip_width = ui.available_width();
+                    let (strip, response) =
+                        ui.allocate_exact_size(vec2(strip_width, STRIP_HEIGHT), Sense::click());
+                    let offset = strip.min.to_vec2();
+                    let tiles = cache.tiles(model, strip.size(), scale, hide_games);
+                    let painter = ui.painter().with_clip_rect(strip);
 
+                    let pointer = ui.ctx().pointer_hover_pos();
+                    let hovered =
+                        response
+                            .hovered()
+                            .then_some(pointer)
+                            .flatten()
+                            .and_then(|pointer| {
+                                tiles
+                                    .iter()
+                                    .position(|tile| tile.rect.translate(offset).contains(pointer))
+                            });
+                    let dark = ui.visuals().dark_mode;
+
+                    for (index, tile) in tiles.iter().enumerate() {
+                        let rect = tile.rect.translate(offset);
+                        if !rect.is_positive() {
+                            continue;
+                        }
+                        let tint = tint(dark, tile.tone);
+                        let fill = if hovered == Some(index) {
+                            theme::treemap_hover(dark, tint.background)
+                        } else {
+                            tint.background
+                        };
+                        let inset = rect.shrink(INSET);
+                        painter.rect_filled(inset, RADIUS, fill);
+                        painter.rect_stroke(
+                            inset,
+                            RADIUS,
+                            Stroke::new(1.0, tint.border),
+                            StrokeKind::Inside,
+                        );
+
+                        let focused = tile
+                            .app_id
+                            .as_deref()
+                            .is_some_and(|id| model.focused.as_deref() == Some(id));
+                        let selected = tile
+                            .app_id
+                            .as_deref()
+                            .is_some_and(|id| model.selected.contains(id));
+                        if focused {
+                            painter.rect_stroke(
+                                inset.shrink(0.75),
+                                RADIUS,
+                                Stroke::new(2.0, tokens.focus),
+                                StrokeKind::Inside,
+                            );
+                        } else if selected {
+                            // accent_text holds 3:1 against every tile fill in both themes.
+                            painter.rect_stroke(
+                                inset.shrink(0.5),
+                                RADIUS,
+                                Stroke::new(1.5, tokens.accent_text),
+                                StrokeKind::Inside,
+                            );
+                        } else if hovered == Some(index) {
+                            painter.rect_stroke(
+                                inset.shrink(0.5),
+                                RADIUS,
+                                Stroke::new(1.0, tokens.border_strong),
+                                StrokeKind::Inside,
+                            );
+                        }
+
+                        let foreground = tint.foreground;
+                        draw_label(ui, &painter, inset, &tile.label, tile.bytes, foreground);
+                    }
+
+                    if hovered.is_some() {
+                        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                    }
+
+                    if response.clicked() {
+                        if let Some(pointer) = response.interact_pointer_pos() {
+                            if let Some(tile) = tiles
+                                .iter()
+                                .find(|tile| tile.rect.translate(offset).contains(pointer))
+                            {
+                                if let Some(id) = &tile.app_id {
+                                    let toggle = ui.input(|input| input.modifiers.ctrl);
+                                    output.action = Some(if toggle {
+                                        TreemapAction::Toggle(id.clone())
+                                    } else {
+                                        TreemapAction::Focus(id.clone())
+                                    });
+                                }
+                            }
+                        }
+                    }
+
+                    if let (Some(index), Some(pointer)) = (hovered, pointer) {
+                        show_tooltip(ui, model, &tiles[index], total, scale, pointer);
+                    }
+                });
+            output
+        })
+        .inner;
     output
 }
 

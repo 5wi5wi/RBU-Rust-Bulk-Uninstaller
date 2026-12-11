@@ -10,18 +10,20 @@ use crate::state::startup::{
 use crate::theme::{self, PillTone};
 use crate::ui::toolbar::search_field;
 use crate::ui::{
-    badge, category_pill, chip, danger_button, danger_ghost_button, ghost_button, notice,
-    sort_chevron, Tone,
+    badge, category_pill, danger_button, danger_ghost_button, fluent_checkbox, ghost_button,
+    neutral_toggle_chip, notice, sort_chevron, Tone,
 };
 use crate::worker::GuiCommand;
 
-/// Row cell height. `egui_extras` adds `item_spacing.y`, so this paints as the
-/// same 36px pitch as the Applications table and sits in the 34-36px band.
-const ROW_HEIGHT: f32 = 30.0;
-const HEADER_HEIGHT: f32 = 30.0;
+/// Row cell height. `egui_extras` adds `item_spacing.y`, which the table scope
+/// zeroes, so this is the exact 34px pitch the Applications table uses.
+const ROW_HEIGHT: f32 = 34.0;
+const HEADER_HEIGHT: f32 = 32.0;
 const AVATAR_SIZE: f32 = 20.0;
 const COLUMN_GAP: f32 = 8.0;
 const ENABLED_WIDTH: f32 = 70.0;
+/// Left inset that keeps the row checkbox off the card's rounded corner.
+const CHECKBOX_INSET: f32 = 10.0;
 const NAME_MIN: f32 = 130.0;
 const COMMAND_MIN: f32 = 220.0;
 const SOURCE_MIN: f32 = 76.0;
@@ -283,7 +285,7 @@ fn toolbar(ui: &mut Ui, state: &mut StartupUiState) {
             state.query.clear();
         }
 
-        if chip(
+        if neutral_toggle_chip(
             ui,
             state.filters.enabled == Some(true),
             "Enabled",
@@ -293,7 +295,7 @@ fn toolbar(ui: &mut Ui, state: &mut StartupUiState) {
         {
             state.filters.enabled = (state.filters.enabled != Some(true)).then_some(true);
         }
-        if chip(
+        if neutral_toggle_chip(
             ui,
             state.filters.enabled == Some(false),
             "Disabled",
@@ -303,7 +305,7 @@ fn toolbar(ui: &mut Ui, state: &mut StartupUiState) {
         {
             state.filters.enabled = (state.filters.enabled != Some(false)).then_some(false);
         }
-        if chip(
+        if neutral_toggle_chip(
             ui,
             state.filters.scope == Some(StartupScope::User),
             "User",
@@ -314,7 +316,7 @@ fn toolbar(ui: &mut Ui, state: &mut StartupUiState) {
             state.filters.scope =
                 (state.filters.scope != Some(StartupScope::User)).then_some(StartupScope::User);
         }
-        if chip(
+        if neutral_toggle_chip(
             ui,
             state.filters.scope == Some(StartupScope::Machine),
             "Machine",
@@ -379,165 +381,184 @@ fn table(
 ) -> RowOutcome {
     let tokens = *theme::tokens(ui);
     let mut outcome = RowOutcome::default();
-    let table_rect = ui.max_rect();
     let mut header_bottom = None;
 
     // Rows are click targets, not text: dragging must never select cell text.
     ui.style_mut().interaction.selectable_labels = false;
 
-    TableBuilder::new(ui)
-        .id_salt("startup-table")
-        .striped(false)
-        .resizable(true)
-        .auto_shrink([false, false])
-        .sense(Sense::click())
-        .cell_layout(Layout::left_to_right(Align::Center))
-        .column(Column::exact(ENABLED_WIDTH))
-        .column(Column::initial(190.0).at_least(NAME_MIN).clip(true))
-        .column(Column::remainder().at_least(COMMAND_MIN).clip(true))
-        .column(Column::initial(96.0).at_least(SOURCE_MIN))
-        .column(Column::initial(92.0).at_least(SCOPE_MIN))
-        .column(Column::exact(DELETE_WIDTH))
-        .header(HEADER_HEIGHT, |mut header| {
-            for column in [
-                StartupSortColumn::Enabled,
-                StartupSortColumn::Name,
-                StartupSortColumn::Command,
-                StartupSortColumn::Source,
-                StartupSortColumn::Scope,
-            ] {
-                header.col(|ui| {
-                    if sortable_header(ui, column, sort) {
-                        outcome.sort = Some(column);
-                    }
-                });
-            }
-            header.col(|_| {});
-            header_bottom = Some(header.response().rect.bottom());
-        })
-        .body(|body| {
-            body.rows(ROW_HEIGHT, indices.len(), |mut row| {
-                let entry = &entries[indices[row.index()]];
-                let id = entry.id.clone();
-                let dim = !entry.enabled;
+    let card = egui::Frame::new()
+        .fill(tokens.surface)
+        .stroke(egui::Stroke::new(1.0, tokens.border))
+        .corner_radius(egui::CornerRadius::same(8))
+        .inner_margin(egui::Margin::ZERO);
+    card.show(ui, |ui| {
+        // Flush rows: the 34px cell height is the whole row pitch.
+        ui.spacing_mut().item_spacing.y = 0.0;
+        // Content rect, already 1px inside the card stroke: the header band and
+        // every divider stay off the rounded border.
+        let table_rect = ui.max_rect();
+        // Header band sits inside the card stroke; only its top corners round.
+        ui.painter().rect_filled(
+            Rect::from_min_size(table_rect.min, Vec2::new(table_rect.width(), HEADER_HEIGHT)),
+            egui::CornerRadius {
+                nw: 7,
+                ne: 7,
+                sw: 0,
+                se: 0,
+            },
+            tokens.surface_subtle,
+        );
 
-                row.col(|ui| {
-                    divider(ui, table_rect, &tokens);
-                    let mut enabled = entry.enabled;
-                    let response = ui.add_enabled(!busy, egui::Checkbox::new(&mut enabled, ""));
-                    response.widget_info(|| {
-                        egui::WidgetInfo::selected(
-                            egui::WidgetType::Checkbox,
-                            !busy,
-                            enabled,
-                            "Enable startup entry",
-                        )
+        TableBuilder::new(ui)
+            .id_salt("startup-table")
+            .striped(false)
+            .resizable(true)
+            .auto_shrink([false, false])
+            .sense(Sense::click())
+            .cell_layout(Layout::left_to_right(Align::Center))
+            .column(Column::exact(ENABLED_WIDTH))
+            .column(Column::initial(190.0).at_least(NAME_MIN).clip(true))
+            .column(Column::remainder().at_least(COMMAND_MIN).clip(true))
+            .column(Column::initial(96.0).at_least(SOURCE_MIN))
+            .column(Column::initial(92.0).at_least(SCOPE_MIN))
+            .column(Column::exact(DELETE_WIDTH))
+            .header(HEADER_HEIGHT, |mut header| {
+                for column in [
+                    StartupSortColumn::Enabled,
+                    StartupSortColumn::Name,
+                    StartupSortColumn::Command,
+                    StartupSortColumn::Source,
+                    StartupSortColumn::Scope,
+                ] {
+                    header.col(|ui| {
+                        if sortable_header(ui, column, sort) {
+                            outcome.sort = Some(column);
+                        }
                     });
-                    if response.changed() {
-                        outcome.toggle = Some((id.clone(), enabled));
-                    }
-                });
-                row.col(|ui| {
-                    avatar(ui, &entry.name, dim);
-                    // Disabled rows drop weight and the tinted tile rather than
-                    // the text color, which would fail 4.5:1 on row hover.
-                    let text = if dim {
-                        RichText::new(&entry.name)
-                            .size(12.5)
-                            .color(tokens.text_muted)
-                    } else {
-                        theme::semibold(&entry.name, 12.5)
-                    };
-                    ui.add(egui::Label::new(text).truncate())
-                        .on_hover_text(name_tooltip(entry));
-                });
-                row.col(|ui| {
-                    ui.add(
-                        egui::Label::new(
-                            RichText::new(&entry.command)
-                                .font(egui::FontId::monospace(11.5))
-                                .color(tokens.text_muted),
-                        )
-                        .wrap_mode(egui::TextWrapMode::Truncate),
-                    )
-                    .on_hover_text(&entry.command);
-                });
-                row.col(|ui| {
-                    category_pill(
-                        ui,
-                        source_label(entry.source),
-                        source_tone(entry.source),
-                        entry.source.label(),
-                    );
-                });
-                row.col(|ui| {
-                    category_pill(
-                        ui,
-                        scope_label(entry.scope),
-                        scope_tone(entry.scope),
-                        if entry.scope == StartupScope::Machine {
-                            "Applies to every user"
+                }
+                header.col(|_| {});
+                header_bottom = Some(header.response().rect.bottom());
+            })
+            .body(|body| {
+                body.rows(ROW_HEIGHT, indices.len(), |mut row| {
+                    let entry = &entries[indices[row.index()]];
+                    let id = entry.id.clone();
+                    let dim = !entry.enabled;
+
+                    row.col(|ui| {
+                        divider(ui, table_rect, &tokens);
+                        ui.add_space(CHECKBOX_INSET);
+                        let response = ui
+                            .add_enabled_ui(!busy, |ui| {
+                                fluent_checkbox(ui, entry.enabled, false, "Enable startup entry")
+                            })
+                            .inner;
+                        if response.clicked() {
+                            outcome.toggle = Some((id.clone(), !entry.enabled));
+                        }
+                    });
+                    row.col(|ui| {
+                        avatar(ui, &entry.name, dim);
+                        // Disabled rows drop weight and the tinted tile rather than
+                        // the text color, which would fail 4.5:1 on row hover.
+                        let text = if dim {
+                            RichText::new(&entry.name)
+                                .size(12.5)
+                                .color(tokens.text_muted)
                         } else {
-                            "Applies to this user"
-                        },
-                    );
-                });
-                row.col(|ui| {
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        delete_button(ui, entry, busy, elevated);
+                            theme::semibold(&entry.name, 12.5)
+                        };
+                        ui.add(egui::Label::new(text).truncate())
+                            .on_hover_text(name_tooltip(entry));
                     });
-                });
-
-                row.response().context_menu(|ui| {
-                    let label = if entry.enabled { "Disable" } else { "Enable" };
-                    if ui.add_enabled(!busy, egui::Button::new(label)).clicked() {
-                        outcome.toggle = Some((id.clone(), !entry.enabled));
-                        ui.close();
-                    }
-                    ui.menu_button("Copy", |ui| {
-                        copy_item(ui, "Name", "name", Some(&entry.name), actions);
-                        copy_item(ui, "Command", "command", Some(&entry.command), actions);
-                        copy_item(
+                    row.col(|ui| {
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(&entry.command)
+                                    .font(egui::FontId::monospace(11.5))
+                                    .color(tokens.text_muted),
+                            )
+                            .wrap_mode(egui::TextWrapMode::Truncate),
+                        )
+                        .on_hover_text(&entry.command);
+                    });
+                    row.col(|ui| {
+                        category_pill(
                             ui,
-                            "Location / Key",
-                            "location",
-                            Some(&entry.location),
-                            actions,
+                            source_label(entry.source),
+                            source_tone(entry.source),
+                            entry.source.label(),
                         );
                     });
-                    if ui.button("Open file location").clicked() {
-                        actions.push(StartupAction::OpenLocation {
-                            command: entry.command.clone(),
+                    row.col(|ui| {
+                        category_pill(
+                            ui,
+                            scope_label(entry.scope),
+                            scope_tone(entry.scope),
+                            if entry.scope == StartupScope::Machine {
+                                "Applies to every user"
+                            } else {
+                                "Applies to this user"
+                            },
+                        );
+                    });
+                    row.col(|ui| {
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            delete_button(ui, entry, busy, elevated);
                         });
-                        ui.close();
-                    }
-                    if ui.button("Reload list").clicked() {
-                        outcome.refresh = true;
-                        ui.close();
-                    }
-                    ui.separator();
-                    if ui
-                        .add_enabled(!busy, egui::Button::new("Delete entry…"))
-                        .clicked()
-                    {
-                        outcome.delete = Some(id.clone());
-                        ui.close();
-                    }
+                    });
+
+                    row.response().context_menu(|ui| {
+                        let label = if entry.enabled { "Disable" } else { "Enable" };
+                        if ui.add_enabled(!busy, egui::Button::new(label)).clicked() {
+                            outcome.toggle = Some((id.clone(), !entry.enabled));
+                            ui.close();
+                        }
+                        ui.menu_button("Copy", |ui| {
+                            copy_item(ui, "Name", "name", Some(&entry.name), actions);
+                            copy_item(ui, "Command", "command", Some(&entry.command), actions);
+                            copy_item(
+                                ui,
+                                "Location / Key",
+                                "location",
+                                Some(&entry.location),
+                                actions,
+                            );
+                        });
+                        if ui.button("Open file location").clicked() {
+                            actions.push(StartupAction::OpenLocation {
+                                command: entry.command.clone(),
+                            });
+                            ui.close();
+                        }
+                        if ui.button("Reload list").clicked() {
+                            outcome.refresh = true;
+                            ui.close();
+                        }
+                        ui.separator();
+                        if ui
+                            .add_enabled(!busy, egui::Button::new("Delete entry…"))
+                            .clicked()
+                        {
+                            outcome.delete = Some(id.clone());
+                            ui.close();
+                        }
+                    });
                 });
             });
-        });
 
-    if let Some(bottom) = header_bottom {
-        let y = (bottom - 1.0).round();
-        ui.painter().rect_filled(
-            Rect::from_min_max(
-                egui::pos2(table_rect.left(), y),
-                egui::pos2(table_rect.right(), y + 1.0),
-            ),
-            0.0,
-            tokens.divider,
-        );
-    }
+        if let Some(bottom) = header_bottom {
+            let y = (bottom - 0.5).round();
+            ui.painter().rect_filled(
+                Rect::from_min_max(
+                    egui::pos2(table_rect.left(), y),
+                    egui::pos2(table_rect.right(), y + 1.0),
+                ),
+                0.0,
+                tokens.border,
+            );
+        }
+    });
 
     outcome
 }

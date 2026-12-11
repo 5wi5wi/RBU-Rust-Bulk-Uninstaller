@@ -367,322 +367,206 @@ impl RbuApp {
             .ctx()
             .input(|i| i.viewport().maximized.unwrap_or(false));
         let frame = egui::Frame::new()
-            .fill(tokens.surface)
+            .fill(tokens.canvas)
             .inner_margin(egui::Margin {
-                left: 10,
+                left: 12,
                 right: 0,
                 top: 0,
                 bottom: 0,
-            })
-            .stroke(egui::Stroke::new(1.0, tokens.divider));
+            });
         egui::Panel::top("top-bar")
             .frame(frame)
             .show_separator_line(false)
             .show(root, |ui| {
-                ui.set_height(ui::chrome::BAR_HEIGHT);
+                let rect = ui.max_rect();
+                // Opaque hairline: the title bar owns its separation, not the frame stroke.
+                ui.painter().hline(
+                    rect.x_range(),
+                    rect.bottom() - 0.5,
+                    egui::Stroke::new(1.0, tokens.border),
+                );
                 let drag = ui.interact(
-                    ui.max_rect(),
+                    rect,
                     egui::Id::new("titlebar-drag"),
                     // Non-focusable click+drag: keeps the bar draggable without
                     // inserting an invisible Tab stop before the real controls.
                     egui::Sense::CLICK | egui::Sense::DRAG,
                 );
-                ui.horizontal(|ui| {
-                    let density = top_bar_density(ui.available_width());
-                    let compact = density != TopBarDensity::Full;
-                    ui.add(
-                        egui::Image::new(&self.app_icon).fit_to_exact_size(egui::vec2(22.0, 22.0)),
-                    );
-                    ui.add_space(8.0);
-                    let brand = ui.add(
-                        egui::Label::new(theme::semibold(
-                            if density == TopBarDensity::Tight {
-                                "RBU"
-                            } else {
-                                "RBU - Rust Bulk Uninstaller"
-                            },
-                            14.0,
-                        ))
-                        .selectable(false),
-                    );
-                    if density == TopBarDensity::Tight {
-                        brand.on_hover_text("RBU - Rust Bulk Uninstaller");
-                    }
-                    if density == TopBarDensity::Full {
-                        ui.add_space(6.0);
+                ui.allocate_ui_with_layout(
+                    egui::vec2(ui.available_width(), ui::chrome::BAR_HEIGHT),
+                    egui::Layout::left_to_right(egui::Align::Center),
+                    |ui| {
+                        let density = top_bar_density(ui.available_width());
+                        let compact = density != TopBarDensity::Full;
                         ui.add(
-                            egui::Label::new(
-                                egui::RichText::new(format!("v{}", update::current_version()))
-                                    .font(egui::FontId::monospace(11.5))
-                                    .color(tokens.text_faint),
-                            )
-                            .selectable(false),
+                            egui::Image::new(&self.app_icon)
+                                .fit_to_exact_size(egui::vec2(20.0, 20.0)),
                         );
-                    }
-                    ui.add_space(10.0);
-                    let (rule, _) =
-                        ui.allocate_exact_size(egui::vec2(1.0, 16.0), egui::Sense::hover());
-                    ui.painter().rect_filled(rule, 0.0, tokens.divider);
-                    ui.add_space(10.0);
+                        ui.add_space(8.0);
+                        let brand = ui
+                            .add(egui::Label::new(theme::semibold("RBU", 13.5)).selectable(false));
+                        if density == TopBarDensity::Tight {
+                            brand.on_hover_text("Rust Bulk Uninstaller");
+                        }
+                        if density != TopBarDensity::Tight {
+                            ui.add_space(6.0);
+                            ui.add(
+                                egui::Label::new(
+                                    egui::RichText::new("Rust Bulk Uninstaller")
+                                        .size(12.0)
+                                        .color(tokens.text_muted),
+                                )
+                                .selectable(false),
+                            );
+                        }
+                        if density == TopBarDensity::Full {
+                            ui.add_space(6.0);
+                            ui.add(
+                                egui::Label::new(
+                                    egui::RichText::new(format!("v{}", update::current_version()))
+                                        .font(egui::FontId::monospace(11.0))
+                                        .color(tokens.text_faint),
+                                )
+                                .selectable(false),
+                            );
+                        }
+                        ui.add_space(10.0);
+                        let (rule, _) =
+                            ui.allocate_exact_size(egui::vec2(1.0, 16.0), egui::Sense::hover());
+                        ui.painter().rect_filled(rule, 0.0, tokens.border);
+                        ui.add_space(10.0);
 
-                    let apps = ui::nav_tab(
-                        ui,
-                        self.tab == Tab::Applications,
-                        "Applications",
-                        "Manage installed applications",
-                    );
-                    if apps.clicked() && !self.wizard.open {
-                        self.change_tab(Tab::Applications);
-                    }
-                    ui.add_space(2.0);
-                    let startup = ui::nav_tab(
-                        ui,
-                        self.tab == Tab::Startup,
-                        "Startup",
-                        "Manage startup entries",
-                    );
-                    if startup.clicked() && !self.wizard.open {
-                        self.change_tab(Tab::Startup);
-                    }
-                    ui.add_space(2.0);
-                    let hidden_count = self.model.hidden_count();
-                    let hidden_label = if hidden_count > 0 {
-                        format!("Hidden · {hidden_count}")
-                    } else {
-                        "Hidden".to_owned()
-                    };
-                    let hidden = ui::nav_tab(
-                        ui,
-                        self.tab == Tab::Hidden,
-                        &hidden_label,
-                        "Apps you hid from the main list",
-                    );
-                    if hidden.clicked() && !self.wizard.open {
-                        self.change_tab(Tab::Hidden);
-                    }
-                    ui.add_space(6.0);
-                    ui::tools::menu(
-                        ui,
-                        &mut self.tools,
-                        &self.command_tx,
-                        self.wizard.open,
-                        self.apps_loaded && !self.scanning,
-                    );
-
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if let Some(action) = ui::chrome::window_controls(ui, maximized) {
-                            let command = match action {
-                                WindowAction::Minimize => egui::ViewportCommand::Minimized(true),
-                                WindowAction::ToggleMaximize => {
-                                    egui::ViewportCommand::Maximized(!maximized)
-                                }
-                                WindowAction::Close => egui::ViewportCommand::Close,
-                            };
-                            ui.ctx().send_viewport_cmd(command);
+                        let apps = ui::nav_tab(
+                            ui,
+                            self.tab == Tab::Applications,
+                            "Applications",
+                            "Manage installed applications",
+                        );
+                        if apps.clicked() && !self.wizard.open {
+                            self.change_tab(Tab::Applications);
                         }
                         ui.add_space(2.0);
+                        let startup = ui::nav_tab(
+                            ui,
+                            self.tab == Tab::Startup,
+                            "Startup",
+                            "Manage startup entries",
+                        );
+                        if startup.clicked() && !self.wizard.open {
+                            self.change_tab(Tab::Startup);
+                        }
+                        ui.add_space(2.0);
+                        let hidden_count = self.model.hidden_count();
+                        let hidden_label = if hidden_count > 0 {
+                            format!("Hidden · {hidden_count}")
+                        } else {
+                            "Hidden".to_owned()
+                        };
+                        let hidden = ui::nav_tab(
+                            ui,
+                            self.tab == Tab::Hidden,
+                            &hidden_label,
+                            "Apps you hid from the main list",
+                        );
+                        if hidden.clicked() && !self.wizard.open {
+                            self.change_tab(Tab::Hidden);
+                        }
+                        ui.add_space(6.0);
+                        ui::tools::menu(
+                            ui,
+                            &mut self.tools,
+                            &self.command_tx,
+                            self.wizard.open,
+                            self.apps_loaded && !self.scanning,
+                        );
 
-                        if let Some(update) = &self.update {
-                            ui.add_space(if compact { 6.0 } else { 8.0 });
-                            let pill = ui
-                                .scope(|ui| {
-                                    let widgets = &mut ui.style_mut().visuals.widgets;
-                                    widgets.noninteractive.weak_bg_fill = tokens.accent_soft;
-                                    widgets.inactive.weak_bg_fill = tokens.accent_soft;
-                                    widgets.hovered.weak_bg_fill = tokens.accent_tint;
-                                    widgets.active.weak_bg_fill = tokens.accent_tint;
-                                    for state in [
-                                        &mut widgets.noninteractive,
-                                        &mut widgets.inactive,
-                                        &mut widgets.hovered,
-                                        &mut widgets.active,
-                                    ] {
-                                        state.bg_stroke = egui::Stroke::NONE;
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if let Some(action) = ui::chrome::window_controls(ui, maximized) {
+                                let command = match action {
+                                    WindowAction::Minimize => {
+                                        egui::ViewportCommand::Minimized(true)
                                     }
-                                    let label = if compact {
-                                        "Update".to_owned()
-                                    } else {
-                                        format!("Update v{}", update.latest)
-                                    };
-                                    ui.add(
-                                        egui::Button::new(
-                                            theme::semibold(label, 11.5).color(tokens.accent_text),
-                                        )
-                                        .corner_radius(egui::CornerRadius::same(9))
-                                        .min_size(egui::vec2(0.0, 22.0)),
-                                    )
-                                })
-                                .inner;
-                            let tip = format!(
-                                "Update available: v{} → v{} (opens the update window)",
-                                update::current_version(),
-                                update.latest
-                            );
-                            if pill.on_hover_text(tip).clicked() {
-                                let info = update.clone();
-                                self.update_ui.begin(info);
+                                    WindowAction::ToggleMaximize => {
+                                        egui::ViewportCommand::Maximized(!maximized)
+                                    }
+                                    WindowAction::Close => egui::ViewportCommand::Close,
+                                };
+                                ui.ctx().send_viewport_cmd(command);
                             }
-                        }
+                            ui.add_space(2.0);
 
-                        let count = self.model.selected.len();
-                        let can_uninstall =
-                            !self.wizard.open && self.tab == Tab::Applications && count > 0;
-                        let label = if count > 0 {
-                            if compact {
-                                format!("Uninstall ({count})")
-                            } else {
-                                format!("Uninstall selected ({count})")
-                            }
-                        } else if compact {
-                            "Uninstall".to_owned()
-                        } else {
-                            "Uninstall selected".to_owned()
-                        };
-                        let tip = if count > 0 {
-                            format!("Review and uninstall {count} selected apps")
-                        } else {
-                            "Select apps to uninstall".to_owned()
-                        };
-                        let uninstall = ui
-                            .add_enabled_ui(can_uninstall, |ui| ui::primary_button(ui, label))
-                            .inner;
-                        if uninstall.on_hover_text(tip).clicked() {
-                            self.open_uninstall(None);
-                        }
-
-                        let can_rescan =
-                            !self.scanning && !self.wizard.open && self.tab == Tab::Applications;
-                        let rescan_label = if self.scanning {
-                            "Scanning…"
-                        } else {
-                            "Rescan"
-                        };
-                        let rescan_tip = if self.scanning {
-                            "Scanning installed applications…"
-                        } else {
-                            "Rescan installed applications (F5)"
-                        };
-                        let rescan = ui
-                            .add_enabled_ui(can_rescan, |ui| ui::ghost_button(ui, rescan_label))
-                            .inner;
-                        if rescan.on_hover_text(rescan_tip).clicked() {
-                            self.scanning = true;
-                            let _ = self.command_tx.send(GuiCommand::Rescan);
-                        }
-
-                        ui.add_space(if compact { 6.0 } else { 8.0 });
-                        let before_theme = self.theme;
-                        let theme_text = match self.theme {
-                            ThemeSetting::System => "System",
-                            ThemeSetting::Light => "Light",
-                            ThemeSetting::Dark => "Dark",
-                        };
-                        let theme_response = ui
-                            .scope(|ui| {
-                                let widgets = &mut ui.style_mut().visuals.widgets;
-                                widgets.noninteractive.weak_bg_fill = egui::Color32::TRANSPARENT;
-                                widgets.inactive.weak_bg_fill = egui::Color32::TRANSPARENT;
-                                widgets.hovered.weak_bg_fill = tokens.overlay_hover;
-                                widgets.active.weak_bg_fill = tokens.overlay_pressed;
-                                for state in [
-                                    &mut widgets.noninteractive,
-                                    &mut widgets.inactive,
-                                    &mut widgets.hovered,
-                                    &mut widgets.active,
-                                ] {
-                                    state.bg_stroke = egui::Stroke::NONE;
-                                }
-                                egui::ComboBox::from_id_salt("theme-select")
-                                    .selected_text(
-                                        egui::RichText::new(theme_text)
-                                            .size(12.0)
-                                            .color(tokens.text_muted),
-                                    )
-                                    .width(82.0)
-                                    .show_ui(ui, |ui| {
-                                        ui.selectable_value(
-                                            &mut self.theme,
-                                            ThemeSetting::System,
-                                            "System",
-                                        );
-                                        ui.selectable_value(
-                                            &mut self.theme,
-                                            ThemeSetting::Light,
-                                            "Light",
-                                        );
-                                        ui.selectable_value(
-                                            &mut self.theme,
-                                            ThemeSetting::Dark,
-                                            "Dark",
-                                        );
-                                    })
-                                    .response
-                            })
-                            .inner;
-                        theme_response.on_hover_text("Theme");
-                        if before_theme != self.theme {
-                            self.settings_dirty = true;
-                        }
-
-                        ui.add_space(if compact { 6.0 } else { 8.0 });
-                        if self.elevated {
-                            let font = egui::FontId::new(11.5, theme::semibold_family());
-                            let galley = ui.painter().layout_no_wrap(
-                                "Administrator".to_owned(),
-                                font.clone(),
-                                tokens.success,
-                            );
-                            let dot = 6.0;
-                            let width = 9.0 + dot + 6.0 + galley.size().x + 9.0;
-                            let (rect, response) = ui
-                                .allocate_exact_size(egui::vec2(width, 22.0), egui::Sense::hover());
-                            let radius = egui::CornerRadius::same(11);
-                            ui.painter().rect_filled(rect, radius, tokens.success_soft);
-                            ui.painter().rect_stroke(
-                                rect,
-                                radius,
-                                egui::Stroke::new(1.0, tokens.success),
-                                egui::StrokeKind::Inside,
-                            );
-                            let center_y = rect.center().y;
-                            ui.painter().circle_filled(
-                                egui::pos2(rect.left() + 9.0 + dot / 2.0, center_y),
-                                dot / 2.0,
-                                tokens.success,
-                            );
-                            ui.painter().text(
-                                egui::pos2(rect.left() + 9.0 + dot + 6.0, center_y),
-                                egui::Align2::LEFT_CENTER,
-                                "Administrator",
-                                font,
-                                tokens.success,
-                            );
-                            response.on_hover_text("Running with administrator rights");
-                        } else {
-                            let can_elevate = !self.wizard.open && !self.scanning;
-                            let elevate = ui
-                                .add_enabled_ui(can_elevate, |ui| {
-                                    ui::ghost_button(
-                                        ui,
-                                        if compact {
-                                            "Elevate"
+                            if let Some(update) = &self.update {
+                                ui.add_space(if compact { 6.0 } else { 8.0 });
+                                let pill = ui
+                                    .scope(|ui| {
+                                        let widgets = &mut ui.style_mut().visuals.widgets;
+                                        widgets.noninteractive.weak_bg_fill = tokens.accent_soft;
+                                        widgets.inactive.weak_bg_fill = tokens.accent_soft;
+                                        widgets.hovered.weak_bg_fill = tokens.accent_tint;
+                                        widgets.active.weak_bg_fill = tokens.accent_tint;
+                                        for state in [
+                                            &mut widgets.noninteractive,
+                                            &mut widgets.inactive,
+                                            &mut widgets.hovered,
+                                            &mut widgets.active,
+                                        ] {
+                                            state.bg_stroke =
+                                                egui::Stroke::new(1.0, tokens.accent_border);
+                                            state.corner_radius = egui::CornerRadius::same(9);
+                                        }
+                                        let label = if compact {
+                                            "Update".to_owned()
                                         } else {
-                                            "Restart as admin"
-                                        },
-                                    )
-                                })
-                                .inner;
-                            if elevate
-                                .on_hover_text(
-                                    "Restart with administrator rights for machine-wide apps",
-                                )
-                                .clicked()
-                            {
-                                self.restart_elevated();
+                                            format!("Update v{}", update.latest)
+                                        };
+                                        ui.add(
+                                            egui::Button::new(
+                                                theme::semibold(label, 11.5)
+                                                    .color(tokens.accent_text),
+                                            )
+                                            .corner_radius(egui::CornerRadius::same(9))
+                                            .min_size(egui::vec2(0.0, 22.0)),
+                                        )
+                                    })
+                                    .inner;
+                                let tip = format!(
+                                    "Update available: v{} → v{} (opens the update window)",
+                                    update::current_version(),
+                                    update.latest
+                                );
+                                if pill.on_hover_text(tip).clicked() {
+                                    let info = update.clone();
+                                    self.update_ui.begin(info);
+                                }
                             }
-                        }
-                    });
-                });
+
+                            ui.add_space(if compact { 6.0 } else { 8.0 });
+                            self.theme_menu(ui);
+                            ui.add_space(if compact { 6.0 } else { 8.0 });
+                            if self.elevated {
+                                self.administrator_pill(ui);
+                            } else {
+                                let can_elevate = !self.wizard.open && !self.scanning;
+                                let label = if compact {
+                                    "Elevate"
+                                } else {
+                                    "Restart as admin"
+                                };
+                                let elevate = ui
+                                    .add_enabled_ui(can_elevate, |ui| admin_button(ui, label))
+                                    .inner;
+                                if elevate
+                                    .on_hover_text(
+                                        "Restart with administrator rights for machine-wide apps",
+                                    )
+                                    .clicked()
+                                {
+                                    self.restart_elevated();
+                                }
+                            }
+                        });
+                    },
+                );
                 if drag.drag_started() {
                     ui.ctx().send_viewport_cmd(egui::ViewportCommand::StartDrag);
                 }
@@ -693,16 +577,138 @@ impl RbuApp {
             });
     }
 
+    /// Compact ghost theme trigger: painted glyph + name + chevron, no combo box.
+    fn theme_menu(&mut self, ui: &mut egui::Ui) {
+        let tokens = *theme::tokens(ui);
+        let name = match self.theme {
+            ThemeSetting::System => "System",
+            ThemeSetting::Light => "Light",
+            ThemeSetting::Dark => "Dark",
+        };
+        let font = egui::FontId::proportional(12.0);
+        let galley = ui
+            .painter()
+            .layout_no_wrap(name.to_owned(), font, tokens.text_muted);
+        let glyph = 14.0;
+        let width = 8.0 + glyph + 6.0 + galley.size().x + 6.0 + 6.0 + 8.0;
+        let (rect, response) =
+            ui.allocate_exact_size(egui::vec2(width, 28.0), egui::Sense::click());
+        let hovered = response.hovered();
+        if hovered || response.is_pointer_button_down_on() {
+            ui.painter().rect_filled(
+                rect,
+                egui::CornerRadius::same(6),
+                if response.is_pointer_button_down_on() {
+                    tokens.overlay_pressed
+                } else {
+                    tokens.overlay_hover
+                },
+            );
+        }
+        let center_y = rect.center().y;
+        paint_theme_glyph(
+            ui,
+            egui::pos2(rect.left() + 8.0 + glyph / 2.0, center_y),
+            self.theme,
+        );
+        ui.painter().galley(
+            egui::pos2(
+                rect.left() + 8.0 + glyph + 6.0,
+                center_y - galley.size().y / 2.0,
+            ),
+            galley,
+            tokens.text_muted,
+        );
+        let chevron_x = rect.right() - 8.0 - 3.0;
+        ui.painter().add(egui::Shape::convex_polygon(
+            vec![
+                egui::pos2(chevron_x - 3.0, center_y - 1.5),
+                egui::pos2(chevron_x + 3.0, center_y - 1.5),
+                egui::pos2(chevron_x, center_y + 1.5),
+            ],
+            tokens.text_faint,
+            egui::Stroke::NONE,
+        ));
+        if response.has_focus() {
+            ui.painter().rect_stroke(
+                rect.shrink(1.0),
+                egui::CornerRadius::same(5),
+                egui::Stroke::new(1.5, tokens.focus),
+                egui::StrokeKind::Inside,
+            );
+        }
+        response.widget_info(|| {
+            egui::WidgetInfo::labeled(egui::WidgetType::ComboBox, true, format!("Theme: {name}"))
+        });
+        let before = self.theme;
+        egui::Popup::menu(&response).show(|ui| {
+            ui.set_min_width(150.0);
+            ui.selectable_value(&mut self.theme, ThemeSetting::System, "System");
+            ui.selectable_value(&mut self.theme, ThemeSetting::Light, "Light");
+            ui.selectable_value(&mut self.theme, ThemeSetting::Dark, "Dark");
+        });
+        if before != self.theme {
+            self.settings_dirty = true;
+        }
+        response.on_hover_text("Theme");
+    }
+
+    /// Elevated state as a quiet success pill, never a full-height bar block.
+    fn administrator_pill(&self, ui: &mut egui::Ui) {
+        let tokens = *theme::tokens(ui);
+        let font = egui::FontId::new(11.5, theme::semibold_family());
+        let galley =
+            ui.painter()
+                .layout_no_wrap("Administrator".to_owned(), font.clone(), tokens.success);
+        let dot = 6.0;
+        let width = 9.0 + dot + 6.0 + galley.size().x + 9.0;
+        let (rect, response) =
+            ui.allocate_exact_size(egui::vec2(width, 22.0), egui::Sense::hover());
+        let radius = egui::CornerRadius::same(11);
+        ui.painter().rect_filled(rect, radius, tokens.success_soft);
+        ui.painter().rect_stroke(
+            rect,
+            radius,
+            egui::Stroke::new(1.0, tokens.success_border),
+            egui::StrokeKind::Inside,
+        );
+        let center_y = rect.center().y;
+        ui.painter().circle_filled(
+            egui::pos2(rect.left() + 9.0 + dot / 2.0, center_y),
+            dot / 2.0,
+            tokens.success,
+        );
+        ui.painter().text(
+            egui::pos2(rect.left() + 9.0 + dot + 6.0, center_y),
+            egui::Align2::LEFT_CENTER,
+            "Administrator",
+            font,
+            tokens.success,
+        );
+        response.on_hover_text("Running with administrator rights");
+    }
     fn bottom_bar(&mut self, root: &mut egui::Ui) {
         let tokens = *theme::tokens(root);
         let frame = egui::Frame::new()
             .fill(tokens.sunken)
-            .inner_margin(egui::Margin::symmetric(12, 4))
-            .stroke(egui::Stroke::new(1.0, tokens.divider));
+            .inner_margin(egui::Margin {
+                left: 12,
+                right: 12,
+                top: 0,
+                bottom: 4,
+            });
         egui::Panel::bottom("status-bar")
             .frame(frame)
             .show_separator_line(false)
             .show(root, |ui| {
+                let rect = ui.max_rect();
+                // The top edge carries the hairline; the 4px inset moves inside.
+                ui.painter().hline(
+                    rect.x_range(),
+                    rect.top() + 0.5,
+                    egui::Stroke::new(1.0, tokens.border),
+                );
+                ui.add_space(4.0);
                 ui.set_min_height(18.0);
                 ui.horizontal(|ui| {
                     let summary = match self.tab {
@@ -866,10 +872,27 @@ impl RbuApp {
     /// Applications and Hidden views.
     fn app_table(&mut self, ui: &mut egui::Ui) {
         let tokens = *theme::tokens(ui);
-        let filters_changed =
-            ui::toolbar::show(ui, &mut self.model, self.search_id, &mut self.focus_search);
-        if filters_changed {
+        let selected = self.model.selected_count();
+        let toolbar = ui::toolbar::show(
+            ui,
+            &mut self.model,
+            self.search_id,
+            &mut self.focus_search,
+            ui::toolbar::CommandBar {
+                scanning: self.scanning,
+                selected,
+                actions: self.tab == Tab::Applications,
+            },
+        );
+        if toolbar.filters_changed {
             self.settings_dirty = true;
+        }
+        if toolbar.rescan {
+            self.scanning = true;
+            let _ = self.command_tx.send(GuiCommand::Rescan);
+        }
+        if toolbar.uninstall {
+            self.open_uninstall(None);
         }
         ui.add_space(6.0);
         if self.tab == Tab::Applications {
@@ -1037,6 +1060,12 @@ impl RbuApp {
             match action {
                 RowAction::ToggleSelection(id) => {
                     self.model.toggle_selection(&id);
+                }
+                RowAction::SelectAllFiltered => {
+                    self.model.select_all_filtered();
+                }
+                RowAction::ClearSelection => {
+                    self.model.clear_selection();
                 }
                 RowAction::Focus(id) => {
                     self.model.focus(&id);
@@ -1302,16 +1331,17 @@ impl RbuApp {
     fn footprint(&mut self, root: &mut egui::Ui) {
         let tokens = *theme::tokens(root);
         let frame = egui::Frame::new()
-            .fill(tokens.surface)
+            .fill(tokens.canvas)
             .inner_margin(egui::Margin {
                 left: 12,
                 right: 12,
-                top: 6,
+                top: 0,
                 bottom: 8,
             });
         let mut output = ui::treemap::TreemapOutput::default();
         egui::Panel::bottom("disk-footprint")
             .frame(frame)
+            .show_separator_line(false)
             .resizable(false)
             .show(root, |ui| {
                 output = ui::treemap::show(
@@ -1358,8 +1388,13 @@ impl RbuApp {
         let dark = ctx.style_of(ctx.theme()).visuals.dark_mode;
         let tokens = theme::tokens_for(dark);
         let frame = egui::Frame::new()
-            .fill(tokens.surface)
-            .inner_margin(egui::Margin::same(12));
+            .fill(tokens.canvas)
+            .inner_margin(egui::Margin {
+                left: 0,
+                right: 12,
+                top: 8,
+                bottom: 8,
+            });
         let mut actions = Vec::new();
         egui::Panel::right("inspector-panel")
             .resizable(true)
@@ -1367,6 +1402,7 @@ impl RbuApp {
             .max_size(max)
             .default_size(default)
             .frame(frame)
+            .show_separator_line(false)
             .show(root, |ui| {
                 ui::inspector::show(
                     ui,
@@ -1484,6 +1520,106 @@ impl eframe::App for RbuApp {
     }
 }
 
+/// Ghost button with a 12px painted shield glyph before its label.
+fn admin_button(ui: &mut egui::Ui, label: &str) -> egui::Response {
+    let tokens = *theme::tokens(ui);
+    let enabled = ui.is_enabled();
+    let color = if enabled {
+        tokens.text_muted
+    } else {
+        tokens.text_faint
+    };
+    let galley =
+        ui.painter()
+            .layout_no_wrap(label.to_owned(), egui::FontId::proportional(13.0), color);
+    let shield = 12.0;
+    let width = (10.0 + shield + 6.0 + galley.size().x + 10.0).ceil();
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(width, 28.0), egui::Sense::click());
+    if enabled && (response.hovered() || response.is_pointer_button_down_on()) {
+        ui.painter().rect_filled(
+            rect,
+            egui::CornerRadius::same(6),
+            if response.is_pointer_button_down_on() {
+                tokens.overlay_pressed
+            } else {
+                tokens.overlay_hover
+            },
+        );
+    }
+    let center = egui::pos2(rect.left() + 10.0 + shield / 2.0, rect.center().y);
+    paint_shield(ui, center, color);
+    ui.painter().galley(
+        egui::pos2(
+            rect.left() + 10.0 + shield + 6.0,
+            rect.center().y - galley.size().y / 2.0,
+        ),
+        galley,
+        color,
+    );
+    if response.has_focus() {
+        ui.painter().rect_stroke(
+            rect.shrink(1.0),
+            egui::CornerRadius::same(5),
+            egui::Stroke::new(1.5, tokens.focus),
+            egui::StrokeKind::Inside,
+        );
+    }
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, enabled, label));
+    response
+}
+
+fn paint_shield(ui: &egui::Ui, center: egui::Pos2, color: egui::Color32) {
+    let width = 4.4;
+    let height = 5.4;
+    let points = vec![
+        center + egui::vec2(0.0, -height),
+        center + egui::vec2(width, -height + 1.5),
+        center + egui::vec2(width, 1.0),
+        center + egui::vec2(0.0, height),
+        center + egui::vec2(-width, 1.0),
+        center + egui::vec2(-width, -height + 1.5),
+    ];
+    ui.painter().add(egui::Shape::closed_line(
+        points,
+        egui::Stroke::new(1.1, color),
+    ));
+}
+
+/// Painted sun / moon / auto glyph for the theme trigger.
+fn paint_theme_glyph(ui: &egui::Ui, center: egui::Pos2, theme: ThemeSetting) {
+    let tokens = *theme::tokens(ui);
+    let color = tokens.text_muted;
+    let painter = ui.painter();
+    match theme {
+        ThemeSetting::Light => {
+            painter.circle_stroke(center, 2.9, egui::Stroke::new(1.2, color));
+            for ray in 0..8 {
+                let angle = ray as f32 * std::f32::consts::TAU / 8.0;
+                let direction = egui::vec2(angle.cos(), angle.sin());
+                painter.line_segment(
+                    [center + direction * 4.1, center + direction * 5.6],
+                    egui::Stroke::new(1.0, color),
+                );
+            }
+        }
+        ThemeSetting::Dark => {
+            painter.circle_filled(center + egui::vec2(-0.7, 0.0), 4.4, color);
+            // The bar is canvas-filled, so the cut-out matches the real backdrop.
+            painter.circle_filled(center + egui::vec2(1.8, -1.2), 3.9, tokens.canvas);
+        }
+        ThemeSetting::System => {
+            painter.circle_stroke(center, 4.0, egui::Stroke::new(1.1, color));
+            let mut half = Vec::with_capacity(14);
+            for step in 0..=13 {
+                let angle =
+                    -std::f32::consts::FRAC_PI_2 + std::f32::consts::PI * (step as f32 / 13.0);
+                half.push(center + egui::vec2(angle.cos() * 4.0, angle.sin() * 4.0));
+            }
+            painter.add(egui::Shape::convex_polygon(half, color, egui::Stroke::NONE));
+        }
+    }
+}
+
 /// Width at which the version label fits next to the full product name.
 const FULL_TOP_BAR_WIDTH: f32 = 1180.0;
 /// Width at which the full product name still fits without the version label.
@@ -1534,11 +1670,12 @@ fn compact_top_bar(width: f32) -> bool {
 #[cfg(test)]
 fn top_bar_budget(density: TopBarDensity) -> f32 {
     let brand = match density {
-        TopBarDensity::Tight => 44.0,
-        TopBarDensity::Full | TopBarDensity::Compact => 204.0,
+        TopBarDensity::Tight => 56.0,
+        TopBarDensity::Compact => 188.0,
+        TopBarDensity::Full => 188.0,
     };
     let version = if density == TopBarDensity::Full {
-        62.0
+        44.0
     } else {
         0.0
     };
@@ -1547,10 +1684,11 @@ fn top_bar_budget(density: TopBarDensity) -> f32 {
     } else {
         72.0
     };
-    let chrome = 22.0 + 8.0 + 10.0 + 1.0 + 10.0 + 10.0 + 2.0 + 6.0;
-    let tabs = 74.0 + 56.0 + 62.0;
+    let chrome = 10.0 + 1.0 + 10.0;
+    let tabs = 74.0 + 56.0 + 74.0;
     let tools = 58.0;
-    let right_group = 138.0 + 8.0 + 60.0 + 8.0 + 90.0 + 8.0 + 62.0 + 8.0 + 88.0;
+    // Window controls, theme trigger, admin control, plus their gaps.
+    let right_group = 138.0 + 8.0 + 100.0 + 8.0 + 140.0 + 8.0;
     brand + version + chrome + tabs + tools + right_group + update_pill
 }
 

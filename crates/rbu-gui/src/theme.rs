@@ -13,97 +13,137 @@ use crate::state::settings::ThemeSetting;
 pub struct Tokens {
     pub canvas: Color32,
     pub surface: Color32,
+    pub surface_subtle: Color32,
     pub raised: Color32,
     pub sunken: Color32,
+    pub well: Color32,
+    pub input_bg: Color32,
     pub hover: Color32,
     pub pressed: Color32,
     pub border: Color32,
     pub border_strong: Color32,
+    pub divider: Color32,
+    /// WCAG 1.4.11 non-text control outline (>= 3:1 on surface and canvas).
+    pub control_border: Color32,
+    pub control_border_hover: Color32,
     pub text: Color32,
     pub text_muted: Color32,
     pub text_faint: Color32,
+    pub placeholder: Color32,
     pub accent: Color32,
     pub accent_hover: Color32,
+    pub accent_pressed: Color32,
     pub accent_text: Color32,
     pub accent_soft: Color32,
+    pub accent_border: Color32,
     pub selection: Color32,
+    pub selection_hover: Color32,
     pub focus: Color32,
+    pub chip_on_bg: Color32,
+    pub chip_on_border: Color32,
     pub success: Color32,
     pub success_soft: Color32,
+    pub success_border: Color32,
     pub warning: Color32,
     pub warning_soft: Color32,
+    pub warning_border: Color32,
     pub danger: Color32,
     pub danger_soft: Color32,
+    pub danger_border: Color32,
     pub stripe: Color32,
-    pub divider: Color32,
     pub overlay_hover: Color32,
     pub overlay_pressed: Color32,
     pub accent_tint: Color32,
-    pub accent_pressed: Color32,
 }
 
 pub const LIGHT: Tokens = Tokens {
     canvas: Color32::from_rgb(243, 245, 248),
     surface: Color32::from_rgb(255, 255, 255),
+    surface_subtle: Color32::from_rgb(248, 250, 252),
     raised: Color32::from_rgb(255, 255, 255),
-    sunken: Color32::from_rgb(232, 237, 243),
-    hover: Color32::from_rgb(232, 238, 246),
-    pressed: Color32::from_rgb(221, 231, 243),
-    border: Color32::from_rgb(220, 226, 233),
-    border_strong: Color32::from_rgb(198, 208, 219),
-    text: Color32::from_rgb(26, 36, 48),
-    text_muted: Color32::from_rgb(74, 85, 99),
-    text_faint: Color32::from_rgb(98, 110, 124),
+    sunken: Color32::from_rgb(234, 238, 244),
+    well: Color32::from_rgb(244, 246, 250),
+    input_bg: Color32::from_rgb(255, 255, 255),
+    hover: Color32::from_rgb(241, 245, 250),
+    pressed: Color32::from_rgb(230, 237, 246),
+    border: Color32::from_rgb(221, 227, 236),
+    border_strong: Color32::from_rgb(194, 204, 218),
+    divider: Color32::from_rgb(235, 239, 245),
+    control_border: Color32::from_rgb(124, 137, 155),
+    control_border_hover: Color32::from_rgb(86, 99, 118),
+    text: Color32::from_rgb(24, 33, 45),
+    text_muted: Color32::from_rgb(73, 85, 101),
+    text_faint: Color32::from_rgb(96, 109, 126),
+    placeholder: Color32::from_rgb(160, 171, 186),
     accent: Color32::from_rgb(15, 108, 189),
-    accent_hover: Color32::from_rgb(12, 90, 160),
+    accent_hover: Color32::from_rgb(12, 92, 163),
+    accent_pressed: Color32::from_rgb(10, 78, 139),
     accent_text: Color32::from_rgb(11, 92, 171),
-    accent_soft: Color32::from_rgb(229, 240, 251),
-    selection: Color32::from_rgb(216, 231, 248),
+    accent_soft: Color32::from_rgb(232, 242, 252),
+    accent_border: Color32::from_rgb(173, 207, 240),
+    selection: Color32::from_rgb(232, 242, 253),
+    selection_hover: Color32::from_rgb(219, 235, 252),
     focus: Color32::from_rgb(15, 108, 189),
-    success: Color32::from_rgb(30, 122, 60),
-    success_soft: Color32::from_rgb(230, 244, 234),
-    warning: Color32::from_rgb(138, 90, 0),
-    warning_soft: Color32::from_rgb(255, 244, 214),
+    chip_on_bg: Color32::from_rgb(255, 255, 255),
+    chip_on_border: Color32::from_rgb(190, 200, 214),
+    success: Color32::from_rgb(26, 118, 58),
+    success_soft: Color32::from_rgb(232, 245, 236),
+    success_border: Color32::from_rgb(175, 220, 190),
+    warning: Color32::from_rgb(138, 86, 0),
+    warning_soft: Color32::from_rgb(254, 243, 218),
+    warning_border: Color32::from_rgb(237, 203, 134),
     danger: Color32::from_rgb(180, 35, 24),
-    danger_soft: Color32::from_rgb(253, 231, 229),
-    stripe: Color32::from_rgb(247, 249, 251),
-    divider: Color32::from_rgba_unmultiplied_const(26, 36, 48, 30),
-    overlay_hover: Color32::from_rgba_unmultiplied_const(26, 36, 48, 16),
-    overlay_pressed: Color32::from_rgba_unmultiplied_const(26, 36, 48, 30),
-    accent_tint: Color32::from_rgba_unmultiplied_const(15, 108, 189, 30),
-    accent_pressed: Color32::from_rgb(10, 79, 140),
+    danger_soft: Color32::from_rgb(253, 233, 231),
+    danger_border: Color32::from_rgb(242, 184, 179),
+    stripe: Color32::from_rgb(248, 250, 252),
+    overlay_hover: Color32::from_rgba_unmultiplied_const(24, 33, 45, 14),
+    overlay_pressed: Color32::from_rgba_unmultiplied_const(24, 33, 45, 26),
+    accent_tint: Color32::from_rgba_unmultiplied_const(15, 108, 189, 28),
 };
 
 pub const DARK: Tokens = Tokens {
-    canvas: Color32::from_rgb(18, 22, 28),
-    surface: Color32::from_rgb(26, 32, 41),
-    raised: Color32::from_rgb(34, 42, 53),
-    sunken: Color32::from_rgb(13, 17, 23),
-    hover: Color32::from_rgb(35, 44, 56),
-    pressed: Color32::from_rgb(43, 53, 67),
-    border: Color32::from_rgb(44, 53, 66),
-    border_strong: Color32::from_rgb(59, 71, 87),
-    text: Color32::from_rgb(230, 234, 240),
-    text_muted: Color32::from_rgb(168, 178, 192),
-    text_faint: Color32::from_rgb(138, 149, 164),
-    accent: Color32::from_rgb(45, 108, 181),
-    accent_hover: Color32::from_rgb(58, 127, 208),
-    accent_text: Color32::from_rgb(140, 184, 238),
-    accent_soft: Color32::from_rgb(27, 44, 66),
-    selection: Color32::from_rgb(36, 64, 95),
-    focus: Color32::from_rgb(108, 176, 255),
-    success: Color32::from_rgb(124, 196, 149),
-    success_soft: Color32::from_rgb(22, 48, 35),
-    warning: Color32::from_rgb(226, 180, 94),
-    warning_soft: Color32::from_rgb(51, 40, 15),
-    danger: Color32::from_rgb(239, 154, 154),
-    danger_soft: Color32::from_rgb(58, 29, 29),
-    stripe: Color32::from_rgb(30, 37, 47),
-    divider: Color32::from_rgba_unmultiplied_const(230, 234, 240, 14),
+    canvas: Color32::from_rgb(17, 21, 27),
+    surface: Color32::from_rgb(24, 30, 39),
+    surface_subtle: Color32::from_rgb(30, 37, 49),
+    raised: Color32::from_rgb(36, 44, 57),
+    sunken: Color32::from_rgb(14, 18, 24),
+    well: Color32::from_rgb(18, 23, 30),
+    input_bg: Color32::from_rgb(21, 26, 34),
+    hover: Color32::from_rgb(33, 41, 54),
+    pressed: Color32::from_rgb(41, 51, 66),
+    border: Color32::from_rgb(41, 50, 65),
+    border_strong: Color32::from_rgb(58, 70, 89),
+    divider: Color32::from_rgb(34, 42, 54),
+    control_border: Color32::from_rgb(91, 107, 130),
+    control_border_hover: Color32::from_rgb(122, 139, 163),
+    text: Color32::from_rgb(233, 237, 243),
+    text_muted: Color32::from_rgb(175, 185, 200),
+    text_faint: Color32::from_rgb(138, 149, 166),
+    placeholder: Color32::from_rgb(86, 97, 113),
+    accent: Color32::from_rgb(34, 102, 198),
+    accent_hover: Color32::from_rgb(42, 114, 214),
+    accent_pressed: Color32::from_rgb(26, 86, 172),
+    accent_text: Color32::from_rgb(128, 183, 255),
+    accent_soft: Color32::from_rgb(25, 45, 71),
+    accent_border: Color32::from_rgb(54, 96, 150),
+    selection: Color32::from_rgb(29, 51, 78),
+    selection_hover: Color32::from_rgb(35, 60, 91),
+    focus: Color32::from_rgb(107, 173, 255),
+    chip_on_bg: Color32::from_rgb(35, 44, 57),
+    chip_on_border: Color32::from_rgb(63, 76, 96),
+    success: Color32::from_rgb(110, 204, 144),
+    success_soft: Color32::from_rgb(21, 47, 34),
+    success_border: Color32::from_rgb(40, 92, 65),
+    warning: Color32::from_rgb(235, 185, 92),
+    warning_soft: Color32::from_rgb(53, 41, 17),
+    warning_border: Color32::from_rgb(104, 78, 30),
+    danger: Color32::from_rgb(244, 135, 135),
+    danger_soft: Color32::from_rgb(61, 28, 31),
+    danger_border: Color32::from_rgb(118, 51, 56),
+    stripe: Color32::from_rgb(30, 37, 49),
     overlay_hover: Color32::from_rgba_unmultiplied_const(255, 255, 255, 16),
     overlay_pressed: Color32::from_rgba_unmultiplied_const(255, 255, 255, 28),
-    accent_tint: Color32::from_rgba_unmultiplied_const(45, 108, 181, 60),
-    accent_pressed: Color32::from_rgb(35, 92, 158),
+    accent_tint: Color32::from_rgba_unmultiplied_const(34, 102, 198, 56),
 };
 
 #[derive(Clone, Copy)]
@@ -221,69 +261,84 @@ pub fn icon_tint(dark: bool, name: &str) -> (Color32, Color32) {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TreemapTint {
     pub background: Color32,
+    pub border: Color32,
     pub foreground: Color32,
 }
 
 /// Registry, MSI, Store, Steam, package managers, orphaned, other.
 pub const TREEMAP_LIGHT: [TreemapTint; 7] = [
     TreemapTint {
-        background: Color32::from_rgb(227, 238, 250),
-        foreground: Color32::from_rgb(29, 78, 122),
+        background: Color32::from_rgb(222, 236, 251),
+        border: Color32::from_rgb(176, 206, 238),
+        foreground: Color32::from_rgb(22, 68, 112),
     },
     TreemapTint {
-        background: Color32::from_rgb(224, 241, 238),
-        foreground: Color32::from_rgb(20, 88, 79),
+        background: Color32::from_rgb(218, 240, 236),
+        border: Color32::from_rgb(166, 210, 202),
+        foreground: Color32::from_rgb(16, 82, 73),
     },
     TreemapTint {
-        background: Color32::from_rgb(230, 242, 226),
-        foreground: Color32::from_rgb(44, 91, 34),
+        background: Color32::from_rgb(225, 241, 222),
+        border: Color32::from_rgb(178, 212, 172),
+        foreground: Color32::from_rgb(36, 84, 28),
     },
     TreemapTint {
-        background: Color32::from_rgb(247, 238, 220),
-        foreground: Color32::from_rgb(107, 74, 16),
+        background: Color32::from_rgb(248, 236, 214),
+        border: Color32::from_rgb(222, 194, 146),
+        foreground: Color32::from_rgb(104, 68, 10),
     },
     TreemapTint {
-        background: Color32::from_rgb(237, 232, 247),
-        foreground: Color32::from_rgb(74, 58, 120),
+        background: Color32::from_rgb(234, 228, 248),
+        border: Color32::from_rgb(196, 184, 226),
+        foreground: Color32::from_rgb(68, 52, 116),
     },
     TreemapTint {
-        background: Color32::from_rgb(248, 231, 233),
-        foreground: Color32::from_rgb(122, 47, 59),
+        background: Color32::from_rgb(249, 229, 232),
+        border: Color32::from_rgb(226, 180, 188),
+        foreground: Color32::from_rgb(122, 38, 52),
     },
     TreemapTint {
-        background: Color32::from_rgb(232, 237, 244),
-        foreground: Color32::from_rgb(51, 70, 92),
+        background: Color32::from_rgb(234, 238, 244),
+        border: Color32::from_rgb(198, 206, 218),
+        foreground: Color32::from_rgb(52, 67, 86),
     },
 ];
 
 pub const TREEMAP_DARK: [TreemapTint; 7] = [
     TreemapTint {
-        background: Color32::from_rgb(30, 52, 74),
-        foreground: Color32::from_rgb(168, 205, 239),
+        background: Color32::from_rgb(28, 50, 74),
+        border: Color32::from_rgb(46, 78, 112),
+        foreground: Color32::from_rgb(174, 210, 244),
     },
     TreemapTint {
-        background: Color32::from_rgb(24, 58, 54),
-        foreground: Color32::from_rgb(143, 212, 200),
+        background: Color32::from_rgb(22, 56, 54),
+        border: Color32::from_rgb(38, 88, 84),
+        foreground: Color32::from_rgb(148, 216, 206),
     },
     TreemapTint {
-        background: Color32::from_rgb(35, 58, 36),
-        foreground: Color32::from_rgb(168, 210, 161),
+        background: Color32::from_rgb(31, 56, 36),
+        border: Color32::from_rgb(50, 88, 58),
+        foreground: Color32::from_rgb(170, 214, 165),
     },
     TreemapTint {
-        background: Color32::from_rgb(58, 47, 27),
-        foreground: Color32::from_rgb(226, 196, 142),
+        background: Color32::from_rgb(58, 46, 24),
+        border: Color32::from_rgb(92, 74, 40),
+        foreground: Color32::from_rgb(232, 200, 142),
     },
     TreemapTint {
-        background: Color32::from_rgb(46, 39, 69),
-        foreground: Color32::from_rgb(193, 178, 232),
+        background: Color32::from_rgb(44, 37, 68),
+        border: Color32::from_rgb(72, 60, 108),
+        foreground: Color32::from_rgb(198, 184, 238),
     },
     TreemapTint {
-        background: Color32::from_rgb(61, 36, 41),
-        foreground: Color32::from_rgb(235, 166, 175),
+        background: Color32::from_rgb(62, 34, 40),
+        border: Color32::from_rgb(98, 54, 64),
+        foreground: Color32::from_rgb(238, 170, 178),
     },
     TreemapTint {
-        background: Color32::from_rgb(35, 47, 61),
-        foreground: Color32::from_rgb(174, 194, 216),
+        background: Color32::from_rgb(34, 42, 54),
+        border: Color32::from_rgb(56, 68, 86),
+        foreground: Color32::from_rgb(176, 190, 208),
     },
 ];
 
@@ -639,10 +694,29 @@ mod tests {
         }
         assert_contrast(LIGHT.accent_text, LIGHT.surface, 4.5, "light accent");
         assert_contrast(Color32::WHITE, LIGHT.accent, 4.5, "light on accent");
+        assert_contrast(
+            Color32::WHITE,
+            LIGHT.accent_hover,
+            4.5,
+            "light on accent hover",
+        );
         assert_contrast(LIGHT.success, LIGHT.success_soft, 4.5, "light success");
         assert_contrast(LIGHT.warning, LIGHT.warning_soft, 4.5, "light warning");
         assert_contrast(LIGHT.danger, LIGHT.danger_soft, 4.5, "light danger");
         assert_contrast(LIGHT.focus, LIGHT.canvas, 3.0, "light focus");
+        // WCAG 1.4.11: control outlines stay perceivable on both elevations.
+        for background in [LIGHT.surface, LIGHT.canvas] {
+            assert_contrast(
+                LIGHT.control_border,
+                background,
+                3.0,
+                "light control border",
+            );
+        }
+        // Faint captions also sit inside recessed wells and the status bar.
+        for background in [LIGHT.sunken, LIGHT.well] {
+            assert_contrast(LIGHT.text_faint, background, 4.5, "light faint recessed");
+        }
     }
 
     #[test]
@@ -654,10 +728,22 @@ mod tests {
         }
         assert_contrast(DARK.accent_text, DARK.surface, 4.5, "dark accent");
         assert_contrast(Color32::WHITE, DARK.accent, 4.5, "dark on accent");
+        assert_contrast(
+            Color32::WHITE,
+            DARK.accent_hover,
+            4.5,
+            "dark on accent hover",
+        );
         assert_contrast(DARK.success, DARK.success_soft, 4.5, "dark success");
         assert_contrast(DARK.warning, DARK.warning_soft, 4.5, "dark warning");
         assert_contrast(DARK.danger, DARK.danger_soft, 4.5, "dark danger");
         assert_contrast(DARK.focus, DARK.canvas, 3.0, "dark focus");
+        for background in [DARK.surface, DARK.canvas] {
+            assert_contrast(DARK.control_border, background, 3.0, "dark control border");
+        }
+        for background in [DARK.sunken, DARK.well] {
+            assert_contrast(DARK.text_faint, background, 4.5, "dark faint recessed");
+        }
     }
 
     #[test]

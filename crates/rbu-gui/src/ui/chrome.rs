@@ -6,7 +6,7 @@ use egui::{
 
 use crate::theme;
 
-pub const BAR_HEIGHT: f32 = 40.0;
+pub const BAR_HEIGHT: f32 = 42.0;
 pub const BUTTON_WIDTH: f32 = 46.0;
 const RESIZE_EDGE: f32 = 5.0;
 const CLOSE_HOVER: Color32 = Color32::from_rgb(196, 43, 28);
@@ -102,7 +102,7 @@ fn window_button(ui: &mut Ui, glyph: Glyph, label: &str, close: bool) -> Respons
             );
             painter.rect_stroke(back, 0.0, stroke, StrokeKind::Inside);
             let fill = if background == Color32::TRANSPARENT {
-                tokens.surface
+                tokens.canvas
             } else {
                 background
             };
