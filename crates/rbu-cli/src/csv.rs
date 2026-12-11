@@ -1,10 +1,21 @@
 //! Minimal RFC 4180 CSV output.
+//!
+//! Cells are also neutralized against spreadsheet formula injection: a value
+//! that begins with `=`, `+`, `-`, `@`, a tab, or a carriage return is prefixed
+//! with `'`, so Excel and LibreOffice import it as text instead of evaluating
+//! it as a formula. Display names, publishers, and paths come from installed
+//! applications and are not trusted.
 
 pub fn escape(value: &str) -> String {
-    if value.contains([',', '"', '\r', '\n']) {
-        format!("\"{}\"", value.replace('"', "\"\""))
+    let mut cell = String::with_capacity(value.len() + 2);
+    if value.starts_with(['=', '+', '-', '@', '\t', '\r']) {
+        cell.push('\'');
+    }
+    cell.push_str(value);
+    if cell.contains([',', '"', '\r', '\n']) {
+        format!("\"{}\"", cell.replace('"', "\"\""))
     } else {
-        value.to_string()
+        cell
     }
 }
 
@@ -31,5 +42,19 @@ mod tests {
     #[test]
     fn joins_fields() {
         assert_eq!(line(&["a".into(), "b,c".into(), "d".into()]), "a,\"b,c\",d");
+    }
+
+    #[test]
+    fn neutralizes_spreadsheet_formulas() {
+        // A display name or publisher comes from the registry and may be hostile.
+        for value in ["=cmd|' /C calc'!A0", "+1+1", "-2+3", "@SUM(A1)"] {
+            assert_eq!(escape(value), format!("'{value}"), "value {value:?}");
+        }
+        assert_eq!(escape("\t=1+1"), "'\t=1+1");
+        // A comma still forces the RFC 4180 quoting on top of the prefix.
+        assert_eq!(escape("=A1,B1"), "\"'=A1,B1\"");
+        // "=" and friends inside the value stay untouched.
+        assert_eq!(escape("a=b"), "a=b");
+        assert_eq!(escape(""), "");
     }
 }

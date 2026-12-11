@@ -257,13 +257,12 @@ impl<'a> SafetyEngine<'a> {
             path.to_path_buf()
         };
         let text = resolved.to_string_lossy();
-        if let Some(rest) = text.strip_prefix(r"\\?\UNC\") {
-            return PathBuf::from(format!(r"\\{rest}"));
+        let stripped = crate::util::strip_win32_namespace(&text);
+        if stripped == text {
+            resolved
+        } else {
+            PathBuf::from(stripped)
         }
-        if let Some(rest) = text.strip_prefix(r"\\?\") {
-            return PathBuf::from(rest);
-        }
-        resolved
     }
 }
 

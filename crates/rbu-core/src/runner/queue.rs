@@ -129,7 +129,7 @@ impl UninstallQueue {
                 shared.store_result(index, result.clone());
                 shared.emit(QueueEvent::AppFinished { result });
             }
-            return shared.finish(false);
+            return shared.finish(&apps, false);
         }
 
         let executable = apps.iter().any(has_executable_work);
@@ -142,7 +142,7 @@ impl UninstallQueue {
                     shared.emit(QueueEvent::RestorePointFailed {
                         message: error.to_string(),
                     });
-                    return shared.finish(true);
+                    return shared.finish(&apps, true);
                 }
             }
         }
@@ -159,7 +159,7 @@ impl UninstallQueue {
         }
 
         let aborted = shared.aborted();
-        shared.finish(aborted)
+        shared.finish(&apps, aborted)
     }
 }
 
@@ -226,7 +226,9 @@ fn run_one(shared: &Arc<Shared>, index: usize, app: &AppEntry) {
     if shared.aborted() {
         return;
     }
-    if shared.is_skipped(&app.id) || shared.take_skip_current() {
+    // Consume the one-shot flag even when the app is already skipped by id.
+    let skip_current = shared.take_skip_current();
+    if skip_current || shared.is_skipped(&app.id) {
         let result = result_for(app, QueueItemStatus::Skipped, 0, Some("skipped".into()));
         finish_result(shared, index, result);
         return;
@@ -796,7 +798,8 @@ impl Shared {
             if self.aborted() {
                 return Consent::Aborted;
             }
-            if self.is_skipped(&app.id) || self.take_skip_current() {
+            let skip_current = self.take_skip_current();
+            if skip_current || self.is_skipped(&app.id) {
                 return Consent::Skipped;
             }
             if lock(&self.consents).remove(&app.id) {
@@ -815,14 +818,15 @@ impl Shared {
         }
     }
 
-    fn finish(&self, aborted: bool) -> QueueSummary {
+    fn finish(&self, apps: &[AppEntry], aborted: bool) -> QueueSummary {
         let mut stored = lock(&self.results);
-        for slot in stored.iter_mut() {
+        for (index, slot) in stored.iter_mut().enumerate() {
             if slot.is_none() {
+                let app = &apps[index];
                 *slot = Some(QueueResult {
-                    app_id: String::new(),
-                    display_name: String::new(),
-                    installer_type: InstallerType::Unknown,
+                    app_id: app.id.clone(),
+                    display_name: app.display_name.clone(),
+                    installer_type: app.installer_type,
                     status: if aborted {
                         QueueItemStatus::Cancelled
                     } else {

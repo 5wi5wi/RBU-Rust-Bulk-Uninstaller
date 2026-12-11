@@ -8,8 +8,8 @@ use rbu_core::runner::{ProcessLauncher, ProcessOutcome, RunnerError, RunningProc
 use windows::core::{PCWSTR, PWSTR};
 use windows::Win32::Foundation::{CloseHandle, HANDLE};
 use windows::Win32::System::Threading::{
-    CreateProcessW, GetExitCodeProcess, ResumeThread, CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT,
-    PROCESS_INFORMATION, STARTUPINFOW,
+    CreateProcessW, GetExitCodeProcess, ResumeThread, TerminateProcess, CREATE_SUSPENDED,
+    CREATE_UNICODE_ENVIRONMENT, PROCESS_INFORMATION, STARTUPINFOW,
 };
 
 use crate::error::Win32Error;
@@ -65,7 +65,16 @@ fn launch(command: &CommandSpec) -> Result<Box<dyn RunningProcess>, Win32Error> 
     let process = OwnedHandle(process_info.hProcess);
     let thread = OwnedHandle(process_info.hThread);
     let job = Win32Job::create()?;
-    job.assign(process.0)?;
+    if let Err(error) = job.assign(process.0) {
+        // The child was created suspended and is not in the job yet, so nothing
+        // else will terminate it once these handles close.
+        // SAFETY: the handle is live and owned here; terminating it only ends
+        // the suspended child this call created.
+        unsafe {
+            let _ = TerminateProcess(process.0, 1);
+        }
+        return Err(error);
+    }
 
     // SAFETY: the thread handle was returned by CreateProcessW and remains
     // valid until the owned handle is closed.

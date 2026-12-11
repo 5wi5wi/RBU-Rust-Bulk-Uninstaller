@@ -121,7 +121,7 @@ pub fn parse_command(raw: &str, fs: &dyn FileSystem) -> ParsedCommand {
     if let Some((program, remainder)) = extension_boundary(&expanded) {
         return ParsedCommand {
             program: PathBuf::from(program),
-            program_exists: fs.exists(Path::new(program)),
+            program_exists: fs.exists(Path::new(program)) && !fs.is_dir(Path::new(program)),
             arguments: tokenize_arguments(remainder),
         };
     }
@@ -352,6 +352,16 @@ mod tests {
             fs = fs.with_file(path, b"MZ");
         }
         fs
+    }
+
+    #[test]
+    fn directory_named_like_an_executable_is_not_a_program() {
+        let fs = InMemoryFileSystem::new().with_dir(r"C:\Program Files\Demo\setup.exe");
+        let parsed = parse_command(r"C:\Program Files\Demo\setup.exe /S", &fs);
+        assert!(
+            !parsed.program_exists,
+            "a directory must never be reported as a runnable program"
+        );
     }
 
     #[test]

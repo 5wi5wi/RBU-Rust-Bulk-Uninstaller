@@ -104,3 +104,59 @@ fn path_text(path: Option<&Path>) -> String {
     path.map(|path| path.to_string_lossy().into_owned())
         .unwrap_or_default()
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rbu_core::{AppEntry, AppSource, DiscoveryReport};
+    use std::path::PathBuf;
+
+    /// Count RFC 4180 fields, respecting quoted commas and doubled quotes.
+    fn count_fields(line: &str) -> usize {
+        let mut count = 1;
+        let mut in_quotes = false;
+        let mut chars = line.chars().peekable();
+        while let Some(ch) = chars.next() {
+            match ch {
+                '"' if in_quotes && chars.peek() == Some(&'"') => {
+                    chars.next();
+                }
+                '"' => in_quotes = !in_quotes,
+                ',' if !in_quotes => count += 1,
+                _ => {}
+            }
+        }
+        count
+    }
+
+    #[test]
+    fn csv_export_keeps_column_parity_and_neutralizes_formulas() {
+        let mut app = AppEntry::new("app:1", "=cmd|' /C calc'!A0", AppSource::Registry);
+        app.publisher = Some("+Evil".into());
+        app.install_location = Some(PathBuf::from(r"C:\Program Files\A,B"));
+        let report = DiscoveryReport {
+            apps: vec![app],
+            failures: Vec::new(),
+        };
+
+        let bytes = csv_bytes(&report);
+        let text = String::from_utf8(bytes).expect("csv is utf-8");
+        let lines: Vec<&str> = text.split("\r\n").filter(|line| !line.is_empty()).collect();
+        assert_eq!(lines.len(), 2, "{text:?}");
+        assert_eq!(count_fields(lines[0]), CSV_HEADER.len());
+        assert_eq!(count_fields(lines[1]), CSV_HEADER.len());
+        assert!(lines[0].starts_with("id,display_name"), "{}", lines[0]);
+        assert!(
+            lines[1].starts_with("app:1,'=cmd|' /C calc'!A0,"),
+            "{}",
+            lines[1]
+        );
+        assert!(lines[1].contains(",'+Evil,"), "{}", lines[1]);
+        assert!(
+            lines[1].contains("\"C:\\Program Files\\A,B\""),
+            "{}",
+            lines[1]
+        );
+        assert!(text.ends_with("\r\n"), "every row is CRLF terminated");
+    }
+}

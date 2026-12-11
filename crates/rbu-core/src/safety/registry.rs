@@ -14,11 +14,13 @@ const PROTECTED_PREFIXES: &[&str] = &[
     r"system",
     r"sam",
     r"security",
+    r"software\microsoft",
     r"software\microsoft\windows",
     r"software\microsoft\windows nt",
     r"software\classes",
     r"software\policies",
     r"software\microsoft\windows\currentversion\run",
+    r"software\wow6432node\microsoft",
     r"software\wow6432node\microsoft\windows",
     r"software\wow6432node\microsoft\windows nt",
     r"software\wow6432node\classes",
@@ -111,6 +113,26 @@ mod tests {
         assert!(protected_registry_reason(&key, &app, RegistryRole::AppKey).is_some());
         let app_key = key.child("Demo");
         assert!(protected_registry_reason(&app_key, &app, RegistryRole::AppKey).is_none());
+    }
+
+    #[test]
+    fn blocks_vendor_subtrees_under_software_microsoft() {
+        // An application literally named "Office" must not unlock Microsoft's
+        // shared user-settings subtree.
+        let mut app = app();
+        app.display_name = "Office".into();
+        app.publisher = Some("Microsoft".into());
+        for path in [
+            r"Software\Microsoft\Office",
+            r"Software\Microsoft\Office\16.0",
+            r"Software\WOW6432Node\Microsoft\Office",
+        ] {
+            let key = RegistryKey::new(RegistryHive::Hkcu, RegistryView::Native64, path);
+            assert!(
+                protected_registry_reason(&key, &app, RegistryRole::AppKey).is_some(),
+                "{path} should be blocked"
+            );
+        }
     }
 
     #[test]

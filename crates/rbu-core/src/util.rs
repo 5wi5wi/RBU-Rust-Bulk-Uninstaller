@@ -3,12 +3,97 @@ use std::path::{Path, PathBuf};
 use time::{Date, Month};
 
 /// Lowercase path used as a deduplication key.
+/// Case- and separator-insensitive key for a Windows path.
+///
+/// The key is a *lexical* identity, so it must not be fooled by alternate
+/// spellings of the same path: Win32 namespace prefixes (`\\?\`, `\\.\`,
+/// `\\?\UNC\`), forward slashes, repeated separators, `.`/`..` segments, and
+/// the trailing dots or spaces that Win32 strips from each component are all
+/// normalized away without touching the filesystem.
 pub fn normalize_path_key(path: &Path) -> String {
-    let mut key = path.to_string_lossy().replace('/', "\\").to_lowercase();
+    let raw = path.to_string_lossy().replace('/', "\\");
+    let mut key = resolve_lexical_path(&strip_win32_namespace(&raw)).to_lowercase();
     while key.ends_with('\\') && key.len() > 3 {
         key.pop();
     }
     key
+}
+
+/// Remove a Win32 namespace prefix when it names the same file as a normal path.
+///
+/// `\\?\C:\x` and `\\.\C:\x` are both `C:\x`; `\\?\UNC\server\share` is
+/// `\\server\share`. Device paths such as `\\?\Volume{...}` have no normal-path
+/// equivalent and are left intact so callers can recognize and reject them.
+pub(crate) fn strip_win32_namespace(path: &str) -> String {
+    if let Some(rest) = path.strip_prefix(r"\\?\UNC\") {
+        return format!(r"\\{rest}");
+    }
+    for prefix in [r"\\?\", r"\\.\"] {
+        if let Some(rest) = path.strip_prefix(prefix) {
+            let bytes = rest.as_bytes();
+            if bytes.len() >= 2 && bytes[1] == b':' && bytes[0].is_ascii_alphabetic() {
+                return rest.to_string();
+            }
+            return path.to_string();
+        }
+    }
+    path.to_string()
+}
+
+/// Collapse `.`/`..` and redundant separators, keeping the root prefix intact.
+fn resolve_lexical_path(path: &str) -> String {
+    let (prefix, rest) = if let Some(rest) = path.strip_prefix(r"\\") {
+        let mut parts = rest.splitn(3, '\\');
+        let server = parts.next().unwrap_or_default();
+        let share = parts.next().unwrap_or_default();
+        let remainder = parts.next().unwrap_or_default();
+        let prefix = if share.is_empty() {
+            format!(r"\\{server}")
+        } else {
+            format!(r"\\{server}\{share}")
+        };
+        (prefix, remainder.to_string())
+    } else if path.len() >= 2
+        && path.as_bytes()[1] == b':'
+        && path.as_bytes()[0].is_ascii_alphabetic()
+    {
+        (
+            path[..2].to_string(),
+            path[2..].trim_start_matches('\\').to_string(),
+        )
+    } else if let Some(rest) = path.strip_prefix('\\') {
+        ("\\".to_string(), rest.to_string())
+    } else {
+        (String::new(), path.to_string())
+    };
+
+    let mut components: Vec<&str> = Vec::new();
+    for component in rest.split('\\') {
+        if component.is_empty() || component == "." {
+            continue;
+        }
+        if component == ".." {
+            components.pop();
+            continue;
+        }
+        let component = component.trim_end_matches([' ', '.']);
+        if !component.is_empty() {
+            components.push(component);
+        }
+    }
+
+    let mut resolved = String::with_capacity(path.len());
+    resolved.push_str(&prefix);
+    if prefix.ends_with(':') {
+        resolved.push('\\');
+    }
+    for component in components {
+        if !resolved.is_empty() && !resolved.ends_with('\\') {
+            resolved.push('\\');
+        }
+        resolved.push_str(component);
+    }
+    resolved
 }
 
 /// Case- and whitespace-insensitive name used for conservative matching.
@@ -149,6 +234,51 @@ mod tests {
         assert_eq!(
             normalize_path_key(Path::new("D:/Games/App")),
             r"d:\games\app"
+        );
+    }
+
+    #[test]
+    fn normalizes_win32_namespace_and_traversal_forms() {
+        // A verbatim prefix must not disguise a protected path.
+        assert_eq!(
+            normalize_path_key(Path::new(r"\\?\C:\Windows\System32")),
+            r"c:\windows\system32"
+        );
+        assert_eq!(
+            normalize_path_key(Path::new(r"\\?\UNC\server\share\folder")),
+            r"\\server\share\folder"
+        );
+        // Dot segments resolve lexically, without touching the filesystem.
+        assert_eq!(
+            normalize_path_key(Path::new(r"C:\Windows\..\Users")),
+            r"c:\users"
+        );
+        assert_eq!(
+            normalize_path_key(Path::new(r"C:\Windows\.\System32\")),
+            r"c:\windows\system32"
+        );
+        // Win32 strips trailing dots and spaces from each component.
+        assert_eq!(
+            normalize_path_key(Path::new(r"C:\Windows.\System32 ")),
+            r"c:\windows\system32"
+        );
+        // Repeated separators collapse.
+        assert_eq!(
+            normalize_path_key(Path::new(r"C:\\Windows\\System32")),
+            r"c:\windows\system32"
+        );
+        // Roots keep their shape.
+        assert_eq!(normalize_path_key(Path::new(r"C:\")), r"c:\");
+        assert_eq!(
+            normalize_path_key(Path::new(r"\\server\share\")),
+            r"\\server\share"
+        );
+        // A volume name has no normal-path equivalent; keep it visible.
+        assert_eq!(
+            normalize_path_key(Path::new(
+                r"\\?\Volume{00000000-0000-0000-0000-000000000000}\"
+            )),
+            r"\\?\volume{00000000-0000-0000-0000-000000000000}"
         );
     }
 

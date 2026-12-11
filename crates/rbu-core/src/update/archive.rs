@@ -48,6 +48,17 @@ pub fn is_safe_entry_path(name: &str) -> bool {
         return false;
     }
     for component in trimmed.split('/') {
+        if component.is_empty() {
+            return false;
+        }
+        // `PathBuf::push("C:")` replaces the builder instead of appending, so a
+        // drive-relative component would write outside the staging folder.
+        if component.contains(':') {
+            return false;
+        }
+        // Win32 strips trailing spaces and dots from each component before it
+        // resolves the path, so `.. ` and `...` are just `..` in disguise.
+        let component = component.trim_end_matches([' ', '.']);
         if component.is_empty() || component == "." || component == ".." {
             return false;
         }
@@ -72,7 +83,7 @@ pub fn staging_target(staging: &Path, name: &str) -> Option<PathBuf> {
     for component in normalized.split('/').filter(|part| !part.is_empty()) {
         target.push(component);
     }
-    Some(target)
+    target.starts_with(staging).then_some(target)
 }
 
 /// Extract a verified archive into `staging`, refusing traversal entries.
@@ -145,6 +156,51 @@ mod tests {
         ] {
             assert!(is_safe_entry_path(name), "rejected {name:?}");
         }
+    }
+
+    #[test]
+    fn rejects_drive_relative_and_space_padded_components() {
+        for name in [
+            // `PathBuf::push("C:")` replaces the builder, escaping staging.
+            "docs/C:/evil.exe",
+            "a/C:/Windows/evil.exe",
+            "C:evil.exe",
+            // Win32 strips trailing spaces and dots before resolving.
+            ".. /evil.exe",
+            ".. ./evil.exe",
+            "docs/ .. /evil.exe",
+            ".../evil.exe",
+        ] {
+            assert!(!is_safe_entry_path(name), "accepted {name:?}");
+        }
+    }
+
+    #[test]
+    fn refuses_an_archive_with_a_drive_relative_entry() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let zip_path = dir.path().join("drive.zip");
+        write_zip(
+            &zip_path,
+            &[("rbu-gui.exe", b"gui"), ("docs/C:/evil.exe", b"pwned")],
+        );
+        let staging = dir.path().join("staged");
+        let error = extract_zip(&zip_path, &staging).expect_err("drive entry must fail");
+        assert!(matches!(error, ExtractError::UnsafeEntry(_)), "{error}");
+        assert!(!dir.path().join("evil.exe").exists());
+    }
+
+    #[test]
+    fn refuses_an_archive_with_a_space_padded_traversal_entry() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let zip_path = dir.path().join("padded.zip");
+        write_zip(
+            &zip_path,
+            &[("rbu-gui.exe", b"gui"), (".. /evil.exe", b"pwned")],
+        );
+        let staging = dir.path().join("staged");
+        let error = extract_zip(&zip_path, &staging).expect_err("padded traversal must fail");
+        assert!(matches!(error, ExtractError::UnsafeEntry(_)), "{error}");
+        assert!(!dir.path().join("evil.exe").exists());
     }
 
     #[test]

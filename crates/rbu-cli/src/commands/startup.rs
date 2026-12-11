@@ -84,7 +84,7 @@ fn mutate(
     }
     if !unknown.is_empty() {
         return Err(CommandError::fatal(
-            format!("unknown startup entry id(s): {}", unknown.join(", ")),
+            unknown_ids_message(&unknown, &listing.failures),
             args.json,
         ));
     }
@@ -138,4 +138,48 @@ fn mutate(
     } else {
         ExitStatus::Success
     })
+}
+
+/// Explain unknown ids in light of sources that could not be enumerated: an
+/// entry in an unreadable hive looks missing even though it still exists.
+fn unknown_ids_message(unknown: &[String], failures: &[rbu_core::StartupFailure]) -> String {
+    let mut message = format!("unknown startup entry id(s): {}", unknown.join(", "));
+    if failures.is_empty() {
+        return message;
+    }
+    let unreadable: Vec<String> = failures
+        .iter()
+        .map(|failure| format!("{}: {}", failure.source.label(), failure.message))
+        .collect();
+    message.push_str("; startup sources that could not be read: ");
+    message.push_str(&unreadable.join("; "));
+    message
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rbu_core::{StartupFailure, StartupSource};
+
+    #[test]
+    fn unknown_id_message_mentions_sources_that_failed_to_load() {
+        let unknown = vec!["run:abc".to_string()];
+        let failures = vec![StartupFailure {
+            source: StartupSource::Run,
+            message: "access denied".into(),
+        }];
+        let message = unknown_ids_message(&unknown, &failures);
+        assert!(message.contains("run:abc"), "{message}");
+        assert!(message.contains("access denied"), "{message}");
+        assert!(message.contains("could not be read"), "{message}");
+    }
+
+    #[test]
+    fn unknown_id_message_stays_plain_without_failures() {
+        let unknown = vec!["run:abc".to_string()];
+        assert_eq!(
+            unknown_ids_message(&unknown, &[]),
+            "unknown startup entry id(s): run:abc"
+        );
+    }
 }

@@ -13,7 +13,9 @@ use rbu_core::model::CertificateStatus;
 use rbu_core::ports::SignatureVerifier;
 use rbu_core::util::normalize_path_key;
 use windows::core::PCWSTR;
-use windows::Win32::Foundation::{HANDLE, HWND, TRUST_E_NOSIGNATURE};
+use windows::Win32::Foundation::{
+    HANDLE, HWND, TRUST_E_NOSIGNATURE, TRUST_E_PROVIDER_UNKNOWN, TRUST_E_SUBJECT_FORM_UNKNOWN,
+};
 use windows::Win32::Security::WinTrust::{
     WinVerifyTrust, WINTRUST_ACTION_GENERIC_VERIFY_V2, WINTRUST_DATA, WINTRUST_DATA_0,
     WINTRUST_FILE_INFO, WTD_CACHE_ONLY_URL_RETRIEVAL, WTD_CHOICE_FILE, WTD_REVOCATION_CHECK_NONE,
@@ -221,8 +223,18 @@ fn verify_file(path: &Path) -> CertificateStatus {
 
 fn classify(status: i32) -> CertificateStatus {
     if status == 0 {
-        CertificateStatus::Valid
-    } else if status as u32 == TRUST_E_NOSIGNATURE.0 as u32 {
+        return CertificateStatus::Valid;
+    }
+    // These three TrustVerify results mean "there is no signature to verify",
+    // not "the signature is broken".
+    if [
+        TRUST_E_NOSIGNATURE,
+        TRUST_E_SUBJECT_FORM_UNKNOWN,
+        TRUST_E_PROVIDER_UNKNOWN,
+    ]
+    .iter()
+    .any(|expected| status as u32 == expected.0 as u32)
+    {
         CertificateStatus::Unsigned
     } else {
         CertificateStatus::Invalid
@@ -237,6 +249,14 @@ mod tests {
     fn classifies_trust_statuses() {
         assert_eq!(classify(0), CertificateStatus::Valid);
         assert_eq!(classify(TRUST_E_NOSIGNATURE.0), CertificateStatus::Unsigned);
+        assert_eq!(
+            classify(TRUST_E_SUBJECT_FORM_UNKNOWN.0),
+            CertificateStatus::Unsigned
+        );
+        assert_eq!(
+            classify(TRUST_E_PROVIDER_UNKNOWN.0),
+            CertificateStatus::Unsigned
+        );
         assert_eq!(classify(0x8009_6010u32 as i32), CertificateStatus::Invalid);
     }
 

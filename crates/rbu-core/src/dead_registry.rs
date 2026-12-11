@@ -173,7 +173,9 @@ fn uninstaller_missing(app: &AppEntry, fs: &dyn FileSystem) -> bool {
         .filter(|command| !command.trim().is_empty())
         .collect();
     if commands.is_empty() {
-        return true;
+        // Nothing recorded means nothing can be proven missing; an entry may
+        // still be a live product whose key must survive.
+        return false;
     }
     commands.iter().all(|command| command_missing(command, fs))
 }
@@ -268,6 +270,21 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn entries_without_a_recorded_uninstaller_are_not_dead() {
+        // No UninstallString/QuietUninstallString proves nothing about whether
+        // the application is still installed, so its key must be left alone.
+        let fs = InMemoryFileSystem::new();
+        let mut entry = app(key(
+            RegistryHive::Hkcu,
+            RegistryView::Native64,
+            r"Software\Microsoft\Windows\CurrentVersion\Uninstall\Ghost",
+        ));
+        entry.uninstall_string = None;
+        entry.quiet_uninstall_string = None;
+        assert!(!is_dead_registry_entry(&entry, &fs));
     }
 
     #[test]

@@ -105,11 +105,7 @@ pub fn run(args: UninstallArgs, context: &Context) -> Result<ExitStatus, Command
     let junk = cleanup.as_ref().map(|(_, report)| report.clone());
     let cleanup_report = cleanup.map(|(cleanup, _)| cleanup);
 
-    let status = if !args.dry_run && !had_eligible {
-        ExitStatus::Failure
-    } else {
-        status_for(&summary, cleanup_report.as_ref(), args.dry_run)
-    };
+    let status = status_for(&summary, cleanup_report.as_ref(), args.dry_run);
 
     if args.json {
         output::print_json(
@@ -430,6 +426,15 @@ mod tests {
         };
         assert!(junk_partition(&apps, &summary, false).0.is_empty());
         assert_eq!(junk_partition(&apps, &summary, true).0.len(), 1);
+    }
+
+    #[test]
+    fn skipped_only_run_is_partial_not_failure() {
+        let summary = QueueSummary {
+            results: vec![result("skipped", QueueItemStatus::Skipped)],
+            aborted: false,
+        };
+        assert_eq!(status_for(&summary, None, false), ExitStatus::Partial);
     }
 
     #[test]

@@ -549,6 +549,61 @@ fn restore_failure_aborts_before_launch() {
     );
     assert!(summary.aborted);
     assert!(launcher.commands().is_empty());
+    // An aborted batch must still identify the applications it cancelled.
+    assert_eq!(summary.results.len(), 1);
+    assert_eq!(summary.results[0].app_id, "demo");
+    assert_eq!(summary.results[0].display_name, "demo");
+    assert_eq!(summary.results[0].status, QueueItemStatus::Cancelled);
+}
+
+#[test]
+fn skip_current_is_consumed_even_when_the_app_is_already_skipped() {
+    use rbu_core::runner::QueueControl;
+
+    let dir = tempfile::tempdir().unwrap();
+    let launcher = FakeLauncher::new([Behavior::Exit(0)]);
+    let options = base_options();
+    let (queue, events) = UninstallQueue::new(
+        vec![
+            app(
+                dir.path(),
+                "one",
+                InstallerType::InnoSetup,
+                AppSource::Registry,
+                true,
+            ),
+            app(
+                dir.path(),
+                "two",
+                InstallerType::InnoSetup,
+                AppSource::Registry,
+                true,
+            ),
+        ],
+        options,
+        deps(
+            launcher.clone(),
+            FakeRestore::ok(),
+            FakeControl::empty(),
+            FakeAppx::new(),
+        ),
+    );
+    events
+        .control
+        .send(QueueControl::SkipApp {
+            app_id: "one".into(),
+        })
+        .unwrap();
+    events.control.send(QueueControl::SkipCurrent).unwrap();
+
+    let summary = queue.run();
+    assert_eq!(summary.results[0].status, QueueItemStatus::Skipped);
+    assert_eq!(
+        summary.results[1].status,
+        QueueItemStatus::Succeeded,
+        "the one-shot skip must not leak onto the next application"
+    );
+    assert_eq!(launcher.commands().len(), 1);
 }
 
 #[test]

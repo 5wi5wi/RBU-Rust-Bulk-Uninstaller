@@ -176,8 +176,13 @@ impl PathProtection {
         }
 
         let key = normalize_path_key(candidate);
+        if key.starts_with(r"\\?\") || key.starts_with(r"\\.\") {
+            return Some(
+                "candidate is a device-namespace path without a normal-path equivalent".into(),
+            );
+        }
         if is_drive_root(&key) {
-            return Some("candidate is a drive root".into());
+            return Some("candidate is a drive, volume, or share root".into());
         }
 
         let prefix = format!("{key}\\");
@@ -195,6 +200,15 @@ impl PathProtection {
                 && PROTECTED_PROGRAM_CHILDREN.contains(&child)
             {
                 return Some("candidate is a protected Program Files system folder".into());
+            }
+        }
+        for root in &self.program_roots {
+            for child in PROTECTED_PROGRAM_CHILDREN {
+                if path_is_within(&key, &format!("{root}\\{child}")) {
+                    return Some(
+                        "candidate is inside a protected Program Files system folder".into(),
+                    );
+                }
             }
         }
 
@@ -264,6 +278,18 @@ fn is_drive_root(key: &str) -> bool {
             && bytes[1] == b':'
             && bytes[2] == b'\\')
         || key == "\\"
+        || is_share_root(key)
+}
+
+/// Whether `key` is a UNC root: `\\server` or `\\server\share`.
+fn is_share_root(key: &str) -> bool {
+    let Some(rest) = key.strip_prefix(r"\\") else {
+        return false;
+    };
+    let mut parts = rest.split('\\').filter(|part| !part.is_empty());
+    let _server = parts.next();
+    let _share = parts.next();
+    parts.next().is_none()
 }
 
 #[cfg(test)]
@@ -365,6 +391,97 @@ mod tests {
                 path.display()
             );
         }
+    }
+
+    #[test]
+    fn blocks_descendants_of_protected_program_files_children() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let paths = SystemPaths::for_test(temp.path());
+        let fs = InMemoryFileSystem::new();
+        let remaining = [];
+        let safety = SafetyEngine::new(&fs, &paths, &remaining);
+        let app = AppEntry::new("a", "Demo", AppSource::Registry);
+        let program_files = paths.program_files.clone().unwrap();
+
+        for relative in [
+            r"WindowsApps\Microsoft.WindowsCalculator_11.0_x64__8wekyb3d8bbwe",
+            r"Microsoft\Edge\Application",
+            r"Windows Defender\Platform",
+            r"Windows NT\Accessories",
+        ] {
+            let path = program_files.join(relative);
+            assert!(
+                safety
+                    .assess_path(&app, &path, &PathRole::InstallDirectory)
+                    .hard_blocked,
+                "{} should be blocked",
+                path.display()
+            );
+        }
+
+        assert!(
+            !safety
+                .assess_path(
+                    &app,
+                    &program_files.join("Demo"),
+                    &PathRole::InstallDirectory
+                )
+                .hard_blocked
+        );
+    }
+
+    #[test]
+    fn blocks_share_roots_and_device_namespace_paths() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let paths = SystemPaths::for_test(temp.path());
+        let fs = InMemoryFileSystem::new();
+        let remaining = [];
+        let safety = SafetyEngine::new(&fs, &paths, &remaining);
+        let app = AppEntry::new("a", "Demo", AppSource::Registry);
+
+        // A network share root is as destructive to remove as a drive root.
+        for path in [
+            Path::new(r"\\server\share"),
+            Path::new(r"\\server\share\"),
+            Path::new(r"\\server"),
+        ] {
+            assert!(
+                safety
+                    .assess_path(&app, path, &PathRole::Other)
+                    .hard_blocked,
+                "{} should be blocked",
+                path.display()
+            );
+        }
+
+        // Device-namespace spellings of protected trees must not slip through.
+        let system32 = paths.windows_dir.as_ref().unwrap().join("System32");
+        let verbatim = PathBuf::from(format!(r"\\?\{}", system32.display()));
+        let device = PathBuf::from(format!(r"\\.\{}", system32.display()));
+        for path in [
+            verbatim,
+            device,
+            PathBuf::from(r"\\?\Volume{00000000-0000-0000-0000-000000000000}\"),
+        ] {
+            assert!(
+                safety
+                    .assess_path(&app, &path, &PathRole::Other)
+                    .hard_blocked,
+                "{} should be blocked",
+                path.display()
+            );
+        }
+
+        // A normal folder on a share stays eligible, so network installs work.
+        assert!(
+            !safety
+                .assess_path(
+                    &app,
+                    Path::new(r"\\server\share\Demo"),
+                    &PathRole::InstallDirectory
+                )
+                .hard_blocked
+        );
     }
 
     #[test]

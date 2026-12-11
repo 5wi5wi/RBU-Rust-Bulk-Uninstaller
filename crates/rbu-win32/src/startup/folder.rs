@@ -183,17 +183,17 @@ fn command_for(path: &Path) -> String {
 }
 
 fn split_disabled_name(file_name: &str) -> (String, bool) {
-    if file_name.len() > DISABLED_SUFFIX.len()
-        && file_name[file_name.len() - DISABLED_SUFFIX.len()..]
-            .eq_ignore_ascii_case(DISABLED_SUFFIX)
-    {
-        (
-            file_name[..file_name.len() - DISABLED_SUFFIX.len()].to_string(),
-            false,
-        )
-    } else {
-        (file_name.to_string(), true)
+    let suffix_len = DISABLED_SUFFIX.len();
+    if let Some(index) = file_name.len().checked_sub(suffix_len) {
+        if index > 0 {
+            if let Some(suffix) = file_name.get(index..) {
+                if suffix.eq_ignore_ascii_case(DISABLED_SUFFIX) {
+                    return (file_name[..index].to_string(), false);
+                }
+            }
+        }
     }
+    (file_name.to_string(), true)
 }
 
 fn validate_name(name: &str) -> Result<&str, StartupError> {
@@ -225,6 +225,29 @@ mod tests {
         StartupFolders {
             user: Some(root.to_path_buf()),
             common: None,
+        }
+    }
+
+    #[test]
+    fn splits_disabled_names_without_byte_slicing_panics() {
+        let suffix = DISABLED_SUFFIX;
+        assert_eq!(
+            split_disabled_name(&format!("Demo.lnk{suffix}")),
+            ("Demo.lnk".to_string(), false)
+        );
+        assert_eq!(
+            split_disabled_name(&format!("Demo.lnk{}", suffix.to_ascii_uppercase())),
+            ("Demo.lnk".to_string(), false)
+        );
+        assert_eq!(split_disabled_name("a.lnk"), ("a.lnk".to_string(), true));
+        // The window that starts the suffix can fall inside a multi-byte
+        // character; slicing at that byte index must not panic.
+        for name in ["日本語版x.lnk", "és-ünïcode.exe", "日本語版"] {
+            assert_eq!(split_disabled_name(name), (name.to_string(), true));
+            assert_eq!(
+                split_disabled_name(&format!("{name}{suffix}")),
+                (name.to_string(), false)
+            );
         }
     }
 
