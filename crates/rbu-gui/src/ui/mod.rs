@@ -69,6 +69,24 @@ fn tint(color: Color32, alpha: u8) -> Color32 {
     Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), alpha)
 }
 
+/// Paints the 1.5px keyboard focus ring after a widget is on screen.
+///
+/// `egui` only draws a focus indicator for text fields, and every control built
+/// here replaces the stock widget painting, so each focusable control calls this
+/// once it has been added. `radius` is the widget's own corner radius; the ring
+/// sits one radius step outside it, matching [`fluent_checkbox`].
+pub fn focus_ring(ui: &Ui, response: &Response, radius: u8) {
+    if !response.has_focus() {
+        return;
+    }
+    ui.painter().rect_stroke(
+        response.rect.expand(1.5),
+        CornerRadius::same(radius.saturating_add(1)),
+        Stroke::new(1.5, theme::tokens(ui).focus),
+        StrokeKind::Outside,
+    );
+}
+
 /// Height of every painted badge or neutral pill.
 ///
 /// Explicit because a `Frame` cannot keep this height inside a centered table
@@ -251,6 +269,7 @@ pub fn nav_tab(ui: &mut Ui, selected: bool, text: &str, tooltip: &str) -> Respon
             tokens.accent,
         );
     }
+    focus_ring(ui, &response, 4);
     response.on_hover_text(tooltip)
 }
 
@@ -327,6 +346,7 @@ fn painted_chip(ui: &mut Ui, text: &str, tooltip: &str, visual: ChipVisual) -> R
         visual.text,
     );
     response.widget_info(|| WidgetInfo::selected(WidgetType::Checkbox, true, visual.active, text));
+    focus_ring(ui, &response, 13);
     response.on_hover_text(tooltip)
 }
 
@@ -453,6 +473,7 @@ pub fn segmented_toggle<T: PartialEq + Copy>(
                             )
                         })
                         .inner;
+                    focus_ring(ui, &response, 4);
                     if response.on_hover_text(*tooltip).clicked() {
                         picked = Some(*value);
                     }
@@ -563,8 +584,11 @@ pub fn fluent_checkbox(
 /// their true size and therefore wrap.
 pub fn secondary_visuals(ui: &mut Ui) {
     let tokens = *theme::tokens(ui);
-    let border = tint(tokens.border, 170);
-    let border_hover = tint(tokens.border_strong, 210);
+    // DESIGN.md: the secondary outline is the opaque `control_border` token, which
+    // is the one that clears 3:1 on both elevations. A translucent tint of
+    // `border` composites to ~1.19:1 and reads as a ghost button.
+    let border = tokens.control_border;
+    let border_hover = tokens.control_border_hover;
     let widgets = &mut ui.style_mut().visuals.widgets;
     widgets.noninteractive.weak_bg_fill = tokens.sunken;
     widgets.noninteractive.bg_stroke = Stroke::NONE;
@@ -633,41 +657,44 @@ pub fn primary_button(ui: &mut Ui, text: impl Into<String>) -> Response {
     } else {
         tokens.text_faint
     };
-    ui.scope(|ui| {
-        let widgets = &mut ui.style_mut().visuals.widgets;
-        widgets.noninteractive.weak_bg_fill = tokens.sunken;
-        widgets.inactive.weak_bg_fill = if enabled {
-            tokens.accent
-        } else {
-            tokens.sunken
-        };
-        widgets.hovered.weak_bg_fill = if enabled {
-            tokens.accent_hover
-        } else {
-            tokens.sunken
-        };
-        widgets.active.weak_bg_fill = if enabled {
-            tokens.accent_pressed
-        } else {
-            tokens.sunken
-        };
-        for state in [
-            &mut widgets.noninteractive,
-            &mut widgets.inactive,
-            &mut widgets.hovered,
-            &mut widgets.active,
-        ] {
-            state.bg_stroke = Stroke::NONE;
-        }
-        ui.add(
-            egui::Button::new(RichText::new(text.into()).size(13.0).color(color))
-                .frame(true)
-                .corner_radius(CornerRadius::same(6))
-                .wrap_mode(egui::TextWrapMode::Extend)
-                .min_size(egui::vec2(0.0, 28.0)),
-        )
-    })
-    .inner
+    let response = ui
+        .scope(|ui| {
+            let widgets = &mut ui.style_mut().visuals.widgets;
+            widgets.noninteractive.weak_bg_fill = tokens.sunken;
+            widgets.inactive.weak_bg_fill = if enabled {
+                tokens.accent
+            } else {
+                tokens.sunken
+            };
+            widgets.hovered.weak_bg_fill = if enabled {
+                tokens.accent_hover
+            } else {
+                tokens.sunken
+            };
+            widgets.active.weak_bg_fill = if enabled {
+                tokens.accent_pressed
+            } else {
+                tokens.sunken
+            };
+            for state in [
+                &mut widgets.noninteractive,
+                &mut widgets.inactive,
+                &mut widgets.hovered,
+                &mut widgets.active,
+            ] {
+                state.bg_stroke = Stroke::NONE;
+            }
+            ui.add(
+                egui::Button::new(RichText::new(text.into()).size(13.0).color(color))
+                    .frame(true)
+                    .corner_radius(CornerRadius::same(6))
+                    .wrap_mode(egui::TextWrapMode::Extend)
+                    .min_size(egui::vec2(0.0, 28.0)),
+            )
+        })
+        .inner;
+    focus_ring(ui, &response, 6);
+    response
 }
 
 pub fn secondary_button(ui: &mut Ui, text: impl Into<String>) -> Response {
@@ -679,11 +706,14 @@ pub fn secondary_button(ui: &mut Ui, text: impl Into<String>) -> Response {
         tokens.text_faint
     };
     let text = text.into();
-    ui.scope(|ui| {
-        secondary_visuals(ui);
-        ui.add(button_28(text, color))
-    })
-    .inner
+    let response = ui
+        .scope(|ui| {
+            secondary_visuals(ui);
+            ui.add(button_28(text, color))
+        })
+        .inner;
+    focus_ring(ui, &response, 6);
+    response
 }
 
 pub fn ghost_button(ui: &mut Ui, text: impl Into<String>) -> Response {
@@ -694,11 +724,14 @@ pub fn ghost_button(ui: &mut Ui, text: impl Into<String>) -> Response {
         tokens.text_faint
     };
     let text = text.into();
-    ui.scope(|ui| {
-        ghost_visuals(ui);
-        ui.add(button_28(text, color))
-    })
-    .inner
+    let response = ui
+        .scope(|ui| {
+            ghost_visuals(ui);
+            ui.add(button_28(text, color))
+        })
+        .inner;
+    focus_ring(ui, &response, 6);
+    response
 }
 
 pub fn danger_button(ui: &mut Ui, text: impl Into<String>) -> Response {
@@ -709,69 +742,77 @@ pub fn danger_button(ui: &mut Ui, text: impl Into<String>) -> Response {
     } else {
         tokens.text_faint
     };
-    ui.scope(|ui| {
-        let widgets = &mut ui.style_mut().visuals.widgets;
-        widgets.noninteractive.weak_bg_fill = tokens.sunken;
-        widgets.inactive.weak_bg_fill = if enabled {
-            tint(tokens.danger, 30)
-        } else {
-            tokens.sunken
-        };
-        widgets.hovered.weak_bg_fill = tint(tokens.danger, 48);
-        widgets.active.weak_bg_fill = tint(tokens.danger, 64);
-        for state in [
-            &mut widgets.noninteractive,
-            &mut widgets.inactive,
-            &mut widgets.hovered,
-            &mut widgets.active,
-        ] {
-            state.bg_stroke = Stroke::NONE;
-        }
-        ui.add(
-            egui::Button::new(RichText::new(text.into()).size(13.0).color(color))
-                .frame(true)
-                .corner_radius(CornerRadius::same(6))
-                .wrap_mode(egui::TextWrapMode::Extend)
-                .min_size(egui::vec2(0.0, 28.0)),
-        )
-    })
-    .inner
+    let response = ui
+        .scope(|ui| {
+            let widgets = &mut ui.style_mut().visuals.widgets;
+            widgets.noninteractive.weak_bg_fill = tokens.sunken;
+            widgets.inactive.weak_bg_fill = if enabled {
+                tint(tokens.danger, 28)
+            } else {
+                tokens.sunken
+            };
+            // Above 44 the danger label drops under 4.5:1 on the light canvas
+            // once the tint composites over it; 28/36/44 is the readable range.
+            widgets.hovered.weak_bg_fill = tint(tokens.danger, 36);
+            widgets.active.weak_bg_fill = tint(tokens.danger, 44);
+            for state in [
+                &mut widgets.noninteractive,
+                &mut widgets.inactive,
+                &mut widgets.hovered,
+                &mut widgets.active,
+            ] {
+                state.bg_stroke = Stroke::NONE;
+            }
+            ui.add(
+                egui::Button::new(RichText::new(text.into()).size(13.0).color(color))
+                    .frame(true)
+                    .corner_radius(CornerRadius::same(6))
+                    .wrap_mode(egui::TextWrapMode::Extend)
+                    .min_size(egui::vec2(0.0, 28.0)),
+            )
+        })
+        .inner;
+    focus_ring(ui, &response, 6);
+    response
 }
 
 pub fn danger_ghost_button(ui: &mut Ui, text: impl Into<String>) -> Response {
     let tokens = *theme::tokens(ui);
     let enabled = ui.is_enabled();
-    ui.scope(|ui| {
-        let visuals = &mut ui.style_mut().visuals;
-        visuals.override_text_color = (!enabled).then_some(tokens.text_faint);
-        let widgets = &mut visuals.widgets;
-        widgets.noninteractive.weak_bg_fill = Color32::TRANSPARENT;
-        widgets.inactive.weak_bg_fill = Color32::TRANSPARENT;
-        widgets.hovered.weak_bg_fill = tint(tokens.danger, 28);
-        widgets.active.weak_bg_fill = tint(tokens.danger, 44);
-        if enabled {
-            widgets.noninteractive.fg_stroke = Stroke::new(1.0, tokens.text_muted);
-            widgets.inactive.fg_stroke = Stroke::new(1.0, tokens.text_muted);
-            widgets.hovered.fg_stroke = Stroke::new(1.0, tokens.danger);
-            widgets.active.fg_stroke = Stroke::new(1.0, tokens.danger);
-        }
-        for state in [
-            &mut widgets.noninteractive,
-            &mut widgets.inactive,
-            &mut widgets.hovered,
-            &mut widgets.active,
-        ] {
-            state.bg_stroke = Stroke::NONE;
-        }
-        ui.add(
-            egui::Button::new(RichText::new(text.into()).size(13.0))
-                .frame(true)
-                .corner_radius(CornerRadius::same(6))
-                .wrap_mode(egui::TextWrapMode::Extend)
-                .min_size(egui::vec2(0.0, 28.0)),
-        )
-    })
-    .inner
+    let response = ui
+        .scope(|ui| {
+            let visuals = &mut ui.style_mut().visuals;
+            visuals.override_text_color = (!enabled).then_some(tokens.text_faint);
+            let widgets = &mut visuals.widgets;
+            widgets.noninteractive.weak_bg_fill = Color32::TRANSPARENT;
+            widgets.inactive.weak_bg_fill = Color32::TRANSPARENT;
+            widgets.hovered.weak_bg_fill = tint(tokens.danger, 22);
+            widgets.active.weak_bg_fill = tint(tokens.danger, 26);
+            if enabled {
+                widgets.noninteractive.fg_stroke = Stroke::new(1.0, tokens.text_muted);
+                widgets.inactive.fg_stroke = Stroke::new(1.0, tokens.text_muted);
+                widgets.hovered.fg_stroke = Stroke::new(1.0, tokens.danger);
+                widgets.active.fg_stroke = Stroke::new(1.0, tokens.danger);
+            }
+            for state in [
+                &mut widgets.noninteractive,
+                &mut widgets.inactive,
+                &mut widgets.hovered,
+                &mut widgets.active,
+            ] {
+                state.bg_stroke = Stroke::NONE;
+            }
+            ui.add(
+                egui::Button::new(RichText::new(text.into()).size(13.0))
+                    .frame(true)
+                    .corner_radius(CornerRadius::same(6))
+                    .wrap_mode(egui::TextWrapMode::Extend)
+                    .min_size(egui::vec2(0.0, 28.0)),
+            )
+        })
+        .inner;
+    focus_ring(ui, &response, 6);
+    response
 }
 
 /// Opaque 1px structural hairline across the available width.
@@ -879,5 +920,82 @@ pub fn cleanup_status_label(status: CleanupStatus) -> &'static str {
         CleanupStatus::Skipped => "Skipped",
         CleanupStatus::Failed => "Failed",
         CleanupStatus::DryRun => "Dry run",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_support::{paint, THEMES};
+
+    /// Widths of the painted strokes in `color`, so a test can prove a ring or a
+    /// hairline actually reached the screen instead of trusting the call site.
+    fn stroke_widths(shapes: &[egui::epaint::ClippedShape], color: Color32) -> Vec<f32> {
+        shapes
+            .iter()
+            .filter_map(|clipped| match &clipped.shape {
+                egui::Shape::Rect(rect) if rect.stroke.color == color => Some(rect.stroke.width),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn fills(shapes: &[egui::epaint::ClippedShape]) -> Vec<(Color32, Color32, f32)> {
+        shapes
+            .iter()
+            .filter_map(|clipped| match &clipped.shape {
+                egui::Shape::Rect(rect) => Some((rect.fill, rect.stroke.color, rect.stroke.width)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn focused_controls_paint_the_shared_ring() {
+        for theme in THEMES {
+            let dark = theme == crate::state::settings::ThemeSetting::Dark;
+            let focus = theme::tokens_for(dark).focus;
+            // Each control is painted alone: egui keeps one focused widget.
+            let chip = paint(600.0, 200.0, theme, |ui| {
+                let response = neutral_toggle_chip(ui, false, "Store apps", "tip");
+                response.request_focus();
+            });
+            assert!(
+                stroke_widths(&chip, focus)
+                    .iter()
+                    .any(|width| *width >= 1.5),
+                "{theme:?}: the focused chip painted no 1.5px focus ring"
+            );
+
+            let button = paint(600.0, 200.0, theme, |ui| {
+                let response = secondary_button(ui, "Rescan");
+                response.request_focus();
+            });
+            assert!(
+                stroke_widths(&button, focus)
+                    .iter()
+                    .any(|width| *width >= 1.5),
+                "{theme:?}: the focused button painted no 1.5px focus ring"
+            );
+        }
+    }
+
+    #[test]
+    fn secondary_buttons_use_the_opaque_control_outline() {
+        for theme in THEMES {
+            let dark = theme == crate::state::settings::ThemeSetting::Dark;
+            let tokens = theme::tokens_for(dark);
+            let shapes = paint(600.0, 200.0, theme, |ui| {
+                secondary_button(ui, "Rescan");
+            });
+            assert!(
+                fills(&shapes)
+                    .iter()
+                    .any(|(fill, stroke, width)| *fill == tokens.surface
+                        && *stroke == tokens.control_border
+                        && (*width - 1.0).abs() < f32::EPSILON),
+                "{theme:?}: the secondary button has no opaque control_border hairline"
+            );
+        }
     }
 }

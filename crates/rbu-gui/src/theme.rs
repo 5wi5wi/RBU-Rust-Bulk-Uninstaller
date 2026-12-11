@@ -29,7 +29,6 @@ pub struct Tokens {
     pub text: Color32,
     pub text_muted: Color32,
     pub text_faint: Color32,
-    pub placeholder: Color32,
     pub accent: Color32,
     pub accent_hover: Color32,
     pub accent_pressed: Color32,
@@ -37,7 +36,6 @@ pub struct Tokens {
     pub accent_soft: Color32,
     pub accent_border: Color32,
     pub selection: Color32,
-    pub selection_hover: Color32,
     pub focus: Color32,
     pub chip_on_bg: Color32,
     pub chip_on_border: Color32,
@@ -74,7 +72,6 @@ pub const LIGHT: Tokens = Tokens {
     text: Color32::from_rgb(24, 33, 45),
     text_muted: Color32::from_rgb(73, 85, 101),
     text_faint: Color32::from_rgb(96, 109, 126),
-    placeholder: Color32::from_rgb(160, 171, 186),
     accent: Color32::from_rgb(15, 108, 189),
     accent_hover: Color32::from_rgb(12, 92, 163),
     accent_pressed: Color32::from_rgb(10, 78, 139),
@@ -82,10 +79,9 @@ pub const LIGHT: Tokens = Tokens {
     accent_soft: Color32::from_rgb(232, 242, 252),
     accent_border: Color32::from_rgb(173, 207, 240),
     selection: Color32::from_rgb(232, 242, 253),
-    selection_hover: Color32::from_rgb(219, 235, 252),
     focus: Color32::from_rgb(15, 108, 189),
     chip_on_bg: Color32::from_rgb(255, 255, 255),
-    chip_on_border: Color32::from_rgb(190, 200, 214),
+    chip_on_border: Color32::from_rgb(130, 141, 157),
     success: Color32::from_rgb(26, 118, 58),
     success_soft: Color32::from_rgb(232, 245, 236),
     success_border: Color32::from_rgb(175, 220, 190),
@@ -118,8 +114,7 @@ pub const DARK: Tokens = Tokens {
     control_border_hover: Color32::from_rgb(122, 139, 163),
     text: Color32::from_rgb(233, 237, 243),
     text_muted: Color32::from_rgb(175, 185, 200),
-    text_faint: Color32::from_rgb(138, 149, 166),
-    placeholder: Color32::from_rgb(86, 97, 113),
+    text_faint: Color32::from_rgb(151, 162, 179),
     accent: Color32::from_rgb(34, 102, 198),
     accent_hover: Color32::from_rgb(42, 114, 214),
     accent_pressed: Color32::from_rgb(26, 86, 172),
@@ -127,10 +122,9 @@ pub const DARK: Tokens = Tokens {
     accent_soft: Color32::from_rgb(25, 45, 71),
     accent_border: Color32::from_rgb(54, 96, 150),
     selection: Color32::from_rgb(29, 51, 78),
-    selection_hover: Color32::from_rgb(35, 60, 91),
     focus: Color32::from_rgb(107, 173, 255),
     chip_on_bg: Color32::from_rgb(35, 44, 57),
-    chip_on_border: Color32::from_rgb(63, 76, 96),
+    chip_on_border: Color32::from_rgb(104, 118, 138),
     success: Color32::from_rgb(110, 204, 144),
     success_soft: Color32::from_rgb(21, 47, 34),
     success_border: Color32::from_rgb(40, 92, 65),
@@ -867,6 +861,73 @@ mod tests {
                 assert_contrast(tone, fill, 4.5, "badge tint");
             }
         }
+    }
+
+    /// States the curated table above does not cover: a selected row, the
+    /// selection rail, control outlines on their own fills, and the translucent
+    /// danger tints every destructive control composites over its parent.
+    #[test]
+    fn interactive_states_meet_contrast_targets() {
+        for (palette, label) in [(&LIGHT, "light"), (&DARK, "dark")] {
+            // Selected rows keep neutral and faint text.
+            for color in [palette.text, palette.text_muted, palette.text_faint] {
+                assert_contrast(
+                    color,
+                    palette.selection,
+                    4.5,
+                    &format!("{label} selected row text"),
+                );
+            }
+            // The 3px selection rail is the only non-text cue left in the table.
+            assert_contrast(
+                palette.accent_text,
+                palette.selection,
+                3.0,
+                &format!("{label} selection rail"),
+            );
+            // Control outlines that sit on a fill other than surface/canvas.
+            assert_contrast(
+                palette.control_border,
+                palette.input_bg,
+                3.0,
+                &format!("{label} search field outline"),
+            );
+            assert_contrast(
+                palette.chip_on_border,
+                palette.chip_on_bg,
+                3.0,
+                &format!("{label} active chip outline"),
+            );
+            // Danger buttons: translucent tint over the card and over the canvas.
+            for background in [palette.surface, palette.canvas] {
+                for alpha in [28, 36, 44] {
+                    let fill = over(tinted(palette.danger, alpha), background);
+                    assert_contrast(
+                        palette.danger,
+                        fill,
+                        4.5,
+                        &format!(
+                            "{label} danger button {alpha} over {}",
+                            describe(background)
+                        ),
+                    );
+                }
+            }
+            // Danger ghost actions sit on a selected startup row.
+            for alpha in [22, 26] {
+                let fill = over(tinted(palette.danger, alpha), palette.selection);
+                assert_contrast(
+                    palette.danger,
+                    fill,
+                    4.5,
+                    &format!("{label} danger ghost {alpha}"),
+                );
+            }
+        }
+    }
+
+    fn describe(color: Color32) -> String {
+        format!("#{:02X}{:02X}{:02X}", color.r(), color.g(), color.b())
     }
 
     #[test]

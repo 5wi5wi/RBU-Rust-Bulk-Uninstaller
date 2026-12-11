@@ -24,6 +24,8 @@ const DATE_WIDTH: f32 = 108.0;
 const SOURCE_WIDTH: f32 = 96.0;
 const RECLAIMED_WIDTH: f32 = 92.0;
 const OUTCOME_WIDTH: f32 = 122.0;
+/// Leading inset of the first table column, shared with the app table's gutter.
+const CELL_INSET: f32 = 10.0;
 
 /// Open/closed state plus the transient bits the modal owns.
 #[derive(Default)]
@@ -224,7 +226,12 @@ fn table(ui: &mut egui::Ui, entries: &[&UninstallHistoryEntry], tokens: &theme::
                 .column(Column::exact(reclaimed))
                 .column(Column::exact(outcome))
                 .header(HEADER_HEIGHT, |mut header| {
-                    header.col(|ui| header_label(ui, "Date (UTC)", tokens, false));
+                    header.col(|ui| {
+                        // Match the app table's leading inset so the first column
+                        // never starts on the card stroke.
+                        ui.add_space(CELL_INSET);
+                        header_label(ui, "Date (UTC)", tokens, false);
+                    });
                     header.col(|ui| header_label(ui, "Application", tokens, false));
                     header.col(|ui| header_label(ui, "Source", tokens, false));
                     header.col(|ui| header_label(ui, "Reclaimed", tokens, true));
@@ -235,6 +242,7 @@ fn table(ui: &mut egui::Ui, entries: &[&UninstallHistoryEntry], tokens: &theme::
                         let entry = entries[row.index()];
                         row.col(|ui| {
                             row_divider(ui, card, tokens);
+                            ui.add_space(CELL_INSET);
                             ui.label(
                                 RichText::new(format_timestamp(entry.timestamp))
                                     .font(egui::FontId::monospace(11.5))
@@ -280,7 +288,7 @@ fn table(ui: &mut egui::Ui, entries: &[&UninstallHistoryEntry], tokens: &theme::
                             );
                             ui.painter().galley(
                                 egui::pos2(
-                                    rect.right() - 8.0 - galley.size().x,
+                                    rect.right() - crate::ui::table::SIZE_GUTTER - galley.size().x,
                                     rect.center().y - galley.size().y / 2.0,
                                 ),
                                 galley,
@@ -325,7 +333,7 @@ fn header_label(ui: &mut egui::Ui, text: &str, tokens: &theme::Tokens, right: bo
             ui.allocate_exact_size(Vec2::new(ui.available_width(), 16.0), egui::Sense::hover());
         ui.painter().galley(
             egui::pos2(
-                rect.right() - 8.0 - galley.size().x,
+                rect.right() - crate::ui::table::SIZE_GUTTER - galley.size().x,
                 rect.center().y - galley.size().y / 2.0,
             ),
             galley,

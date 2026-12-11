@@ -132,7 +132,7 @@ fn window_button(ui: &mut Ui, glyph: Glyph, label: &str, close: bool) -> Respons
         ui.painter().rect_stroke(
             rect.shrink(2.0),
             0.0,
-            Stroke::new(1.0, tokens.focus),
+            Stroke::new(1.5, tokens.focus),
             StrokeKind::Inside,
         );
     }

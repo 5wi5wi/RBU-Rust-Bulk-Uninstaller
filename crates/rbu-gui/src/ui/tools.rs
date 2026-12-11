@@ -32,6 +32,7 @@ pub fn menu(
     commands: &std::sync::mpsc::Sender<GuiCommand>,
     wizard_open: bool,
     can_scan: bool,
+    history_ready: bool,
 ) -> bool {
     let tokens = *theme::tokens(ui);
     let font = egui::FontId::proportional(12.5);
@@ -154,7 +155,14 @@ pub fn menu(
                 action = Some(MenuAction::RestorePoint);
                 ui.close();
             }
-            if ui.add(menu_item("Uninstall history…")).clicked() {
+            // The log path is only known once the worker reports Ready, so the
+            // entry stays disabled until then: opening an unloaded modal would
+            // paint nothing while still suppressing every shortcut.
+            if ui
+                .add_enabled(history_ready, menu_item("Uninstall history…"))
+                .on_disabled_hover_text("The app scan is still starting")
+                .clicked()
+            {
                 action = Some(MenuAction::History);
                 ui.close();
             }
@@ -281,21 +289,28 @@ pub fn show(
                         let can_delete =
                             elevated && can_scan && !state.deleting && !state.scanning
                                 && !state.selected.is_empty();
-                        let mut delete = false;
+                        let count = state.selected.len();
                         ui.add_enabled_ui(can_delete, |ui| {
-                            delete = danger_button(
-                                ui,
-                                format!("Delete selected ({})", state.selected.len()),
-                            )
-                            .clicked();
+                            if state.delete_armed {
+                                if danger_button(ui, format!("Confirm delete ({count})")).clicked()
+                                {
+                                    let paths = state.selected_paths();
+                                    state.begin_delete();
+                                    commands
+                                        .send(GuiCommand::DeleteProgramFilesFolders { paths })
+                                        .ok();
+                                }
+                                if ghost_button(ui, "Keep").clicked() {
+                                    state.delete_armed = false;
+                                }
+                            } else if danger_button(ui, format!("Delete selected ({count})"))
+                                .clicked()
+                            {
+                                // Deleting folders is irreversible, so the first
+                                // click only arms the action.
+                                state.delete_armed = true;
+                            }
                         });
-                        if delete {
-                            let paths = state.selected_paths();
-                            state.begin_delete();
-                            commands
-                                .send(GuiCommand::DeleteProgramFilesFolders { paths })
-                                .ok();
-                        }
 
                         if ui
                             .add_enabled_ui(can_scan && !state.deleting, |ui| {
@@ -477,7 +492,11 @@ fn folder_row(
                     "Unclaimed leftover"
                 },
                 tone,
-                "",
+                if candidate.empty {
+                    "The folder is empty and can be removed safely"
+                } else {
+                    "No installed application claims this folder"
+                },
             );
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.label(
@@ -584,6 +603,7 @@ mod tests {
                     &mut HistoryUiState::default(),
                     &commands,
                     false,
+                    true,
                     true,
                 );
             });

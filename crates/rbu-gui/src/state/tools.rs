@@ -23,6 +23,9 @@ pub struct ProgramFilesState {
     pub selected: BTreeSet<PathBuf>,
     pub deletions: Vec<FolderDeletion>,
     pub error: Option<String>,
+    /// First activation of `Delete selected` arms the inline confirmation, the
+    /// same two-step friction the history modal uses for `Clear history`.
+    pub delete_armed: bool,
 }
 
 impl ProgramFilesState {
@@ -38,6 +41,7 @@ impl ProgramFilesState {
         self.selected.clear();
         self.deletions.clear();
         self.error = None;
+        self.delete_armed = false;
     }
 
     pub fn on_ready(&mut self, report: ProgramFilesReport) {
@@ -49,11 +53,13 @@ impl ProgramFilesState {
             .map(|candidate| candidate.path.clone())
             .collect();
         self.report = Some(report);
+        self.delete_armed = false;
     }
 
     pub fn begin_delete(&mut self) {
         self.deleting = true;
         self.error = None;
+        self.delete_armed = false;
     }
 
     pub fn on_deleted(&mut self, deletions: Vec<FolderDeletion>, report: ProgramFilesReport) {
@@ -72,6 +78,8 @@ impl ProgramFilesState {
         if !self.selected.remove(path) {
             self.selected.insert(path.clone());
         }
+        // A changed target set invalidates an armed confirmation.
+        self.delete_armed = false;
     }
 
     pub fn selected_paths(&self) -> Vec<PathBuf> {

@@ -435,7 +435,9 @@ pub fn show(
         .inner_margin(egui::Margin::symmetric(12, 8));
     let output = card
         .show(ui, |ui| {
-            let width = ui.available_width();
+            // The hint threshold is a window breakpoint, so it must not be
+            // measured against the card, which is already inset twice.
+            let window_width = ui.ctx().content_rect().width();
             let hidden = summary.hidden_games;
             let shown_count = summary.shown();
             let total = summary.total_bytes;
@@ -494,7 +496,7 @@ pub fn show(
                     output.set_scale = Some(picked);
                 }
             }
-                    if width >= HEADER_HINT_WIDTH {
+                    if window_width >= HEADER_HINT_WIDTH {
                         ui.label(
                             egui::RichText::new("Click to inspect · Ctrl+Click selects")
                                 .size(10.5)
@@ -628,6 +630,16 @@ fn chevron(ui: &mut Ui, expanded: bool) -> bool {
     if response.hovered() {
         ui.painter().rect_filled(rect, 4.0, tokens.overlay_hover);
     }
+    // Painted controls are invisible to AccessKit and to Tab users unless they
+    // label themselves and draw the shared focus ring.
+    let label = if expanded {
+        "Collapse disk footprint"
+    } else {
+        "Expand disk footprint"
+    };
+    response.widget_info(|| {
+        egui::WidgetInfo::selected(egui::WidgetType::Button, true, expanded, label)
+    });
     let color = if response.hovered() {
         tokens.text
     } else {
@@ -649,7 +661,8 @@ fn chevron(ui: &mut Ui, expanded: bool) -> bool {
     };
     ui.painter()
         .add(Shape::convex_polygon(points, color, Stroke::NONE));
-    response.clicked()
+    crate::ui::focus_ring(ui, &response, 4);
+    response.on_hover_text(label).clicked()
 }
 
 fn draw_label(
@@ -681,7 +694,7 @@ fn draw_label(
             rect.left_top() + vec2(5.0, 19.0),
             Align2::LEFT_TOP,
             format_size(Some(bytes)),
-            FontId::new(10.5, egui::FontFamily::Proportional),
+            FontId::new(10.5, egui::FontFamily::Monospace),
             foreground,
         );
     }

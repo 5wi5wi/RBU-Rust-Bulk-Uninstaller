@@ -168,15 +168,21 @@ fn header(ui: &mut egui::Ui, info: &UpdateInfo, state: &UpdateUiState) {
 
 fn notes(ui: &mut egui::Ui, info: &UpdateInfo, tokens: &theme::Tokens) {
     let summary = info.summary(NOTES_LIMIT);
-    if summary.is_empty() {
-        return;
-    }
     ui.label(
         RichText::new("Release notes")
             .size(11.5)
             .color(tokens.text_faint),
     );
     ui.add_space(3.0);
+    if summary.is_empty() {
+        // A missing section reads as a rendering bug; say there is nothing.
+        ui.label(
+            RichText::new("No release notes were provided for this version.")
+                .size(12.0)
+                .color(tokens.text_muted),
+        );
+        return;
+    }
     egui::Frame::new()
         .fill(tokens.sunken)
         .stroke(Stroke::new(1.0, tokens.border))

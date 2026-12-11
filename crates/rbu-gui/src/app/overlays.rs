@@ -1,0 +1,52 @@
+//! Modal and dialog coordination: every overlay is painted after the main
+//! workspace so a dialog always owns the frame it opens in.
+
+use super::*;
+
+impl RbuApp {
+    /// Paints the tool dialogs, notes, the startup confirmation, history, and
+    /// the update prompt. Returns nothing: each dialog folds its own result
+    /// back into app state.
+    pub(super) fn show_overlays(&mut self, ctx: &egui::Context) {
+        let tool_restart = if self.wizard.open {
+            false
+        } else {
+            ui::tools::show(
+                ctx,
+                &mut self.tools,
+                &self.command_tx,
+                self.elevated,
+                self.apps_loaded && !self.scanning,
+            )
+        };
+        if tool_restart {
+            self.restart_elevated();
+        }
+
+        let dead_restart = ui::dead_registry::show(
+            ctx,
+            &mut self.dead_registry,
+            &self.command_tx,
+            self.elevated,
+            self.apps_loaded && !self.scanning,
+        );
+        if dead_restart {
+            self.restart_elevated();
+        }
+
+        if let Some((app_id, note)) = ui::notes::show(ctx, &mut self.note_editor) {
+            self.model.set_note(&app_id, note);
+            self.settings_dirty = true;
+            self.status = Some(StatusMessage {
+                text: "Custom note saved".into(),
+                error: false,
+                at: Instant::now(),
+            });
+        }
+        ui::startup::show_delete_confirm(ctx, &mut self.startup, &self.command_tx);
+        if let Some(history) = self.history.as_mut() {
+            ui::history::show(ctx, &mut self.history_ui, history);
+        }
+        ui::update::show(ctx, &mut self.update_ui, &self.command_tx);
+    }
+}

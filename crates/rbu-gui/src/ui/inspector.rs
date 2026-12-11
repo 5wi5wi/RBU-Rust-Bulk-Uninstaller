@@ -3,7 +3,7 @@ use std::sync::mpsc::Sender;
 
 use egui::{
     pos2, Align, Color32, CornerRadius, FontId, Layout, Margin, Response, RichText, Sense, Stroke,
-    StrokeKind, Ui, Vec2,
+    Ui, Vec2,
 };
 use rbu_core::AppEntry;
 
@@ -118,7 +118,8 @@ fn body(
                                 .color(tokens.text_muted),
                         )
                         .truncate(),
-                    );
+                    )
+                    .on_hover_text(app.publisher.as_deref().unwrap_or("Unknown publisher"));
                 });
             });
         });
@@ -211,23 +212,20 @@ fn body(
         // buttons: a scoped helper would claim the rest of the row and never wrap.
         super::secondary_visuals(ui);
         let open = app.install_location.is_some();
-        if ui
-            .add_enabled(open, row_action_button(ui, "Open folder", open))
-            .clicked()
-        {
+        if row_button(ui, open, row_action_button(ui, "Open folder", open)).clicked() {
             actions.push(RowAction::OpenInstallDir(app.id.clone()));
         }
         let regedit = app.registry_key.is_some();
-        if ui
-            .add_enabled(regedit, row_action_button(ui, "Regedit", regedit))
-            .clicked()
-        {
+        if row_button(ui, regedit, row_action_button(ui, "Regedit", regedit)).clicked() {
             actions.push(RowAction::OpenRegedit(app.id.clone()));
         }
         let has_command = command.is_some();
-        let copy = ui
-            .add_enabled(has_command, row_action_button(ui, "Copy cmd", has_command))
-            .on_hover_text("Copy uninstall command");
+        let copy = row_button(
+            ui,
+            has_command,
+            row_action_button(ui, "Copy cmd", has_command),
+        )
+        .on_hover_text("Copy uninstall command");
         if copy.clicked() {
             if let Some(command) = command {
                 actions.push(RowAction::Copy {
@@ -244,25 +242,27 @@ fn body(
             "Verify signature"
         };
         let can_verify = has_uninstaller && !verifying;
-        let verify = ui
-            .add_enabled(can_verify, row_action_button(ui, verify_label, can_verify))
-            .on_hover_text("Check the Authenticode signature of the uninstaller")
-            .on_disabled_hover_text("No local uninstaller executable was found");
+        let verify = row_button(
+            ui,
+            can_verify,
+            row_action_button(ui, verify_label, can_verify),
+        )
+        .on_hover_text("Check the Authenticode signature of the uninstaller")
+        .on_disabled_hover_text("No local uninstaller executable was found");
         if verify.clicked() {
             actions.push(RowAction::VerifySignature(app.id.clone()));
         }
-        let digest = ui
-            .add_enabled(
-                has_uninstaller,
-                row_action_button(ui, "SHA-256", has_uninstaller),
-            )
-            .on_hover_text("Copy the SHA-256 of the uninstaller executable")
-            .on_disabled_hover_text("No local uninstaller executable was found");
+        let digest = row_button(
+            ui,
+            has_uninstaller,
+            row_action_button(ui, "SHA-256", has_uninstaller),
+        )
+        .on_hover_text("Copy the SHA-256 of the uninstaller executable")
+        .on_disabled_hover_text("No local uninstaller executable was found");
         if digest.clicked() {
             actions.push(RowAction::CopyUninstallerDigest(app.id.clone()));
         }
-        if ui
-            .add(row_action_button(ui, "Search web", true))
+        if row_button(ui, true, row_action_button(ui, "Search web", true))
             .on_hover_text("Search the web for this app")
             .clicked()
         {
@@ -281,8 +281,7 @@ fn body(
             "Keep this app out of the Applications list"
         };
         super::ghost_visuals(ui);
-        if ui
-            .add(row_ghost_button(ui, hide_label, true))
+        if row_button(ui, true, row_ghost_button(ui, hide_label, true))
             .on_hover_text(hide_tip)
             .clicked()
         {
@@ -370,12 +369,7 @@ fn close_button(ui: &mut Ui) -> bool {
         stroke,
     );
     if response.has_focus() {
-        ui.painter().rect_stroke(
-            rect.shrink(1.0),
-            CornerRadius::same(5),
-            Stroke::new(1.5, tokens.focus),
-            StrokeKind::Inside,
-        );
+        super::focus_ring(ui, &response, 6);
     }
     response
         .widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, "Close details"));
@@ -392,41 +386,51 @@ fn primary_cta(ui: &mut Ui, text: &str) -> Response {
         tokens.text_faint
     };
     let width = ui.available_width();
-    ui.scope(|ui| {
-        let widgets = &mut ui.style_mut().visuals.widgets;
-        for state in [
-            &mut widgets.noninteractive,
-            &mut widgets.inactive,
-            &mut widgets.hovered,
-            &mut widgets.active,
-        ] {
-            state.bg_stroke = Stroke::NONE;
-            state.corner_radius = CornerRadius::same(6);
-        }
-        widgets.noninteractive.weak_bg_fill = tokens.sunken;
-        widgets.inactive.weak_bg_fill = if enabled {
-            tokens.accent
-        } else {
-            tokens.sunken
-        };
-        widgets.hovered.weak_bg_fill = if enabled {
-            tokens.accent_hover
-        } else {
-            tokens.sunken
-        };
-        widgets.active.weak_bg_fill = if enabled {
-            tokens.accent_pressed
-        } else {
-            tokens.sunken
-        };
-        ui.add_sized(
-            [width, CTA_HEIGHT],
-            egui::Button::new(RichText::new(text).size(13.0).color(color))
-                .frame(true)
-                .corner_radius(CornerRadius::same(6)),
-        )
-    })
-    .inner
+    let response = ui
+        .scope(|ui| {
+            let widgets = &mut ui.style_mut().visuals.widgets;
+            for state in [
+                &mut widgets.noninteractive,
+                &mut widgets.inactive,
+                &mut widgets.hovered,
+                &mut widgets.active,
+            ] {
+                state.bg_stroke = Stroke::NONE;
+                state.corner_radius = CornerRadius::same(6);
+            }
+            widgets.noninteractive.weak_bg_fill = tokens.sunken;
+            widgets.inactive.weak_bg_fill = if enabled {
+                tokens.accent
+            } else {
+                tokens.sunken
+            };
+            widgets.hovered.weak_bg_fill = if enabled {
+                tokens.accent_hover
+            } else {
+                tokens.sunken
+            };
+            widgets.active.weak_bg_fill = if enabled {
+                tokens.accent_pressed
+            } else {
+                tokens.sunken
+            };
+            ui.add_sized(
+                [width, CTA_HEIGHT],
+                egui::Button::new(RichText::new(text).size(13.0).color(color))
+                    .frame(true)
+                    .corner_radius(CornerRadius::same(6)),
+            )
+        })
+        .inner;
+    super::focus_ring(ui, &response, 6);
+    response
+}
+
+/// Adds a wrapping-row button and paints its focus ring.
+fn row_button(ui: &mut Ui, enabled: bool, button: egui::Button<'static>) -> Response {
+    let response = ui.add_enabled(enabled, button);
+    super::focus_ring(ui, &response, 6);
+    response
 }
 
 fn section(ui: &mut Ui, title: &str) {
@@ -445,8 +449,9 @@ fn field(ui: &mut Ui, label: &str, value: &str, mono: bool) {
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             let width = ui.available_width();
             let text = if mono {
+                // DESIGN.md: mono is 11.5 everywhere except inside a mono block.
                 RichText::new(value)
-                    .font(FontId::monospace(11.0))
+                    .font(FontId::monospace(11.5))
                     .color(tokens.text)
             } else {
                 RichText::new(value).size(12.0).color(tokens.text)
