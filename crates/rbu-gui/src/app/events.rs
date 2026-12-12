@@ -16,6 +16,13 @@ impl RbuApp {
                     warnings,
                     elevated,
                 } => {
+                    // The worker loads the same file the window already read, so a
+                    // preference the user changed before this event arrived is
+                    // newer than the file and must not be reverted. Read it before
+                    // the owned fields below are moved out.
+                    if !self.wizard_prefs_edited {
+                        self.wizard_prefs = WizardPreferences::from_persisted(&state);
+                    }
                     self.model.filters = state.filters;
                     self.model.sort = state.sort;
                     self.model.load_notes(state.notes);

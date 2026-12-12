@@ -117,15 +117,25 @@ impl RbuApp {
                             self.change_tab(Tab::Hidden);
                         }
                         ui.add_space(6.0);
-                        ui::tools::menu(
+                        if let Some(preferences) = ui::tools::menu(
                             ui,
                             &mut self.tools,
                             &mut self.history_ui,
-                            &self.command_tx,
-                            self.wizard.open,
-                            self.apps_loaded && !self.scanning,
-                            self.history.is_some(),
-                        );
+                            ui::tools::MenuContext {
+                                commands: &self.command_tx,
+                                preferences: self.wizard_prefs,
+                                wizard_open: self.wizard.open,
+                                can_scan: self.apps_loaded && !self.scanning,
+                                history_ready: self.history.is_some(),
+                            },
+                        ) {
+                            // Keep an open wizard's cards on the same values, then
+                            // persist the new defaults for future runs.
+                            self.wizard_prefs = preferences;
+                            self.wizard_prefs_edited = true;
+                            self.wizard.options = preferences.options();
+                            self.settings_dirty = true;
+                        }
 
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             if let Some(action) = ui::chrome::window_controls(ui, maximized) {

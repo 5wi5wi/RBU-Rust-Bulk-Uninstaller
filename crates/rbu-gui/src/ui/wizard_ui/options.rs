@@ -26,15 +26,15 @@ pub(super) fn show(
             ui,
             &mut wizard.options.quiet,
             "Quiet mode",
-            "Use silent commands when available; otherwise run interactively.",
-            "Use silent uninstall commands when available; otherwise run interactively",
+            "Use silent commands when available; otherwise run interactively. This choice is remembered.",
+            "Use silent uninstall commands when available; otherwise run interactively. The choice is saved for new uninstall runs.",
         );
         option_row(
             ui,
             &mut wizard.options.kill_locking,
             "Automatically end locking processes",
-            "When off, each locked app asks for consent before processes are ended.",
-            "When off, each locked app asks for consent before processes are ended",
+            "When off, each locked app asks for consent; this choice is remembered.",
+            "When off, each locked app asks for consent before processes are ended. The choice is saved for new uninstall runs.",
         );
     });
     ui.add_space(8.0);
@@ -46,15 +46,15 @@ pub(super) fn show(
             ui,
             &mut wizard.options.restore_point,
             "Create restore point",
-            "Needs elevation. If creation fails, the bulk run aborts.",
-            "Restore point creation needs elevation; failure aborts the bulk run",
+            "Needs elevation. If creation fails, the bulk run aborts; this choice is remembered.",
+            "Restore point creation needs elevation; failure aborts the bulk run. The choice is saved for new uninstall runs.",
         );
         option_row(
             ui,
             &mut wizard.options.backup_registry,
             "Back up registry leftovers before cleanup",
-            "Registry leftovers always need a .reg backup; otherwise they are kept.",
-            "Registry leftovers always need a .reg backup. If this is off, registry leftovers are kept and only files are cleaned.",
+            "Registry leftovers always need a .reg backup; otherwise they are kept. This choice is remembered.",
+            "Registry leftovers always need a .reg backup. If this is off, registry leftovers are kept and only files are cleaned. The choice is saved for new uninstall runs.",
         );
     });
 

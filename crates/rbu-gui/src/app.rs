@@ -14,7 +14,7 @@ use crate::state::settings::{PersistedState, Tab, ThemeSetting, TreemapScale, Wi
 use crate::state::sort::source_label;
 use crate::state::tools::ToolsState;
 use crate::state::view_model::{format_size, AppListModel};
-use crate::state::wizard::WizardState;
+use crate::state::wizard::{WizardOptions, WizardPreferences, WizardState};
 use crate::theme;
 use crate::ui;
 use crate::ui::chrome::WindowAction;
@@ -70,6 +70,11 @@ pub struct RbuApp {
     show_treemap: bool,
     treemap_scale: TreemapScale,
     treemap_hide_games: bool,
+    /// The four saved wizard defaults the Tools ▾ Settings rows edit.
+    wizard_prefs: WizardPreferences,
+    /// Set when a preference changed before the worker reported `Ready`, so the
+    /// late load cannot revert the user's newer choice.
+    wizard_prefs_edited: bool,
     treemap: ui::treemap::TreemapCache,
     /// One-shot request to scroll the table to this app id.
     scroll_to_focused: Option<ScrollRequest>,
@@ -85,6 +90,7 @@ impl RbuApp {
         cc: &eframe::CreationContext<'_>,
         restore: Option<RestartState>,
         window: Option<WindowPlacement>,
+        wizard_prefs: WizardPreferences,
     ) -> Self {
         theme::install_fonts(&cc.egui_ctx);
         let (command_tx, event_rx) = worker::spawn(cc.egui_ctx.clone());
@@ -143,6 +149,8 @@ impl RbuApp {
             show_treemap: true,
             treemap_scale: TreemapScale::default(),
             treemap_hide_games: false,
+            wizard_prefs,
+            wizard_prefs_edited: false,
             treemap: ui::treemap::TreemapCache::default(),
             scroll_to_focused: None,
             window,
@@ -164,6 +172,12 @@ impl RbuApp {
             error: true,
             at: Instant::now(),
         });
+    }
+
+    /// Starting options for a new uninstall run: the four persisted preferences
+    /// seed the Options and Safety cards.
+    fn wizard_options(&self) -> WizardOptions {
+        self.wizard_prefs.options()
     }
 }
 
@@ -251,6 +265,12 @@ impl eframe::App for RbuApp {
         {
             ctx.request_repaint_after(Duration::from_millis(100));
         }
+    }
+
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        // The close frame normally flushes, but an exit path that never sees one
+        // must still persist whatever the last frame changed.
+        self.flush_persist(true);
     }
 }
 

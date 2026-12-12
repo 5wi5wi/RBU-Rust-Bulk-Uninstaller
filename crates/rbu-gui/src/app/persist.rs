@@ -15,6 +15,10 @@ impl RbuApp {
             show_treemap: self.show_treemap,
             treemap_scale: self.treemap_scale,
             treemap_hide_games: self.treemap_hide_games,
+            quiet: self.wizard_prefs.quiet,
+            kill_locking: self.wizard_prefs.kill_locking,
+            create_restore_point: self.wizard_prefs.restore_point,
+            backup_registry: self.wizard_prefs.backup_registry,
             hidden_app_ids: self.model.hidden.clone(),
             window: self.window,
         }
@@ -142,3 +146,80 @@ impl RbuApp {
 }
 
 const WINDOW_SAVE_DEBOUNCE: Duration = Duration::from_millis(600);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::state::settings::load_state;
+    use crate::state::wizard::WizardState;
+    use rbu_core::{AppEntry, AppSource};
+
+    /// The four rows the Settings menu and the wizard can flip, all away from
+    /// their built-in defaults.
+    fn toggled() -> WizardPreferences {
+        WizardPreferences {
+            quiet: false,
+            kill_locking: true,
+            restore_point: false,
+            backup_registry: false,
+        }
+    }
+
+    #[test]
+    fn all_four_wizard_options_survive_a_save_and_reload() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("gui-state.json");
+        let toggled = toggled();
+
+        // What the frame-end snapshot hands the writer after all four flips.
+        let saved = PersistedState {
+            quiet: toggled.quiet,
+            kill_locking: toggled.kill_locking,
+            create_restore_point: toggled.restore_point,
+            backup_registry: toggled.backup_registry,
+            ..PersistedState::default()
+        };
+        let service = PersistService::spawn(path.clone());
+        service.save(saved.clone());
+        // The window-closing path writes synchronously after the queued save.
+        service.save_now(&saved).unwrap();
+
+        // A fresh launch reads the file back...
+        let loaded = load_state(&path);
+        assert!(loaded.warning.is_none());
+        let restored = WizardPreferences::from_persisted(&loaded.state);
+        assert_eq!(restored, toggled);
+
+        // ...and seeds the next wizard session with all four choices.
+        let mut wizard = WizardState::default();
+        wizard.open_with_options(
+            vec![AppEntry::new("a", "a", AppSource::Registry)],
+            restored.options(),
+        );
+        assert_eq!(wizard.options, toggled.options());
+        assert!(!wizard.options.quiet);
+        assert!(wizard.options.kill_locking);
+        assert!(!wizard.options.restore_point);
+        assert!(!wizard.options.backup_registry);
+    }
+
+    #[test]
+    fn synchronous_flush_wins_over_queued_saves() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("gui-state.json");
+        let service = PersistService::spawn(path.clone());
+        let stale = PersistedState::default();
+        let newest = PersistedState {
+            quiet: false,
+            kill_locking: true,
+            create_restore_point: false,
+            backup_registry: false,
+            ..PersistedState::default()
+        };
+        // An older async save is still queued when the window closes; the final
+        // synchronous write must not be overwritten by it afterwards.
+        service.save(stale);
+        service.save_now(&newest).unwrap();
+        assert_eq!(load_state(&path).state, newest);
+    }
+}

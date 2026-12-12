@@ -5,11 +5,12 @@ use rbu_core::{ConfidenceLevel, ProgramFilesCandidate, ProgramFilesReport, Remov
 
 use crate::state::tools::{is_selectable, ToolsState};
 use crate::state::view_model::format_size;
+use crate::state::wizard::WizardPreferences;
 use crate::theme;
 use crate::ui::history::HistoryUiState;
 use crate::ui::{
-    self, badge, confidence_tone, danger_button, ghost_button, notice, secondary_button,
-    section_title, Tone,
+    self, badge, confidence_tone, danger_button, fluent_checkbox, ghost_button, notice,
+    secondary_button, section_title, Tone,
 };
 use crate::worker::{FolderDeletion, GuiCommand};
 
@@ -24,16 +25,31 @@ const TRIGGER_HEIGHT: f32 = 28.0;
 const MENU_WIDTH: f32 = 248.0;
 const ITEM_HEIGHT: f32 = 30.0;
 
-/// Top-bar Tools dropdown. Returns `true` when a restart as admin was requested.
+/// Frame inputs the Tools menu cannot derive from its own state.
+pub struct MenuContext<'a> {
+    pub commands: &'a std::sync::mpsc::Sender<GuiCommand>,
+    /// The saved wizard defaults the Settings group edits.
+    pub preferences: WizardPreferences,
+    pub wizard_open: bool,
+    pub can_scan: bool,
+    pub history_ready: bool,
+}
+
+/// Top-bar Tools dropdown. Returns `Some(preferences)` when a Settings toggle
+/// changed a saved default for future uninstall runs.
 pub fn menu(
     ui: &mut egui::Ui,
     tools: &mut ToolsState,
     history: &mut HistoryUiState,
-    commands: &std::sync::mpsc::Sender<GuiCommand>,
-    wizard_open: bool,
-    can_scan: bool,
-    history_ready: bool,
-) -> bool {
+    context: MenuContext<'_>,
+) -> Option<WizardPreferences> {
+    let MenuContext {
+        commands,
+        preferences,
+        wizard_open,
+        can_scan,
+        history_ready,
+    } = context;
     let tokens = *theme::tokens(ui);
     let font = egui::FontId::proportional(12.5);
     let text_width = ui
@@ -107,7 +123,11 @@ pub fn menu(
     );
 
     let mut action = None;
+    let mut preferred = preferences;
     egui::Popup::menu(&response)
+        // Flipping a Settings toggle must not dismiss the menu; the action rows
+        // below still close it explicitly.
+        .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
         .style(move |style: &mut egui::Style| {
             style.visuals.window_fill = tokens.raised;
             style.visuals.window_stroke = Stroke::new(1.0, tokens.border);
@@ -166,6 +186,48 @@ pub fn menu(
                 action = Some(MenuAction::History);
                 ui.close();
             }
+
+            ui.add_space(3.0);
+            ui.separator();
+            ui.add_space(3.0);
+            ui.label(RichText::new("Settings").size(11.0).color(tokens.text_faint));
+            ui.add_space(2.0);
+            settings_toggle_row(
+                ui,
+                &mut preferred.quiet,
+                "Quiet mode",
+                "New uninstall runs start with this choice; the wizard's Options step changes it per run",
+            );
+            ui.add_space(4.0);
+            settings_toggle_row(
+                ui,
+                &mut preferred.kill_locking,
+                "Automatically end locking processes",
+                "New uninstall runs start with this choice; the wizard's Options step changes it per run",
+            );
+            ui.add_space(4.0);
+            settings_toggle_row(
+                ui,
+                &mut preferred.restore_point,
+                "Create restore point",
+                "New uninstall runs start with this choice; the wizard's Safety step changes it per run",
+            );
+            ui.add_space(4.0);
+            settings_toggle_row(
+                ui,
+                &mut preferred.backup_registry,
+                "Back up registry leftovers before cleanup",
+                "New uninstall runs start with this choice; the wizard's Safety step changes it per run",
+            );
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                ui.add_space(22.0);
+                ui.label(
+                    RichText::new("Remembered for future uninstall runs")
+                        .size(11.0)
+                        .color(tokens.text_muted),
+                );
+            });
         });
 
     match action {
@@ -182,13 +244,40 @@ pub fn menu(
         Some(MenuAction::RestorePoint) => tools.restore.begin(),
         None => {}
     }
-    false
+    (preferred != preferences).then_some(preferred)
 }
 
 fn menu_item(text: &str) -> Button<'_> {
     Button::new(RichText::new(text).size(12.5))
         .min_size(Vec2::new(MENU_WIDTH, ITEM_HEIGHT))
         .corner_radius(6)
+}
+
+/// Settings row in the Tools menu: the shared 16px Fluent checkbox and a 12.5px
+/// label, so the toggle reads like the wizard's option rows. Flips `checked` in
+/// place when the box or its label is clicked.
+fn settings_toggle_row(ui: &mut egui::Ui, checked: &mut bool, label: &str, tooltip: &str) {
+    let tokens = *theme::tokens(ui);
+    let mut toggled = false;
+    ui.horizontal(|ui| {
+        if fluent_checkbox(ui, *checked, false, label)
+            .on_hover_text(tooltip)
+            .clicked()
+        {
+            toggled = true;
+        }
+        let response = ui.add(
+            egui::Label::new(RichText::new(label).size(12.5).color(tokens.text))
+                .sense(egui::Sense::click()),
+        );
+        if response.clicked() {
+            toggled = true;
+        }
+        response.on_hover_text(tooltip);
+    });
+    if toggled {
+        *checked = !*checked;
+    }
 }
 
 /// Program Files cleanup and restore point dialogs. Returns `true` to restart elevated.
@@ -601,10 +690,13 @@ mod tests {
                     ui,
                     &mut tools,
                     &mut HistoryUiState::default(),
-                    &commands,
-                    false,
-                    true,
-                    true,
+                    MenuContext {
+                        commands: &commands,
+                        preferences: WizardPreferences::default(),
+                        wizard_open: false,
+                        can_scan: true,
+                        history_ready: true,
+                    },
                 );
             });
         };
@@ -627,5 +719,122 @@ mod tests {
             egui::Popup::is_any_open(&ctx),
             "Tools menu should open after a click on the trigger"
         );
+    }
+
+    /// All four persistent Settings rows paint inside the menu in both themes,
+    /// and flipping each moves the saved preference without closing the menu.
+    #[test]
+    fn settings_toggles_paint_and_flip_in_both_themes() {
+        use crate::test_support::{rects_with_radius, text_color, text_past, THEMES};
+
+        let trigger = Pos2::new(30.0, 20.0);
+        for theme_setting in THEMES {
+            let ctx = egui::Context::default();
+            crate::theme::install_fonts(&ctx);
+            let mut applied_theme = None;
+            let mut applied_dark = None;
+            crate::theme::apply(&ctx, theme_setting, &mut applied_theme, &mut applied_dark);
+
+            let mut tools = ToolsState::default();
+            let defaults = WizardPreferences::default();
+            let mut preferences = defaults;
+            let (commands, _events) = std::sync::mpsc::channel();
+            let mut frame = |events: Vec<Event>| {
+                let input = egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        Pos2::ZERO,
+                        Vec2::new(420.0, 460.0),
+                    )),
+                    events,
+                    ..Default::default()
+                };
+                ctx.run_ui(input, |ui| {
+                    if let Some(changed) = menu(
+                        ui,
+                        &mut tools,
+                        &mut HistoryUiState::default(),
+                        MenuContext {
+                            commands: &commands,
+                            preferences,
+                            wizard_open: false,
+                            can_scan: true,
+                            history_ready: true,
+                        },
+                    ) {
+                        preferences = changed;
+                    }
+                })
+                .shapes
+            };
+
+            let click = |pos: Pos2, pressed: bool| Event::PointerButton {
+                pos,
+                button: PointerButton::Primary,
+                pressed,
+                modifiers: Modifiers::NONE,
+            };
+
+            frame(vec![Event::PointerMoved(trigger)]);
+            frame(vec![click(trigger, true)]);
+            frame(vec![click(trigger, false)]);
+            let shapes = frame(Vec::new());
+
+            assert!(
+                egui::Popup::is_any_open(&ctx),
+                "{theme_setting:?}: the menu did not open"
+            );
+            for label in [
+                "Quiet mode",
+                "Automatically end locking processes",
+                "Create restore point",
+                "Back up registry leftovers before cleanup",
+                "Remembered for future uninstall runs",
+            ] {
+                assert!(
+                    text_color(&shapes, label).is_some(),
+                    "{theme_setting:?}: {label} is missing from the Settings group"
+                );
+            }
+            assert!(
+                text_past(&shapes, 420.0).is_empty(),
+                "{theme_setting:?}: menu text overflows the viewport"
+            );
+
+            let mut boxes: Vec<egui::Rect> = rects_with_radius(&shapes, 4)
+                .into_iter()
+                .filter(|rect| rect.width() == 16.0 && rect.height() == 16.0)
+                .collect();
+            boxes.sort_by(|a, b| a.top().total_cmp(&b.top()));
+            // An unchecked box paints a fill plus a 1.25px stroke; they are one row.
+            boxes.dedup_by(|a, b| (a.top() - b.top()).abs() < 0.5);
+            assert_eq!(
+                boxes.len(),
+                4,
+                "{theme_setting:?}: expected one checkbox per Settings row"
+            );
+
+            // Rows top to bottom: quiet, process termination, restore point, backup.
+            for row in &boxes {
+                let center = row.center();
+                frame(vec![Event::PointerMoved(center)]);
+                frame(vec![click(center, true)]);
+                frame(vec![click(center, false)]);
+            }
+
+            assert_eq!(
+                preferences,
+                WizardPreferences {
+                    quiet: !defaults.quiet,
+                    kill_locking: !defaults.kill_locking,
+                    restore_point: !defaults.restore_point,
+                    backup_registry: !defaults.backup_registry,
+                },
+                "{theme_setting:?}: each click should flip its own row"
+            );
+            assert!(
+                egui::Popup::is_any_open(&ctx),
+                "{theme_setting:?}: flipping a setting should not dismiss the menu"
+            );
+        }
     }
 }

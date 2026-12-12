@@ -84,6 +84,30 @@ impl WindowPlacement {
     }
 }
 
+/// Older settings files predate the restore-point preference, and creating one
+/// stays the safe default until the user turns it off on purpose.
+fn default_create_restore_point() -> bool {
+    true
+}
+
+/// Older settings files predate the process-termination preference; killing
+/// locked apps automatically stays off until the user opts in.
+fn default_kill_locking() -> bool {
+    false
+}
+
+/// Older settings files predate the quiet-mode preference, which has always
+/// defaulted to on.
+fn default_quiet() -> bool {
+    true
+}
+
+/// Older settings files predate the registry-backup preference; requiring a
+/// `.reg` backup stays the safe default.
+fn default_backup_registry() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct PersistedState {
@@ -96,6 +120,22 @@ pub struct PersistedState {
     pub show_treemap: bool,
     pub treemap_scale: TreemapScale,
     pub treemap_hide_games: bool,
+    /// The per-run default for the wizard's Safety card: a new uninstall session
+    /// starts with "Create restore point" matching this preference.
+    #[serde(default = "default_create_restore_point")]
+    pub create_restore_point: bool,
+    /// The per-run default for the wizard's "Automatically end locking
+    /// processes" option.
+    #[serde(default = "default_kill_locking")]
+    pub kill_locking: bool,
+    /// The per-run default for the wizard's "Quiet mode" option.
+    #[serde(default = "default_quiet")]
+    pub quiet: bool,
+    /// The per-run default for "Back up registry leftovers before cleanup".
+    /// The safety engine still refuses to delete registry leftovers without a
+    /// `.reg` backup; this only remembers the user's choice.
+    #[serde(default = "default_backup_registry")]
+    pub backup_registry: bool,
     /// Apps the user chose to keep out of the main list; pruned only by the user.
     #[serde(default)]
     pub hidden_app_ids: BTreeSet<String>,
@@ -115,6 +155,10 @@ impl Default for PersistedState {
             show_treemap: true,
             treemap_scale: TreemapScale::default(),
             treemap_hide_games: false,
+            create_restore_point: true,
+            kill_locking: false,
+            quiet: true,
+            backup_registry: true,
             hidden_app_ids: BTreeSet::new(),
             window: None,
         }
@@ -245,6 +289,112 @@ mod tests {
         assert!(loaded.warning.is_none());
         assert_eq!(loaded.state.treemap_scale, TreemapScale::Linear);
         assert!(!loaded.state.treemap_hide_games);
+    }
+
+    #[test]
+    fn round_trips_the_restore_point_preference() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("gui-state.json");
+        let state = PersistedState {
+            create_restore_point: false,
+            ..PersistedState::default()
+        };
+        save_state(&path, &state).unwrap();
+        let loaded = load_state(&path);
+        assert!(loaded.warning.is_none());
+        assert_eq!(loaded.state, state);
+        assert!(!loaded.state.create_restore_point);
+        assert!(std::fs::read_to_string(&path)
+            .unwrap()
+            .contains("\"create_restore_point\": false"));
+    }
+
+    #[test]
+    fn legacy_state_defaults_the_restore_point_preference_on() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("gui-state.json");
+        // A file written before the preference existed must not read as "off":
+        // `bool::default()` is false, so the field carries its own serde default.
+        std::fs::write(&path, r#"{"version":1,"theme":"dark"}"#).unwrap();
+        let loaded = load_state(&path);
+        assert!(loaded.warning.is_none());
+        assert!(loaded.state.create_restore_point);
+        assert!(PersistedState::default().create_restore_point);
+    }
+
+    #[test]
+    fn round_trips_the_kill_locking_preference() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("gui-state.json");
+        let state = PersistedState {
+            kill_locking: true,
+            ..PersistedState::default()
+        };
+        save_state(&path, &state).unwrap();
+        let loaded = load_state(&path);
+        assert!(loaded.warning.is_none());
+        assert_eq!(loaded.state, state);
+        assert!(loaded.state.kill_locking);
+        assert!(std::fs::read_to_string(&path)
+            .unwrap()
+            .contains("\"kill_locking\": true"));
+    }
+
+    #[test]
+    fn legacy_state_defaults_the_kill_locking_preference_off() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("gui-state.json");
+        std::fs::write(&path, r#"{"version":1,"theme":"dark"}"#).unwrap();
+        let loaded = load_state(&path);
+        assert!(loaded.warning.is_none());
+        // The built-in default stays off; a legacy file must not opt the user in.
+        assert!(!loaded.state.kill_locking);
+        assert!(!PersistedState::default().kill_locking);
+    }
+
+    #[test]
+    fn round_trips_all_four_wizard_preferences() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("gui-state.json");
+        let state = PersistedState {
+            quiet: false,
+            kill_locking: true,
+            create_restore_point: false,
+            backup_registry: false,
+            ..PersistedState::default()
+        };
+        save_state(&path, &state).unwrap();
+        let loaded = load_state(&path);
+        assert!(loaded.warning.is_none());
+        assert_eq!(loaded.state, state);
+        assert!(!loaded.state.quiet);
+        assert!(loaded.state.kill_locking);
+        assert!(!loaded.state.create_restore_point);
+        assert!(!loaded.state.backup_registry);
+        let json = std::fs::read_to_string(&path).unwrap();
+        for key in [
+            "\"quiet\": false",
+            "\"kill_locking\": true",
+            "\"create_restore_point\": false",
+            "\"backup_registry\": false",
+        ] {
+            assert!(json.contains(key), "{key} missing from {json}");
+        }
+    }
+
+    #[test]
+    fn legacy_state_defaults_all_four_wizard_preferences() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("gui-state.json");
+        std::fs::write(&path, r#"{"version":1}"#).unwrap();
+        let loaded = load_state(&path);
+        assert!(loaded.warning.is_none());
+        assert!(loaded.state.quiet);
+        assert!(!loaded.state.kill_locking);
+        assert!(loaded.state.create_restore_point);
+        assert!(loaded.state.backup_registry);
+        // Every field, not just the four, still matches a fresh install.
+        assert_eq!(loaded.state, PersistedState::default());
     }
 
     #[test]

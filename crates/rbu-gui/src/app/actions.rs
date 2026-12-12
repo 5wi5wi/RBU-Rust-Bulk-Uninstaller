@@ -173,7 +173,7 @@ impl RbuApp {
         } else {
             self.model.selected_apps()
         };
-        self.wizard.open(apps);
+        self.wizard.open_with_options(apps, self.wizard_options());
     }
 
     pub(super) fn change_tab(&mut self, tab: Tab) {

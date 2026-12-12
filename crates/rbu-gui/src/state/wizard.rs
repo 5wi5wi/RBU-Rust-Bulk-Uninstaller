@@ -9,6 +9,7 @@ use rbu_core::{
 use serde::{Deserialize, Serialize};
 
 use crate::state::history::{now_seconds, RemovalOutcome, UninstallHistoryEntry};
+use crate::state::settings::PersistedState;
 use crate::state::sort::source_label;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -49,6 +50,58 @@ impl WizardOptions {
             create_restore_point: self.restore_point,
             auto_kill_locking_processes: self.kill_locking,
             ..UninstallOptions::default()
+        }
+    }
+}
+
+/// The four wizard options the user can save as defaults for future runs.
+///
+/// One value type bridges [`WizardOptions`] and [`PersistedState`], so the
+/// settings file and a new wizard session cannot drift apart about which
+/// choices are remembered.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WizardPreferences {
+    pub quiet: bool,
+    pub kill_locking: bool,
+    pub restore_point: bool,
+    pub backup_registry: bool,
+}
+
+impl Default for WizardPreferences {
+    fn default() -> Self {
+        Self::from_options(WizardOptions::default())
+    }
+}
+
+impl WizardPreferences {
+    /// Reads the saved preferences; a field missing from an older file already
+    /// fell back to its built-in default during deserialization.
+    pub fn from_persisted(state: &PersistedState) -> Self {
+        Self {
+            quiet: state.quiet,
+            kill_locking: state.kill_locking,
+            restore_point: state.create_restore_point,
+            backup_registry: state.backup_registry,
+        }
+    }
+
+    /// Mirrors the run's current choices, so a wizard toggle can be saved.
+    pub fn from_options(options: WizardOptions) -> Self {
+        Self {
+            quiet: options.quiet,
+            kill_locking: options.kill_locking,
+            restore_point: options.restore_point,
+            backup_registry: options.backup_registry,
+        }
+    }
+
+    /// The options a new uninstall session starts with.
+    pub fn options(self) -> WizardOptions {
+        WizardOptions {
+            quiet: self.quiet,
+            kill_locking: self.kill_locking,
+            restore_point: self.restore_point,
+            backup_registry: self.backup_registry,
         }
     }
 }
@@ -114,13 +167,21 @@ impl Default for WizardState {
 
 impl WizardState {
     pub fn open(&mut self, apps: Vec<AppEntry>) {
+        self.open_with_options(apps, WizardOptions::default());
+    }
+
+    /// Opens a fresh run with the Safety defaults seeded from the saved
+    /// preferences. This only supplies the starting values: a per-run choice
+    /// applied afterwards — including one restored from an elevation restart
+    /// snapshot — still wins over the seed.
+    pub fn open_with_options(&mut self, apps: Vec<AppEntry>, options: WizardOptions) {
         if apps.is_empty() {
             return;
         }
         self.open = true;
         self.step = WizardStep::Review;
         self.apps = apps;
-        self.options = WizardOptions::default();
+        self.options = options;
         self.log.clear();
         self.results.clear();
         self.skipped.clear();
@@ -654,8 +715,8 @@ mod tests {
     use std::path::PathBuf;
 
     use super::{
-        is_machine_wide, is_selectable, leftover_scan_inputs, sample_candidate, WizardOptions,
-        WizardState, WizardStep,
+        is_machine_wide, is_selectable, leftover_scan_inputs, sample_candidate, PersistedState,
+        WizardOptions, WizardPreferences, WizardState, WizardStep,
     };
     use crate::state::history::RemovalOutcome;
     use rbu_core::{
@@ -691,6 +752,104 @@ mod tests {
         assert_eq!(wizard.step, WizardStep::Options);
         assert_eq!(wizard.start(), vec!["a".to_string()]);
         assert_eq!(wizard.step, WizardStep::Running);
+    }
+
+    #[test]
+    fn new_run_inherits_the_saved_restore_point_preference() {
+        for preference in [true, false] {
+            let mut wizard = WizardState::default();
+            wizard.open_with_options(
+                vec![app("a")],
+                WizardOptions {
+                    restore_point: preference,
+                    ..WizardOptions::default()
+                },
+            );
+            assert_eq!(
+                wizard.options.restore_point, preference,
+                "the saved preference seeds a new run"
+            );
+            // Only the seeded choice changes; the other Safety defaults stay put.
+            assert!(wizard.options.backup_registry);
+            assert!(wizard.options.quiet);
+        }
+    }
+
+    #[test]
+    fn new_run_inherits_the_saved_kill_locking_preference() {
+        for preference in [true, false] {
+            let mut wizard = WizardState::default();
+            wizard.open_with_options(
+                vec![app("a")],
+                WizardOptions {
+                    kill_locking: preference,
+                    ..WizardOptions::default()
+                },
+            );
+            assert_eq!(
+                wizard.options.kill_locking, preference,
+                "the saved preference seeds a new run"
+            );
+            // Unrelated defaults stay untouched.
+            assert!(wizard.options.restore_point);
+            assert!(wizard.options.backup_registry);
+        }
+    }
+
+    #[test]
+    fn new_run_inherits_all_four_saved_preferences() {
+        for preference in [true, false] {
+            let prefs = WizardPreferences {
+                quiet: preference,
+                kill_locking: !preference,
+                restore_point: preference,
+                backup_registry: !preference,
+            };
+            let mut wizard = WizardState::default();
+            wizard.open_with_options(vec![app("a")], prefs.options());
+            assert_eq!(wizard.options, prefs.options());
+            assert_eq!(wizard.options.quiet, preference);
+            assert_eq!(wizard.options.kill_locking, !preference);
+            assert_eq!(wizard.options.restore_point, preference);
+            assert_eq!(wizard.options.backup_registry, !preference);
+        }
+    }
+
+    #[test]
+    fn wizard_preferences_round_trip_through_persisted_state() {
+        let prefs = WizardPreferences {
+            quiet: false,
+            kill_locking: true,
+            restore_point: false,
+            backup_registry: false,
+        };
+        let state = PersistedState {
+            quiet: prefs.quiet,
+            kill_locking: prefs.kill_locking,
+            create_restore_point: prefs.restore_point,
+            backup_registry: prefs.backup_registry,
+            ..PersistedState::default()
+        };
+        assert_eq!(WizardPreferences::from_persisted(&state), prefs);
+        assert_eq!(WizardPreferences::from_options(prefs.options()), prefs);
+        assert_eq!(
+            WizardPreferences::default(),
+            WizardPreferences::from_options(WizardOptions::default())
+        );
+        assert_eq!(
+            WizardPreferences::default().options(),
+            WizardOptions::default()
+        );
+    }
+
+    #[test]
+    fn plain_open_keeps_the_built_in_defaults() {
+        let mut wizard = WizardState::default();
+        wizard.open(vec![app("a")]);
+        assert_eq!(wizard.options, WizardOptions::default());
+        assert!(wizard.options.restore_point);
+        assert!(!wizard.options.kill_locking);
+        assert!(wizard.options.backup_registry);
     }
 
     #[test]

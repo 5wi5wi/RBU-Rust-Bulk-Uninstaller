@@ -140,6 +140,8 @@ pub fn apply_after_scan(
         return;
     }
     wizard.open(apps);
+    // The snapshot carries the per-run choices the user made before elevating,
+    // so it replaces the fresh run's saved-preference defaults wholesale.
     wizard.options = resume.options;
     // Never resume into an active uninstall after a restart.
     wizard.step = match resume.step {
@@ -338,7 +340,9 @@ mod tests {
                 step: WizardStep::Options,
                 options: WizardOptions {
                     quiet: false,
-                    ..WizardOptions::default()
+                    restore_point: false,
+                    kill_locking: true,
+                    backup_registry: false,
                 },
             }),
         };
@@ -374,6 +378,10 @@ mod tests {
         assert!(wizard.open);
         assert_eq!(wizard.step, WizardStep::Options);
         assert!(!wizard.options.quiet);
+        // The elevated snapshot's per-run choices beat the fresh run's defaults.
+        assert!(!wizard.options.restore_point);
+        assert!(wizard.options.kill_locking);
+        assert!(!wizard.options.backup_registry);
         assert_eq!(
             wizard
                 .apps

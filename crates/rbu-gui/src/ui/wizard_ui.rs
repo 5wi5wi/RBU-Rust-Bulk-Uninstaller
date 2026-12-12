@@ -5,7 +5,9 @@ use egui::{Align, Layout, Margin, RichText, ScrollArea, Ui};
 use rbu_core::{AppEntry, AppSource, CleanupStatus, QueueControl, QueueItemStatus};
 
 use crate::state::view_model::{format_size, installer_label, quiet_label};
-use crate::state::wizard::{is_machine_wide, is_selectable, WizardState, WizardStep};
+use crate::state::wizard::{
+    is_machine_wide, is_selectable, WizardOptions, WizardState, WizardStep,
+};
 use crate::theme;
 use crate::ui::{
     badge, cleanup_status_label, cleanup_status_tone, confidence_tone, danger_button, ghost_button,
@@ -56,6 +58,9 @@ fn step_state(step: WizardStep, candidate: WizardStep) -> StepState {
 pub struct WizardOutput {
     pub restart: bool,
     pub remove_dead: Vec<String>,
+    /// `Some` when the Options or Safety card changed a persisted choice,
+    /// carrying the run's full options so the app can save them as defaults.
+    pub saved_options: Option<WizardOptions>,
 }
 
 pub fn show(
@@ -97,7 +102,9 @@ pub fn show(
     let mut output = WizardOutput {
         restart: false,
         remove_dead: Vec::new(),
+        saved_options: None,
     };
+    let options = wizard.options;
     match wizard.step {
         WizardStep::Review => {
             output.restart = review::show(ui, wizard, elevated, dead, &mut output.remove_dead)
@@ -108,6 +115,9 @@ pub fn show(
         }
         WizardStep::Leftovers => leftovers::show(ui, wizard, commands),
         WizardStep::Done => output.remove_dead = done::show(ui, wizard, dead).unwrap_or_default(),
+    }
+    if wizard.options != options {
+        output.saved_options = Some(wizard.options);
     }
 
     consent::show(ui.ctx(), wizard, commands);
@@ -265,7 +275,7 @@ mod tests {
     fn wizard_review_and_options_paint_inside_the_content_column() {
         use crate::state::wizard::WizardState;
         use crate::test_support::{
-            hairline_rects, is_opaque, paint, text_color, text_past, THEMES,
+            clipped_text, hairline_rects, is_opaque, paint, text_color, text_past, THEMES,
         };
         use std::collections::BTreeSet;
         use std::sync::mpsc;
@@ -298,6 +308,25 @@ mod tests {
                 assert!(
                     text_color(&shapes, primary).is_some(),
                     "{theme_setting:?}: {primary} is missing from the footer"
+                );
+                if options {
+                    // Both option cards carry the persistent rows.
+                    for label in [
+                        "Quiet mode",
+                        "Automatically end locking processes",
+                        "Create restore point",
+                        "Back up registry leftovers before cleanup",
+                    ] {
+                        assert!(
+                            text_color(&shapes, label).is_some(),
+                            "{theme_setting:?}: the {label} row is missing"
+                        );
+                    }
+                }
+                assert!(
+                    clipped_text(&shapes).is_empty(),
+                    "{theme_setting:?}: a row was clipped: {:?}",
+                    clipped_text(&shapes)
                 );
                 assert!(
                     text_past(&shapes, 1100.0).is_empty(),

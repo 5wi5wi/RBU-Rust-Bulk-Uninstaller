@@ -32,8 +32,11 @@ pub fn run() -> eframe::Result {
         .and_then(|path| state::restart::load_once(&path));
     // The window is created before the engine worker exists, so its placement is
     // read here and applied to the viewport builder; the worker loads the rest.
-    let window = state::settings::load_state(&state::settings::state_path())
-        .state
+    // The saved wizard preferences are read here too, so the first frame already
+    // shows the user's choices instead of waiting for the worker thread.
+    let saved = state::settings::load_state(&state::settings::state_path()).state;
+    let wizard_prefs = state::wizard::WizardPreferences::from_persisted(&saved);
+    let window = saved
         .window
         .and_then(state::settings::WindowPlacement::sanitized);
     let icon = eframe::icon_data::from_png_bytes(include_bytes!("../../../assets/rbu-256.png"))
@@ -55,6 +58,6 @@ pub fn run() -> eframe::Result {
     eframe::run_native(
         "RBU - Rust Bulk Uninstaller",
         options,
-        Box::new(move |cc| Ok(Box::new(RbuApp::new(cc, restore, window)))),
+        Box::new(move |cc| Ok(Box::new(RbuApp::new(cc, restore, window, wizard_prefs)))),
     )
 }
