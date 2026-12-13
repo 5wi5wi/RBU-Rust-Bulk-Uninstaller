@@ -241,6 +241,9 @@ impl eframe::App for RbuApp {
         {
             self.inspector_panel(ui);
         }
+        if self.tab == Tab::Startup && !self.wizard.open {
+            self.startup_inspector_panel(ui);
+        }
         let tokens = theme::tokens_for(ctx.style_of(ctx.theme()).visuals.dark_mode);
         egui::CentralPanel::default()
             .frame(

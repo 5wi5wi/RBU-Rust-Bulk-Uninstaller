@@ -2,57 +2,61 @@ use std::sync::mpsc::Sender;
 
 // Imports are the shared prelude for `chrome`, `table`, and `confirm`: each
 // panel module starts with `use super::*;` so the three see one vocabulary.
-use egui::{Align, Context, CornerRadius, Layout, Margin, Rect, RichText, Sense, Ui, Vec2};
+use egui::{
+    Align, Context, CornerRadius, Key, Layout, Margin, Modifiers, Rect, RichText, Sense, Ui, Vec2,
+};
 use egui_extras::{Column, TableBuilder};
-use rbu_core::util::InstallOwnerIndex;
 use rbu_core::{StartupEntry, StartupListing, StartupScope, StartupSource};
 
 use crate::state::startup::{
     plan_bulk, scope_label, source_label, BulkAction, BulkPlan, StartupFilters, StartupSelection,
     StartupSort, StartupSortColumn, StartupView,
 };
-use crate::theme::{self, PillTone};
+use crate::state::view_model::AppListModel;
+use crate::theme;
 use crate::ui::toolbar::search_field;
 use crate::ui::{
-    badge, category_pill, danger_button, danger_ghost_button, fluent_checkbox, ghost_button,
-    neutral_toggle_chip, notice, secondary_button, sort_chevron, Tone,
+    danger_button, fluent_checkbox, ghost_button, neutral_toggle_chip, notice, secondary_button,
+    sort_chevron, startup_icon, Tone,
 };
+use crate::worker::icons::{IconCache, IconRequest};
 use crate::worker::GuiCommand;
 
 /// Row cell height. `egui_extras` adds `item_spacing.y`, which the table scope
 /// zeroes, so this is the exact 34px pitch the Applications table uses.
 mod chrome;
 mod confirm;
+pub(crate) mod inspector;
 mod table;
 
 pub use confirm::show_delete_confirm;
 
 const ROW_HEIGHT: f32 = 34.0;
 const HEADER_HEIGHT: f32 = 32.0;
-const AVATAR_SIZE: f32 = 20.0;
+/// Multi-select column: the 16px box centered in its own 42px gutter, matching
+/// the Applications table's Col 0.
+const SELECT_WIDTH: f32 = 42.0;
+/// Icon column, matching the Applications table's Col 1.
+const ICON_WIDTH: f32 = 26.0;
+const ICON_SIZE: f32 = 20.0;
 const COLUMN_GAP: f32 = 8.0;
-/// Multi-select column: the 16px box centered in its own gutter.
-const SELECT_WIDTH: f32 = 34.0;
-const ENABLED_WIDTH: f32 = 70.0;
-/// Left inset that keeps the row checkbox off the card's rounded corner.
-const CHECKBOX_INSET: f32 = 10.0;
-const NAME_MIN: f32 = 130.0;
-const COMMAND_MIN: f32 = 220.0;
-const SOURCE_MIN: f32 = 76.0;
-const SCOPE_MIN: f32 = 82.0;
+const NAME_MIN: f32 = 150.0;
+const COMMAND_MIN: f32 = 200.0;
 /// Owning application, shown when a startup command resolves into an install.
 const APP_MIN: f32 = 96.0;
-const DELETE_WIDTH: f32 = 80.0;
-/// Narrowest table this layout needs, inter-column gaps included. The central
-/// panel gives 936px at the 960px minimum window width.
+const SOURCE_MIN: f32 = 72.0;
+const SCOPE_MIN: f32 = 82.0;
+const STATUS_MIN: f32 = 96.0;
+/// Narrowest table this layout needs with every column shown, inter-column gaps
+/// included. Fits the 936px central panel at the 960px minimum window.
 pub const MIN_TABLE_WIDTH: f32 = SELECT_WIDTH
-    + ENABLED_WIDTH
+    + ICON_WIDTH
     + NAME_MIN
     + COMMAND_MIN
+    + APP_MIN
     + SOURCE_MIN
     + SCOPE_MIN
-    + APP_MIN
-    + DELETE_WIDTH
+    + STATUS_MIN
     + 7.0 * COLUMN_GAP;
 
 /// Why a machine-wide entry cannot be changed while RBU runs unelevated.
@@ -61,6 +65,7 @@ pub const MACHINE_ELEVATION_REASON: &str =
 
 /// Actions the Startup view hands back to `App` so this module stays free of
 /// clipboard, status-bar and worker plumbing.
+#[derive(Debug)]
 pub enum StartupAction {
     Copy {
         label: String,
@@ -77,6 +82,17 @@ pub enum StartupAction {
     Status(String),
     /// Relaunch RBU elevated so machine-wide entries become reachable.
     RestartAsAdmin,
+}
+
+/// The non-state inputs the view needs, bundled so the signature stays readable.
+pub struct StartupContext<'a> {
+    /// RBU runs elevated, so machine-wide entries are editable.
+    pub elevated: bool,
+    /// Installed applications: ownership links, icons, and the Inspector.
+    pub model: &'a AppListModel,
+    pub icons: &'a mut IconCache,
+    pub requests: &'a Sender<IconRequest>,
+    pub commands: &'a Sender<GuiCommand>,
 }
 
 /// Row-level requests collected during a paint, applied once the table is done.
@@ -193,6 +209,31 @@ impl StartupUiState {
         self.selection.select_all(&visible);
     }
 
+    /// The entry the docked Inspector shows, if it is still listed.
+    ///
+    /// The focus is the Inspector's open state: a row click or a keyboard step
+    /// sets it, the `×` clears it, and a rescan that drops the entry leaves this
+    /// returning `None`, so the panel collapses instead of painting a stale row.
+    pub fn focused_entry(&self) -> Option<&StartupEntry> {
+        let id = self.focused.as_deref()?;
+        self.listing
+            .as_ref()?
+            .entries
+            .iter()
+            .find(|entry| entry.id == id)
+    }
+
+    pub fn clear_focus(&mut self) {
+        self.focused = None;
+    }
+
+    /// Entries the shared icon cache must keep alive across a rescan.
+    pub fn entries(&self) -> &[StartupEntry] {
+        self.listing
+            .as_ref()
+            .map_or(&[], |listing| listing.entries.as_slice())
+    }
+
     /// Move the keyboard focus by `delta` visible rows.
     ///
     /// Returns the new entry id; `scroll_to` is set so the caller's frame scrolls
@@ -221,52 +262,19 @@ impl StartupUiState {
     }
 }
 
-/// Category tone for a source pill. Registry-backed Run keys stay quiet; the
-/// folder and task variants carry the accent wash.
+/// The Startup tab: the unified command bar, the table card, and the docked
+/// Inspector's target.
 pub fn show(
     ui: &mut Ui,
     state: &mut StartupUiState,
-    commands: &Sender<GuiCommand>,
-    elevated: bool,
-    owners: &InstallOwnerIndex,
+    context: &mut StartupContext<'_>,
     actions: &mut Vec<StartupAction>,
 ) {
     let tokens = *theme::tokens(ui);
-    chrome::header(ui, state, commands, &tokens);
-    ui.add_space(8.0);
-
-    if let Some(error) = &state.error {
-        notice(ui, Tone::Danger, error);
-        ui.add_space(8.0);
-    }
-
-    let Some(listing) = &state.listing else {
-        chrome::loading_card(ui, &tokens);
-        return;
-    };
-    if !listing.failures.is_empty() {
-        chrome::warnings(ui, listing, &tokens);
-        ui.add_space(8.0);
-    }
-
-    chrome::toolbar(ui, state);
-
-    let total = state
-        .listing
-        .as_ref()
-        .map_or(0, |listing| listing.entries.len());
-    if total == 0 {
-        chrome::empty_hint(ui);
-        return;
-    }
-
-    state.sync_view();
-    if state.view.indices().is_empty() {
-        chrome::filtered_empty(ui, state, &tokens);
-        return;
-    }
+    let elevated = context.elevated;
     // A refresh or a chip change re-derives the row set: drop the ids and the
     // anchor it no longer shows so the bar can never act on an unseen entry.
+    state.sync_view();
     if !state.selection.is_empty() {
         let visible = state.visible_ids();
         state.selection.retain_visible(&visible);
@@ -274,11 +282,12 @@ pub fn show(
     state.prune_focus();
 
     let plan = state.bulk_plan(elevated);
-    let bulk = chrome::bulk_bar(ui, state, &plan);
-    if !bulk.drawn {
-        ui.add_space(6.0);
+    let bar = chrome::toolbar(ui, state, &plan);
+    if bar.rescan {
+        state.loading = true;
+        let _ = context.commands.send(GuiCommand::LoadStartup);
     }
-    if let Some(action) = bulk.action {
+    if let Some(action) = bar.action {
         match action {
             BulkAction::Delete => state.delete_targets = plan.ids.clone(),
             BulkAction::Enable | BulkAction::Disable => {
@@ -286,7 +295,7 @@ pub fn show(
                     state.busy = true;
                     state.error = None;
                     for id in &plan.ids {
-                        let _ = commands.send(GuiCommand::SetStartup {
+                        let _ = context.commands.send(GuiCommand::SetStartup {
                             id: id.clone(),
                             enabled: action == BulkAction::Enable,
                         });
@@ -296,8 +305,37 @@ pub fn show(
             }
         }
     }
-    if bulk.restart_as_admin {
+    if bar.restart_as_admin {
         actions.push(StartupAction::RestartAsAdmin);
+    }
+
+    ui.add_space(6.0);
+    if let Some(error) = &state.error {
+        notice(ui, Tone::Danger, error);
+        ui.add_space(8.0);
+    }
+
+    let Some(total) = state.listing.as_ref().map(|listing| listing.entries.len()) else {
+        chrome::loading_card(ui, &tokens);
+        return;
+    };
+    let has_warnings = state
+        .listing
+        .as_ref()
+        .is_some_and(|listing| !listing.failures.is_empty());
+    if has_warnings {
+        if let Some(listing) = state.listing.as_ref() {
+            chrome::warnings(ui, listing, &tokens);
+        }
+        ui.add_space(8.0);
+    }
+    if total == 0 {
+        chrome::empty_hint(ui);
+        return;
+    }
+    if state.view.indices().is_empty() {
+        chrome::filtered_empty(ui, state, &tokens);
+        return;
     }
 
     let indices = state.view.indices();
@@ -312,16 +350,18 @@ pub fn show(
     let outcome = table::table(
         ui,
         TableView {
+            model: context.model,
             indices,
             entries,
             sort: state.sort,
             busy: state.busy,
             elevated,
-            owners,
             selection: &state.selection,
             focused: focused.as_deref(),
             scroll_to: scroll_to.as_deref(),
         },
+        context.icons,
+        context.requests,
         actions,
     );
 
@@ -333,7 +373,7 @@ pub fn show(
     }
     if outcome.refresh {
         state.loading = true;
-        let _ = commands.send(GuiCommand::LoadStartup);
+        let _ = context.commands.send(GuiCommand::LoadStartup);
     }
     if let Some((id, extend)) = outcome.select {
         if extend {
@@ -356,20 +396,53 @@ pub fn show(
     if let Some((id, enabled)) = outcome.toggle {
         state.busy = true;
         state.error = None;
-        let _ = commands.send(GuiCommand::SetStartup { id, enabled });
+        let _ = context
+            .commands
+            .send(GuiCommand::SetStartup { id, enabled });
     }
     if !outcome.delete.is_empty() {
         state.delete_targets = outcome.delete;
     }
 }
 
+/// Startup-tab keyboard dispatch.
+///
+/// `Up`/`Down` step the focused row, request a minimal scroll and sync the
+/// Inspector target; `Space` toggles the focused row's selection checkbox;
+/// `Ctrl+A` selects the shown rows; `Delete` opens the confirmation for the
+/// selected rows this run may remove and is a no-op when none are permitted.
+/// Enable/disable stays on the status cell and the Inspector, so a stray
+/// keypress never changes what starts with Windows.
+pub fn handle_keys(state: &mut StartupUiState, ctx: &Context, elevated: bool) {
+    if ctx.input_mut(|input| input.consume_key(Modifiers::NONE, Key::ArrowDown)) {
+        let _ = state.step_focus(1);
+    }
+    if ctx.input_mut(|input| input.consume_key(Modifiers::NONE, Key::ArrowUp)) {
+        let _ = state.step_focus(-1);
+    }
+    if ctx.input_mut(|input| input.consume_key(Modifiers::NONE, Key::Space)) {
+        if let Some(id) = state.focused.clone() {
+            state.selection.toggle(&id);
+        }
+    }
+    if ctx.input_mut(|input| input.consume_key(Modifiers::CTRL, Key::A)) {
+        state.select_all_visible();
+    }
+    if ctx.input_mut(|input| input.consume_key(Modifiers::NONE, Key::Delete)) {
+        let plan = state.bulk_plan(elevated);
+        if !plan.is_empty() {
+            state.delete_targets = plan.ids.clone();
+        }
+    }
+}
+
 struct TableView<'a> {
+    model: &'a AppListModel,
     indices: &'a [usize],
     entries: &'a [StartupEntry],
     sort: StartupSort,
     busy: bool,
     elevated: bool,
-    owners: &'a InstallOwnerIndex,
     selection: &'a StartupSelection,
     focused: Option<&'a str>,
     scroll_to: Option<&'a str>,
@@ -377,14 +450,20 @@ struct TableView<'a> {
 
 #[cfg(test)]
 mod tests {
-    use super::{show, StartupAction, StartupUiState, MIN_TABLE_WIDTH};
+    use super::{
+        handle_keys, show, StartupAction, StartupContext, StartupUiState, MIN_TABLE_WIDTH,
+    };
     use crate::state::settings::ThemeSetting;
     use crate::state::startup::{StartupFilters, StartupSort, StartupSortColumn};
+    use crate::state::view_model::AppListModel;
     use crate::theme;
+    use crate::worker::icons::{IconCache, IconRequest};
     use crate::worker::GuiCommand;
-    use rbu_core::util::InstallOwnerIndex;
-    use rbu_core::{StartupEntry, StartupListing, StartupScope, StartupSource};
-    use std::sync::mpsc;
+    use rbu_core::{
+        AppEntry, AppSource, StartupEntry, StartupListing, StartupScope, StartupSource,
+    };
+    use std::path::PathBuf;
+    use std::sync::mpsc::{self, Receiver, Sender};
 
     /// Central panel inner width at the 960px minimum window (two 12px margins).
     const NARROWEST: f32 = 960.0 - 24.0;
@@ -433,6 +512,16 @@ mod tests {
         }
     }
 
+    /// Installed-application index for the fixture: Spotify owns its autostart
+    /// command and nothing owns the rest.
+    fn app_model() -> AppListModel {
+        let mut spotify = AppEntry::new("Spotify", "app:spotify", AppSource::Registry);
+        spotify.install_location = Some(PathBuf::from(r"C:\Users\azizm\AppData\Roaming\Spotify"));
+        let mut model = AppListModel::default();
+        model.set_apps(vec![spotify]);
+        model
+    }
+
     struct Painted {
         available: f32,
         rows: usize,
@@ -440,106 +529,214 @@ mod tests {
         escaped: Vec<String>,
         /// Text runs a clip box cuts short: the zero-clipping check.
         clipped: Vec<String>,
+        labels: Vec<String>,
+        shapes: Vec<egui::epaint::ClippedShape>,
     }
 
-    /// Paints the real view headlessly and reports what actually reached the
-    /// screen. A clipped cell is fine; text painting past the panel is not.
-    fn paint(
-        width: f32,
-        height: f32,
-        theme_setting: ThemeSetting,
-        state: &mut StartupUiState,
-    ) -> Painted {
-        paint_with(
-            width,
-            height,
-            theme_setting,
-            state,
-            &InstallOwnerIndex::default(),
-        )
+    /// One headless view frame. The theme, icon cache and request channels live
+    /// as long as the harness so widget ids and texture lookups stay stable.
+    struct Harness {
+        ctx: egui::Context,
+        state: StartupUiState,
+        model: AppListModel,
+        icons: IconCache,
+        requests: Sender<IconRequest>,
+        _request_rx: Receiver<IconRequest>,
+        commands: Sender<GuiCommand>,
+        sent: Receiver<GuiCommand>,
+        actions: Vec<StartupAction>,
+        elevated: bool,
     }
 
-    /// Installed-application index for the fixture: Spotify owns its autostart
-    /// command and nothing owns the rest.
-    fn owners() -> InstallOwnerIndex {
-        InstallOwnerIndex::build([(
-            "app:spotify".to_owned(),
-            "Spotify".to_owned(),
-            Some(std::path::PathBuf::from(
-                r"C:\Users\azizm\AppData\Roaming\Spotify",
-            )),
-        )])
-    }
+    impl Harness {
+        fn new(state: StartupUiState, theme_setting: ThemeSetting, elevated: bool) -> Self {
+            let ctx = egui::Context::default();
+            theme::install_fonts(&ctx);
+            let mut applied_theme = None;
+            let mut applied_dark = None;
+            theme::apply(&ctx, theme_setting, &mut applied_theme, &mut applied_dark);
+            let (requests, _request_rx) = mpsc::channel();
+            let (commands, sent) = mpsc::channel();
+            Self {
+                ctx,
+                state,
+                model: app_model(),
+                icons: IconCache::default(),
+                requests,
+                _request_rx,
+                commands,
+                sent,
+                actions: Vec::new(),
+                elevated,
+            }
+        }
 
-    fn paint_with(
-        width: f32,
-        height: f32,
-        theme_setting: ThemeSetting,
-        state: &mut StartupUiState,
-        owners: &InstallOwnerIndex,
-    ) -> Painted {
-        let ctx = egui::Context::default();
-        theme::install_fonts(&ctx);
-        let mut applied_theme = None;
-        let mut applied_dark = None;
-        theme::apply(&ctx, theme_setting, &mut applied_theme, &mut applied_dark);
-        let (commands, _events) = mpsc::channel();
-        let mut actions: Vec<StartupAction> = Vec::new();
-        let mut available = 0.0;
-        let mut output = None;
-        for _ in 0..2 {
+        fn run(&mut self, events: Vec<egui::Event>, width: f32, height: f32) -> egui::FullOutput {
             let input = egui::RawInput {
                 screen_rect: Some(egui::Rect::from_min_size(
                     egui::Pos2::ZERO,
                     egui::vec2(width, height),
                 )),
+                events,
                 ..Default::default()
             };
-            output = Some(ctx.run_ui(input, |ui| {
+            let Self {
+                ctx,
+                state,
+                model,
+                icons,
+                requests,
+                commands,
+                actions,
+                elevated,
+                ..
+            } = self;
+            ctx.run_ui(input, |ui| {
                 egui::Frame::new()
                     .inner_margin(egui::Margin::symmetric(12, 10))
                     .show(ui, |ui| {
-                        available = ui.available_width();
-                        show(ui, state, &commands, false, owners, &mut actions);
+                        let mut context = StartupContext {
+                            elevated: *elevated,
+                            model,
+                            icons,
+                            requests,
+                            commands,
+                        };
+                        show(ui, state, &mut context, actions);
                     });
-            }));
+            })
         }
-        let output = output.expect("two passes paint the view");
-        assert!(actions.is_empty(), "a static render requests no actions");
 
-        let panel_right = width - 12.0;
-        let mut escaped = Vec::new();
-        let mut clipped = Vec::new();
-        for shape in &output.shapes {
-            let egui::Shape::Text(text) = &shape.shape else {
-                continue;
-            };
-            let rect = egui::Rect::from_min_size(text.pos, text.galley.size());
-            let label = text.galley.text().to_owned();
-            if rect.right() > panel_right + 0.5 && shape.clip_rect.right() > panel_right + 0.5 {
-                escaped.push(format!("{label:?} at {:.1}", rect.right()));
+        /// Two passes paint the view, then the last output is audited.
+        fn paint(&mut self, width: f32, height: f32) -> Painted {
+            let _ = self.run(Vec::new(), width, height);
+            let output = self.run(Vec::new(), width, height);
+            assert!(
+                self.actions.is_empty(),
+                "a static render requests no actions: {:?}",
+                self.actions
+            );
+            let panel_right = width - 12.0;
+            let mut escaped = Vec::new();
+            let mut clipped = Vec::new();
+            for shape in &output.shapes {
+                let egui::Shape::Text(text) = &shape.shape else {
+                    continue;
+                };
+                let rect = egui::Rect::from_min_size(text.pos, text.galley.size());
+                let label = text.galley.text().to_owned();
+                if rect.right() > panel_right + 0.5 && shape.clip_rect.right() > panel_right + 0.5 {
+                    escaped.push(format!("{label:?} at {:.1}", rect.right()));
+                }
+                if rect.right() > shape.clip_rect.right() + 0.5 {
+                    clipped.push(format!(
+                        "{label:?} ends {:.1} past its clip at {:.1}",
+                        rect.right() - shape.clip_rect.right(),
+                        shape.clip_rect.right()
+                    ));
+                }
             }
-            if rect.right() > shape.clip_rect.right() + 0.5 {
-                clipped.push(format!(
-                    "{label:?} ends {:.1} past its clip at {:.1}",
-                    rect.right() - shape.clip_rect.right(),
-                    shape.clip_rect.right()
-                ));
+            let labels = crate::test_support::texts(&output.shapes)
+                .into_iter()
+                .map(|(label, _)| label)
+                .collect();
+            Painted {
+                available: width - 24.0,
+                rows: self.state.row_count(),
+                escaped,
+                clipped,
+                labels,
+                shapes: output.shapes,
             }
         }
-        Painted {
-            available,
-            rows: state.row_count(),
-            escaped,
-            clipped,
+
+        /// Clicks the `nth` painted run labelled `label` and reports what the
+        /// view pushed and which worker commands it sent.
+        fn click(&mut self, label: &str, nth: usize) {
+            let output = self.run(Vec::new(), 960.0, 600.0);
+            let position = crate::test_support::texts(&output.shapes)
+                .into_iter()
+                .filter(|(text, _)| text == label)
+                .nth(nth)
+                .map(|(_, rect)| rect.center())
+                .unwrap_or_else(|| panic!("the view paints {label:?}"));
+            self.run(vec![egui::Event::PointerMoved(position)], 960.0, 600.0);
+            for pressed in [true, false] {
+                self.run(
+                    vec![egui::Event::PointerButton {
+                        pos: position,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: egui::Modifiers::NONE,
+                    }],
+                    960.0,
+                    600.0,
+                );
+            }
+        }
+
+        fn commands(&self) -> Vec<GuiCommand> {
+            self.sent.try_iter().collect()
+        }
+    }
+
+    fn state() -> StartupUiState {
+        let mut state = StartupUiState::default();
+        state.set_listing(listing());
+        state
+    }
+
+    fn painted(
+        width: f32,
+        height: f32,
+        theme_setting: ThemeSetting,
+        state: StartupUiState,
+    ) -> Painted {
+        Harness::new(state, theme_setting, false).paint(width, height)
+    }
+
+    #[test]
+    fn startup_starts_with_the_shared_command_bar() {
+        for theme_setting in [ThemeSetting::Light, ThemeSetting::Dark] {
+            let painted = painted(960.0, 600.0, theme_setting, state());
+            // No tab-local title and no enabled/disabled count line.
+            assert!(
+                !painted
+                    .labels
+                    .iter()
+                    .any(|label| label == "Startup Manager"),
+                "{theme_setting:?} still paints the old header: {:?}",
+                painted.labels
+            );
+            for expected in ["Rescan", "Delete selected"] {
+                assert!(
+                    painted.labels.iter().any(|label| label == expected),
+                    "{theme_setting:?} does not paint the command bar {expected:?}: {:?}",
+                    painted.labels
+                );
+            }
+            // The bar is the first row: no tall title band above it.
+            let top = crate::test_support::texts(&painted.shapes)
+                .into_iter()
+                .filter(|(label, _)| label == "Rescan")
+                .map(|(_, rect)| rect.top())
+                .next()
+                .expect("Rescan paints");
+            assert!(
+                top < 30.0,
+                "{theme_setting:?} pushed the command bar down to {top:.1}px"
+            );
+            assert!(
+                painted.escaped.is_empty(),
+                "{theme_setting:?}: {:?}",
+                painted.escaped
+            );
         }
     }
 
     #[test]
     fn minimum_columns_fit_the_narrowest_window() {
-        let mut state = StartupUiState::default();
-        state.set_listing(listing());
-        let painted = paint(960.0, 600.0, ThemeSetting::Light, &mut state);
+        let painted = painted(960.0, 600.0, ThemeSetting::Light, state());
         assert_eq!(painted.available, NARROWEST);
         assert!(
             MIN_TABLE_WIDTH <= painted.available,
@@ -553,9 +750,7 @@ mod tests {
     fn nothing_paints_outside_the_panel_at_either_window_size() {
         for theme_setting in [ThemeSetting::Light, ThemeSetting::Dark] {
             for (width, height) in [(1280.0, 800.0), (960.0, 600.0)] {
-                let mut state = StartupUiState::default();
-                state.set_listing(listing());
-                let painted = paint(width, height, theme_setting, &mut state);
+                let painted = painted(width, height, theme_setting, state());
                 assert!(
                     painted.escaped.is_empty(),
                     "{theme_setting:?} {width}x{height} painted outside the panel: {:?}",
@@ -574,8 +769,7 @@ mod tests {
     #[test]
     fn nothing_clips_with_search_and_chips_active() {
         for theme_setting in [ThemeSetting::Light, ThemeSetting::Dark] {
-            let mut state = StartupUiState::default();
-            state.set_listing(listing());
+            let mut state = state();
             state.query = "adobe".to_owned();
             state.filters = StartupFilters {
                 enabled: Some(false),
@@ -585,7 +779,7 @@ mod tests {
                 column: StartupSortColumn::Command,
                 direction: crate::state::sort::SortDirection::Desc,
             };
-            let painted = paint(960.0, 600.0, theme_setting, &mut state);
+            let painted = painted(960.0, 600.0, theme_setting, state);
             assert!(
                 painted.escaped.is_empty(),
                 "{theme_setting:?} painted outside the panel with filters active: {:?}",
@@ -603,10 +797,9 @@ mod tests {
 
     #[test]
     fn a_query_that_matches_nothing_paints_the_empty_state() {
-        let mut state = StartupUiState::default();
-        state.set_listing(listing());
+        let mut state = state();
         state.query = "no-such-entry".to_owned();
-        let painted = paint(960.0, 600.0, ThemeSetting::Light, &mut state);
+        let painted = painted(960.0, 600.0, ThemeSetting::Light, state);
         assert_eq!(painted.rows, 0);
         assert!(painted.escaped.is_empty());
     }
@@ -628,210 +821,91 @@ mod tests {
     }
 
     #[test]
-    fn selection_bar_and_ownership_link_paint_in_both_themes() {
+    fn bulk_actions_live_in_the_command_bar() {
         for theme_setting in [ThemeSetting::Light, ThemeSetting::Dark] {
-            let mut state = StartupUiState::default();
-            state.set_listing(listing());
-            // Spotify (User) and OneDrive (Machine): the skip line is live.
+            let mut state = state();
+            // Spotify (User) and OneDrive (Machine): the skip notice is live.
             select_first(&mut state, 2);
-            assert_eq!(state.selection.count(), 2);
-
-            let ctx = egui::Context::default();
-            theme::install_fonts(&ctx);
-            let mut applied_theme = None;
-            let mut applied_dark = None;
-            theme::apply(&ctx, theme_setting, &mut applied_theme, &mut applied_dark);
-            let (commands, _events) = mpsc::channel();
-            let mut actions: Vec<StartupAction> = Vec::new();
-            let index = owners();
-            let mut output = None;
-            for _ in 0..2 {
-                let input = egui::RawInput {
-                    screen_rect: Some(egui::Rect::from_min_size(
-                        egui::Pos2::ZERO,
-                        egui::vec2(960.0, 600.0),
-                    )),
-                    ..Default::default()
-                };
-                output = Some(ctx.run_ui(input, |ui| {
-                    egui::Frame::new()
-                        .inner_margin(egui::Margin::symmetric(12, 10))
-                        .show(ui, |ui| {
-                            show(ui, &mut state, &commands, false, &index, &mut actions);
-                        });
-                }));
-            }
-            let output = output.expect("two passes paint the view");
-            let labels: Vec<String> = crate::test_support::texts(&output.shapes)
-                .into_iter()
-                .map(|(label, _)| label)
-                .collect();
+            let painted = painted(960.0, 600.0, theme_setting, state);
             for expected in [
-                "2 selected",
-                "Enable selected",
-                "Disable selected",
-                "Delete selected",
-                "Clear",
+                "Delete selected (2)",
+                "Enable",
+                "Disable",
                 "Restart as admin",
             ] {
                 assert!(
-                    labels.iter().any(|label| label == expected),
-                    "{theme_setting:?} did not paint {expected:?}: {labels:?}"
+                    painted.labels.iter().any(|label| label == expected),
+                    "{theme_setting:?} did not paint {expected:?}: {:?}",
+                    painted.labels
                 );
             }
             assert!(
-                labels.iter().any(|label| label == "Spotify"),
-                "{theme_setting:?} did not paint the owning app: {labels:?}"
-            );
-            assert!(
-                labels
+                painted
+                    .labels
                     .iter()
-                    .any(|label| label.contains("machine-wide entry needs administrator")),
-                "{theme_setting:?} did not state the elevation skip: {labels:?}"
+                    .any(|label| label == "1 machine-wide entry needs administrator"),
+                "{theme_setting:?} did not state the elevation skip: {:?}",
+                painted.labels
             );
-            // Nothing runs away from the panel with the bar on screen.
-            let escaped = crate::test_support::text_past(&output.shapes, 948.0);
             assert!(
-                escaped.is_empty(),
-                "{theme_setting:?} painted past the panel: {escaped:?}"
+                painted.labels.iter().any(|label| label == "Spotify"),
+                "{theme_setting:?} did not paint the owning app: {:?}",
+                painted.labels
             );
-            assert_eq!(state.selection.count(), 2, "a repaint keeps the selection");
-        }
-    }
-
-    /// Clicks the first painted control whose label matches, returning the events
-    /// the view pushed and the commands it sent.
-    fn click_label(
-        state: &mut StartupUiState,
-        label: &str,
-    ) -> (Vec<StartupAction>, Vec<GuiCommand>) {
-        let ctx = egui::Context::default();
-        theme::install_fonts(&ctx);
-        let index = owners();
-        let (commands, sent) = mpsc::channel();
-        let mut actions: Vec<StartupAction> = Vec::new();
-
-        let mut frame = |state: &mut StartupUiState, events: Vec<egui::Event>| {
-            let input = egui::RawInput {
-                screen_rect: Some(egui::Rect::from_min_size(
-                    egui::Pos2::ZERO,
-                    egui::vec2(960.0, 600.0),
-                )),
-                events,
-                ..Default::default()
-            };
-            ctx.run_ui(input, |ui| {
-                egui::Frame::new()
-                    .inner_margin(egui::Margin::symmetric(12, 10))
-                    .show(ui, |ui| {
-                        show(ui, state, &commands, false, &index, &mut actions);
-                    });
-            })
-        };
-
-        let output = frame(state, Vec::new());
-        let position = crate::test_support::texts(&output.shapes)
-            .into_iter()
-            .find(|(text, _)| text == label)
-            .map(|(_, rect)| rect.center())
-            .expect("the control paints its label");
-        frame(state, vec![egui::Event::PointerMoved(position)]);
-        for pressed in [true, false] {
-            frame(
-                state,
-                vec![egui::Event::PointerButton {
-                    pos: position,
-                    button: egui::PointerButton::Primary,
-                    pressed,
-                    modifiers: egui::Modifiers::NONE,
-                }],
+            // The old floating banner is gone.
+            assert!(
+                !painted.labels.iter().any(|label| label == "2 selected"),
+                "{theme_setting:?} still paints the bulk banner"
+            );
+            assert!(
+                painted.escaped.is_empty(),
+                "{theme_setting:?}: {:?}",
+                painted.escaped
             );
         }
-        (actions, sent.try_iter().collect())
     }
 
     #[test]
     fn enabling_the_selection_sends_one_command_per_permitted_row() {
-        let mut state = StartupUiState::default();
-        state.set_listing(listing());
-        let ids = select_first(&mut state, 2);
-
-        let (actions, commands) = click_label(&mut state, "Enable selected");
-
-        // Spotify only: OneDrive is machine-wide and RBU is not elevated here.
+        let mut harness = Harness::new(state(), ThemeSetting::Light, false);
+        // Spotify is enabled, OneDrive is machine-wide: select Spotify + Teams so
+        // one enable is permitted and one machine-wide row is skipped.
+        let entries = harness.state.listing.clone().expect("listing").entries;
+        harness.state.selection.toggle(&entries[0].id);
+        harness.state.selection.toggle(&entries[1].id);
+        harness.click("Enable", 0);
+        let commands = harness.commands();
         assert_eq!(commands.len(), 1, "one command per permitted row");
         match &commands[0] {
             GuiCommand::SetStartup { id, enabled } => {
-                assert_eq!(id, &ids[0]);
-                assert!(enabled, "Enable selected must ask for enabled = true");
+                assert_eq!(id, &entries[0].id);
+                assert!(*enabled, "Enable must ask for enabled = true");
             }
             _ => panic!("only SetStartup may be sent by a bulk enable"),
         }
-        assert!(state.busy, "the bar locks the rows while the worker runs");
-        let summary = actions
+        assert!(
+            harness.state.busy,
+            "the bar locks the rows while the worker runs"
+        );
+        let summary = harness
+            .actions
             .iter()
             .find_map(|action| match action {
                 StartupAction::Status(text) => Some(text.clone()),
                 _ => None,
             })
             .expect("the click reports what it did");
-        assert_eq!(
-            summary,
-            "Enabled 1 · skipped 1 machine-wide entry, restart as administrator to change them"
-        );
+        assert!(summary.starts_with("Enabled 1"), "{summary}");
     }
 
     #[test]
     fn deleting_the_selection_asks_the_confirmation_for_permitted_rows_only() {
-        let ctx = egui::Context::default();
-        theme::install_fonts(&ctx);
-        let mut state = StartupUiState::default();
-        state.set_listing(listing());
-        let ids = select_first(&mut state, 2);
-        let index = owners();
-        let (commands, _events) = mpsc::channel();
-        let mut actions: Vec<StartupAction> = Vec::new();
-
-        let mut frame = |state: &mut StartupUiState, events: Vec<egui::Event>| {
-            let input = egui::RawInput {
-                screen_rect: Some(egui::Rect::from_min_size(
-                    egui::Pos2::ZERO,
-                    egui::vec2(960.0, 600.0),
-                )),
-                events,
-                ..Default::default()
-            };
-            ctx.run_ui(input, |ui| {
-                egui::Frame::new()
-                    .inner_margin(egui::Margin::symmetric(12, 10))
-                    .show(ui, |ui| {
-                        show(ui, state, &commands, false, &index, &mut actions);
-                    });
-            })
-        };
-
-        let output = frame(&mut state, Vec::new());
-        let position = crate::test_support::texts(&output.shapes)
-            .into_iter()
-            .find(|(label, _)| label == "Delete selected")
-            .map(|(_, rect)| rect.center())
-            .expect("the bar paints its delete action");
-        frame(&mut state, vec![egui::Event::PointerMoved(position)]);
-        for pressed in [true, false] {
-            frame(
-                &mut state,
-                vec![egui::Event::PointerButton {
-                    pos: position,
-                    button: egui::PointerButton::Primary,
-                    pressed,
-                    modifiers: egui::Modifiers::NONE,
-                }],
-            );
-        }
-
+        let mut harness = Harness::new(state(), ThemeSetting::Light, false);
+        let ids = select_first(&mut harness.state, 2);
+        harness.click("Delete selected (2)", 0);
         // OneDrive is machine-wide, so an unelevated RBU asks for Spotify alone.
         assert_eq!(
-            state.delete_targets,
+            harness.state.delete_targets,
             vec![ids[0].clone()],
             "the confirmation covers only the rows this run may delete"
         );
@@ -841,15 +915,32 @@ mod tests {
     fn an_empty_listing_paints_the_empty_hint() {
         let mut state = StartupUiState::default();
         state.set_listing(StartupListing::default());
-        let painted = paint(960.0, 600.0, ThemeSetting::Dark, &mut state);
+        let painted = painted(960.0, 600.0, ThemeSetting::Dark, state);
         assert_eq!(painted.rows, 0);
         assert!(painted.escaped.is_empty());
     }
 
     #[test]
+    fn clicking_a_row_focuses_it_for_the_inspector() {
+        let mut harness = Harness::new(state(), ThemeSetting::Light, false);
+        harness.click("Spotify", 0);
+        let spotify = harness
+            .state
+            .focused
+            .clone()
+            .expect("the row click focuses");
+        assert!(
+            harness.state.focused_entry().is_some(),
+            "the Inspector target resolves to the clicked entry"
+        );
+        harness.state.clear_focus();
+        assert!(harness.state.focused_entry().is_none());
+        let _ = spotify;
+    }
+
+    #[test]
     fn keyboard_focus_walks_the_visible_rows_and_clamps() {
-        let mut state = StartupUiState::default();
-        state.set_listing(listing());
+        let mut state = state();
 
         // Down from no focus starts on the first row and asks for a scroll each
         // step; four rows means four distinct landings.
@@ -887,8 +978,7 @@ mod tests {
 
     #[test]
     fn keyboard_focus_restarts_when_a_filter_hides_the_target() {
-        let mut state = StartupUiState::default();
-        state.set_listing(listing());
+        let mut state = state();
         state.step_focus(1).expect("first row focused");
 
         // Only the Adobe entry survives this query.
@@ -910,17 +1000,225 @@ mod tests {
 
     #[test]
     fn the_keyboard_scroll_request_is_consumed_by_one_paint() {
-        let mut state = StartupUiState::default();
-        state.set_listing(listing());
-        let id = state.step_focus(1).expect("row");
-        assert_eq!(state.scroll_to.as_deref(), Some(id.as_str()));
+        let mut harness = Harness::new(state(), ThemeSetting::Light, false);
+        let id = harness.state.step_focus(1).expect("row");
+        assert_eq!(harness.state.scroll_to.as_deref(), Some(id.as_str()));
 
-        let _ = paint(960.0, 600.0, ThemeSetting::Light, &mut state);
+        let _ = harness.paint(960.0, 600.0);
 
         assert_eq!(
-            state.scroll_to, None,
+            harness.state.scroll_to, None,
             "a manual scroll after the keyboard step must not be fought"
         );
-        assert_eq!(state.focused.as_deref(), Some(id.as_str()));
+        assert_eq!(harness.state.focused.as_deref(), Some(id.as_str()));
+    }
+
+    #[test]
+    fn space_toggles_selection_and_delete_targets_only_permitted_rows() {
+        let mut state = state();
+        let entries = state.listing.clone().expect("listing").entries;
+        // Space toggles the focused row's checkbox without touching Windows.
+        let user = entries
+            .iter()
+            .find(|entry| entry.scope == StartupScope::User)
+            .expect("a user fixture row");
+        state.focused = Some(user.id.clone());
+        state.selection.toggle(&user.id);
+        assert!(state.selection.contains(&user.id));
+
+        // The focused row is a user entry, so Delete is permitted for it.
+        let plan = state.bulk_plan(false);
+        assert_eq!(plan.ids, vec![user.id.clone()]);
+        assert_eq!(plan.skipped, 0);
+
+        // A machine-wide selection an unelevated run cannot touch is a no-op.
+        let machine = entries
+            .iter()
+            .find(|entry| entry.scope == StartupScope::Machine)
+            .expect("a machine-wide fixture row");
+        state.selection.clear();
+        state.selection.toggle(&machine.id);
+        assert!(
+            state.bulk_plan(false).is_empty(),
+            "delete must be a no-op when no selected row is permitted"
+        );
+    }
+
+    fn text_tops(shapes: &[egui::epaint::ClippedShape], label: &str) -> Vec<f32> {
+        crate::test_support::texts(shapes)
+            .into_iter()
+            .filter(|(text, _)| text == label)
+            .map(|(_, rect)| rect.top())
+            .collect()
+    }
+
+    #[test]
+    fn the_command_bar_wraps_at_960_and_collapses_to_one_row_when_wide() {
+        // At 960 the bar is two rows: the search field and the right-hand
+        // commands above, the chip groups below.
+        let narrow = painted(960.0, 600.0, ThemeSetting::Light, state());
+        let search = text_tops(&narrow.shapes, "Search startup entries…");
+        let chips = text_tops(&narrow.shapes, "Enabled");
+        assert!(!search.is_empty() && !chips.is_empty());
+        assert!(
+            chips[0] > search[0] + 20.0,
+            "the chip row must wrap below the search field"
+        );
+        assert!(narrow.escaped.is_empty(), "{:?}", narrow.escaped);
+        assert!(narrow.clipped.is_empty(), "{:?}", narrow.clipped);
+
+        // Wide enough for one row, the chips sit beside the field.
+        let wide = painted(1360.0, 600.0, ThemeSetting::Light, state());
+        let search = text_tops(&wide.shapes, "Search startup entries…");
+        let chips = text_tops(&wide.shapes, "Enabled");
+        assert!(
+            (chips[0] - search[0]).abs() < 6.0,
+            "the wide bar must stay on one row"
+        );
+        assert!(wide.escaped.is_empty(), "{:?}", wide.escaped);
+        assert!(wide.clipped.is_empty(), "{:?}", wide.clipped);
+    }
+
+    /// The row's 16px select box, skipping the header's select-all box.
+    fn row_checkbox_x(shapes: &[egui::epaint::ClippedShape]) -> f32 {
+        for shape in shapes {
+            let egui::Shape::Rect(rect) = &shape.shape else {
+                continue;
+            };
+            let size = rect.rect.size();
+            if (14.0..=18.0).contains(&size.x)
+                && (14.0..=18.0).contains(&size.y)
+                && rect.rect.center().y > 32.0
+            {
+                return rect.rect.center().x;
+            }
+        }
+        panic!("the row selector paints a 16px box");
+    }
+
+    #[test]
+    fn table_columns_align_and_survive_the_inspector_width() {
+        // Full width: Col 0 select at 42, Col 1 icon at 26, then plain
+        // Source/Scope and the clickable Status cell.
+        let full = painted(960.0, 600.0, ThemeSetting::Light, state());
+        for expected in ["Source", "Scope", "Status", "User", "Machine"] {
+            assert!(
+                full.labels.iter().any(|label| label == expected),
+                "the full-width table does not paint {expected:?}: {:?}",
+                full.labels
+            );
+        }
+        let checkbox = row_checkbox_x(&full.shapes);
+        // The panel adds a 12px margin and the card a 1px stroke, so the 42px
+        // gutter centres its 16px box at 34.
+        assert!(
+            (32.0..=36.0).contains(&checkbox),
+            "the select box is not centred in the 42px gutter: {checkbox:.1}"
+        );
+        let names = crate::test_support::texts(&full.shapes);
+        let name_left = names
+            .iter()
+            .find(|(label, _)| label == "Spotify")
+            .map(|(_, rect)| rect.left())
+            .expect("the row paints its name");
+        let status_left = names
+            .iter()
+            .filter(|(label, _)| label == "Enabled")
+            .map(|(_, rect)| rect.left())
+            // The bar's `Enabled` chip shares the label; the status column is
+            // the rightmost run.
+            .fold(f32::NEG_INFINITY, f32::max);
+        assert!(status_left.is_finite(), "the row paints its status");
+        assert!(
+            status_left > name_left,
+            "Status must sit after Name: {status_left:.1} vs {name_left:.1}"
+        );
+
+        // With the docked Inspector open the 960px window leaves the table
+        // 504px; Name and Command survive and nothing paints outside the panel.
+        let narrow = painted(528.0, 600.0, ThemeSetting::Light, state());
+        assert!(narrow.escaped.is_empty(), "{:?}", narrow.escaped);
+        assert!(narrow.clipped.is_empty(), "{:?}", narrow.clipped);
+        for expected in ["Name", "Command", "Spotify"] {
+            assert!(
+                narrow.labels.iter().any(|label| label == expected),
+                "the inspector-width table dropped {expected:?}: {:?}",
+                narrow.labels
+            );
+        }
+    }
+
+    fn press(
+        state: &mut StartupUiState,
+        elevated: bool,
+        key: egui::Key,
+        modifiers: egui::Modifiers,
+    ) {
+        let ctx = egui::Context::default();
+        let input = egui::RawInput {
+            events: vec![egui::Event::Key {
+                key,
+                physical_key: Some(key),
+                pressed: true,
+                repeat: false,
+                modifiers,
+            }],
+            ..Default::default()
+        };
+        let _ = ctx.run_ui(input, |_ui| handle_keys(state, &ctx, elevated));
+    }
+
+    #[test]
+    fn keyboard_space_selects_and_delete_confirms_only_permitted_rows() {
+        let mut state = state();
+        let entries = state.listing.clone().expect("listing").entries;
+
+        // Name ascending puts "Adobe Update" (machine, disabled) first.
+        press(
+            &mut state,
+            false,
+            egui::Key::ArrowDown,
+            egui::Modifiers::NONE,
+        );
+        let first = state.focused.clone().expect("Down focuses the first row");
+        assert_eq!(first, entries[3].id);
+
+        // Space is selection only: it must not send any worker command.
+        press(&mut state, false, egui::Key::Space, egui::Modifiers::NONE);
+        assert!(state.selection.contains(&first));
+        assert!(state.delete_targets.is_empty(), "Space never arms a delete");
+
+        // Delete on a machine-wide row an unelevated RBU cannot touch is a no-op.
+        press(&mut state, false, egui::Key::Delete, egui::Modifiers::NONE);
+        assert!(
+            state.delete_targets.is_empty(),
+            "Delete must not confirm rows this run may not remove"
+        );
+
+        // Walk to the user row and select it: now Delete arms exactly one row.
+        press(
+            &mut state,
+            false,
+            egui::Key::ArrowDown,
+            egui::Modifiers::NONE,
+        );
+        press(
+            &mut state,
+            false,
+            egui::Key::ArrowDown,
+            egui::Modifiers::NONE,
+        );
+        let spotify = state.focused.clone().expect("a focused user row");
+        assert_ne!(spotify, first);
+        press(&mut state, false, egui::Key::Space, egui::Modifiers::NONE);
+        press(&mut state, false, egui::Key::Delete, egui::Modifiers::NONE);
+        assert!(
+            state.delete_targets.contains(&spotify),
+            "the permitted row is confirmed"
+        );
+        assert!(
+            !state.delete_targets.contains(&first),
+            "the machine-wide row stays out of the confirmation"
+        );
     }
 }

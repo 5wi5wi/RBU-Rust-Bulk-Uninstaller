@@ -1,48 +1,19 @@
-//! Startup chrome: header, loading and warning cards, toolbar, and empty states.
+//! Startup chrome: the unified command and filter bar, loading and warning
+//! cards, and empty states.
+//!
+//! The bar is the Applications bar with startup actions on the right: same
+//! search field, same chip groups and divider, same wrap thresholds, so both
+//! tabs start at the same vertical offset.
 
 use super::*;
+use crate::ui::toolbar::{rescan_button, stacks};
 
-pub(super) fn header(
-    ui: &mut Ui,
-    state: &mut StartupUiState,
-    commands: &Sender<GuiCommand>,
-    tokens: &theme::Tokens,
-) {
-    ui.horizontal(|ui| {
-        ui.label(theme::semibold("Startup Manager", 16.0));
-        ui.add_space(8.0);
-        if let Some(listing) = &state.listing {
-            let enabled = listing.entries.iter().filter(|entry| entry.enabled).count();
-            let disabled = listing.entries.len() - enabled;
-            badge(
-                ui,
-                &format!("{enabled} enabled"),
-                Tone::Success,
-                "Entries that start with Windows",
-            );
-            ui.label(RichText::new("·").size(11.0).color(tokens.text_faint));
-            ui.label(
-                RichText::new(format!("{disabled} disabled"))
-                    .size(11.0)
-                    .color(tokens.text_muted),
-            )
-            .on_hover_text("Entries that are registered but switched off");
-        }
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            if ui
-                .add_enabled_ui(!state.loading, |ui| ghost_button(ui, "Refresh"))
-                .inner
-                .on_hover_text("Reload startup entries")
-                .clicked()
-            {
-                state.loading = true;
-                let _ = commands.send(GuiCommand::LoadStartup);
-            }
-            if state.loading {
-                ui.spinner();
-            }
-        });
-    });
+/// What the command bar asked the view to apply after the paint.
+#[derive(Default)]
+pub(super) struct BarOutput {
+    pub rescan: bool,
+    pub action: Option<BulkAction>,
+    pub restart_as_admin: bool,
 }
 
 pub(super) fn loading_card(ui: &mut Ui, tokens: &theme::Tokens) {
@@ -68,7 +39,7 @@ pub(super) fn warnings(ui: &mut Ui, listing: &StartupListing, tokens: &theme::To
     egui::Frame::new()
         .fill(tokens.warning_soft)
         .stroke(egui::Stroke::new(1.0, tokens.warning_border))
-        .corner_radius(6)
+        .corner_radius(4)
         .inner_margin(Margin::symmetric(10, 5))
         .show(ui, |ui| {
             egui::CollapsingHeader::new(
@@ -89,182 +60,215 @@ pub(super) fn warnings(ui: &mut Ui, listing: &StartupListing, tokens: &theme::To
         });
 }
 
-pub(super) fn toolbar(ui: &mut Ui, state: &mut StartupUiState) {
-    ui.horizontal_wrapped(|ui| {
-        search_field(
-            ui,
-            egui::Id::new("rbu-startup-search"),
-            &mut state.query,
-            "Search startup entries…",
-            &mut state.focus_search,
-        );
+/// The shared command and filter bar plus the startup bulk actions.
+pub(super) fn toolbar(ui: &mut Ui, state: &mut StartupUiState, plan: &BulkPlan) -> BarOutput {
+    let mut output = BarOutput::default();
+    let has_clear = !state.query.is_empty();
+    // `Rescan` and `Delete selected` are always on the right, so the bar carries
+    // an extra command at every width; the selection adds two more.
+    let stacked = stacks(
+        ui.available_width(),
+        has_clear,
+        state.filters.active_count(),
+        true,
+    );
 
-        if !state.query.is_empty() && ghost_button(ui, "Clear").clicked() {
-            state.query.clear();
+    if stacked {
+        ui.horizontal(|ui| {
+            search_cluster(ui, state);
+            action_cluster(ui, state, plan, &mut output);
+        });
+        ui.add_space(6.0);
+        ui.horizontal_wrapped(|ui| {
+            filter_cluster(ui, state);
+        });
+    } else {
+        ui.horizontal(|ui| {
+            search_cluster(ui, state);
+            filter_cluster(ui, state);
+            // Last: the right-to-left child claims the remaining width.
+            action_cluster(ui, state, plan, &mut output);
+        });
+    }
+
+    if plan.skipped > 0 {
+        elevation_notice(ui, plan, &mut output);
+    }
+    output
+}
+
+fn search_cluster(ui: &mut Ui, state: &mut StartupUiState) {
+    search_field(
+        ui,
+        egui::Id::new("rbu-startup-search"),
+        &mut state.query,
+        "Search startup entries…",
+        &mut state.focus_search,
+    );
+    if !state.query.is_empty() && ghost_button(ui, "Clear").clicked() {
+        state.query.clear();
+    }
+}
+
+fn filter_cluster(ui: &mut Ui, state: &mut StartupUiState) {
+    let tokens = *theme::tokens(ui);
+    if neutral_toggle_chip(
+        ui,
+        state.filters.enabled == Some(true),
+        "Enabled",
+        "Show only entries that start with Windows",
+    )
+    .clicked()
+    {
+        state.filters.enabled = (state.filters.enabled != Some(true)).then_some(true);
+    }
+    if neutral_toggle_chip(
+        ui,
+        state.filters.enabled == Some(false),
+        "Disabled",
+        "Show only entries that are switched off",
+    )
+    .clicked()
+    {
+        state.filters.enabled = (state.filters.enabled != Some(false)).then_some(false);
+    }
+
+    // The same 1 x 16px rule Applications uses between its chip families.
+    ui.add_space(2.0);
+    let (rule, _) = ui.allocate_exact_size(Vec2::new(1.0, 16.0), Sense::hover());
+    ui.painter().rect_filled(rule, 0.0, tokens.border);
+    ui.add_space(2.0);
+
+    if neutral_toggle_chip(
+        ui,
+        state.filters.scope == Some(StartupScope::User),
+        "User",
+        "Show only current-user entries",
+    )
+    .clicked()
+    {
+        state.filters.scope =
+            (state.filters.scope != Some(StartupScope::User)).then_some(StartupScope::User);
+    }
+    if neutral_toggle_chip(
+        ui,
+        state.filters.scope == Some(StartupScope::Machine),
+        "Machine",
+        "Show only machine-wide entries",
+    )
+    .clicked()
+    {
+        state.filters.scope =
+            (state.filters.scope != Some(StartupScope::Machine)).then_some(StartupScope::Machine);
+    }
+
+    let active = state.filters.active_count();
+    if active > 0
+        && ghost_button(ui, format!("Clear filters ({active})"))
+            .on_hover_text("Show every startup entry again")
+            .clicked()
+    {
+        state.filters = StartupFilters::default();
+    }
+}
+
+fn action_cluster(
+    ui: &mut Ui,
+    state: &mut StartupUiState,
+    plan: &BulkPlan,
+    output: &mut BarOutput,
+) {
+    let selected = state.selection.count();
+    let busy = state.busy;
+    let blocked = selected > 0 && plan.is_empty();
+    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+        let label = if selected > 0 {
+            format!("Delete selected ({selected})")
+        } else {
+            "Delete selected".to_owned()
+        };
+        let delete = ui
+            .add_enabled_ui(!busy && selected > 0 && !blocked, |ui| {
+                danger_button(ui, label)
+            })
+            .inner;
+        let delete = if blocked {
+            delete.on_disabled_hover_text(MACHINE_ELEVATION_REASON)
+        } else if selected == 0 {
+            delete.on_disabled_hover_text("Select startup entries to delete")
+        } else {
+            delete.on_hover_text("Delete the selected startup entries")
+        };
+        if delete.clicked() {
+            output.action = Some(BulkAction::Delete);
         }
 
-        if neutral_toggle_chip(
-            ui,
-            state.filters.enabled == Some(true),
-            "Enabled",
-            "Show only entries that start with Windows",
-        )
-        .clicked()
+        let rescan = ui
+            .add_enabled_ui(!state.loading, |ui| rescan_button(ui, state.loading))
+            .inner;
+        if rescan
+            .on_hover_text(if state.loading {
+                "Reloading startup entries…"
+            } else {
+                "Reload startup entries (F5)"
+            })
+            .clicked()
         {
-            state.filters.enabled = (state.filters.enabled != Some(true)).then_some(true);
-        }
-        if neutral_toggle_chip(
-            ui,
-            state.filters.enabled == Some(false),
-            "Disabled",
-            "Show only entries that are switched off",
-        )
-        .clicked()
-        {
-            state.filters.enabled = (state.filters.enabled != Some(false)).then_some(false);
-        }
-        if neutral_toggle_chip(
-            ui,
-            state.filters.scope == Some(StartupScope::User),
-            "User",
-            "Show only current-user entries",
-        )
-        .clicked()
-        {
-            state.filters.scope =
-                (state.filters.scope != Some(StartupScope::User)).then_some(StartupScope::User);
-        }
-        if neutral_toggle_chip(
-            ui,
-            state.filters.scope == Some(StartupScope::Machine),
-            "Machine",
-            "Show only machine-wide entries",
-        )
-        .clicked()
-        {
-            state.filters.scope = (state.filters.scope != Some(StartupScope::Machine))
-                .then_some(StartupScope::Machine);
+            output.rescan = true;
         }
 
-        let active = state.filters.active_count();
-        if active > 0
-            && ghost_button(ui, format!("Clear filters ({active})"))
-                .on_hover_text("Show every startup entry again")
-                .clicked()
-        {
-            state.filters = StartupFilters::default();
+        // Present only with a selection, mirroring `Export selected` next to the
+        // Applications Rescan.
+        if selected > 0 {
+            for (action, label) in [
+                (BulkAction::Disable, "Disable"),
+                (BulkAction::Enable, "Enable"),
+            ] {
+                let button = ui
+                    .add_enabled_ui(!busy && !blocked, |ui| secondary_button(ui, label))
+                    .inner;
+                let button = if blocked {
+                    button.on_disabled_hover_text(MACHINE_ELEVATION_REASON)
+                } else {
+                    button.on_hover_text(match action {
+                        BulkAction::Enable => "Start every selected entry with Windows",
+                        _ => "Stop every selected entry from starting with Windows",
+                    })
+                };
+                if button.clicked() {
+                    output.action = Some(action);
+                }
+            }
         }
     });
 }
 
-/// What the contextual selection bar reported this frame.
-#[derive(Default)]
-pub(super) struct BulkBar {
-    pub action: Option<BulkAction>,
-    pub restart_as_admin: bool,
-    /// Whether the bar was on screen, so the caller keeps the table's gap right.
-    pub drawn: bool,
-}
-
-/// Contextual bulk actions for the current selection.
-///
-/// Machine-wide entries an unelevated RBU cannot touch are counted here rather
-/// than silently dropped: the bar states how many will be skipped and offers the
-/// one control that makes them reachable.
-pub(super) fn bulk_bar(ui: &mut Ui, state: &mut StartupUiState, plan: &BulkPlan) -> BulkBar {
-    let mut bar = BulkBar::default();
-    let selected = state.selection.count();
-    if selected == 0 {
-        return bar;
-    }
-    bar.drawn = true;
+/// Compact administration notice under the bar, never a banner over the table.
+fn elevation_notice(ui: &mut Ui, plan: &BulkPlan, output: &mut BarOutput) {
     let tokens = *theme::tokens(ui);
-    let busy = state.busy;
-    let blocked = plan.is_empty();
-    let mut cleared = false;
-
-    ui.add_space(6.0);
+    let text = if plan.skipped == 1 {
+        "1 machine-wide entry needs administrator".to_owned()
+    } else {
+        format!("{} machine-wide entries need administrator", plan.skipped)
+    };
+    ui.add_space(4.0);
     egui::Frame::new()
-        .fill(tokens.accent_soft)
-        .stroke(egui::Stroke::new(1.0, tokens.accent_border))
+        .fill(tokens.warning_soft)
+        .stroke(egui::Stroke::new(1.0, tokens.warning_border))
         .corner_radius(6)
-        .inner_margin(Margin::symmetric(10, 5))
+        .inner_margin(Margin::symmetric(10, 4))
         .show(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.label(theme::semibold(
-                    if selected == 1 {
-                        "1 selected".to_owned()
-                    } else {
-                        format!("{selected} selected")
-                    },
-                    12.0,
-                ));
-                if plan.skipped > 0 {
-                    let text = if plan.skipped == 1 {
-                        "· 1 machine-wide entry needs administrator".to_owned()
-                    } else {
-                        format!("· {} machine-wide entries need administrator", plan.skipped)
-                    };
-                    ui.label(RichText::new(text).size(11.0).color(tokens.accent_text))
-                        .on_hover_text(MACHINE_ELEVATION_REASON);
-                    if ghost_button(ui, "Restart as admin")
-                        .on_hover_text("Relaunch RBU elevated to reach machine-wide entries")
-                        .clicked()
-                    {
-                        bar.restart_as_admin = true;
-                    }
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new(text).size(11.5).color(tokens.warning))
+                    .on_hover_text(MACHINE_ELEVATION_REASON);
+                if ghost_button(ui, "Restart as admin")
+                    .on_hover_text("Relaunch RBU elevated to reach machine-wide entries")
+                    .clicked()
+                {
+                    output.restart_as_admin = true;
                 }
-
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    let delete = ui
-                        .add_enabled_ui(!busy && !blocked, |ui| {
-                            danger_ghost_button(ui, "Delete selected")
-                        })
-                        .inner;
-                    let delete = if blocked {
-                        delete.on_disabled_hover_text(MACHINE_ELEVATION_REASON)
-                    } else {
-                        delete.on_hover_text("Delete the selected startup entries")
-                    };
-                    if delete.clicked() {
-                        bar.action = Some(BulkAction::Delete);
-                    }
-
-                    for (action, label) in [
-                        (BulkAction::Disable, "Disable selected"),
-                        (BulkAction::Enable, "Enable selected"),
-                    ] {
-                        let button = ui
-                            .add_enabled_ui(!busy && !blocked, |ui| secondary_button(ui, label))
-                            .inner;
-                        let button = if blocked {
-                            button.on_disabled_hover_text(MACHINE_ELEVATION_REASON)
-                        } else {
-                            button.on_hover_text(match action {
-                                BulkAction::Enable => "Start every selected entry with Windows",
-                                _ => "Stop every selected entry from starting with Windows",
-                            })
-                        };
-                        if button.clicked() {
-                            bar.action = Some(action);
-                        }
-                    }
-
-                    if ghost_button(ui, "Clear")
-                        .on_hover_text("Keep the rows but drop the selection")
-                        .clicked()
-                    {
-                        cleared = true;
-                    }
-                });
             });
         });
-    ui.add_space(6.0);
-
-    if cleared {
-        state.selection.clear();
-    }
-    bar
 }
 
 pub(super) fn filtered_empty(ui: &mut Ui, state: &mut StartupUiState, tokens: &theme::Tokens) {

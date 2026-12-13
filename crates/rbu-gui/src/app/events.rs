@@ -82,8 +82,10 @@ impl RbuApp {
                         &mut self.pending_restore,
                     );
                     // Keep still-referenced textures across the rescan; only
-                    // specs that no live app names anymore are dropped.
-                    self.icons.retain_live(&self.model.apps);
+                    // specs that no live app or startup entry names anymore are
+                    // dropped.
+                    self.icons
+                        .retain_live(&self.model.apps, self.startup.entries());
                     self.scanning = false;
                     self.status = Some(StatusMessage {
                         text: format!("Loaded {count} apps"),
@@ -134,6 +136,10 @@ impl RbuApp {
                 }
                 GuiEvent::StartupLoaded(listing) => {
                     self.startup.set_listing(listing);
+                    // A reload can name new executables; keep the textures both
+                    // tables still reference and drop the rest.
+                    self.icons
+                        .retain_live(&self.model.apps, self.startup.entries());
                 }
                 GuiEvent::StartupFailed(message) => {
                     self.startup.loading = false;

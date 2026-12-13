@@ -782,21 +782,31 @@ mod tests {
     }
 
     #[test]
-    fn startup_pill_colors_meet_contrast_targets() {
+    fn startup_cell_text_meets_contrast_targets() {
         for (palette, label) in [(&LIGHT, "light"), (&DARK, "dark")] {
-            for tone in [PillTone::Quiet, PillTone::Accent] {
-                let (fill, text) = pill(palette, tone);
-                assert_contrast(text, fill, 4.5, &format!("{label} startup pill {tone:?}"));
-            }
-            // Disabled startup rows swap the tinted avatar for this flat tile.
+            // Startup Source, Scope and Status cells are plain text now, so the
+            // exception-only badge rule leaves no tone palette to check here.
+            // Disabled startup rows swap the tinted icon for this flat tile.
             assert_contrast(
                 palette.text_muted,
                 palette.sunken,
                 4.5,
-                &format!("{label} disabled startup avatar"),
+                &format!("{label} disabled startup icon"),
             );
-            // Disabled rows and command cells keep muted text while the row is
-            // hovered or pressed, so those fills must stay readable too.
+            // The `Disabled` status label and command cells stay faint/muted
+            // across the row's fills, so those pairs must stay readable too.
+            assert_contrast(
+                palette.text_faint,
+                palette.surface,
+                4.5,
+                &format!("{label} disabled startup status"),
+            );
+            assert_contrast(
+                palette.text_faint,
+                palette.hover,
+                4.5,
+                &format!("{label} disabled startup status hover"),
+            );
             for fill in [
                 palette.canvas,
                 palette.surface,
@@ -810,6 +820,14 @@ mod tests {
                     &format!("{label} startup row text"),
                 );
             }
+            // The status dot is a non-text cue; the label always carries the
+            // state, so only 3:1 is required of the dot against the surface.
+            assert_contrast(
+                palette.success,
+                palette.surface,
+                3.0,
+                &format!("{label} startup enabled dot"),
+            );
         }
     }
 

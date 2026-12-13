@@ -18,10 +18,10 @@ use egui::{
     pos2, Align2, Color32, CornerRadius, FontId, Frame, Key, Margin, Rect, Response, RichText,
     Sense, Stroke, StrokeKind, Ui, Vec2, WidgetInfo, WidgetType,
 };
-use rbu_core::{AppEntry, CleanupStatus, ConfidenceLevel, QueueItemStatus};
+use rbu_core::{AppEntry, CleanupStatus, ConfidenceLevel, QueueItemStatus, StartupEntry};
 
 use crate::theme;
-use crate::worker::icons::{IconCache, IconRequest};
+use crate::worker::icons::{startup_icon_spec, IconCache, IconRequest};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Tone {
@@ -204,11 +204,47 @@ pub fn app_icon(
         ui.add(egui::Image::new(texture).fit_to_exact_size(Vec2::splat(size)));
         return;
     }
+    initial_tile(ui, &app.display_name, size, false).on_hover_text(&app.display_name);
+    icons.request(app, requests);
+}
+
+/// Startup entry icon: the entry's own executable, else the linked app's icon,
+/// else the 20px monogram tile.
+pub fn startup_icon(
+    ui: &mut Ui,
+    entry: &StartupEntry,
+    owner: Option<&AppEntry>,
+    size: f32,
+    icons: &mut IconCache,
+    requests: &Sender<IconRequest>,
+    dim: bool,
+) {
+    if let Some(texture) = icons.texture(&entry.id) {
+        ui.add(egui::Image::new(texture).fit_to_exact_size(Vec2::splat(size)));
+    } else if let Some(texture) = owner.and_then(|app| icons.texture(&app.id)) {
+        ui.add(egui::Image::new(texture).fit_to_exact_size(Vec2::splat(size)));
+    } else {
+        initial_tile(ui, &entry.name, size, dim).on_hover_text(&entry.name);
+    }
+    // Request both sources: a command whose own executable yields no icon still
+    // picks up the owning app's icon once that texture arrives.
+    icons.request_spec(&entry.id, startup_icon_spec(entry), requests);
+    if let Some(app) = owner {
+        icons.request(app, requests);
+    }
+}
+
+/// Deterministic monogram tile shared by both icon columns.
+fn initial_tile(ui: &mut Ui, name: &str, size: f32, dim: bool) -> Response {
     let (rect, response) = ui.allocate_exact_size(Vec2::splat(size), Sense::hover());
-    let (background, foreground) = theme::icon_tint(ui.visuals().dark_mode, &app.display_name);
+    let tokens = theme::tokens(ui);
+    let (background, foreground) = if dim {
+        (tokens.sunken, tokens.text_muted)
+    } else {
+        theme::icon_tint(ui.visuals().dark_mode, name)
+    };
     ui.painter().rect_filled(rect, 6.0, background);
-    let initial = app
-        .display_name
+    let initial = name
         .chars()
         .find(|character| character.is_alphanumeric())
         .map(|character| character.to_uppercase().to_string())
@@ -220,8 +256,7 @@ pub fn app_icon(
         FontId::new((size * 0.52).max(9.0), theme::semibold_family()),
         foreground,
     );
-    response.on_hover_text(&app.display_name);
-    icons.request(app, requests);
+    response
 }
 
 pub fn nav_tab(ui: &mut Ui, selected: bool, text: &str, tooltip: &str) -> Response {

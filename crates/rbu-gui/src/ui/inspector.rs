@@ -211,7 +211,7 @@ fn body(
         .install_location
         .as_ref()
         .map(|path| path.display().to_string());
-    mono_block(ui, location.as_deref().unwrap_or("Not recorded"));
+    mono_block(ui, location.as_deref().unwrap_or("Not recorded"), false);
 
     section(ui, "Uninstall");
     let command = app.uninstaller_command();
@@ -224,7 +224,11 @@ fn body(
         .size(11.0)
         .color(tokens.text_faint),
     );
-    mono_block(ui, command.unwrap_or("No uninstall command recorded"));
+    mono_block(
+        ui,
+        command.unwrap_or("No uninstall command recorded"),
+        false,
+    );
     let registry = registry_path(app);
     ui.add_space(6.0);
     ui.label(
@@ -232,7 +236,7 @@ fn body(
             .size(11.0)
             .color(tokens.text_faint),
     );
-    mono_block(ui, registry.as_deref().unwrap_or("Not recorded"));
+    mono_block(ui, registry.as_deref().unwrap_or("Not recorded"), false);
 
     ui.add_space(8.0);
     let verifying = model.is_verifying(&app.id);
@@ -431,7 +435,7 @@ fn quiet_flags_editor(
         Ok(overrides) => {
             let preview =
                 rbu_core::preview_with_override(program, app.uninstaller_command(), overrides);
-            mono_block(ui, &preview);
+            mono_block(ui, &preview, false);
         }
         Err(error) => {
             ui.label(
@@ -469,7 +473,7 @@ fn quiet_flags_editor(
 }
 
 /// Compact 26x26 painted × ghost icon button for Close.
-fn close_button(ui: &mut Ui) -> bool {
+pub(crate) fn close_button(ui: &mut Ui) -> bool {
     let tokens = *theme::tokens(ui);
     let (rect, response) = ui.allocate_exact_size(Vec2::splat(26.0), Sense::click());
     let hovered = response.hovered();
@@ -515,12 +519,41 @@ fn close_button(ui: &mut Ui) -> bool {
 
 /// Full-width 30px primary CTA used for the inspector footer.
 fn primary_cta(ui: &mut Ui, text: &str) -> Response {
+    cta(ui, text, false)
+}
+
+/// Full-width 30px danger CTA used by the Startup Inspector footer.
+pub(crate) fn danger_cta(ui: &mut Ui, text: &str) -> Response {
+    cta(ui, text, true)
+}
+
+fn cta(ui: &mut Ui, text: &str, danger: bool) -> Response {
     let tokens = *theme::tokens(ui);
     let enabled = ui.is_enabled();
-    let color = if enabled {
-        Color32::WHITE
+    // The danger CTA keeps the readable 28/36/44 alpha range the danger buttons
+    // use, so its label stays above 4.5:1 over the tinted fill.
+    let (idle, hovered, pressed, color) = if danger {
+        (
+            super::tint(tokens.danger, 28),
+            super::tint(tokens.danger, 36),
+            super::tint(tokens.danger, 44),
+            if enabled {
+                tokens.text
+            } else {
+                tokens.text_faint
+            },
+        )
     } else {
-        tokens.text_faint
+        (
+            tokens.accent,
+            tokens.accent_hover,
+            tokens.accent_pressed,
+            if enabled {
+                Color32::WHITE
+            } else {
+                tokens.text_faint
+            },
+        )
     };
     let width = ui.available_width();
     let response = ui
@@ -536,21 +569,9 @@ fn primary_cta(ui: &mut Ui, text: &str) -> Response {
                 state.corner_radius = CornerRadius::same(6);
             }
             widgets.noninteractive.weak_bg_fill = tokens.sunken;
-            widgets.inactive.weak_bg_fill = if enabled {
-                tokens.accent
-            } else {
-                tokens.sunken
-            };
-            widgets.hovered.weak_bg_fill = if enabled {
-                tokens.accent_hover
-            } else {
-                tokens.sunken
-            };
-            widgets.active.weak_bg_fill = if enabled {
-                tokens.accent_pressed
-            } else {
-                tokens.sunken
-            };
+            widgets.inactive.weak_bg_fill = if enabled { idle } else { tokens.sunken };
+            widgets.hovered.weak_bg_fill = if enabled { hovered } else { tokens.sunken };
+            widgets.active.weak_bg_fill = if enabled { pressed } else { tokens.sunken };
             ui.add_sized(
                 [width, CTA_HEIGHT],
                 egui::Button::new(RichText::new(text).size(13.0).color(color))
@@ -564,19 +585,19 @@ fn primary_cta(ui: &mut Ui, text: &str) -> Response {
 }
 
 /// Adds a wrapping-row button and paints its focus ring.
-fn row_button(ui: &mut Ui, enabled: bool, button: egui::Button<'static>) -> Response {
+pub(crate) fn row_button(ui: &mut Ui, enabled: bool, button: egui::Button<'static>) -> Response {
     let response = ui.add_enabled(enabled, button);
     super::focus_ring(ui, &response, 6);
     response
 }
 
-fn section(ui: &mut Ui, title: &str) {
+pub(crate) fn section(ui: &mut Ui, title: &str) {
     ui.add_space(14.0);
     section_title(ui, title);
     ui.add_space(6.0);
 }
 
-fn field(ui: &mut Ui, label: &str, value: &str, mono: bool) {
+pub(crate) fn field(ui: &mut Ui, label: &str, value: &str, mono: bool) {
     let tokens = *theme::tokens(ui);
     ui.horizontal(|ui| {
         ui.add_sized(
@@ -604,7 +625,10 @@ fn field(ui: &mut Ui, label: &str, value: &str, mono: bool) {
     ui.painter().rect_filled(rule, 0.0, tokens.divider);
 }
 
-fn mono_block(ui: &mut Ui, text: &str) {
+/// `tokens.well` mono block. `selectable` lets the user copy the value; the
+/// Applications card keeps its rows non-selectable, while the Startup card's
+/// command and registry key are meant to be copied.
+pub(crate) fn mono_block(ui: &mut Ui, text: &str, selectable: bool) {
     let tokens = *theme::tokens(ui);
     egui::Frame::new()
         .fill(tokens.well)
@@ -622,7 +646,8 @@ fn mono_block(ui: &mut Ui, text: &str) {
                         .font(FontId::monospace(10.5))
                         .color(tokens.text_muted),
                 )
-                .truncate(),
+                .truncate()
+                .selectable(selectable),
             )
             .on_hover_text(text);
         });

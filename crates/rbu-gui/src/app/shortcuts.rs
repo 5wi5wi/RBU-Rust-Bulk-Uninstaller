@@ -52,26 +52,13 @@ impl RbuApp {
     /// Row navigation and selection for the table in front of the user.
     ///
     /// `Up`/`Down` step the visible rows and request a one-shot minimum scroll;
-    /// `Space` toggles the focused checkbox; `Ctrl+A` and `Delete` keep their
-    /// existing meaning. Startup only takes the arrows: its enable/disable toggle
-    /// stays click-only so a stray keypress never changes what starts with Windows.
+    /// `Space` toggles the focused row's selection checkbox; `Ctrl+A` selects
+    /// every shown row; `Delete` keeps its tab-specific meaning. On Startup the
+    /// keyboard never mutates Windows startup state: the status cell and the
+    /// Inspector own enable/disable, so a stray keypress is harmless.
     pub(super) fn table_keys(&mut self, ctx: &egui::Context) {
         match self.tab {
-            Tab::Startup => {
-                if ctx.input_mut(|input| input.consume_key(Modifiers::NONE, Key::ArrowDown)) {
-                    let _ = self.startup.step_focus(1);
-                }
-                if ctx.input_mut(|input| input.consume_key(Modifiers::NONE, Key::ArrowUp)) {
-                    let _ = self.startup.step_focus(-1);
-                }
-                // `Ctrl+A` selects what the chips and search left on screen, the
-                // same rule the Applications table uses. Enable/disable and delete
-                // stay click-only: a stray key must never change what starts with
-                // Windows.
-                if ctx.input_mut(|input| input.consume_key(Modifiers::CTRL, Key::A)) {
-                    self.startup.select_all_visible();
-                }
-            }
+            Tab::Startup => crate::ui::startup::handle_keys(&mut self.startup, ctx, self.elevated),
             Tab::Applications | Tab::Hidden => {
                 if ctx.input_mut(|input| input.consume_key(Modifiers::NONE, Key::ArrowDown)) {
                     if let Some(id) = self.model.step_focus(1) {

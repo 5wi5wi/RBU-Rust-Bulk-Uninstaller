@@ -64,32 +64,43 @@ impl RbuApp {
             }
             Tab::Startup => {
                 let mut actions = Vec::new();
-                ui::startup::show(
-                    ui,
-                    &mut self.startup,
-                    &self.command_tx,
-                    self.elevated,
-                    self.model.install_owners(),
-                    &mut actions,
-                );
-                for action in actions {
-                    match action {
-                        ui::startup::StartupAction::Copy { label, text } => {
-                            ui.ctx().copy_text(text);
-                            self.set_status(format!("Copied {label} to clipboard"));
-                        }
-                        ui::startup::StartupAction::OpenLocation { command } => {
-                            let _ = self
-                                .command_tx
-                                .send(GuiCommand::OpenStartupLocation { command });
-                        }
-                        ui::startup::StartupAction::GoToApp { app_id } => {
-                            self.go_to_app(&app_id);
-                        }
-                        ui::startup::StartupAction::Status(text) => self.set_status(text),
-                        ui::startup::StartupAction::RestartAsAdmin => self.restart_elevated(),
-                    }
+                let mut context = ui::startup::StartupContext {
+                    elevated: self.elevated,
+                    model: &self.model,
+                    icons: &mut self.icons,
+                    requests: &self.icon_service.requests,
+                    commands: &self.command_tx,
+                };
+                let ctx = ui.ctx().clone();
+                ui::startup::show(ui, &mut self.startup, &mut context, &mut actions);
+                self.apply_startup_actions(&ctx, actions);
+            }
+        }
+    }
+
+    /// Folds the Startup view's requests back into app state.
+    ///
+    /// Both the table and the docked Inspector hand their actions here, so the
+    /// clipboard, status bar, worker and navigation plumbing lives in one place.
+    pub(super) fn apply_startup_actions(
+        &mut self,
+        ctx: &egui::Context,
+        actions: Vec<ui::startup::StartupAction>,
+    ) {
+        for action in actions {
+            match action {
+                ui::startup::StartupAction::Copy { label, text } => {
+                    ctx.copy_text(text);
+                    self.set_status(format!("Copied {label} to clipboard"));
                 }
+                ui::startup::StartupAction::OpenLocation { command } => {
+                    let _ = self
+                        .command_tx
+                        .send(GuiCommand::OpenStartupLocation { command });
+                }
+                ui::startup::StartupAction::GoToApp { app_id } => self.go_to_app(&app_id),
+                ui::startup::StartupAction::Status(text) => self.set_status(text),
+                ui::startup::StartupAction::RestartAsAdmin => self.restart_elevated(),
             }
         }
     }
@@ -383,5 +394,64 @@ impl RbuApp {
                 ui::inspector::show(ui, app, &self.model, &mut context, &mut actions);
             });
         self.apply_actions(&ctx, actions);
+    }
+
+    /// The docked right Startup Inspector, sharing the Applications panel's
+    /// geometry and card.
+    ///
+    /// The focused row is the open state: a row click or a keyboard step opens
+    /// it, the `×` closes it, and a rescan that drops the entry collapses it.
+    pub(super) fn startup_inspector_panel(&mut self, root: &mut egui::Ui) {
+        let ctx = root.ctx().clone();
+        let Some(entry) = self.startup.focused_entry().cloned() else {
+            return;
+        };
+        let owner = self
+            .model
+            .install_owners()
+            .owner_of_command(&entry.command)
+            .map(|(app_id, name)| (app_id.to_owned(), name.to_owned()));
+        let range = ui::inspector::width_range(ctx.content_rect().width());
+        let min = *range.start();
+        let max = *range.end();
+        let default = ui::inspector::DEFAULT_WIDTH.clamp(min, max);
+        let dark = ctx.style_of(ctx.theme()).visuals.dark_mode;
+        let tokens = theme::tokens_for(dark);
+        let frame = egui::Frame::new()
+            .fill(tokens.canvas)
+            .inner_margin(egui::Margin {
+                left: 0,
+                right: 12,
+                top: 8,
+                bottom: 8,
+            });
+        let mut actions = Vec::new();
+        egui::Panel::right("startup-inspector-panel")
+            .resizable(true)
+            .min_size(min)
+            .max_size(max)
+            .default_size(default)
+            .frame(frame)
+            .show_separator_line(false)
+            .show(root, |ui| {
+                let mut context = ui::startup::StartupContext {
+                    elevated: self.elevated,
+                    model: &self.model,
+                    icons: &mut self.icons,
+                    requests: &self.icon_service.requests,
+                    commands: &self.command_tx,
+                };
+                ui::startup::inspector::show(
+                    ui,
+                    &entry,
+                    owner
+                        .as_ref()
+                        .map(|(app_id, name)| (app_id.as_str(), name.as_str())),
+                    &mut self.startup,
+                    &mut context,
+                    &mut actions,
+                );
+            });
+        self.apply_startup_actions(&ctx, actions);
     }
 }

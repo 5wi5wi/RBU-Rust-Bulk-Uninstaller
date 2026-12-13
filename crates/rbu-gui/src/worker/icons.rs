@@ -4,7 +4,8 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread;
 
 use egui::{Context, TextureHandle, TextureOptions};
-use rbu_core::AppEntry;
+use rbu_core::util::exe_path_from_command;
+use rbu_core::{AppEntry, StartupEntry};
 use rbu_win32::{IconImage, Win32IconExtractor};
 
 /// Upper bound on the worker's decoded-icon cache. A 512-entry cap is a few
@@ -135,11 +136,12 @@ pub struct IconCache {
     /// GPU textures keyed by normalized spec, so apps sharing an executable
     /// share one upload.
     slots: HashMap<String, IconSlot>,
-    /// Live app id → spec key, rebuilt by [`Self::retain_live`].
+    /// Live id → spec key. Ids are app ids and startup-entry ids, so one cache
+    /// serves both tables.
     app_specs: HashMap<String, String>,
     /// Spec keys whose request is in flight.
     pending: HashSet<String>,
-    /// Apps with no usable icon source, so they are not re-checked per frame.
+    /// Ids with no usable icon source, so they are not re-checked per frame.
     no_icon: HashSet<String>,
 }
 
@@ -160,23 +162,31 @@ impl IconCache {
     }
 
     pub fn request(&mut self, app: &AppEntry, requests: &Sender<IconRequest>) {
-        if self.no_icon.contains(&app.id) {
-            return;
-        }
-        let Some(spec) = icon_spec_for(app) else {
-            self.no_icon.insert(app.id.clone());
-            self.app_specs.remove(&app.id);
+        self.request_spec(&app.id, icon_spec_for(app), requests);
+    }
+
+    /// Register one icon source under `id` and queue its extraction.
+    ///
+    /// `spec` is `None` when the owner names no extractable program. Both tables
+    /// use this: an app passes its display icon, a startup entry its executable.
+    pub fn request_spec(&mut self, id: &str, spec: Option<String>, requests: &Sender<IconRequest>) {
+        let Some(spec) = spec else {
+            if !self.no_icon.contains(id) {
+                self.no_icon.insert(id.to_owned());
+                self.app_specs.remove(id);
+            }
             return;
         };
+        self.no_icon.remove(id);
         let key = normalize_icon_spec(&spec);
-        self.app_specs.insert(app.id.clone(), key.clone());
+        self.app_specs.insert(id.to_owned(), key.clone());
         if self.slots.contains_key(&key) || self.pending.contains(&key) {
             return;
         }
         self.pending.insert(key.clone());
         if requests
             .send(IconRequest::Load {
-                app_id: app.id.clone(),
+                app_id: id.to_owned(),
                 spec,
                 key: key.clone(),
             })
@@ -216,12 +226,13 @@ impl IconCache {
         }
     }
 
-    /// Re-point the cache at the live app list after a rescan.
+    /// Re-point the cache at the live rows after a rescan or a startup reload.
     ///
-    /// Textures whose spec is still referenced are kept — identity included —
-    /// so the icon column does not flash; specs no longer named by any live app
-    /// are dropped.
-    pub fn retain_live(&mut self, apps: &[AppEntry]) {
+    /// Both tables share one cache, so the live set is the app list plus the
+    /// startup listing. Textures whose spec is still referenced are kept —
+    /// identity included — so neither icon column flashes; specs no longer named
+    /// by a live row are dropped.
+    pub fn retain_live(&mut self, apps: &[AppEntry], startup: &[StartupEntry]) {
         let mut live_keys = HashSet::new();
         self.app_specs.clear();
         self.no_icon.clear();
@@ -234,6 +245,18 @@ impl IconCache {
                 }
                 None => {
                     self.no_icon.insert(app.id.clone());
+                }
+            }
+        }
+        for entry in startup {
+            match startup_icon_spec(entry) {
+                Some(spec) => {
+                    let key = normalize_icon_spec(&spec);
+                    live_keys.insert(key.clone());
+                    self.app_specs.insert(entry.id.clone(), key);
+                }
+                None => {
+                    self.no_icon.insert(entry.id.clone());
                 }
             }
         }
@@ -287,6 +310,14 @@ pub fn icon_spec_for(app: &AppEntry) -> Option<String> {
         return None;
     }
     Some(program)
+}
+
+/// The executable a startup command launches, as an extractable icon spec.
+///
+/// A Startup-folder shortcut or a task action that names no `.exe` yields `None`,
+/// so the table falls back to the linked app's icon and then to the monogram.
+pub fn startup_icon_spec(entry: &StartupEntry) -> Option<String> {
+    exe_path_from_command(&entry.command).map(|path| path.display().to_string())
 }
 
 fn first_program(raw: &str) -> Option<String> {
@@ -431,7 +462,7 @@ mod tests {
         );
         let before = cache.texture("kept").expect("kept texture").id();
 
-        cache.retain_live(std::slice::from_ref(&kept));
+        cache.retain_live(std::slice::from_ref(&kept), &[]);
 
         assert_eq!(
             cache.texture("kept").expect("retained texture").id(),

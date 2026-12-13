@@ -395,7 +395,10 @@ fn action_cluster(ui: &mut Ui, bar: CommandBar, output: &mut ToolbarOutput) {
 }
 
 /// Secondary button with a painted circular refresh glyph.
-fn rescan_button(ui: &mut Ui, scanning: bool) -> Response {
+///
+/// Shared with the Startup command bar so both tables carry the same Rescan
+/// affordance, glyph included.
+pub(crate) fn rescan_button(ui: &mut Ui, scanning: bool) -> Response {
     let tokens = *theme::tokens(ui);
     let enabled = ui.is_enabled();
     let text = if scanning { "Scanning…" } else { "Rescan" };

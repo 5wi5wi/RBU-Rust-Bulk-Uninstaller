@@ -1,49 +1,103 @@
 //! Startup table: the virtualized rows, sortable headers, cells, and row actions.
 
+use egui::{FontId, Response};
+
 use super::confirm::copy_item;
 use super::*;
 
-fn source_tone(source: StartupSource) -> PillTone {
-    match source {
-        StartupSource::Run | StartupSource::RunOnce => PillTone::Quiet,
-        StartupSource::StartupFolder | StartupSource::ScheduledTask => PillTone::Accent,
-    }
-}
-
-fn scope_tone(scope: StartupScope) -> PillTone {
-    match scope {
-        StartupScope::User => PillTone::Quiet,
-        StartupScope::Machine => PillTone::Accent,
-    }
-}
-
-/// Why a machine-wide entry cannot be changed while RBU runs unelevated.
-const MACHINE_ELEVATION_REASON: &str =
-    "Restart RBU as administrator to change machine-wide entries";
-
 /// `Some(reason)` when an entry's Enabled state and row actions are blocked.
-/// Machine-wide rows need administrator rights for both the checkbox and the
-/// context-menu actions, so the widgets are disabled instead of failing later.
+/// Machine-wide rows need administrator rights for both the status toggle and
+/// the context-menu actions, so the widgets are disabled instead of failing later.
 fn edit_block_reason(entry: &StartupEntry, elevated: bool) -> Option<&'static str> {
     (entry.scope == StartupScope::Machine && !elevated).then_some(MACHINE_ELEVATION_REASON)
+}
+
+/// Optional startup columns for one table width. Narrowing a width only ever
+/// clears flags, so the sets stay strictly nested like the Applications set.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Columns {
+    app: bool,
+    source: bool,
+    scope: bool,
+    status: bool,
+}
+
+impl Columns {
+    fn all() -> Self {
+        Self {
+            app: true,
+            source: true,
+            scope: true,
+            status: true,
+        }
+    }
+
+    fn min_width(self) -> f32 {
+        let mut sum = SELECT_WIDTH + ICON_WIDTH + NAME_MIN + COMMAND_MIN;
+        let mut count = 4;
+        for (visible, width) in [
+            (self.app, APP_MIN),
+            (self.source, SOURCE_MIN),
+            (self.scope, SCOPE_MIN),
+            (self.status, STATUS_MIN),
+        ] {
+            if visible {
+                sum += width;
+                count += 1;
+            }
+        }
+        sum + COLUMN_GAP * (count - 1) as f32
+    }
+
+    fn mask(self) -> u32 {
+        1 | 1 << 1
+            | u32::from(self.app) << 2
+            | u32::from(self.source) << 3
+            | u32::from(self.scope) << 4
+            | u32::from(self.status) << 5
+    }
+}
+
+/// Drop order: the linked app, then Scope, Source, and finally Status. `Name`
+/// and `Command` never drop, so they keep the generous room the task asks for.
+fn visible_columns(table_width: f32) -> Columns {
+    let mut columns = Columns::all();
+    if table_width >= columns.min_width() {
+        return columns;
+    }
+    for next in [
+        |c: &mut Columns| c.app = false,
+        |c: &mut Columns| c.scope = false,
+        |c: &mut Columns| c.source = false,
+        |c: &mut Columns| c.status = false,
+    ] {
+        next(&mut columns);
+        if table_width >= columns.min_width() {
+            break;
+        }
+    }
+    columns
 }
 
 pub(super) fn table(
     ui: &mut Ui,
     view: TableView<'_>,
+    icons: &mut IconCache,
+    requests: &Sender<IconRequest>,
     actions: &mut Vec<StartupAction>,
 ) -> RowOutcome {
     let TableView {
+        model,
         indices,
         entries,
         sort,
         busy,
         elevated,
-        owners,
         selection,
         focused,
         scroll_to,
     } = view;
+    let owners = model.install_owners();
     let tokens = *theme::tokens(ui);
     let mut outcome = RowOutcome::default();
     let mut header_bottom = None;
@@ -68,10 +122,13 @@ pub(super) fn table(
         .inner_margin(egui::Margin::ZERO);
     card.show(ui, |ui| {
         // Flush rows: the 34px cell height is the whole row pitch.
-        ui.spacing_mut().item_spacing.y = 0.0;
+        ui.spacing_mut().item_spacing = Vec2::new(COLUMN_GAP, 0.0);
+        ui.visuals_mut().widgets.noninteractive.bg_stroke = egui::Stroke::NONE;
+        ui.visuals_mut().selection.stroke = egui::Stroke::new(1.0, tokens.text);
         // Content rect, already 1px inside the card stroke: the header band and
         // every divider stay off the rounded border.
         let table_rect = ui.max_rect();
+        let columns = visible_columns(ui.available_width());
         // Header band sits inside the card stroke; only its top corners round.
         ui.painter().rect_filled(
             Rect::from_min_size(table_rect.min, Vec2::new(table_rect.width(), HEADER_HEIGHT)),
@@ -87,20 +144,35 @@ pub(super) fn table(
         let scroll_row =
             scroll_to.and_then(|id| indices.iter().position(|index| entries[*index].id == id));
         let mut builder = TableBuilder::new(ui)
-            .id_salt("startup-table")
+            .id_salt(("startup-table", columns.mask()))
             .striped(false)
             .resizable(true)
             .auto_shrink([false, false])
             .sense(Sense::click())
             .cell_layout(Layout::left_to_right(Align::Center))
             .column(Column::exact(SELECT_WIDTH))
-            .column(Column::exact(ENABLED_WIDTH))
-            .column(Column::initial(190.0).at_least(NAME_MIN).clip(true))
-            .column(Column::remainder().at_least(COMMAND_MIN).clip(true))
-            .column(Column::initial(96.0).at_least(SOURCE_MIN))
-            .column(Column::initial(92.0).at_least(SCOPE_MIN))
-            .column(Column::initial(APP_MIN).at_least(APP_MIN).clip(true))
-            .column(Column::exact(DELETE_WIDTH));
+            .column(Column::exact(ICON_WIDTH))
+            .column(Column::remainder().at_least(NAME_MIN).clip(true))
+            // `initial` must equal `at_least`: egui_extras never shrinks an
+            // initial column, so a larger initial would overflow the card once
+            // the Inspector opens. Name takes the slack instead.
+            .column(
+                Column::initial(COMMAND_MIN)
+                    .at_least(COMMAND_MIN)
+                    .clip(true),
+            );
+        if columns.app {
+            builder = builder.column(Column::initial(APP_MIN).at_least(APP_MIN).clip(true));
+        }
+        if columns.source {
+            builder = builder.column(Column::initial(SOURCE_MIN).at_least(SOURCE_MIN).clip(true));
+        }
+        if columns.scope {
+            builder = builder.column(Column::initial(SCOPE_MIN).at_least(SCOPE_MIN).clip(true));
+        }
+        if columns.status {
+            builder = builder.column(Column::initial(STATUS_MIN).at_least(STATUS_MIN).clip(true));
+        }
         // `None` keeps a keyboard step from re-centering the view; only an
         // off-screen row scrolls.
         if let Some(row) = scroll_row {
@@ -110,7 +182,7 @@ pub(super) fn table(
             .header(HEADER_HEIGHT, |mut header| {
                 header.col(|ui| {
                     divider(ui, table_rect, &tokens);
-                    ui.add_space(((SELECT_WIDTH - 16.0) * 0.5).max(0.0));
+                    pad_checkbox(ui);
                     let label = if all_selected {
                         "Clear selection"
                     } else {
@@ -124,28 +196,44 @@ pub(super) fn table(
                         }
                     }
                 });
-                for column in [
-                    StartupSortColumn::Enabled,
-                    StartupSortColumn::Name,
-                    StartupSortColumn::Command,
-                    StartupSortColumn::Source,
-                    StartupSortColumn::Scope,
-                ] {
+                header.col(|_| {});
+                for column in [StartupSortColumn::Name, StartupSortColumn::Command] {
                     header.col(|ui| {
                         if sortable_header(ui, column, sort) {
                             outcome.sort = Some(column);
                         }
                     });
                 }
-                header.col(|ui| {
-                    ui.label(
-                        RichText::new("App")
-                            .font(egui::FontId::new(11.0, theme::semibold_family()))
-                            .color(tokens.text_muted),
-                    )
-                    .on_hover_text("Application whose install folder contains this command");
-                });
-                header.col(|_| {});
+                if columns.app {
+                    header.col(|ui| {
+                        ui.label(
+                            RichText::new("App")
+                                .font(egui::FontId::new(11.0, theme::semibold_family()))
+                                .color(tokens.text_muted),
+                        )
+                        .on_hover_text("Application whose install folder contains this command");
+                    });
+                }
+                for column in [StartupSortColumn::Source, StartupSortColumn::Scope] {
+                    let visible = match column {
+                        StartupSortColumn::Source => columns.source,
+                        _ => columns.scope,
+                    };
+                    if visible {
+                        header.col(|ui| {
+                            if sortable_header(ui, column, sort) {
+                                outcome.sort = Some(column);
+                            }
+                        });
+                    }
+                }
+                if columns.status {
+                    header.col(|ui| {
+                        if sortable_header(ui, StartupSortColumn::Enabled, sort) {
+                            outcome.sort = Some(StartupSortColumn::Enabled);
+                        }
+                    });
+                }
                 header_bottom = Some(header.response().rect.bottom());
             })
             .body(|body| {
@@ -154,13 +242,13 @@ pub(super) fn table(
                     let id = entry.id.clone();
                     let dim = !entry.enabled;
                     let owner = owners.owner_of_command(&entry.command);
+                    let owner_app = owner.and_then(|(app_id, _)| model.app(app_id));
                     // The focused row renders with the same selection fill the
                     // Applications table uses, so Up/Down has a visible target.
                     row.set_selected(focused == Some(id.as_str()));
 
                     row.col(|ui| {
                         divider(ui, table_rect, &tokens);
-                        ui.add_space(((SELECT_WIDTH - 16.0) * 0.5).max(0.0));
                         let is_selected = selection.contains(&id);
                         if is_selected {
                             // Inset 1px so the accent rail never covers the card
@@ -175,6 +263,7 @@ pub(super) fn table(
                                 tokens.accent_text,
                             );
                         }
+                        pad_checkbox(ui);
                         let response =
                             fluent_checkbox(ui, is_selected, false, "Select startup entry");
                         if response.clicked() {
@@ -182,25 +271,11 @@ pub(super) fn table(
                         }
                     });
                     row.col(|ui| {
-                        ui.add_space(CHECKBOX_INSET);
-                        let block = edit_block_reason(entry, elevated);
-                        let response = ui
-                            .add_enabled_ui(!busy && block.is_none(), |ui| {
-                                fluent_checkbox(ui, entry.enabled, false, "Enable startup entry")
-                            })
-                            .inner;
-                        let response = match block {
-                            Some(reason) => response.on_disabled_hover_text(reason),
-                            None => response,
-                        };
-                        if response.clicked() {
-                            outcome.toggle = Some((id.clone(), !entry.enabled));
-                        }
+                        startup_icon(ui, entry, owner_app, ICON_SIZE, icons, requests, dim);
                     });
                     row.col(|ui| {
-                        avatar(ui, &entry.name, dim);
-                        // Disabled rows drop weight and the tinted tile rather than
-                        // the text color, which would fail 4.5:1 on row hover.
+                        // Disabled rows drop weight and colour rather than the
+                        // tile, which keeps the row scannable.
                         let text = if dim {
                             RichText::new(&entry.name)
                                 .size(12.5)
@@ -230,47 +305,52 @@ pub(super) fn table(
                             ui.add(egui::Label::new(entry.command.as_str()));
                         });
                     });
-                    row.col(|ui| {
-                        category_pill(
-                            ui,
-                            source_label(entry.source),
-                            source_tone(entry.source),
-                            entry.source.label(),
-                        );
-                    });
-                    row.col(|ui| {
-                        category_pill(
-                            ui,
-                            scope_label(entry.scope),
-                            scope_tone(entry.scope),
-                            if entry.scope == StartupScope::Machine {
-                                "Applies to every user"
-                            } else {
-                                "Applies to this user"
-                            },
-                        );
-                    });
-                    row.col(|ui| match owner {
-                        Some((app_id, name)) => {
-                            if owner_cell(ui, name, dim) {
-                                outcome.go_to_app = Some(app_id.to_owned());
+                    if columns.app {
+                        row.col(|ui| match owner {
+                            Some((app_id, name)) => {
+                                if owner_cell(ui, name, dim) {
+                                    outcome.go_to_app = Some(app_id.to_owned());
+                                }
                             }
-                        }
-                        None => {
-                            ui.label(RichText::new("—").size(11.0).color(tokens.text_faint))
-                                .on_hover_text("No installed application owns this command");
-                        }
-                    });
-                    row.col(|ui| {
-                        let clicked = ui
-                            .with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                delete_button(ui, entry, busy, elevated)
-                            })
-                            .inner;
-                        if clicked {
-                            outcome.delete.push(id.clone());
-                        }
-                    });
+                            None => {
+                                ui.label(RichText::new("—").size(12.0).color(tokens.text_faint))
+                                    .on_hover_text("No installed application owns this command");
+                            }
+                        });
+                    }
+                    if columns.source {
+                        row.col(|ui| {
+                            ui.label(
+                                RichText::new(source_label(entry.source))
+                                    .size(12.0)
+                                    .color(tokens.text_muted),
+                            )
+                            .on_hover_text(entry.source.label());
+                        });
+                    }
+                    if columns.scope {
+                        row.col(|ui| {
+                            ui.label(
+                                RichText::new(scope_label(entry.scope))
+                                    .size(12.0)
+                                    .color(tokens.text_muted),
+                            )
+                            .on_hover_text(
+                                if entry.scope == StartupScope::Machine {
+                                    "Applies to every user"
+                                } else {
+                                    "Applies to this user"
+                                },
+                            );
+                        });
+                    }
+                    if columns.status {
+                        row.col(|ui| {
+                            if status_cell(ui, entry, busy, elevated).clicked() {
+                                outcome.toggle = Some((id.clone(), !entry.enabled));
+                            }
+                        });
+                    }
 
                     let response = row.response();
                     if response.clicked() {
@@ -354,6 +434,11 @@ pub(super) fn table(
     outcome
 }
 
+/// Centers the 16px checkbox in its 42px gutter.
+fn pad_checkbox(ui: &mut Ui) {
+    ui.add_space(((ui.available_width() - 16.0) * 0.5).max(0.0));
+}
+
 fn sortable_header(ui: &mut Ui, column: StartupSortColumn, sort: StartupSort) -> bool {
     let tokens = *theme::tokens(ui);
     let active = sort.column == column;
@@ -416,7 +501,7 @@ fn owner_cell(ui: &mut Ui, name: &str, dim: bool) -> bool {
     } else {
         tokens.accent_text
     };
-    let label = RichText::new(name).size(11.0).color(color);
+    let label = RichText::new(name).size(12.0).color(color);
     let response = quiet_text_button(ui, label);
     crate::ui::focus_ring(ui, &response, 4);
     response
@@ -438,46 +523,69 @@ fn name_tooltip(entry: &StartupEntry, owner: Option<&str>) -> String {
     }
 }
 
-/// Tinted initial tile, matching the Applications table's fallback icon. The
-/// disabled variant drops to a neutral tile so enabled rows stay scannable.
-fn avatar(ui: &mut Ui, name: &str, dim: bool) {
-    let (rect, _) = ui.allocate_exact_size(Vec2::splat(AVATAR_SIZE), Sense::hover());
-    let tokens = theme::tokens(ui);
-    let (background, foreground) = if dim {
-        (tokens.sunken, tokens.text_muted)
+/// `● Enabled` / `Disabled`, in the Applications status-cell style.
+///
+/// The label is the control: clicking it toggles the entry, so there is no
+/// second checkbox column. Pending operations and machine-wide rows an
+/// unelevated RBU cannot change render disabled with the reason on hover.
+fn status_cell(ui: &mut Ui, entry: &StartupEntry, busy: bool, elevated: bool) -> Response {
+    let tokens = *theme::tokens(ui);
+    let block = edit_block_reason(entry, elevated);
+    let enabled = entry.enabled;
+    let label = if enabled { "Enabled" } else { "Disabled" };
+    let color = if enabled {
+        tokens.text_muted
     } else {
-        theme::icon_tint(ui.visuals().dark_mode, name)
+        tokens.text_faint
     };
-    ui.painter().rect_filled(rect, 6.0, background);
-    let initial = name
-        .chars()
-        .find(|character| character.is_alphanumeric())
-        .map(|character| character.to_uppercase().to_string())
-        .unwrap_or_else(|| "?".into());
-    ui.painter().text(
-        rect.center() - Vec2::new(0.0, 0.5),
-        egui::Align2::CENTER_CENTER,
-        initial,
-        egui::FontId::new(AVATAR_SIZE * 0.52, theme::semibold_family()),
-        foreground,
-    );
-}
-
-/// Compact ghost-danger row action. Machine-wide entries cannot be deleted
-/// without administrator rights, so the button says so instead of failing.
-/// Returns whether the user clicked it.
-fn delete_button(ui: &mut Ui, entry: &StartupEntry, busy: bool, elevated: bool) -> bool {
-    let blocked = entry.scope == StartupScope::Machine && !elevated;
-    let tooltip = if blocked {
-        "Restart RBU as administrator to delete machine-wide entries"
-    } else {
-        "Delete this startup entry"
+    let response = ui
+        .add_enabled_ui(!busy && block.is_none(), |ui| {
+            let galley =
+                ui.painter()
+                    .layout_no_wrap(label.to_owned(), FontId::proportional(11.5), color);
+            let dot = if enabled { 6.0 } else { 0.0 };
+            let gap = if enabled { 6.0 } else { 0.0 };
+            let width = dot + gap + galley.size().x;
+            let (rect, response) = ui.allocate_exact_size(Vec2::new(width, 18.0), Sense::click());
+            if response.hovered() && ui.is_enabled() {
+                ui.painter().rect_filled(
+                    rect.expand2(Vec2::new(4.0, 2.0)),
+                    CornerRadius::same(4),
+                    tokens.overlay_hover,
+                );
+            }
+            if enabled {
+                ui.painter().circle_filled(
+                    egui::pos2(rect.left() + 3.0, rect.center().y),
+                    3.0,
+                    tokens.success,
+                );
+            }
+            ui.painter().galley(
+                egui::pos2(
+                    rect.left() + dot + gap,
+                    rect.center().y - galley.size().y / 2.0,
+                ),
+                galley,
+                color,
+            );
+            response
+        })
+        .inner;
+    let response = match block {
+        Some(reason) => response.on_disabled_hover_text(reason),
+        None if busy => response.on_disabled_hover_text("An entry operation is already running"),
+        None => response.on_hover_text(if enabled {
+            "Disable this startup entry"
+        } else {
+            "Enable this startup entry"
+        }),
     };
-    ui.add_enabled_ui(!busy && !blocked, |ui| danger_ghost_button(ui, "Delete"))
-        .inner
-        .on_hover_text(tooltip)
-        .on_disabled_hover_text(tooltip)
-        .clicked()
+    crate::ui::focus_ring(ui, &response, 4);
+    response.widget_info(|| {
+        egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), label)
+    });
+    response
 }
 
 fn divider(ui: &Ui, table_rect: Rect, tokens: &theme::Tokens) {
@@ -502,8 +610,9 @@ fn divider(ui: &Ui, table_rect: Rect, tokens: &theme::Tokens) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_support::texts;
+    use crate::test_support::{rects_with_radius, texts};
     use egui::{Event, Modifiers, PointerButton, Pos2};
+    use std::sync::mpsc::{self, Receiver};
 
     fn entry() -> StartupEntry {
         StartupEntry::new(
@@ -512,205 +621,61 @@ mod tests {
             StartupSource::Run,
             StartupScope::User,
             true,
-            r"Software\Microsoft\Windows\CurrentVersion\Run\Acme",
+            r"HKLM64\Software\Microsoft\Windows\CurrentVersion\Run",
         )
     }
 
-    #[test]
-    fn machine_entries_block_edits_without_elevation() {
-        let machine = StartupEntry::new(
+    fn machine_entry() -> StartupEntry {
+        StartupEntry::new(
             "Acme Service",
             r"C:\Program Files\Acme\agent.exe",
             StartupSource::ScheduledTask,
             StartupScope::Machine,
             true,
             r"\Acme\Agent",
-        );
-        assert_eq!(
-            edit_block_reason(&machine, false),
-            Some(MACHINE_ELEVATION_REASON)
-        );
-        assert_eq!(edit_block_reason(&machine, true), None);
-        assert_eq!(edit_block_reason(&entry(), false), None);
+        )
     }
 
-    /// The row's 16px boxes in paint order: the selector first, then the Enabled
-    /// toggle. The header's select-all box sits above them and is skipped, and a
-    /// checkbox paints its fill and its outline as two rects at the same spot.
-    fn checkbox_centers(shapes: &[egui::epaint::ClippedShape]) -> Vec<Pos2> {
-        let mut boxes: Vec<Pos2> = Vec::new();
-        for clipped in shapes {
-            let egui::Shape::Rect(rect) = &clipped.shape else {
-                continue;
-            };
-            let size = rect.rect.size();
-            if !(14.0..=18.0).contains(&size.x) || !(14.0..=18.0).contains(&size.y) {
-                continue;
+    /// Runs the real table headlessly, so cell geometry and click reporting are
+    /// asserted on what reached the screen.
+    struct Harness {
+        ctx: egui::Context,
+        entries: Vec<StartupEntry>,
+        indices: Vec<usize>,
+        model: AppListModel,
+        selection: StartupSelection,
+        actions: Vec<StartupAction>,
+        icons: IconCache,
+        requests: mpsc::Sender<IconRequest>,
+        _request_rx: Receiver<IconRequest>,
+        outcome: RowOutcome,
+    }
+
+    impl Harness {
+        fn new(entries: Vec<StartupEntry>) -> Self {
+            let ctx = egui::Context::default();
+            crate::theme::install_fonts(&ctx);
+            let (requests, _request_rx) = mpsc::channel();
+            Self {
+                ctx,
+                indices: (0..entries.len()).collect(),
+                entries,
+                model: AppListModel::default(),
+                selection: StartupSelection::default(),
+                actions: Vec::new(),
+                icons: IconCache::default(),
+                requests,
+                _request_rx,
+                outcome: RowOutcome::default(),
             }
-            let center = rect.rect.center();
-            if center.y <= HEADER_HEIGHT || boxes.contains(&center) {
-                continue;
-            }
-            boxes.push(center);
         }
-        boxes
-    }
 
-    fn checkbox_center(shapes: &[egui::epaint::ClippedShape]) -> Pos2 {
-        let boxes = checkbox_centers(shapes);
-        assert!(
-            boxes.len() >= 2,
-            "the selector and the Enabled box both paint"
-        );
-        boxes[1]
-    }
-
-    fn selection_checkbox_center(shapes: &[egui::epaint::ClippedShape]) -> Pos2 {
-        checkbox_centers(shapes)
-            .first()
-            .copied()
-            .expect("the row selector paints a 16px box")
-    }
-
-    #[test]
-    fn machine_entry_checkbox_is_blocked_without_elevation() {
-        let ctx = egui::Context::default();
-        crate::theme::install_fonts(&ctx);
-        let entries = vec![StartupEntry::new(
-            "Acme Service",
-            r"C:\Program Files\Acme\agent.exe",
-            StartupSource::ScheduledTask,
-            StartupScope::Machine,
-            true,
-            r"\Acme\Agent",
-        )];
-        let indices = vec![0usize];
-        let mut actions = Vec::new();
-        let mut outcome = RowOutcome::default();
-        let owners = InstallOwnerIndex::default();
-        let selection = StartupSelection::default();
-
-        let mut frame = |events: Vec<Event>| {
-            let input = egui::RawInput {
-                screen_rect: Some(egui::Rect::from_min_size(
-                    Pos2::ZERO,
-                    Vec2::new(960.0, 400.0),
-                )),
-                events,
-                ..Default::default()
-            };
-            ctx.run_ui(input, |ui| {
-                outcome = table(
-                    ui,
-                    TableView {
-                        indices: &indices,
-                        entries: &entries,
-                        sort: StartupSort::default(),
-                        busy: false,
-                        elevated: false,
-                        owners: &owners,
-                        selection: &selection,
-                        focused: None,
-                        scroll_to: None,
-                    },
-                    &mut actions,
-                );
-            })
-        };
-
-        let position = checkbox_center(&frame(Vec::new()).shapes);
-        frame(vec![Event::PointerMoved(position)]);
-        frame(vec![Event::PointerButton {
-            pos: position,
-            button: PointerButton::Primary,
-            pressed: true,
-            modifiers: Modifiers::NONE,
-        }]);
-        frame(vec![Event::PointerButton {
-            pos: position,
-            button: PointerButton::Primary,
-            pressed: false,
-            modifiers: Modifiers::NONE,
-        }]);
-
-        assert_eq!(
-            outcome.toggle, None,
-            "an unelevated machine entry cannot be enabled or disabled inline"
-        );
-    }
-
-    #[test]
-    fn user_entry_checkbox_still_toggles_unelevated() {
-        let ctx = egui::Context::default();
-        crate::theme::install_fonts(&ctx);
-        let entries = vec![entry()];
-        let id = entries[0].id.clone();
-        let indices = vec![0usize];
-        let mut actions = Vec::new();
-        let mut outcome = RowOutcome::default();
-        let owners = InstallOwnerIndex::default();
-        let selection = StartupSelection::default();
-
-        let mut frame = |events: Vec<Event>| {
-            let input = egui::RawInput {
-                screen_rect: Some(egui::Rect::from_min_size(
-                    Pos2::ZERO,
-                    Vec2::new(960.0, 400.0),
-                )),
-                events,
-                ..Default::default()
-            };
-            ctx.run_ui(input, |ui| {
-                outcome = table(
-                    ui,
-                    TableView {
-                        indices: &indices,
-                        entries: &entries,
-                        sort: StartupSort::default(),
-                        busy: false,
-                        elevated: false,
-                        owners: &owners,
-                        selection: &selection,
-                        focused: None,
-                        scroll_to: None,
-                    },
-                    &mut actions,
-                );
-            })
-        };
-
-        let position = checkbox_center(&frame(Vec::new()).shapes);
-        frame(vec![Event::PointerMoved(position)]);
-        frame(vec![Event::PointerButton {
-            pos: position,
-            button: PointerButton::Primary,
-            pressed: true,
-            modifiers: Modifiers::NONE,
-        }]);
-        frame(vec![Event::PointerButton {
-            pos: position,
-            button: PointerButton::Primary,
-            pressed: false,
-            modifiers: Modifiers::NONE,
-        }]);
-
-        assert_eq!(outcome.toggle, Some((id, false)));
-    }
-
-    #[test]
-    fn the_selector_reports_plain_and_shift_clicks() {
-        let ctx = egui::Context::default();
-        crate::theme::install_fonts(&ctx);
-        let entries = vec![entry()];
-        let id = entries[0].id.clone();
-        let indices = vec![0usize];
-        let owners = InstallOwnerIndex::default();
-        let selection = StartupSelection::default();
-        let mut actions = Vec::new();
-        // Every click the table reported, in frame order.
-        let mut recorded: Vec<(String, bool)> = Vec::new();
-
-        let mut frame = |events: Vec<Event>, modifiers: Modifiers| {
+        fn run(
+            &mut self,
+            events: Vec<Event>,
+            modifiers: Modifiers,
+            elevated: bool,
+        ) -> Vec<egui::epaint::ClippedShape> {
             let input = egui::RawInput {
                 screen_rect: Some(egui::Rect::from_min_size(
                     Pos2::ZERO,
@@ -720,39 +685,44 @@ mod tests {
                 modifiers,
                 ..Default::default()
             };
+            let Self {
+                ctx,
+                entries,
+                indices,
+                model,
+                selection,
+                actions,
+                icons,
+                requests,
+                outcome,
+                ..
+            } = self;
             ctx.run_ui(input, |ui| {
-                let outcome = table(
+                *outcome = table(
                     ui,
                     TableView {
-                        indices: &indices,
-                        entries: &entries,
+                        model,
+                        indices,
+                        entries,
                         sort: StartupSort::default(),
                         busy: false,
-                        elevated: true,
-                        owners: &owners,
-                        selection: &selection,
+                        elevated,
+                        selection,
                         focused: None,
                         scroll_to: None,
                     },
-                    &mut actions,
+                    icons,
+                    requests,
+                    actions,
                 );
-                if let Some(select) = outcome.select {
-                    recorded.push(select);
-                }
             })
-        };
+            .shapes
+        }
 
-        let shapes = frame(Vec::new(), Modifiers::NONE).shapes;
-        let selector = selection_checkbox_center(&shapes);
-        let name = crate::test_support::texts(&shapes)
-            .into_iter()
-            .find(|(label, _)| label == "Acme Updater")
-            .map(|(_, rect)| rect.center())
-            .expect("the row paints its name");
-        let mut click = |position: Pos2, modifiers: Modifiers| {
-            frame(vec![Event::PointerMoved(position)], modifiers);
+        fn click(&mut self, position: Pos2, modifiers: Modifiers, elevated: bool) {
+            self.run(vec![Event::PointerMoved(position)], modifiers, elevated);
             for pressed in [true, false] {
-                frame(
+                self.run(
                     vec![Event::PointerButton {
                         pos: position,
                         button: PointerButton::Primary,
@@ -760,89 +730,139 @@ mod tests {
                         modifiers,
                     }],
                     modifiers,
+                    elevated,
                 );
             }
-        };
+        }
 
-        click(selector, Modifiers::NONE);
-        // Holding Shift asks the state for the visible range instead.
-        click(selector, Modifiers::SHIFT);
-        // A Shift+Click anywhere on the row extends the same way.
-        click(name, Modifiers::SHIFT);
-        drop(click);
+        fn label_center(shapes: &[egui::epaint::ClippedShape], label: &str) -> Pos2 {
+            texts(shapes)
+                .into_iter()
+                .find(|(text, _)| text == label)
+                .map(|(_, rect)| rect.center())
+                .unwrap_or_else(|| panic!("the table paints {label:?}"))
+        }
+    }
 
+    /// The row selector's 16px box, skipping the header's select-all box.
+    fn selection_checkbox_center(shapes: &[egui::epaint::ClippedShape]) -> Pos2 {
+        for clipped in shapes {
+            let egui::Shape::Rect(rect) = &clipped.shape else {
+                continue;
+            };
+            let size = rect.rect.size();
+            if !(14.0..=18.0).contains(&size.x) || !(14.0..=18.0).contains(&size.y) {
+                continue;
+            }
+            if rect.rect.center().y > HEADER_HEIGHT {
+                return rect.rect.center();
+            }
+        }
+        panic!("the row selector paints a 16px box");
+    }
+
+    #[test]
+    fn machine_entries_block_edits_without_elevation() {
+        let machine = machine_entry();
         assert_eq!(
-            recorded,
-            vec![(id.clone(), false), (id.clone(), true), (id, true)],
-            "a plain click toggles one row; Shift+Click extends from the anchor"
+            edit_block_reason(&machine, false),
+            Some(MACHINE_ELEVATION_REASON)
+        );
+        assert_eq!(edit_block_reason(&machine, true), None);
+        assert_eq!(edit_block_reason(&entry(), false), None);
+    }
+
+    #[test]
+    fn visible_columns_drop_in_the_documented_order() {
+        // The full set fits the 936px central panel at the 960px window.
+        assert_eq!(visible_columns(936.0), Columns::all());
+        assert_eq!(visible_columns(Columns::all().min_width()), Columns::all());
+        // Narrower widths drop App, Scope, Source, then Status; Name and Command
+        // are always visible.
+        assert!(!visible_columns(700.0).app);
+        assert!(!visible_columns(600.0).scope);
+        assert!(!visible_columns(500.0).source);
+        assert!(!visible_columns(400.0).status);
+        for width in [936.0, 820.0, 716.0, 626.0, 546.0, 442.0] {
+            assert!(
+                visible_columns(width).min_width() <= width,
+                "columns do not fit {width}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_selector_reports_plain_and_shift_clicks() {
+        let mut harness = Harness::new(vec![entry()]);
+        let shapes = harness.run(Vec::new(), Modifiers::NONE, true);
+        let selector = selection_checkbox_center(&shapes);
+        let name = Harness::label_center(&shapes, "Acme Updater");
+
+        harness.click(selector, Modifiers::NONE, true);
+        let plain = harness.outcome.select.clone();
+        harness.run(Vec::new(), Modifiers::NONE, true);
+        harness.click(name, Modifiers::SHIFT, true);
+        let shifted = harness.outcome.select.clone();
+
+        assert_eq!(plain, Some((entry().id.clone(), false)));
+        assert_eq!(shifted, Some((entry().id, true)));
+    }
+
+    #[test]
+    fn user_status_cell_toggles_unelevated() {
+        let mut harness = Harness::new(vec![entry()]);
+        let shapes = harness.run(Vec::new(), Modifiers::NONE, false);
+        let position = Harness::label_center(&shapes, "Enabled");
+        harness.click(position, Modifiers::NONE, false);
+        assert_eq!(harness.outcome.toggle, Some((entry().id, false)));
+    }
+
+    #[test]
+    fn machine_status_cell_is_blocked_without_elevation() {
+        let mut harness = Harness::new(vec![machine_entry()]);
+        let shapes = harness.run(Vec::new(), Modifiers::NONE, false);
+        let position = Harness::label_center(&shapes, "Enabled");
+        harness.click(position, Modifiers::NONE, false);
+        assert_eq!(
+            harness.outcome.toggle, None,
+            "an unelevated machine entry cannot be toggled"
         );
     }
 
     #[test]
-    fn inline_delete_button_reports_the_entry() {
-        let ctx = egui::Context::default();
-        crate::theme::install_fonts(&ctx);
-        let entries = vec![entry()];
-        let id = entries[0].id.clone();
-        let indices = vec![0usize];
-        let mut actions = Vec::new();
-        let mut outcome = RowOutcome::default();
-        let owners = InstallOwnerIndex::default();
-        let selection = StartupSelection::default();
-
-        let mut frame = |events: Vec<Event>| {
-            let input = egui::RawInput {
-                screen_rect: Some(egui::Rect::from_min_size(
-                    Pos2::ZERO,
-                    Vec2::new(960.0, 400.0),
-                )),
-                events,
-                ..Default::default()
-            };
-            ctx.run_ui(input, |ui| {
-                outcome = table(
-                    ui,
-                    TableView {
-                        indices: &indices,
-                        entries: &entries,
-                        sort: StartupSort::default(),
-                        busy: false,
-                        elevated: true,
-                        owners: &owners,
-                        selection: &selection,
-                        focused: None,
-                        scroll_to: None,
-                    },
-                    &mut actions,
-                );
-            })
-        };
-
-        let output = frame(Vec::new());
-        let position = texts(&output.shapes)
+    fn the_icon_column_paints_the_fallback_tile_before_the_name() {
+        let mut harness = Harness::new(vec![entry()]);
+        let shapes = harness.run(Vec::new(), Modifiers::NONE, true);
+        // The 20px monogram tile is a radius-6 fill; buttons are taller, so the
+        // size pins the icon cell.
+        let tile = rects_with_radius(&shapes, 6)
             .into_iter()
-            .find(|(label, _)| label == "Delete")
-            .map(|(_, rect)| rect.center())
-            .expect("the inline Delete button paints");
-
-        frame(vec![Event::PointerMoved(position)]);
-        frame(vec![Event::PointerButton {
-            pos: position,
-            button: PointerButton::Primary,
-            pressed: true,
-            modifiers: Modifiers::NONE,
-        }]);
-        frame(vec![Event::PointerButton {
-            pos: position,
-            button: PointerButton::Primary,
-            pressed: false,
-            modifiers: Modifiers::NONE,
-        }]);
-
-        assert_eq!(
-            outcome.delete.as_slice(),
-            &[id],
-            "clicking the inline Delete button must request that entry"
+            .find(|rect| (rect.width() - 20.0).abs() < 0.5 && (rect.height() - 20.0).abs() < 0.5)
+            .expect("the icon column paints its 20px fallback tile");
+        assert!(
+            (45.0..=65.0).contains(&tile.center().x),
+            "the tile sits in the 26px icon column: {tile:?}"
         );
+    }
+
+    #[test]
+    fn source_scope_and_status_never_paint_a_pill() {
+        let mut harness = Harness::new(vec![entry(), machine_entry()]);
+        let shapes = harness.run(Vec::new(), Modifiers::NONE, true);
+        // `category_pill` and `badge` paint radius-9 pills; the startup cells
+        // are plain text plus a status dot, so no such shape may exist.
+        assert!(
+            rects_with_radius(&shapes, 9).is_empty(),
+            "startup cells must not paint pills"
+        );
+        let labels: Vec<String> = texts(&shapes).into_iter().map(|(label, _)| label).collect();
+        for expected in [
+            "Source", "Scope", "Status", "Enabled", "Run", "Task", "User", "Machine",
+        ] {
+            assert!(
+                labels.iter().any(|label| label == expected),
+                "the table does not paint {expected:?}: {labels:?}"
+            );
+        }
     }
 }

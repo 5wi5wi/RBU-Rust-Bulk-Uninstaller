@@ -11,9 +11,10 @@ use rbu_core::{StartupEntry, StartupScope, StartupSource};
 use crate::state::sort::SortDirection;
 use crate::state::table_nav::{range_bounds, RangeSelection};
 
-/// Sortable columns of the Startup table, in header order.
+/// Sortable columns of the Startup table.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum StartupSortColumn {
+    /// The `Status` column: ascending puts enabled entries first.
     Enabled,
     #[default]
     Name,
@@ -25,7 +26,7 @@ pub enum StartupSortColumn {
 impl StartupSortColumn {
     pub fn label(self) -> &'static str {
         match self {
-            Self::Enabled => "Enabled",
+            Self::Enabled => "Status",
             Self::Name => "Name",
             Self::Command => "Command",
             Self::Source => "Source",
