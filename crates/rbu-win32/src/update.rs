@@ -13,11 +13,15 @@ use crate::process::spawn_detached;
 /// How long the file swap waits for the old GUI to exit.
 pub const PORTABLE_WAIT_SECONDS: u32 = 60;
 
-/// Every updater entry RBU stages under `%TEMP%` starts with this prefix.
+/// Every updater staging entry RBU creates starts with this prefix.
 ///
-/// The updater owns this namespace: `rbu-update-<version>` staging folders and
-/// `rbu-update-apply-<pid>.ps1` helpers. Anything else in `%TEMP%` is left alone.
+/// The updater owns this namespace inside the private staging root:
+/// `rbu-update-<version>-<token>` download folders and
+/// `apply-<pid>-<token>.ps1` helpers. Anything else there is left alone.
 pub const TEMP_PREFIX: &str = "rbu-update-";
+
+/// Prefix of a file-swap PowerShell helper.
+pub const APPLY_PREFIX: &str = "apply-";
 
 /// How an installer must be started for the detected install scope.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -126,13 +130,16 @@ pub fn launch_installer_checked(
     }
 }
 
-/// Whether a `%TEMP%` entry is updater staging RBU created.
+/// Whether a staging entry is updater-owned.
 ///
-/// Strict prefix match: `rbu-update-old` matches, `rbu-update` and
-/// `xrbu-update-1` do not.
+/// Strict prefix match: `rbu-update-old` and `apply-1-abc.ps1` match,
+/// `rbu-update`, `apply-` and `xrbu-update-1` do not.
 pub fn is_update_temp_entry(name: &str) -> bool {
-    name.strip_prefix(TEMP_PREFIX)
-        .is_some_and(|rest| !rest.is_empty())
+    let owned = |prefix: &str| {
+        name.strip_prefix(prefix)
+            .is_some_and(|rest| !rest.is_empty())
+    };
+    owned(TEMP_PREFIX) || owned(APPLY_PREFIX)
 }
 
 /// Remove leftover updater staging from earlier runs.
@@ -145,14 +152,14 @@ pub fn cleanup_stale_update_temp_in(root: &Path, current_pid: u32) -> usize {
     let Ok(entries) = std::fs::read_dir(root) else {
         return 0;
     };
-    let own_script = format!("{TEMP_PREFIX}apply-{current_pid}.ps1");
+    let own_script_prefix = format!("{APPLY_PREFIX}{current_pid}-");
     let mut removed = 0;
     for entry in entries.flatten() {
         let name = entry.file_name();
         let Some(name) = name.to_str() else {
             continue;
         };
-        if !is_update_temp_entry(name) || name == own_script {
+        if !is_update_temp_entry(name) || name.starts_with(&own_script_prefix) {
             continue;
         }
         let path = entry.path();
@@ -168,9 +175,12 @@ pub fn cleanup_stale_update_temp_in(root: &Path, current_pid: u32) -> usize {
     removed
 }
 
-/// Remove leftover updater staging from `%TEMP%` for this process.
+/// Remove leftover updater staging from the private `%LOCALAPPDATA%` root.
 pub fn cleanup_stale_update_temp() -> usize {
-    cleanup_stale_update_temp_in(&std::env::temp_dir(), std::process::id())
+    let Some(root) = rbu_core::staging::staging_root() else {
+        return 0;
+    };
+    cleanup_stale_update_temp_in(&root, std::process::id())
 }
 
 /// A PowerShell literal: single quotes, with embedded quotes doubled.
@@ -233,14 +243,21 @@ pub fn spawn_portable_update(
     gui: &Path,
     pid: u32,
 ) -> Result<PathBuf, Win32Error> {
-    let script_path = std::env::temp_dir().join(format!("rbu-update-apply-{pid}.ps1"));
+    let root = rbu_core::staging::staging_root().ok_or_else(|| {
+        Win32Error::Message("could not resolve %LOCALAPPDATA% for the updater script".into())
+    })?;
     let script = portable_update_script(staged, target, gui, pid);
     // PowerShell 5.1 reads a BOM-less script as ANSI, which mangles non-ASCII
     // user names in the paths above.
     let mut body = Vec::with_capacity(script.len() + 3);
     body.extend_from_slice(&[0xEF, 0xBB, 0xBF]);
     body.extend_from_slice(script.as_bytes());
-    std::fs::write(&script_path, body)?;
+    let script_path = rbu_core::staging::write_new_staged_file(
+        &root,
+        &format!("{APPLY_PREFIX}{pid}"),
+        ".ps1",
+        &body,
+    )?;
 
     let program = powershell();
     let script_arg = script_path.as_os_str();
@@ -364,6 +381,7 @@ mod tests {
             "rbu-update-0.4.0",
             "rbu-update-apply-1234.ps1",
             "rbu-update-x",
+            "apply-1234-abcd.ps1",
         ] {
             assert!(is_update_temp_entry(name), "rejected {name:?}");
         }
@@ -371,6 +389,7 @@ mod tests {
             "rbu-update-",
             "rbu-update",
             "xrbu-update-1",
+            "apply-",
             "rbu-restart-1.json",
             "rbu-signature-cache",
             "unrelated.tmp",
@@ -384,13 +403,13 @@ mod tests {
     fn stale_temp_cleanup_only_touches_updater_staging() {
         let temp = tempfile::tempdir().expect("temp dir");
         let root = temp.path();
-        std::fs::create_dir(root.join("rbu-update-0.3.1")).expect("old staging dir");
-        std::fs::write(root.join("rbu-update-0.3.1").join("staged.zip"), b"x")
+        std::fs::create_dir(root.join("rbu-update-0.3.1-abc")).expect("old staging dir");
+        std::fs::write(root.join("rbu-update-0.3.1-abc").join("staged.zip"), b"x")
             .expect("staged payload");
-        std::fs::create_dir(root.join("rbu-update-0.3.2")).expect("newer staging dir");
-        std::fs::write(root.join("rbu-update-apply-999.ps1"), b"# helper").expect("old helper");
+        std::fs::create_dir(root.join("rbu-update-0.3.2-def")).expect("newer staging dir");
+        std::fs::write(root.join("apply-999-dead.ps1"), b"# helper").expect("old helper");
         // Kept: the current process helper, another RBU family, and a stranger.
-        std::fs::write(root.join("rbu-update-apply-4242.ps1"), b"# ours").expect("own helper");
+        std::fs::write(root.join("apply-4242-beef.ps1"), b"# ours").expect("own helper");
         std::fs::write(root.join("rbu-restart-1.json"), b"{}").expect("restart handoff");
         std::fs::create_dir(root.join("not-rbu")).expect("foreign dir");
         std::fs::write(root.join("rbu-update"), b"no dash").expect("near miss file");
@@ -398,11 +417,11 @@ mod tests {
         let removed = cleanup_stale_update_temp_in(root, 4242);
 
         assert_eq!(removed, 3, "two staging dirs and the stale helper");
-        assert!(!root.join("rbu-update-0.3.1").exists());
-        assert!(!root.join("rbu-update-0.3.2").exists());
-        assert!(!root.join("rbu-update-apply-999.ps1").exists());
+        assert!(!root.join("rbu-update-0.3.1-abc").exists());
+        assert!(!root.join("rbu-update-0.3.2-def").exists());
+        assert!(!root.join("apply-999-dead.ps1").exists());
         assert!(
-            root.join("rbu-update-apply-4242.ps1").exists(),
+            root.join("apply-4242-beef.ps1").exists(),
             "the running helper must survive"
         );
         assert!(root.join("rbu-restart-1.json").exists());

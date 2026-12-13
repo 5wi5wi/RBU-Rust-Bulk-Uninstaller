@@ -4,10 +4,12 @@
 //! without a window; [`StartupView`] memoizes the result for the repaint loop.
 
 use std::cmp::Ordering;
+use std::collections::BTreeSet;
 
 use rbu_core::{StartupEntry, StartupScope, StartupSource};
 
 use crate::state::sort::SortDirection;
+use crate::state::table_nav::{range_bounds, RangeSelection};
 
 /// Sortable columns of the Startup table, in header order.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -165,6 +167,172 @@ pub fn view_indices(
     indices
 }
 
+/// Multi-select over the Startup table's visible rows.
+///
+/// The anchor is the fixed end of a `Shift+Click` range and mirrors the
+/// Applications table: a plain toggle re-seats it, a range keeps it so repeated
+/// Shift+Clicks pivot on the same row.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct StartupSelection {
+    selected: BTreeSet<String>,
+    anchor: Option<String>,
+}
+
+impl StartupSelection {
+    pub fn contains(&self, id: &str) -> bool {
+        self.selected.contains(id)
+    }
+
+    pub fn count(&self) -> usize {
+        self.selected.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.selected.is_empty()
+    }
+
+    /// Selected ids in stable order, for the bulk commands.
+    pub fn ids(&self) -> impl Iterator<Item = &String> {
+        self.selected.iter()
+    }
+
+    /// Plain click: toggle one row and re-seat the range anchor.
+    pub fn toggle(&mut self, id: &str) {
+        self.anchor = Some(id.to_owned());
+        if !self.selected.remove(id) {
+            self.selected.insert(id.to_owned());
+        }
+    }
+
+    /// `Shift+Click`: select every visible row between the anchor and `id`.
+    ///
+    /// `visible` is the current row order, so a filtered view only ever selects
+    /// what the user can see. A missing anchor or row degrades to a plain toggle,
+    /// reported through [`RangeSelection`].
+    pub fn extend_to(&mut self, id: &str, visible: &[String]) -> RangeSelection {
+        let Some(target) = visible.iter().position(|candidate| candidate == id) else {
+            return RangeSelection::Ignored;
+        };
+        let anchor = self
+            .anchor
+            .as_deref()
+            .and_then(|anchor| visible.iter().position(|candidate| candidate == anchor));
+        let Some(bounds) = range_bounds(anchor, target, visible.len()) else {
+            self.toggle(id);
+            return RangeSelection::Single;
+        };
+        for row in bounds {
+            self.selected.insert(visible[row].clone());
+        }
+        RangeSelection::Range
+    }
+
+    /// `Ctrl+A`: every row the filters and search left on screen.
+    pub fn select_all(&mut self, visible: &[String]) {
+        self.selected.extend(visible.iter().cloned());
+    }
+
+    pub fn clear(&mut self) {
+        self.selected.clear();
+        self.anchor = None;
+    }
+
+    /// Drops ids that a refresh or a filter change removed from the view.
+    ///
+    /// Returns `true` when something was pruned, so the caller can skip the
+    /// work on the common repaint.
+    pub fn retain_visible(&mut self, visible: &[String]) -> bool {
+        let before = self.selected.len();
+        self.selected.retain(|id| visible.contains(id));
+        if self
+            .anchor
+            .as_deref()
+            .is_some_and(|anchor| !visible.iter().any(|id| id == anchor))
+        {
+            self.anchor = None;
+        }
+        self.selected.len() != before
+    }
+}
+
+/// One bulk action offered by the selection bar.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BulkAction {
+    Enable,
+    Disable,
+    Delete,
+}
+
+impl BulkAction {
+    /// Past tense, for the status summary.
+    pub fn done(self) -> &'static str {
+        match self {
+            Self::Enable => "Enabled",
+            Self::Disable => "Disabled",
+            Self::Delete => "Deleted",
+        }
+    }
+}
+
+/// Which selected entries a bulk action may change, and what it must skip.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct BulkPlan {
+    /// Entries the action may mutate, in listing order.
+    pub ids: Vec<String>,
+    /// Machine-wide entries an unelevated RBU cannot touch.
+    pub skipped: usize,
+}
+
+impl BulkPlan {
+    pub fn is_empty(&self) -> bool {
+        self.ids.is_empty()
+    }
+
+    /// Status line for the click that ran this plan.
+    pub fn summary(&self, action: BulkAction, elevated: bool) -> String {
+        let changed = format!("{} {}", action.done(), self.ids.len());
+        if self.skipped == 0 {
+            return changed;
+        }
+        let skipped = if self.skipped == 1 {
+            "1 machine-wide entry".to_owned()
+        } else {
+            format!("{} machine-wide entries", self.skipped)
+        };
+        if elevated {
+            changed
+        } else {
+            format!("{changed} · skipped {skipped}, restart as administrator to change them")
+        }
+    }
+}
+
+/// Splits the selected entries into what an action may change and what it must
+/// skip because RBU is not elevated.
+///
+/// Every startup mutation writes outside the current user's profile, so an
+/// unelevated RBU can only reach `User` entries. The rule lives here rather than
+/// in the table so the row controls and the bulk bar can never disagree about
+/// what is reachable.
+pub fn plan_bulk<'a>(
+    entries: impl IntoIterator<Item = &'a StartupEntry>,
+    selected: &StartupSelection,
+    elevated: bool,
+) -> BulkPlan {
+    let mut plan = BulkPlan::default();
+    for entry in entries {
+        if !selected.contains(&entry.id) {
+            continue;
+        }
+        if !elevated && entry.scope == StartupScope::Machine {
+            plan.skipped += 1;
+        } else {
+            plan.ids.push(entry.id.clone());
+        }
+    }
+    plan
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct StartupViewKey {
     revision: u64,
@@ -215,10 +383,11 @@ impl StartupView {
 #[cfg(test)]
 mod tests {
     use super::{
-        sort_indices, source_label, view_indices, StartupFilters, StartupSort, StartupSortColumn,
-        StartupView,
+        plan_bulk, sort_indices, source_label, view_indices, BulkAction, StartupFilters,
+        StartupSelection, StartupSort, StartupSortColumn, StartupView,
     };
     use crate::state::sort::SortDirection;
+    use crate::state::table_nav::RangeSelection;
     use rbu_core::{StartupEntry, StartupScope, StartupSource};
 
     fn entry(
@@ -568,5 +737,146 @@ mod tests {
         sort.toggle(StartupSortColumn::Name);
         assert!(view.sync(2, &entries, "zeta", disabled, sort));
         assert!(!view.sync(2, &entries, "zeta", disabled, sort));
+    }
+
+    fn pick(visible: &[String], rows: &[usize]) -> Vec<String> {
+        rows.iter().map(|row| visible[*row].clone()).collect()
+    }
+
+    fn visible_ids(entries: &[StartupEntry]) -> Vec<String> {
+        entries.iter().map(|entry| entry.id.clone()).collect()
+    }
+
+    #[test]
+    fn shift_click_selects_the_visible_range_from_the_anchor() {
+        let entries = sample();
+        let visible = visible_ids(&entries);
+        let mut selection = StartupSelection::default();
+        assert!(selection.is_empty());
+
+        selection.toggle(&visible[1]);
+        assert_eq!(selection.count(), 1);
+
+        // Rows 1..=3, not just the clicked row.
+        assert_eq!(
+            selection.extend_to(&visible[3], &visible),
+            RangeSelection::Range
+        );
+        assert_eq!(selection.count(), 3);
+        assert!(
+            !selection.contains(&visible[0]),
+            "the range starts at the anchor"
+        );
+        for id in &visible[1..] {
+            assert!(selection.contains(id), "{id}");
+        }
+    }
+
+    #[test]
+    fn shift_click_degrades_when_the_anchor_or_row_is_hidden() {
+        let entries = sample();
+        let visible = visible_ids(&entries);
+        let mut selection = StartupSelection::default();
+
+        // No anchor yet: the click is a plain toggle.
+        assert_eq!(
+            selection.extend_to(&visible[0], &visible),
+            RangeSelection::Single
+        );
+        assert_eq!(selection.count(), 1);
+
+        selection.toggle(&visible[2]);
+        // A filter that hides every other row leaves no range to extend.
+        let alone = pick(&visible, &[2]);
+        assert_eq!(
+            selection.extend_to(&visible[0], &alone),
+            RangeSelection::Ignored
+        );
+        assert_eq!(selection.count(), 2, "an ignored click changes nothing");
+    }
+
+    #[test]
+    fn select_all_covers_only_the_visible_rows_and_clear_resets() {
+        let entries = sample();
+        let visible = visible_ids(&entries);
+        let mut selection = StartupSelection::default();
+        // A filtered view: two of the four rows are on screen.
+        let filtered = pick(&visible, &[0, 2]);
+        selection.select_all(&filtered);
+        assert_eq!(selection.count(), 2);
+        assert!(!selection.contains(&visible[1]));
+
+        selection.select_all(&visible);
+        assert_eq!(selection.count(), 4);
+
+        selection.clear();
+        assert!(selection.is_empty());
+        assert_eq!(selection.ids().count(), 0);
+    }
+
+    #[test]
+    fn stale_selection_is_pruned_when_a_row_leaves_the_view() {
+        let entries = sample();
+        let visible = visible_ids(&entries);
+        let mut selection = StartupSelection::default();
+        selection.toggle(&visible[0]);
+        selection.toggle(&visible[2]);
+
+        // A refresh or a chip that keeps only another row drops both selected ids
+        // and releases the anchor the last of them held, so the bar can never act
+        // on an entry the user cannot see.
+        assert!(selection.retain_visible(&pick(&visible, &[1])));
+        assert_eq!(selection.count(), 0);
+        assert_eq!(
+            selection.extend_to(&visible[1], &pick(&visible, &[1])),
+            RangeSelection::Single,
+            "the pruned anchor degrades the next Shift+Click"
+        );
+
+        // Nothing pruned: the common repaint does no work.
+        assert!(!selection.retain_visible(&pick(&visible, &[1])));
+        assert_eq!(selection.count(), 1);
+    }
+
+    #[test]
+    fn bulk_plan_skips_machine_entries_without_elevation() {
+        let entries = sample();
+        let mut selection = StartupSelection::default();
+        for entry in &entries {
+            selection.toggle(&entry.id);
+        }
+
+        let unelevated = plan_bulk(&entries, &selection, false);
+        assert_eq!(unelevated.ids.len(), 2, "the two User entries");
+        assert_eq!(unelevated.skipped, 2, "the two Machine entries");
+        assert_eq!(
+            unelevated.summary(BulkAction::Enable, false),
+            "Enabled 2 · skipped 2 machine-wide entries, restart as administrator to change them"
+        );
+
+        // Elevated reaches everything and never mentions a skip.
+        let elevated = plan_bulk(&entries, &selection, true);
+        assert_eq!(elevated.ids.len(), 4);
+        assert_eq!(elevated.skipped, 0);
+        assert_eq!(elevated.summary(BulkAction::Delete, true), "Deleted 4");
+    }
+
+    #[test]
+    fn bulk_summary_agrees_with_the_number_of_skipped_entries() {
+        let entries = sample();
+        let machine = entries
+            .iter()
+            .find(|entry| entry.scope == StartupScope::Machine)
+            .expect("the sample has a machine entry");
+        let mut selection = StartupSelection::default();
+        selection.toggle(&machine.id);
+
+        let plan = plan_bulk(&entries, &selection, false);
+        assert!(plan.is_empty());
+        assert_eq!(plan.skipped, 1);
+        assert_eq!(
+            plan.summary(BulkAction::Disable, false),
+            "Disabled 0 · skipped 1 machine-wide entry, restart as administrator to change them"
+        );
     }
 }

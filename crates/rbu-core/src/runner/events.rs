@@ -120,6 +120,7 @@ pub enum QueueEvent {
     },
     AppAwaitingKillConsent {
         app_id: String,
+        display_name: String,
         processes: Vec<LockingProcess>,
         timeout_ms: u64,
     },
@@ -129,10 +130,6 @@ pub enum QueueEvent {
     },
     AppFinished {
         result: QueueResult,
-    },
-    AppSkipped {
-        app_id: String,
-        reason: String,
     },
     QueueAborted {
         reason: String,

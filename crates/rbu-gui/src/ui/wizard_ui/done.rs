@@ -23,11 +23,15 @@ fn stat(ui: &mut Ui, label: &str, value: usize, tone: Tone) {
 pub(super) fn show(
     ui: &mut Ui,
     wizard: &mut WizardState,
+    commands: &Sender<GuiCommand>,
+    elevated: bool,
     dead: &BTreeSet<String>,
 ) -> Option<Vec<String>> {
     let tokens = *theme::tokens(ui);
     let mut remove_dead = None;
-    if let Some(report) = &wizard.cleanup {
+    // Cloned: the opt-in action below mutates the wizard while the report is
+    // still being rendered.
+    if let Some(report) = wizard.cleanup.clone() {
         let recycled = report
             .results
             .iter()
@@ -38,6 +42,7 @@ pub(super) fn show(
             .iter()
             .filter(|result| result.status == CleanupStatus::Cleaned)
             .count();
+        let scheduled = report.scheduled_for_reboot();
         let failed = report
             .results
             .iter()
@@ -45,11 +50,21 @@ pub(super) fn show(
             .count();
         section_title(ui, "Cleanup report");
         ui.add_space(6.0);
-        ui.columns(3, |columns| {
+        ui.columns(4, |columns| {
             stat(&mut columns[0], "Deleted", cleaned, Tone::Success);
             stat(&mut columns[1], "Recycled", recycled, Tone::Success);
             stat(
                 &mut columns[2],
+                "On reboot",
+                scheduled,
+                if scheduled > 0 {
+                    Tone::Warning
+                } else {
+                    Tone::Neutral
+                },
+            );
+            stat(
+                &mut columns[3],
                 "Failed",
                 failed,
                 if failed > 0 {
@@ -76,6 +91,66 @@ pub(super) fn show(
             );
         }
         ui.add_space(8.0);
+        // Locked leftovers are the one failure a reboot fixes, so the Done
+        // screen offers it explicitly, with the elevation it needs.
+        let locked: Vec<String> = wizard
+            .locked_leftovers()
+            .iter()
+            .map(|candidate| candidate.id.clone())
+            .collect();
+        if !locked.is_empty() {
+            let count = locked.len();
+            card(ui, |ui| {
+                ui.label(theme::semibold("Locked files can still be removed", 12.0));
+                ui.label(
+                    RichText::new(format!(
+                        "{count} leftover(s) are held open by a running process, so Windows cannot delete them now. Scheduling them for deletion on the next reboot needs administrator rights and takes effect only after you restart."
+                    ))
+                    .size(11.0)
+                    .color(tokens.text_muted),
+                );
+                if !elevated {
+                    ui.add_space(4.0);
+                    notice(
+                        ui,
+                        Tone::Warning,
+                        "RBU is not elevated. Restart it as administrator to use this action.",
+                    );
+                }
+                ui.add_space(6.0);
+                let label = format!("Schedule {count} locked file(s) for deletion on reboot");
+                let clicked = ui
+                    .add_enabled_ui(elevated && !wizard.cleanup_pending, |ui| {
+                        secondary_button(ui, label)
+                    })
+                    .inner
+                    .clicked();
+                if clicked
+                    && wizard.begin_reboot_schedule()
+                    && commands
+                        .send(GuiCommand::Cleanup {
+                            candidate_ids: locked,
+                            backup_registry: false,
+                            schedule_reboot_delete: true,
+                        })
+                        .is_err()
+                {
+                    // The worker channel is gone: clear the spinner instead of
+                    // leaving the action looking busy forever.
+                    wizard.on_cleanup_failure("The engine worker is not running".to_owned());
+                }
+                if wizard.cleanup_pending {
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.label(
+                            RichText::new("Scheduling deletion on reboot…")
+                                .size(11.0)
+                                .color(tokens.text_muted),
+                        );
+                    });
+                }
+            });
+        }
         if !report.results.is_empty() {
             card(ui, |ui| {
                 ScrollArea::vertical().max_height(260.0).show(ui, |ui| {
@@ -91,7 +166,7 @@ pub(super) fn show(
                                     &result.message,
                                 );
                                 ui.label(
-                                    RichText::new(format!("{:?}", result.kind))
+                                    RichText::new(result.kind.label())
                                         .size(11.0)
                                         .color(tokens.text_muted),
                                 );

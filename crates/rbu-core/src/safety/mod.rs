@@ -66,6 +66,12 @@ pub struct SafetyAssessment {
     pub level: ConfidenceLevel,
     pub hard_blocked: bool,
     pub reasons: Vec<String>,
+    /// `(size_bytes, file_count)` collected by the same bounded tree walk that
+    /// produced [`Self::level`], when a complete count was available.
+    ///
+    /// Callers that need a size (the junk scanner) reuse this instead of
+    /// walking the tree a second time.
+    pub stats: Option<(u64, u64)>,
 }
 
 impl SafetyAssessment {
@@ -78,6 +84,7 @@ impl SafetyAssessment {
             level: ConfidenceLevel::Bad,
             hard_blocked: true,
             reasons: vec![reason.into()],
+            stats: None,
         }
     }
 
@@ -140,11 +147,12 @@ impl<'a> SafetyEngine<'a> {
         let cap = if self.fs.is_dir(&normalized) {
             match score::inspect_directory_tree(self.fs, &normalized, role) {
                 Ok(inspection) => {
-                    if inspection.has_reparse_point {
-                        return SafetyAssessment::blocked(
-                            "candidate tree contains a symlink or junction; manual review required",
-                        );
+                    if let Some(reason) = inspection.block_reason() {
+                        return SafetyAssessment::blocked(reason);
                     }
+                    // Reuse the counts from this single bounded walk; the junk
+                    // scanner would otherwise repeat the whole traversal.
+                    assessment.stats = inspection.stats;
                     inspection.content_cap()
                 }
                 Err(_) => None,
@@ -192,6 +200,10 @@ impl<'a> SafetyEngine<'a> {
         let app = AppEntry::new("", "", AppSource::Orphaned);
         let key = crate::util::normalize_path_key(normalized);
         let mut assessment = score::score_path_with_key(&app, normalized, &key, &PathRole::Other);
+        if let Some(reason) = inspection.block_reason() {
+            return SafetyAssessment::blocked(reason);
+        }
+        assessment.stats = inspection.stats;
         if let Some((level, reason)) = inspection.content_cap() {
             assessment.cap(level, reason);
         }
@@ -307,6 +319,11 @@ mod tests {
         );
         assert_eq!(report.level, ConfidenceLevel::VeryGood);
         assert!(report.default_selected());
+        assert_eq!(
+            report.stats,
+            Some((3, 1)),
+            "the assessment should expose the counts from its single tree walk"
+        );
     }
 
     #[test]

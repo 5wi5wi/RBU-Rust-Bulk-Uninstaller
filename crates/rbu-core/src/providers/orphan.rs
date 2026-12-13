@@ -8,7 +8,8 @@ use crate::model::{AppEntry, AppSource, InstallerType};
 use crate::paths::SystemPaths;
 use crate::ports::FileSystem;
 use crate::util::{
-    exe_path_from_command, normalize_name_key, normalize_path_key, path_is_within, stable_id,
+    exe_path_from_command, normalize_name_key, normalize_path_key, path_is_within, paths_overlap,
+    stable_id,
 };
 
 const GENERIC_DIRECTORIES: &[&str] = &[
@@ -89,15 +90,9 @@ impl OrphanScanner {
             self.claim_command_parent(&mut claimed, &normalized_roots, app.display_icon.as_deref());
         }
 
-        let known_names: Vec<(String, String)> = known
+        let known_names: Vec<KnownName> = known
             .iter()
-            .map(|app| {
-                (
-                    compact_name(&app.display_name),
-                    normalize_name_key(&app.display_name),
-                )
-            })
-            .filter(|(name, _)| !name.is_empty())
+            .filter_map(|app| KnownName::new(&app.display_name))
             .collect();
 
         let candidates: Vec<(PathBuf, String, String)> = self
@@ -228,34 +223,55 @@ fn is_generic_name_token(token: &str) -> bool {
     )
 }
 
-fn matches_known_name(name: &str, known_names: &[(String, String)]) -> bool {
+/// A known installed-application name with its match tokens derived once per
+/// scan instead of once per candidate directory.
+struct KnownName {
+    compact: String,
+    normalized: String,
+    /// First token, only when the normalized name has at least two tokens.
+    first_token: Option<String>,
+}
+
+impl KnownName {
+    fn new(display_name: &str) -> Option<Self> {
+        let compact = compact_name(display_name);
+        if compact.is_empty() {
+            return None;
+        }
+        let normalized = normalize_name_key(display_name);
+        let tokens = name_tokens(&normalized);
+        let first_token = (tokens.len() >= 2).then(|| tokens[0].clone());
+        Some(Self {
+            compact,
+            normalized,
+            first_token,
+        })
+    }
+}
+
+fn matches_known_name(name: &str, known_names: &[KnownName]) -> bool {
     let candidate = compact_name(name);
-    let normalized = normalize_name_key(name);
-    let candidate_tokens = name_tokens(name);
     if candidate.is_empty() {
         return false;
     }
-    known_names.iter().any(|(known, known_normalized)| {
-        let same_first_token = candidate_tokens.len() >= 2
-            && candidate_tokens
-                .first()
-                .is_some_and(|token| token.len() >= 3 && !is_generic_name_token(token))
-            && {
-                let known_tokens = name_tokens(known_normalized);
-                known_tokens.len() >= 2 && known_tokens.first() == candidate_tokens.first()
-            };
-        *known == candidate
-            || (candidate.len() >= 4 && known.starts_with(&candidate))
-            || *known_normalized == normalized
-            || (normalized.len() >= 2 && known_normalized.starts_with(&format!("{normalized} ")))
+    let normalized = normalize_name_key(name);
+    let candidate_tokens = name_tokens(name);
+    let candidate_first = candidate_tokens.first().filter(|token| {
+        candidate_tokens.len() >= 2 && token.len() >= 3 && !is_generic_name_token(token)
+    });
+    let candidate_prefix = (normalized.len() >= 2).then(|| format!("{normalized} "));
+
+    known_names.iter().any(|known| {
+        let same_first_token = candidate_first
+            .is_some_and(|token| known.first_token.as_deref() == Some(token.as_str()));
+        known.compact.as_str() == candidate.as_str()
+            || (candidate.len() >= 4 && known.compact.as_str().starts_with(candidate.as_str()))
+            || known.normalized.as_str() == normalized.as_str()
+            || candidate_prefix
+                .as_deref()
+                .is_some_and(|prefix| known.normalized.starts_with(prefix))
             || same_first_token
     })
-}
-
-fn paths_overlap(left: &str, right: &str) -> bool {
-    left == right
-        || left.starts_with(&format!("{right}\\"))
-        || right.starts_with(&format!("{left}\\"))
 }
 
 #[cfg(test)]

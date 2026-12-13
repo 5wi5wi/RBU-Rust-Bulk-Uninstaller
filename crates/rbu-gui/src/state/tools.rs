@@ -5,13 +5,24 @@ use rbu_core::{ConfidenceLevel, ProgramFilesCandidate, ProgramFilesReport};
 
 use crate::worker::FolderDeletion;
 
-pub const DEFAULT_RESTORE_DESCRIPTION: &str = "RBU manual restore point";
-pub const MAX_RESTORE_DESCRIPTION: usize = 200;
+pub use rbu_core::restore::{
+    restore_point_error, sanitize_restore_description, DEFAULT_RESTORE_DESCRIPTION,
+    MAX_RESTORE_DESCRIPTION,
+};
 
 #[derive(Default)]
 pub struct ToolsState {
     pub program_files: ProgramFilesState,
     pub restore: RestorePointState,
+}
+
+impl ToolsState {
+    /// True while either Tools dialog is on screen. Both are modal: the table
+    /// shortcut gate must never let F5, Ctrl+F, arrows, Space, Ctrl+A, or
+    /// Delete fall through to the main table behind them.
+    pub fn modal_open(&self) -> bool {
+        self.program_files.open || self.restore.open
+    }
 }
 
 #[derive(Default)]
@@ -141,58 +152,6 @@ impl RestorePointState {
     }
 }
 
-pub fn sanitize_restore_description(input: &str) -> Option<String> {
-    let mut output = String::new();
-    let mut last_space = false;
-    for character in input.trim().chars() {
-        let character = if character.is_control() {
-            ' '
-        } else {
-            character
-        };
-        if character.is_whitespace() {
-            if !output.is_empty() && !last_space {
-                output.push(' ');
-                last_space = true;
-            }
-        } else {
-            output.push(character);
-            last_space = false;
-            if output.chars().count() >= MAX_RESTORE_DESCRIPTION {
-                break;
-            }
-        }
-    }
-    let output = output.trim_end();
-    if output.is_empty() {
-        None
-    } else {
-        Some(output.to_string())
-    }
-}
-
-pub fn restore_point_error(code: u32) -> String {
-    match code {
-        5 | 0x8007_0005 => {
-            "Access denied. Restart RBU as administrator and try again.".to_string()
-        }
-        1056 | 0x8007_0424 => {
-            "System Restore is not available on this PC. Check that System Protection is enabled."
-                .to_string()
-        }
-        1058 | 0x8007_0422 => {
-            "System Protection is disabled for this drive. Enable it in System Properties and try again."
-                .to_string()
-        }
-        1062 | 0x8007_0426 => {
-            "The System Restore service is not running. Start it and try again.".to_string()
-        }
-        _ => format!(
-            "Windows rejected the restore point (code 0x{code:08X}). If System Protection is disabled or a restore point was created in the last 24 hours, wait and try again."
-        ),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -221,25 +180,13 @@ mod tests {
     }
 
     #[test]
-    fn sanitizes_restore_description() {
+    fn sanitizes_restore_description_through_the_shared_core_rules() {
         assert_eq!(sanitize_restore_description("   "), None);
         assert_eq!(
             sanitize_restore_description("  before\tupdate \r\n test  ").as_deref(),
             Some("before update test")
         );
-        let long = "x".repeat(250);
-        assert_eq!(
-            sanitize_restore_description(&long).unwrap().chars().count(),
-            MAX_RESTORE_DESCRIPTION
-        );
-    }
-
-    #[test]
-    fn maps_restore_point_errors() {
-        assert!(restore_point_error(1058).contains("disabled"));
         assert!(restore_point_error(5).contains("Access denied"));
-        assert!(restore_point_error(0x1234_5678).contains("0x12345678"));
-        assert!(restore_point_error(0x1234_5678).contains("24 hours"));
     }
 
     #[test]
@@ -290,5 +237,31 @@ mod tests {
         state.on_finished(Ok(()));
         assert!(!state.busy);
         assert!(state.result.unwrap().unwrap().contains("manual point"));
+    }
+
+    #[test]
+    fn either_tools_dialog_blocks_the_table_shortcuts() {
+        let ctx = egui::Context::default();
+        let mut tools = ToolsState::default();
+        assert!(!tools.modal_open());
+        assert!(crate::state::table_nav::table_keys_available(
+            &ctx,
+            tools.modal_open()
+        ));
+
+        tools.program_files.open = true;
+        assert!(tools.modal_open());
+        assert!(!crate::state::table_nav::table_keys_available(
+            &ctx,
+            tools.modal_open()
+        ));
+
+        tools.program_files.open = false;
+        tools.restore.open = true;
+        assert!(tools.modal_open());
+        assert!(!crate::state::table_nav::table_keys_available(
+            &ctx,
+            tools.modal_open()
+        ));
     }
 }

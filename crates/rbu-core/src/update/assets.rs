@@ -156,28 +156,17 @@ pub fn select_assets(
 /// The host is compared whole, never by suffix: `github.com.evil.test` must not
 /// pass because it ends in something that looks familiar.
 pub fn is_trusted_download_url(url: &str) -> bool {
-    if url
-        .chars()
-        .any(|character| character.is_whitespace() || character.is_control())
-    {
-        return false;
+    match super::redirect::split_absolute_https(url) {
+        Ok((authority, path)) => path.len() >= 2 && is_trusted_host(authority),
+        Err(_) => false,
     }
-    let Some(rest) = url.strip_prefix("https://") else {
-        return false;
-    };
-    let Some(slash) = rest.find('/') else {
-        return false;
-    };
-    let (authority, path) = rest.split_at(slash);
-    if authority.is_empty() || authority.contains('@') || authority.contains(':') {
-        return false;
-    }
-    if path.len() < 2 {
-        return false;
-    }
+}
+
+/// True when `host` is one of the GitHub hosts RBU downloads releases from.
+pub(crate) fn is_trusted_host(host: &str) -> bool {
     TRUSTED_HOSTS
         .iter()
-        .any(|host| authority.eq_ignore_ascii_case(host))
+        .any(|trusted| host.eq_ignore_ascii_case(trusted))
 }
 
 /// Inno Setup leaves `unins000.exe` next to the binaries it installed.
@@ -332,6 +321,8 @@ mod tests {
             "https://github.com/",
             "https://github.com/rbu exe",
             "https://github.com/rbu\texe",
+            "https://github.com/rbu\\exe",
+            "https://github.com/rbu.exe#fragment",
             "file:///C:/rbu.exe",
             "",
         ] {

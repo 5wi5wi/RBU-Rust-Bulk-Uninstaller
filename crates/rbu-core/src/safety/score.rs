@@ -96,6 +96,7 @@ pub fn score_path_with_key(
         level,
         hard_blocked: false,
         reasons: vec![reason.into()],
+        stats: None,
     }
 }
 
@@ -122,6 +123,7 @@ pub fn score_registry(app: &AppEntry, key: &RegistryKey, role: RegistryRole) -> 
         level,
         hard_blocked: false,
         reasons: vec![reason.into()],
+        stats: None,
     }
 }
 
@@ -130,12 +132,33 @@ pub fn score_registry(app: &AppEntry, key: &RegistryKey, role: RegistryRole) -> 
 pub(crate) struct TreeInspection {
     pub empty: bool,
     pub has_reparse_point: bool,
+    /// A single folder listed more than [`MAX_DIRECTORY_ENTRIES`] entries, so
+    /// the walk stopped before the tree was fully reviewed.
+    pub oversized: bool,
     pub user_data: bool,
     pub foreign_binary: bool,
     pub stats: Option<(u64, u64)>,
 }
 
+/// Entries in one directory beyond which the bounded walk gives up.
+pub(crate) const MAX_DIRECTORY_ENTRIES: usize = 10_000;
+
 impl TreeInspection {
+    /// Why a candidate tree cannot be reviewed automatically, if anything
+    /// stopped the walk. The reasons stay distinct: a large plain directory is
+    /// not evidence of a symlink or junction.
+    pub(crate) fn block_reason(self) -> Option<&'static str> {
+        if self.has_reparse_point {
+            return Some("candidate tree contains a symlink or junction; manual review required");
+        }
+        if self.oversized {
+            return Some(
+                "candidate tree holds more than 10,000 entries in one folder; manual review required",
+            );
+        }
+        None
+    }
+
     pub(crate) fn content_cap(self) -> Option<(ConfidenceLevel, String)> {
         if self.foreign_binary {
             return Some((
@@ -180,6 +203,7 @@ pub(crate) fn inspect_directory_tree(
     Ok(TreeInspection {
         empty: false,
         has_reparse_point: state.has_reparse_point,
+        oversized: state.oversized,
         user_data: state.risk.user_data,
         foreign_binary: state.risk.foreign_binary,
         stats: state
@@ -195,6 +219,7 @@ struct TreeWalkState {
     total_bytes: u64,
     file_count: u64,
     has_reparse_point: bool,
+    oversized: bool,
     risk: ContentRisk,
 }
 
@@ -205,8 +230,8 @@ fn walk_tree_entries(
     depth: usize,
     state: &mut TreeWalkState,
 ) {
-    if depth < 8 && entries.len() > 10_000 {
-        state.has_reparse_point = true;
+    if depth < 8 && entries.len() > MAX_DIRECTORY_ENTRIES {
+        state.oversized = true;
         return;
     }
 
@@ -336,5 +361,69 @@ fn inspect_entry(path: &Path, role: &PathRole, risk: &mut ContentRisk) {
     }
     if matches!(extension.as_str(), "dll" | "sys") && !matches!(role, PathRole::InstallDirectory) {
         risk.foreign_binary = true;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_support::InMemoryFileSystem;
+    use std::path::PathBuf;
+
+    fn file(path: String) -> DirEntryMeta {
+        DirEntryMeta {
+            path: PathBuf::from(path),
+            is_dir: false,
+            is_file: true,
+            is_reparse_point: false,
+            file_size: 0,
+        }
+    }
+
+    #[test]
+    fn oversized_listing_is_not_reported_as_a_reparse_point() {
+        let entries: Vec<DirEntryMeta> = (0..10_001)
+            .map(|index| file(format!(r"C:\Demo\{index}.dll")))
+            .collect();
+        let mut state = TreeWalkState {
+            budget: 20_000,
+            stats_valid: true,
+            ..Default::default()
+        };
+        walk_tree_entries(
+            &InMemoryFileSystem::new(),
+            entries,
+            &PathRole::InstallDirectory,
+            0,
+            &mut state,
+        );
+        assert!(
+            state.oversized,
+            "a >10k listing must set the oversized flag"
+        );
+        assert!(
+            !state.has_reparse_point,
+            "a large plain directory is not a symlink"
+        );
+    }
+
+    #[test]
+    fn oversized_and_reparse_reasons_are_distinct() {
+        let oversized = TreeInspection {
+            oversized: true,
+            ..Default::default()
+        };
+        let reason = oversized.block_reason().expect("oversized blocks");
+        assert!(reason.contains("10,000"), "{reason}");
+        assert!(!reason.contains("symlink"), "{reason}");
+
+        let reparse = TreeInspection {
+            has_reparse_point: true,
+            ..Default::default()
+        };
+        let reason = reparse.block_reason().expect("reparse blocks");
+        assert!(reason.contains("symlink or junction"), "{reason}");
+
+        assert!(TreeInspection::default().block_reason().is_none());
     }
 }

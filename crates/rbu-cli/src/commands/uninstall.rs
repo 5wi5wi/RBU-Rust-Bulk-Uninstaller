@@ -1,7 +1,6 @@
 use std::collections::{HashMap, HashSet};
 use std::io::IsTerminal;
 use std::path::Path;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use rbu_core::{
     CleanupEngine, CleanupOptions, CleanupReport, ConfidenceLevel, DeleteMode, JunkReport,
@@ -24,7 +23,7 @@ struct UninstallOutput {
 
 pub fn run(args: UninstallArgs, context: &Context) -> Result<ExitStatus, CommandError> {
     let target_ids = resolve_targets(&args.targets, args.json)?;
-    let discovered = context.discovery.discover();
+    let discovered = context.discovery().discover();
     for failure in &discovered.failures {
         eprintln!("warning: {}: {}", failure.provider, failure.message);
     }
@@ -55,12 +54,7 @@ pub fn run(args: UninstallArgs, context: &Context) -> Result<ExitStatus, Command
     }
 
     let interactive = std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
-    let options = UninstallOptions {
-        dry_run: args.dry_run,
-        quiet: args.quiet || !interactive,
-        create_restore_point: args.restore_point,
-        ..UninstallOptions::default()
-    };
+    let options = uninstall_options(&args, interactive);
 
     let (eligible, noninteractive_skipped): (Vec<_>, Vec<_>) = if args.dry_run || interactive {
         (selected.clone(), Vec::new())
@@ -95,6 +89,7 @@ pub fn run(args: UninstallArgs, context: &Context) -> Result<ExitStatus, Command
         Some(run_cleanup(
             level,
             args.dry_run,
+            args.schedule_reboot_delete,
             &discovered.apps,
             &summary,
             context,
@@ -130,12 +125,9 @@ fn resolve_targets(targets: &[String], json: bool) -> Result<Vec<String>, Comman
                 json,
             )
         })?;
-        let ids: Vec<String> = text
-            .lines()
-            .map(|line| line.trim_start_matches('\u{feff}').trim())
-            .filter(|line| !line.is_empty())
-            .map(ToString::to_string)
-            .collect();
+        // `rbu_core::parse_app_id_list` is the reader the GUI's export is
+        // tested against, so a list written by either surface always parses.
+        let ids = rbu_core::parse_app_id_list(&text);
         if ids.is_empty() {
             return Err(CommandError::fatal(
                 format!("target list is empty: {}", targets[0]),
@@ -149,6 +141,19 @@ fn resolve_targets(targets: &[String], json: bool) -> Result<Vec<String>, Comman
 
 fn can_run_noninteractive(app: &rbu_core::AppEntry) -> bool {
     app.source == rbu_core::AppSource::AppX || app.quiet_uninstall_string.is_some()
+}
+
+/// Translate the command-line flags into the queue options the core runner
+/// understands. `--kill-locking` is the CLI spelling of the GUI's
+/// `kill_locking` wizard option.
+fn uninstall_options(args: &UninstallArgs, interactive: bool) -> UninstallOptions {
+    UninstallOptions {
+        dry_run: args.dry_run,
+        quiet: args.quiet || !interactive,
+        create_restore_point: args.restore_point,
+        auto_kill_locking_processes: args.kill_locking,
+        ..UninstallOptions::default()
+    }
 }
 
 fn run_queue(
@@ -208,18 +213,28 @@ fn print_progress(event: &QueueEvent) {
         QueueEvent::AppKillingProcesses { processes, .. } => {
             eprintln!("  terminating {} locking process(es)", processes.len());
         }
-        QueueEvent::AppFinished { result } => {
-            eprintln!(
-                "  {}: {}",
-                result.display_name,
-                queue_status_label(result.status)
-            );
-        }
-        QueueEvent::AppSkipped { app_id, reason } => {
-            eprintln!("  skipped {app_id}: {reason}");
-        }
+        QueueEvent::AppFinished { result } => eprintln!("{}", finished_line(result)),
         QueueEvent::QueueAborted { reason } => eprintln!("queue aborted: {reason}"),
         QueueEvent::Finished { .. } => {}
+    }
+}
+
+/// Progress line for one finished app. A skip carries its free-text reason on
+/// the result, and printing it keeps the CLI from silently dropping why an app
+/// was skipped.
+fn finished_line(result: &QueueResult) -> String {
+    let label = queue_status_label(result.status);
+    let reason = match result.status {
+        QueueItemStatus::Skipped => result
+            .message
+            .as_deref()
+            .map(str::trim)
+            .filter(|reason| !reason.is_empty()),
+        _ => None,
+    };
+    match reason {
+        Some(reason) => format!("  {}: {label} ({reason})", result.display_name),
+        None => format!("  {}: {label}", result.display_name),
     }
 }
 
@@ -234,6 +249,17 @@ fn queue_status_label(status: QueueItemStatus) -> &'static str {
         QueueItemStatus::Skipped => "skipped",
         QueueItemStatus::DryRun => "dry run",
         QueueItemStatus::Cancelled => "cancelled",
+    }
+}
+
+fn cleanup_status_label(status: rbu_core::CleanupStatus) -> &'static str {
+    match status {
+        rbu_core::CleanupStatus::Cleaned => "cleaned",
+        rbu_core::CleanupStatus::Recycled => "recycled",
+        rbu_core::CleanupStatus::ScheduledForReboot => "scheduled for reboot",
+        rbu_core::CleanupStatus::Skipped => "skipped",
+        rbu_core::CleanupStatus::Failed => "failed",
+        rbu_core::CleanupStatus::DryRun => "dry run",
     }
 }
 
@@ -272,6 +298,7 @@ fn junk_partition(
 fn run_cleanup(
     level: ConfidenceLevel,
     dry_run: bool,
+    schedule_reboot_delete: bool,
     apps: &[rbu_core::AppEntry],
     summary: &QueueSummary,
     context: &Context,
@@ -286,12 +313,13 @@ fn run_cleanup(
         .map(|root: &std::path::PathBuf| {
             root.join("rbu")
                 .join("backups")
-                .join(format!("uninstall-{}", unix_seconds()))
+                .join(format!("uninstall-{}", crate::commands::unix_seconds()))
         });
     let options = CleanupOptions {
         min_confidence: level,
         allow_questionable: level <= ConfidenceLevel::Questionable,
         delete_mode: DeleteMode::RecycleBin,
+        schedule_reboot_delete,
         backup_root,
         dry_run,
         ..CleanupOptions::default()
@@ -305,15 +333,9 @@ fn run_cleanup(
         context.paths.clone(),
         options,
     )
+    .with_reboot_deleter(context.reboot_deleter())
     .run(&junk.candidates, &uninstalled, &remaining);
     (cleanup, junk)
-}
-
-fn unix_seconds() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|duration| duration.as_secs())
-        .unwrap_or(0)
 }
 
 fn status_for(
@@ -336,6 +358,10 @@ fn status_for(
     });
     if summary.failed() > 0 || summary.skipped() > 0 || cleanup_failed {
         return ExitStatus::Partial;
+    }
+    // Nothing failed, but the machine is not clean until Windows restarts.
+    if cleanup.is_some_and(rbu_core::CleanupReport::requires_reboot) {
+        return ExitStatus::Reboot;
     }
     if summary.reboot_required() > 0 {
         return ExitStatus::Reboot;
@@ -361,11 +387,17 @@ fn print_text_summary(
         text.push_str("\nCLEANUP\tKIND\tDISPLAY\tMESSAGE\n");
         for result in &cleanup.results {
             text.push_str(&format!(
-                "{:?}\t{}\t{}\t{}\n",
-                result.status,
+                "{}\t{}\t{}\t{}\n",
+                cleanup_status_label(result.status),
                 result.kind.label(),
                 output::cell(&result.display),
                 output::cell(&result.message),
+            ));
+        }
+        if cleanup.requires_reboot() {
+            text.push_str(&format!(
+                "\n{} item(s) scheduled for deletion on reboot; restart Windows to finish\n",
+                cleanup.scheduled_for_reboot()
             ));
         }
         if let Some(directory) = &cleanup.backup_directory {
@@ -438,6 +470,31 @@ mod tests {
     }
 
     #[test]
+    fn skipped_finished_line_includes_the_reason() {
+        let mut skipped = result("demo", QueueItemStatus::Skipped);
+        skipped.display_name = "Demo App".into();
+        skipped.message = Some("uninstaller executable missing".into());
+        let line = finished_line(&skipped);
+        assert!(line.contains("Demo App"), "{line}");
+        assert!(line.contains("skipped"), "{line}");
+        assert!(
+            line.contains("uninstaller executable missing"),
+            "users must see why the app was skipped: {line}"
+        );
+    }
+
+    #[test]
+    fn finished_line_only_shows_reasons_for_skips() {
+        let mut blank = result("demo", QueueItemStatus::Skipped);
+        blank.message = Some("   ".into());
+        assert_eq!(finished_line(&blank), "  demo: skipped");
+
+        let mut succeeded = result("demo", QueueItemStatus::Succeeded);
+        succeeded.message = Some("uninstaller exited 0".into());
+        assert_eq!(finished_line(&succeeded), "  demo: succeeded");
+    }
+
+    #[test]
     fn noninteractive_allows_appx_without_quiet_string() {
         let mut appx = app("appx");
         appx.source = rbu_core::AppSource::AppX;
@@ -448,5 +505,39 @@ mod tests {
         assert!(!can_run_noninteractive(&registry));
         registry.quiet_uninstall_string = Some("uninstall.exe /S".into());
         assert!(can_run_noninteractive(&registry));
+    }
+
+    #[test]
+    fn kill_locking_maps_onto_the_queue_option() {
+        let mut args = UninstallArgs {
+            targets: vec!["app-1".into()],
+            quiet: false,
+            remove_junk: None,
+            restore_point: false,
+            kill_locking: false,
+            schedule_reboot_delete: false,
+            dry_run: false,
+            json: false,
+        };
+        assert!(!uninstall_options(&args, true).auto_kill_locking_processes);
+
+        args.kill_locking = true;
+        assert!(uninstall_options(&args, true).auto_kill_locking_processes);
+    }
+
+    #[test]
+    fn noninteractive_runs_force_quiet_mode() {
+        let args = UninstallArgs {
+            targets: vec!["app-1".into()],
+            quiet: false,
+            remove_junk: None,
+            restore_point: false,
+            kill_locking: false,
+            schedule_reboot_delete: false,
+            dry_run: false,
+            json: false,
+        };
+        assert!(!uninstall_options(&args, true).quiet);
+        assert!(uninstall_options(&args, false).quiet);
     }
 }

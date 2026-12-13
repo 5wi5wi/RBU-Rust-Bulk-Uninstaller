@@ -143,7 +143,10 @@ fn manifest_entry(contents: &str, library: &Path) -> Option<AppEntry> {
     if app_id.is_empty() {
         return None;
     }
-    if field("StateFlags")?.trim() != "4" {
+    // Bit 2 (value 4) means "fully installed". Higher bits add update state
+    // ("update required", "files missing", "update started") and must not hide
+    // an installed game: 6, 20 and 1028 all include the installed bit.
+    if field("StateFlags")?.trim().parse::<u32>().ok()? & 4 == 0 {
         return None;
     }
     let name = field("name")?.trim();
@@ -213,6 +216,21 @@ mod tests {
         let contents = include_str!("../../../../tests/fixtures/steam/appmanifest_730.acf")
             .replace("\"StateFlags\" \"4\"", "\"StateFlags\" \"2\"");
         assert!(manifest_entry(&contents, Path::new(r"C:\Steam")).is_none());
+    }
+
+    #[test]
+    fn accepts_installed_flag_bits_beyond_exactly_four() {
+        // 6 = installed + update required, 20 = installed + files missing,
+        // 1028 adds the "update started" bit. Only bit 2 means "fully installed".
+        for flags in [4u32, 6, 20, 1028] {
+            let contents = include_str!("../../../../tests/fixtures/steam/appmanifest_730.acf")
+                .replace(
+                    "\"StateFlags\" \"4\"",
+                    &format!("\"StateFlags\" \"{flags}\""),
+                );
+            let app = manifest_entry(&contents, Path::new(r"C:\Steam"));
+            assert!(app.is_some(), "StateFlags {flags} is an installed game");
+        }
     }
 
     #[test]

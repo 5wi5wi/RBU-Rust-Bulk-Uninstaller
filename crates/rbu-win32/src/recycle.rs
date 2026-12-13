@@ -4,6 +4,7 @@ use std::path::Path;
 
 use rbu_core::ports::{DeleteMode, FileRemover, RemoveError, RemoveOutcome};
 use windows::core::{IUnknown, BOOL, PCWSTR};
+use windows::Win32::Foundation::ERROR_ACCESS_DENIED;
 use windows::Win32::System::Com::{CoCreateInstance, IBindCtx, CLSCTX_ALL};
 use windows::Win32::UI::Shell::{
     FileOperation, IFileOperation, IShellItem, SHCreateItemFromParsingName, FOFX_RECYCLEONDELETE,
@@ -68,14 +69,39 @@ fn recycle(path: &Path) -> Result<RemoveOutcome, Win32Error> {
 }
 
 fn remove_permanent(path: &Path) -> Result<RemoveOutcome, RemoveError> {
-    let result = match std::fs::metadata(path) {
-        Ok(metadata) if metadata.is_dir() => std::fs::remove_dir_all(path),
-        Ok(_) => std::fs::remove_file(path),
-        Err(error) => Err(error),
+    // `symlink_metadata` describes the link itself, so a junction or symlink is
+    // visible before `remove_dir_all` could recurse through it into a target
+    // outside the tree the caller intended to delete.
+    let metadata = std::fs::symlink_metadata(path).map_err(to_io_remove_error)?;
+    if is_reparse_point(&metadata) {
+        return Err(RemoveError::new(
+            ERROR_ACCESS_DENIED.0 as i32,
+            format!(
+                "refusing to permanently delete the reparse point {}",
+                path.display()
+            ),
+        ));
+    }
+    let result = if metadata.is_dir() {
+        std::fs::remove_dir_all(path)
+    } else {
+        std::fs::remove_file(path)
     };
-    result
-        .map_err(|error| RemoveError::new(error.raw_os_error().unwrap_or(0), error.to_string()))?;
+    result.map_err(to_io_remove_error)?;
     Ok(RemoveOutcome::PermanentlyDeleted)
+}
+
+/// `FILE_ATTRIBUTE_REPARSE_POINT`; a symlink or junction carries this flag.
+const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+
+fn is_reparse_point(metadata: &std::fs::Metadata) -> bool {
+    use std::os::windows::fs::MetadataExt;
+
+    metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+}
+
+fn to_io_remove_error(error: std::io::Error) -> RemoveError {
+    RemoveError::new(error.raw_os_error().unwrap_or(0), error.to_string())
 }
 
 fn to_remove_error(error: Win32Error) -> RemoveError {
@@ -100,5 +126,76 @@ mod tests {
             FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_SILENT | FOF_NOERRORUI | FOFX_RECYCLEONDELETE;
         assert!(flags.contains(FOF_ALLOWUNDO));
         assert!(flags.contains(FOFX_RECYCLEONDELETE));
+    }
+
+    /// Junctions need no elevation, unlike symlinks, so this test runs anywhere.
+    fn create_junction(link: &Path, target: &Path) -> bool {
+        std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(link)
+            .arg(target)
+            .output()
+            .map(|output| output.status.success())
+            .unwrap_or(false)
+    }
+
+    #[test]
+    fn remove_permanent_refuses_a_junction_instead_of_deleting_its_target() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let target = dir.path().join("target");
+        std::fs::create_dir(&target).expect("target dir");
+        let sentinel = target.join("keep.txt");
+        std::fs::write(&sentinel, b"keep").expect("sentinel");
+
+        let link = dir.path().join("link");
+        if !create_junction(&link, &target) {
+            return; // Junctions are unavailable in this environment.
+        }
+
+        let error = remove_permanent(&link).expect_err("a junction must be refused");
+        assert!(error.to_string().contains("reparse point"), "{error}");
+        assert!(link.exists(), "the junction itself must survive");
+        assert_eq!(
+            std::fs::read(&sentinel).expect("sentinel survived"),
+            b"keep"
+        );
+    }
+
+    #[test]
+    fn remove_permanent_refuses_a_file_symlink() {
+        use std::os::windows::fs::symlink_file;
+
+        let dir = tempfile::tempdir().expect("temp dir");
+        let target = dir.path().join("target.txt");
+        std::fs::write(&target, b"keep").expect("target file");
+        let link = dir.path().join("link.txt");
+        if symlink_file(&target, &link).is_err() {
+            return; // Developer Mode is off.
+        }
+
+        let error = remove_permanent(&link).expect_err("a symlink must be refused");
+        assert!(error.to_string().contains("reparse point"), "{error}");
+        assert_eq!(std::fs::read(&target).expect("target survived"), b"keep");
+    }
+
+    #[test]
+    fn remove_permanent_still_deletes_regular_files_and_trees() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let file = dir.path().join("plain.txt");
+        std::fs::write(&file, b"x").expect("file");
+        assert_eq!(
+            remove_permanent(&file).expect("file removed"),
+            RemoveOutcome::PermanentlyDeleted
+        );
+        assert!(!file.exists());
+
+        let tree = dir.path().join("nested");
+        std::fs::create_dir_all(tree.join("deeper")).expect("tree");
+        std::fs::write(tree.join("deeper").join("payload.bin"), b"x").expect("payload");
+        assert_eq!(
+            remove_permanent(&tree).expect("tree removed"),
+            RemoveOutcome::PermanentlyDeleted
+        );
+        assert!(!tree.exists());
     }
 }

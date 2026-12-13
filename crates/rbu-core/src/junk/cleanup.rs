@@ -7,11 +7,12 @@ use serde::{Deserialize, Serialize};
 
 use crate::junk::backup::RegistryBackup;
 use crate::junk::model::{JunkCandidate, JunkKind};
+use crate::junk::reboot::RebootScheduler;
 use crate::model::AppEntry;
 use crate::paths::SystemPaths;
 use crate::ports::{
-    DeleteMode, FileRemover, FileSystem, FileWriter, RegistryKey, RegistryReader, RegistryWriter,
-    RemoveOutcome,
+    DeleteMode, FileRemover, FileSystem, FileWriter, RebootDeleter, RegistryKey, RegistryReader,
+    RegistryWriter, RemoveOutcome,
 };
 use crate::safety::{ConfidenceLevel, PathRole, RegistryRole, SafetyEngine};
 
@@ -21,6 +22,11 @@ pub struct CleanupOptions {
     pub allow_questionable: bool,
     pub delete_mode: DeleteMode,
     pub permanent_fallback: bool,
+    /// Opt-in: when a delete fails because a process holds the path, register
+    /// it for deletion at the next reboot. Off by default because it needs an
+    /// administrator token and leaves the run pending a reboot.
+    #[serde(default)]
+    pub schedule_reboot_delete: bool,
     pub backup_root: Option<PathBuf>,
     pub dry_run: bool,
 }
@@ -32,6 +38,7 @@ impl Default for CleanupOptions {
             allow_questionable: false,
             delete_mode: DeleteMode::RecycleBin,
             permanent_fallback: false,
+            schedule_reboot_delete: false,
             backup_root: None,
             dry_run: false,
         }
@@ -43,6 +50,8 @@ impl Default for CleanupOptions {
 pub enum CleanupStatus {
     Cleaned,
     Recycled,
+    /// Locked: registered for deletion at the next reboot, still on disk.
+    ScheduledForReboot,
     Skipped,
     Failed,
     DryRun,
@@ -62,6 +71,26 @@ pub struct CleanupReport {
     pub results: Vec<CleanupResult>,
     pub backup_directory: Option<PathBuf>,
     pub aborted: bool,
+    /// Paths whose delete failed because a running process holds them. A
+    /// reboot-scheduled delete is the only way left for these, and the GUI
+    /// offers it explicitly instead of trying it on a default run.
+    #[serde(default)]
+    pub locked_paths: Vec<PathBuf>,
+}
+
+impl CleanupReport {
+    /// Items registered for deletion at the next reboot.
+    pub fn scheduled_for_reboot(&self) -> usize {
+        self.results
+            .iter()
+            .filter(|result| result.status == CleanupStatus::ScheduledForReboot)
+            .count()
+    }
+
+    /// The run changed the machine but needs a reboot to finish.
+    pub fn requires_reboot(&self) -> bool {
+        self.scheduled_for_reboot() > 0
+    }
 }
 
 pub struct CleanupEngine {
@@ -72,6 +101,9 @@ pub struct CleanupEngine {
     writer: Arc<dyn FileWriter>,
     paths: SystemPaths,
     options: CleanupOptions,
+    /// Only set when the caller opted into reboot scheduling; without it the
+    /// engine reports locked paths and deletes nothing extra.
+    rebooter: Option<Arc<dyn RebootDeleter>>,
 }
 
 impl CleanupEngine {
@@ -92,7 +124,15 @@ impl CleanupEngine {
             writer,
             paths,
             options,
+            rebooter: None,
         }
+    }
+
+    /// Opt in to registering locked leftovers for deletion at the next reboot.
+    /// Ignored unless [`CleanupOptions::schedule_reboot_delete`] is also set.
+    pub fn with_reboot_deleter(mut self, deleter: Arc<dyn RebootDeleter>) -> Self {
+        self.rebooter = Some(deleter);
+        self
     }
 
     pub fn run(
@@ -316,7 +356,14 @@ impl CleanupEngine {
                         .push(cleaned(candidate, "deleted permanently"));
                 }
                 Err(error) => {
-                    if self.options.delete_mode == DeleteMode::RecycleBin
+                    // A locked path is recorded even when the caller did not
+                    // opt in: the GUI counts them to offer the reboot action.
+                    if error.is_sharing_violation() {
+                        report.locked_paths.push(path.clone());
+                    }
+                    if let Some(result) = self.schedule_reboot(candidate, path, &error) {
+                        report.results.push(result);
+                    } else if self.options.delete_mode == DeleteMode::RecycleBin
                         && self.options.permanent_fallback
                     {
                         match self.remover.remove(path, DeleteMode::Permanent) {
@@ -340,6 +387,48 @@ impl CleanupEngine {
         }
 
         report
+    }
+
+    /// Opt-in reboot fallback for one locked path.
+    ///
+    /// Returns `None` when the caller did not ask for it or the failure was not
+    /// a sharing/lock error, so the ordinary failure path keeps its message.
+    fn schedule_reboot(
+        &self,
+        candidate: &JunkCandidate,
+        path: &std::path::Path,
+        error: &crate::ports::RemoveError,
+    ) -> Option<CleanupResult> {
+        if !self.options.schedule_reboot_delete || !error.is_sharing_violation() {
+            return None;
+        }
+        let deleter = self.rebooter.as_ref()?;
+        let report = RebootScheduler::new(self.fs.clone(), deleter.clone()).schedule(path);
+        if report.scheduled.is_empty() {
+            let reason = report
+                .failures
+                .first()
+                .map(|failure| failure.message.clone())
+                .unwrap_or_else(|| "no path could be scheduled".into());
+            return Some(failed(
+                candidate,
+                format!("{error}; deletion on reboot not scheduled: {reason}"),
+            ));
+        }
+        let mut message = format!(
+            "locked; {} path(s) scheduled for deletion on reboot",
+            report.scheduled.len()
+        );
+        if !report.failures.is_empty() {
+            message.push_str(&format!(", {} not scheduled", report.failures.len()));
+        }
+        Some(CleanupResult {
+            candidate_id: candidate.id.clone(),
+            kind: candidate.kind,
+            display: candidate.display.clone(),
+            status: CleanupStatus::ScheduledForReboot,
+            message,
+        })
     }
 
     fn backup_root(&self) -> Option<PathBuf> {

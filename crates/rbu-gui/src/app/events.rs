@@ -33,11 +33,16 @@ impl RbuApp {
                     self.treemap_hide_games = state.treemap_hide_games;
                     self.model.show_hidden = self.tab == Tab::Hidden;
                     self.model.set_hidden(state.hidden_app_ids);
+                    self.model.set_protected(state.protected_ids);
+                    self.model.set_quiet_overrides(state.quiet_overrides);
                     let history = UninstallHistory::load(state_path.with_file_name(HISTORY_FILE));
                     if let Some(warning) = history.warning() {
                         self.warnings.push(warning.to_owned());
                     }
                     self.history = Some(history);
+                    // A reloaded file starts at generation zero again, so the
+                    // filter memo must not trust its old fingerprint.
+                    self.history_ui.invalidate_view();
                     self.persist = Some(PersistService::spawn(state_path));
                     self.warnings.extend(warnings);
                     self.elevated = elevated;
@@ -76,7 +81,9 @@ impl RbuApp {
                         &mut self.wizard,
                         &mut self.pending_restore,
                     );
-                    self.icons.clear();
+                    // Keep still-referenced textures across the rescan; only
+                    // specs that no live app names anymore are dropped.
+                    self.icons.retain_live(&self.model.apps);
                     self.scanning = false;
                     self.status = Some(StatusMessage {
                         text: format!("Loaded {count} apps"),
@@ -147,8 +154,10 @@ impl RbuApp {
                 GuiEvent::LeftoversReady {
                     candidates,
                     failures,
+                    task_scopes,
                 } => {
                     self.wizard.on_leftovers(candidates, failures);
+                    self.wizard.set_task_scopes(task_scopes);
                 }
                 GuiEvent::CleanupStarted => {
                     self.wizard.cleanup_pending = true;
@@ -158,6 +167,31 @@ impl RbuApp {
                 }
                 GuiEvent::CleanupFailed(message) => {
                     self.wizard.on_cleanup_failure(message);
+                }
+                GuiEvent::ManualActionFinished {
+                    candidate_id,
+                    result,
+                } => {
+                    self.wizard
+                        .finish_manual_action(&candidate_id, result.clone());
+                    match result {
+                        Ok(message) => self.set_status(message),
+                        Err(message) => self.set_error(message),
+                    }
+                }
+                GuiEvent::RegistryBackupRestored(result) => {
+                    self.history_ui.on_restored(result.clone());
+                    match result {
+                        Ok(message) => self.set_status(message),
+                        Err(message) => self.set_error(message),
+                    }
+                }
+                GuiEvent::ExportFinished(result) => {
+                    self.export.on_finished(result.clone());
+                    match result {
+                        Ok(message) => self.set_status(message),
+                        Err(message) => self.set_error(message),
+                    }
                 }
                 GuiEvent::ProgramFilesReady(report) => {
                     self.tools.program_files.on_ready(report);

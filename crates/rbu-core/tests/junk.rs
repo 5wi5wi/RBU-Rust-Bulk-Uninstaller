@@ -5,13 +5,14 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-use rbu_core::junk::{CleanupEngine, CleanupOptions, JunkKind, JunkScanner};
+use rbu_core::junk::{CleanupEngine, CleanupOptions, CleanupStatus, JunkKind, JunkScanner};
 use rbu_core::model::{AppEntry, AppSource};
 use rbu_core::paths::SystemPaths;
 use rbu_core::ports::{
-    DeleteMode, FileRemover, FileWriter, RealFileSystem, RegistryData, RegistryError, RegistryHive,
-    RegistryKey, RegistryReader, RegistryValue, RegistryValueKind, RegistryView, RegistryWriter,
-    RemoveError, RemoveOutcome, ShortcutError, ShortcutResolver,
+    DeleteMode, FileRemover, FileWriter, RealFileSystem, RebootDeleteError, RebootDeleter,
+    RegistryData, RegistryError, RegistryHive, RegistryKey, RegistryReader, RegistryValue,
+    RegistryValueKind, RegistryView, RegistryWriter, RemoveError, RemoveOutcome, ShortcutError,
+    ShortcutResolver,
 };
 
 #[derive(Default)]
@@ -125,6 +126,37 @@ impl FileRemover for TestRemover {
             DeleteMode::RecycleBin => RemoveOutcome::Recycled,
             DeleteMode::Permanent => RemoveOutcome::PermanentlyDeleted,
         })
+    }
+}
+
+/// Refuses every delete the way a running process holding the file would.
+struct LockedRemover {
+    code: i32,
+}
+
+impl FileRemover for LockedRemover {
+    fn remove(&self, _path: &Path, _mode: DeleteMode) -> Result<RemoveOutcome, RemoveError> {
+        Err(RemoveError::new(
+            self.code,
+            "the process cannot access the file because it is being used by another process",
+        ))
+    }
+}
+
+#[derive(Default)]
+struct TestRebootDeleter {
+    scheduled: Mutex<Vec<PathBuf>>,
+    /// Set to model an unelevated process, which Windows always refuses.
+    blocked: bool,
+}
+
+impl RebootDeleter for TestRebootDeleter {
+    fn schedule(&self, path: &Path) -> Result<(), RebootDeleteError> {
+        if self.blocked {
+            return Err(RebootDeleteError::elevation_required());
+        }
+        self.scheduled.lock().unwrap().push(path.to_path_buf());
+        Ok(())
     }
 }
 
@@ -365,4 +397,228 @@ fn registry_value_kinds_are_untouched_by_mock() {
         data: RegistryData::String("x".into()),
     };
     assert_eq!(value.as_str(), Some("x"));
+}
+
+#[test]
+fn versioned_display_name_discovers_plain_registry_key() {
+    // The uninstall entry says "7-Zip 24.08 (x64)" while settings live under
+    // HKCU\Software\7-Zip. Discovery must propose it and safety must allow it.
+    let temp = tempfile::TempDir::new().unwrap();
+    let paths = SystemPaths::for_test(temp.path());
+    let install = paths.program_files.as_ref().unwrap().join("7-Zip");
+    std::fs::create_dir_all(&install).unwrap();
+    let mut app = AppEntry::new("7zip", "7-Zip 24.08 (x64)", AppSource::Registry);
+    app.publisher = Some("Igor Pavlov".into());
+    app.install_location = Some(install);
+
+    let registry = Arc::new(MockRegistry::default());
+    registry.insert(RegistryKey::new(
+        RegistryHive::Hkcu,
+        RegistryView::Native64,
+        r"Software\7-Zip",
+    ));
+
+    let scanner = JunkScanner::new(
+        Arc::new(RealFileSystem),
+        registry,
+        Arc::new(TestShortcuts {
+            targets: HashMap::new(),
+        }),
+        paths,
+    );
+    let report = scanner.scan(&[app], &[]);
+    assert!(
+        report
+            .candidates
+            .iter()
+            .any(|candidate| candidate.kind == JunkKind::AppRegistryKey),
+        "HKCU\\Software\\7-Zip should be a leftover candidate: {:?}",
+        report
+            .candidates
+            .iter()
+            .map(|candidate| candidate.kind)
+            .collect::<Vec<_>>()
+    );
+}
+
+// --- Reboot-scheduled deletion fallback -------------------------------------
+
+use rbu_core::junk::JunkCandidate;
+use rbu_core::safety::ConfidenceLevel;
+
+fn locked_engine(
+    temp: &tempfile::TempDir,
+    paths: SystemPaths,
+    registry: Arc<MockRegistry>,
+    code: i32,
+    schedule_reboot_delete: bool,
+) -> (CleanupEngine, Arc<TestRebootDeleter>) {
+    let deleter = Arc::new(TestRebootDeleter::default());
+    let engine = CleanupEngine::new(
+        Arc::new(RealFileSystem),
+        registry,
+        Arc::new(TestRegistryWriter::default()),
+        Arc::new(LockedRemover { code }),
+        Arc::new(MemoryWriter::default()),
+        paths,
+        CleanupOptions {
+            backup_root: Some(temp.path().join("backup")),
+            schedule_reboot_delete,
+            ..CleanupOptions::default()
+        },
+    )
+    .with_reboot_deleter(deleter.clone());
+    (engine, deleter)
+}
+
+#[test]
+fn reboot_scheduling_is_off_by_default() {
+    assert!(
+        !CleanupOptions::default().schedule_reboot_delete,
+        "a default cleanup run must never queue a delete for the next reboot"
+    );
+}
+
+#[test]
+fn locked_leftovers_are_reported_but_not_scheduled_without_opt_in() {
+    let (temp, paths, app, fs, registry, shortcuts, _install) = fixture();
+    let scanner = JunkScanner::new(fs, registry.clone(), shortcuts, paths.clone());
+    let report = scanner.scan(std::slice::from_ref(&app), &[]);
+    let (engine, deleter) = locked_engine(&temp, paths, registry, 32, false);
+
+    let cleaned = engine.run(&report.candidates, std::slice::from_ref(&app), &[]);
+
+    assert!(!cleaned.requires_reboot());
+    assert_eq!(cleaned.scheduled_for_reboot(), 0);
+    assert!(
+        !cleaned.locked_paths.is_empty(),
+        "permanent cleanup must still name what a lock kept alive"
+    );
+    assert!(cleaned
+        .results
+        .iter()
+        .all(|result| result.status != CleanupStatus::ScheduledForReboot));
+    assert!(deleter.scheduled.lock().unwrap().is_empty());
+}
+
+#[test]
+fn opting_in_schedules_locked_leftovers_depth_first() {
+    let (temp, paths, app, fs, registry, shortcuts, _install) = fixture();
+    let scanner = JunkScanner::new(fs, registry.clone(), shortcuts, paths.clone());
+    let report = scanner.scan(std::slice::from_ref(&app), &[]);
+    let (engine, deleter) = locked_engine(&temp, paths, registry, 32, true);
+
+    let cleaned = engine.run(&report.candidates, std::slice::from_ref(&app), &[]);
+
+    let scheduled = cleaned
+        .results
+        .iter()
+        .filter(|result| result.status == CleanupStatus::ScheduledForReboot)
+        .count();
+    assert!(
+        scheduled > 0,
+        "locked leftovers should be queued: {cleaned:?}"
+    );
+    assert_eq!(cleaned.scheduled_for_reboot(), scheduled);
+    assert!(cleaned.requires_reboot());
+
+    let queued = deleter.scheduled.lock().unwrap();
+    let position = |needle: &str| queued.iter().position(|path| path.ends_with(needle));
+    let file = position("editor.exe").expect("the locked file is queued");
+    let directory = position("Acme Editor").expect("its folder is queued");
+    assert!(
+        file < directory,
+        "MoveFileExW only removes an empty directory, so the child must be queued first: {queued:?}"
+    );
+}
+
+#[test]
+fn a_non_lock_failure_never_triggers_the_reboot_fallback() {
+    let (temp, paths, app, fs, registry, shortcuts, _install) = fixture();
+    let scanner = JunkScanner::new(fs, registry.clone(), shortcuts, paths.clone());
+    let report = scanner.scan(std::slice::from_ref(&app), &[]);
+    // 2 = ERROR_FILE_NOT_FOUND: an ordinary failure, not a held file.
+    let (engine, deleter) = locked_engine(&temp, paths, registry, 2, true);
+
+    let cleaned = engine.run(&report.candidates, std::slice::from_ref(&app), &[]);
+
+    assert!(!cleaned.requires_reboot());
+    assert!(cleaned.locked_paths.is_empty());
+    assert!(deleter.scheduled.lock().unwrap().is_empty());
+}
+
+#[test]
+fn a_safety_blocked_candidate_is_never_scheduled_for_reboot() {
+    let temp = tempfile::TempDir::new().unwrap();
+    let paths = SystemPaths::for_test(&canonical_root(temp.path()));
+    let program_files = paths.program_files.clone().unwrap();
+    let app = AppEntry::new("app:acme", "Acme Editor", AppSource::Registry);
+    let candidate = JunkCandidate {
+        id: "junk:program-files".into(),
+        app_ids: vec![app.id.clone()],
+        kind: JunkKind::InstallDirectory,
+        path: Some(program_files.clone()),
+        registry_key: None,
+        target: None,
+        display: program_files.display().to_string(),
+        size_bytes: None,
+        confidence: ConfidenceLevel::Good,
+        reasons: vec!["test fixture".into()],
+        selected_by_default: true,
+        manual_only: false,
+        reparse_point: false,
+    };
+    let (engine, deleter) =
+        locked_engine(&temp, paths, Arc::new(MockRegistry::default()), 32, true);
+
+    let cleaned = engine.run(&[candidate], std::slice::from_ref(&app), &[]);
+
+    assert!(!cleaned.requires_reboot());
+    assert!(
+        cleaned
+            .results
+            .iter()
+            .any(|result| result.status == CleanupStatus::Skipped
+                && result.message.contains("safety blocked")),
+        "SafetyEngine must win over the reboot opt-in: {cleaned:?}"
+    );
+    assert!(deleter.scheduled.lock().unwrap().is_empty());
+}
+
+#[test]
+fn an_unelevated_process_reports_the_missing_administrator_rights() {
+    let (temp, paths, app, fs, registry, shortcuts, _install) = fixture();
+    let scanner = JunkScanner::new(fs, registry.clone(), shortcuts, paths.clone());
+    let report = scanner.scan(std::slice::from_ref(&app), &[]);
+    let deleter = Arc::new(TestRebootDeleter {
+        scheduled: Mutex::new(Vec::new()),
+        blocked: true,
+    });
+    let engine = CleanupEngine::new(
+        Arc::new(RealFileSystem),
+        registry,
+        Arc::new(TestRegistryWriter::default()),
+        Arc::new(LockedRemover { code: 32 }),
+        Arc::new(MemoryWriter::default()),
+        paths,
+        CleanupOptions {
+            backup_root: Some(temp.path().join("backup")),
+            schedule_reboot_delete: true,
+            ..CleanupOptions::default()
+        },
+    )
+    .with_reboot_deleter(deleter.clone());
+
+    let cleaned = engine.run(&report.candidates, std::slice::from_ref(&app), &[]);
+
+    assert!(!cleaned.requires_reboot());
+    assert!(
+        cleaned
+            .results
+            .iter()
+            .any(|result| result.status == CleanupStatus::Failed
+                && result.message.contains("administrator rights")),
+        "the typed elevation error must reach the user: {cleaned:?}"
+    );
+    assert!(deleter.scheduled.lock().unwrap().is_empty());
 }

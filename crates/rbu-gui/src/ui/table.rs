@@ -9,8 +9,7 @@ use rbu_core::{AppEntry, AppSource, CertificateStatus, QuietSupport};
 
 use crate::state::sort::{source_label, SortKey};
 use crate::state::view_model::{
-    architecture_label, format_date, format_size, installer_label, quiet_label, registry_path,
-    AppListModel,
+    architecture_label, installer_label, quiet_label, registry_path, AppListModel,
 };
 use crate::theme;
 use crate::ui::{
@@ -42,7 +41,17 @@ pub enum RowAction {
     },
     HideApps(Vec<String>),
     UnhideApps(Vec<String>),
+    /// Toggle the protected flag, which keeps the app out of bulk uninstalls.
+    ToggleProtect(String),
+    /// Save the Inspector's custom silent flags for one app.
+    ApplyQuietOverride {
+        app_id: String,
+        text: String,
+    },
+    ClearQuietOverride(String),
     RemoveDeadRegistry(String),
+    /// Open the export dialog for the current selection.
+    ExportSelected,
 }
 
 /// One-shot request to bring a row into view.
@@ -228,6 +237,8 @@ pub fn show(
                         model,
                         app,
                         app_id,
+                        size_text: model.size_text(index),
+                        date_text: model.date_text(index),
                         columns,
                         table_rect,
                         tokens,
@@ -311,6 +322,58 @@ mod tests {
         }
     }
 
+    /// A protected row names the state with the compact accent pill, painted
+    /// inside the row and never as a text suffix.
+    #[test]
+    fn protected_rows_paint_the_accent_pill_in_both_themes() {
+        use crate::state::settings::ThemeSetting;
+        use crate::test_support::{paint, texts, THEMES};
+        use crate::worker::icons::{IconCache, IconRequest};
+        use std::sync::mpsc;
+
+        for theme_setting in THEMES {
+            let mut model = AppListModel::default();
+            model.set_apps(vec![
+                AppEntry::new("alpha", "Alpha", AppSource::Registry),
+                AppEntry::new("beta", "Beta", AppSource::Msi),
+            ]);
+            model.toggle_protected("alpha");
+            let tokens = theme::tokens_for(theme_setting == ThemeSetting::Dark);
+
+            let mut icons = IconCache::default();
+            let (requests, _service) = mpsc::channel::<IconRequest>();
+            let mut actions = Vec::new();
+            let shapes = paint(960.0, 600.0, theme_setting, |ui| {
+                egui::Frame::new()
+                    .inner_margin(egui::Margin::symmetric(12, 10))
+                    .show(ui, |ui| {
+                        show(ui, &model, &mut icons, &requests, None, false, &mut actions);
+                    });
+            });
+
+            assert!(
+                texts(&shapes).iter().any(|(text, _)| text == "Protected"),
+                "{theme_setting:?}: the protected row pill is missing"
+            );
+            let pill = shapes.iter().find_map(|clipped| match &clipped.shape {
+                egui::Shape::Rect(rect)
+                    if rect.fill == tokens.accent_soft
+                        && rect.corner_radius.nw == 4
+                        && (rect.rect.height() - 17.0).abs() < 0.5 =>
+                {
+                    Some(rect.rect)
+                }
+                _ => None,
+            });
+            let pill = pill.unwrap_or_else(|| panic!("{theme_setting:?}: accent pill missing"));
+            assert!(
+                pill.width() >= 58.0,
+                "{theme_setting:?}: the pill is too narrow for its label"
+            );
+            assert!(actions.is_empty(), "a static render requests no action");
+        }
+    }
+
     #[test]
     fn visible_columns_is_strictly_nested() {
         let mut previous = visible_columns(400.0);
@@ -377,12 +440,11 @@ mod tests {
                 theme::apply(&ctx, theme_setting, &mut applied_theme, &mut applied_dark);
 
                 let mut model = AppListModel::default();
-                model.apps = vec![
+                model.sort = sort.clone();
+                model.set_apps(vec![
                     AppEntry::new("a", "Alpha", AppSource::Registry),
                     AppEntry::new("b", "Beta", AppSource::Msi),
-                ];
-                model.sort = sort.clone();
-                model.recompute();
+                ]);
                 let mut icons = IconCache::default();
                 let (requests, _service) = mpsc::channel::<IconRequest>();
                 let mut actions = Vec::new();
@@ -450,6 +512,7 @@ mod tests {
     #[test]
     fn polish_spacing_holds_in_painted_table() {
         use crate::state::settings::ThemeSetting;
+        use crate::state::view_model::format_size;
         use crate::worker::icons::{IconCache, IconRequest};
         use std::sync::mpsc;
 
@@ -464,7 +527,6 @@ mod tests {
             &mut applied_dark,
         );
 
-        let mut model = AppListModel::default();
         let mut app = AppEntry::new("a", "Alpha", AppSource::Registry);
         app.estimated_size_bytes = Some(132_276_000);
         app.install_date = Some(
@@ -472,8 +534,8 @@ mod tests {
         );
         app.certificate_status = CertificateStatus::Unsigned;
         app.quiet_support = QuietSupport::Uncertain;
-        model.apps = vec![app];
-        model.recompute();
+        let mut model = AppListModel::default();
+        model.set_apps(vec![app]);
         let mut icons = IconCache::default();
         let (requests, _service) = mpsc::channel::<IconRequest>();
         let mut actions = Vec::new();

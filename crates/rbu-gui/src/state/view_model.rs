@@ -1,6 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
+use rbu_core::util::InstallOwnerIndex;
 use rbu_core::{
     AppEntry, AppSource, Architecture, CertificateStatus, InstallerType, QuietSupport,
     RegistryHive, RegistryView,
@@ -12,15 +13,10 @@ use crate::state::sort::{sort_indices, source_label, SortKey, SortSpec};
 use crate::state::table_nav::{range_bounds, step_row};
 
 /// Which rule a `Shift+Click` used, so the caller can report or log it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum RangeSelection {
-    /// The anchor was missing or filtered out; a single row was toggled instead.
-    Single,
-    /// A contiguous visible slice was selected.
-    Range,
-    /// The clicked row is not visible, so nothing changed.
-    Ignored,
-}
+///
+/// Defined beside the range math in [`crate::state::table_nav`] so the Startup
+/// table reports the same three outcomes.
+pub use crate::state::table_nav::RangeSelection;
 
 #[derive(Default)]
 pub struct AppListModel {
@@ -39,6 +35,10 @@ pub struct AppListModel {
     pub dead_registry: BTreeSet<String>,
     /// Apps the user hid from the Applications list.
     pub hidden: BTreeSet<String>,
+    /// Apps the user protected: never selected in bulk and never queued.
+    pub protected: BTreeSet<String>,
+    /// Extra silent flags per app id, mirrored from the persisted settings.
+    pub quiet_overrides: BTreeMap<String, String>,
     /// Apps whose Authenticode check is running on the worker.
     pub verifying: BTreeSet<String>,
     /// Uninstaller executables that resolved at scan time, so row actions can be
@@ -53,6 +53,14 @@ pub struct AppListModel {
     /// Visible apps that report a size, so the footprint panel needs no scan.
     sized_visible: usize,
     haystacks: Vec<String>,
+    /// Pre-formatted size and date per app. Both are pure functions of the
+    /// scan data, and the table repaints far more often than a scan lands, so
+    /// the strings are built once with the haystacks instead of per row/frame.
+    size_texts: Vec<String>,
+    date_texts: Vec<String>,
+    /// Install locations of the last scan, for linking startup entries to the app
+    /// that owns their executable.
+    install_owners: InstallOwnerIndex,
 }
 
 impl AppListModel {
@@ -60,6 +68,13 @@ impl AppListModel {
         self.apps = apps;
         self.apply_persisted_notes();
         self.rebuild_haystacks();
+        self.install_owners = InstallOwnerIndex::build(self.apps.iter().map(|app| {
+            (
+                app.id.clone(),
+                app.display_name.clone(),
+                app.install_location.clone(),
+            )
+        }));
         let existing: BTreeSet<&str> = self.apps.iter().map(|app| app.id.as_str()).collect();
         self.selected.retain(|id| existing.contains(id.as_str()));
         self.dead_registry
@@ -94,6 +109,64 @@ impl AppListModel {
         self.hidden.contains(id)
     }
 
+    pub fn set_protected(&mut self, protected: BTreeSet<String>) {
+        self.protected = protected;
+        self.selected.retain(|id| !self.protected.contains(id));
+        self.recompute();
+    }
+
+    pub fn is_protected(&self, id: &str) -> bool {
+        self.protected.contains(id)
+    }
+
+    /// Toggles protection and reports the new state. Protecting an app also
+    /// drops it from the uninstall selection, so a bulk action armed before the
+    /// toggle cannot reach it.
+    pub fn toggle_protected(&mut self, id: &str) -> bool {
+        let protected = if self.protected.contains(id) {
+            self.protected.remove(id);
+            false
+        } else {
+            self.protected.insert(id.to_owned());
+            self.selected.remove(id);
+            if self.anchor.as_deref() == Some(id) {
+                self.anchor = None;
+            }
+            true
+        };
+        self.recompute();
+        protected
+    }
+
+    pub fn set_quiet_overrides(&mut self, overrides: BTreeMap<String, String>) {
+        self.quiet_overrides = overrides
+            .into_iter()
+            .filter(|(_, value)| !value.trim().is_empty())
+            .collect();
+    }
+
+    /// The saved silent flags for `id`, or `None` when the app is unprotected
+    /// from an override or the entry is blank.
+    pub fn quiet_override_for(&self, id: &str) -> Option<&str> {
+        self.quiet_overrides
+            .get(id)
+            .map(String::as_str)
+            .filter(|value| !value.trim().is_empty())
+    }
+
+    pub fn set_quiet_override(&mut self, id: &str, text: String) {
+        let trimmed = text.trim().to_owned();
+        if trimmed.is_empty() {
+            self.quiet_overrides.remove(id);
+        } else {
+            self.quiet_overrides.insert(id.to_owned(), trimmed);
+        }
+    }
+
+    pub fn clear_quiet_override(&mut self, id: &str) {
+        self.quiet_overrides.remove(id);
+    }
+
     /// Selected apps that are currently visible.
     ///
     /// [`Self::recompute`] prunes `selected` to the visible set, so the answer is
@@ -101,6 +174,16 @@ impl AppListModel {
     /// index in the paint path.
     pub fn selected_visible(&self) -> usize {
         self.selected.len()
+    }
+
+    /// Pre-formatted size for `apps[index]`, or an em dash when unmeasured.
+    pub fn size_text(&self, index: usize) -> &str {
+        self.size_texts.get(index).map_or("—", String::as_str)
+    }
+
+    /// Pre-formatted install date for `apps[index]`, or an em dash when unset.
+    pub fn date_text(&self, index: usize) -> &str {
+        self.date_texts.get(index).map_or("—", String::as_str)
     }
 
     /// Hides installed apps and drops them from the selection so a bulk uninstall
@@ -160,6 +243,7 @@ impl AppListModel {
             .filter(|index| {
                 let app = &self.apps[*index];
                 self.hidden.contains(&app.id) == self.show_hidden
+                    && (!self.filters.protected_only || self.protected.contains(&app.id))
                     && self
                         .filters
                         .matches_with_dead(app, self.dead_registry.contains(&app.id))
@@ -202,6 +286,33 @@ impl AppListModel {
 
     pub fn focus(&mut self, id: &str) {
         self.focused = Some(id.to_owned());
+    }
+
+    /// Install locations of the last scan, for "Go to app" matching.
+    pub fn install_owners(&self) -> &InstallOwnerIndex {
+        &self.install_owners
+    }
+
+    /// Brings `id` back on screen for "Go to app".
+    ///
+    /// The search field, the filter chips and the hidden flag are the only three
+    /// reasons an installed app can be off the list, so all three are cleared
+    /// before the row is focused: the view then shows the app the startup entry
+    /// belongs to with its Inspector open.
+    ///
+    /// Returns `false` when the app is no longer installed, leaving the current
+    /// view untouched so the caller can report the dead end.
+    pub fn reveal(&mut self, id: &str) -> bool {
+        if self.app(id).is_none() {
+            return false;
+        }
+        self.filters = Filters::default();
+        self.search.clear();
+        self.show_hidden = false;
+        self.hidden.remove(id);
+        self.recompute();
+        self.focused = Some(id.to_owned());
+        self.row_index(id).is_some()
     }
 
     pub fn focused_app(&self) -> Option<&AppEntry> {
@@ -266,7 +377,9 @@ impl AppListModel {
         };
         for row in bounds {
             if let Some(app) = self.row_app(row) {
-                self.selected.insert(app.id.clone());
+                if !self.protected.contains(&app.id) {
+                    self.selected.insert(app.id.clone());
+                }
             }
         }
         self.focused = Some(id.to_owned());
@@ -279,9 +392,14 @@ impl AppListModel {
         self.selected.insert(id.to_owned());
     }
 
+    /// Selects every visible app except protected ones: protection exists to
+    /// keep a bulk selection from reaching them.
     pub fn select_all_filtered(&mut self) {
         for index in &self.filtered_indices {
-            self.selected.insert(self.apps[*index].id.clone());
+            let app = &self.apps[*index];
+            if !self.protected.contains(&app.id) {
+                self.selected.insert(app.id.clone());
+            }
         }
     }
 
@@ -343,6 +461,27 @@ impl AppListModel {
             .filter(|app| self.selected.contains(&app.id))
             .cloned()
             .collect()
+    }
+
+    /// Selected apps an uninstall queue may run, plus the display names of the
+    /// protected apps that were skipped.
+    ///
+    /// Protection is enforced here, where every uninstall path reads its queue
+    /// from, instead of at each call site.
+    pub fn uninstall_candidates(&self) -> (Vec<AppEntry>, Vec<String>) {
+        let mut apps = Vec::new();
+        let mut skipped = Vec::new();
+        for app in &self.apps {
+            if !self.selected.contains(&app.id) {
+                continue;
+            }
+            if self.protected.contains(&app.id) {
+                skipped.push(app.display_name.clone());
+            } else {
+                apps.push(app.clone());
+            }
+        }
+        (apps, skipped)
     }
 
     pub fn app(&self, id: &str) -> Option<&AppEntry> {
@@ -419,6 +558,16 @@ impl AppListModel {
                 }
                 haystack.to_lowercase()
             })
+            .collect();
+        self.size_texts = self
+            .apps
+            .iter()
+            .map(|app| format_size(app.estimated_size_bytes))
+            .collect();
+        self.date_texts = self
+            .apps
+            .iter()
+            .map(|app| format_date(app.install_date))
             .collect();
     }
 }
@@ -573,7 +722,7 @@ pub fn registry_path(app: &AppEntry) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeMap;
+    use std::collections::{BTreeMap, BTreeSet};
     use std::path::PathBuf;
 
     use super::{format_size, AppListModel, RangeSelection};
@@ -618,6 +767,71 @@ mod tests {
     fn hides_system_components_by_default() {
         let model = model();
         assert_eq!(model.visible_count(), 2);
+    }
+
+    #[test]
+    fn protected_apps_are_excluded_from_bulk_selection_and_queues() {
+        let mut model = model();
+        model.set_protected(BTreeSet::from(["Beta".to_owned()]));
+        model.select_all_filtered();
+        assert!(!model.selected.contains("Beta"));
+        assert_eq!(model.selected_count(), 1);
+
+        // An explicit row click still selects it; the queue is the guard.
+        model.toggle_selection("Beta");
+        let (apps, skipped) = model.uninstall_candidates();
+        assert_eq!(apps.len(), 1);
+        assert_eq!(apps[0].id, "Alpha");
+        assert_eq!(skipped, vec!["Beta".to_owned()]);
+    }
+
+    #[test]
+    fn protecting_an_app_drops_it_from_the_selection() {
+        let mut model = model();
+        model.toggle_selection("Beta");
+        assert!(model.toggle_protected("Beta"));
+        assert!(model.is_protected("Beta"));
+        assert!(!model.selected.contains("Beta"));
+        assert!(!model.toggle_protected("Beta"));
+        assert!(!model.is_protected("Beta"));
+    }
+
+    #[test]
+    fn range_selection_skips_protected_rows() {
+        let mut model = model();
+        model.toggle_protected("Alpha");
+        model.toggle_selection("Beta");
+        model.extend_selection_to("Alpha");
+        assert!(!model.selected.contains("Alpha"));
+        assert!(model.selected.contains("Beta"));
+    }
+
+    #[test]
+    fn protected_only_filter_shows_the_protected_rows() {
+        let mut model = model();
+        model.toggle_protected("Alpha");
+        model.filters.protected_only = true;
+        model.recompute();
+        assert_eq!(model.visible_count(), 1);
+        assert_eq!(model.row_app(0).unwrap().id, "Alpha");
+    }
+
+    #[test]
+    fn quiet_overrides_round_trip_and_ignore_blank_entries() {
+        let mut model = model();
+        model.set_quiet_override("Alpha", "  /S  ".into());
+        assert_eq!(model.quiet_override_for("Alpha"), Some("/S"));
+        model.set_quiet_override("Beta", "   ".into());
+        assert_eq!(model.quiet_override_for("Beta"), None);
+
+        model.set_quiet_overrides(BTreeMap::from([(
+            "Alpha".to_owned(),
+            "/VERYSILENT".to_owned(),
+        )]));
+        assert_eq!(model.quiet_override_for("Alpha"), Some("/VERYSILENT"));
+
+        model.clear_quiet_override("Alpha");
+        assert_eq!(model.quiet_override_for("Alpha"), None);
     }
 
     #[test]
@@ -693,6 +907,23 @@ mod tests {
         assert_eq!(format_size(None), "—");
         assert_eq!(format_size(Some(512)), "512 B");
         assert_eq!(format_size(Some(1536)), "1.5 KB");
+    }
+
+    #[test]
+    fn caches_formatted_size_and_date_per_app() {
+        let mut model = AppListModel::default();
+        let mut sized = app("Sized");
+        sized.estimated_size_bytes = Some(1536);
+        sized.install_date = Some(
+            time::Date::from_calendar_date(2026, time::Month::November, 13).expect("valid date"),
+        );
+        model.set_apps(vec![sized, app("Unsized")]);
+
+        assert_eq!(model.size_text(0), "1.5 KB");
+        assert_eq!(model.date_text(0), "2026-11-13");
+        assert_eq!(model.size_text(1), "—");
+        assert_eq!(model.date_text(1), "—");
+        assert_eq!(model.size_text(99), "—");
     }
 
     #[test]
@@ -999,5 +1230,70 @@ mod tests {
         let mut blank = app("Bravo");
         blank.publisher = Some("   ".to_owned());
         assert_eq!(super::web_search_query(&blank), "Bravo windows".to_owned());
+    }
+
+    fn id_of(model: &AppListModel, name: &str) -> String {
+        model
+            .apps
+            .iter()
+            .find(|app| app.display_name == name)
+            .expect("the fixture app")
+            .id
+            .clone()
+    }
+
+    #[test]
+    fn reveal_clears_whatever_hid_the_app_and_focuses_it() {
+        let mut model = model();
+        let alpha = id_of(&model, "Alpha");
+
+        // The search, the chips and the hidden flag each hide the app on their own.
+        model.set_search("beta".into());
+        assert!(model.row_index(&alpha).is_none());
+        assert!(model.reveal(&alpha));
+        assert!(model.search.is_empty());
+        assert_eq!(model.filters.active_count(), 0);
+        assert_eq!(model.focused.as_deref(), Some(alpha.as_str()));
+        assert!(model.row_index(&alpha).is_some());
+
+        // A hidden app is unhidden by the same jump.
+        model.hide_apps(std::slice::from_ref(&alpha));
+        assert!(model.row_index(&alpha).is_none());
+        assert!(model.reveal(&alpha));
+        assert!(model.row_index(&alpha).is_some());
+        assert!(!model.is_hidden(&alpha));
+        assert_eq!(model.focused.as_deref(), Some(alpha.as_str()));
+    }
+
+    #[test]
+    fn reveal_reports_an_app_the_last_scan_dropped() {
+        let mut model = model();
+        model.set_search("alpha".into());
+        let before = model.search.clone();
+        assert!(!model.reveal("gone:1"));
+        assert_eq!(model.search, before, "a dead end must not clear the view");
+        assert_eq!(model.focused, None);
+    }
+
+    #[test]
+    fn install_owners_link_a_startup_command_to_its_app() {
+        let mut model = AppListModel::default();
+        let mut game = app("Game");
+        game.install_location = Some(PathBuf::from(r"C:\Games\Game"));
+        let mut launcher = app("Launcher");
+        launcher.install_location = Some(PathBuf::from(r"C:\Games"));
+        model.set_apps(vec![launcher, game.clone()]);
+
+        // The nested root wins, and a quoted command with arguments still resolves.
+        let owner = model
+            .install_owners()
+            .owner_of_command(r#""C:\Games\Game\game.exe" --play"#);
+        assert_eq!(owner, Some((game.id.as_str(), "Game")));
+
+        // A sibling belongs to the launcher above it.
+        let sibling = model
+            .install_owners()
+            .owner_of_command(r"C:\Games\Other\other.exe");
+        assert_eq!(sibling.map(|(_, name)| name), Some("Launcher"));
     }
 }

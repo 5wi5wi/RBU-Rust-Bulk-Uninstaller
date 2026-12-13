@@ -1,12 +1,15 @@
 //! MSI product enumeration through the Windows Installer API.
 
+use std::collections::HashSet;
 use std::path::PathBuf;
 
 use rayon::prelude::*;
 
 use crate::registry::Win32Registry;
 use rbu_core::error::ProviderError;
-use rbu_core::ports::{MsiProduct, MsiProductSource, RegistryHive, RegistryKey, RegistryView};
+use rbu_core::ports::{
+    MsiProduct, MsiProductSource, RegistryHive, RegistryKey, RegistryReader, RegistryView,
+};
 use rbu_core::util::parse_install_date;
 use windows::core::{w, PCWSTR, PWSTR};
 use windows::Win32::Foundation::{ERROR_MORE_DATA, ERROR_NO_MORE_ITEMS, ERROR_SUCCESS};
@@ -73,9 +76,12 @@ impl MsiProductSource for Win32MsiProducts {
         }
 
         let registry = Win32Registry::new();
+        // One pass over the four Uninstall roots replaces up to four per-product
+        // key opens for every MSI product.
+        let system_components = SystemComponentProducts::capture(&registry);
         let products = raw_products
             .par_iter()
-            .map(|(code, sid, context)| read_product(code, sid, *context, &registry))
+            .map(|(code, sid, context)| read_product(code, sid, *context, &system_components))
             .collect();
 
         Ok(products)
@@ -86,7 +92,7 @@ fn read_product(
     product_code: &str,
     user_sid: &str,
     context: MSIINSTALLCONTEXT,
-    registry: &Win32Registry,
+    system_components: &SystemComponentProducts,
 ) -> MsiProduct {
     let code_wide = to_wide(product_code);
     let sid_wide = (!user_sid.is_empty()).then(|| to_wide(user_sid));
@@ -113,21 +119,58 @@ fn read_product(
         version,
         install_location,
         install_date,
-        is_system_component: name.is_none() || is_hidden_system_component(product_code, registry),
+        is_system_component: name.is_none() || system_components.contains(product_code),
     }
 }
 
-fn is_hidden_system_component(product_code: &str, registry: &Win32Registry) -> bool {
-    let path = format!("Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\{product_code}");
-    for hive in [RegistryHive::Hklm, RegistryHive::Hkcu] {
-        for view in [RegistryView::Native64, RegistryView::Native32] {
-            let key = RegistryKey::new(hive, view, path.clone());
-            if registry.query_dword(&key, "SystemComponent") == Some(1) {
-                return true;
+/// Product codes whose Uninstall key carries a non-zero `SystemComponent`.
+///
+/// Captured once per discovery pass; the previous implementation opened up to
+/// four registry keys for every MSI product.
+struct SystemComponentProducts {
+    codes: HashSet<String>,
+}
+
+impl SystemComponentProducts {
+    fn capture(registry: &Win32Registry) -> Self {
+        let mut codes = HashSet::new();
+        for hive in [RegistryHive::Hklm, RegistryHive::Hkcu] {
+            for view in [RegistryView::Native64, RegistryView::Native32] {
+                let root = RegistryKey::new(
+                    hive,
+                    view,
+                    r"Software\Microsoft\Windows\CurrentVersion\Uninstall",
+                );
+                let Ok(children) = registry.subkeys(&root) else {
+                    continue;
+                };
+                for child in children {
+                    let key = root.child(&child);
+                    if is_system_component_value(registry.query_dword(&key, "SystemComponent")) {
+                        codes.insert(normalize_product_code(&child));
+                    }
+                }
             }
         }
+        Self { codes }
     }
-    false
+
+    fn contains(&self, product_code: &str) -> bool {
+        self.codes.contains(&normalize_product_code(product_code))
+    }
+}
+
+/// Registry product keys and MSI codes are both braced GUIDs; normalize case
+/// and the optional braces so the two spellings compare equal.
+fn normalize_product_code(code: &str) -> String {
+    let trimmed = code.trim().trim_matches(['{', '}']);
+    format!("{{{}}}", trimmed.to_ascii_uppercase())
+}
+
+/// `SystemComponent` is a DWORD flag: any non-zero value hides the product,
+/// matching `providers/registry.rs`.
+fn is_system_component_value(value: Option<u32>) -> bool {
+    value.is_some_and(|value| value != 0)
 }
 
 fn product_info(
@@ -205,4 +248,29 @@ fn wide_until_nul(buffer: &[u16]) -> String {
 
 fn to_wide(value: &str) -> Vec<u16> {
     value.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn any_nonzero_system_component_dword_hides_the_product() {
+        assert!(is_system_component_value(Some(1)));
+        assert!(is_system_component_value(Some(2)));
+        assert!(!is_system_component_value(Some(0)));
+        assert!(!is_system_component_value(None));
+    }
+
+    #[test]
+    fn system_component_lookup_normalizes_braces_and_case() {
+        let mut codes = HashSet::new();
+        codes.insert(normalize_product_code(
+            "{aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee}",
+        ));
+        let products = SystemComponentProducts { codes };
+        assert!(products.contains("{AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE}"));
+        assert!(products.contains("aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"));
+        assert!(!products.contains("{00000000-0000-0000-0000-000000000000}"));
+    }
 }

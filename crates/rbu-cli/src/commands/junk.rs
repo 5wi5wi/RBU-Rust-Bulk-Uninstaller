@@ -6,7 +6,7 @@ use crate::exit::{CommandError, ExitStatus};
 use crate::output;
 
 pub fn run(args: ScanJunkArgs, context: &Context) -> Result<ExitStatus, CommandError> {
-    let discovered = context.discovery.discover();
+    let discovered = context.discovery().discover();
     for failure in &discovered.failures {
         eprintln!("warning: {}: {}", failure.provider, failure.message);
     }

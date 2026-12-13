@@ -1,12 +1,14 @@
 use std::collections::HashSet;
 
+use rbu_core::util::decode_xml_entities;
 use rbu_core::{
     StartupEntry, StartupError, StartupFailure, StartupListing, StartupScope, StartupSource,
 };
 use windows::core::{BSTR, GUID};
 use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER};
 use windows::Win32::System::TaskScheduler::{
-    IRegisteredTask, ITaskFolder, ITaskService, TASK_ENUM_HIDDEN,
+    IRegisteredTask, IRegisteredTaskCollection, ITaskFolder, ITaskFolderCollection, ITaskService,
+    TASK_ENUM_HIDDEN,
 };
 use windows::Win32::System::Variant::{VARIANT, VT_I4};
 
@@ -117,7 +119,7 @@ fn walk_folder(
     }
 
     match folder_tasks(folder) {
-        Ok(count) => {
+        Ok((tasks, count)) => {
             for index in 1..=count {
                 if *visited >= MAX_ITEMS {
                     failures.push(failure(format!(
@@ -126,7 +128,7 @@ fn walk_folder(
                     return;
                 }
                 *visited += 1;
-                if let Err(message) = read_task(folder, index, seen, entries) {
+                if let Err(message) = read_task(&tasks, index, seen, entries) {
                     failures.push(failure(message));
                 }
             }
@@ -139,13 +141,13 @@ fn walk_folder(
     }
 
     match folder_folders(folder) {
-        Ok(count) => {
+        Ok((folders, count)) => {
             for index in 1..=count {
                 if *visited >= MAX_ITEMS {
                     return;
                 }
                 *visited += 1;
-                let subfolder = match get_folder(folder, index) {
+                let subfolder = match get_folder(&folders, index) {
                     Ok(folder) => folder,
                     Err(error) => {
                         failures.push(failure(error.to_string()));
@@ -169,39 +171,38 @@ fn walk_folder(
     }
 }
 
-fn folder_tasks(folder: &ITaskFolder) -> Result<i32, Win32Error> {
+fn folder_tasks(folder: &ITaskFolder) -> Result<(IRegisteredTaskCollection, i32), Win32Error> {
     // SAFETY: folder is a live Task Scheduler COM object from this apartment.
     let collection = unsafe { folder.GetTasks(TASK_ENUM_HIDDEN.0) }?;
     // SAFETY: the collection belongs to the live folder.
-    unsafe { collection.Count() }.map_err(Into::into)
+    let count = unsafe { collection.Count() }?;
+    Ok((collection, count))
 }
 
-fn folder_folders(folder: &ITaskFolder) -> Result<i32, Win32Error> {
+fn folder_folders(folder: &ITaskFolder) -> Result<(ITaskFolderCollection, i32), Win32Error> {
     // SAFETY: folder is a live Task Scheduler COM object from this apartment.
     let collection = unsafe { folder.GetFolders(0) }?;
     // SAFETY: the collection belongs to the live folder.
-    unsafe { collection.Count() }.map_err(Into::into)
+    let count = unsafe { collection.Count() }?;
+    Ok((collection, count))
 }
 
-fn get_folder(folder: &ITaskFolder, index: i32) -> Result<ITaskFolder, Win32Error> {
-    // SAFETY: folder is a live Task Scheduler COM object from this apartment.
-    let collection = unsafe { folder.GetFolders(0) }?;
+fn get_folder(collection: &ITaskFolderCollection, index: i32) -> Result<ITaskFolder, Win32Error> {
     let variant = variant_i32(index);
-    // SAFETY: the collection is live and the index is within its Count.
+    // SAFETY: the collection was fetched by walk_folder and the index is within
+    // its Count, so this is a direct item lookup rather than a fresh RPC.
     unsafe { collection.get_Item(&variant) }.map_err(Into::into)
 }
 
 fn read_task(
-    folder: &ITaskFolder,
+    collection: &IRegisteredTaskCollection,
     index: i32,
     seen: &mut HashSet<String>,
     entries: &mut Vec<StartupEntry>,
 ) -> Result<(), String> {
-    // SAFETY: folder is a live Task Scheduler COM object from this apartment.
-    let collection =
-        unsafe { folder.GetTasks(TASK_ENUM_HIDDEN.0) }.map_err(|error| error.message())?;
     let variant = variant_i32(index);
-    // SAFETY: the collection is live and the index is within its Count.
+    // SAFETY: the collection was fetched by walk_folder and the index is within
+    // its Count, so this is a direct item lookup rather than a fresh RPC.
     let task: IRegisteredTask =
         unsafe { collection.get_Item(&variant) }.map_err(|error| error.message())?;
 
@@ -222,11 +223,72 @@ fn read_task(
         name,
         command,
         StartupSource::ScheduledTask,
-        StartupScope::Machine,
+        task_scope(&xml),
         enabled,
         path,
     ));
     Ok(())
+}
+
+/// Identities that make a scheduled task machine-wide regardless of who is
+/// signed in: the service accounts, the Administrators/Users/Guest groups,
+/// and Everyone.
+const MACHINE_PRINCIPALS: &[&str] = &[
+    "s-1-5-18",
+    "s-1-5-19",
+    "s-1-5-20",
+    "s-1-5-32-544",
+    "s-1-5-32-545",
+    "s-1-5-32-546",
+    "s-1-1-0",
+    "nt authority\\system",
+    "nt authority\\local service",
+    "nt authority\\network service",
+    "builtin\\administrators",
+    "builtin\\users",
+    "builtin\\guests",
+    "everyone",
+    "system",
+];
+
+/// Classify one scheduled task from its principal instead of assuming every
+/// task is machine-wide.
+///
+/// `pub(super)` because [`crate::startup::scheduled_task_scope`] exposes the
+/// same rule for callers that only have the definition file.
+pub(super) fn task_scope(xml: &str) -> StartupScope {
+    let current_user = std::env::var("USERNAME").ok();
+    task_scope_with(xml, current_user.as_deref())
+}
+
+fn task_scope_with(xml: &str, current_user: Option<&str>) -> StartupScope {
+    let Some(principal) = xml_tag(xml, "UserId").or_else(|| xml_tag(xml, "GroupId")) else {
+        return StartupScope::Machine;
+    };
+    let principal = principal.trim();
+    let lowered = principal.to_ascii_lowercase();
+    if principal.is_empty() || MACHINE_PRINCIPALS.contains(&lowered.as_str()) {
+        return StartupScope::Machine;
+    }
+    let Some(current_user) = current_user.map(str::trim).filter(|user| !user.is_empty()) else {
+        return StartupScope::Machine;
+    };
+    if account_name(principal).eq_ignore_ascii_case(account_name(current_user)) {
+        StartupScope::User
+    } else {
+        // Another user's task needs administrator rights just like a
+        // machine-wide one.
+        StartupScope::Machine
+    }
+}
+
+/// The account part of `DOMAIN\user`; identities without a domain pass through.
+fn account_name(identity: &str) -> &str {
+    identity
+        .rsplit(['\\', '/'])
+        .next()
+        .unwrap_or(identity)
+        .trim()
 }
 
 fn variant_i32(value: i32) -> VARIANT {
@@ -322,45 +384,6 @@ fn xml_tag(xml: &str, tag: &str) -> Option<String> {
     Some(decode_xml_entities(value.trim()))
 }
 
-fn decode_xml_entities(value: &str) -> String {
-    let mut out = String::with_capacity(value.len());
-    let mut rest = value;
-    while let Some(index) = rest.find('&') {
-        out.push_str(&rest[..index]);
-        rest = &rest[index..];
-        let Some(end) = rest.find(';') else {
-            out.push_str(rest);
-            return out;
-        };
-        let entity = &rest[1..end];
-        match entity {
-            "amp" => out.push('&'),
-            "lt" => out.push('<'),
-            "gt" => out.push('>'),
-            "quot" => out.push('"'),
-            "apos" => out.push('\''),
-            _ if entity.starts_with("#x") || entity.starts_with("#X") => {
-                if let Ok(code) = u32::from_str_radix(&entity[2..], 16) {
-                    if let Some(ch) = char::from_u32(code) {
-                        out.push(ch);
-                    }
-                }
-            }
-            _ if entity.starts_with('#') => {
-                if let Ok(code) = entity[1..].parse::<u32>() {
-                    if let Some(ch) = char::from_u32(code) {
-                        out.push(ch);
-                    }
-                }
-            }
-            _ => out.push_str(&rest[..=end]),
-        }
-        rest = &rest[end + 1..];
-    }
-    out.push_str(rest);
-    out
-}
-
 fn split_task_path(path: &str) -> Option<(String, String)> {
     let trimmed = path.trim_end_matches('\\');
     let (parent, name) = trimmed.rsplit_once('\\')?;
@@ -429,5 +452,37 @@ mod tests {
     #[test]
     fn decodes_numeric_entities() {
         assert_eq!(decode_xml_entities("a&#x41;b&#66;c"), "aAbBc");
+    }
+
+    #[test]
+    fn classifies_task_scope_from_the_principal() {
+        let task = |tag: &str, value: &str| {
+            format!("<Task><Principals><Principal><{tag}>{value}</{tag}></Principal></Principals></Task>")
+        };
+
+        assert_eq!(
+            task_scope_with(&task("UserId", "DESKTOP\\alice"), Some("alice")),
+            StartupScope::User
+        );
+        assert_eq!(
+            task_scope_with(&task("UserId", "alice"), Some("alice")),
+            StartupScope::User
+        );
+        assert_eq!(
+            task_scope_with(&task("UserId", "S-1-5-18"), Some("alice")),
+            StartupScope::Machine
+        );
+        assert_eq!(
+            task_scope_with(&task("GroupId", "S-1-5-32-545"), Some("alice")),
+            StartupScope::Machine
+        );
+        assert_eq!(
+            task_scope_with(&task("UserId", "DESKTOP\\bob"), Some("alice")),
+            StartupScope::Machine
+        );
+        assert_eq!(
+            task_scope_with("<Task/>", Some("alice")),
+            StartupScope::Machine
+        );
     }
 }

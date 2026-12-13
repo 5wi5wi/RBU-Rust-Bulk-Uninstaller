@@ -7,10 +7,11 @@ impl RbuApp {
         self.wizard.open
             || self.wizard.consent.is_some()
             || self.note_editor.is_some()
-            || self.startup.delete_target.is_some()
+            || !self.startup.delete_targets.is_empty()
             || self.dead_registry.open
             || self.update_ui.open
             || self.history_ui.open
+            || self.tools.modal_open()
     }
 
     /// Whether the table may act on keys this frame.
@@ -62,6 +63,13 @@ impl RbuApp {
                 }
                 if ctx.input_mut(|input| input.consume_key(Modifiers::NONE, Key::ArrowUp)) {
                     let _ = self.startup.step_focus(-1);
+                }
+                // `Ctrl+A` selects what the chips and search left on screen, the
+                // same rule the Applications table uses. Enable/disable and delete
+                // stay click-only: a stray key must never change what starts with
+                // Windows.
+                if ctx.input_mut(|input| input.consume_key(Modifiers::CTRL, Key::A)) {
+                    self.startup.select_all_visible();
                 }
             }
             Tab::Applications | Tab::Hidden => {

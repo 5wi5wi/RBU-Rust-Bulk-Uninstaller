@@ -8,7 +8,7 @@ use rbu_core::runner::{LockingProcess, ProcessControl, RunnerError};
 use windows::core::{PCWSTR, PWSTR};
 use windows::Win32::Foundation::{
     CloseHandle, ERROR_INVALID_PARAMETER, ERROR_MORE_DATA, ERROR_SUCCESS, HANDLE, WAIT_EVENT,
-    WAIT_OBJECT_0, WAIT_TIMEOUT,
+    WAIT_OBJECT_0, WAIT_TIMEOUT, WIN32_ERROR,
 };
 use windows::Win32::System::RestartManager::{
     RmEndSession, RmGetList, RmRegisterResources, RmStartSession, CCH_RM_SESSION_KEY,
@@ -22,6 +22,9 @@ use crate::error::Win32Error;
 
 const MAX_FILES: usize = 64;
 const MAX_DEPTH: usize = 2;
+/// How many sizing/fill cycles `RmGetList` gets when the process list grows
+/// between the two calls.
+const RM_GET_LIST_ATTEMPTS: usize = 3;
 /// How long a terminated process gets to release its file handles before the
 /// caller proceeds anyway.
 const TERMINATE_WAIT_MS: u32 = 4_000;
@@ -66,51 +69,33 @@ impl ProcessControl for Win32ProcessControl {
             )));
         }
 
-        let mut needed = 0u32;
-        let mut count = 0u32;
-        let mut reboot_reasons = 0u32;
-        // SAFETY: session is live; the API writes only the out-params and sets needed/count.
-        let status = unsafe {
-            RmGetList(
-                session.0,
-                &mut needed,
-                &mut count,
-                None,
-                &mut reboot_reasons,
-            )
-        };
-        if status != ERROR_SUCCESS && status != ERROR_MORE_DATA {
-            return Err(RunnerError::locks(format!(
-                "RmGetList failed: {}",
-                Win32Error::windows(status.0 as i32)
-            )));
-        }
-        if needed == 0 {
-            return Ok(Vec::new());
-        }
-
-        let mut infos = vec![RM_PROCESS_INFO::default(); needed as usize];
-        count = needed;
-        // SAFETY: infos has `needed` initialized entries and count equals its length.
-        let status = unsafe {
-            RmGetList(
-                session.0,
-                &mut needed,
-                &mut count,
-                Some(infos.as_mut_ptr()),
-                &mut reboot_reasons,
-            )
-        };
-        if status != ERROR_SUCCESS {
-            return Err(RunnerError::locks(format!(
-                "RmGetList failed: {}",
-                Win32Error::windows(status.0 as i32)
-            )));
-        }
+        let (infos, _reboot_reasons) = fill_rm_infos(
+            |count_out, buffer_size, buffer, reboot_reasons| match buffer {
+                Some(buffer) => {
+                    *buffer_size = buffer.len() as u32;
+                    // SAFETY: `buffer` has `buffer_size` initialized entries and
+                    // outlives the call; every out-pointer is valid for the call.
+                    unsafe {
+                        RmGetList(
+                            session.0,
+                            count_out,
+                            buffer_size,
+                            Some(buffer.as_mut_ptr()),
+                            reboot_reasons,
+                        )
+                    }
+                }
+                None => {
+                    *buffer_size = 0;
+                    // SAFETY: a null array asks the API for the required size only.
+                    unsafe { RmGetList(session.0, count_out, buffer_size, None, reboot_reasons) }
+                }
+            },
+        )?;
 
         let mut seen = HashSet::new();
         let mut processes = Vec::new();
-        for info in infos.into_iter().take(count as usize) {
+        for info in infos {
             let pid = info.Process.dwProcessId;
             if !seen.insert(pid) {
                 continue;
@@ -130,6 +115,56 @@ impl ProcessControl for Win32ProcessControl {
         };
         terminate_handle(pid, &handle)
     }
+}
+
+/// Run `RmGetList` until the process list fits the buffer.
+///
+/// Another process can open a handle between the sizing call and the fill call,
+/// so the fill can return `ERROR_MORE_DATA` again with a larger `needed`. Three
+/// attempts bound the work; a list that keeps growing is reported, not looped on.
+fn fill_rm_infos<F>(mut call: F) -> Result<(Vec<RM_PROCESS_INFO>, u32), RunnerError>
+where
+    F: FnMut(&mut u32, &mut u32, Option<&mut [RM_PROCESS_INFO]>, &mut u32) -> WIN32_ERROR,
+{
+    let mut needed = 0u32;
+    let mut reboot_reasons = 0u32;
+    for _ in 0..RM_GET_LIST_ATTEMPTS {
+        let mut count = 0u32;
+        let status = call(&mut needed, &mut count, None, &mut reboot_reasons);
+        if status != ERROR_SUCCESS && status != ERROR_MORE_DATA {
+            return Err(rm_get_list_error(status));
+        }
+        if needed == 0 {
+            return Ok((Vec::new(), reboot_reasons));
+        }
+
+        let mut infos = vec![RM_PROCESS_INFO::default(); needed as usize];
+        let mut count = needed;
+        let status = call(
+            &mut needed,
+            &mut count,
+            Some(infos.as_mut_slice()),
+            &mut reboot_reasons,
+        );
+        if status == ERROR_SUCCESS {
+            // `needed` carries the returned count after a successful fill;
+            // `count` only ever held the supplied capacity.
+            infos.truncate((needed as usize).min(infos.len()));
+            return Ok((infos, reboot_reasons));
+        }
+        if status != ERROR_MORE_DATA {
+            return Err(rm_get_list_error(status));
+        }
+        // `needed` now describes the grown list; size again and retry.
+    }
+    Err(rm_get_list_error(ERROR_MORE_DATA))
+}
+
+fn rm_get_list_error(status: WIN32_ERROR) -> RunnerError {
+    RunnerError::locks(format!(
+        "RmGetList failed: {}",
+        Win32Error::windows(status.0 as i32)
+    ))
 }
 
 /// Terminate an already-opened process, tolerating one that exited first.
@@ -423,5 +458,68 @@ mod tests {
             !status.success(),
             "a terminated child must not exit cleanly"
         );
+    }
+
+    #[test]
+    fn rm_get_list_retries_when_the_process_list_grows() {
+        let mut sizings = 0;
+        let mut fills = 0;
+        let (infos, _) = fill_rm_infos(|count_out, _buffer_size, buffer, _reboot| match buffer {
+            None => {
+                sizings += 1;
+                // The list grows once, between the first sizing and fill.
+                *count_out = if sizings == 1 { 1 } else { 2 };
+                ERROR_MORE_DATA
+            }
+            Some(buffer) => {
+                fills += 1;
+                *count_out = 2;
+                if buffer.len() == 1 {
+                    // A handle opened between sizing and filling.
+                    ERROR_MORE_DATA
+                } else {
+                    ERROR_SUCCESS
+                }
+            }
+        })
+        .expect("the retry must converge");
+
+        assert_eq!(fills, 2, "the undersized fill must be retried");
+        assert_eq!(infos.len(), 2);
+    }
+
+    #[test]
+    fn rm_get_list_reports_a_list_that_never_fits() {
+        let error = fill_rm_infos(|count_out, _buffer_size, _buffer, _reboot| {
+            *count_out = 3;
+            ERROR_MORE_DATA
+        })
+        .expect_err("a list that keeps growing must be reported");
+        assert!(error.to_string().contains("RmGetList"), "{error}");
+    }
+
+    #[test]
+    fn rm_get_list_returns_empty_without_locking_processes() {
+        let (infos, _) = fill_rm_infos(|count_out, _buffer_size, _buffer, _reboot| {
+            *count_out = 0;
+            ERROR_SUCCESS
+        })
+        .expect("no locking processes");
+        assert!(infos.is_empty());
+    }
+
+    #[test]
+    fn rm_get_list_truncates_to_the_reported_count() {
+        let (infos, _) = fill_rm_infos(|count_out, _buffer_size, buffer, _reboot| {
+            if buffer.is_none() {
+                *count_out = 4;
+                ERROR_MORE_DATA
+            } else {
+                *count_out = 2;
+                ERROR_SUCCESS
+            }
+        })
+        .expect("filled");
+        assert_eq!(infos.len(), 2);
     }
 }

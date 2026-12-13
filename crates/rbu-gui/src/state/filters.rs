@@ -12,6 +12,8 @@ pub struct Filters {
     pub invalid_only: bool,
     /// Diagnostic filter: when true, show only unsigned apps.
     pub unsigned_only: bool,
+    /// Diagnostic filter: when true, show only apps the user protected.
+    pub protected_only: bool,
 }
 
 impl Default for Filters {
@@ -22,6 +24,7 @@ impl Default for Filters {
             show_orphaned: true,
             invalid_only: false,
             unsigned_only: false,
+            protected_only: false,
         }
     }
 }
@@ -34,6 +37,7 @@ impl Filters {
             + usize::from(!self.show_orphaned)
             + usize::from(self.invalid_only)
             + usize::from(self.unsigned_only)
+            + usize::from(self.protected_only)
     }
 
     pub fn matches(&self, app: &AppEntry) -> bool {

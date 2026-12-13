@@ -271,12 +271,13 @@ mod tests {
 
     #[test]
     fn on_disk_cache_roundtrips_and_invalidates_on_size_change() {
-        let temp = std::env::temp_dir().join("rbu-sig-cache-test");
-        let _ = std::fs::remove_dir_all(&temp);
-        std::fs::create_dir_all(&temp).unwrap();
-        let target = temp.join("dummy.exe");
+        // A per-test TempDir keeps parallel/repeated runs from sharing a cache
+        // file. The verifier's Drop flush runs before TempDir cleanup because
+        // it is declared later in this scope.
+        let temp = tempfile::tempdir().expect("temp dir");
+        let target = temp.path().join("dummy.exe");
         std::fs::write(&target, b"hello").unwrap();
-        let cache_file = temp.join("sig-cache.v1");
+        let cache_file = temp.path().join("sig-cache.v1");
 
         let meta = std::fs::metadata(&target).unwrap();
         let mtime = meta
@@ -295,13 +296,15 @@ mod tests {
             },
         );
         save_cache(&cache_file, &seed);
+        assert!(cache_file.is_file(), "seed cache must be written");
 
         let verifier = Win32SignatureVerifier::with_cache_path(Some(cache_file.clone()));
         assert_eq!(verifier.verify(&target), CertificateStatus::Valid);
 
-        // Changing file size invalidates cached Valid status -> re-verifies dummy bytes as Unsigned/Invalid.
+        // A different file length is a deterministic invalidation input: it
+        // cannot collide with a timestamps-only comparison, so the dummy bytes
+        // are re-verified as Unsigned/Invalid.
         std::fs::write(&target, b"hello world!").unwrap();
         assert_ne!(verifier.verify(&target), CertificateStatus::Valid);
-        let _ = std::fs::remove_dir_all(&temp);
     }
 }

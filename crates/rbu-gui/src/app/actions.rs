@@ -94,6 +94,13 @@ impl RbuApp {
                 }
                 RowAction::HideApps(ids) => self.apply_hide(ids),
                 RowAction::UnhideApps(ids) => self.apply_unhide(ids),
+                RowAction::ToggleProtect(id) => self.apply_protect(&id),
+                RowAction::ApplyQuietOverride { app_id, text } => {
+                    self.apply_quiet_override(&app_id, &text)
+                }
+                RowAction::ClearQuietOverride(id) => {
+                    self.clear_quiet_override(&id);
+                }
                 RowAction::RemoveDeadRegistry(id) => {
                     let ids: Vec<String> = if self.model.selected.contains(&id) {
                         self.model
@@ -107,8 +114,22 @@ impl RbuApp {
                     };
                     self.open_dead_registry_for(ids);
                 }
+                RowAction::ExportSelected => self.open_export(),
             }
         }
+    }
+
+    /// Opens the export dialog for the current selection.
+    ///
+    /// A no-op with an empty selection: every entry point that can call this
+    /// disables itself, so reaching here means the selection just went away.
+    pub(super) fn open_export(&mut self) {
+        let ids: Vec<String> = self.model.selected.iter().cloned().collect();
+        if ids.is_empty() {
+            self.set_status("Select one or more apps to export");
+            return;
+        }
+        self.export.begin(ids);
     }
 
     pub(super) fn apply_hide(&mut self, ids: Vec<String>) {
@@ -139,6 +160,39 @@ impl RbuApp {
         });
     }
 
+    fn apply_protect(&mut self, id: &str) {
+        let protected = self.model.toggle_protected(id);
+        self.settings_dirty = true;
+        self.set_status(if protected {
+            "App protected from bulk uninstall"
+        } else {
+            "Protection removed"
+        });
+    }
+
+    /// Validates with the same core routine the queue uses, so the preview and
+    /// the executed command cannot disagree.
+    fn apply_quiet_override(&mut self, app_id: &str, text: &str) {
+        match rbu_core::quiet_override_tokens(text) {
+            Ok(tokens) if tokens.is_empty() => self.clear_quiet_override(app_id),
+            Ok(_) => {
+                self.model.set_quiet_override(app_id, text.to_owned());
+                self.settings_dirty = true;
+                self.set_status("Custom quiet flags saved");
+            }
+            Err(error) => self.set_error(error),
+        }
+    }
+
+    fn clear_quiet_override(&mut self, app_id: &str) {
+        self.model.clear_quiet_override(app_id);
+        if self.quiet_edit.app_id == app_id {
+            self.quiet_edit.text.clear();
+        }
+        self.settings_dirty = true;
+        self.set_status("Custom quiet flags cleared");
+    }
+
     /// The Hidden tab and the Applications tab share one model; the view flag flips
     /// which side of `hidden` the table, selection, and treemap see.
     pub(super) fn sync_hidden_view(&mut self) {
@@ -163,17 +217,28 @@ impl RbuApp {
         if self.scanning || self.wizard.open {
             return;
         }
-        let apps = if let Some(app_id) = app_id {
-            if self.model.selected.contains(app_id) {
-                self.model.selected_apps()
-            } else {
+        if let Some(app_id) = app_id {
+            if !self.model.selected.contains(app_id) {
                 self.model.select_only(app_id);
-                self.model.selected_apps()
             }
-        } else {
-            self.model.selected_apps()
-        };
+        }
+        // Protection is enforced at the one place a queue is created, so no
+        // caller (menu, Delete key, inspector, header) can bypass it.
+        let (apps, skipped) = self.model.uninstall_candidates();
+        if apps.is_empty() {
+            if !skipped.is_empty() {
+                let names = skipped
+                    .iter()
+                    .take(3)
+                    .cloned()
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                self.set_error(format!("Protected apps are not queued: {names}"));
+            }
+            return;
+        }
         self.wizard.open_with_options(apps, self.wizard_options());
+        self.wizard.protected_skipped = skipped;
     }
 
     pub(super) fn change_tab(&mut self, tab: Tab) {
@@ -189,6 +254,31 @@ impl RbuApp {
         }
     }
 
+    /// Opens `app_id` from the Startup tab: Applications, row revealed, Inspector
+    /// open.
+    ///
+    /// A startup entry links to an app that the current search, a chip or the
+    /// hidden flag may be hiding, so the model clears those itself. A missing app
+    /// means the last scan no longer lists it, which is reported instead of
+    /// switching to a table that cannot show it.
+    pub(super) fn go_to_app(&mut self, app_id: &str) {
+        if self.tab != Tab::Applications {
+            self.change_tab(Tab::Applications);
+        }
+        if !self.model.reveal(app_id) {
+            self.set_error("That application is no longer in the list. Rescan to refresh it.");
+            return;
+        }
+        self.settings_dirty = true;
+        let name = self
+            .model
+            .app(app_id)
+            .map(|app| app.display_name.clone())
+            .unwrap_or_else(|| app_id.to_owned());
+        self.scroll_to_focused = Some(ScrollRequest::centered(app_id.to_owned()));
+        self.set_status(format!("Showing {name}"));
+    }
+
     pub(super) fn restart_elevated(&mut self) {
         self.flush_persist(true);
         let state = RestartState {
@@ -202,7 +292,7 @@ impl RbuApp {
             wizard: self.wizard.open.then(|| WizardResume {
                 app_ids: self.wizard.apps.iter().map(|app| app.id.clone()).collect(),
                 step: self.wizard.step,
-                options: self.wizard.options,
+                options: self.wizard.options.clone(),
             }),
         };
         if self

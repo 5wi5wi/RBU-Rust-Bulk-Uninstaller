@@ -9,6 +9,9 @@ pub(super) struct RowView<'a> {
     pub model: &'a AppListModel,
     pub app: &'a AppEntry,
     pub app_id: String,
+    /// Pre-formatted cells, cached by [`AppListModel`] between repaints.
+    pub size_text: &'a str,
+    pub date_text: &'a str,
     pub columns: TableColumns,
     pub table_rect: Rect,
     pub tokens: theme::Tokens,
@@ -109,19 +112,41 @@ pub(super) fn row(
                     // forbids truncating a version mid-number, so
                     // step down to the 10.5px mono size first and
                     // clip only a value that still cannot fit.
-                    let mut font = FontId::monospace(11.5);
-                    let measured = ui
-                        .painter()
-                        .layout_no_wrap(version.to_owned(), font.clone(), color)
-                        .size()
-                        .x;
-                    if measured > ui.available_width() {
-                        font = FontId::monospace(10.5);
-                    }
-                    ui.add(
-                        egui::Label::new(RichText::new(version).font(font).color(color)).truncate(),
-                    )
-                    .on_hover_text(version);
+                    let available = ui.available_width();
+                    let measured = ui.painter().layout_no_wrap(
+                        version.to_owned(),
+                        FontId::monospace(11.5),
+                        color,
+                    );
+                    let response = if measured.size().x <= available {
+                        // Paint the galley we already measured instead of
+                        // shaping the same string a second time.
+                        let (rect, mut response) =
+                            ui.allocate_exact_size(measured.size(), label_sense(ui));
+                        response.set_intrinsic_size(measured.intrinsic_size());
+                        ui.painter().galley(rect.left_top(), measured, color);
+                        response.widget_info(|| {
+                            egui::WidgetInfo::labeled(
+                                egui::WidgetType::Label,
+                                ui.is_enabled(),
+                                version,
+                            )
+                        });
+                        response
+                    } else {
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(version)
+                                    .font(FontId::monospace(10.5))
+                                    .color(color),
+                            )
+                            .truncate(),
+                        )
+                    };
+                    response.on_hover_ui(|ui| {
+                        ui.set_max_width(ui.spacing().tooltip_width);
+                        ui.add(egui::Label::new(version));
+                    });
                 }
                 None => {
                     ui.label(RichText::new("—").size(11.5).color(view.tokens.text_faint));
@@ -137,7 +162,7 @@ pub(super) fn row(
             Some(_) => (
                 view.tokens.text,
                 FontId::monospace(11.5),
-                format_size(view.app.estimated_size_bytes),
+                view.size_text.to_owned(),
                 "Estimated installed size",
             ),
             None => (
@@ -163,14 +188,10 @@ pub(super) fn row(
     if view.columns.install_date {
         row.col(|ui| {
             if view.app.install_date.is_some() {
-                ui.label(mono(
-                    ui,
-                    &format_date(view.app.install_date),
-                    view.tokens.text_muted,
-                ));
+                ui.label(mono(ui, view.date_text, view.tokens.text_muted));
             } else {
                 ui.label(
-                    RichText::new(format_date(view.app.install_date))
+                    RichText::new(view.date_text)
                         .size(11.5)
                         .color(view.tokens.text_faint),
                 );
@@ -300,6 +321,16 @@ fn quiet_cell(ui: &mut Ui, support: QuietSupport) {
     }
 }
 
+/// Same interaction sense a non-selectable [`egui::Label`] uses, so a painted
+/// galley stays as accessible as the widget it replaces.
+fn label_sense(ui: &Ui) -> Sense {
+    if ui.memory(|memory| memory.options.screen_reader) {
+        Sense::focusable_noninteractive()
+    } else {
+        Sense::hover()
+    }
+}
+
 fn mono(_ui: &Ui, text: &str, color: Color32) -> RichText {
     RichText::new(text)
         .font(FontId::monospace(11.5))
@@ -308,45 +339,65 @@ fn mono(_ui: &Ui, text: &str, color: Color32) -> RichText {
 
 fn name_cell(ui: &mut Ui, app: &AppEntry, model: &AppListModel) {
     let tokens = *theme::tokens(ui);
-    let pill_width = 58.0;
-    let reserved = if app.is_orphaned {
-        pill_width + 6.0
-    } else {
-        0.0
-    };
+    let pills: Vec<NamePill> = name_pills(app, model, &tokens);
+    let reserved: f32 = pills.iter().map(|pill| pill.width + 6.0).sum();
     let available = ui.available_width();
     let font = FontId::new(12.5, theme::semibold_family());
     let measured = ui
         .painter()
-        .layout_no_wrap(app.display_name.clone(), font, tokens.text)
-        .size()
-        .x;
-    let text_width = measured.min((available - reserved).max(20.0));
-    let response = ui.add_sized(
-        [text_width, 18.0],
-        egui::Label::new(theme::semibold(&app.display_name, 12.5).color(tokens.text)).truncate(),
-    );
-    if app.is_orphaned {
-        // Compact amber pill inline after the truncated name, never a suffix.
-        let pill = Rect::from_min_size(
-            pos2(response.rect.right() + 6.0, response.rect.center().y - 8.5),
-            Vec2::new(pill_width, 17.0),
+        .layout_no_wrap(app.display_name.clone(), font, tokens.text);
+    let max_width = (available - reserved).max(20.0);
+    let text_width = measured.size().x.min(max_width);
+    let response = if measured.size().x <= max_width {
+        // A name that fits is already shaped; paint that galley instead of
+        // asking `Label` to shape the same string again.
+        let (rect, mut response) =
+            ui.allocate_exact_size(Vec2::new(text_width, 18.0), label_sense(ui));
+        response.set_intrinsic_size(measured.intrinsic_size());
+        ui.painter().galley(
+            pos2(rect.left(), rect.center().y - measured.size().y / 2.0),
+            measured,
+            tokens.text,
+        );
+        response.widget_info(|| {
+            egui::WidgetInfo::labeled(
+                egui::WidgetType::Label,
+                ui.is_enabled(),
+                app.display_name.as_str(),
+            )
+        });
+        response
+    } else {
+        // Only an overlong name needs the truncating shape.
+        ui.add_sized(
+            [text_width, 18.0],
+            egui::Label::new(theme::semibold(&app.display_name, 12.5).color(tokens.text))
+                .truncate(),
+        )
+    };
+    // Compact inline pills after the truncated name, never a suffix.
+    let mut left = response.rect.right();
+    for pill in pills {
+        let rect = Rect::from_min_size(
+            pos2(left + 6.0, response.rect.center().y - 8.5),
+            Vec2::new(pill.width, 17.0),
         );
         ui.painter()
-            .rect_filled(pill, CornerRadius::same(4), tokens.warning_soft);
+            .rect_filled(rect, CornerRadius::same(4), pill.fill);
         ui.painter().rect_stroke(
-            pill,
+            rect,
             CornerRadius::same(4),
-            Stroke::new(1.0, tokens.warning_border),
+            Stroke::new(1.0, pill.border),
             StrokeKind::Inside,
         );
         ui.painter().text(
-            pill.center(),
+            rect.center(),
             Align2::CENTER_CENTER,
-            "Orphaned",
+            pill.text,
             FontId::new(10.0, theme::semibold_family()),
-            tokens.warning,
+            pill.color,
         );
+        left = rect.right();
     }
     if model.note_for(app).is_some() {
         let cell = ui.max_rect();
@@ -357,30 +408,73 @@ fn name_cell(ui: &mut Ui, app: &AppEntry, model: &AppListModel) {
         );
     }
     // The name is the one value this cell truncates, so it leads the tooltip:
-    // without it the full label would be unrecoverable.
-    let mut tooltip = app.display_name.clone();
-    tooltip.push('\n');
-    match app.install_location.as_ref() {
-        Some(path) => tooltip.push_str(&path.display().to_string()),
-        None => tooltip.push_str(&app.id),
-    }
+    // without it the full label would be unrecoverable. Build it only when the
+    // tooltip is shown: this cell repaints on every pointer move.
+    response.on_hover_ui(|ui| {
+        ui.set_max_width(ui.spacing().tooltip_width);
+        let mut tooltip = app.display_name.clone();
+        tooltip.push('\n');
+        match app.install_location.as_ref() {
+            Some(path) => tooltip.push_str(&path.display().to_string()),
+            None => tooltip.push_str(&app.id),
+        }
+        if app.is_orphaned {
+            tooltip.push_str("\nNo registered install location");
+        }
+        if app.is_system_component {
+            tooltip.push_str("\nSystem component");
+        }
+        if model.is_protected(&app.id) {
+            tooltip.push_str("\nProtected from bulk uninstall");
+        }
+        if app.source == AppSource::AppX {
+            tooltip.push_str("\nStore app");
+        }
+        tooltip.push_str(&format!(
+            "\n{}\n{}",
+            installer_label(app.installer_type),
+            architecture_label(app.architecture)
+        ));
+        if let Some(note) = model.note_for(app) {
+            tooltip.push_str("\nNote: ");
+            tooltip.push_str(note);
+        }
+        ui.add(egui::Label::new(tooltip));
+    });
+}
+
+/// One compact pill painted inline after the app name.
+struct NamePill {
+    text: &'static str,
+    width: f32,
+    fill: Color32,
+    border: Color32,
+    color: Color32,
+}
+
+/// The exception states a row names beside the app: orphaned, protected.
+///
+/// `DESIGN.md` allows a badge only for the exception, so neither pill appears
+/// for the default state.
+fn name_pills(app: &AppEntry, model: &AppListModel, tokens: &theme::Tokens) -> Vec<NamePill> {
+    let mut pills = Vec::new();
     if app.is_orphaned {
-        tooltip.push_str("\nNo registered install location");
+        pills.push(NamePill {
+            text: "Orphaned",
+            width: 58.0,
+            fill: tokens.warning_soft,
+            border: tokens.warning_border,
+            color: tokens.warning,
+        });
     }
-    if app.is_system_component {
-        tooltip.push_str("\nSystem component");
+    if model.is_protected(&app.id) {
+        pills.push(NamePill {
+            text: "Protected",
+            width: 62.0,
+            fill: tokens.accent_soft,
+            border: tokens.accent_border,
+            color: tokens.accent_text,
+        });
     }
-    if app.source == AppSource::AppX {
-        tooltip.push_str("\nStore app");
-    }
-    tooltip.push_str(&format!(
-        "\n{}\n{}",
-        installer_label(app.installer_type),
-        architecture_label(app.architecture)
-    ));
-    if let Some(note) = model.note_for(app) {
-        tooltip.push_str("\nNote: ");
-        tooltip.push_str(note);
-    }
-    response.on_hover_text(tooltip);
+    pills
 }

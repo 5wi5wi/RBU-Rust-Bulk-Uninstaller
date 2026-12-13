@@ -1,8 +1,6 @@
 use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use rbu_core::{AppEntry, ElevationError, ElevationService};
 use serde::{Deserialize, Serialize};
@@ -49,23 +47,14 @@ where
     None
 }
 
-static TEMP_SEQUENCE: AtomicU64 = AtomicU64::new(0);
-
-pub fn temp_path() -> PathBuf {
-    let millis = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis();
-    let sequence = TEMP_SEQUENCE.fetch_add(1, Ordering::Relaxed);
-    std::env::temp_dir().join(format!(
-        "rbu-restart-{}-{millis}-{sequence}.json",
-        std::process::id()
-    ))
-}
-
-pub fn save(path: &Path, state: &RestartState) -> Result<(), String> {
+/// Write a one-shot handoff file under `root` and return its path.
+///
+/// The file is created with `create_new` under an unguessable name, so a
+/// pre-created file or symlink in the staging directory cannot be hijacked.
+pub fn write_handoff(root: &Path, state: &RestartState) -> Result<PathBuf, String> {
     let json = serde_json::to_vec(state).map_err(|error| error.to_string())?;
-    fs::write(path, json).map_err(|error| error.to_string())
+    rbu_core::staging::write_new_staged_file(root, "restart", ".json", &json)
+        .map_err(|error| error.to_string())
 }
 
 /// Reads and deletes a one-shot handoff file. Missing or corrupt files are ignored.
@@ -82,8 +71,20 @@ pub fn spawn_restart(
     state: &RestartState,
     elevation: &dyn ElevationService,
 ) -> Result<(), ElevationError> {
-    let path = temp_path();
-    save(&path, state).map_err(ElevationError::Failed)?;
+    let root = rbu_core::staging::staging_root()
+        .ok_or_else(|| ElevationError::Failed("could not resolve %LOCALAPPDATA%".into()))?;
+    spawn_restart_in(&root, program, state, elevation)
+}
+
+/// The root-injectable half of [`spawn_restart`], so tests never touch the real
+/// `%LOCALAPPDATA%`.
+fn spawn_restart_in(
+    root: &Path,
+    program: &Path,
+    state: &RestartState,
+    elevation: &dyn ElevationService,
+) -> Result<(), ElevationError> {
+    let path = write_handoff(root, state).map_err(ElevationError::Failed)?;
     let args = vec![RESTORE_FLAG.to_owned(), path.to_string_lossy().into_owned()];
     match elevation.spawn_elevated(program, &args) {
         Ok(()) => Ok(()),
@@ -277,17 +278,18 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("state.json");
         let state = sample_state();
-        save(&path, &state).unwrap();
+        fs::write(&path, serde_json::to_vec(&state).unwrap()).unwrap();
         assert_eq!(load_once(&path), Some(state));
         assert!(!path.exists());
     }
 
     #[test]
     fn spawn_restart_writes_json_and_passes_flag() {
+        let dir = tempfile::tempdir().unwrap();
         let elevation = MockElevation::new(Ok(()));
         let program = PathBuf::from(r"C:\Program Files\RBU\rbu-gui.exe");
         let state = sample_state();
-        spawn_restart(&program, &state, &elevation).unwrap();
+        spawn_restart_in(dir.path(), &program, &state, &elevation).unwrap();
 
         let calls = elevation.calls.lock().unwrap();
         assert_eq!(calls.len(), 1);
@@ -296,6 +298,16 @@ mod tests {
         assert_eq!(args.len(), 2);
         assert_eq!(args[0], RESTORE_FLAG);
         let path = PathBuf::from(&args[1]);
+        assert!(
+            path.starts_with(dir.path()),
+            "handoff staged outside the private root: {}",
+            path.display()
+        );
+        assert!(path
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .starts_with("restart-"));
         let decoded: RestartState = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
         assert_eq!(decoded, state);
         drop(calls);
@@ -304,10 +316,11 @@ mod tests {
 
     #[test]
     fn spawn_restart_removes_file_when_elevation_fails() {
+        let dir = tempfile::tempdir().unwrap();
         let elevation = MockElevation::new(Err(ElevationError::Cancelled));
         let program = PathBuf::from(r"C:\RBU\rbu-gui.exe");
         assert_eq!(
-            spawn_restart(&program, &sample_state(), &elevation),
+            spawn_restart_in(dir.path(), &program, &sample_state(), &elevation),
             Err(ElevationError::Cancelled)
         );
 
@@ -343,6 +356,7 @@ mod tests {
                     restore_point: false,
                     kill_locking: true,
                     backup_registry: false,
+                    ..WizardOptions::default()
                 },
             }),
         };

@@ -1,13 +1,13 @@
 //! Sequential and parallel uninstall queue with a structured event stream.
 
-use std::collections::{HashSet, VecDeque};
+use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use crate::command::{parse_command, CommandSpec};
+use crate::command::{parse_command, quiet_override_tokens, CommandSpec};
 use crate::model::{AppEntry, AppSource, InstallerType};
 use crate::ports::{FileSystem, RestorePointService};
 use crate::runner::events::{
@@ -33,6 +33,10 @@ pub struct UninstallOptions {
     pub retry_delay: Duration,
     pub auto_kill_locking_processes: bool,
     pub consent_timeout: Duration,
+    /// Per-app extra silent arguments, keyed by stable app id. In quiet mode
+    /// they are tokenized and appended to the resolved uninstaller; an empty or
+    /// malformed entry is ignored so a stale override never fails a run.
+    pub quiet_overrides: BTreeMap<String, String>,
 }
 
 impl Default for UninstallOptions {
@@ -47,6 +51,7 @@ impl Default for UninstallOptions {
             retry_delay: Duration::from_secs(2),
             auto_kill_locking_processes: false,
             consent_timeout: Duration::from_secs(60),
+            quiet_overrides: BTreeMap::new(),
         }
     }
 }
@@ -163,6 +168,23 @@ impl UninstallQueue {
     }
 }
 
+/// Launcher protocol handlers need a shell handoff RBU does not perform yet.
+///
+/// The decision is based on the command actually selected, not on the source:
+/// a game entry that dedupe merged with a real Uninstall entry still runs its
+/// concrete uninstaller.
+fn unsupported_launcher_protocol(app: &AppEntry) -> Option<&'static str> {
+    let command = app.uninstaller_command()?;
+    if !crate::util::is_launcher_protocol(command) {
+        return None;
+    }
+    if command.trim().to_ascii_lowercase().starts_with("steam://") {
+        Some("Steam protocol uninstalls are not supported yet")
+    } else {
+        Some("launcher protocol uninstalls are not supported yet")
+    }
+}
+
 fn has_executable_work(app: &AppEntry) -> bool {
     if app.source == AppSource::AppX || app.installer_type == InstallerType::AppX {
         return true;
@@ -234,13 +256,8 @@ fn run_one(shared: &Arc<Shared>, index: usize, app: &AppEntry) {
         return;
     }
 
-    if app.source == AppSource::Steam || app.installer_type == InstallerType::Steam {
-        let result = result_for(
-            app,
-            QueueItemStatus::Skipped,
-            0,
-            Some("Steam protocol uninstalls are not supported yet".into()),
-        );
+    if let Some(reason) = unsupported_launcher_protocol(app) {
+        let result = result_for(app, QueueItemStatus::Skipped, 0, Some(reason.into()));
         finish_result(shared, index, result);
         return;
     }
@@ -259,18 +276,13 @@ fn run_one(shared: &Arc<Shared>, index: usize, app: &AppEntry) {
         }
     };
 
-    if !shared.acquire_locks(app) {
+    if let Err(reason) = shared.acquire_locks(app) {
         let status = if shared.aborted() {
             QueueItemStatus::Cancelled
         } else {
             QueueItemStatus::Skipped
         };
-        let result = result_for(
-            app,
-            status,
-            0,
-            Some("locking processes were not released".into()),
-        );
+        let result = result_for(app, status, 0, Some(reason));
         finish_result(shared, index, result);
         return;
     }
@@ -439,8 +451,13 @@ fn run_one(shared: &Arc<Shared>, index: usize, app: &AppEntry) {
                     QueueItemStatus::Failed,
                     attempt,
                     Some(error.to_string()),
-                )
-                .with_exit(last_code.unwrap_or(0));
+                );
+                // A launch that never produced a process has no exit code; only
+                // report the last observed code when the installer actually ran.
+                let result = match last_code {
+                    Some(code) => result.with_exit(code),
+                    None => result,
+                };
                 finish_result(shared, index, result);
                 return;
             }
@@ -530,7 +547,23 @@ fn command_for(app: &AppEntry, shared: &Shared) -> Result<(CommandSpec, bool), S
         .cloned();
     let mut spec = CommandSpec::from_parsed(&parsed);
     spec.working_directory = working_directory;
-    Ok((spec, interactive))
+    // Quiet overrides only make sense for a silent run: the user is supplying
+    // the silent switches the installer could not be classified for. They go
+    // straight into argv, never through a shell, and they turn the interactive
+    // fallback into a silent invocation.
+    let mut overridden = false;
+    if shared.options.quiet {
+        if let Some(tokens) = shared
+            .options
+            .quiet_overrides
+            .get(&app.id)
+            .and_then(|extra| quiet_override_tokens(extra).ok())
+        {
+            spec.push_arguments(tokens);
+            overridden = true;
+        }
+    }
+    Ok((spec, interactive && !overridden))
 }
 
 fn run_process(shared: &Shared, command: &CommandSpec) -> Result<ProcessOutcome, RunnerError> {
@@ -611,13 +644,8 @@ fn classify_exit(code: i32) -> ExitKind {
 }
 
 fn dry_run_result(app: &AppEntry, shared: &Shared) -> QueueResult {
-    if app.source == AppSource::Steam || app.installer_type == InstallerType::Steam {
-        return result_for(
-            app,
-            QueueItemStatus::DryRun,
-            0,
-            Some("Steam protocol uninstalls are not supported yet".into()),
-        );
+    if let Some(reason) = unsupported_launcher_protocol(app) {
+        return result_for(app, QueueItemStatus::DryRun, 0, Some(reason.into()));
     }
     if app.source == AppSource::AppX || app.installer_type == InstallerType::AppX {
         return result_for(
@@ -727,22 +755,21 @@ impl Shared {
         }
     }
 
-    fn acquire_locks(&self, app: &AppEntry) -> bool {
+    /// Take the locks the uninstall needs. On failure the reason is returned
+    /// instead of being emitted as an extra event: `run_one` is the single owner
+    /// of the terminal `AppFinished` event, so the wizard never counts one app
+    /// twice.
+    fn acquire_locks(&self, app: &AppEntry) -> Result<(), String> {
         let Some(location) = app.install_location.as_ref() else {
-            return true;
+            return Ok(());
         };
-        let processes = match self.deps.process_control.find_locking(location) {
-            Ok(processes) => processes,
-            Err(error) => {
-                self.emit(QueueEvent::AppSkipped {
-                    app_id: app.id.clone(),
-                    reason: format!("could not inspect locking processes: {error}"),
-                });
-                return false;
-            }
-        };
+        let processes = self
+            .deps
+            .process_control
+            .find_locking(location)
+            .map_err(|error| format!("could not inspect locking processes: {error}"))?;
         if processes.is_empty() {
-            return true;
+            return Ok(());
         }
 
         let kill = if self.options.auto_kill_locking_processes {
@@ -750,6 +777,7 @@ impl Shared {
         } else {
             self.emit(QueueEvent::AppAwaitingKillConsent {
                 app_id: app.id.clone(),
+                display_name: app.display_name.clone(),
                 processes: processes.clone(),
                 timeout_ms: self
                     .options
@@ -759,14 +787,9 @@ impl Shared {
             });
             match self.wait_for_consent(app, &processes) {
                 Consent::Allowed => true,
-                Consent::Skipped | Consent::TimedOut => {
-                    self.emit(QueueEvent::AppSkipped {
-                        app_id: app.id.clone(),
-                        reason: "locking processes were not released".into(),
-                    });
-                    return false;
+                Consent::Skipped | Consent::TimedOut | Consent::Aborted => {
+                    return Err("locking processes were not released".into());
                 }
-                Consent::Aborted => return false,
             }
         };
 
@@ -777,18 +800,14 @@ impl Shared {
             });
             for process in processes {
                 if let Err(error) = self.deps.process_control.terminate(process.pid) {
-                    self.emit(QueueEvent::AppSkipped {
-                        app_id: app.id.clone(),
-                        reason: format!(
-                            "could not terminate {} ({}): {error}",
-                            process.name, process.pid
-                        ),
-                    });
-                    return false;
+                    return Err(format!(
+                        "could not terminate {} ({}): {error}",
+                        process.name, process.pid
+                    ));
                 }
             }
         }
-        true
+        Ok(())
     }
 
     fn wait_for_consent(&self, app: &AppEntry, _processes: &[LockingProcess]) -> Consent {

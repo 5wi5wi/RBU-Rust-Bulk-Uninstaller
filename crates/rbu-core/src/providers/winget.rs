@@ -3,6 +3,7 @@ use std::sync::Arc;
 
 use crate::error::ProviderError;
 use crate::model::{AppEntry, AppSource, Architecture, InstallerType};
+use crate::package_id::{is_safe_package_id, winget_uninstall_command};
 use crate::ports::{AppProvider, FileSystem};
 
 /// Discovers portable packages installed by WinGet.
@@ -47,7 +48,7 @@ impl AppProvider for WingetAppProvider {
                 continue;
             };
             let package_id = portable_id(directory_name);
-            if package_id.is_empty() {
+            if !is_safe_package_id(&package_id) {
                 continue;
             }
 
@@ -57,9 +58,7 @@ impl AppProvider for WingetAppProvider {
                 AppSource::Winget,
             );
             app.install_location = Some(entry.path);
-            app.uninstall_string = Some(format!(
-                "winget uninstall --id {package_id} --silent --accept-source-agreements"
-            ));
+            app.uninstall_string = winget_uninstall_command(&package_id);
             app.installer_type = InstallerType::Winget;
             app.architecture = Architecture::Neutral;
             apps.push(app);
@@ -113,6 +112,25 @@ mod tests {
             Some(PathBuf::from(r"C:\does-not-exist-rbu")),
         );
         assert!(provider.discover().unwrap().is_empty());
+    }
+
+    #[test]
+    fn skips_packages_whose_folder_name_carries_shell_metacharacters() {
+        let temp = TempDir::new().unwrap();
+        let root = temp.path().join("Packages");
+        std::fs::create_dir_all(root.join("Good.App_abc123def456")).unwrap();
+        // `&` and spaces are legal in a folder name; quotes are not.
+        std::fs::create_dir_all(root.join("Evil & calc")).unwrap();
+
+        let provider = WingetAppProvider::new(Arc::new(RealFileSystem), Some(root));
+        let apps = provider.discover().unwrap();
+        let ids: Vec<_> = apps.iter().map(|app| app.id.as_str()).collect();
+        assert_eq!(ids, ["winget:Good.App"]);
+        assert!(apps.iter().all(|app| !app
+            .quiet_uninstall_string
+            .as_deref()
+            .unwrap_or("")
+            .contains("calc")));
     }
 
     #[test]

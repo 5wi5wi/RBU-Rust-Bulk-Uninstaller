@@ -2,7 +2,7 @@ pub mod icons;
 pub mod runtime;
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
@@ -14,10 +14,11 @@ use rbu_core::{
     is_dead_registry_entry, remove_dead_registry_entries, AppEntry, CleanupOptions, CleanupReport,
     ConfidenceLevel, DeadRegistryRemovalResult, DeleteMode, DiscoveryReport, ElevationError,
     JunkCandidate, JunkFailure, ProgramFilesReport, ProgramFilesScanner, QueueControl, QueueEvent,
-    QueueEvents, QueueSummary, RealFileSystem, RemoveOutcome, SafetyEngine, StartupError,
-    StartupListing, UninstallQueue,
+    QueueEvents, QueueSummary, RealFileSystem, RegistryKey, RemoveOutcome, StartupEntry,
+    StartupError, StartupListing, StartupScope, StartupSource, UninstallQueue,
 };
 
+use crate::state::export::ExportFormat;
 use crate::state::restart::{self, RestartState};
 use crate::state::settings::{load_state, state_path, PersistedState};
 use crate::state::wizard::{is_selectable, leftover_scan_inputs, WizardOptions};
@@ -42,12 +43,36 @@ pub enum GuiCommand {
     Cleanup {
         candidate_ids: Vec<String>,
         backup_registry: bool,
+        /// Opt-in reboot fallback: locked leftovers are registered for deletion
+        /// at the next reboot after their normal delete fails again.
+        schedule_reboot_delete: bool,
     },
     OpenInstallDir {
         app_id: String,
     },
     OpenRegedit {
         app_id: String,
+    },
+    /// Open Regedit at a key the GUI already holds (a service leftover).
+    OpenRegeditKey {
+        key: RegistryKey,
+    },
+    /// Open `services.msc` in the Microsoft Management Console.
+    OpenServices,
+    /// Disable one scheduled-task leftover through the startup store.
+    DisableScheduledTask {
+        candidate_id: String,
+        task_file: PathBuf,
+    },
+    /// Import every `.reg` file in one run's backup folder.
+    RestoreRegistryBackup {
+        directory: PathBuf,
+    },
+    /// Write the selected apps to `path` in `format`.
+    ExportSelection {
+        path: PathBuf,
+        format: ExportFormat,
+        app_ids: Vec<String>,
     },
     /// Check one app's uninstaller signature without rescanning the list.
     VerifySignature {
@@ -110,10 +135,23 @@ pub enum GuiEvent {
     LeftoversReady {
         candidates: Vec<JunkCandidate>,
         failures: Vec<JunkFailure>,
+        /// Startup scope of each scheduled-task candidate. Resolved here, from
+        /// the same definition files the scanner read, so the review step can
+        /// gate "Disable task" before the click instead of failing after it.
+        task_scopes: BTreeMap<String, StartupScope>,
     },
     CleanupStarted,
     CleanupFinished(CleanupReport),
     CleanupFailed(String),
+    /// One manual-review leftover action (disable task, open Regedit/Services).
+    ManualActionFinished {
+        candidate_id: String,
+        result: Result<String, String>,
+    },
+    /// Result of importing a run's `.reg` backups from the History modal.
+    RegistryBackupRestored(Result<String, String>),
+    /// Result of writing the selected apps to a file.
+    ExportFinished(Result<String, String>),
     ProgramFilesReady(ProgramFilesReport),
     ProgramFilesFailed(String),
     ProgramFilesDeleted {
@@ -154,7 +192,6 @@ pub struct FolderDeletion {
 struct ActiveQueue {
     events: QueueEvents,
     handle: thread::JoinHandle<QueueSummary>,
-    apps: Vec<AppEntry>,
 }
 
 /// An update download running on its own thread so it can be cancelled.
@@ -265,15 +302,19 @@ fn run_worker(ctx: Context, commands: Receiver<GuiCommand>, events: Sender<GuiEv
             }
 
             let active_queue = active.take().expect("active queue present");
-            let apps = active_queue.apps;
             match active_queue.handle.join() {
                 Ok(summary) => {
-                    let (uninstalled, remaining) = leftover_scan_inputs(&summary, &apps);
+                    // Every installed app, not just the queued selection: apps
+                    // that were never queued are still installed, so their shared
+                    // publisher folders, AppData dirs and registry keys must stay
+                    // protected by the safety engine's remaining index.
+                    let (uninstalled, remaining) = leftover_scan_inputs(&summary, &last_apps);
                     if uninstalled.is_empty() {
                         cleanup_context = None;
                     } else {
                         emit(&ctx, &events, GuiEvent::LeftoverScanning);
                         let report = runtime.junk_scanner().scan(&uninstalled, &remaining);
+                        let task_scopes = scheduled_task_scopes(&runtime, &report.candidates);
                         cleanup_context = Some(CleanupContext {
                             candidates: report.candidates.clone(),
                             uninstalled,
@@ -285,6 +326,7 @@ fn run_worker(ctx: Context, commands: Receiver<GuiCommand>, events: Sender<GuiEv
                             GuiEvent::LeftoversReady {
                                 candidates: report.candidates,
                                 failures: report.failures,
+                                task_scopes,
                             },
                         );
                     }
@@ -357,29 +399,8 @@ fn run_worker(ctx: Context, commands: Receiver<GuiCommand>, events: Sender<GuiEv
                 emit(&ctx, &events, GuiEvent::RestorePointFinished(result));
             }
             GuiCommand::OpenFolder { path } => {
-                if !path.is_dir() {
-                    emit(
-                        &ctx,
-                        &events,
-                        GuiEvent::OperationFailed(format!(
-                            "{} is no longer available",
-                            path.display()
-                        )),
-                    );
-                    continue;
-                }
-                if let Err(error) = std::process::Command::new("explorer.exe")
-                    .arg(&path)
-                    .spawn()
-                {
-                    emit(
-                        &ctx,
-                        &events,
-                        GuiEvent::OperationFailed(format!(
-                            "Could not open {}: {error}",
-                            path.display()
-                        )),
-                    );
+                if let Err(error) = open_in_explorer(&path) {
+                    emit(&ctx, &events, GuiEvent::OperationFailed(error));
                 }
             }
             GuiCommand::OpenStartupLocation { command } => {
@@ -400,29 +421,8 @@ fn run_worker(ctx: Context, commands: Receiver<GuiCommand>, events: Sender<GuiEv
                     );
                     continue;
                 };
-                if !parent.is_dir() {
-                    emit(
-                        &ctx,
-                        &events,
-                        GuiEvent::OperationFailed(format!(
-                            "{} is no longer available",
-                            parent.display()
-                        )),
-                    );
-                    continue;
-                }
-                if let Err(error) = std::process::Command::new("explorer.exe")
-                    .arg(parent)
-                    .spawn()
-                {
-                    emit(
-                        &ctx,
-                        &events,
-                        GuiEvent::OperationFailed(format!(
-                            "Could not open {}: {error}",
-                            parent.display()
-                        )),
-                    );
+                if let Err(error) = open_in_explorer(parent) {
+                    emit(&ctx, &events, GuiEvent::OperationFailed(error));
                 }
             }
             GuiCommand::Rescan => {
@@ -456,7 +456,6 @@ fn run_worker(ctx: Context, commands: Receiver<GuiCommand>, events: Sender<GuiEv
                 active = Some(ActiveQueue {
                     events: queue_events,
                     handle,
-                    apps,
                 });
             }
             GuiCommand::QueueControl(_) => emit(
@@ -491,6 +490,7 @@ fn run_worker(ctx: Context, commands: Receiver<GuiCommand>, events: Sender<GuiEv
             GuiCommand::Cleanup {
                 candidate_ids,
                 backup_registry,
+                schedule_reboot_delete,
             } => {
                 let Some(context) = cleanup_context.as_ref() else {
                     emit(
@@ -526,6 +526,7 @@ fn run_worker(ctx: Context, commands: Receiver<GuiCommand>, events: Sender<GuiEv
                     allow_questionable: min_confidence <= ConfidenceLevel::Questionable,
                     delete_mode: DeleteMode::RecycleBin,
                     permanent_fallback: false,
+                    schedule_reboot_delete,
                     backup_root: backup_registry.then(|| runtime.backup_root()).flatten(),
                     dry_run: false,
                 };
@@ -554,16 +555,8 @@ fn run_worker(ctx: Context, commands: Receiver<GuiCommand>, events: Sender<GuiEv
                     );
                     continue;
                 };
-                match std::process::Command::new("explorer.exe").arg(path).spawn() {
-                    Ok(_) => {}
-                    Err(error) => emit(
-                        &ctx,
-                        &events,
-                        GuiEvent::OperationFailed(format!(
-                            "Could not open {}: {error}",
-                            path.display()
-                        )),
-                    ),
+                if let Err(error) = open_in_explorer(path) {
+                    emit(&ctx, &events, GuiEvent::OperationFailed(error));
                 }
             }
             GuiCommand::OpenRegedit { app_id } => {
@@ -593,6 +586,51 @@ fn run_worker(ctx: Context, commands: Receiver<GuiCommand>, events: Sender<GuiEv
                         )),
                     );
                 }
+            }
+            // A service leftover has no app row of its own: the review step
+            // hands over the key it scanned, not an app id.
+            GuiCommand::OpenRegeditKey { key } => {
+                if let Err(error) = rbu_win32::open_regedit_at(&key) {
+                    emit(
+                        &ctx,
+                        &events,
+                        GuiEvent::OperationFailed(format!(
+                            "Could not open Regedit at {}: {error}",
+                            key.path
+                        )),
+                    );
+                }
+            }
+            GuiCommand::OpenServices => {
+                if let Err(message) = open_services() {
+                    emit(&ctx, &events, GuiEvent::OperationFailed(message));
+                }
+            }
+            GuiCommand::DisableScheduledTask {
+                candidate_id,
+                task_file,
+            } => {
+                let result = disable_scheduled_task(&runtime, &task_file);
+                emit(
+                    &ctx,
+                    &events,
+                    GuiEvent::ManualActionFinished {
+                        candidate_id,
+                        result,
+                    },
+                );
+            }
+            GuiCommand::RestoreRegistryBackup { directory } => {
+                let result = restore_registry_backups(&directory);
+                emit(&ctx, &events, GuiEvent::RegistryBackupRestored(result));
+            }
+            GuiCommand::ExportSelection {
+                path,
+                format,
+                app_ids,
+            } => {
+                let result = export_selection(&path, format, &app_ids, &last_apps);
+                emit(&ctx, &events, GuiEvent::ExportFinished(result));
             }
             GuiCommand::VerifySignature { app_id } => {
                 let Some(app) = last_apps.iter().find(|app| app.id == app_id) else {
@@ -822,43 +860,20 @@ fn delete_program_files(
     remaining: &[AppEntry],
     paths: &[PathBuf],
 ) -> Vec<FolderDeletion> {
-    let engine = SafetyEngine::new(runtime.fs.as_ref(), &runtime.paths, remaining);
-    let roots: Vec<&std::path::Path> = [
-        runtime.paths.program_files.as_deref(),
-        runtime.paths.program_files_x86.as_deref(),
-    ]
-    .into_iter()
-    .flatten()
-    .collect();
-
-    paths
-        .iter()
-        .map(|path| {
-            let failure = |message: String| FolderDeletion {
-                path: path.clone(),
-                outcome: None,
-                error: Some(message),
-            };
-            if !path.is_dir() {
-                return failure("folder no longer exists".into());
-            }
-            if !roots.iter().any(|root| path.parent() == Some(*root)) {
-                return failure("folder is not a direct child of Program Files".into());
-            }
-            if runtime.fs.is_reparse_point(path) {
-                return failure("folder is a reparse point".into());
-            }
-            if engine.assess_unclaimed(path).hard_blocked {
-                return failure("folder failed the safety review".into());
-            }
-            match runtime.remover.remove(path, DeleteMode::RecycleBin) {
-                Ok(outcome) => FolderDeletion {
-                    path: path.clone(),
-                    outcome: Some(outcome),
-                    error: None,
-                },
-                Err(error) => failure(error.message),
-            }
+    // The scanner owns the direct-child, reparse-point and unclaimed checks, so
+    // the GUI and the CLI cannot drift apart about what may be deleted.
+    ProgramFilesScanner::new(runtime.fs.clone(), &runtime.paths)
+        .delete(
+            paths,
+            remaining,
+            runtime.remover.as_ref(),
+            DeleteMode::RecycleBin,
+        )
+        .into_iter()
+        .map(|deletion| FolderDeletion {
+            path: deletion.path,
+            outcome: deletion.outcome,
+            error: deletion.error,
         })
         .collect()
 }
@@ -917,5 +932,246 @@ fn finish_startup_mutation(
 fn emit(ctx: &Context, events: &Sender<GuiEvent>, event: GuiEvent) {
     if events.send(event).is_ok() {
         ctx.request_repaint();
+    }
+}
+
+/// Resolve `explorer.exe` from `%SystemRoot%` rather than `PATH`.
+///
+/// `PATH` can contain user-writable directories, so an `explorer.exe` dropped
+/// there would run instead of the shell. The system directory is admin-only.
+fn explorer_program() -> Result<PathBuf, String> {
+    let root = std::env::var_os("SystemRoot")
+        .map(PathBuf::from)
+        .ok_or_else(|| "SystemRoot is not set".to_owned())?;
+    explorer_in(&root).ok_or_else(|| format!("{} is missing", root.join("explorer.exe").display()))
+}
+
+/// The resolved `explorer.exe` inside `system_root`, when it exists.
+fn explorer_in(system_root: &Path) -> Option<PathBuf> {
+    let program = system_root.join("explorer.exe");
+    program.is_file().then_some(program)
+}
+
+/// Refuse to open a target that is no longer a directory.
+fn validate_open_target(target: &Path) -> Result<(), String> {
+    if target.is_dir() {
+        Ok(())
+    } else {
+        Err(format!("{} is no longer available", target.display()))
+    }
+}
+
+/// Open `target` in Explorer, returning the user-facing failure message so every
+/// caller reports it the same way.
+fn open_in_explorer(target: &Path) -> Result<(), String> {
+    validate_open_target(target)?;
+    let explorer = explorer_program()?;
+    std::process::Command::new(explorer)
+        .arg(target)
+        .spawn()
+        .map(|_| ())
+        .map_err(|error| format!("Could not open {}: {error}", target.display()))
+}
+
+/// `%SystemRoot%\System32\Tasks`, the folder the scanner reports tasks from.
+fn scheduled_tasks_root(runtime: &GuiRuntime) -> Option<PathBuf> {
+    runtime
+        .paths
+        .windows_dir
+        .as_ref()
+        .map(|root| root.join(r"System32\Tasks"))
+}
+
+/// Scope of every scheduled-task candidate, read from its definition file.
+///
+/// `rbu-win32` owns the principal rules; this only supplies the file contents.
+/// A definition that cannot be read is left out, which the review step treats
+/// as "unknown" and gates conservatively (elevation required).
+fn scheduled_task_scopes(
+    runtime: &GuiRuntime,
+    candidates: &[JunkCandidate],
+) -> BTreeMap<String, StartupScope> {
+    let mut scopes = BTreeMap::new();
+    for candidate in candidates {
+        if candidate.kind != rbu_core::JunkKind::ScheduledTask {
+            continue;
+        }
+        let Some(path) = candidate.path.as_ref() else {
+            continue;
+        };
+        let Ok(xml) = runtime.fs.read_to_string(path) else {
+            continue;
+        };
+        scopes.insert(candidate.id.clone(), rbu_win32::scheduled_task_scope(&xml));
+    }
+    scopes
+}
+
+/// Disable a scheduled task the leftover scan flagged for manual review.
+///
+/// The existing `rbu-win32` disable flow runs through the startup store; this
+/// adds the two guards the review step needs: the task has to resolve to a
+/// path inside the task tree, and a machine-wide task cannot be changed from an
+/// unelevated process, so the attempt is refused before COM touches anything.
+fn disable_scheduled_task(runtime: &GuiRuntime, task_file: &Path) -> Result<String, String> {
+    let Some(tasks_root) = scheduled_tasks_root(runtime) else {
+        return Err("Could not resolve the scheduled task folder.".to_owned());
+    };
+    let Some(location) = rbu_win32::scheduled_task_location(&tasks_root, task_file) else {
+        return Err(format!(
+            "{} is not a scheduled task definition.",
+            task_file.display()
+        ));
+    };
+    let xml = runtime
+        .fs
+        .read_to_string(task_file)
+        .map_err(|error| format!("Could not read the task definition: {error}"))?;
+    let scope = rbu_win32::scheduled_task_scope(&xml);
+    if scope == StartupScope::Machine && !runtime.elevated {
+        return Err(
+            "This task is machine-wide; restart RBU as administrator to disable it.".to_owned(),
+        );
+    }
+    let name = location.rsplit('\\').next().unwrap_or(&location).to_owned();
+    let entry = StartupEntry::new(
+        name,
+        "",
+        StartupSource::ScheduledTask,
+        scope,
+        true,
+        location.clone(),
+    );
+    runtime
+        .startup
+        .set_enabled(&entry, false, false)
+        .map(|()| format!("Task disabled: {location}"))
+        .map_err(|error| format!("Could not disable {location}: {}", error.message))
+}
+
+/// Import the `.reg` files one run wrote before deleting registry leftovers.
+fn restore_registry_backups(directory: &Path) -> Result<String, String> {
+    if !directory.is_dir() {
+        return Err(format!(
+            "The backup folder {} no longer exists.",
+            directory.display()
+        ));
+    }
+    let files = crate::state::history::backup_reg_files(directory);
+    if files.is_empty() {
+        return Err(format!(
+            "No .reg backups were found in {}.",
+            directory.display()
+        ));
+    }
+    let report = rbu_win32::import_registry_backups(&files);
+    match report.failures.first() {
+        None => Ok(format!(
+            "Restored {} registry backup(s) from {}.",
+            report.imported,
+            directory.display()
+        )),
+        Some(failure) => Err(format!(
+            "Restored {} of {} backup(s); {} failed: {}",
+            report.imported,
+            files.len(),
+            failure.path.display(),
+            failure.message
+        )),
+    }
+}
+
+/// Write the selected apps in the format the export dialog picked.
+///
+/// The encoders live in `rbu_core::export`, so the bytes are the ones
+/// `rbu export` writes, and the id list is the input `rbu uninstall <file>`
+/// parses.
+fn export_selection(
+    path: &Path,
+    format: ExportFormat,
+    app_ids: &[String],
+    apps: &[AppEntry],
+) -> Result<String, String> {
+    let selected: Vec<AppEntry> = app_ids
+        .iter()
+        .filter_map(|id| apps.iter().find(|app| &app.id == id).cloned())
+        .collect();
+    if selected.is_empty() {
+        return Err("None of the selected apps are still available.".to_owned());
+    }
+    let bytes = match format {
+        ExportFormat::AppIds => {
+            let ids: Vec<String> = selected.iter().map(|app| app.id.clone()).collect();
+            rbu_core::app_id_list(&ids).into_bytes()
+        }
+        ExportFormat::Csv => rbu_core::csv_bytes(&selected),
+        ExportFormat::Json => rbu_core::json_bytes(&selected)
+            .map_err(|error| format!("Could not encode JSON: {error}"))?,
+    };
+    if let Some(parent) = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+    {
+        std::fs::create_dir_all(parent)
+            .map_err(|error| format!("Could not create {}: {error}", parent.display()))?;
+    }
+    std::fs::write(path, &bytes)
+        .map_err(|error| format!("Could not write {}: {error}", path.display()))?;
+    Ok(format!(
+        "Exported {} app(s) to {}",
+        selected.len(),
+        path.display()
+    ))
+}
+
+/// Open Services in the Microsoft Management Console.
+fn open_services() -> Result<(), String> {
+    let program = rbu_win32::system32_executable("mmc.exe")
+        .map_err(|error| format!("Could not find mmc.exe: {error}"))?;
+    std::process::Command::new(program)
+        .arg("services.msc")
+        .spawn()
+        .map(|_| ())
+        .map_err(|error| format!("Could not open Services: {error}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn explorer_is_resolved_from_the_system_root_only() {
+        let root = tempfile::tempdir().unwrap();
+        assert!(
+            explorer_in(root.path()).is_none(),
+            "an empty root must not resolve an explorer"
+        );
+
+        let program = root.path().join("explorer.exe");
+        std::fs::write(&program, b"MZ").unwrap();
+        assert_eq!(explorer_in(root.path()), Some(program));
+    }
+
+    #[test]
+    fn explorer_never_falls_back_to_path() {
+        // Only `%SystemRoot%` is consulted: a real explorer.exe on PATH is not
+        // evidence that a given system root contains one.
+        let root = tempfile::tempdir().unwrap();
+        assert!(explorer_in(root.path()).is_none());
+    }
+
+    #[test]
+    fn open_target_guard_rejects_files_and_missing_directories() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(validate_open_target(dir.path()).is_ok());
+
+        let file = dir.path().join("not-a-dir.exe");
+        std::fs::write(&file, b"MZ").unwrap();
+        let error = validate_open_target(&file).expect_err("a file must be refused");
+        assert!(error.contains("no longer available"), "{error}");
+
+        let missing = dir.path().join("gone");
+        let error = validate_open_target(&missing).expect_err("a missing dir must be refused");
+        assert!(error.contains("no longer available"), "{error}");
     }
 }

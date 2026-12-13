@@ -18,6 +18,11 @@ use crate::state::settings::state_path;
 pub const HISTORY_LIMIT: usize = 500;
 pub const HISTORY_VERSION: u32 = 1;
 pub const HISTORY_FILE: &str = "uninstall-history.json";
+/// `.reg` files one backup folder may contribute to the restore action.
+///
+/// A run writes one file per registry key; the cap keeps a hand-edited folder
+/// from turning one confirmation into an unbounded import.
+pub const BACKUP_FILE_LIMIT: usize = 64;
 
 /// How a recorded removal ended.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -29,6 +34,9 @@ pub enum RemovalOutcome {
     DeadEntryRemoved,
     /// The app uninstalled, but at least one of its leftover candidates failed.
     PartialCleanup,
+    /// Locked leftovers are queued for deletion at the next reboot, so no
+    /// reboot happened yet and their bytes are not reclaimed.
+    RebootScheduled,
     Failed,
 }
 
@@ -38,13 +46,17 @@ impl RemovalOutcome {
             Self::Uninstalled => "Uninstalled",
             Self::DeadEntryRemoved => "Dead entry removed",
             Self::PartialCleanup => "Partial cleanup",
+            Self::RebootScheduled => "Reboot scheduled",
             Self::Failed => "Failed",
         }
     }
 
     /// Only exceptions earn a toned badge; normal removals stay quiet text.
     pub fn is_exception(self) -> bool {
-        matches!(self, Self::PartialCleanup | Self::Failed)
+        matches!(
+            self,
+            Self::PartialCleanup | Self::RebootScheduled | Self::Failed
+        )
     }
 }
 
@@ -60,6 +72,13 @@ pub struct UninstallHistoryEntry {
     /// Estimated app size plus bytes of leftovers that were actually deleted.
     pub reclaimed_bytes: u64,
     pub outcome: RemovalOutcome,
+    /// Folder holding the `.reg` backups written for this app's registry
+    /// leftovers, when the run created any.
+    ///
+    /// Optional and skipped when empty, so a history file written before this
+    /// field existed still parses and an untouched entry does not grow a null.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backup_dir: Option<PathBuf>,
 }
 
 impl UninstallHistoryEntry {
@@ -77,13 +96,22 @@ impl UninstallHistoryEntry {
             return true;
         }
         let timestamp = format_timestamp(self.timestamp);
+        self.matches_lower_with_timestamp(query_lower, &timestamp)
+    }
+
+    /// Same as [`Self::matches_lower`], with the UTC timestamp the caller has
+    /// already formatted (the history view caches one per entry).
+    fn matches_lower_with_timestamp(&self, query_lower: &str, timestamp: &str) -> bool {
+        if query_lower.is_empty() {
+            return true;
+        }
         let haystacks = [
             self.display_name.as_str(),
             self.publisher.as_deref().unwrap_or_default(),
             self.version.as_deref().unwrap_or_default(),
             self.source.as_str(),
             self.outcome.label(),
-            timestamp.as_str(),
+            timestamp,
         ];
         haystacks
             .iter()
@@ -108,6 +136,32 @@ pub struct HistoryLoad {
 /// `%APPDATA%\rbu\uninstall-history.json`, beside `gui-state.json`.
 pub fn history_path() -> PathBuf {
     state_path().with_file_name(HISTORY_FILE)
+}
+
+/// `.reg` files under `directory`, sorted by file name and capped at
+/// [`BACKUP_FILE_LIMIT`].
+///
+/// The History modal probes this once per backup folder when it opens, then
+/// reuses the list: a paint pass must never walk the filesystem. A missing or
+/// unreadable folder reports no files instead of an error, because "the run
+/// left nothing to restore" and "the folder was deleted" are the same state to
+/// the user: the restore action is unavailable.
+pub fn backup_reg_files(directory: &Path) -> Vec<PathBuf> {
+    let Ok(entries) = fs::read_dir(directory) else {
+        return Vec::new();
+    };
+    let mut files: Vec<PathBuf> = entries
+        .flatten()
+        .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_file()))
+        .map(|entry| entry.path())
+        .filter(|path| {
+            path.extension()
+                .is_some_and(|extension| extension.eq_ignore_ascii_case("reg"))
+        })
+        .collect();
+    files.sort();
+    files.truncate(BACKUP_FILE_LIMIT);
+    files
 }
 
 /// Seconds since the Unix epoch, or `0` for a clock before 1970.
@@ -265,11 +319,81 @@ impl UninstallHistory {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct HistoryViewKey {
+    generation: u64,
+    query: String,
+}
+
+/// Memoized History rows and their pre-formatted UTC timestamps.
+///
+/// Mirrors [`crate::state::startup::StartupView`]: filtering and timestamp
+/// formatting run only when the history generation or the query changes, so a
+/// repaint is a slice read rather than an O(entries) scan with allocations.
+#[derive(Debug, Default)]
+pub struct HistoryView {
+    indices: Vec<usize>,
+    timestamps: Vec<String>,
+    timestamp_generation: Option<u64>,
+    key: Option<HistoryViewKey>,
+}
+
+impl HistoryView {
+    pub fn indices(&self) -> &[usize] {
+        &self.indices
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.indices.is_empty()
+    }
+
+    /// UTC label for the entry at `index` (not the row position).
+    pub fn timestamp(&self, index: usize) -> &str {
+        self.timestamps.get(index).map_or("—", String::as_str)
+    }
+
+    /// Returns `true` when the cached rows were rebuilt.
+    pub fn sync(&mut self, history: &UninstallHistory, query: &str) -> bool {
+        let generation = history.generation();
+        if self.timestamp_generation != Some(generation) {
+            self.timestamps = history
+                .entries()
+                .iter()
+                .map(|entry| format_timestamp(entry.timestamp))
+                .collect();
+            self.timestamp_generation = Some(generation);
+        }
+
+        let key = HistoryViewKey {
+            generation,
+            query: query.to_owned(),
+        };
+        if self.key.as_ref() == Some(&key) {
+            return false;
+        }
+
+        let query_lower = query.trim().to_lowercase();
+        self.indices.clear();
+        self.indices.extend(
+            history
+                .entries()
+                .iter()
+                .enumerate()
+                .filter(|(index, entry)| {
+                    entry.matches_lower_with_timestamp(&query_lower, &self.timestamps[*index])
+                })
+                .map(|(index, _)| index),
+        );
+        self.key = Some(key);
+        true
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
-        format_timestamp, load_history, now_seconds, save_history, RemovalOutcome,
-        UninstallHistory, UninstallHistoryEntry, HISTORY_LIMIT,
+        backup_reg_files, format_timestamp, load_history, now_seconds, save_history, HistoryView,
+        RemovalOutcome, UninstallHistory, UninstallHistoryEntry, BACKUP_FILE_LIMIT, HISTORY_LIMIT,
     };
     use std::path::Path;
 
@@ -282,6 +406,7 @@ mod tests {
             source: "Registry".to_owned(),
             reclaimed_bytes: bytes,
             outcome: RemovalOutcome::Uninstalled,
+            backup_dir: None,
         }
     }
 
@@ -390,6 +515,96 @@ mod tests {
         assert!(loaded.warning.is_none());
     }
 
+    /// The `.reg` folder survives a save/load cycle unchanged, and an entry
+    /// without one keeps serializing without the key.
+    #[test]
+    fn backup_directory_round_trips_and_stays_optional() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("uninstall-history.json");
+        let backup = dir.path().join("backups").join("gui-uninstall-1700000000");
+        let entries = vec![
+            UninstallHistoryEntry {
+                backup_dir: Some(backup.clone()),
+                ..entry("With Backup", 1_700_000_000, 10)
+            },
+            entry("No Backup", 1_700_000_100, 10),
+        ];
+        save_history(&path, &entries).unwrap();
+
+        let loaded = load_history(&path);
+        assert!(loaded.warning.is_none());
+        assert_eq!(loaded.entries, entries, "the round trip is lossless");
+        assert_eq!(
+            loaded.entries[0].backup_dir.as_deref(),
+            Some(backup.as_path())
+        );
+        assert_eq!(loaded.entries[1].backup_dir, None);
+
+        // An entry without a backup never writes the key at all.
+        let json = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(json.matches("backup_dir").count(), 1, "{json}");
+    }
+
+    /// A history file written before `backup_dir` existed still parses, and the
+    /// missing field defaults to `None` instead of discarding the log.
+    #[test]
+    fn legacy_history_without_backup_dir_still_loads() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("uninstall-history.json");
+        std::fs::write(
+            &path,
+            r#"{
+  "version": 1,
+  "entries": [
+    {
+      "timestamp": 1700000000,
+      "display_name": "Legacy App",
+      "publisher": "Old Publisher",
+      "version": "0.1.0",
+      "source": "Registry",
+      "reclaimed_bytes": 2048,
+      "outcome": "uninstalled"
+    }
+  ]
+}"#,
+        )
+        .unwrap();
+
+        let loaded = load_history(&path);
+        assert!(loaded.warning.is_none(), "{:?}", loaded.warning);
+        assert_eq!(loaded.entries.len(), 1);
+        assert_eq!(loaded.entries[0].display_name, "Legacy App");
+        assert_eq!(loaded.entries[0].backup_dir, None);
+        assert_eq!(loaded.entries[0].outcome, RemovalOutcome::Uninstalled);
+    }
+
+    #[test]
+    fn backup_folder_lists_only_reg_files_in_name_order() {
+        let dir = tempfile::tempdir().unwrap();
+        for name in ["b.reg", "a.REG", "notes.txt", "c.reg"] {
+            std::fs::write(dir.path().join(name), b"Windows Registry Editor").unwrap();
+        }
+        std::fs::create_dir(dir.path().join("sub.reg")).unwrap();
+
+        let files = backup_reg_files(dir.path());
+        let names: Vec<String> = files
+            .iter()
+            .map(|path| path.file_name().unwrap().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(names, vec!["a.REG", "b.reg", "c.reg"]);
+
+        assert!(backup_reg_files(&dir.path().join("absent")).is_empty());
+    }
+
+    #[test]
+    fn backup_folder_caps_what_one_restore_can_import() {
+        let dir = tempfile::tempdir().unwrap();
+        for index in 0..BACKUP_FILE_LIMIT + 5 {
+            std::fs::write(dir.path().join(format!("{index:03}.reg")), b"x").unwrap();
+        }
+        assert_eq!(backup_reg_files(dir.path()).len(), BACKUP_FILE_LIMIT);
+    }
+
     #[test]
     fn newer_version_starts_a_fresh_log() {
         let dir = tempfile::tempdir().unwrap();
@@ -449,5 +664,28 @@ mod tests {
         assert_eq!(format_timestamp(1_700_000_000), "2023-11-14 22:13");
         assert_ne!(format_timestamp(u64::MAX), "");
         assert!(now_seconds() > 1_600_000_000);
+    }
+
+    #[test]
+    fn history_view_rebuilds_only_when_the_generation_or_query_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut history = store(dir.path());
+        history
+            .record(vec![entry("Alpha", 3, 1), entry("Beta", 2, 1)])
+            .unwrap();
+
+        let mut view = HistoryView::default();
+        assert!(view.sync(&history, ""), "the first sync builds");
+        assert_eq!(view.indices(), &[0, 1]);
+        assert_eq!(view.timestamp(0), format_timestamp(2));
+        assert!(!view.sync(&history, ""), "the same key reuses the cache");
+
+        assert!(view.sync(&history, "beta"));
+        assert_eq!(view.indices(), &[0]);
+        assert!(!view.sync(&history, "beta"));
+
+        history.record(vec![entry("Gamma", 1, 1)]).unwrap();
+        assert!(view.sync(&history, "beta"), "a new generation rebuilds");
+        assert_eq!(view.indices(), &[1]);
     }
 }

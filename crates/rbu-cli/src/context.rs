@@ -1,16 +1,17 @@
 //! Composition root for the CLI.
 
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use rbu_core::junk::JunkScanner;
 use rbu_core::ports::{
     AppProvider, FileRemover, FileSystem, FileWriter, KnownFolder, KnownFolderError,
-    RealFileSystem, RealFileWriter, RegistryReader, RegistryWriter, RestorePointService,
-    ShortcutResolver, SignatureVerifier,
+    RealFileSystem, RealFileWriter, RebootDeleter, RegistryReader, RegistryWriter,
+    RestorePointService, ShortcutResolver, SignatureVerifier,
 };
 use rbu_core::providers::{
-    AppxAppProvider, ChocolateyAppProvider, MsiAppProvider, OrphanScanner, RegistryAppProvider,
-    ScoopAppProvider, SteamAppProvider, WingetAppProvider,
+    AppxAppProvider, ChocolateyAppProvider, EaAppProvider, EpicAppProvider, GogAppProvider,
+    MsiAppProvider, OrphanScanner, RegistryAppProvider, ScoopAppProvider, SteamAppProvider,
+    UbisoftAppProvider, WingetAppProvider,
 };
 use rbu_core::runner::{ProcessControl, ProcessLauncher, Sleeper, SystemSleeper};
 use rbu_core::signature::SignatureVerification;
@@ -32,7 +33,8 @@ pub struct Context {
     pub registry_writer: Arc<dyn RegistryWriter>,
     pub remover: Arc<dyn FileRemover>,
     pub writer: Arc<dyn FileWriter>,
-    pub discovery: DiscoveryEngine,
+    discovery: OnceLock<DiscoveryEngine>,
+    verify_signatures: bool,
     pub startup: StartupManager,
     pub known_folder_failures: Vec<(KnownFolder, KnownFolderError)>,
     pub launcher: Arc<dyn ProcessLauncher>,
@@ -43,7 +45,7 @@ pub struct Context {
 }
 
 impl Context {
-    pub fn new() -> Self {
+    pub fn new(verify_signatures: bool) -> Self {
         let registry = Arc::new(Win32Registry::new());
         let mut paths = SystemPaths::detect_with_registry(registry.as_ref());
         let known_folder_failures = paths.apply_known_folders(&Win32KnownFolders::new());
@@ -54,33 +56,6 @@ impl Context {
         let registry_writer: Arc<dyn RegistryWriter> = Arc::new(Win32RegistryWriter::new());
         let remover: Arc<dyn FileRemover> = Arc::new(rbu_win32::Win32FileRemover::new());
         let writer: Arc<dyn FileWriter> = Arc::new(RealFileWriter);
-
-        let providers: Vec<Box<dyn AppProvider>> = vec![
-            Box::new(RegistryAppProvider::new(registry.clone())),
-            Box::new(MsiAppProvider::new(Arc::new(Win32MsiProducts::new()))),
-            Box::new(AppxAppProvider::new(Arc::new(Win32AppxPackages::new()))),
-            Box::new(WingetAppProvider::new(
-                fs.clone(),
-                paths.winget_packages.clone(),
-            )),
-            Box::new(ScoopAppProvider::new(fs.clone(), paths.scoop_root.clone())),
-            Box::new(ChocolateyAppProvider::new(
-                fs.clone(),
-                paths.chocolatey_lib.clone(),
-            )),
-            Box::new(SteamAppProvider::new(fs.clone(), paths.steam_root.clone())),
-        ];
-
-        let orphan = OrphanScanner::new(fs.clone(), &paths);
-        let verifier: Arc<dyn SignatureVerifier> = Arc::new(Win32SignatureVerifier::new());
-        let signatures = SignatureVerification::new(fs.clone(), verifier);
-        let discovery = DiscoveryEngine::new(
-            providers,
-            Some(orphan),
-            Some(signatures),
-            DiscoveryOptions::default(),
-        )
-        .with_heuristics(InstallerHeuristics::new(fs.clone()));
 
         let store: Arc<dyn StartupStore> = Arc::new(Win32StartupStore::new(&paths));
         let startup = StartupManager::new(store);
@@ -93,7 +68,8 @@ impl Context {
             registry_writer,
             remover,
             writer,
-            discovery,
+            discovery: OnceLock::new(),
+            verify_signatures,
             startup,
             known_folder_failures,
             launcher: Arc::new(Win32ProcessLauncher),
@@ -102,6 +78,78 @@ impl Context {
             appx_remover: Arc::new(Win32AppxRemover::new()),
             sleeper: Arc::new(SystemSleeper),
         }
+    }
+
+    /// Opt-in reboot fallback for locked leftovers.
+    ///
+    /// Built on demand: only a run that passes `--schedule-reboot-delete` and
+    /// hits a locked path ever needs it.
+    pub fn reboot_deleter(&self) -> Arc<dyn RebootDeleter> {
+        Arc::new(rbu_win32::Win32RebootDeleter::new())
+    }
+
+    /// Build the discovery engine on first use.
+    ///
+    /// Commands that never discover (for example `startup`) now avoid the
+    /// provider setup and the signature-cache read entirely.
+    pub fn discovery(&self) -> &DiscoveryEngine {
+        self.discovery.get_or_init(|| {
+            let providers: Vec<Box<dyn AppProvider>> = vec![
+                Box::new(RegistryAppProvider::new(self.registry.clone())),
+                Box::new(MsiAppProvider::new(Arc::new(Win32MsiProducts::new()))),
+                Box::new(AppxAppProvider::new(Arc::new(Win32AppxPackages::new()))),
+                Box::new(WingetAppProvider::new(
+                    self.fs.clone(),
+                    self.paths.winget_packages.clone(),
+                )),
+                Box::new(ScoopAppProvider::new(
+                    self.fs.clone(),
+                    self.paths.scoop_root.clone(),
+                )),
+                Box::new(ChocolateyAppProvider::new(
+                    self.fs.clone(),
+                    self.paths.chocolatey_lib.clone(),
+                )),
+                Box::new(SteamAppProvider::new(
+                    self.fs.clone(),
+                    self.paths.steam_root.clone(),
+                )),
+                Box::new(EpicAppProvider::new(
+                    self.fs.clone(),
+                    self.paths.epic_manifests.clone(),
+                )),
+                Box::new(GogAppProvider::new(self.registry.clone())),
+                Box::new(EaAppProvider::new(self.registry.clone())),
+                Box::new(UbisoftAppProvider::new(self.registry.clone())),
+            ];
+
+            let orphan = OrphanScanner::new(self.fs.clone(), &self.paths);
+            let verifier: Arc<dyn SignatureVerifier> = Arc::new(Win32SignatureVerifier::new());
+            let options = DiscoveryOptions {
+                verify_signatures: self.verify_signatures,
+                ..DiscoveryOptions::default()
+            };
+            DiscoveryEngine::new(
+                providers,
+                Some(orphan),
+                Some(SignatureVerification::new(self.fs.clone(), verifier)),
+                options,
+            )
+            .with_heuristics(InstallerHeuristics::new(self.fs.clone()))
+        })
+    }
+
+    /// Whether the lazily built engine has been created.
+    #[cfg(test)]
+    pub(crate) fn discovery_initialized(&self) -> bool {
+        self.discovery.get().is_some()
+    }
+
+    /// Whether discovery verifies uninstaller signatures.
+    ///
+    /// `--unsigned-only` needs this to refuse a filter it could not answer.
+    pub fn verifies_signatures(&self) -> bool {
+        self.verify_signatures
     }
 
     pub fn runner_deps(&self) -> rbu_core::RunnerDeps {
@@ -128,6 +176,24 @@ impl Context {
 
 impl Default for Context {
     fn default() -> Self {
-        Self::new()
+        Self::new(false)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn discovery_engine_is_lazy_until_requested() {
+        let context = Context::new(false);
+        assert!(
+            !context.discovery_initialized(),
+            "constructing the CLI context must not build the discovery engine"
+        );
+        let _ = context.discovery();
+        assert!(context.discovery_initialized());
+        // The second call reuses the same engine.
+        assert!(std::ptr::eq(context.discovery(), context.discovery()));
     }
 }

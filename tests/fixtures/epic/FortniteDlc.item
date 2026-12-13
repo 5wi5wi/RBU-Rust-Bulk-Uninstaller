@@ -1,0 +1,7 @@
+{
+  "AppName": "FortniteDlc",
+  "DisplayName": "Fortnite Bonus Pack",
+  "InstallLocation": "C:\\Program Files\\Epic Games\\Fortnite",
+  "InstallSize": 1024,
+  "bIsDlc": true
+}

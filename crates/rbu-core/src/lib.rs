@@ -6,20 +6,25 @@
 //! is expressed through the traits in [`ports`] and implemented by `rbu-win32`.
 
 pub mod command;
+pub mod csv;
 pub mod dead_registry;
 pub mod dedupe;
 pub mod engine;
 pub mod error;
+pub mod export;
 pub mod heuristics;
 pub mod junk;
 pub mod model;
+pub mod package_id;
 pub mod paths;
 pub mod ports;
 pub mod program_files;
 pub mod providers;
+pub mod restore;
 pub mod runner;
 pub mod safety;
 pub mod signature;
+pub mod staging;
 pub mod startup;
 pub mod update;
 pub mod util;
@@ -28,15 +33,18 @@ pub mod util;
 pub(crate) mod test_support;
 
 pub use command::{
-    parse_command, quote_argument, resolve_executable, uninstaller_executable, CommandArgument,
-    CommandSpec, ParsedCommand,
+    parse_command, preview_with_override, quiet_override_tokens, quote_argument,
+    resolve_executable, uninstaller_executable, CommandArgument, CommandSpec, ParsedCommand,
 };
 pub use dead_registry::{
-    is_dead_registry_entry, remove_dead_registry_entries, requires_elevation,
-    DeadRegistryRemovalResult,
+    backup_directory as dead_registry_backup_directory, is_dead_registry_entry,
+    remove_dead_registry_entries, requires_elevation, DeadRegistryRemovalResult,
 };
 pub use engine::{DiscoveryEngine, DiscoveryOptions};
 pub use error::ProviderError;
+pub use export::{
+    app_id_list, csv_bytes, installer_name, json_bytes, parse_app_id_list, source_name,
+};
 pub use heuristics::InstallerHeuristics;
 pub use junk::{
     CleanupEngine, CleanupOptions, CleanupReport, CleanupResult, CleanupStatus, JunkCandidate,
@@ -46,7 +54,7 @@ pub use model::{
     AppEntry, AppSource, Architecture, CertificateStatus, DiscoveryReport, InstallerType,
     ProviderFailure, QuietSupport,
 };
-pub use paths::SystemPaths;
+pub use paths::{rbu_local_dir, SystemPaths};
 pub use ports::{
     AppProvider, AppxPackageInfo, AppxPackageSource, DeleteMode, DirEntryInfo, DirEntryMeta,
     ElevationError, ElevationService, FileRemover, FileSystem, FileWriter, KnownFolder,
@@ -56,7 +64,12 @@ pub use ports::{
     RestorePointService, ShortcutError, ShortcutResolver, SignatureVerifier,
 };
 pub use program_files::{
-    ProgramFilesCandidate, ProgramFilesFailure, ProgramFilesReport, ProgramFilesScanner,
+    ProgramFilesCandidate, ProgramFilesDeletion, ProgramFilesFailure, ProgramFilesReport,
+    ProgramFilesScanner,
+};
+pub use restore::{
+    restore_point_error, sanitize_restore_description, DEFAULT_RESTORE_DESCRIPTION,
+    MAX_RESTORE_DESCRIPTION,
 };
 pub use runner::{
     AppxRemover, LockingProcess, ProcessControl, ProcessLauncher, ProcessOutcome, QueueControl,

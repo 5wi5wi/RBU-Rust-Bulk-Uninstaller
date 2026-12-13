@@ -69,7 +69,24 @@ pub enum AppSource {
     Scoop,
     Chocolatey,
     Steam,
+    Epic,
+    Gog,
+    Ea,
+    Ubisoft,
     Orphaned,
+}
+
+impl AppSource {
+    /// Whether this source is a PC game launcher.
+    ///
+    /// Game entries come from launcher metadata or launcher-owned registry
+    /// keys rather than a conventional Windows uninstall entry.
+    pub fn is_game(self) -> bool {
+        matches!(
+            self,
+            Self::Steam | Self::Epic | Self::Gog | Self::Ea | Self::Ubisoft
+        )
+    }
 }
 
 /// A single installed application discovered from one or more sources.
@@ -128,14 +145,81 @@ impl AppEntry {
     /// On-demand checks (signature, uninstaller digest) use this so an app that
     /// only records a `QuietUninstallString` is still verifiable.
     pub fn uninstaller_command(&self) -> Option<&str> {
-        self.quiet_uninstall_string
+        let quiet = self
+            .quiet_uninstall_string
             .as_deref()
-            .filter(|value| !value.trim().is_empty())
-            .or_else(|| {
-                self.uninstall_string
-                    .as_deref()
-                    .filter(|value| !value.trim().is_empty())
-            })
+            .filter(|value| !value.trim().is_empty());
+        let normal = self
+            .uninstall_string
+            .as_deref()
+            .filter(|value| !value.trim().is_empty());
+        match (quiet, normal) {
+            // A launcher URI cannot be executed by RBU's process launcher.
+            // Prefer a concrete command when a merge recorded both forms.
+            (Some(quiet), Some(normal))
+                if crate::util::is_launcher_protocol(quiet)
+                    && !crate::util::is_launcher_protocol(normal) =>
+            {
+                Some(normal)
+            }
+            (Some(quiet), _) => Some(quiet),
+            (None, normal) => normal,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn prefers_a_real_command_over_a_quiet_launcher_uri() {
+        let mut app = AppEntry::new("steam:1", "Game", AppSource::Steam);
+        app.quiet_uninstall_string = Some("steam://uninstall/1".into());
+        app.uninstall_string = Some(r#""C:\Games\Game\uninstall.exe""#.into());
+
+        assert_eq!(
+            app.uninstaller_command(),
+            Some(r#""C:\Games\Game\uninstall.exe""#)
+        );
+    }
+
+    #[test]
+    fn keeps_the_quiet_command_when_both_forms_are_real() {
+        let mut app = AppEntry::new("reg:1", "Game", AppSource::Registry);
+        app.quiet_uninstall_string = Some(r#""C:\Games\Game\uninstall.exe" /S"#.into());
+        app.uninstall_string = Some(r#""C:\Games\Game\uninstall.exe""#.into());
+
+        assert_eq!(
+            app.uninstaller_command(),
+            Some(r#""C:\Games\Game\uninstall.exe" /S"#)
+        );
+    }
+
+    #[test]
+    fn falls_back_to_the_normal_command() {
+        let mut app = AppEntry::new("epic:1", "Game", AppSource::Epic);
+        app.uninstall_string = Some("com.epicgames.launcher://apps/Game?action=uninstall".into());
+
+        assert_eq!(
+            app.uninstaller_command(),
+            Some("com.epicgames.launcher://apps/Game?action=uninstall")
+        );
+    }
+
+    #[test]
+    fn identifies_launcher_game_sources() {
+        for source in [
+            AppSource::Steam,
+            AppSource::Epic,
+            AppSource::Gog,
+            AppSource::Ea,
+            AppSource::Ubisoft,
+        ] {
+            assert!(source.is_game(), "{source:?}");
+        }
+        assert!(!AppSource::Registry.is_game());
+        assert!(!AppSource::Orphaned.is_game());
     }
 }
 

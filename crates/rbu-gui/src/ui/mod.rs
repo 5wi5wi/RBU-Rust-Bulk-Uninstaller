@@ -1,5 +1,6 @@
 pub mod chrome;
 pub mod dead_registry;
+pub mod export;
 pub mod history;
 pub mod inspector;
 pub mod notes;
@@ -908,6 +909,7 @@ pub fn confidence_tone(confidence: ConfidenceLevel) -> Tone {
 pub fn cleanup_status_tone(status: CleanupStatus) -> Tone {
     match status {
         CleanupStatus::Cleaned | CleanupStatus::Recycled => Tone::Success,
+        CleanupStatus::ScheduledForReboot => Tone::Warning,
         CleanupStatus::Failed => Tone::Danger,
         CleanupStatus::Skipped | CleanupStatus::DryRun => Tone::Neutral,
     }
@@ -917,6 +919,7 @@ pub fn cleanup_status_label(status: CleanupStatus) -> &'static str {
     match status {
         CleanupStatus::Cleaned => "Deleted",
         CleanupStatus::Recycled => "Recycled",
+        CleanupStatus::ScheduledForReboot => "On reboot",
         CleanupStatus::Skipped => "Skipped",
         CleanupStatus::Failed => "Failed",
         CleanupStatus::DryRun => "Dry run",

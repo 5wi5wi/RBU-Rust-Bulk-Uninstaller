@@ -3,7 +3,6 @@
 mod cli;
 mod commands;
 mod context;
-mod csv;
 mod exit;
 mod output;
 
@@ -39,7 +38,7 @@ fn main() -> ExitCode {
         }
     };
 
-    let context = Context::new();
+    let context = Context::new(cli.verify_signatures);
     for (folder, error) in &context.known_folder_failures {
         eprintln!(
             "warning: could not resolve {:?} known folder: {}",

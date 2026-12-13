@@ -27,8 +27,26 @@ pub struct SystemPaths {
     pub windows_dir: Option<PathBuf>,
     pub scoop_root: Option<PathBuf>,
     pub steam_root: Option<PathBuf>,
+    /// `%ProgramData%\Epic\EpicGamesLauncher\Data\Manifests`, the launcher's
+    /// per-game `.item` manifest directory.
+    pub epic_manifests: Option<PathBuf>,
     pub winget_packages: Option<PathBuf>,
     pub chocolatey_lib: Option<PathBuf>,
+}
+
+/// `%LOCALAPPDATA%\rbu`, the only per-user root RBU stages files under.
+///
+/// `%TEMP%` is shared with every process on the machine, so predictable names
+/// there can be pre-created by another local user. A per-user root removes that
+/// attack surface for elevated handoffs and updater helpers.
+pub fn rbu_local_dir() -> Option<PathBuf> {
+    let base = std::env::var_os("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("USERPROFILE")
+                .map(|profile| PathBuf::from(profile).join("AppData").join("Local"))
+        })?;
+    Some(base.join("rbu"))
 }
 
 impl SystemPaths {
@@ -64,6 +82,9 @@ impl SystemPaths {
         let documents = user_profile
             .as_ref()
             .map(|profile| profile.join("Documents"));
+        let epic_manifests = program_data
+            .as_ref()
+            .map(|root| root.join(r"Epic\EpicGamesLauncher\Data\Manifests"));
 
         Self {
             program_files: env("ProgramFiles").or_else(|| Some(system_drive.join("Program Files"))),
@@ -94,6 +115,7 @@ impl SystemPaths {
             windows_dir: env("SystemRoot").or_else(|| Some(system_drive.join("Windows"))),
             scoop_root,
             steam_root: None,
+            epic_manifests,
         }
     }
 
@@ -155,6 +177,7 @@ impl SystemPaths {
             windows_dir: Some(root.join("Windows")),
             scoop_root: Some(root.join("scoop")),
             steam_root: Some(root.join("Steam")),
+            epic_manifests: Some(root.join(r"ProgramData\Epic\EpicGamesLauncher\Data\Manifests")),
             winget_packages: Some(root.join(r"LocalAppData\Microsoft\WinGet\Packages")),
             chocolatey_lib: Some(root.join(r"ProgramData\chocolatey\lib")),
         }
@@ -201,6 +224,15 @@ mod tests {
             paths.startup_user,
             Some(temp.path().join(r"OneDrive\Startup"))
         );
+    }
+
+    #[test]
+    fn test_layout_places_epic_manifests_under_program_data() {
+        let root = Path::new("Root");
+        let paths = SystemPaths::for_test(root);
+        let manifests = paths.epic_manifests.as_ref().expect("manifest root");
+        assert!(manifests.starts_with(root));
+        assert!(manifests.ends_with("Manifests"));
     }
 
     #[test]

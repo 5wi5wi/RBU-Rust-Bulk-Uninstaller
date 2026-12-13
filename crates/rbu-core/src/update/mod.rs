@@ -8,6 +8,8 @@ mod archive;
 mod assets;
 mod checksums;
 mod digest;
+mod redirect;
+mod release;
 
 pub use archive::{extract_zip, is_safe_entry_path, staging_target, ExtractError, ExtractSummary};
 pub use assets::{
@@ -16,3 +18,7 @@ pub use assets::{
 };
 pub use checksums::{expected_digest, parse_checksums};
 pub use digest::{sha256_file, Sha256Digest};
+pub use redirect::{is_redirect_status, resolve_redirect, RedirectError, MAX_REDIRECT_HOPS};
+pub use release::{
+    parse_latest_release, valid_release_url, UpdateInfo, Version, RELEASES_URL, RELEASE_API_URL,
+};

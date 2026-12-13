@@ -32,13 +32,14 @@ https://github.com/user-attachments/assets/d515ce5a-6b83-4256-a82d-e5e6eee54c26
 
 ## Features
 
-**Discovery** — scans eight sources in parallel and merges duplicates:
+**Discovery** — scans twelve sources in parallel and merges duplicates:
 
 - Registry uninstall keys in HKLM and HKCU, both 32- and 64-bit views
 - MSI products through the Windows Installer API
 - Microsoft Store / MSIX packages through WinRT
 - Winget, Scoop (including custom roots), and Chocolatey
 - Steam libraries and app manifests
+- Epic Games Launcher, GOG Galaxy, EA App, and Ubisoft Connect game installs
 - Orphaned application folders that no registered provider claims
 
 **Bulk uninstall** — quiet uninstall strings, installer heuristics, a command tokenizer that handles spaces and quotes, and Job Objects that track child processes to completion. MSI installs run one at a time; other installers can run in parallel. Per-app timeouts, retries, skip/abort controls, and a live event stream keep both frontends informed.
@@ -127,6 +128,18 @@ rbu scan-junk "winget:Git.Git" --min-confidence good
 # Startup entries and a full export
 rbu startup list
 rbu export apps.json
+
+# Registry and Program Files cleanup (both preview first)
+rbu dead-registry --dry-run
+rbu program-files --min-confidence good
+rbu program-files --remove --dry-run
+
+# Close whatever holds an uninstaller open instead of skipping the app
+rbu uninstall "winget:Git.Git" --kill-locking
+
+# Restore point and update check
+rbu restore-point create --description "before cleanup"
+rbu update --check
 ```
 
 To remove several apps, pass multiple IDs or a text file with one ID per line:
@@ -147,14 +160,22 @@ rbu uninstall .\apps-to-remove.txt --restore-point
 | `rbu scan-junk <id>` | Scan for leftovers belonging to one app. |
 | `rbu startup <list\|disable\|enable\|delete>` | Manage startup entries. |
 | `rbu export <path.json\|path.csv>` | Export the full discovery report. |
+| `rbu dead-registry` | List dead uninstall registry entries and delete them after a `.reg` backup. |
+| `rbu program-files` | Scan unclaimed Program Files folders and remove selected safe ones. |
+| `rbu restore-point create` | Create a Windows System Restore point. |
+| `rbu update` | Check the GitHub release feed, or apply a verified update. |
 
 ### `rbu list`
 
 | Option | Description |
 | --- | --- |
-| `--source <source>` | Limit results to `registry`, `msi`, `appx`, `winget`, `scoop`, `chocolatey`, `steam`, or `orphaned`. |
+| `--source <source>` | Limit results to `registry`, `msi`, `appx`, `winget`, `scoop`, `chocolatey`, `steam`, `epic`, `gog`, `ea`, `ubisoft`, or `orphaned`. |
 | `--filter <query>` | Match against app ID, display name, or publisher. |
 | `--all`, `--include-system` | Include system components that are hidden by default. |
+| `--dead-only` | Show only registry entries whose uninstall command is already gone. |
+| `--unsigned-only` | Show only apps whose uninstaller is unsigned. Requires `--verify-signatures`. |
+| `--sort <field>` | Sort by `name`, `size`, `date`, or `publisher`. Missing values always sort last. |
+| `--desc` | Reverse the `--sort` order. Not valid without `--sort`. |
 | `--json` | Print JSON instead of tab-separated text. |
 
 ### `rbu uninstall`
@@ -164,6 +185,7 @@ rbu uninstall .\apps-to-remove.txt --restore-point
 | `--quiet` | Prefer quiet uninstall commands and synthesized silent arguments. |
 | `--remove-junk <level>` | After uninstalling, remove leftovers at or above the given confidence. |
 | `--restore-point` | Create a System Restore point before starting. Requires elevation. |
+| `--kill-locking` | Terminate processes holding an uninstaller open instead of skipping the app. |
 | `--dry-run` | Resolve and report the plan without running uninstallers or deleting anything. |
 | `--json` | Print structured JSON results. |
 
@@ -178,6 +200,53 @@ rbu uninstall .\apps-to-remove.txt --restore-point
 
 `list` shows Run/RunOnce registry entries, Startup folder items, and scheduled tasks. `disable`, `enable`, and `delete` take one or more entry IDs and support `--dry-run` and `--json`. The CLI never prompts: if an app must be closed before removal, it skips that app instead of waiting for consent.
 
+### `rbu dead-registry`
+
+Finds uninstall registry keys whose recorded uninstaller no longer exists and deletes them. Every key is exported to a `.reg` file under `%LOCALAPPDATA%\rbu\backups\dead-registry-<timestamp>\` before it is removed; if a backup fails, that key is left untouched. HKLM keys need an elevated terminal.
+
+| Option | Description |
+| --- | --- |
+| `--dry-run` | List the dead entries and the backup folder without writing or deleting anything. |
+| `--json` | Print `entries`, `removals`, and `backup_directory` as JSON. |
+
+Exit status is `3` when at least one key could not be removed (for example, no elevation), `1` when no backup folder can be resolved, and `0` otherwise.
+
+### `rbu program-files`
+
+Scans direct children of the Program Files roots for folders no installed app claims. Empty folders are the default selection; other leftovers appear at lower confidence. Every target is re-checked before deletion: it must still be a direct child of Program Files, must not be a reparse point, and must still be unclaimed. Folders go to the Recycle Bin unless `--permanent` is passed.
+
+| Option | Description |
+| --- | --- |
+| `--remove` | Delete the selected folders. Without this (or `--dry-run`) the command only lists candidates. |
+| `--all` | With `--remove`, delete every reported folder instead of only the default selection. |
+| `--path <dir>` | Delete one specific folder, repeatable. Cannot be combined with `--all`. |
+| `--min-confidence <level>` | Minimum confidence to report and remove: `bad`, `questionable`, `good` (default), or `very-good`. |
+| `--permanent` | Delete permanently instead of using the Recycle Bin. |
+| `--dry-run` | Show the target list and mode without deleting anything. |
+| `--json` | Print the scan report and deletions as JSON. |
+
+Exit status is `3` when at least one folder could not be removed, and `0` otherwise.
+
+### `rbu restore-point create`
+
+Creates a Windows System Restore point. The terminal must already be elevated; RBU reports the same cause (access denied, System Protection disabled, service stopped) that the GUI does instead of exiting silently.
+
+| Option | Description |
+| --- | --- |
+| `--description <text>` | Description stored with the point. Sanitized like the GUI: control characters and repeated whitespace collapse, and the text is capped at 200 characters. Defaults to `RBU manual restore point`. |
+| `--json` | Print `{ "created": true, "description": "..." }`. |
+
+### `rbu update`
+
+Checks GitHub for a newer stable release of RBU. `--apply` downloads the asset for this copy, verifies it against the release `SHA256SUMS.txt`, and then hands it to Inno Setup (installed copy) or the portable file swap. The downloaded payload is deleted if the checksum does not match.
+
+| Option | Description |
+| --- | --- |
+| `--check` | Check only. This is also the default when `--apply` is absent. |
+| `--apply` | Download, verify, and start the update. Cannot be combined with `--check` or `--dry-run`. |
+| `--dry-run` | Print the plan (current version, release, asset, checksum policy) without downloading. |
+| `--json` | Print the check or apply result as JSON. |
+
 ### Exit codes
 
 | Code | Meaning |
@@ -188,7 +257,7 @@ rbu uninstall .\apps-to-remove.txt --restore-point
 | `3` | Partial success: one or more items failed or were skipped, or cleanup failed. |
 | `4` | Success, but a reboot is required. |
 
-In `--json` mode, errors are printed to stdout as `{"error": "..."}`. Logging, when enabled, goes to stderr.
+In `--json` mode, runtime errors are printed to stdout as `{"error": "..."}` with exit code `1`. Argument and usage errors stay on stderr with exit code `2`. Logging, when enabled, goes to stderr.
 
 ## GUI reference
 

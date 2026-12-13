@@ -1,0 +1,20 @@
+{
+  "FormatVersion": 0,
+  "bAppOwned": true,
+  "AppCategories": ["games"],
+  "AppName": "Fortnite",
+  "AppVersion": "++Fortnite+Release-29.10-CL-32058932",
+  "CatalogItemId": "4fe75bbc5a674f4f9b356b5c90567da5",
+  "CatalogNamespace": "fn",
+  "DisplayName": "Fortnite",
+  "InstallLocation": "C:\\Program Files\\Epic Games\\Fortnite",
+  "LaunchExecutable": "FortniteLauncher.exe",
+  "bIsApplication": true,
+  "bIsExecutable": true,
+  "bIsIncompleteInstall": false,
+  "bIsManaged": true,
+  "bIsDlc": false,
+  "bIsRedistributable": false,
+  "InstallSize": 987654321,
+  "TechnicalType": "game"
+}

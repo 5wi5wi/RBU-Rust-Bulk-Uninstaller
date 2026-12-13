@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::model::AppEntry;
 use crate::paths::SystemPaths;
-use crate::ports::{DirEntryMeta, FileSystem};
+use crate::ports::{DeleteMode, DirEntryMeta, FileRemover, FileSystem, RemoveOutcome};
 use crate::safety::{ConfidenceLevel, SafetyEngine};
 use crate::util::normalize_path_key;
 
@@ -42,6 +42,24 @@ pub struct ProgramFilesReport {
     pub candidates: Vec<ProgramFilesCandidate>,
     pub failures: Vec<ProgramFilesFailure>,
     pub roots: Vec<PathBuf>,
+}
+
+/// Outcome of removing one Program Files folder.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProgramFilesDeletion {
+    pub path: PathBuf,
+    pub outcome: Option<RemoveOutcome>,
+    pub error: Option<String>,
+}
+
+impl ProgramFilesDeletion {
+    pub fn failed(path: PathBuf, message: impl Into<String>) -> Self {
+        Self {
+            path,
+            outcome: None,
+            error: Some(message.into()),
+        }
+    }
 }
 
 /// Scans direct child folders of the Program Files roots for unclaimed leftovers.
@@ -191,6 +209,64 @@ impl ProgramFilesScanner {
         });
         report
     }
+
+    /// Remove folders the caller selected, after re-checking every safety rule.
+    ///
+    /// Each target must still be a direct child of one of the scanned roots, a
+    /// real folder rather than a reparse point, and unclaimed by the installed
+    /// applications that remain. A target that fails any check is reported and
+    /// left on disk; nothing is deleted before its own check passes.
+    pub fn delete(
+        &self,
+        targets: &[PathBuf],
+        remaining: &[AppEntry],
+        remover: &dyn FileRemover,
+        mode: DeleteMode,
+    ) -> Vec<ProgramFilesDeletion> {
+        let engine = SafetyEngine::new(self.fs.as_ref(), &self.paths, remaining);
+        targets
+            .iter()
+            .map(|path| {
+                if !self.fs.is_dir(path) {
+                    return ProgramFilesDeletion::failed(path.clone(), "folder no longer exists");
+                }
+                if !self.is_direct_child_of_root(path) {
+                    return ProgramFilesDeletion::failed(
+                        path.clone(),
+                        "folder is not a direct child of Program Files",
+                    );
+                }
+                if self.fs.is_reparse_point(path) {
+                    return ProgramFilesDeletion::failed(path.clone(), "folder is a reparse point");
+                }
+                if engine.assess_unclaimed(path).hard_blocked {
+                    return ProgramFilesDeletion::failed(
+                        path.clone(),
+                        "folder failed the safety review",
+                    );
+                }
+                match remover.remove(path, mode) {
+                    Ok(outcome) => ProgramFilesDeletion {
+                        path: path.clone(),
+                        outcome: Some(outcome),
+                        error: None,
+                    },
+                    Err(error) => ProgramFilesDeletion::failed(path.clone(), error.message),
+                }
+            })
+            .collect()
+    }
+
+    /// True when `path` sits immediately below one of the Program Files roots.
+    fn is_direct_child_of_root(&self, path: &Path) -> bool {
+        let Some(parent) = path.parent() else {
+            return false;
+        };
+        let parent = normalize_path_key(parent);
+        self.roots
+            .iter()
+            .any(|root| normalize_path_key(root) == parent)
+    }
 }
 
 fn display_path(path: &Path) -> String {
@@ -206,7 +282,7 @@ mod tests {
 
     use super::*;
     use crate::model::AppSource;
-    use crate::ports::{DirEntryInfo, FileSystem};
+    use crate::ports::{DirEntryInfo, FileSystem, RemoveError};
     use crate::test_support::InMemoryFileSystem;
     use tempfile::TempDir;
 
@@ -542,5 +618,173 @@ mod tests {
 
         assert!(report.candidates.is_empty());
         assert_eq!(fs.calls_for(&nested_link), 0);
+    }
+
+    #[derive(Debug)]
+    struct RecordingRemover {
+        calls: std::sync::Mutex<Vec<(PathBuf, DeleteMode)>>,
+        outcome: Result<RemoveOutcome, RemoveError>,
+    }
+
+    impl RecordingRemover {
+        fn new(outcome: Result<RemoveOutcome, RemoveError>) -> Self {
+            Self {
+                calls: std::sync::Mutex::new(Vec::new()),
+                outcome,
+            }
+        }
+    }
+
+    impl FileRemover for RecordingRemover {
+        fn remove(&self, path: &Path, mode: DeleteMode) -> Result<RemoveOutcome, RemoveError> {
+            self.calls.lock().unwrap().push((path.to_path_buf(), mode));
+            self.outcome.clone()
+        }
+    }
+
+    #[test]
+    fn deletes_a_valid_unclaimed_direct_child() {
+        let (_temp, paths, root) = fixture();
+        let target = root.join("Leftover");
+        let fs = Arc::new(InMemoryFileSystem::new().with_dir(&target));
+        let remover = RecordingRemover::new(Ok(RemoveOutcome::Recycled));
+        let scanner = ProgramFilesScanner::with_roots(fs, &paths, vec![root]);
+
+        let deletions = scanner.delete(
+            std::slice::from_ref(&target),
+            &[],
+            &remover,
+            DeleteMode::RecycleBin,
+        );
+
+        assert_eq!(deletions.len(), 1);
+        assert_eq!(deletions[0].path, target);
+        assert_eq!(deletions[0].outcome, Some(RemoveOutcome::Recycled));
+        assert!(deletions[0].error.is_none());
+        assert_eq!(
+            *remover.calls.lock().unwrap(),
+            [(target, DeleteMode::RecycleBin)]
+        );
+    }
+
+    #[test]
+    fn permanent_mode_is_forwarded_to_the_remover() {
+        let (_temp, paths, root) = fixture();
+        let target = root.join("Leftover");
+        let fs = Arc::new(InMemoryFileSystem::new().with_dir(&target));
+        let remover = RecordingRemover::new(Ok(RemoveOutcome::PermanentlyDeleted));
+        let scanner = ProgramFilesScanner::with_roots(fs, &paths, vec![root]);
+
+        let deletions = scanner.delete(
+            std::slice::from_ref(&target),
+            &[],
+            &remover,
+            DeleteMode::Permanent,
+        );
+
+        assert_eq!(
+            deletions[0].outcome,
+            Some(RemoveOutcome::PermanentlyDeleted)
+        );
+        assert_eq!(
+            *remover.calls.lock().unwrap(),
+            [(target, DeleteMode::Permanent)]
+        );
+    }
+
+    #[test]
+    fn refuses_a_folder_claimed_by_a_remaining_app() {
+        let (_temp, paths, root) = fixture();
+        let target = root.join("Acme");
+        let fs = Arc::new(InMemoryFileSystem::new().with_dir(&target));
+        let remover = RecordingRemover::new(Ok(RemoveOutcome::Recycled));
+        let scanner = ProgramFilesScanner::with_roots(fs, &paths, vec![root]);
+
+        let deletions = scanner.delete(
+            &[target],
+            &[app_installed_at(target_path(&paths, "Acme"))],
+            &remover,
+            DeleteMode::RecycleBin,
+        );
+
+        assert!(deletions[0].error.is_some());
+        assert!(deletions[0].outcome.is_none());
+        assert!(remover.calls.lock().unwrap().is_empty());
+    }
+
+    fn target_path(paths: &SystemPaths, name: &str) -> PathBuf {
+        paths
+            .program_files
+            .as_ref()
+            .expect("program files")
+            .join(name)
+    }
+
+    #[test]
+    fn refuses_a_folder_that_is_not_a_direct_child() {
+        let (_temp, paths, root) = fixture();
+        let nested = root.join("Vendor").join("Nested");
+        let fs = Arc::new(InMemoryFileSystem::new().with_dir(&nested));
+        let remover = RecordingRemover::new(Ok(RemoveOutcome::Recycled));
+        let scanner = ProgramFilesScanner::with_roots(fs, &paths, vec![root]);
+
+        let deletions = scanner.delete(&[nested], &[], &remover, DeleteMode::RecycleBin);
+
+        assert!(deletions[0]
+            .error
+            .as_deref()
+            .is_some_and(|error| error.contains("direct child")));
+        assert!(remover.calls.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn refuses_a_reparse_point_target() {
+        let (_temp, paths, root) = fixture();
+        let link = root.join("Link");
+        let fs = Arc::new(
+            InMemoryFileSystem::new()
+                .with_dir(&link)
+                .with_reparse_point(&link),
+        );
+        let remover = RecordingRemover::new(Ok(RemoveOutcome::Recycled));
+        let scanner = ProgramFilesScanner::with_roots(fs, &paths, vec![root]);
+
+        let deletions = scanner.delete(&[link], &[], &remover, DeleteMode::RecycleBin);
+
+        assert!(deletions[0]
+            .error
+            .as_deref()
+            .is_some_and(|error| error.contains("reparse point")));
+        assert!(remover.calls.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn refuses_a_target_that_is_already_gone() {
+        let (_temp, paths, root) = fixture();
+        let fs = Arc::new(InMemoryFileSystem::new());
+        let remover = RecordingRemover::new(Ok(RemoveOutcome::Recycled));
+        let scanner = ProgramFilesScanner::with_roots(fs, &paths, vec![root.clone()]);
+
+        let deletions = scanner.delete(&[root.join("Gone")], &[], &remover, DeleteMode::RecycleBin);
+
+        assert!(deletions[0]
+            .error
+            .as_deref()
+            .is_some_and(|error| error.contains("no longer exists")));
+        assert!(remover.calls.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn reports_a_remover_failure_without_a_fake_outcome() {
+        let (_temp, paths, root) = fixture();
+        let target = root.join("Locked");
+        let fs = Arc::new(InMemoryFileSystem::new().with_dir(&target));
+        let remover = RecordingRemover::new(Err(RemoveError::new(32, "file is in use")));
+        let scanner = ProgramFilesScanner::with_roots(fs, &paths, vec![root]);
+
+        let deletions = scanner.delete(&[target], &[], &remover, DeleteMode::RecycleBin);
+
+        assert_eq!(deletions[0].error.as_deref(), Some("file is in use"));
+        assert!(deletions[0].outcome.is_none());
     }
 }

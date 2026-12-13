@@ -1,10 +1,15 @@
-//! Uninstall History modal: recorded removals and the space they reclaimed.
+//! Uninstall History modal: recorded removals, the space they reclaimed, and
+//! the registry backups those runs left behind.
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::sync::mpsc::Sender;
 
 use egui::{Align, CornerRadius, Id, Layout, Margin, Rect, RichText, Stroke, Vec2};
 use egui_extras::{Column, TableBuilder};
 
 use crate::state::history::{
-    format_timestamp, RemovalOutcome, UninstallHistory, UninstallHistoryEntry,
+    backup_reg_files, HistoryView, RemovalOutcome, UninstallHistory, UninstallHistoryEntry,
 };
 use crate::state::view_model::format_size;
 use crate::theme;
@@ -13,6 +18,7 @@ use crate::ui::{
     badge, danger_button, danger_ghost_button, ghost_button, hairline, notice, primary_button,
     secondary_button, Tone,
 };
+use crate::worker::GuiCommand;
 
 /// Wider than the other modals because the history table needs five columns.
 const MODAL_MAX_WIDTH: f32 = 680.0;
@@ -35,10 +41,21 @@ pub struct HistoryUiState {
     /// First click on `Clear history` arms the inline confirmation.
     pub clear_armed: bool,
     pub error: Option<String>,
-    /// Filtered row indices, rebuilt only when the query or the data changes.
-    visible: Vec<usize>,
-    visible_query: String,
-    visible_generation: u64,
+    /// Selected row, by history index. The backup actions act on this entry.
+    pub selected: Option<usize>,
+    /// First click on `Restore .reg` arms the inline confirmation.
+    pub restore_armed: bool,
+    /// The open modal already landed on its newest backup.
+    preselected: bool,
+    /// A restore is in flight; the actions stay disabled until it reports.
+    pub restoring: bool,
+    /// One-line result of the last restore, kept beside the path it touched.
+    notice: Option<String>,
+    /// Backup folder and its `.reg` files, for each entry that has them.
+    backups: BTreeMap<usize, (PathBuf, Vec<PathBuf>)>,
+    backup_generation: Option<u64>,
+    /// Memoized filtered rows and pre-formatted UTC timestamps.
+    view: HistoryView,
 }
 
 impl HistoryUiState {
@@ -47,40 +64,116 @@ impl HistoryUiState {
         self.open = true;
         self.query.clear();
         self.clear_armed = false;
+        self.restore_armed = false;
+        self.restoring = false;
+        self.preselected = false;
         self.error = None;
+        self.notice = None;
+        self.selected = None;
+        // A reopened modal must re-probe the folders: the user may have deleted
+        // them since the last look.
+        self.backups.clear();
+        self.backup_generation = None;
     }
 
     pub fn close(&mut self) {
         self.open = false;
         self.clear_armed = false;
+        self.restore_armed = false;
     }
 
     /// Row indices that match `query`.
     ///
     /// The modal repaints on every pointer move, so the filter must not re-run
     /// unless the query or the history actually changed.
-    fn visible(&mut self, history: &UninstallHistory) -> &[usize] {
-        let stale =
-            self.visible_generation != history.generation() || self.visible_query != self.query;
-        if stale {
-            let query = self.query.trim().to_lowercase();
-            self.visible.clear();
-            self.visible.extend(
-                history
-                    .entries()
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, entry)| entry.matches_lower(&query))
-                    .map(|(index, _)| index),
-            );
-            self.visible_query = self.query.clone();
-            self.visible_generation = history.generation();
+    fn sync(&mut self, history: &UninstallHistory) {
+        self.view.sync(history, &self.query);
+        self.sync_backups(history);
+        self.prune_selection();
+    }
+
+    /// Probes each entry's backup folder once per history generation.
+    fn sync_backups(&mut self, history: &UninstallHistory) {
+        let generation = history.generation();
+        if self.backup_generation == Some(generation) {
+            return;
         }
-        &self.visible
+        self.backup_generation = Some(generation);
+        self.backups.clear();
+        for (index, entry) in history.entries().iter().enumerate() {
+            let Some(directory) = entry.backup_dir.as_deref() else {
+                continue;
+            };
+            let files = backup_reg_files(directory);
+            if !files.is_empty() {
+                self.backups.insert(index, (directory.to_path_buf(), files));
+            }
+        }
+    }
+
+    /// Keeps the selection honest: a row that stopped having backups loses it.
+    fn prune_selection(&mut self) {
+        if let Some(index) = self.selected {
+            if !self.backups.contains_key(&index) {
+                self.selected = None;
+                self.restore_armed = false;
+            }
+        }
+    }
+
+    /// Selects the row a click landed on; rows without backups clear it.
+    pub fn select(&mut self, index: usize) {
+        if self.selected == Some(index) {
+            return;
+        }
+        self.selected = self.backups.contains_key(&index).then_some(index);
+        self.restore_armed = false;
+        self.notice = None;
+    }
+
+    /// Folder and `.reg` files of the selected entry.
+    pub fn selected_backup(&self) -> Option<(&Path, &[PathBuf])> {
+        let index = self.selected?;
+        let (directory, files) = self.backups.get(&index)?;
+        Some((directory.as_path(), files.as_slice()))
+    }
+
+    /// Newest entry that still has backups, so opening History lands on
+    /// something actionable.
+    pub fn newest_backup(&self) -> Option<usize> {
+        self.backups.keys().next().copied()
+    }
+
+    /// Drop the memo when a reload replaces the backing history wholesale,
+    /// because a fresh file starts at generation zero again.
+    pub fn invalidate_view(&mut self) {
+        self.view = HistoryView::default();
+        self.backup_generation = None;
+    }
+
+    /// Folds a restore result back into the modal.
+    pub fn on_restored(&mut self, result: Result<String, String>) {
+        self.restoring = false;
+        self.restore_armed = false;
+        match result {
+            Ok(message) => {
+                self.error = None;
+                self.notice = Some(message);
+            }
+            Err(message) => {
+                self.notice = None;
+                self.error = Some(message);
+            }
+        }
     }
 }
 
-pub fn show(ctx: &egui::Context, state: &mut HistoryUiState, history: &mut UninstallHistory) {
+pub fn show(
+    ctx: &egui::Context,
+    state: &mut HistoryUiState,
+    history: &mut UninstallHistory,
+    commands: &Sender<GuiCommand>,
+) {
     if !state.open {
         return;
     }
@@ -116,21 +209,33 @@ pub fn show(ctx: &egui::Context, state: &mut HistoryUiState, history: &mut Unins
                 }
             });
 
-            let indices: Vec<usize> = state.visible(history).to_vec();
-            let entries = history.entries();
-            let visible: Vec<&UninstallHistoryEntry> =
-                indices.iter().map(|index| &entries[*index]).collect();
+            state.sync(history);
+            // Land once on the newest run that still has a backup, so the
+            // actions below start with a target; after that the selection is
+            // the user's, including a deliberate "no backup" row.
+            if !state.preselected {
+                state.preselected = true;
+                state.selected = state.newest_backup();
+            }
 
             ui.add_space(8.0);
-            if visible.is_empty() {
+            if state.view.is_empty() {
                 empty_state(ui, state, tokens);
             } else {
-                table(ui, &visible, tokens);
+                table(ui, history, state, tokens);
+            }
+
+            if state.selected.is_some() {
+                ui.add_space(8.0);
+                backup_strip(ui, state, tokens, commands);
             }
 
             if let Some(error) = &state.error {
                 ui.add_space(6.0);
                 notice(ui, Tone::Danger, error);
+            } else if let Some(message) = &state.notice {
+                ui.add_space(6.0);
+                notice(ui, Tone::Success, message);
             }
 
             // Pinned footer: neither action scrolls with the table.
@@ -178,7 +283,12 @@ fn stat(ui: &mut egui::Ui, value: String, label: &str, tokens: &theme::Tokens) {
     });
 }
 
-fn table(ui: &mut egui::Ui, entries: &[&UninstallHistoryEntry], tokens: &theme::Tokens) {
+fn table(
+    ui: &mut egui::Ui,
+    history: &UninstallHistory,
+    state: &mut HistoryUiState,
+    tokens: &theme::Tokens,
+) {
     let compact = ui.available_width() < 600.0;
     let (date, source, reclaimed, outcome, gap) = if compact {
         (92.0, 72.0, 76.0, 96.0, 6.0)
@@ -191,6 +301,8 @@ fn table(ui: &mut egui::Ui, entries: &[&UninstallHistoryEntry], tokens: &theme::
             10.0,
         )
     };
+    let view = &state.view;
+    let mut clicked_row = None;
     egui::Frame::new()
         .fill(tokens.surface)
         .stroke(Stroke::new(1.0, tokens.border))
@@ -219,6 +331,7 @@ fn table(ui: &mut egui::Ui, entries: &[&UninstallHistoryEntry], tokens: &theme::
                 .resizable(false)
                 .auto_shrink([false, true])
                 .max_scroll_height(TABLE_HEIGHT)
+                .sense(egui::Sense::click())
                 .cell_layout(Layout::left_to_right(Align::Center))
                 .column(Column::exact(date))
                 .column(Column::remainder().clip(true))
@@ -238,13 +351,17 @@ fn table(ui: &mut egui::Ui, entries: &[&UninstallHistoryEntry], tokens: &theme::
                     header.col(|ui| header_label(ui, "Outcome", tokens, false));
                 })
                 .body(|body| {
-                    body.rows(ROW_HEIGHT, entries.len(), |mut row| {
-                        let entry = entries[row.index()];
+                    body.rows(ROW_HEIGHT, view.indices().len(), |mut row| {
+                        let index = view.indices()[row.index()];
+                        // Only a row that carries a backup is a selection
+                        // target: the strip below it would have nothing to act on.
+                        row.set_selected(state.selected == Some(index));
+                        let entry = &history.entries()[index];
                         row.col(|ui| {
                             row_divider(ui, card, tokens);
                             ui.add_space(CELL_INSET);
                             ui.label(
-                                RichText::new(format_timestamp(entry.timestamp))
+                                RichText::new(view.timestamp(index))
                                     .font(egui::FontId::monospace(11.5))
                                     .color(tokens.text_muted),
                             );
@@ -296,8 +413,116 @@ fn table(ui: &mut egui::Ui, entries: &[&UninstallHistoryEntry], tokens: &theme::
                             );
                         });
                         row.col(|ui| outcome_cell(ui, entry.outcome, tokens));
+
+                        // A click selects the run; an entry whose folder no
+                        // longer holds `.reg` files simply has no strip.
+                        if row.response().clicked() {
+                            clicked_row = Some(index);
+                        }
                     });
                 });
+        });
+    if let Some(index) = clicked_row {
+        state.select(index);
+    }
+}
+
+/// The selected run's registry backup, with the two actions that use it.
+///
+/// Shown only when the run actually wrote `.reg` files: an entry recorded
+/// before RBU backed up registry keys, or whose folder was deleted afterwards,
+/// has nothing to restore and gets no dead controls.
+fn backup_strip(
+    ui: &mut egui::Ui,
+    state: &mut HistoryUiState,
+    tokens: &theme::Tokens,
+    commands: &Sender<GuiCommand>,
+) {
+    let Some((directory, files)) = state.selected_backup() else {
+        return;
+    };
+    let directory = directory.to_path_buf();
+    let path_text = directory.display().to_string();
+    let count = files.len();
+
+    egui::Frame::new()
+        .fill(tokens.well)
+        .stroke(Stroke::new(1.0, tokens.border))
+        .corner_radius(CornerRadius::same(6))
+        .inner_margin(Margin::symmetric(10, 7))
+        .show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            let mut restore = false;
+            ui.horizontal(|ui| {
+                ui.label(theme::semibold("Registry backup", 12.0));
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(&path_text)
+                            .font(egui::FontId::monospace(11.0))
+                            .color(tokens.text_muted),
+                    )
+                    .truncate(),
+                )
+                .on_hover_text(&path_text);
+                ui.label(
+                    RichText::new(format!(
+                        "{count} .reg file{}",
+                        if count == 1 { "" } else { "s" }
+                    ))
+                    .size(11.0)
+                    .color(tokens.text_faint),
+                );
+
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if state.restoring {
+                        ui.spinner();
+                        ui.label(
+                            RichText::new("Restoring…")
+                                .size(11.0)
+                                .color(tokens.text_muted),
+                        );
+                    } else if state.restore_armed {
+                        if danger_button(ui, "Confirm restore").clicked() {
+                            restore = true;
+                        }
+                        if ghost_button(ui, "Keep").clicked() {
+                            state.restore_armed = false;
+                        }
+                    } else {
+                        if secondary_button(ui, "Restore .reg")
+                            .on_hover_text(
+                                "Import these registry backups with reg.exe; nothing is deleted",
+                            )
+                            .clicked()
+                        {
+                            state.restore_armed = true;
+                            state.notice = None;
+                        }
+                        if secondary_button(ui, "Open backup")
+                            .on_hover_text("Open the backup folder in Explorer")
+                            .clicked()
+                        {
+                            let _ = commands.send(GuiCommand::OpenFolder {
+                                path: directory.clone(),
+                            });
+                        }
+                    }
+                });
+            });
+
+            if restore {
+                state.restoring = true;
+                state.restore_armed = false;
+                if commands
+                    .send(GuiCommand::RestoreRegistryBackup {
+                        directory: directory.clone(),
+                    })
+                    .is_err()
+                {
+                    state.restoring = false;
+                    state.error = Some("The engine worker is not running".to_owned());
+                }
+            }
         });
 }
 
@@ -368,6 +593,14 @@ fn outcome_cell(ui: &mut egui::Ui, outcome: RemovalOutcome, tokens: &theme::Toke
                 outcome.label(),
                 Tone::Warning,
                 "The app uninstalled, but at least one leftover could not be removed",
+            );
+        }
+        RemovalOutcome::RebootScheduled => {
+            badge(
+                ui,
+                outcome.label(),
+                Tone::Warning,
+                "Locked leftovers are queued for deletion at the next reboot; their bytes are not reclaimed yet",
             );
         }
         RemovalOutcome::Failed => {
@@ -531,6 +764,7 @@ mod tests {
             source: "Registry".to_owned(),
             reclaimed_bytes: bytes,
             outcome,
+            backup_dir: None,
         }
     }
 
@@ -565,9 +799,40 @@ mod tests {
         history: &mut UninstallHistory,
         state: &mut HistoryUiState,
     ) -> Vec<egui::epaint::ClippedShape> {
+        let (commands, _commands_rx) = std::sync::mpsc::channel();
         paint(900.0, 760.0, theme, |ui| {
-            super::show(ui.ctx(), state, history);
+            super::show(ui.ctx(), state, history, &commands);
         })
+    }
+
+    /// A history whose newest run wrote two `.reg` backups.
+    fn with_backup(dir: &Path) -> (UninstallHistory, std::path::PathBuf) {
+        let backup = dir.join("backups").join("gui-uninstall-1700000000");
+        std::fs::create_dir_all(&backup).unwrap();
+        std::fs::write(backup.join("key-1.reg"), b"Windows Registry Editor").unwrap();
+        std::fs::write(backup.join("key-2.reg"), b"Windows Registry Editor").unwrap();
+        let mut history = UninstallHistory::load(dir.join("uninstall-history.json"));
+        // `record` reverses the batch, so the last entry becomes row 0.
+        history
+            .record(vec![
+                entry(
+                    "Dead Key",
+                    1_700_100_000,
+                    0,
+                    RemovalOutcome::DeadEntryRemoved,
+                ),
+                UninstallHistoryEntry {
+                    backup_dir: Some(backup.clone()),
+                    ..entry(
+                        "Ghost App",
+                        1_700_000_000,
+                        3_072,
+                        RemovalOutcome::Uninstalled,
+                    )
+                },
+            ])
+            .unwrap();
+        (history, backup)
     }
 
     /// Painted audit of the populated modal in both themes: 680px radius-10 card,
@@ -715,8 +980,9 @@ mod tests {
         // The first activation only arms the confirmation.
         state.clear_armed = true;
         assert_eq!(history.total_removals(), 3);
+        let (commands, _commands_rx) = std::sync::mpsc::channel();
         let shapes = paint(900.0, 760.0, ThemeSetting::Light, |ui| {
-            super::show(ui.ctx(), &mut state, &mut history);
+            super::show(ui.ctx(), &mut state, &mut history, &commands);
         });
         let painted = texts(&shapes);
         assert!(painted.iter().any(|(text, _)| text == "Confirm clear"));
@@ -732,8 +998,9 @@ mod tests {
             open: true,
             ..HistoryUiState::default()
         };
+        let (commands, _commands_rx) = std::sync::mpsc::channel();
         let shapes = paint(560.0, 700.0, ThemeSetting::Light, |ui| {
-            super::show(ui.ctx(), &mut state, &mut history);
+            super::show(ui.ctx(), &mut state, &mut history, &commands);
         });
         let cards = rects_with_radius(&shapes, 10);
         assert!(
@@ -742,5 +1009,130 @@ mod tests {
                 .any(|rect| rect.width() < 520.0 && rect.width() > 400.0),
             "the modal must shrink with the viewport, got {cards:?}"
         );
+    }
+
+    /// The backup strip in both themes: the two actions, the `.reg` count, an
+    /// opaque panel hairline, and no text cut by a clip box.
+    #[test]
+    fn backup_strip_paints_both_actions_in_both_themes() {
+        for theme_setting in THEMES {
+            let dir = tempfile::tempdir().unwrap();
+            let (mut history, backup) = with_backup(dir.path());
+            let mut state = HistoryUiState {
+                open: true,
+                ..HistoryUiState::default()
+            };
+            let shapes = paint_modal(theme_setting, &mut history, &mut state);
+            let painted = texts(&shapes);
+            let has = |label: &str| painted.iter().any(|(text, _)| text == label);
+
+            // Opening the modal lands on the newest run that has a backup.
+            assert_eq!(
+                state
+                    .selected
+                    .and_then(|index| history.entries().get(index))
+                    .map(|entry| entry.display_name.as_str()),
+                Some("Ghost App"),
+                "the strip opens on the run whose backups still exist"
+            );
+            for label in [
+                "Registry backup",
+                "Open backup",
+                "Restore .reg",
+                "2 .reg files",
+                "Ghost App",
+            ] {
+                assert!(has(label), "{theme_setting:?}: {label:?} is not painted");
+            }
+            // The full path is in the tooltip, not squeezed into the strip.
+            assert!(
+                painted
+                    .iter()
+                    .any(|(text, _)| text.contains("gui-uninstall-1700000000")),
+                "{theme_setting:?}: the backup folder is not named"
+            );
+            assert!(
+                clipped_text(&shapes).is_empty(),
+                "{theme_setting:?}: backup strip text is clipped: {:?}",
+                clipped_text(&shapes)
+            );
+            // Secondary buttons carry the 3:1 control outline in both themes.
+            let tokens = theme::tokens_for(theme_setting == ThemeSetting::Dark);
+            assert!(
+                shapes.iter().any(|clipped| matches!(
+                    &clipped.shape,
+                    egui::Shape::Rect(rect)
+                        if rect.stroke.color == tokens.control_border
+                            && (rect.stroke.width - 1.0).abs() < f32::EPSILON
+                )),
+                "{theme_setting:?}: the strip buttons have no control outline"
+            );
+            // The restored path is the folder the run recorded.
+            assert_eq!(
+                state
+                    .selected_backup()
+                    .map(|(dir, files)| (dir, files.len())),
+                Some((backup.as_path(), 2))
+            );
+        }
+    }
+
+    /// A stale folder leaves no action on screen; a fresh result turns into a
+    /// success notice, and the confirm step never fires twice.
+    #[test]
+    fn backup_actions_track_the_folder_and_the_confirmation() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut history, backup) = with_backup(dir.path());
+        std::fs::remove_dir_all(&backup).unwrap();
+
+        let mut state = HistoryUiState {
+            open: true,
+            ..HistoryUiState::default()
+        };
+        let shapes = paint_modal(ThemeSetting::Light, &mut history, &mut state);
+        let painted = texts(&shapes);
+        assert!(!painted.iter().any(|(text, _)| text == "Restore .reg"));
+        assert_eq!(state.selected, None, "a deleted folder is not selectable");
+
+        // With the folder back, arming swaps the pair for a confirmation.
+        std::fs::create_dir_all(&backup).unwrap();
+        std::fs::write(backup.join("key-1.reg"), b"x").unwrap();
+        let mut state = HistoryUiState {
+            open: true,
+            selected: Some(0),
+            restore_armed: true,
+            ..HistoryUiState::default()
+        };
+        let shapes = paint_modal(ThemeSetting::Dark, &mut history, &mut state);
+        let painted = texts(&shapes);
+        assert!(painted.iter().any(|(text, _)| text == "Confirm restore"));
+        assert!(painted.iter().any(|(text, _)| text == "Keep"));
+        assert!(!painted.iter().any(|(text, _)| text == "Restore .reg"));
+
+        state.on_restored(Ok("Restored 1 registry backup(s)".into()));
+        assert!(!state.restoring);
+        assert!(!state.restore_armed);
+        let shapes = paint_modal(ThemeSetting::Dark, &mut history, &mut state);
+        let painted = texts(&shapes);
+        assert!(
+            painted
+                .iter()
+                .any(|(text, _)| text.starts_with("Restored 1 registry backup")),
+            "the success notice is painted"
+        );
+        assert!(
+            !painted.iter().any(|(text, _)| text == "Confirm restore"),
+            "a finished restore disarms the confirmation"
+        );
+
+        // Selecting a run with no backups drops the strip instead of acting on
+        // the previous run's folder.
+        state.select(1);
+        assert_eq!(state.selected, None);
+        assert!(state.selected_backup().is_none());
+        let shapes = paint_modal(ThemeSetting::Dark, &mut history, &mut state);
+        let painted = texts(&shapes);
+        assert!(!painted.iter().any(|(text, _)| text == "Restore .reg"));
+        assert!(!painted.iter().any(|(text, _)| text == "Registry backup"));
     }
 }

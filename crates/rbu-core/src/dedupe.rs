@@ -64,6 +64,31 @@ pub fn dedupe(apps: Vec<AppEntry>) -> Vec<AppEntry> {
         }
     }
 
+    // Launcher metadata and the Uninstall registry sometimes describe the same
+    // installation while one side lacks a publisher. When a game provider is
+    // involved, match on normalized name and version, but never across two
+    // different concrete install locations.
+    let mut name_versions: HashMap<(String, String), Vec<usize>> = HashMap::new();
+    for (index, app) in apps.iter().enumerate() {
+        if let Some(key) = name_version_key(app) {
+            name_versions.entry(key).or_default().push(index);
+        }
+    }
+    for indexes in name_versions.values() {
+        if indexes.len() < 2 || !indexes.iter().any(|&index| apps[index].source.is_game()) {
+            continue;
+        }
+        for (position, &left) in indexes.iter().enumerate() {
+            for &right in &indexes[position + 1..] {
+                if (apps[left].source.is_game() || apps[right].source.is_game())
+                    && locations_compatible(&apps[left], &apps[right])
+                {
+                    groups.union(left, right);
+                }
+            }
+        }
+    }
+
     let mut buckets: BTreeMap<usize, Vec<AppEntry>> = BTreeMap::new();
     for (index, app) in apps.into_iter().enumerate() {
         buckets.entry(groups.find(index)).or_default().push(app);
@@ -80,6 +105,18 @@ fn merge_group(mut group: Vec<AppEntry>) -> AppEntry {
 
     let all_orphaned = group.iter().all(|app| app.is_orphaned);
     let mut merged = group[0].clone();
+    // The MSI provider falls back to the raw `{GUID}` product code when the
+    // Windows Installer API reports no name; another member of the group (a
+    // Registry entry) usually carries the human-readable DisplayName.
+    if is_raw_guid_name(&merged.display_name) {
+        if let Some(name) = group
+            .iter()
+            .map(|app| app.display_name.as_str())
+            .find(|name| !is_raw_guid_name(name))
+        {
+            merged.display_name = name.to_string();
+        }
+    }
 
     for other in group.iter().skip(1) {
         fill(&mut merged.publisher, &other.publisher);
@@ -117,12 +154,75 @@ fn merge_group(mut group: Vec<AppEntry>) -> AppEntry {
     }
 
     merged.is_orphaned = all_orphaned;
+
+    // Keep the launcher identity when a game provider also discovered this
+    // installation. The canonical entry still supplies the stable id, the
+    // human-readable name, the uninstall registry key and the real command.
+    if let Some(game) = group.iter().find(|app| app.source.is_game()) {
+        merged.source = game.source;
+    }
+
+    // A launcher protocol URI is a fallback, not a real uninstaller. Prefer the
+    // concrete command contributed by another member of the merged group.
+    if merged
+        .uninstall_string
+        .as_deref()
+        .is_some_and(crate::util::is_launcher_protocol)
+    {
+        if let Some(command) = group
+            .iter()
+            .filter_map(|app| app.uninstall_string.as_deref())
+            .find(|command| !crate::util::is_launcher_protocol(command))
+        {
+            merged.uninstall_string = Some(command.to_owned());
+        }
+    }
+
     merged
+}
+
+/// True for a bare `{GUID}` display name: the fallback the MSI provider uses
+/// when the Windows Installer API cannot report a product name.
+fn is_raw_guid_name(name: &str) -> bool {
+    let Some(inner) = name
+        .trim()
+        .strip_prefix('{')
+        .and_then(|rest| rest.strip_suffix('}'))
+    else {
+        return false;
+    };
+    inner.len() == 36
+        && inner
+            .chars()
+            .all(|character| character.is_ascii_hexdigit() || character == '-')
 }
 
 fn fill<T: Clone>(target: &mut Option<T>, source: &Option<T>) {
     if target.is_none() {
         *target = source.clone();
+    }
+}
+
+fn name_version_key(app: &AppEntry) -> Option<(String, String)> {
+    let name = normalize_name_key(&app.display_name);
+    let version = app.version.as_deref()?.trim().to_lowercase();
+    (!name.is_empty() && !version.is_empty()).then_some((name, version))
+}
+
+/// Two locations can describe one install when at least one side records none,
+/// but two different concrete locations always describe different installs.
+fn locations_compatible(left: &AppEntry, right: &AppEntry) -> bool {
+    match (
+        left.install_location
+            .as_deref()
+            .and_then(mergeable_location),
+        right
+            .install_location
+            .as_deref()
+            .and_then(mergeable_location),
+    ) {
+        (Some(left), Some(right)) => left == right,
+        _ => true,
     }
 }
 
@@ -134,7 +234,11 @@ fn source_priority(source: AppSource) -> u8 {
         AppSource::Winget => 5,
         AppSource::Chocolatey => 4,
         AppSource::Scoop => 3,
-        AppSource::Steam => 2,
+        AppSource::Steam
+        | AppSource::Epic
+        | AppSource::Gog
+        | AppSource::Ea
+        | AppSource::Ubisoft => 2,
         AppSource::Orphaned => 1,
     }
 }
@@ -358,6 +462,118 @@ mod tests {
         let merged = dedupe(vec![orphan, registry]);
         assert_eq!(merged.len(), 1);
         assert!(!merged[0].is_orphaned);
+    }
+
+    #[test]
+    fn prefers_a_readable_registry_name_over_an_msi_guid() {
+        let code = "{11111111-2222-3333-4444-555555555555}";
+        let mut msi = app(&format!("msi:{code}"), code, AppSource::Msi);
+        msi.installer_type = InstallerType::Msi;
+        msi.uninstall_string = Some(format!("msiexec.exe /x {code}"));
+        let mut registry = app("reg:1", "Demo Suite", AppSource::Registry);
+        registry.uninstall_string = Some(format!("MsiExec.exe /X{code}"));
+
+        let merged = dedupe(vec![registry, msi]);
+
+        assert_eq!(merged.len(), 1);
+        assert_eq!(
+            merged[0].display_name, "Demo Suite",
+            "the canonical MSI entry must borrow the Registry DisplayName"
+        );
+    }
+
+    #[test]
+    fn keeps_the_guid_fallback_when_no_group_member_is_readable() {
+        let code = "{11111111-2222-3333-4444-555555555555}";
+        let mut msi = app(&format!("msi:{code}"), code, AppSource::Msi);
+        msi.installer_type = InstallerType::Msi;
+        msi.uninstall_string = Some(format!("msiexec.exe /x {code}"));
+
+        let merged = dedupe(vec![msi]);
+
+        assert_eq!(merged[0].display_name, code);
+    }
+
+    #[test]
+    fn merges_each_game_provider_with_registry_and_keeps_game_identity() {
+        for source in [
+            AppSource::Epic,
+            AppSource::Gog,
+            AppSource::Ea,
+            AppSource::Ubisoft,
+        ] {
+            let uninstall_key = crate::ports::RegistryKey::new(
+                crate::ports::RegistryHive::Hklm,
+                crate::ports::RegistryView::Native32,
+                r"Software\Microsoft\Windows\CurrentVersion\Uninstall\Game",
+            );
+            let mut registry = app("reg:1", "Game", AppSource::Registry);
+            registry.install_location = Some(r"C:\Games\Game".into());
+            registry.uninstall_string = Some(r#""C:\Games\Game\uninstall.exe""#.into());
+            registry.registry_key = Some(uninstall_key.clone());
+
+            let mut game = app("game:1", "Game", source);
+            game.install_location = Some(r"c:\games\game\".into());
+            game.uninstall_string =
+                Some("com.epicgames.launcher://apps/Game?action=uninstall".into());
+            game.version = Some("1.0".into());
+            game.estimated_size_bytes = Some(42);
+
+            let merged = dedupe(vec![registry, game]);
+            assert_eq!(merged.len(), 1, "{source:?}");
+            assert_eq!(merged[0].display_name, "Game");
+            assert_eq!(merged[0].source, source, "game identity is preserved");
+            assert_eq!(
+                merged[0].uninstall_string.as_deref(),
+                Some(r#""C:\Games\Game\uninstall.exe""#),
+                "the real registry uninstaller wins"
+            );
+            assert_eq!(merged[0].registry_key.as_ref(), Some(&uninstall_key));
+            assert_eq!(merged[0].version.as_deref(), Some("1.0"));
+            assert_eq!(merged[0].estimated_size_bytes, Some(42));
+        }
+    }
+
+    #[test]
+    fn merges_game_entries_with_registry_by_name_and_version_without_location() {
+        let mut game = app("gog:120", "Cyberpunk 2077", AppSource::Gog);
+        game.version = Some("2.1".into());
+        game.install_location = Some(r"D:\Games\Cyberpunk 2077".into());
+        let mut registry = app("reg:1", "cyberpunk 2077", AppSource::Registry);
+        registry.version = Some("2.1".into());
+
+        let merged = dedupe(vec![game, registry]);
+        assert_eq!(merged.len(), 1);
+        assert_eq!(merged[0].source, AppSource::Gog);
+    }
+
+    #[test]
+    fn does_not_merge_game_and_registry_entries_at_different_locations() {
+        let mut game = app("ea:1", "Battlefield", AppSource::Ea);
+        game.version = Some("1.0".into());
+        game.install_location = Some(r"D:\Games\Battlefield".into());
+        let mut registry = app("reg:1", "Battlefield", AppSource::Registry);
+        registry.version = Some("1.0".into());
+        registry.install_location = Some(r"C:\Program Files\EA Games\Battlefield".into());
+
+        assert_eq!(dedupe(vec![game, registry]).len(), 2);
+    }
+
+    #[test]
+    fn prefers_a_real_uninstaller_over_a_launcher_protocol() {
+        let mut registry = app("reg:1", "Game", AppSource::Registry);
+        registry.install_location = Some(r"C:\Games\Game".into());
+        registry.uninstall_string = Some("steam://uninstall/1".into());
+
+        let mut steam = app("steam:1", "Game", AppSource::Steam);
+        steam.install_location = Some(r"C:\Games\Game".into());
+        steam.uninstall_string = Some(r#""C:\Games\Game\uninstall.exe""#.into());
+
+        let merged = dedupe(vec![registry, steam]);
+        assert_eq!(
+            merged[0].uninstall_string.as_deref(),
+            Some(r#""C:\Games\Game\uninstall.exe""#)
+        );
     }
 
     #[test]

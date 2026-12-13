@@ -65,6 +65,7 @@ pub(super) fn show(
             app.quiet_uninstall_string
                 .as_deref()
                 .is_none_or(|value| value.trim().is_empty())
+                && !wizard.options.quiet_overrides.contains_key(&app.id)
         })
         .count();
     if missing_quiet > 0 {
@@ -75,6 +76,19 @@ pub(super) fn show(
             &format!(
                 "{missing_quiet} app(s) have no quiet command and may show an interactive uninstaller."
             ),
+        );
+    }
+    let overridden = wizard
+        .apps
+        .iter()
+        .filter(|app| wizard.options.quiet_overrides.contains_key(&app.id))
+        .count();
+    if overridden > 0 && wizard.options.quiet {
+        ui.add_space(8.0);
+        notice(
+            ui,
+            Tone::Accent,
+            &format!("{overridden} app(s) run with custom quiet flags saved in the Inspector."),
         );
     }
     if !wizard.options.backup_registry {
@@ -93,7 +107,7 @@ pub(super) fn show(
             if commands
                 .send(GuiCommand::StartUninstall {
                     app_ids: ids,
-                    options: wizard.options,
+                    options: wizard.options.clone(),
                 })
                 .is_err()
             {

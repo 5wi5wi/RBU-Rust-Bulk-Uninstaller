@@ -1,10 +1,11 @@
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::PathBuf;
 
 use rbu_core::util::{normalize_path_key, path_is_within};
 use rbu_core::{
     AppEntry, CleanupStatus, ConfidenceLevel, JunkCandidate, JunkFailure, JunkKind, LockingProcess,
-    QueueEvent, QueueItemStatus, QueueResult, QueueSummary, RegistryHive, SystemPaths,
-    UninstallOptions,
+    QueueEvent, QueueItemStatus, QueueResult, QueueSummary, RegistryHive, StartupScope,
+    SystemPaths, UninstallOptions,
 };
 use serde::{Deserialize, Serialize};
 
@@ -23,13 +24,16 @@ pub enum WizardStep {
     Done,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct WizardOptions {
     pub quiet: bool,
     pub restore_point: bool,
     pub kill_locking: bool,
     pub backup_registry: bool,
+    /// Per-app silent flags captured when the run opened, so the Review step,
+    /// the queue and a resumed session all see the same overrides.
+    pub quiet_overrides: BTreeMap<String, String>,
 }
 
 impl Default for WizardOptions {
@@ -39,16 +43,18 @@ impl Default for WizardOptions {
             restore_point: true,
             kill_locking: false,
             backup_registry: true,
+            quiet_overrides: BTreeMap::new(),
         }
     }
 }
 
 impl WizardOptions {
-    pub fn uninstall_options(self) -> UninstallOptions {
+    pub fn uninstall_options(&self) -> UninstallOptions {
         UninstallOptions {
             quiet: self.quiet,
             create_restore_point: self.restore_point,
             auto_kill_locking_processes: self.kill_locking,
+            quiet_overrides: self.quiet_overrides.clone(),
             ..UninstallOptions::default()
         }
     }
@@ -102,6 +108,7 @@ impl WizardPreferences {
             kill_locking: self.kill_locking,
             restore_point: self.restore_point,
             backup_registry: self.backup_registry,
+            quiet_overrides: BTreeMap::new(),
         }
     }
 }
@@ -109,18 +116,69 @@ impl WizardPreferences {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ConsentPrompt {
     pub app_id: String,
+    pub display_name: String,
     pub processes: Vec<LockingProcess>,
     pub timeout_ms: u64,
+    /// When the prompt was raised, so the modal can count down real remaining
+    /// time instead of re-printing the configured total.
+    pub requested_at: std::time::Instant,
+}
+
+impl ConsentPrompt {
+    /// Whole seconds left before the queue stops waiting, rounded up so the
+    /// final second still reads as 1.
+    pub fn remaining_seconds(&self, now: std::time::Instant) -> u64 {
+        let elapsed = now.saturating_duration_since(self.requested_at);
+        let timeout = std::time::Duration::from_millis(self.timeout_ms);
+        timeout.saturating_sub(elapsed).as_millis().div_ceil(1_000) as u64
+    }
+}
+
+/// Progress of one manual-review leftover action.
+///
+/// Services and scheduled tasks are never deleted automatically, so the review
+/// step offers a repair action per row instead. The state machine is explicit
+/// because the buttons, the tooltip, and the row status all read from it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum ManualAction {
+    #[default]
+    Idle,
+    /// The command is in flight; every action on the row is blocked.
+    Busy,
+    /// Finished with a one-line result the row shows.
+    Done(String),
+    /// Finished with an error the row shows.
+    Failed(String),
+}
+
+impl ManualAction {
+    pub fn is_busy(&self) -> bool {
+        matches!(self, Self::Busy)
+    }
+
+    pub fn is_finished(&self) -> bool {
+        matches!(self, Self::Done(_) | Self::Failed(_))
+    }
+
+    /// Result text, without the outcome it belongs to.
+    pub fn message(&self) -> Option<&str> {
+        match self {
+            Self::Done(message) | Self::Failed(message) => Some(message),
+            Self::Idle | Self::Busy => None,
+        }
+    }
 }
 
 pub struct WizardState {
     pub open: bool,
     pub step: WizardStep,
     pub apps: Vec<AppEntry>,
+    /// Display names of protected apps the queue refused to take. The Review
+    /// step shows them so the skip is never silent.
+    pub protected_skipped: Vec<String>,
     pub options: WizardOptions,
     pub log: Vec<String>,
     pub results: Vec<QueueResult>,
-    skipped: Vec<QueueResult>,
     pub total: usize,
     pub finished: usize,
     pub consent: Option<ConsentPrompt>,
@@ -130,6 +188,14 @@ pub struct WizardState {
     pub leftover_scanning: bool,
     pub cleanup: Option<rbu_core::CleanupReport>,
     pub cleanup_pending: bool,
+    /// Folder the cleanup wrote the `.reg` backups to, when it backed any up.
+    cleanup_backup_dir: Option<PathBuf>,
+    /// Manual-review action state, keyed by leftover candidate id.
+    manual: BTreeMap<String, ManualAction>,
+    /// Startup scope of each scheduled-task leftover, resolved by the worker
+    /// when the scan finished. A machine-wide task cannot be disabled from an
+    /// unelevated process, so the row must know before the click.
+    task_scopes: BTreeMap<String, StartupScope>,
     pub aborted: bool,
     pub error: Option<String>,
     /// At least one uninstall or leftover cleanup succeeded.
@@ -144,10 +210,10 @@ impl Default for WizardState {
             open: false,
             step: WizardStep::Review,
             apps: Vec::new(),
+            protected_skipped: Vec::new(),
             options: WizardOptions::default(),
             log: Vec::new(),
             results: Vec::new(),
-            skipped: Vec::new(),
             total: 0,
             finished: 0,
             consent: None,
@@ -157,6 +223,9 @@ impl Default for WizardState {
             leftover_scanning: false,
             cleanup: None,
             cleanup_pending: false,
+            cleanup_backup_dir: None,
+            manual: BTreeMap::new(),
+            task_scopes: BTreeMap::new(),
             aborted: false,
             error: None,
             did_modify_apps: false,
@@ -181,10 +250,10 @@ impl WizardState {
         self.open = true;
         self.step = WizardStep::Review;
         self.apps = apps;
+        self.protected_skipped.clear();
         self.options = options;
         self.log.clear();
         self.results.clear();
-        self.skipped.clear();
         self.total = 0;
         self.finished = 0;
         self.consent = None;
@@ -194,6 +263,9 @@ impl WizardState {
         self.leftover_scanning = false;
         self.cleanup = None;
         self.cleanup_pending = false;
+        self.cleanup_backup_dir = None;
+        self.manual.clear();
+        self.task_scopes.clear();
         self.aborted = false;
         self.error = None;
         self.did_modify_apps = false;
@@ -265,7 +337,6 @@ impl WizardState {
         let mut ids: Vec<String> = self
             .results
             .iter()
-            .chain(self.skipped.iter())
             .filter(|result| {
                 matches!(
                     result.status,
@@ -301,7 +372,6 @@ impl WizardState {
         self.total = self.apps.len();
         self.finished = 0;
         self.results.clear();
-        self.skipped.clear();
         self.log.clear();
         self.aborted = false;
         self.error = None;
@@ -348,13 +418,16 @@ impl WizardState {
             )),
             QueueEvent::AppAwaitingKillConsent {
                 app_id,
+                display_name,
                 processes,
                 timeout_ms,
             } => {
                 self.consent = Some(ConsentPrompt {
                     app_id,
+                    display_name,
                     processes,
                     timeout_ms,
+                    requested_at: std::time::Instant::now(),
                 });
             }
             QueueEvent::AppKillingProcesses { app_id, processes } => {
@@ -392,31 +465,6 @@ impl WizardState {
                 ));
                 self.results.push(result);
             }
-            QueueEvent::AppSkipped { app_id, reason } => {
-                if self
-                    .consent
-                    .as_ref()
-                    .is_some_and(|prompt| prompt.app_id == app_id)
-                {
-                    self.consent = None;
-                }
-                self.finished = self.finished.saturating_add(1);
-                let (display_name, installer_type) = self
-                    .apps
-                    .iter()
-                    .find(|app| app.id == app_id)
-                    .map(|app| (app.display_name.clone(), app.installer_type))
-                    .unwrap_or((app_id.clone(), rbu_core::InstallerType::default()));
-                let mut result = QueueResult::new(
-                    app_id.clone(),
-                    display_name,
-                    installer_type,
-                    QueueItemStatus::Skipped,
-                );
-                result.message = Some(reason.clone());
-                self.skipped.push(result);
-                self.log.push(format!("Skipped {app_id}: {reason}"));
-            }
             QueueEvent::QueueAborted { reason } => {
                 self.aborted = true;
                 self.log.push(format!("Queue aborted: {reason}"));
@@ -427,16 +475,9 @@ impl WizardState {
                 let failed = summary.failed();
                 let skipped = summary.skipped();
                 self.results = summary.results;
-                for result in self.skipped.drain(..) {
-                    if !self
-                        .results
-                        .iter()
-                        .any(|existing| existing.app_id == result.app_id)
-                    {
-                        self.results.push(result);
-                    }
-                }
-                self.did_modify_apps |= succeeded > 0;
+                // A reboot-pending removal still changed the machine, so it must
+                // also trigger the post-wizard rescan of installed apps.
+                self.did_modify_apps |= succeeded > 0 || reboot_required > 0;
                 self.aborted = summary.aborted;
                 self.finished = self.results.len();
                 self.consent = None;
@@ -455,6 +496,9 @@ impl WizardState {
         self.leftovers.clear();
         self.leftover_selected.clear();
         self.leftover_failures.clear();
+        self.cleanup_backup_dir = None;
+        self.manual.clear();
+        self.task_scopes.clear();
     }
 
     pub fn on_leftovers(&mut self, leftovers: Vec<JunkCandidate>, failures: Vec<JunkFailure>) {
@@ -469,6 +513,48 @@ impl WizardState {
             .collect();
         self.leftovers = leftovers;
         self.leftover_failures = failures;
+        // A rescan invalidates both the action results and the scope ledger.
+        self.manual.clear();
+        self.task_scopes.clear();
+    }
+
+    /// Record the startup scope the worker resolved for each scheduled-task
+    /// leftover, so the row can gate its disable action before the click.
+    pub fn set_task_scopes(&mut self, scopes: BTreeMap<String, StartupScope>) {
+        self.task_scopes = scopes;
+    }
+
+    /// Resolved scope of a scheduled-task leftover, when the worker found one.
+    pub fn task_scope(&self, candidate_id: &str) -> Option<StartupScope> {
+        self.task_scopes.get(candidate_id).copied()
+    }
+
+    /// Manual-review state of one candidate; every untracked row is `Idle`.
+    pub fn manual_action(&self, candidate_id: &str) -> ManualAction {
+        self.manual.get(candidate_id).cloned().unwrap_or_default()
+    }
+
+    /// Marks a row busy and reports whether the caller should send the command.
+    ///
+    /// Refuses while another action on the same row is in flight; a finished
+    /// row may run again, because "Disable task" is idempotent and a failed
+    /// import may be retried after the user fixes the cause.
+    pub fn begin_manual_action(&mut self, candidate_id: &str) -> bool {
+        if self.manual_action(candidate_id).is_busy() {
+            return false;
+        }
+        self.manual
+            .insert(candidate_id.to_owned(), ManualAction::Busy);
+        true
+    }
+
+    /// Folds a manual action's result back into the row.
+    pub fn finish_manual_action(&mut self, candidate_id: &str, result: Result<String, String>) {
+        let state = match result {
+            Ok(message) => ManualAction::Done(message),
+            Err(message) => ManualAction::Failed(message),
+        };
+        self.manual.insert(candidate_id.to_owned(), state);
     }
 
     pub fn on_leftover_failure(&mut self, message: String) {
@@ -482,11 +568,61 @@ impl WizardState {
         self.did_modify_apps |= report.results.iter().any(|result| {
             matches!(
                 result.status,
-                CleanupStatus::Cleaned | CleanupStatus::Recycled
+                CleanupStatus::Cleaned
+                    | CleanupStatus::Recycled
+                    | CleanupStatus::ScheduledForReboot
             )
         });
+        if report.requires_reboot() {
+            self.log.push(format!(
+                "{} leftover(s) scheduled for deletion on reboot",
+                report.scheduled_for_reboot()
+            ));
+        }
+        // The engine owns the folder name; the history entry only stores it.
+        self.cleanup_backup_dir = report.backup_directory.clone();
         self.cleanup = Some(report);
         self.step = WizardStep::Done;
+    }
+
+    /// Locked leftovers still worth offering the reboot fallback for.
+    ///
+    /// Only candidates the safety engine already passed and whose normal delete
+    /// failed because a process holds them: everything else failed for a reason
+    /// a reboot would not fix, so offering it would be a lie.
+    pub fn locked_leftovers(&self) -> Vec<&JunkCandidate> {
+        let Some(report) = &self.cleanup else {
+            return Vec::new();
+        };
+        report
+            .locked_paths
+            .iter()
+            .filter_map(|path| {
+                self.leftovers
+                    .iter()
+                    .find(|candidate| candidate.path.as_deref() == Some(path.as_path()))
+            })
+            .filter(|candidate| is_selectable(candidate))
+            .filter(|candidate| {
+                // Already queued for the next reboot: nothing left to offer.
+                !report.results.iter().any(|result| {
+                    result.candidate_id == candidate.id
+                        && result.status == CleanupStatus::ScheduledForReboot
+                })
+            })
+            .collect()
+    }
+
+    /// Re-runs cleanup for the locked leftovers with the reboot fallback on.
+    ///
+    /// The engine owns every rule (safety re-check, lock-only, opt-in), so this
+    /// only forwards the ids that failed a normal delete.
+    pub fn begin_reboot_schedule(&mut self) -> bool {
+        if self.cleanup_pending {
+            return false;
+        }
+        self.cleanup_pending = true;
+        true
     }
 
     pub fn on_cleanup_failure(&mut self, message: String) {
@@ -515,6 +651,13 @@ impl WizardState {
         // A shared candidate splits its size evenly so the sum stays accurate.
         let mut leftover_bytes: BTreeMap<String, u64> = BTreeMap::new();
         let mut partial: BTreeSet<String> = BTreeSet::new();
+        // Scheduled for the next reboot: the bytes are still on disk, so they
+        // are recorded as a pending outcome rather than as reclaimed space.
+        let mut reboot_scheduled: BTreeSet<String> = BTreeSet::new();
+        // Apps whose registry leftovers went through the run's `.reg` backup:
+        // a deleted key and a failed delete both leave the backup on disk, so
+        // both can be restored from the History modal.
+        let mut backed_up: BTreeSet<String> = BTreeSet::new();
         if let Some(report) = &self.cleanup {
             for result in &report.results {
                 let Some(candidate) = self
@@ -534,10 +677,22 @@ impl WizardState {
                         }
                     }
                     CleanupStatus::Failed => partial.extend(candidate.app_ids.iter().cloned()),
+                    CleanupStatus::ScheduledForReboot => {
+                        reboot_scheduled.extend(candidate.app_ids.iter().cloned())
+                    }
                     CleanupStatus::Skipped | CleanupStatus::DryRun => {}
+                }
+                if candidate.kind.is_registry()
+                    && matches!(
+                        result.status,
+                        CleanupStatus::Cleaned | CleanupStatus::Recycled | CleanupStatus::Failed
+                    )
+                {
+                    backed_up.extend(candidate.app_ids.iter().cloned());
                 }
             }
         }
+        let backup_dir = self.cleanup_backup_dir.clone();
 
         let timestamp = now_seconds();
         self.results
@@ -551,7 +706,11 @@ impl WizardState {
                             .get(&result.app_id)
                             .copied()
                             .unwrap_or_default();
-                        let outcome = if partial.contains(&result.app_id) {
+                        let outcome = if reboot_scheduled.contains(&result.app_id) {
+                            // Distinct from PartialCleanup: nothing failed, the
+                            // removal simply is not finished until the reboot.
+                            RemovalOutcome::RebootScheduled
+                        } else if partial.contains(&result.app_id) {
                             RemovalOutcome::PartialCleanup
                         } else {
                             RemovalOutcome::Uninstalled
@@ -574,6 +733,9 @@ impl WizardState {
                     ),
                     reclaimed_bytes,
                     outcome,
+                    backup_dir: backup_dir
+                        .clone()
+                        .filter(|_| backed_up.contains(&result.app_id)),
                 })
             })
             .collect()
@@ -712,18 +874,223 @@ pub fn sample_candidate(
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeMap;
     use std::path::PathBuf;
 
     use super::{
-        is_machine_wide, is_selectable, leftover_scan_inputs, sample_candidate, PersistedState,
-        WizardOptions, WizardPreferences, WizardState, WizardStep,
+        is_machine_wide, is_selectable, leftover_scan_inputs, sample_candidate, ConsentPrompt,
+        ManualAction, PersistedState, WizardOptions, WizardPreferences, WizardState, WizardStep,
     };
     use crate::state::history::RemovalOutcome;
     use rbu_core::{
         AppEntry, AppSource, CleanupReport, CleanupResult, CleanupStatus, ConfidenceLevel,
-        InstallerType, JunkKind, QueueEvent, QueueItemStatus, QueueResult, QueueSummary,
-        RegistryHive, RegistryKey, RegistryView, SystemPaths,
+        InstallerType, JunkCandidate, JunkKind, QueueEvent, QueueItemStatus, QueueResult,
+        QueueSummary, RegistryHive, RegistryKey, RegistryView, StartupScope, SystemPaths,
     };
+
+    // --- Reboot-scheduled deletion fallback --------------------------------
+
+    /// A leftover the safety engine passed whose delete a live process blocked.
+    fn locked_candidate(path: &str) -> JunkCandidate {
+        let mut candidate = sample_candidate(
+            "junk:locked",
+            JunkKind::InstallDirectory,
+            ConfidenceLevel::Good,
+            false,
+        );
+        candidate.path = Some(std::path::PathBuf::from(path));
+        candidate.reasons = vec!["leftover install directory".into()];
+        candidate
+    }
+
+    fn locked_run(path: &str) -> WizardState {
+        let mut wizard = WizardState::default();
+        wizard.open(vec![app("app")]);
+        wizard.on_leftovers(vec![locked_candidate(path)], Vec::new());
+        wizard.leftover_selected = ["junk:locked".to_owned()].into_iter().collect();
+        wizard
+    }
+
+    #[test]
+    fn a_locked_leftover_is_offered_only_after_its_delete_failed() {
+        let path = r"C:\Program Files\Acme\Acme Editor";
+        let mut wizard = locked_run(path);
+        assert!(wizard.locked_leftovers().is_empty(), "no cleanup ran yet");
+
+        wizard.on_cleanup(CleanupReport {
+            results: vec![CleanupResult {
+                candidate_id: "junk:locked".into(),
+                kind: JunkKind::InstallDirectory,
+                display: path.into(),
+                status: CleanupStatus::Failed,
+                message: "sharing violation".into(),
+            }],
+            backup_directory: None,
+            aborted: false,
+            locked_paths: vec![std::path::PathBuf::from(path)],
+        });
+
+        let offered: Vec<&str> = wizard
+            .locked_leftovers()
+            .iter()
+            .map(|candidate| candidate.id.as_str())
+            .collect();
+        assert_eq!(offered, vec!["junk:locked"]);
+    }
+
+    #[test]
+    fn a_clean_run_offers_no_reboot_action() {
+        let path = r"C:\Program Files\Acme\Acme Editor";
+        let mut wizard = locked_run(path);
+        wizard.on_cleanup(CleanupReport {
+            results: vec![CleanupResult {
+                candidate_id: "junk:locked".into(),
+                kind: JunkKind::InstallDirectory,
+                display: path.into(),
+                status: CleanupStatus::Cleaned,
+                message: "deleted permanently".into(),
+            }],
+            backup_directory: None,
+            aborted: false,
+            locked_paths: Vec::new(),
+        });
+
+        assert!(wizard.locked_leftovers().is_empty());
+    }
+
+    #[test]
+    fn a_scheduled_leftover_reads_distinctly_in_the_summary_and_history() {
+        let path = r"C:\Program Files\Acme\Acme Editor";
+        let mut wizard = locked_run(path);
+        wizard.results = vec![result("app", QueueItemStatus::Succeeded)];
+        wizard.cleanup_pending = true;
+        wizard.on_cleanup(CleanupReport {
+            results: vec![CleanupResult {
+                candidate_id: "junk:locked".into(),
+                kind: JunkKind::InstallDirectory,
+                display: path.into(),
+                status: CleanupStatus::ScheduledForReboot,
+                message: "locked; 2 path(s) scheduled for deletion on reboot".into(),
+            }],
+            backup_directory: None,
+            aborted: false,
+            locked_paths: vec![std::path::PathBuf::from(path)],
+        });
+
+        assert!(
+            wizard
+                .log
+                .iter()
+                .any(|line| line.contains("scheduled for deletion on reboot")),
+            "the summary must say a reboot is required: {:?}",
+            wizard.log
+        );
+
+        let entries = wizard.take_history();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].outcome, RemovalOutcome::RebootScheduled);
+        assert_eq!(
+            entries[0].reclaimed_bytes, 0,
+            "a reboot-scheduled leftover is still on disk, so its bytes are not reclaimed yet"
+        );
+    }
+
+    #[test]
+    fn a_scheduled_leftover_is_no_longer_offered() {
+        let path = r"C:\Program Files\Acme\Acme Editor";
+        let mut wizard = locked_run(path);
+        wizard.on_cleanup(CleanupReport {
+            results: vec![CleanupResult {
+                candidate_id: "junk:locked".into(),
+                kind: JunkKind::InstallDirectory,
+                display: path.into(),
+                status: CleanupStatus::Failed,
+                message: "sharing violation".into(),
+            }],
+            backup_directory: None,
+            aborted: false,
+            locked_paths: vec![std::path::PathBuf::from(path)],
+        });
+        assert_eq!(wizard.locked_leftovers().len(), 1);
+        assert!(wizard.begin_reboot_schedule());
+        assert!(
+            !wizard.begin_reboot_schedule(),
+            "a second click while the cleanup runs is ignored"
+        );
+
+        // The re-run reports the same candidates as scheduled.
+        wizard.on_cleanup(CleanupReport {
+            results: vec![CleanupResult {
+                candidate_id: "junk:locked".into(),
+                kind: JunkKind::InstallDirectory,
+                display: path.into(),
+                status: CleanupStatus::ScheduledForReboot,
+                message: "locked; 3 path(s) scheduled for deletion on reboot".into(),
+            }],
+            backup_directory: None,
+            aborted: false,
+            locked_paths: vec![std::path::PathBuf::from(path)],
+        });
+
+        assert!(wizard.locked_leftovers().is_empty());
+        assert!(!wizard.cleanup_pending);
+    }
+
+    #[test]
+    fn a_blocked_schedule_keeps_the_failure_message_and_offers_it_again() {
+        let path = r"C:\Program Files\Acme\Acme Editor";
+        let mut wizard = locked_run(path);
+        // The re-run failed to schedule anything: the reason must survive.
+        wizard.on_cleanup(CleanupReport {
+            results: vec![CleanupResult {
+                candidate_id: "junk:locked".into(),
+                kind: JunkKind::InstallDirectory,
+                display: path.into(),
+                status: CleanupStatus::Failed,
+                message: "sharing violation; deletion on reboot not scheduled: needs administrator rights"
+                    .into(),
+            }],
+            backup_directory: None,
+            aborted: false,
+            locked_paths: vec![std::path::PathBuf::from(path)],
+        });
+
+        assert!(!wizard.cleanup.as_ref().unwrap().requires_reboot());
+        assert_eq!(
+            wizard.locked_leftovers().len(),
+            1,
+            "the action stays available after a failure"
+        );
+        assert!(wizard.cleanup.as_ref().unwrap().results[0]
+            .message
+            .contains("needs administrator rights"));
+    }
+
+    #[test]
+    fn consent_countdown_decays_with_time() {
+        let requested_at = std::time::Instant::now();
+        let prompt = ConsentPrompt {
+            app_id: "demo".into(),
+            display_name: "Demo".into(),
+            processes: Vec::new(),
+            timeout_ms: 30_000,
+            requested_at,
+        };
+        assert_eq!(prompt.remaining_seconds(requested_at), 30);
+        assert_eq!(
+            prompt.remaining_seconds(requested_at + std::time::Duration::from_secs(10)),
+            20
+        );
+        assert_eq!(
+            prompt.remaining_seconds(requested_at + std::time::Duration::from_secs(29)),
+            1,
+            "the last second still reads as 1"
+        );
+        assert_eq!(
+            prompt.remaining_seconds(requested_at + std::time::Duration::from_secs(31)),
+            0
+        );
+    }
 
     fn app(id: &str) -> AppEntry {
         AppEntry::new(id, id, AppSource::Registry)
@@ -982,6 +1349,7 @@ mod tests {
             }],
             backup_directory: None,
             aborted: false,
+            locked_paths: Vec::new(),
         });
         assert!(cleanup.should_rescan());
     }
@@ -1090,6 +1458,7 @@ mod tests {
             }],
             backup_directory: None,
             aborted: false,
+            locked_paths: Vec::new(),
         });
 
         let entries = wizard.take_history();
@@ -1155,6 +1524,7 @@ mod tests {
             }],
             backup_directory: None,
             aborted: false,
+            locked_paths: Vec::new(),
         });
 
         let entries = wizard.take_history();
@@ -1228,11 +1598,16 @@ mod tests {
             restore_point: false,
             kill_locking: true,
             backup_registry: false,
+            quiet_overrides: BTreeMap::from([("app".into(), "/S".into())]),
         };
         let mapped = options.uninstall_options();
         assert!(!mapped.quiet);
         assert!(!mapped.create_restore_point);
         assert!(mapped.auto_kill_locking_processes);
+        assert_eq!(
+            mapped.quiet_overrides.get("app").map(String::as_str),
+            Some("/S")
+        );
     }
 
     #[test]
@@ -1242,15 +1617,19 @@ mod tests {
         assert!(!wizard.queue_finished());
         wizard.start();
         assert!(!wizard.queue_finished());
-        wizard.apply_event(QueueEvent::AppSkipped {
-            app_id: "gone".into(),
-            reason: "uninstaller executable missing".into(),
+        let mut skipped = result("gone", QueueItemStatus::Skipped);
+        skipped.message = Some("uninstaller executable missing".into());
+        // Skips arrive as the app's single terminal event, never as a second
+        // event on top of `AppFinished`.
+        wizard.apply_event(QueueEvent::AppFinished {
+            result: skipped.clone(),
         });
         assert!(wizard.queue_finished());
-        assert!(wizard.failed_results().next().is_none());
+        // Skips are surfaced with the failures so the Review step shows them.
+        assert_eq!(wizard.failed_results().count(), 1);
         wizard.apply_event(QueueEvent::Finished {
             summary: QueueSummary {
-                results: Vec::new(),
+                results: vec![skipped],
                 aborted: false,
             },
         });
@@ -1277,13 +1656,220 @@ mod tests {
         wizard.apply_event(QueueEvent::AppFinished {
             result: result("b", QueueItemStatus::Succeeded),
         });
-        wizard.apply_event(QueueEvent::AppSkipped {
-            app_id: "c".into(),
-            reason: "uninstaller executable missing".into(),
+        wizard.apply_event(QueueEvent::AppFinished {
+            result: result("c", QueueItemStatus::Skipped),
         });
         assert_eq!(wizard.dead_registry_failed_ids(&dead), vec!["a", "c"]);
         let only_c: std::collections::BTreeSet<String> =
             ["c"].into_iter().map(String::from).collect();
         assert_eq!(wizard.dead_registry_failed_ids(&only_c), vec!["c"]);
+    }
+
+    #[test]
+    fn reboot_required_counts_as_modified_apps() {
+        // A successful uninstall that only takes effect after a reboot still
+        // changed the machine; the post-wizard rescan must run for it.
+        let mut wizard = WizardState::default();
+        wizard.open(vec![app("a")]);
+        wizard.start();
+        wizard.apply_event(QueueEvent::Finished {
+            summary: QueueSummary {
+                results: vec![result("a", QueueItemStatus::RebootRequired)],
+                aborted: false,
+            },
+        });
+        assert!(
+            wizard.did_modify_apps,
+            "a reboot-pending removal still modified the system"
+        );
+        assert_eq!(wizard.finished, 1);
+    }
+
+    #[test]
+    fn leftover_scan_keeps_non_queued_apps_remaining() {
+        // The worker must pass every installed app, not only the queued subset:
+        // apps that were never queued are still installed and must stay in the
+        // safety engine's remaining set.
+        let installed = vec![app("queued"), app("also-installed")];
+        let summary = QueueSummary {
+            results: vec![result("queued", QueueItemStatus::Succeeded)],
+            aborted: false,
+        };
+        let (uninstalled, remaining) = leftover_scan_inputs(&summary, &installed);
+        assert_eq!(
+            uninstalled
+                .iter()
+                .map(|app| app.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["queued"]
+        );
+        assert_eq!(
+            remaining
+                .iter()
+                .map(|app| app.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["also-installed"]
+        );
+    }
+
+    #[test]
+    fn history_records_the_registry_backup_folder_per_app() {
+        let backup =
+            PathBuf::from(r"C:\Users\demo\AppData\Local\rbu\backups\gui-uninstall-1700000000");
+        let mut registry_app = app("app");
+        registry_app.estimated_size_bytes = Some(1_000);
+        let file_app = app("other");
+
+        let mut wizard = WizardState::default();
+        wizard.open(vec![registry_app, file_app]);
+        wizard.start();
+        wizard.apply_event(QueueEvent::Finished {
+            summary: QueueSummary {
+                results: vec![
+                    result("app", QueueItemStatus::Succeeded),
+                    result("other", QueueItemStatus::Succeeded),
+                ],
+                aborted: false,
+            },
+        });
+        wizard.close();
+
+        let mut registry = sample_candidate(
+            "key",
+            JunkKind::UninstallRegistryKey,
+            ConfidenceLevel::Good,
+            false,
+        );
+        registry.app_ids = vec!["app".into()];
+        let mut file = sample_candidate(
+            "dir",
+            JunkKind::InstallDirectory,
+            ConfidenceLevel::Good,
+            false,
+        );
+        file.app_ids = vec!["other".into()];
+        wizard.on_leftovers(vec![registry, file], Vec::new());
+        wizard.on_cleanup(CleanupReport {
+            results: vec![
+                CleanupResult {
+                    candidate_id: "key".into(),
+                    kind: JunkKind::UninstallRegistryKey,
+                    display: "key".into(),
+                    status: CleanupStatus::Cleaned,
+                    message: String::new(),
+                },
+                CleanupResult {
+                    candidate_id: "dir".into(),
+                    kind: JunkKind::InstallDirectory,
+                    display: "dir".into(),
+                    status: CleanupStatus::Cleaned,
+                    message: String::new(),
+                },
+            ],
+            backup_directory: Some(backup.clone()),
+            aborted: false,
+            locked_paths: Vec::new(),
+        });
+
+        let entries = wizard.take_history();
+        assert_eq!(entries.len(), 2);
+        assert_eq!(
+            entries[0].backup_dir.as_deref(),
+            Some(backup.as_path()),
+            "the app whose registry key was backed up carries the folder"
+        );
+        assert_eq!(
+            entries[1].backup_dir, None,
+            "an app with only file leftovers has nothing to restore"
+        );
+    }
+
+    #[test]
+    fn a_run_without_registry_leftovers_records_no_backup_folder() {
+        let mut installed = app("app");
+        installed.estimated_size_bytes = Some(10);
+        let mut wizard = WizardState::default();
+        wizard.open(vec![installed]);
+        wizard.start();
+        wizard.apply_event(QueueEvent::Finished {
+            summary: QueueSummary {
+                results: vec![result("app", QueueItemStatus::Succeeded)],
+                aborted: false,
+            },
+        });
+        wizard.close();
+        wizard.on_leftovers(Vec::new(), Vec::new());
+        wizard.on_cleanup(CleanupReport {
+            backup_directory: Some(PathBuf::from("C:\\backups\\empty")),
+            ..CleanupReport::default()
+        });
+
+        let entries = wizard.take_history();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].backup_dir, None);
+    }
+
+    #[test]
+    fn manual_action_state_machine_is_explicit() {
+        let mut wizard = WizardState::default();
+        assert_eq!(wizard.manual_action("task"), ManualAction::Idle);
+
+        assert!(wizard.begin_manual_action("task"));
+        assert_eq!(wizard.manual_action("task"), ManualAction::Busy);
+        assert!(
+            !wizard.begin_manual_action("task"),
+            "one action per row at a time"
+        );
+
+        wizard.finish_manual_action("task", Ok("Task disabled: \\Vendor\\Updater".into()));
+        let done = wizard.manual_action("task");
+        assert!(done.is_finished());
+        assert!(done.message().unwrap().contains("Task disabled"));
+
+        // A finished row may run again: the action is idempotent and a refusal
+        // (elevation) may be retried after the user restarts elevated.
+        assert!(wizard.begin_manual_action("task"));
+        wizard.finish_manual_action(
+            "task",
+            Err("This task is machine-wide; restart RBU as administrator".into()),
+        );
+        let failed = wizard.manual_action("task");
+        assert!(matches!(failed, ManualAction::Failed(_)));
+        assert!(!failed.is_busy());
+        assert!(failed.message().unwrap().contains("machine-wide"));
+    }
+
+    #[test]
+    fn manual_progress_is_per_row() {
+        let mut wizard = WizardState::default();
+        wizard.begin_manual_action("task-a");
+        wizard.finish_manual_action("task-b", Ok("opened".into()));
+        assert!(wizard.manual_action("task-a").is_busy());
+        assert!(wizard.manual_action("task-b").is_finished());
+        assert_eq!(wizard.manual_action("task-c"), ManualAction::Idle);
+    }
+
+    #[test]
+    fn a_new_scan_clears_manual_results_and_task_scopes() {
+        let mut wizard = WizardState::default();
+        let mut candidate =
+            sample_candidate("task", JunkKind::ScheduledTask, ConfidenceLevel::Good, true);
+        candidate.app_ids = vec!["app".into()];
+        wizard.on_leftovers(vec![candidate.clone()], Vec::new());
+        wizard.set_task_scopes(std::collections::BTreeMap::from([(
+            "task".to_owned(),
+            StartupScope::Machine,
+        )]));
+        wizard.finish_manual_action("task", Ok("disabled".into()));
+        assert_eq!(wizard.task_scope("task"), Some(StartupScope::Machine));
+        assert!(wizard.manual_action("task").is_finished());
+
+        wizard.on_leftovers(vec![candidate], Vec::new());
+        assert_eq!(
+            wizard.task_scope("task"),
+            None,
+            "a rescan must not inherit a stale scope"
+        );
+        assert_eq!(wizard.manual_action("task"), ManualAction::Idle);
     }
 }

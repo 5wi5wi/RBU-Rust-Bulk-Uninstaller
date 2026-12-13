@@ -139,6 +139,14 @@ pub struct PersistedState {
     /// Apps the user chose to keep out of the main list; pruned only by the user.
     #[serde(default)]
     pub hidden_app_ids: BTreeSet<String>,
+    /// Apps the user marked as protected: excluded from bulk selection and from
+    /// every uninstall queue until explicitly unprotected.
+    #[serde(default)]
+    pub protected_ids: BTreeSet<String>,
+    /// User-supplied silent flags per stable app id, appended to the resolved
+    /// uninstaller in quiet mode. Kept as text so validation stays in core.
+    #[serde(default)]
+    pub quiet_overrides: BTreeMap<String, String>,
     #[serde(default)]
     pub window: Option<WindowPlacement>,
 }
@@ -160,6 +168,8 @@ impl Default for PersistedState {
             quiet: true,
             backup_registry: true,
             hidden_app_ids: BTreeSet::new(),
+            protected_ids: BTreeSet::new(),
+            quiet_overrides: BTreeMap::new(),
             window: None,
         }
     }
@@ -265,6 +275,8 @@ mod tests {
                 ..Filters::default()
             },
             hidden_app_ids: BTreeSet::from(["Beta".to_string(), "Gamma".to_string()]),
+            protected_ids: BTreeSet::from(["Alpha".to_string()]),
+            quiet_overrides: BTreeMap::from([("Alpha".to_string(), "/VERYSILENT".to_string())]),
             window: Some(WindowPlacement {
                 maximized: true,
                 ..placement()
@@ -278,6 +290,44 @@ mod tests {
         assert_eq!(loaded.state, state);
         assert_eq!(loaded.state.hidden_app_ids.len(), 2);
         assert!(loaded.state.window.is_some_and(|window| window.maximized));
+    }
+
+    #[test]
+    fn round_trips_protected_ids_and_quiet_overrides() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("gui-state.json");
+        let state = PersistedState {
+            protected_ids: BTreeSet::from(["Keep::1".to_string(), "Keep::2".to_string()]),
+            quiet_overrides: BTreeMap::from([
+                ("Dark::1".to_string(), "/S /NORESTART".to_string()),
+                ("Dark::2".to_string(), r#"/DIR="C:\Demo""#.to_string()),
+            ]),
+            ..PersistedState::default()
+        };
+        save_state(&path, &state).unwrap();
+        let loaded = load_state(&path);
+        assert!(loaded.warning.is_none());
+        assert_eq!(loaded.state.protected_ids, state.protected_ids);
+        assert_eq!(loaded.state.quiet_overrides, state.quiet_overrides);
+        assert_eq!(
+            loaded
+                .state
+                .quiet_overrides
+                .get("Dark::2")
+                .map(String::as_str),
+            Some(r#"/DIR="C:\Demo""#)
+        );
+    }
+
+    #[test]
+    fn legacy_state_defaults_protected_ids_and_quiet_overrides_empty() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("gui-state.json");
+        std::fs::write(&path, r#"{"version":1,"theme":"light"}"#).unwrap();
+        let loaded = load_state(&path);
+        assert!(loaded.warning.is_none());
+        assert!(loaded.state.protected_ids.is_empty());
+        assert!(loaded.state.quiet_overrides.is_empty());
     }
 
     #[test]

@@ -69,6 +69,7 @@ impl RbuApp {
                     &mut self.startup,
                     &self.command_tx,
                     self.elevated,
+                    self.model.install_owners(),
                     &mut actions,
                 );
                 for action in actions {
@@ -82,6 +83,11 @@ impl RbuApp {
                                 .command_tx
                                 .send(GuiCommand::OpenStartupLocation { command });
                         }
+                        ui::startup::StartupAction::GoToApp { app_id } => {
+                            self.go_to_app(&app_id);
+                        }
+                        ui::startup::StartupAction::Status(text) => self.set_status(text),
+                        ui::startup::StartupAction::RestartAsAdmin => self.restart_elevated(),
                     }
                 }
             }
@@ -113,6 +119,9 @@ impl RbuApp {
         }
         if toolbar.uninstall {
             self.open_uninstall(None);
+        }
+        if toolbar.export {
+            self.open_export();
         }
         ui.add_space(6.0);
         if self.tab == Tab::Applications {
@@ -339,6 +348,9 @@ impl RbuApp {
         let Some(app) = self.model.focused_app() else {
             return;
         };
+        // Re-seed the flags editor whenever focus moves; a stale draft must not
+        // follow the selection into another app.
+        self.quiet_edit.seed(app, &self.model);
         let range = ui::inspector::width_range(ctx.content_rect().width());
         let min = *range.start();
         let max = *range.end();
@@ -362,15 +374,13 @@ impl RbuApp {
             .frame(frame)
             .show_separator_line(false)
             .show(root, |ui| {
-                ui::inspector::show(
-                    ui,
-                    app,
-                    &self.model,
-                    &mut self.icons,
-                    &self.icon_service.requests,
-                    self.apps_loaded && !self.scanning,
-                    &mut actions,
-                );
+                let mut context = ui::inspector::InspectorContext {
+                    quiet_edit: &mut self.quiet_edit,
+                    icons: &mut self.icons,
+                    requests: &self.icon_service.requests,
+                    can_remove: self.apps_loaded && !self.scanning,
+                };
+                ui::inspector::show(ui, app, &self.model, &mut context, &mut actions);
             });
         self.apply_actions(&ctx, actions);
     }

@@ -6,6 +6,7 @@ use rbu_core::ProviderFailure;
 
 use crate::persist::PersistService;
 use crate::state::dead_registry::{DeadRegistryState, DeadRegistryTarget};
+use crate::state::export::ExportState;
 use crate::state::history::{
     now_seconds, RemovalOutcome, UninstallHistory, UninstallHistoryEntry, HISTORY_FILE,
 };
@@ -62,9 +63,13 @@ pub struct RbuApp {
     startup: StartupUiState,
     wizard: WizardState,
     tools: ToolsState,
+    /// "Export selected apps" dialog and its last result.
+    export: ExportState,
     dead_registry: DeadRegistryState,
     apps_loaded: bool,
     note_editor: Option<NoteEditor>,
+    /// Draft text for the Inspector's custom quiet-flags field.
+    quiet_edit: ui::inspector::QuietEdit,
     search_id: egui::Id,
     focus_search: bool,
     show_treemap: bool,
@@ -141,9 +146,11 @@ impl RbuApp {
             startup: StartupUiState::default(),
             wizard: WizardState::default(),
             tools: ToolsState::default(),
+            export: ExportState::default(),
             dead_registry: DeadRegistryState::default(),
             apps_loaded: false,
             note_editor: None,
+            quiet_edit: ui::inspector::QuietEdit::default(),
             search_id: egui::Id::new("rbu-app-search"),
             focus_search: false,
             show_treemap: true,
@@ -177,7 +184,11 @@ impl RbuApp {
     /// Starting options for a new uninstall run: the four persisted preferences
     /// seed the Options and Safety cards.
     fn wizard_options(&self) -> WizardOptions {
-        self.wizard_prefs.options()
+        let mut options = self.wizard_prefs.options();
+        // The run captures the current overrides: a new session must apply the
+        // flags the Inspector shows, not only the four saved toggles.
+        options.quiet_overrides = self.model.quiet_overrides.clone();
+        options
     }
 }
 

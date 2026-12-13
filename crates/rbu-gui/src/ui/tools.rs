@@ -33,22 +33,33 @@ pub struct MenuContext<'a> {
     pub wizard_open: bool,
     pub can_scan: bool,
     pub history_ready: bool,
+    /// Selected rows; the Table group's export entry needs at least one.
+    pub selected: usize,
 }
 
-/// Top-bar Tools dropdown. Returns `Some(preferences)` when a Settings toggle
-/// changed a saved default for future uninstall runs.
+/// What the dropdown asked the app to do this frame.
+#[derive(Default)]
+pub struct MenuOutput {
+    /// `Some` when a Settings toggle changed a saved default for future runs.
+    pub preferences: Option<WizardPreferences>,
+    /// The user picked "Export selected…"; the app opens the export dialog.
+    pub export: bool,
+}
+
+/// Top-bar Tools dropdown.
 pub fn menu(
     ui: &mut egui::Ui,
     tools: &mut ToolsState,
     history: &mut HistoryUiState,
     context: MenuContext<'_>,
-) -> Option<WizardPreferences> {
+) -> MenuOutput {
     let MenuContext {
         commands,
         preferences,
         wizard_open,
         can_scan,
         history_ready,
+        selected,
     } = context;
     let tokens = *theme::tokens(ui);
     let font = egui::FontId::proportional(12.5);
@@ -124,6 +135,7 @@ pub fn menu(
 
     let mut action = None;
     let mut preferred = preferences;
+    let mut export = false;
     egui::Popup::menu(&response)
         // Flipping a Settings toggle must not dismiss the menu; the action rows
         // below still close it explicitly.
@@ -190,6 +202,22 @@ pub fn menu(
             ui.add_space(3.0);
             ui.separator();
             ui.add_space(3.0);
+
+            // Exporting acts on the table selection, so the entry is present
+            // but disabled until at least one app is selected.
+            if ui
+                .add_enabled(selected > 0, menu_item("Export selected…"))
+                .on_hover_text("Write the selected apps as app IDs, CSV, or JSON")
+                .on_disabled_hover_text("Select one or more apps in the table first")
+                .clicked()
+            {
+                export = true;
+                ui.close();
+            }
+
+            ui.add_space(3.0);
+            ui.separator();
+            ui.add_space(3.0);
             ui.label(RichText::new("Settings").size(11.0).color(tokens.text_faint));
             ui.add_space(2.0);
             settings_toggle_row(
@@ -219,15 +247,6 @@ pub fn menu(
                 "Back up registry leftovers before cleanup",
                 "New uninstall runs start with this choice; the wizard's Safety step changes it per run",
             );
-            ui.add_space(4.0);
-            ui.horizontal(|ui| {
-                ui.add_space(22.0);
-                ui.label(
-                    RichText::new("Remembered for future uninstall runs")
-                        .size(11.0)
-                        .color(tokens.text_muted),
-                );
-            });
         });
 
     match action {
@@ -244,7 +263,10 @@ pub fn menu(
         Some(MenuAction::RestorePoint) => tools.restore.begin(),
         None => {}
     }
-    (preferred != preferences).then_some(preferred)
+    MenuOutput {
+        preferences: (preferred != preferences).then_some(preferred),
+        export,
+    }
 }
 
 fn menu_item(text: &str) -> Button<'_> {
@@ -696,6 +718,7 @@ mod tests {
                         wizard_open: false,
                         can_scan: true,
                         history_ready: true,
+                        selected: 0,
                     },
                 );
             });
@@ -749,7 +772,7 @@ mod tests {
                     ..Default::default()
                 };
                 ctx.run_ui(input, |ui| {
-                    if let Some(changed) = menu(
+                    let output = menu(
                         ui,
                         &mut tools,
                         &mut HistoryUiState::default(),
@@ -759,8 +782,10 @@ mod tests {
                             wizard_open: false,
                             can_scan: true,
                             history_ready: true,
+                            selected: 2,
                         },
-                    ) {
+                    );
+                    if let Some(changed) = output.preferences {
                         preferences = changed;
                     }
                 })
@@ -788,13 +813,16 @@ mod tests {
                 "Automatically end locking processes",
                 "Create restore point",
                 "Back up registry leftovers before cleanup",
-                "Remembered for future uninstall runs",
             ] {
                 assert!(
                     text_color(&shapes, label).is_some(),
                     "{theme_setting:?}: {label} is missing from the Settings group"
                 );
             }
+            assert!(
+                text_color(&shapes, "Remembered for future uninstall runs").is_none(),
+                "{theme_setting:?}: the removed note must not paint"
+            );
             assert!(
                 text_past(&shapes, 420.0).is_empty(),
                 "{theme_setting:?}: menu text overflows the viewport"

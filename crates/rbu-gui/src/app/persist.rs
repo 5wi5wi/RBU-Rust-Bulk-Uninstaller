@@ -20,6 +20,8 @@ impl RbuApp {
             create_restore_point: self.wizard_prefs.restore_point,
             backup_registry: self.wizard_prefs.backup_registry,
             hidden_app_ids: self.model.hidden.clone(),
+            protected_ids: self.model.protected.clone(),
+            quiet_overrides: self.model.quiet_overrides.clone(),
             window: self.window,
         }
     }
@@ -78,6 +80,8 @@ impl RbuApp {
     }
 
     /// Dead registry keys remove no files, so their entries reclaim zero bytes.
+    /// Each key is exported to a `.reg` file first, so the entry remembers that
+    /// folder and the History modal can restore it.
     pub(super) fn record_dead_registry_history(
         &mut self,
         results: &[rbu_core::DeadRegistryRemovalResult],
@@ -99,6 +103,11 @@ impl RbuApp {
                     ),
                     reclaimed_bytes: 0,
                     outcome: RemovalOutcome::DeadEntryRemoved,
+                    backup_dir: result
+                        .backup_path
+                        .as_deref()
+                        .and_then(|path| path.parent())
+                        .map(std::path::Path::to_path_buf),
                 }
             })
             .collect();

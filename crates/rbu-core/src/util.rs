@@ -3,6 +3,24 @@ use std::path::{Path, PathBuf};
 
 use time::{Date, Month};
 
+/// Whether a command is a launcher protocol URI rather than an executable.
+///
+/// Steam, Epic, Origin/EA and Ubisoft register protocol handlers instead of a
+/// per-game uninstaller. RBU renders these in the UI but cannot execute them
+/// through its process launcher, so callers treat them as a fallback command.
+pub fn is_launcher_protocol(command: &str) -> bool {
+    let command = command.trim().to_ascii_lowercase();
+    const PREFIXES: [&str; 6] = [
+        "steam://",
+        "com.epicgames.launcher://",
+        "origin://",
+        "uplay://",
+        "ubisoftconnect://",
+        "goggalaxy://",
+    ];
+    PREFIXES.iter().any(|prefix| command.starts_with(prefix))
+}
+
 /// Lowercase path used as a deduplication key.
 /// Case- and separator-insensitive key for a Windows path.
 ///
@@ -127,6 +145,148 @@ pub fn normalize_name_key(name: &str) -> String {
     } else {
         out.to_lowercase()
     }
+}
+
+/// Whether a whitespace token is a version/architecture suffix rather than a name.
+fn is_version_token(token: &str) -> bool {
+    if token.is_empty() {
+        return false;
+    }
+    if token
+        .chars()
+        .all(|character| character.is_ascii_digit() || character == '.')
+    {
+        return true;
+    }
+    matches!(
+        token.to_ascii_lowercase().as_str(),
+        "x64" | "x86" | "x86_64" | "amd64" | "arm64" | "win32" | "win64" | "32-bit" | "64-bit"
+    )
+}
+
+/// Application-name variants that identify an app without naming its publisher.
+///
+/// Discovery and the safety engine share this list so a candidate discovery
+/// proposes is never hard-blocked by the guard that vets it. Marketing
+/// separators and trailing version tokens are stripped (`7-Zip 24.08 (x64)`
+/// becomes `7-zip`) and word prefixes keep shortened registry keys matchable.
+/// Bare publisher names are deliberately absent; callers that accept publisher
+/// folders must add them explicitly.
+pub fn app_name_variants(display_name: &str) -> Vec<String> {
+    let mut variants = vec![normalize_name_key(display_name)];
+
+    let mut base = display_name;
+    for separator in [" - ", " (", " v"] {
+        if let Some((head, _)) = base.split_once(separator) {
+            base = head;
+        }
+    }
+
+    let mut tokens: Vec<&str> = base.split_whitespace().collect();
+    while tokens.len() > 1 && is_version_token(tokens[tokens.len() - 1]) {
+        tokens.pop();
+    }
+    // The version-stripped name itself: "7-Zip 24.08 (x64)" becomes "7-zip".
+    // The 4-character floor keeps abbreviations such as "VS 2022" out.
+    let stripped = normalize_name_key(&tokens.join(" "));
+    if stripped.len() >= 4 {
+        variants.push(stripped);
+    }
+
+    let words: Vec<&str> = display_name.split_whitespace().collect();
+    for count in 2..=3.min(words.len()) {
+        let candidate = words[..count].join(" ");
+        if candidate.len() >= 4
+            && !candidate
+                .chars()
+                .all(|character| character.is_ascii_digit())
+        {
+            variants.push(normalize_name_key(&candidate));
+        }
+    }
+
+    variants.retain(|variant| !variant.is_empty());
+    variants.sort();
+    variants.dedup();
+    variants
+}
+
+/// Whether `name` is a publisher name or a leading part of one.
+///
+/// A registry key whose leaf is the publisher ("Acme Inc" or its leading
+/// "Acme") is shared by every product from that vendor, so it is never enough
+/// evidence that the key belongs to one removed application.
+pub fn is_publisher_name(name: &str, publisher: &str) -> bool {
+    let name = normalize_name_key(name);
+    let publisher = normalize_name_key(publisher);
+    !name.is_empty()
+        && (publisher == name
+            || publisher
+                .strip_prefix(name.as_str())
+                .is_some_and(|rest| rest.starts_with(' ')))
+}
+
+/// Decode task-XML bytes: UTF-16 LE/BE with a BOM, otherwise UTF-8 (no BOM or
+/// with one). Task Scheduler writes UTF-16 LE, which is not valid UTF-8.
+pub fn decode_text(bytes: &[u8]) -> String {
+    if let Some(rest) = bytes.strip_prefix(&[0xFF, 0xFE]) {
+        return decode_utf16(rest, u16::from_le_bytes);
+    }
+    if let Some(rest) = bytes.strip_prefix(&[0xFE, 0xFF]) {
+        return decode_utf16(rest, u16::from_be_bytes);
+    }
+    let rest = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes);
+    String::from_utf8_lossy(rest).into_owned()
+}
+
+fn decode_utf16(bytes: &[u8], decode: fn([u8; 2]) -> u16) -> String {
+    let units: Vec<u16> = bytes
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|chunk| decode(*chunk))
+        .collect();
+    String::from_utf16_lossy(&units)
+}
+
+/// Decode the XML entities Windows Task Scheduler writes into task XML.
+pub fn decode_xml_entities(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    let mut rest = value;
+    while let Some(index) = rest.find('&') {
+        out.push_str(&rest[..index]);
+        rest = &rest[index..];
+        let Some(end) = rest.find(';') else {
+            out.push_str(rest);
+            return out;
+        };
+        let entity = &rest[1..end];
+        match entity {
+            "amp" => out.push('&'),
+            "lt" => out.push('<'),
+            "gt" => out.push('>'),
+            "quot" => out.push('"'),
+            "apos" => out.push('\''),
+            _ if entity.starts_with("#x") || entity.starts_with("#X") => {
+                if let Ok(code) = u32::from_str_radix(&entity[2..], 16) {
+                    if let Some(character) = char::from_u32(code) {
+                        out.push(character);
+                    }
+                }
+            }
+            _ if entity.starts_with('#') => {
+                if let Ok(code) = entity[1..].parse::<u32>() {
+                    if let Some(character) = char::from_u32(code) {
+                        out.push(character);
+                    }
+                }
+            }
+            _ => out.push_str(&rest[..=end]),
+        }
+        rest = &rest[end + 1..];
+    }
+    out.push_str(rest);
+    out
 }
 
 /// Whether two normalized paths are equal or one contains the other.
@@ -258,6 +418,94 @@ pub fn exe_path_from_command(command: &str) -> Option<PathBuf> {
     let end = lower.find(".exe")? + 4;
     let path = expanded[..end].trim();
     (!path.is_empty()).then(|| PathBuf::from(path))
+}
+
+/// One install location reduced to the key and identity that decide ownership.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct InstallRoot {
+    key: String,
+    id: String,
+    name: String,
+}
+
+/// Directory names that sit above every program on the machine.
+///
+/// A vendor that reports one of these as its install location (a shared launcher
+/// folder, an anti-cheat root) would otherwise claim every startup entry on the
+/// drive, so those roots are dropped instead of matching broadly.
+const GENERIC_ROOT_NAMES: [&str; 7] = [
+    "program files",
+    "program files (x86)",
+    "programdata",
+    "windows",
+    "users",
+    "appdata",
+    "common files",
+];
+
+/// Whether a normalized install-location key is narrow enough to name one app.
+///
+/// A drive root (`c:\\`), a bare UNC share, and the well-known shared containers
+/// above are rejected; anything narrower is kept, so `d:\\games` still owns the
+/// games installed underneath it.
+fn is_specific_install_root(key: &str) -> bool {
+    let parts: Vec<&str> = key.split('\\').filter(|part| !part.is_empty()).collect();
+    match parts.last() {
+        Some(name) if parts.len() > 1 => !GENERIC_ROOT_NAMES.contains(name),
+        _ => false,
+    }
+}
+
+/// Maps an executable path back to the installed app whose directory contains it.
+///
+/// Ownership is longest-prefix over [`normalize_path_key`], so an app installed
+/// inside another app's tree (a game under its launcher, an add-on under its
+/// host) owns its own files. Keys are stored longest-first with ties broken on the
+/// app id, so a command always resolves to the same owner between runs.
+#[derive(Debug, Clone, Default)]
+pub struct InstallOwnerIndex {
+    roots: Vec<InstallRoot>,
+}
+
+impl InstallOwnerIndex {
+    /// Builds the index from `(id, display name, install location)` triples.
+    pub fn build<I>(apps: I) -> Self
+    where
+        I: IntoIterator<Item = (String, String, Option<PathBuf>)>,
+    {
+        let mut roots: Vec<InstallRoot> = apps
+            .into_iter()
+            .filter_map(|(id, name, location)| {
+                let key = normalize_path_key(location.as_deref()?);
+                is_specific_install_root(&key).then_some(InstallRoot { key, id, name })
+            })
+            .collect();
+        roots.sort_by(|left, right| {
+            right
+                .key
+                .len()
+                .cmp(&left.key.len())
+                .then_with(|| left.id.cmp(&right.id))
+        });
+        Self { roots }
+    }
+
+    /// The app that owns `exe`, as `(id, display name)`.
+    pub fn owner_of(&self, exe: &Path) -> Option<(&str, &str)> {
+        self.owner_of_key(&normalize_path_key(exe))
+    }
+
+    /// The app that owns the executable a startup or uninstall command launches.
+    pub fn owner_of_command(&self, command: &str) -> Option<(&str, &str)> {
+        self.owner_of(&exe_path_from_command(command)?)
+    }
+
+    fn owner_of_key(&self, key: &str) -> Option<(&str, &str)> {
+        self.roots
+            .iter()
+            .find(|root| path_is_within(key, &root.key))
+            .map(|root| (root.id.as_str(), root.name.as_str()))
+    }
 }
 
 /// Case-insensitive string comparison without allocating in the common ASCII case.
@@ -406,5 +654,102 @@ mod tests {
         assert_eq!(cmp_ignore_case("app", "AppB"), Ordering::Less);
         assert_eq!(cmp_ignore_case("Zebra", "apple"), Ordering::Greater);
         assert_eq!(cmp_ignore_case("Über", "über"), Ordering::Equal);
+    }
+
+    fn owner_index(apps: &[(&str, &str, &str)]) -> InstallOwnerIndex {
+        InstallOwnerIndex::build(apps.iter().map(|(id, name, location)| {
+            (
+                (*id).to_owned(),
+                (*name).to_owned(),
+                Some(PathBuf::from(location)),
+            )
+        }))
+    }
+
+    #[test]
+    fn install_owner_picks_the_longest_matching_location() {
+        let index = owner_index(&[
+            ("steam:1", "Steam", r"C:\Games"),
+            ("game:1", "Cyberpunk 2077", r"C:\Games\Cyberpunk 2077"),
+        ]);
+        // The nested install root wins over the launcher that contains it.
+        assert_eq!(
+            index.owner_of(Path::new(
+                r"C:\Games\Cyberpunk 2077\bin\x64\Cyberpunk2077.exe"
+            )),
+            Some(("game:1", "Cyberpunk 2077"))
+        );
+        // A sibling under the parent still belongs to the parent alone.
+        assert_eq!(
+            index.owner_of(Path::new(r"C:\Games\Other\other.exe")),
+            Some(("steam:1", "Steam"))
+        );
+    }
+
+    #[test]
+    fn install_owner_rejects_generic_roots() {
+        let index = owner_index(&[
+            ("a", "Program Files Thing", r"C:\Program Files"),
+            ("b", "Drive Root", r"C:\"),
+            ("c", "Acme", r"C:\Program Files\Acme"),
+        ]);
+        // Only the specific root claims the executable...
+        assert_eq!(
+            index.owner_of(Path::new(r"C:\Program Files\Acme\acme.exe")),
+            Some(("c", "Acme"))
+        );
+        // ...and a program outside every specific root stays unowned instead of
+        // being attributed to the drive or the shared Program Files folder.
+        assert_eq!(
+            index.owner_of(Path::new(r"C:\Program Files\Other\other.exe")),
+            None
+        );
+        assert_eq!(
+            index.owner_of(Path::new(r"C:\Windows\system32\x.exe")),
+            None
+        );
+    }
+
+    #[test]
+    fn install_owner_reads_the_command_line() {
+        let index = owner_index(&[("c", "Acme", r"C:\Program Files\Acme")]);
+        // Quoted, unquoted, forward-slash and case-varied spellings all resolve.
+        assert_eq!(
+            index.owner_of_command(r#""C:\Program Files\Acme\acme.exe" /background"#),
+            Some(("c", "Acme"))
+        );
+        assert_eq!(
+            index.owner_of_command(r"C:\Program Files\Acme\acme.exe --tray"),
+            Some(("c", "Acme"))
+        );
+        assert_eq!(
+            index.owner_of_command("c:/program files/acme/ACME.EXE"),
+            Some(("c", "Acme"))
+        );
+        // A bare system launcher and a missing location never match.
+        assert_eq!(
+            index.owner_of_command(r"C:\Windows\system32\rundll32.exe beta.dll,Run"),
+            None
+        );
+        assert_eq!(
+            index.owner_of_command("com.epicgames.launcher://apps/x"),
+            None
+        );
+    }
+
+    #[test]
+    fn install_owner_ties_break_on_the_app_id() {
+        // Two providers can report the same folder; the lowest id wins so the
+        // linked app never flickers between scans.
+        let index = owner_index(&[
+            ("z", "Zed", r"C:\Program Files\Shared"),
+            ("a", "Ay", r"c:\program files\shared\"),
+        ]);
+        assert_eq!(
+            index
+                .owner_of(Path::new(r"C:\Program Files\Shared\x.exe"))
+                .map(|(id, _)| id),
+            Some("a")
+        );
     }
 }

@@ -1,8 +1,26 @@
-//! Leftovers stage: confidence groups, selection, and the clean action.
+//! Leftovers stage: confidence groups, selection, manual-review actions, and
+//! the clean action.
 
 use super::*;
 
-pub(super) fn show(ui: &mut Ui, wizard: &mut WizardState, commands: &Sender<GuiCommand>) {
+/// What a manual-review row asked for this frame.
+///
+/// Collected instead of sent inline because the row loop only holds `&wizard`;
+/// mutating the wizard and the command channel happens once, after the scroll
+/// area, exactly like the checkbox toggles below it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ManualRequest {
+    DisableTask,
+    OpenRegedit,
+    OpenServices,
+}
+
+pub(super) fn show(
+    ui: &mut Ui,
+    wizard: &mut WizardState,
+    commands: &Sender<GuiCommand>,
+    elevated: bool,
+) {
     let tokens = *theme::tokens(ui);
     if wizard.leftover_scanning {
         card(ui, |ui| {
@@ -101,6 +119,7 @@ pub(super) fn show(ui: &mut Ui, wizard: &mut WizardState, commands: &Sender<GuiC
     ui.add_space(6.0);
 
     let mut toggled = None;
+    let mut pending: Vec<(String, ManualRequest)> = Vec::new();
     ScrollArea::vertical().max_height(360.0).show(ui, |ui| {
         for (level, indices) in wizard.groups() {
             card(ui, |ui| {
@@ -180,6 +199,11 @@ pub(super) fn show(ui: &mut Ui, wizard: &mut WizardState, commands: &Sender<GuiC
                             }
                         });
                     });
+                    // Services and scheduled tasks are never deleted
+                    // automatically: the row carries the repair action instead.
+                    if candidate.manual_only {
+                        manual_action_row(ui, wizard, candidate, elevated, &tokens, &mut pending);
+                    }
                 }
             });
             ui.add_space(6.0);
@@ -203,6 +227,9 @@ pub(super) fn show(ui: &mut Ui, wizard: &mut WizardState, commands: &Sender<GuiC
     if let Some(id) = toggled {
         wizard.toggle_leftover(&id);
     }
+    for (candidate_id, request) in pending {
+        apply_manual_request(wizard, commands, &candidate_id, request);
+    }
 
     ui.add_space(8.0);
     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -223,6 +250,7 @@ pub(super) fn show(ui: &mut Ui, wizard: &mut WizardState, commands: &Sender<GuiC
             let _ = commands.send(GuiCommand::Cleanup {
                 candidate_ids,
                 backup_registry: wizard.options.backup_registry,
+                schedule_reboot_delete: false,
             });
         }
         if wizard.cleanup_pending {
@@ -237,4 +265,152 @@ pub(super) fn show(ui: &mut Ui, wizard: &mut WizardState, commands: &Sender<GuiC
             wizard.close();
         }
     });
+}
+
+/// Second line of a manual-review row: the status of the last action and the
+/// repair actions themselves.
+///
+/// The actions sit under the row rather than inside it: a service's two
+/// buttons plus a 34px row would squeeze the path to nothing, and DESIGN.md
+/// wants the leftover text readable before the buttons are.
+fn manual_action_row(
+    ui: &mut Ui,
+    wizard: &WizardState,
+    candidate: &rbu_core::JunkCandidate,
+    elevated: bool,
+    tokens: &theme::Tokens,
+    pending: &mut Vec<(String, ManualRequest)>,
+) {
+    let action = wizard.manual_action(&candidate.id);
+    ui.horizontal(|ui| {
+        ui.add_space(24.0);
+        status_text(ui, &action, tokens);
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            match candidate.kind {
+                rbu_core::JunkKind::ScheduledTask => {
+                    // A machine-wide task needs administrator rights; the
+                    // worker reports it, with the path it would have touched.
+                    let scope = wizard.task_scope(&candidate.id);
+                    let blocked = scope == Some(rbu_core::StartupScope::Machine) && !elevated;
+                    let busy = action.is_busy();
+                    let enabled = !busy && !blocked;
+                    // The label stays constant; the status line names the
+                    // progress, so the row never reads as two different actions.
+                    let response = ui
+                        .add_enabled_ui(enabled, |ui| secondary_button(ui, "Disable task"))
+                        .inner;
+                    let response = if blocked {
+                        response.on_disabled_hover_text(
+                            "Restart RBU as administrator to disable a machine-wide task",
+                        )
+                    } else if scope.is_none() {
+                        response.on_hover_text("The task's scope could not be determined")
+                    } else {
+                        response.on_hover_text("Disable this task without deleting it")
+                    };
+                    if response.clicked() {
+                        pending.push((candidate.id.clone(), ManualRequest::DisableTask));
+                    }
+                }
+                rbu_core::JunkKind::Service => {
+                    if ghost_button(ui, "Open Services")
+                        .on_hover_text("Open the Windows Services console")
+                        .clicked()
+                    {
+                        pending.push((candidate.id.clone(), ManualRequest::OpenServices));
+                    }
+                    let has_key = candidate.registry_key.is_some();
+                    let response = ui
+                        .add_enabled_ui(has_key, |ui| secondary_button(ui, "Open in Regedit"))
+                        .inner;
+                    let response = if has_key {
+                        response.on_hover_text("Jump to this service's registry key")
+                    } else {
+                        response.on_disabled_hover_text("This candidate has no registry key")
+                    };
+                    if response.clicked() {
+                        pending.push((candidate.id.clone(), ManualRequest::OpenRegedit));
+                    }
+                }
+                _ => {}
+            }
+        });
+    });
+    ui.add_space(4.0);
+}
+
+/// One-line result of the row's last action; the full text stays in a tooltip.
+fn status_text(ui: &mut Ui, action: &crate::state::wizard::ManualAction, tokens: &theme::Tokens) {
+    use crate::state::wizard::ManualAction;
+    let (text, color) = match action {
+        ManualAction::Idle => return,
+        ManualAction::Busy => ("Disabling…", tokens.text_muted),
+        ManualAction::Done(message) => (message.as_str(), tokens.success),
+        ManualAction::Failed(message) => (message.as_str(), tokens.danger),
+    };
+    ui.add(egui::Label::new(RichText::new(text).size(11.0).color(color)).truncate())
+        .on_hover_text(text);
+}
+
+/// Sends the collected manual-review request.
+///
+/// Only the scheduled-task disable tracks a pending state: opening Regedit or
+/// Services is a navigation with no result to wait for.
+fn apply_manual_request(
+    wizard: &mut WizardState,
+    commands: &Sender<GuiCommand>,
+    candidate_id: &str,
+    request: ManualRequest,
+) {
+    match request {
+        ManualRequest::DisableTask => {
+            if !wizard.begin_manual_action(candidate_id) {
+                return;
+            }
+            let task_file = wizard
+                .leftovers
+                .iter()
+                .find(|candidate| candidate.id == candidate_id)
+                .and_then(|candidate| candidate.path.clone());
+            let Some(task_file) = task_file else {
+                wizard.finish_manual_action(
+                    candidate_id,
+                    Err("The task definition file is unavailable.".to_owned()),
+                );
+                return;
+            };
+            if commands
+                .send(GuiCommand::DisableScheduledTask {
+                    candidate_id: candidate_id.to_owned(),
+                    task_file,
+                })
+                .is_err()
+            {
+                wizard.finish_manual_action(
+                    candidate_id,
+                    Err("The engine worker is not running".to_owned()),
+                );
+            }
+        }
+        ManualRequest::OpenRegedit => {
+            let key = wizard
+                .leftovers
+                .iter()
+                .find(|candidate| candidate.id == candidate_id)
+                .and_then(|candidate| candidate.registry_key.clone());
+            match key {
+                Some(key) => {
+                    let _ = commands.send(GuiCommand::OpenRegeditKey { key });
+                }
+                None => {
+                    wizard.error = Some("This candidate has no registry key".to_owned());
+                }
+            }
+        }
+        ManualRequest::OpenServices => {
+            if commands.send(GuiCommand::OpenServices).is_err() {
+                wizard.error = Some("The engine worker is not running".to_owned());
+            }
+        }
+    }
 }

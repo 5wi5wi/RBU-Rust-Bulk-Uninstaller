@@ -3,12 +3,11 @@
 use std::path::{Path, PathBuf};
 
 use rbu_core::ports::{ShortcutError, ShortcutResolver};
-use windows::core::{IUnknown, Interface, PCWSTR};
+use windows::core::PCWSTR;
 use windows::Win32::Storage::FileSystem::WIN32_FIND_DATAW;
-use windows::Win32::System::Com::{CoCreateInstance, IPersistFile, CLSCTX_ALL, STGM_READ};
-use windows::Win32::UI::Shell::{IShellLinkW, ShellLink};
+use windows::Win32::System::Com::STGM_READ;
 
-use crate::com::with_sta;
+use crate::com::{with_shell_link, with_sta};
 use crate::error::Win32Error;
 
 #[derive(Debug, Default, Clone, Copy)]
@@ -28,28 +27,27 @@ impl ShortcutResolver for Win32ShortcutResolver {
 }
 
 fn resolve_sta(shortcut: &Path) -> Result<PathBuf, Win32Error> {
-    // SAFETY: standard COM activation of the documented ShellLink CLSID.
-    let link: IShellLinkW = unsafe { CoCreateInstance(&ShellLink, None::<&IUnknown>, CLSCTX_ALL)? };
-    // SAFETY: `link` is a live interface and the cast is a documented
-    // QueryInterface to its persistence interface.
-    let persist: IPersistFile = link.cast()?;
     let wide = to_wide(shortcut);
-    // SAFETY: `wide` is null-terminated and lives for the call.
-    unsafe { persist.Load(PCWSTR(wide.as_ptr()), STGM_READ)? };
+    // The Shell Link object and its 32 KiB scratch buffer are created once on
+    // the shared STA worker and reused for every resolution.
+    with_shell_link(|link, persist, buffer| {
+        // SAFETY: `wide` is null-terminated and lives for the call, and
+        // `persist` is the live persistence interface of the worker's link.
+        unsafe { persist.Load(PCWSTR(wide.as_ptr()), STGM_READ)? };
 
-    let mut buffer = vec![0u16; 32_768];
-    let mut data = WIN32_FIND_DATAW::default();
-    // SAFETY: the buffer is valid for its full length and `data` is a valid
-    // out pointer. Flags are zero, so the raw path is returned.
-    unsafe { link.GetPath(&mut buffer, &mut data, 0)? };
-    let length = buffer
-        .iter()
-        .position(|unit| *unit == 0)
-        .unwrap_or(buffer.len());
-    if length == 0 {
-        return Err(Win32Error::Message("shortcut has no target".into()));
-    }
-    Ok(PathBuf::from(String::from_utf16_lossy(&buffer[..length])))
+        let mut data = WIN32_FIND_DATAW::default();
+        // SAFETY: `buffer` is valid for its full length and `data` is a valid
+        // out pointer. Flags are zero, so the raw path is returned.
+        unsafe { link.GetPath(buffer, &mut data, 0)? };
+        let length = buffer
+            .iter()
+            .position(|unit| *unit == 0)
+            .unwrap_or(buffer.len());
+        if length == 0 {
+            return Err(Win32Error::Message("shortcut has no target".into()));
+        }
+        Ok(PathBuf::from(String::from_utf16_lossy(&buffer[..length])))
+    })
 }
 
 fn to_shortcut_error(error: Win32Error) -> ShortcutError {

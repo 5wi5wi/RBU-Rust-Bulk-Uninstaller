@@ -3,9 +3,21 @@
 use super::*;
 
 pub(super) fn show(ctx: &egui::Context, wizard: &mut WizardState, commands: &Sender<GuiCommand>) {
+    show_at(ctx, wizard, commands, std::time::Instant::now());
+}
+
+pub(super) fn show_at(
+    ctx: &egui::Context,
+    wizard: &mut WizardState,
+    commands: &Sender<GuiCommand>,
+    now: std::time::Instant,
+) {
     let Some(prompt) = wizard.consent.clone() else {
         return;
     };
+    // The queue owns the real timeout; the modal only mirrors it, so a live
+    // countdown needs its own repaint cadence.
+    ctx.request_repaint_after(std::time::Duration::from_millis(250));
     let tokens = theme::tokens_for(ctx.style_of(ctx.theme()).visuals.dark_mode);
     let mut action = None;
     egui::Modal::new(egui::Id::new("rbu-consent-modal"))
@@ -24,7 +36,7 @@ pub(super) fn show(ctx: &egui::Context, wizard: &mut WizardState, commands: &Sen
             ui.label(
                 RichText::new(format!(
                     "The uninstaller for {} is waiting for {} process(es).",
-                    prompt.app_id,
+                    prompt.display_name,
                     prompt.processes.len()
                 ))
                 .size(12.0)
@@ -49,11 +61,13 @@ pub(super) fn show(ctx: &egui::Context, wizard: &mut WizardState, commands: &Sen
                     });
                 });
             ui.add_space(8.0);
+            let remaining = prompt.remaining_seconds(now);
             ui.label(
-                RichText::new(format!(
-                    "Consent times out in about {} seconds.",
-                    prompt.timeout_ms / 1000
-                ))
+                RichText::new(if remaining == 0 {
+                    "Consent is about to time out.".to_owned()
+                } else {
+                    format!("Consent times out in {remaining} seconds.")
+                })
                 .size(11.0)
                 .color(tokens.text_muted),
             );

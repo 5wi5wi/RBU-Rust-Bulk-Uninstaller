@@ -8,6 +8,17 @@ use std::ops::RangeInclusive;
 
 use egui::Context;
 
+/// Which rule a `Shift+Click` used, so the caller can report or log it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RangeSelection {
+    /// The anchor was missing or filtered out; a single row was toggled instead.
+    Single,
+    /// A contiguous visible slice was selected.
+    Range,
+    /// The clicked row is not visible, so nothing changed.
+    Ignored,
+}
+
 /// Whether the table may act on keys this frame.
 ///
 /// Three gates: no modal/wizard/popup, and no widget owns the keyboard. A focused

@@ -33,6 +33,13 @@ pub(super) fn show(
                         for warning in app_warnings(app) {
                             ui.label(RichText::new(warning).size(11.0).color(tokens.warning));
                         }
+                        if wizard.options.quiet_overrides.contains_key(&app.id) {
+                            ui.label(
+                                RichText::new("Custom quiet flags")
+                                    .size(11.0)
+                                    .color(tokens.accent_text),
+                            );
+                        }
                     });
                     ui.with_layout(Layout::right_to_left(Align::TOP), |ui| {
                         if ghost_button(ui, "Remove").clicked() {
@@ -61,6 +68,30 @@ pub(super) fn show(
             remove_dead.extend(dead_ids);
             wizard.close();
         }
+    }
+    if !wizard.protected_skipped.is_empty() {
+        ui.add_space(6.0);
+        let names = wizard
+            .protected_skipped
+            .iter()
+            .take(3)
+            .cloned()
+            .collect::<Vec<_>>()
+            .join(", ");
+        let more = wizard.protected_skipped.len().saturating_sub(3);
+        let suffix = if more > 0 {
+            format!(" and {more} more")
+        } else {
+            String::new()
+        };
+        notice(
+            ui,
+            Tone::Neutral,
+            &format!(
+                "Skipped {} protected app(s): {names}{suffix}. Unprotect an app to include it.",
+                wizard.protected_skipped.len()
+            ),
+        );
     }
     ui.add_space(8.0);
     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {

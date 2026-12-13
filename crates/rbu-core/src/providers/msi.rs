@@ -26,6 +26,11 @@ impl AppProvider for MsiAppProvider {
     }
 }
 
+/// Map one Windows Installer product to an app entry.
+///
+/// When the product reports no name the raw `{GUID}` code becomes the display
+/// name; [`crate::dedupe`] later prefers a human-readable Registry
+/// `DisplayName` for the same product code.
 fn product_to_entry(product: MsiProduct) -> Option<AppEntry> {
     let code = normalize_product_code(&product.product_code)?;
     let mut app = AppEntry::new(

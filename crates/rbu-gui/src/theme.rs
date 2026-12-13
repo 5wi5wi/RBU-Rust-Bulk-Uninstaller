@@ -259,7 +259,7 @@ pub struct TreemapTint {
     pub foreground: Color32,
 }
 
-/// Registry, MSI, Store, Steam, package managers, orphaned, other.
+/// Registry, MSI, Store, game launchers, package managers, orphaned, other.
 pub const TREEMAP_LIGHT: [TreemapTint; 7] = [
     TreemapTint {
         background: Color32::from_rgb(222, 236, 251),

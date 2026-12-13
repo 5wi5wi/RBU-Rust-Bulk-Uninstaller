@@ -1,10 +1,16 @@
 //! CLI commands.
 
+mod dead_registry;
 mod export;
 mod junk;
 mod list;
+mod program_files;
+mod restore_point;
 mod startup;
 mod uninstall;
+mod update;
+
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::cli::Command;
 use crate::context::Context;
@@ -17,13 +23,21 @@ pub fn run(command: Command, context: &Context) -> Result<ExitStatus, CommandErr
         Command::ScanJunk(args) => junk::run(args, context),
         Command::Startup(args) => startup::run(args, context),
         Command::Export(args) => export::run(args, context),
+        Command::DeadRegistry(args) => dead_registry::run(args, context),
+        Command::ProgramFiles(args) => program_files::run(args, context),
+        Command::RestorePoint(args) => restore_point::run(args, context),
+        Command::Update(args) => update::run(args, context),
     }
 }
 
-pub(crate) fn source_name(source: rbu_core::AppSource) -> String {
-    format!("{source:?}").to_ascii_lowercase()
+/// Seconds since the Unix epoch, used to name per-run backup folders.
+pub(crate) fn unix_seconds() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_secs())
+        .unwrap_or(0)
 }
 
-pub(crate) fn installer_name(installer: rbu_core::InstallerType) -> String {
-    format!("{installer:?}").to_ascii_lowercase()
-}
+// The CSV vocabulary is owned by `rbu_core::export` so the CLI and the GUI
+// cannot drift on a column name or a case convention.
+pub(crate) use rbu_core::{installer_name, source_name};

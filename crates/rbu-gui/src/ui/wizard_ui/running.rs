@@ -2,6 +2,23 @@
 
 use super::*;
 
+/// Detail line for one result: the installer message when present, otherwise
+/// the exit code. A launch that never produced a process has neither, and the
+/// cell stays empty instead of printing `None`.
+fn result_detail(result: &QueueResult) -> String {
+    if let Some(message) = result
+        .message
+        .as_deref()
+        .filter(|message| !message.is_empty())
+    {
+        return message.to_owned();
+    }
+    match result.exit_code {
+        Some(code) => format!("exit {code}"),
+        None => String::new(),
+    }
+}
+
 pub(super) fn show(
     ui: &mut Ui,
     wizard: &mut WizardState,
@@ -156,14 +173,9 @@ pub(super) fn show(
                         );
                         ui.label(&result.display_name);
                         ui.label(
-                            RichText::new(
-                                result
-                                    .message
-                                    .clone()
-                                    .unwrap_or_else(|| format!("exit {:?}", result.exit_code)),
-                            )
-                            .size(11.0)
-                            .color(tokens.text_muted),
+                            RichText::new(result_detail(result))
+                                .size(11.0)
+                                .color(tokens.text_muted),
                         );
                         ui.end_row();
                     }
@@ -171,4 +183,36 @@ pub(super) fn show(
         });
     }
     remove_dead
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn result(exit_code: Option<i32>, message: Option<&str>) -> QueueResult {
+        QueueResult {
+            app_id: "demo".into(),
+            display_name: "Demo".into(),
+            installer_type: rbu_core::InstallerType::Unknown,
+            status: QueueItemStatus::Failed,
+            exit_code,
+            attempts: 1,
+            message: message.map(str::to_owned),
+        }
+    }
+
+    #[test]
+    fn result_detail_prints_a_plain_exit_code() {
+        assert_eq!(result_detail(&result(Some(3), None)), "exit 3");
+        assert_eq!(result_detail(&result(Some(0), None)), "exit 0");
+    }
+
+    #[test]
+    fn result_detail_omits_a_missing_exit_code() {
+        assert_eq!(result_detail(&result(None, None)), "");
+        assert_eq!(
+            result_detail(&result(Some(3), Some("blocked by policy"))),
+            "blocked by policy"
+        );
+    }
 }

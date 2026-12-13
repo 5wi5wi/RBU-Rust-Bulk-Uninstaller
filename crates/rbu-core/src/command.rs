@@ -51,22 +51,26 @@ pub struct CommandSpec {
 
 impl CommandSpec {
     pub fn from_parsed(parsed: &ParsedCommand) -> Self {
-        let arguments = parsed
-            .arguments
-            .iter()
-            .map(|argument| {
-                if argument.trim_start().starts_with("_?=") {
-                    CommandArgument::Raw(argument.clone())
-                } else {
-                    CommandArgument::Quoted(argument.clone())
-                }
-            })
-            .collect();
-        Self {
+        let mut spec = Self {
             program: parsed.program.clone(),
-            arguments,
+            arguments: Vec::new(),
             working_directory: None,
-        }
+        };
+        spec.push_arguments(parsed.arguments.clone());
+        spec
+    }
+
+    /// Append already-tokenized arguments, applying the same `_?=` rule as
+    /// [`Self::from_parsed`]: NSIS treats everything after it as a raw target
+    /// directory and breaks if the token is quoted.
+    pub fn push_arguments(&mut self, tokens: impl IntoIterator<Item = String>) {
+        self.arguments.extend(tokens.into_iter().map(|token| {
+            if token.trim_start().starts_with("_?=") {
+                CommandArgument::Raw(token)
+            } else {
+                CommandArgument::Quoted(token)
+            }
+        }));
     }
 
     /// Rebuild a Windows command line. The program is always quoted when needed.
@@ -216,6 +220,90 @@ fn extension_boundary(input: &str) -> Option<(&str, &str)> {
     let program = input[..end].trim();
     let remainder = input[end..].trim_start();
     (!program.is_empty()).then_some((program, remainder))
+}
+
+/// Longest custom quiet-flag string the settings file accepts.
+///
+/// A pasted command is a realistic mistake; the cap keeps it out of the state
+/// file without rejecting ordinary flag sets.
+pub const MAX_QUIET_OVERRIDE_LEN: usize = 512;
+
+/// Split user-entered silent flags into process arguments.
+///
+/// The tokens are handed to `CreateProcessW` as argv entries; they never pass
+/// through `cmd.exe`, so shell metacharacters are inert data rather than
+/// syntax. An empty string yields no tokens (the caller clears the override).
+pub fn quiet_override_tokens(input: &str) -> Result<Vec<String>, String> {
+    let trimmed = input.trim();
+    if trimmed.is_empty() {
+        return Ok(Vec::new());
+    }
+    if trimmed.chars().count() > MAX_QUIET_OVERRIDE_LEN {
+        return Err(format!(
+            "Custom quiet flags are limited to {MAX_QUIET_OVERRIDE_LEN} characters"
+        ));
+    }
+    if trimmed.chars().any(char::is_control) {
+        return Err("Custom quiet flags cannot contain control characters".into());
+    }
+    let tokens = tokenize_arguments(trimmed);
+    if tokens.is_empty() {
+        return Err("No arguments were found".into());
+    }
+    Ok(tokens)
+}
+
+/// Rebuild the command line the Inspector previews: the resolved executable,
+/// the app's recorded arguments, then the user's override tokens.
+///
+/// `base_command` is the app's raw uninstall string. Recovering its arguments
+/// without touching the filesystem is best-effort; when the recorded path
+/// cannot be matched against `program` (env vars, a provider rewrite) the first
+/// token is dropped and the rest is kept.
+pub fn preview_with_override(
+    program: &Path,
+    base_command: Option<&str>,
+    overrides: &[String],
+) -> String {
+    let mut spec = CommandSpec {
+        program: program.to_path_buf(),
+        arguments: Vec::new(),
+        working_directory: None,
+    };
+    spec.push_arguments(base_arguments(base_command, program));
+    spec.push_arguments(overrides.iter().cloned());
+    spec.command_line()
+}
+
+fn base_arguments(raw: Option<&str>, program: &Path) -> Vec<String> {
+    let Some(raw) = raw.map(str::trim).filter(|raw| !raw.is_empty()) else {
+        return Vec::new();
+    };
+    if let Some(remainder) = quoted_program_remainder(raw) {
+        return tokenize_arguments(remainder);
+    }
+    let tokens = tokenize_windows(raw);
+    let program_text = program.to_string_lossy();
+    let mut joined = String::new();
+    for (index, token) in tokens.iter().enumerate() {
+        if !joined.is_empty() {
+            joined.push(' ');
+        }
+        joined.push_str(token);
+        if joined.eq_ignore_ascii_case(&program_text) {
+            return tokens[index + 1..].to_vec();
+        }
+        if joined.chars().count() >= program_text.chars().count() {
+            break;
+        }
+    }
+    tokens.into_iter().skip(1).collect()
+}
+
+fn quoted_program_remainder(raw: &str) -> Option<&str> {
+    let rest = raw.strip_prefix('"')?;
+    let end = rest.find('"')?;
+    Some(&rest[end + 1..])
 }
 
 /// Split a command-line argument string with Windows `CommandLineToArgvW`
@@ -540,5 +628,59 @@ mod tests {
         let fs = InMemoryFileSystem::new();
         let app = AppEntry::new("demo", "Demo", crate::AppSource::Registry);
         assert_eq!(uninstaller_executable(&app, &fs), None);
+    }
+
+    #[test]
+    fn quiet_override_tokens_follow_windows_quoting() {
+        assert_eq!(
+            quiet_override_tokens(r#"/VERYSILENT /DIR="C:\Program Files\Demo""#).unwrap(),
+            vec![r"/VERYSILENT", r"/DIR=C:\Program Files\Demo"]
+        );
+        assert_eq!(quiet_override_tokens("   ").unwrap(), Vec::<String>::new());
+    }
+
+    #[test]
+    fn quiet_override_rejects_control_characters_and_runaway_input() {
+        assert!(quiet_override_tokens("/S\r\ncalc").is_err());
+        assert!(quiet_override_tokens(&"/S".repeat(MAX_QUIET_OVERRIDE_LEN)).is_err());
+    }
+
+    #[test]
+    fn push_arguments_keeps_the_nsis_raw_suffix_unquoted() {
+        let mut spec = CommandSpec {
+            program: PathBuf::from(r"C:\Demo\unins000.exe"),
+            arguments: Vec::new(),
+            working_directory: None,
+        };
+        spec.push_arguments(vec!["/S".into(), "_?=C:\\Program Files\\Demo".into()]);
+        assert_eq!(
+            spec.command_line(),
+            r#"C:\Demo\unins000.exe /S _?=C:\Program Files\Demo"#
+        );
+    }
+
+    #[test]
+    fn preview_appends_override_tokens_after_the_recorded_flags() {
+        let program = Path::new(r"C:\Demo\unins000.exe");
+        let preview = preview_with_override(
+            program,
+            Some(r#""C:\Demo\unins000.exe" /S"#),
+            &["/SUPPRESSMSGBOXES".to_owned()],
+        );
+        assert_eq!(preview, r#"C:\Demo\unins000.exe /S /SUPPRESSMSGBOXES"#);
+    }
+
+    #[test]
+    fn preview_recovers_flags_from_an_unquoted_raw_command() {
+        let program = Path::new(r"C:\Program Files\Demo\unins000.exe");
+        let preview = preview_with_override(
+            program,
+            Some(r"C:\Program Files\Demo\unins000.exe /S"),
+            &["/NORESTART".to_owned()],
+        );
+        assert_eq!(
+            preview,
+            r#""C:\Program Files\Demo\unins000.exe" /S /NORESTART"#
+        );
     }
 }

@@ -82,6 +82,52 @@ pub(crate) fn texts(shapes: &[egui::epaint::ClippedShape]) -> Vec<(String, egui:
         .collect()
 }
 
+/// How one painted text run ends up on screen: the colour it was laid out
+/// with, the painter's opacity factor, and any override applied at paint time.
+///
+/// `fallback_color` alone cannot distinguish an enabled label from a disabled
+/// one — `egui` fades a disabled scope instead of recolouring it — so a
+/// contrast or disabled-state assertion needs the effective pair.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct TextRun {
+    pub color: Color32,
+    pub opacity: f32,
+    pub overridden: bool,
+}
+
+impl TextRun {
+    /// True when the run is painted at full strength with `color`.
+    pub(crate) fn is_exactly(self, color: Color32) -> bool {
+        !self.overridden && self.opacity >= 0.999 && self.color == color
+    }
+}
+
+/// Every painted run that reads exactly `label`.
+pub(crate) fn text_runs(shapes: &[egui::epaint::ClippedShape], label: &str) -> Vec<TextRun> {
+    shapes
+        .iter()
+        .filter_map(|clipped| match &clipped.shape {
+            Shape::Text(text) if text.galley.text() == label => {
+                let laid_out = text
+                    .galley
+                    .job
+                    .sections
+                    .first()
+                    .map(|section| section.format.color);
+                Some(TextRun {
+                    color: text
+                        .override_text_color
+                        .or(laid_out)
+                        .unwrap_or(text.fallback_color),
+                    opacity: text.opacity_factor,
+                    overridden: text.override_text_color.is_some(),
+                })
+            }
+            _ => None,
+        })
+        .collect()
+}
+
 /// Colour a label was painted with, if it was painted at all.
 pub(crate) fn text_color(shapes: &[egui::epaint::ClippedShape], label: &str) -> Option<Color32> {
     shapes.iter().find_map(|clipped| match &clipped.shape {

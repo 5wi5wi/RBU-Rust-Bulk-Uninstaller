@@ -133,6 +133,14 @@ impl RegistryError {
     pub fn is_access_denied(&self) -> bool {
         self.code == 5
     }
+
+    /// Win32 `ERROR_FILE_NOT_FOUND` and `ERROR_PATH_NOT_FOUND`.
+    ///
+    /// Optional launcher roots (GOG, EA, Ubisoft) are absent on most machines
+    /// and must be treated as empty rather than as provider failures.
+    pub fn is_not_found(&self) -> bool {
+        matches!(self.code, 2 | 3)
+    }
 }
 
 /// Minimal filesystem seam used by every provider and the orphan scanner.
@@ -332,11 +340,77 @@ impl RemoveError {
             message: message.into(),
         }
     }
+
+    /// A live process holds the path, so no delete can succeed until it exits.
+    ///
+    /// `IFileOperation` reports `ERROR_ACCESS_DENIED` for an in-use item that
+    /// denies delete sharing, and the Win32 file APIs report the two lock
+    /// codes directly.
+    pub fn is_sharing_violation(&self) -> bool {
+        matches!(self.code, ERROR_ACCESS_DENIED_CODE | 32 | 33)
+    }
 }
+
+const ERROR_ACCESS_DENIED_CODE: i32 = 5;
 
 /// Deletes a file tree or returns it to the Recycle Bin.
 pub trait FileRemover: Send + Sync {
     fn remove(&self, path: &Path, mode: DeleteMode) -> Result<RemoveOutcome, RemoveError>;
+}
+
+/// Registers one path for deletion at the next reboot.
+///
+/// This is the last resort for a file a running process keeps open. Windows
+/// implements it with `MOVEFILE_DELAY_UNTIL_REBOOT`, which requires an
+/// administrator token, so [`RebootDeleteErrorKind::ElevationRequired`] is an
+/// expected outcome rather than a fault.
+pub trait RebootDeleter: Send + Sync {
+    fn schedule(&self, path: &Path) -> Result<(), RebootDeleteError>;
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RebootDeleteErrorKind {
+    /// The process lacks the administrator token the API requires.
+    ElevationRequired,
+    /// A symlink or junction: deleting the link at boot would delete its target.
+    ReparsePoint,
+    /// A relative or otherwise ineligible path.
+    InvalidPath,
+    /// The tree is deeper or larger than a boot-time rename list may hold.
+    TooLarge,
+    /// Any other Win32 failure.
+    Io,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+#[error("reboot delete error ({code}): {message}")]
+pub struct RebootDeleteError {
+    pub kind: RebootDeleteErrorKind,
+    pub code: i32,
+    pub message: String,
+}
+
+impl RebootDeleteError {
+    pub fn new(kind: RebootDeleteErrorKind, code: i32, message: impl Into<String>) -> Self {
+        Self {
+            kind,
+            code,
+            message: message.into(),
+        }
+    }
+
+    pub fn elevation_required() -> Self {
+        Self::new(
+            RebootDeleteErrorKind::ElevationRequired,
+            ERROR_ACCESS_DENIED_CODE,
+            "scheduling a delete on reboot needs administrator rights; restart RBU elevated",
+        )
+    }
+
+    pub fn is_elevation_required(&self) -> bool {
+        self.kind == RebootDeleteErrorKind::ElevationRequired
+    }
 }
 
 /// Resolves the target of a Windows shortcut.

@@ -5,7 +5,12 @@
 //! with `'`, so Excel and LibreOffice import it as text instead of evaluating
 //! it as a formula. Display names, publishers, and paths come from installed
 //! applications and are not trusted.
+//!
+//! This module is the single owner of the rule: both `rbu export` and the GUI's
+//! selection export call it, so a value that is neutralized on one surface is
+//! neutralized identically on the other.
 
+/// Prefixes a hostile leading character and applies RFC 4180 quoting.
 pub fn escape(value: &str) -> String {
     let mut cell = String::with_capacity(value.len() + 2);
     if value.starts_with(['=', '+', '-', '@', '\t', '\r']) {
@@ -19,6 +24,7 @@ pub fn escape(value: &str) -> String {
     }
 }
 
+/// Joins already-ordered fields into one escaped CSV record.
 pub fn line(values: &[String]) -> String {
     let mut fields = Vec::with_capacity(values.len());
     for value in values {

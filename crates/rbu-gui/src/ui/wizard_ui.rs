@@ -2,7 +2,7 @@ use std::collections::BTreeSet;
 use std::sync::mpsc::Sender;
 
 use egui::{Align, Layout, Margin, RichText, ScrollArea, Ui};
-use rbu_core::{AppEntry, AppSource, CleanupStatus, QueueControl, QueueItemStatus};
+use rbu_core::{AppEntry, AppSource, CleanupStatus, QueueControl, QueueItemStatus, QueueResult};
 
 use crate::state::view_model::{format_size, installer_label, quiet_label};
 use crate::state::wizard::{
@@ -104,7 +104,7 @@ pub fn show(
         remove_dead: Vec::new(),
         saved_options: None,
     };
-    let options = wizard.options;
+    let options = wizard.options.clone();
     match wizard.step {
         WizardStep::Review => {
             output.restart = review::show(ui, wizard, elevated, dead, &mut output.remove_dead)
@@ -113,11 +113,14 @@ pub fn show(
         WizardStep::Running => {
             output.remove_dead = running::show(ui, wizard, commands, dead).unwrap_or_default()
         }
-        WizardStep::Leftovers => leftovers::show(ui, wizard, commands),
-        WizardStep::Done => output.remove_dead = done::show(ui, wizard, dead).unwrap_or_default(),
+        WizardStep::Leftovers => leftovers::show(ui, wizard, commands, elevated),
+        WizardStep::Done => {
+            output.remove_dead =
+                done::show(ui, wizard, commands, elevated, dead).unwrap_or_default()
+        }
     }
     if wizard.options != options {
-        output.saved_options = Some(wizard.options);
+        output.saved_options = Some(wizard.options.clone());
     }
 
     consent::show(ui.ctx(), wizard, commands);
@@ -342,30 +345,34 @@ mod tests {
         }
     }
 
-    /// The consent modal is part of the wizard and uses the shared modal chrome at
-    /// the documented scrim alpha.
+    /// The consent modal shows the app's display name and a live remaining
+    /// seconds countdown instead of the raw app id and a static total.
     #[test]
-    fn consent_modal_paints_over_the_wizard() {
+    fn consent_modal_shows_the_display_name_and_live_countdown() {
         use crate::state::wizard::{ConsentPrompt, WizardState};
-        use crate::test_support::{paint, text_color, THEMES};
-        use std::collections::BTreeSet;
+        use crate::test_support::{paint, text_color, texts, THEMES};
         use std::sync::mpsc;
+        use std::time::{Duration, Instant};
 
         for theme_setting in THEMES {
             let mut wizard = WizardState::default();
             wizard.open(sample_apps());
+            let requested_at = Instant::now();
             wizard.consent = Some(ConsentPrompt {
                 app_id: "alpha".into(),
+                display_name: "Alpha Suite".into(),
                 processes: vec![rbu_core::runner::LockingProcess {
                     name: "alpha.exe".into(),
                     pid: 4242,
                 }],
                 timeout_ms: 30_000,
+                requested_at,
             });
             let (commands, _rx) = mpsc::channel();
-            let dead = BTreeSet::new();
+            // Two seconds into the prompt the label must count down to 28.
+            let now = requested_at + Duration::from_secs(2);
             let shapes = paint(1100.0, 900.0, theme_setting, |ui| {
-                super::show(ui, &mut wizard, &commands, true, &dead);
+                super::consent::show_at(ui.ctx(), &mut wizard, &commands, now);
             });
             assert!(
                 text_color(&shapes, "Processes are locking files").is_some(),
@@ -375,6 +382,277 @@ mod tests {
                 text_color(&shapes, "End processes and continue").is_some(),
                 "{theme_setting:?}: the destructive consent action is missing"
             );
+            let labels: Vec<String> = texts(&shapes).into_iter().map(|(label, _)| label).collect();
+            assert!(
+                labels.iter().any(|label| label
+                    == "The uninstaller for Alpha Suite is waiting for 1 process(es)."),
+                "{theme_setting:?}: the modal must show the display name, not the app id: {labels:?}"
+            );
+            assert!(
+                labels
+                    .iter()
+                    .any(|label| label == "Consent times out in 28 seconds."),
+                "{theme_setting:?}: the countdown must show live remaining time: {labels:?}"
+            );
         }
+    }
+
+    #[test]
+    fn cleanup_results_use_the_readable_kind_label() {
+        use crate::state::wizard::WizardState;
+        use crate::test_support::{paint, texts, THEMES};
+        use rbu_core::{CleanupReport, CleanupResult, CleanupStatus, JunkKind};
+        use std::collections::BTreeSet;
+
+        let report = CleanupReport {
+            results: vec![CleanupResult {
+                candidate_id: "junk:1".into(),
+                kind: JunkKind::InstallDirectory,
+                display: r"C:\Program Files\Demo".into(),
+                status: CleanupStatus::Cleaned,
+                message: "removed".into(),
+            }],
+            backup_directory: None,
+            aborted: false,
+            locked_paths: Vec::new(),
+        };
+
+        for theme_setting in THEMES {
+            let mut wizard = WizardState::default();
+            wizard.cleanup = Some(report.clone());
+            let dead = BTreeSet::new();
+            let (commands, _inbox) = std::sync::mpsc::channel();
+            let shapes = paint(900.0, 700.0, theme_setting, |ui| {
+                let _ = super::done::show(ui, &mut wizard, &commands, false, &dead);
+            });
+            let labels: Vec<String> = texts(&shapes).into_iter().map(|(label, _)| label).collect();
+            assert!(
+                labels.iter().any(|label| label == "install directory"),
+                "{theme_setting:?}: the readable kind label is missing: {labels:?}"
+            );
+            assert!(
+                !labels.iter().any(|label| label == "InstallDirectory"),
+                "{theme_setting:?}: Debug formatting leaked into the UI"
+            );
+        }
+    }
+
+    #[test]
+    fn the_done_screen_offers_the_reboot_action_with_its_count_and_elevation() {
+        use crate::state::wizard::{sample_candidate, WizardState};
+        use crate::test_support::{paint, texts, THEMES};
+        use rbu_core::{CleanupReport, CleanupResult, CleanupStatus, ConfidenceLevel, JunkKind};
+        use std::collections::BTreeSet;
+
+        let path = r"C:\Program Files\Demo";
+        let mut candidate = sample_candidate(
+            "junk:locked",
+            JunkKind::InstallDirectory,
+            ConfidenceLevel::Good,
+            false,
+        );
+        candidate.path = Some(path.into());
+
+        for theme_setting in THEMES {
+            let mut wizard = WizardState::default();
+            wizard.on_leftovers(vec![candidate.clone()], Vec::new());
+            wizard.on_cleanup(CleanupReport {
+                results: vec![CleanupResult {
+                    candidate_id: "junk:locked".into(),
+                    kind: JunkKind::InstallDirectory,
+                    display: path.into(),
+                    status: CleanupStatus::Failed,
+                    message: "sharing violation".into(),
+                }],
+                backup_directory: None,
+                aborted: false,
+                locked_paths: vec![std::path::PathBuf::from(path)],
+            });
+
+            let dead = BTreeSet::new();
+            let (commands, _inbox) = std::sync::mpsc::channel();
+            let shapes = paint(1200.0, 900.0, theme_setting, |ui| {
+                let _ = super::done::show(ui, &mut wizard, &commands, false, &dead);
+            });
+            let labels: Vec<String> = texts(&shapes).into_iter().map(|(label, _)| label).collect();
+            assert!(
+                labels
+                    .iter()
+                    .any(|label| label == "Schedule 1 locked file(s) for deletion on reboot"),
+                "{theme_setting:?}: the opt-in action must name the exact count: {labels:?}"
+            );
+            assert!(
+                labels.iter().any(|label| label.contains("administrator")),
+                "{theme_setting:?}: the elevation requirement must be visible: {labels:?}"
+            );
+        }
+    }
+
+    /// The manual-review actions in both themes: services can jump to their
+    /// registry key or open the Services console, and a scheduled task can be
+    /// disabled unless it is machine-wide on an unelevated run.
+    #[test]
+    fn manual_review_actions_paint_and_gate_in_both_themes() {
+        use crate::state::settings::ThemeSetting;
+        use crate::state::wizard::{sample_candidate, WizardState};
+        use crate::test_support::{clipped_text, paint, text_color, text_runs, THEMES};
+        use rbu_core::{
+            ConfidenceLevel, JunkKind, RegistryHive, RegistryKey, RegistryView, StartupScope,
+        };
+        use std::collections::BTreeMap;
+        use std::sync::mpsc;
+
+        fn leftovers() -> (WizardState, BTreeMap<String, StartupScope>) {
+            let mut wizard = WizardState::default();
+            wizard.open(sample_apps());
+            wizard.start();
+            let mut task =
+                sample_candidate("task", JunkKind::ScheduledTask, ConfidenceLevel::Good, true);
+            task.path = Some(std::path::PathBuf::from(
+                r"C:\Windows\System32\Tasks\Vendor\Updater",
+            ));
+            task.display = "Vendor\\Updater".into();
+            let mut service =
+                sample_candidate("service", JunkKind::Service, ConfidenceLevel::Good, true);
+            service.registry_key = Some(RegistryKey::new(
+                RegistryHive::Hklm,
+                RegistryView::Native64,
+                r"SYSTEM\CurrentControlSet\Services\AcmeSvc",
+            ));
+            service.display = r"SYSTEM\CurrentControlSet\Services\AcmeSvc".into();
+            wizard.on_leftovers(vec![task, service], Vec::new());
+            let scopes = BTreeMap::from([("task".to_string(), StartupScope::Machine)]);
+            wizard.set_task_scopes(scopes.clone());
+            (wizard, scopes)
+        }
+
+        for theme_setting in THEMES {
+            let tokens = crate::theme::tokens_for(theme_setting == ThemeSetting::Dark);
+            let (mut wizard, _) = leftovers();
+            let (commands, _rx) = mpsc::channel();
+            let dead = std::collections::BTreeSet::new();
+            let shapes = paint(1100.0, 900.0, theme_setting, |ui| {
+                super::show(ui, &mut wizard, &commands, false, &dead);
+            });
+            for label in [
+                "Disable task",
+                "Open in Regedit",
+                "Open Services",
+                "manual review",
+            ] {
+                assert!(
+                    text_color(&shapes, label).is_some(),
+                    "{theme_setting:?}: {label:?} is not painted"
+                );
+            }
+            // A machine-wide task on an unelevated run is gated, not offered:
+            // its label is painted below full strength, the enabled one is not.
+            let blocked = text_runs(&shapes, "Disable task");
+            let enabled = text_runs(&shapes, "Open in Regedit");
+            assert_eq!(blocked.len(), 1, "{theme_setting:?}: {blocked:?}");
+            assert_eq!(enabled.len(), 1, "{theme_setting:?}: {enabled:?}");
+            assert!(
+                blocked[0].opacity < 0.999 || blocked[0].color != tokens.text,
+                "{theme_setting:?}: the blocked action must read as disabled, got {:?}",
+                blocked[0]
+            );
+            assert!(
+                enabled[0].is_exactly(tokens.text),
+                "{theme_setting:?}: the Regedit action must stay enabled, got {:?}",
+                enabled[0]
+            );
+            assert!(
+                clipped_text(&shapes).is_empty(),
+                "{theme_setting:?}: manual-review rows are clipped: {:?}",
+                clipped_text(&shapes)
+            );
+        }
+
+        // Elevated, the same row offers the action.
+        let (mut wizard, _) = leftovers();
+        let (commands, _rx) = mpsc::channel();
+        let dead = std::collections::BTreeSet::new();
+        let shapes = paint(1100.0, 900.0, ThemeSetting::Light, |ui| {
+            super::show(ui, &mut wizard, &commands, true, &dead);
+        });
+        let runs = text_runs(&shapes, "Disable task");
+        assert_eq!(runs.len(), 1, "{runs:?}");
+        assert!(
+            runs[0].is_exactly(crate::theme::tokens_for(false).text),
+            "an elevated run may disable a machine-wide task, got {:?}",
+            runs[0]
+        );
+    }
+
+    /// The row reports the action's progress and outcome, in tone.
+    #[test]
+    fn manual_review_row_reports_progress_and_result() {
+        use crate::state::settings::ThemeSetting;
+        use crate::state::wizard::{sample_candidate, WizardState};
+        use crate::test_support::{paint, text_runs};
+        use rbu_core::{ConfidenceLevel, JunkKind};
+        use std::sync::mpsc;
+
+        let mut wizard = WizardState::default();
+        wizard.open(sample_apps());
+        wizard.start();
+        let mut task =
+            sample_candidate("task", JunkKind::ScheduledTask, ConfidenceLevel::Good, true);
+        task.path = Some(std::path::PathBuf::from(
+            r"C:\Windows\System32\Tasks\Vendor\Updater",
+        ));
+        wizard.on_leftovers(vec![task], Vec::new());
+        let (commands, _rx) = mpsc::channel();
+        let dead = std::collections::BTreeSet::new();
+        let tokens = crate::theme::tokens_for(false);
+
+        wizard.begin_manual_action("task");
+        let shapes = paint(1100.0, 900.0, ThemeSetting::Light, |ui| {
+            super::show(ui, &mut wizard, &commands, true, &dead);
+        });
+        let busy = text_runs(&shapes, "Disabling…");
+        assert_eq!(busy.len(), 1, "{busy:?}");
+        assert!(
+            busy[0].is_exactly(tokens.text_muted),
+            "an in-flight action names itself, got {:?}",
+            busy[0]
+        );
+        // The button keeps one label and is blocked while the action runs.
+        let gated = text_runs(&shapes, "Disable task");
+        assert!(
+            gated
+                .first()
+                .is_some_and(|run| !run.is_exactly(tokens.text)),
+            "an in-flight action may not be started twice, got {gated:?}"
+        );
+
+        wizard.finish_manual_action("task", Ok("Task disabled: \\Vendor\\Updater".into()));
+        let shapes = paint(1100.0, 900.0, ThemeSetting::Light, |ui| {
+            super::show(ui, &mut wizard, &commands, true, &dead);
+        });
+        let done = text_runs(&shapes, "Task disabled: \\Vendor\\Updater");
+        assert_eq!(done.len(), 1, "{done:?}");
+        assert!(
+            done[0].is_exactly(tokens.success),
+            "a finished action reports in the success tone, got {:?}",
+            done[0]
+        );
+        let retry = text_runs(&shapes, "Disable task");
+        assert!(
+            retry.first().is_some_and(|run| run.is_exactly(tokens.text)),
+            "the row stays retryable after a success, got {retry:?}"
+        );
+
+        wizard.finish_manual_action("task", Err("Access is denied.".into()));
+        let shapes = paint(1100.0, 900.0, ThemeSetting::Light, |ui| {
+            super::show(ui, &mut wizard, &commands, true, &dead);
+        });
+        let refused = text_runs(&shapes, "Access is denied.");
+        assert_eq!(refused.len(), 1, "{refused:?}");
+        assert!(
+            refused[0].is_exactly(tokens.danger),
+            "a refused action reports in the danger tone, got {:?}",
+            refused[0]
+        );
     }
 }

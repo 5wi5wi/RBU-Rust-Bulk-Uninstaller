@@ -29,8 +29,12 @@ pub struct DeadRegistryRemovalResult {
 
 /// True when the app is a Registry entry whose uninstall key is a direct child
 /// of one of the four uninstall roots and whose uninstaller is missing.
+///
+/// A game provider entry that dedupe merged with a Registry entry keeps the
+/// launcher source but still carries the Registry uninstall key, so it is a
+/// valid dead-entry candidate when its uninstaller is gone.
 pub fn is_dead_registry_entry(app: &AppEntry, fs: &dyn FileSystem) -> bool {
-    if app.source != AppSource::Registry {
+    if app.source != AppSource::Registry && !app.source.is_game() {
         return false;
     }
     if matches!(
@@ -53,6 +57,17 @@ pub fn requires_elevation(app: &AppEntry) -> bool {
     app.registry_key
         .as_ref()
         .is_some_and(|key| key.hive == RegistryHive::Hklm)
+}
+
+/// The per-run backup folder that holds the mandatory `.reg` exports.
+///
+/// Both frontends derive it the same way, so two runs never silently share a
+/// directory and a later run cannot overwrite an earlier backup.
+pub fn backup_directory(local_appdata: &Path, timestamp: u64) -> PathBuf {
+    local_appdata
+        .join("rbu")
+        .join("backups")
+        .join(format!("dead-registry-{timestamp}"))
 }
 
 /// Remove validated dead keys. Each key is backed up first; if its backup
@@ -207,6 +222,22 @@ mod tests {
         RegistryKey::new(hive, view, path)
     }
 
+    #[test]
+    fn backup_directory_is_per_run_and_under_local_appdata() {
+        let root = Path::new(r"C:\Users\demo\AppData\Local");
+        assert_eq!(
+            backup_directory(root, 1_700_000_000),
+            root.join("rbu")
+                .join("backups")
+                .join("dead-registry-1700000000")
+        );
+        assert_ne!(
+            backup_directory(root, 1),
+            backup_directory(root, 2),
+            "two runs must not share a backup folder"
+        );
+    }
+
     fn app(key: RegistryKey) -> AppEntry {
         let mut app = AppEntry::new("reg:test", "Ghost Game", AppSource::Registry);
         app.registry_key = Some(key);
@@ -287,6 +318,21 @@ mod tests {
         entry.uninstall_string = None;
         entry.quiet_uninstall_string = None;
         assert!(!is_dead_registry_entry(&entry, &fs));
+    }
+
+    #[test]
+    fn game_source_merged_with_a_registry_key_still_counts_as_dead() {
+        let fs = InMemoryFileSystem::new();
+        let mut entry = app(key(
+            RegistryHive::Hklm,
+            RegistryView::Native64,
+            &format!(r"{UNINSTALL_ROOT}\Gone"),
+        ));
+        entry.source = AppSource::Gog;
+        assert!(is_dead_registry_entry(&entry, &fs));
+
+        let standalone = AppEntry::new("gog:1", "Standalone Game", AppSource::Gog);
+        assert!(!is_dead_registry_entry(&standalone, &fs));
     }
 
     #[test]

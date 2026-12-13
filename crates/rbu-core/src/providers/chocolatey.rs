@@ -3,6 +3,7 @@ use std::sync::Arc;
 
 use crate::error::ProviderError;
 use crate::model::{AppEntry, AppSource, Architecture, InstallerType};
+use crate::package_id::{choco_uninstall_command, is_safe_package_id};
 use crate::ports::{AppProvider, FileSystem};
 
 /// Discovers Chocolatey packages by scanning the package library for `.nuspec`
@@ -58,7 +59,11 @@ impl AppProvider for ChocolateyAppProvider {
                 .and_then(|name| name.to_str())
                 .unwrap_or_default();
             let package_id = xml_tag(&contents, "id").unwrap_or_else(|| directory_name.to_string());
-            if package_id.is_empty() {
+            if !is_safe_package_id(&package_id) {
+                tracing::warn!(
+                    id = %package_id,
+                    "skipping chocolatey package with an unsafe id"
+                );
                 continue;
             }
             let display_name = xml_tag(&contents, "title").unwrap_or_else(|| package_id.clone());
@@ -71,9 +76,9 @@ impl AppProvider for ChocolateyAppProvider {
             app.publisher = xml_tag(&contents, "authors");
             app.version = xml_tag(&contents, "version");
             app.install_location = Some(entry.path);
-            app.uninstall_string = Some(format!("choco uninstall {package_id} -y --no-progress"));
-            app.quiet_uninstall_string =
-                Some(format!("choco uninstall {package_id} -y --no-progress"));
+            let command = choco_uninstall_command(&package_id);
+            app.uninstall_string = command.clone();
+            app.quiet_uninstall_string = command;
             app.installer_type = InstallerType::Chocolatey;
             app.architecture = Architecture::Neutral;
             apps.push(app);
@@ -144,8 +149,29 @@ mod tests {
         assert_eq!(apps[0].version.as_deref(), Some("2.1.0"));
         assert_eq!(
             apps[0].uninstall_string.as_deref(),
-            Some("choco uninstall demo -y --no-progress")
+            Some(r#"choco uninstall "demo" -y --no-progress"#)
         );
+    }
+
+    #[test]
+    fn skips_a_nuspec_whose_id_carries_shell_metacharacters() {
+        let temp = TempDir::new().unwrap();
+        let root = temp.path().join("chocolatey/lib");
+        let package = root.join("evil");
+        std::fs::create_dir_all(&package).unwrap();
+        std::fs::write(
+            package.join("evil.nuspec"),
+            r#"<?xml version="1.0"?>
+<package>
+  <metadata>
+    <id>demo &amp; calc</id>
+  </metadata>
+</package>"#,
+        )
+        .unwrap();
+
+        let provider = ChocolateyAppProvider::new(Arc::new(RealFileSystem), Some(root));
+        assert!(provider.discover().unwrap().is_empty());
     }
 
     #[test]

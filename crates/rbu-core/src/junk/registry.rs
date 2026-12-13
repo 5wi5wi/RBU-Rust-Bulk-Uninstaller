@@ -1,5 +1,6 @@
 //! Registry candidate discovery.
 
+use std::collections::HashMap;
 use std::path::PathBuf;
 
 use crate::junk::model::{JunkFailure, JunkKind};
@@ -24,6 +25,11 @@ pub(super) fn collect(
     apps: &[AppEntry],
     failures: &mut Vec<JunkFailure>,
 ) -> Vec<ScannedRegistry> {
+    // Read the four Software roots once and match every removed app against
+    // that snapshot, instead of enumerating all subkeys once per app.
+    let roots = RegistryRootsSnapshot::capture(reader);
+    let mut publisher_children: HashMap<(usize, String), Vec<(String, RegistryKey)>> =
+        HashMap::new();
     let mut found = Vec::new();
     for (app_index, app) in apps.iter().enumerate() {
         if let Some(key) = &app.registry_key {
@@ -42,42 +48,86 @@ pub(super) fn collect(
                 }),
             }
         }
-        collect_app_keys(reader, app, app_index, &mut found);
+        collect_app_keys(
+            reader,
+            app,
+            app_index,
+            &roots,
+            &mut publisher_children,
+            &mut found,
+        );
     }
     found
+}
+
+struct AppKeyRoot {
+    children: Vec<(String, RegistryKey)>,
+}
+
+struct RegistryRootsSnapshot {
+    roots: Vec<AppKeyRoot>,
+}
+
+impl RegistryRootsSnapshot {
+    fn capture(reader: &dyn RegistryReader) -> Self {
+        let roots = [
+            (RegistryHive::Hkcu, r"Software"),
+            (RegistryHive::Hklm, r"Software"),
+            (RegistryHive::Hklm, r"Software\WOW6432Node"),
+            (RegistryHive::Hkcu, r"Software\WOW6432Node"),
+        ];
+        let roots = roots
+            .into_iter()
+            .map(|(hive, root)| {
+                let root_key = RegistryKey::new(hive, RegistryView::Native64, root);
+                let children = reader
+                    .subkeys(&root_key)
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|child| {
+                        let key = root_key.child(&child);
+                        (normalize_name_key(&child), key)
+                    })
+                    .collect();
+                AppKeyRoot { children }
+            })
+            .collect();
+        Self { roots }
+    }
 }
 
 fn collect_app_keys(
     reader: &dyn RegistryReader,
     app: &AppEntry,
     app_index: usize,
+    roots: &RegistryRootsSnapshot,
+    publisher_children: &mut HashMap<(usize, String), Vec<(String, RegistryKey)>>,
     found: &mut Vec<ScannedRegistry>,
 ) {
     let variants = name_variants(app);
     let publisher = app.publisher.as_deref().map(normalize_name_key);
-    let roots = [
-        (RegistryHive::Hkcu, r"Software"),
-        (RegistryHive::Hklm, r"Software"),
-        (RegistryHive::Hklm, r"Software\WOW6432Node"),
-        (RegistryHive::Hkcu, r"Software\WOW6432Node"),
-    ];
-    for (hive, root) in roots {
-        let root_key = RegistryKey::new(hive, RegistryView::Native64, root);
-        let Ok(children) = reader.subkeys(&root_key) else {
-            continue;
-        };
-        for child in children {
-            let child_key = root_key.child(&child);
-            let child_name = normalize_name_key(&child);
+    for (root_index, root) in roots.roots.iter().enumerate() {
+        for (child_name, child_key) in &root.children {
             if publisher.as_deref() == Some(child_name.as_str()) {
-                let Ok(grandchildren) = reader.subkeys(&child_key) else {
-                    continue;
-                };
-                for grandchild in grandchildren {
-                    if variants.contains(&normalize_name_key(&grandchild)) {
+                // Expand a publisher key once even when several apps share it.
+                let grandchildren = publisher_children
+                    .entry((root_index, child_name.clone()))
+                    .or_insert_with(|| {
+                        reader
+                            .subkeys(child_key)
+                            .unwrap_or_default()
+                            .into_iter()
+                            .map(|grandchild| {
+                                let key = child_key.child(&grandchild);
+                                (normalize_name_key(&grandchild), key)
+                            })
+                            .collect()
+                    });
+                for (grandchild_name, grandchild_key) in grandchildren.iter() {
+                    if variants.contains(grandchild_name) {
                         found.push(ScannedRegistry {
                             app_index,
-                            key: child_key.child(&grandchild),
+                            key: grandchild_key.clone(),
                             kind: JunkKind::AppRegistryKey,
                             role: RegistryRole::AppKey,
                             target: None,
@@ -86,10 +136,10 @@ fn collect_app_keys(
                 }
                 continue;
             }
-            if variants.contains(&child_name) {
+            if variants.contains(child_name) {
                 found.push(ScannedRegistry {
                     app_index,
-                    key: child_key,
+                    key: child_key.clone(),
                     kind: JunkKind::AppRegistryKey,
                     role: RegistryRole::AppKey,
                     target: None,

@@ -1,5 +1,6 @@
 //! Filesystem candidate discovery.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use crate::junk::model::{JunkFailure, JunkKind};
@@ -8,7 +9,8 @@ use crate::paths::SystemPaths;
 use crate::ports::{FileSystem, ShortcutResolver};
 use crate::safety::PathRole;
 use crate::util::{
-    exe_path_from_command, expand_env_vars, normalize_name_key, normalize_path_key, path_is_within,
+    app_name_variants, decode_text, decode_xml_entities, exe_path_from_command, expand_env_vars,
+    normalize_name_key, normalize_path_key, path_is_within,
 };
 
 pub(super) struct ScannedPath {
@@ -26,6 +28,19 @@ pub(super) fn collect(
     apps: &[AppEntry],
     failures: &mut Vec<JunkFailure>,
 ) -> Vec<ScannedPath> {
+    // Enumerate the shared system locations once, then match every removed app
+    // against that snapshot in memory. Re-reading AppData, Start Menu/Desktop
+    // shortcuts, task XML and the four Software roots per app made this scan
+    // O(apps x system) in both I/O and COM calls.
+    let appdata = AppDataSnapshot::capture(fs, paths);
+    let shortcuts = ShortcutSnapshot::capture(fs, shortcuts, paths);
+    let tasks = if apps.iter().any(|app| app.install_location.is_some()) {
+        TaskSnapshot::capture(fs, paths)
+    } else {
+        TaskSnapshot::default()
+    };
+    let mut appdata_children: HashMap<PathBuf, Vec<(PathBuf, String)>> = HashMap::new();
+
     let mut found = Vec::new();
     for (app_index, app) in apps.iter().enumerate() {
         if let Some(install) = &app.install_location {
@@ -53,74 +68,97 @@ pub(super) fn collect(
                 }
             }
         }
-        collect_appdata(fs, paths, app, app_index, &mut found);
-        collect_shortcuts(fs, shortcuts, paths, app, app_index, failures, &mut found);
-        collect_tasks(fs, paths, app, app_index, &mut found);
+        collect_appdata(&appdata, app, app_index, &mut appdata_children, &mut found);
+        collect_shortcuts(&shortcuts, app, app_index, failures, &mut found);
+        collect_tasks(&tasks, app, app_index, &mut found);
     }
     found
 }
 
+/// Directory children of one AppData root, captured once per batch scan.
+struct AppDataRoot {
+    dirs: Vec<(PathBuf, String)>,
+}
+
+struct AppDataSnapshot<'a> {
+    fs: &'a dyn FileSystem,
+    roots: Vec<AppDataRoot>,
+}
+
+impl<'a> AppDataSnapshot<'a> {
+    fn capture(fs: &'a dyn FileSystem, paths: &SystemPaths) -> Self {
+        let roots: Vec<PathBuf> = [
+            paths.appdata.as_ref(),
+            paths.local_appdata.as_ref(),
+            paths.program_data.as_ref(),
+        ]
+        .into_iter()
+        .flatten()
+        .cloned()
+        .chain(
+            paths
+                .local_appdata
+                .as_ref()
+                .map(|root| root.join("Programs")),
+        )
+        .collect();
+        let roots = roots
+            .into_iter()
+            .map(|root| AppDataRoot {
+                dirs: child_dirs(fs, &root),
+            })
+            .collect();
+        Self { fs, roots }
+    }
+}
+
+/// Direct child directories with their normalized leaf names.
+fn child_dirs(fs: &dyn FileSystem, root: &Path) -> Vec<(PathBuf, String)> {
+    fs.read_dir(root)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|entry| entry.is_dir)
+        .filter_map(|entry| {
+            let leaf = entry.path.file_name()?.to_str()?.to_string();
+            Some((entry.path, normalize_name_key(&leaf)))
+        })
+        .collect()
+}
+
 fn collect_appdata(
-    fs: &dyn FileSystem,
-    paths: &SystemPaths,
+    snapshot: &AppDataSnapshot<'_>,
     app: &AppEntry,
     app_index: usize,
+    publisher_children: &mut HashMap<PathBuf, Vec<(PathBuf, String)>>,
     found: &mut Vec<ScannedPath>,
 ) {
-    let roots = [
-        paths.appdata.as_ref(),
-        paths.local_appdata.as_ref(),
-        paths.program_data.as_ref(),
-    ]
-    .into_iter()
-    .flatten()
-    .cloned()
-    .chain(
-        paths
-            .local_appdata
-            .as_ref()
-            .map(|root| root.join("Programs")),
-    );
     let variants = name_variants(app);
     let publisher = app.publisher.as_deref().map(normalize_name_key);
 
-    for root in roots {
-        let Ok(entries) = fs.read_dir(&root) else {
-            continue;
-        };
-        for entry in entries {
-            if !entry.is_dir {
-                continue;
-            }
-            let Some(leaf) = entry.path.file_name().and_then(|name| name.to_str()) else {
-                continue;
-            };
-            let leaf_key = normalize_name_key(leaf);
+    for root in &snapshot.roots {
+        for (path, leaf_key) in &root.dirs {
             let is_publisher = publisher.as_deref() == Some(leaf_key.as_str());
             if is_publisher {
-                let children = fs.read_dir(&entry.path).unwrap_or_default();
+                // Publisher folders are only expanded for actual publisher
+                // matches, and only once even when several apps share it.
+                let children = publisher_children
+                    .entry(path.clone())
+                    .or_insert_with(|| child_dirs(snapshot.fs, path));
                 if children.is_empty() {
                     found.push(ScannedPath {
                         app_index,
-                        path: entry.path,
+                        path: path.clone(),
                         kind: JunkKind::PublisherDirectory,
                         role: PathRole::PublisherDirectory,
                         target: None,
                     });
                     continue;
                 }
-                for child in children {
-                    if !child.is_dir {
-                        continue;
-                    }
-                    let Some(child_name) = child.path.file_name().and_then(|name| name.to_str())
-                    else {
-                        continue;
-                    };
-                    if variants.contains(&normalize_name_key(child_name)) {
+                for (child_path, child_key) in children.iter() {
+                    if variants.contains(child_key) {
                         found.push(ScannedPath {
                             app_index,
-                            path: child.path,
+                            path: child_path.clone(),
                             kind: JunkKind::AppDataDirectory,
                             role: PathRole::AppDataDirectory,
                             target: None,
@@ -129,10 +167,10 @@ fn collect_appdata(
                 }
                 continue;
             }
-            if variants.contains(&leaf_key) {
+            if variants.contains(leaf_key) {
                 found.push(ScannedPath {
                     app_index,
-                    path: entry.path,
+                    path: path.clone(),
                     kind: JunkKind::AppDataDirectory,
                     role: PathRole::AppDataDirectory,
                     target: None,
@@ -142,65 +180,91 @@ fn collect_appdata(
     }
 }
 
+struct ShortcutLink {
+    path: PathBuf,
+    leaf_key: String,
+    kind: JunkKind,
+    target: Result<PathBuf, String>,
+}
+
+struct ShortcutSnapshot {
+    links: Vec<ShortcutLink>,
+}
+
+impl ShortcutSnapshot {
+    fn capture(fs: &dyn FileSystem, shortcuts: &dyn ShortcutResolver, paths: &SystemPaths) -> Self {
+        let mut roots = Vec::new();
+        if let Some(root) = &paths.start_menu_user {
+            roots.push((root.clone(), JunkKind::StartMenuShortcut, 5));
+        }
+        if let Some(root) = &paths.start_menu_common {
+            roots.push((root.clone(), JunkKind::StartMenuShortcut, 5));
+        }
+        if let Some(root) = &paths.desktop_user {
+            roots.push((root.clone(), JunkKind::DesktopShortcut, 1));
+        }
+        if let Some(root) = &paths.desktop_public {
+            roots.push((root.clone(), JunkKind::DesktopShortcut, 1));
+        }
+
+        let mut links = Vec::new();
+        for (root, kind, max_depth) in roots {
+            let mut walked = Vec::new();
+            walk_links(fs, &root, max_depth, &mut walked);
+            for path in walked {
+                let leaf_key = path
+                    .file_stem()
+                    .and_then(|name| name.to_str())
+                    .map(normalize_name_key)
+                    .unwrap_or_default();
+                // Resolve each shortcut once per batch instead of once per app.
+                let target = shortcuts.resolve(&path).map_err(|error| error.to_string());
+                links.push(ShortcutLink {
+                    path,
+                    leaf_key,
+                    kind,
+                    target,
+                });
+            }
+        }
+        Self { links }
+    }
+}
+
 fn collect_shortcuts(
-    fs: &dyn FileSystem,
-    shortcuts: &dyn ShortcutResolver,
-    paths: &SystemPaths,
+    snapshot: &ShortcutSnapshot,
     app: &AppEntry,
     app_index: usize,
     failures: &mut Vec<JunkFailure>,
     found: &mut Vec<ScannedPath>,
 ) {
     let variants = name_variants(app);
-    let mut roots = Vec::new();
-    if let Some(root) = &paths.start_menu_user {
-        roots.push((root.clone(), JunkKind::StartMenuShortcut, 5));
-    }
-    if let Some(root) = &paths.start_menu_common {
-        roots.push((root.clone(), JunkKind::StartMenuShortcut, 5));
-    }
-    if let Some(root) = &paths.desktop_user {
-        roots.push((root.clone(), JunkKind::DesktopShortcut, 1));
-    }
-    if let Some(root) = &paths.desktop_public {
-        roots.push((root.clone(), JunkKind::DesktopShortcut, 1));
-    }
-
-    for (root, kind, max_depth) in roots {
-        let mut links = Vec::new();
-        walk_links(fs, &root, max_depth, &mut links);
-        for link in links {
-            let leaf = link
-                .file_stem()
-                .and_then(|name| name.to_str())
-                .map(normalize_name_key)
-                .unwrap_or_default();
-            let target = match shortcuts.resolve(&link) {
-                Ok(target) => Some(target),
-                Err(error) => {
-                    if variants.contains(&leaf) {
-                        failures.push(JunkFailure {
-                            label: link.display().to_string(),
-                            message: error.to_string(),
-                        });
-                    }
-                    None
+    for link in &snapshot.links {
+        let target = match &link.target {
+            Ok(target) => Some(target.clone()),
+            Err(message) => {
+                if variants.contains(&link.leaf_key) {
+                    failures.push(JunkFailure {
+                        label: link.path.display().to_string(),
+                        message: message.clone(),
+                    });
                 }
-            };
-            let target_inside = target
-                .as_deref()
-                .is_some_and(|target| target_belongs_to(target, app));
-            if target_inside || variants.contains(&leaf) {
-                found.push(ScannedPath {
-                    app_index,
-                    path: link,
-                    kind,
-                    role: PathRole::Shortcut {
-                        target: target.clone(),
-                    },
-                    target,
-                });
+                None
             }
+        };
+        let target_inside = target
+            .as_deref()
+            .is_some_and(|target| target_belongs_to(target, app));
+        if target_inside || variants.contains(&link.leaf_key) {
+            found.push(ScannedPath {
+                app_index,
+                path: link.path.clone(),
+                kind: link.kind,
+                role: PathRole::Shortcut {
+                    target: target.clone(),
+                },
+                target,
+            });
         }
     }
 }
@@ -229,44 +293,67 @@ fn walk_links(fs: &dyn FileSystem, root: &Path, max_depth: usize, links: &mut Ve
     }
 }
 
+#[derive(Default)]
+struct TaskSnapshot {
+    files: Vec<TaskFile>,
+}
+
+struct TaskFile {
+    path: PathBuf,
+    target: PathBuf,
+    target_key: String,
+}
+
+impl TaskSnapshot {
+    fn capture(fs: &dyn FileSystem, paths: &SystemPaths) -> Self {
+        let Some(tasks_root) = paths
+            .windows_dir
+            .as_ref()
+            .map(|root| root.join(r"System32\Tasks"))
+        else {
+            return Self::default();
+        };
+        let mut walked = Vec::new();
+        walk_files(fs, &tasks_root, 4, &mut walked);
+        // Parse each task's XML once; the old code re-read every task for
+        // every removed application.
+        let files = walked
+            .into_iter()
+            .filter_map(|path| {
+                let text = read_task_xml(fs, &path)?;
+                let command = xml_tag(&text, "Command")?;
+                let command = expand_env_vars(command.trim_matches('"').trim());
+                let target = exe_path_from_command(&command)?;
+                let target_key = normalize_path_key(&target);
+                Some(TaskFile {
+                    path,
+                    target,
+                    target_key,
+                })
+            })
+            .collect();
+        Self { files }
+    }
+}
+
 fn collect_tasks(
-    fs: &dyn FileSystem,
-    paths: &SystemPaths,
+    snapshot: &TaskSnapshot,
     app: &AppEntry,
     app_index: usize,
     found: &mut Vec<ScannedPath>,
 ) {
-    let Some(tasks_root) = paths
-        .windows_dir
-        .as_ref()
-        .map(|root| root.join(r"System32\Tasks"))
-    else {
-        return;
-    };
     let Some(install) = &app.install_location else {
         return;
     };
-    let mut files = Vec::new();
-    walk_files(fs, &tasks_root, 4, &mut files);
-    for task in files {
-        let Ok(text) = fs.read_to_string(&task) else {
-            continue;
-        };
-        let Some(command) = xml_tag(&text, "Command") else {
-            continue;
-        };
-        let command = expand_env_vars(command.trim_matches('"').trim());
-        let Some(command) = exe_path_from_command(&command) else {
-            continue;
-        };
-        let target = command;
-        if path_is_within(&normalize_path_key(&target), &normalize_path_key(install)) {
+    let install_key = normalize_path_key(install);
+    for task in &snapshot.files {
+        if path_is_within(&task.target_key, &install_key) {
             found.push(ScannedPath {
                 app_index,
-                path: task,
+                path: task.path.clone(),
                 kind: JunkKind::ScheduledTask,
                 role: PathRole::Other,
-                target: Some(target),
+                target: Some(task.target.clone()),
             });
         }
     }
@@ -291,16 +378,29 @@ fn walk_files(fs: &dyn FileSystem, root: &Path, max_depth: usize, files: &mut Ve
     }
 }
 
-fn xml_tag<'a>(text: &'a str, tag: &str) -> Option<&'a str> {
+/// Task XML is tiny metadata; cap the read so a corrupt path cannot balloon it.
+const TASK_XML_LIMIT: usize = 256 * 1024;
+
+/// Read a scheduled-task XML as text. Task Scheduler stores UTF-16 LE, which
+/// `read_to_string` rejects as invalid UTF-8, so decode the raw bytes instead.
+fn read_task_xml(fs: &dyn FileSystem, path: &Path) -> Option<String> {
+    let bytes = fs.read_prefix(path, TASK_XML_LIMIT).ok()?;
+    if bytes.is_empty() {
+        return None;
+    }
+    Some(decode_text(&bytes))
+}
+
+fn xml_tag(text: &str, tag: &str) -> Option<String> {
     let open = format!("<{tag}>");
     let close = format!("</{tag}>");
     let start = text.find(&open)? + open.len();
     let end = text[start..].find(&close)? + start;
-    Some(&text[start..end])
+    Some(decode_xml_entities(text[start..end].trim()))
 }
 
 pub(super) fn name_variants(app: &AppEntry) -> Vec<String> {
-    let mut variants = vec![normalize_name_key(&app.display_name)];
+    let mut variants = app_name_variants(&app.display_name);
     if let Some(publisher) = &app.publisher {
         let publisher = normalize_name_key(publisher);
         if !publisher.is_empty() {
@@ -309,22 +409,6 @@ pub(super) fn name_variants(app: &AppEntry) -> Vec<String> {
                 "{} {}",
                 app.display_name, publisher
             )));
-        }
-    }
-    for separator in [" - ", " (", " v"] {
-        if let Some((base, _)) = app.display_name.split_once(separator) {
-            variants.push(normalize_name_key(base));
-        }
-    }
-    let words: Vec<&str> = app.display_name.split_whitespace().collect();
-    for count in 2..=3.min(words.len()) {
-        let candidate = words[..count].join(" ");
-        if candidate.len() >= 4
-            && !candidate
-                .chars()
-                .all(|character| character.is_ascii_digit())
-        {
-            variants.push(normalize_name_key(&candidate));
         }
     }
     variants.retain(|variant| !variant.is_empty());
@@ -361,8 +445,11 @@ fn is_publisher_parent(parent: &Path, paths: &SystemPaths) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::junk::model::JunkKind;
     use crate::model::AppSource;
+    use crate::ports::ShortcutError;
     use crate::test_support::InMemoryFileSystem;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     fn app() -> AppEntry {
         let mut app = AppEntry::new("a", "Acme Editor", AppSource::Registry);
@@ -370,11 +457,48 @@ mod tests {
         app
     }
 
+    struct NoShortcuts;
+
+    impl ShortcutResolver for NoShortcuts {
+        fn resolve(&self, _shortcut: &Path) -> Result<PathBuf, ShortcutError> {
+            Err(ShortcutError::new(0, "shortcuts disabled"))
+        }
+    }
+
+    #[derive(Default)]
+    struct CountingShortcuts {
+        calls: AtomicUsize,
+    }
+
+    impl CountingShortcuts {
+        fn calls(&self) -> usize {
+            self.calls.load(Ordering::SeqCst)
+        }
+    }
+
+    impl ShortcutResolver for CountingShortcuts {
+        fn resolve(&self, shortcut: &Path) -> Result<PathBuf, ShortcutError> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            Ok(shortcut.with_extension("exe"))
+        }
+    }
+
     #[test]
     fn variants_include_publisher_and_truncated_name() {
         let variants = name_variants(&app());
         assert!(variants.contains(&"acme editor".into()));
         assert!(variants.contains(&"acme".into()));
+    }
+
+    #[test]
+    fn variants_strip_marketing_and_version_suffixes() {
+        let mut app = app();
+        app.display_name = "7-Zip 24.08 (x64)".into();
+        let variants = name_variants(&app);
+        assert!(
+            variants.contains(&"7-zip".to_string()),
+            "version suffix must not hide the app name: {variants:?}"
+        );
     }
 
     #[test]
@@ -389,8 +513,10 @@ mod tests {
                 appdata.join("Acme").join("Acme Editor").join("cache.bin"),
                 b"x",
             );
+        let snapshot = AppDataSnapshot::capture(&fs, &paths);
+        let mut children = HashMap::new();
         let mut found = Vec::new();
-        collect_appdata(&fs, &paths, &app, 0, &mut found);
+        collect_appdata(&snapshot, &app, 0, &mut children, &mut found);
         let names: Vec<_> = found
             .iter()
             .map(|candidate| {
@@ -413,10 +539,146 @@ mod tests {
         let programs = paths.local_appdata.as_ref().unwrap().join("Programs");
         let fs = InMemoryFileSystem::new()
             .with_file(programs.join("Acme Editor").join("app.exe"), b"exe");
+        let snapshot = AppDataSnapshot::capture(&fs, &paths);
+        let mut children = HashMap::new();
         let mut found = Vec::new();
-        collect_appdata(&fs, &paths, &app, 0, &mut found);
+        collect_appdata(&snapshot, &app, 0, &mut children, &mut found);
         assert!(found
             .iter()
             .any(|candidate| candidate.path == programs.join("Acme Editor")));
+    }
+
+    #[test]
+    fn bulk_scan_matches_every_app_against_one_snapshot() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let paths = SystemPaths::for_test(temp.path());
+        let appdata = paths.appdata.clone().unwrap();
+
+        let mut acme = app();
+        acme.install_location = Some(paths.program_files.clone().unwrap().join("Acme Editor"));
+        let mut other = AppEntry::new("b", "Other Tool", AppSource::Registry);
+        other.publisher = Some("Other Corp".into());
+        other.install_location = Some(paths.program_files.clone().unwrap().join("Other Tool"));
+
+        let fs = InMemoryFileSystem::new()
+            .with_file(appdata.join("Acme Editor").join("config.json"), b"{}")
+            .with_file(
+                appdata.join("Acme").join("Acme Editor").join("cache.bin"),
+                b"x",
+            )
+            .with_file(
+                appdata
+                    .join("Other Corp")
+                    .join("Other Tool")
+                    .join("data.bin"),
+                b"y",
+            );
+        let apps = vec![acme, other];
+        let found = collect(&fs, &NoShortcuts, &paths, &apps, &mut Vec::new());
+
+        let for_app = |index: usize| {
+            found
+                .iter()
+                .filter(|candidate| candidate.app_index == index)
+                .map(|candidate| candidate.path.clone())
+                .collect::<Vec<_>>()
+        };
+        assert!(for_app(0).contains(&appdata.join("Acme Editor")));
+        assert!(for_app(0).contains(&appdata.join(r"Acme\Acme Editor")));
+        assert!(for_app(1).contains(&appdata.join(r"Other Corp\Other Tool")));
+    }
+
+    #[test]
+    fn shortcuts_are_resolved_once_per_batch_not_per_app() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let paths = SystemPaths::for_test(temp.path());
+        let link = paths.desktop_user.as_ref().unwrap().join("Acme Editor.lnk");
+        let fs = InMemoryFileSystem::new().with_file(&link, b"lnk");
+        let shortcut = CountingShortcuts::default();
+        let apps = vec![app(), app()];
+        let mut failures = Vec::new();
+
+        let found = collect(&fs, &shortcut, &paths, &apps, &mut failures);
+
+        assert_eq!(
+            shortcut.calls(),
+            1,
+            "a batch scan must resolve each .lnk once, not once per app"
+        );
+        assert_eq!(found.len(), 2, "both apps should see the matching shortcut");
+        assert!(failures.is_empty());
+    }
+
+    fn task_path(paths: &SystemPaths, name: &str) -> PathBuf {
+        paths
+            .windows_dir
+            .as_ref()
+            .unwrap()
+            .join("System32")
+            .join("Tasks")
+            .join(name)
+    }
+
+    fn utf16le_with_bom(text: &str) -> Vec<u8> {
+        let mut bytes = vec![0xFF, 0xFE];
+        for unit in text.encode_utf16() {
+            bytes.extend_from_slice(&unit.to_le_bytes());
+        }
+        bytes
+    }
+
+    fn task_xml(command: &str) -> String {
+        format!(
+            r#"<?xml version="1.0" encoding="UTF-16"?>
+<Task><Actions><Exec><Command>{command}</Command></Exec></Actions></Task>"#
+        )
+    }
+
+    #[test]
+    fn utf16le_task_xml_with_entities_finds_the_installer() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let paths = SystemPaths::for_test(temp.path());
+        let install = paths.program_files.as_ref().unwrap().join("Acme Editor");
+        let mut app = app();
+        app.install_location = Some(install.clone());
+        let exe = install.join("acme.exe");
+        let xml = task_xml(&format!("&quot;{}&quot; /background", exe.display()));
+        let path = task_path(&paths, "Acme Editor");
+        let fs = InMemoryFileSystem::new().with_file(path.clone(), utf16le_with_bom(&xml));
+
+        let snapshot = TaskSnapshot::capture(&fs, &paths);
+        let mut found = Vec::new();
+        collect_tasks(&snapshot, &app, 0, &mut found);
+
+        assert_eq!(found.len(), 1, "the UTF-16 task XML must be readable");
+        assert_eq!(found[0].kind, JunkKind::ScheduledTask);
+        assert_eq!(found[0].path, path);
+        assert_eq!(found[0].target.as_deref(), Some(exe.as_path()));
+    }
+
+    #[test]
+    fn utf8_task_xml_entities_are_decoded() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let paths = SystemPaths::for_test(temp.path());
+        let install = paths.program_files.as_ref().unwrap().join("Acme & Co");
+        let mut app = app();
+        app.install_location = Some(install.clone());
+        let exe = install.join("acme.exe");
+        // Task Scheduler escapes the ampersand as `&amp;`.
+        let xml = task_xml(&format!("&quot;{}&quot;", exe.display())).replace('&', "&amp;");
+        let xml = xml.replace("&amp;quot;", "&quot;");
+        let path = task_path(&paths, "Acme & Co");
+        let fs = InMemoryFileSystem::new().with_file(path, xml.as_bytes());
+
+        let snapshot = TaskSnapshot::capture(&fs, &paths);
+        let mut found = Vec::new();
+        collect_tasks(&snapshot, &app, 0, &mut found);
+
+        assert_eq!(
+            found.len(),
+            1,
+            "`&amp;` must decode to `&` for path matching"
+        );
+        assert_eq!(found[0].target.as_deref(), Some(exe.as_path()));
     }
 }

@@ -7,12 +7,13 @@ use std::sync::Arc;
 use rbu_core::junk::JunkScanner;
 use rbu_core::ports::{
     AppProvider, ElevationService, FileRemover, FileSystem, FileWriter, KnownFolder,
-    KnownFolderError, RealFileSystem, RealFileWriter, RegistryReader, RegistryWriter,
-    RestorePointService, ShortcutResolver, SignatureVerifier,
+    KnownFolderError, RealFileSystem, RealFileWriter, RebootDeleter, RegistryReader,
+    RegistryWriter, RestorePointService, ShortcutResolver, SignatureVerifier,
 };
 use rbu_core::providers::{
-    AppxAppProvider, ChocolateyAppProvider, MsiAppProvider, OrphanScanner, RegistryAppProvider,
-    ScoopAppProvider, SteamAppProvider, WingetAppProvider,
+    AppxAppProvider, ChocolateyAppProvider, EaAppProvider, EpicAppProvider, GogAppProvider,
+    MsiAppProvider, OrphanScanner, RegistryAppProvider, ScoopAppProvider, SteamAppProvider,
+    UbisoftAppProvider, WingetAppProvider,
 };
 use rbu_core::runner::{ProcessControl, ProcessLauncher, Sleeper, SystemSleeper};
 use rbu_core::signature::SignatureVerification;
@@ -76,6 +77,13 @@ impl GuiRuntime {
                 paths.chocolatey_lib.clone(),
             )),
             Box::new(SteamAppProvider::new(fs.clone(), paths.steam_root.clone())),
+            Box::new(EpicAppProvider::new(
+                fs.clone(),
+                paths.epic_manifests.clone(),
+            )),
+            Box::new(GogAppProvider::new(registry.clone())),
+            Box::new(EaAppProvider::new(registry.clone())),
+            Box::new(UbisoftAppProvider::new(registry.clone())),
         ];
 
         let orphan = OrphanScanner::new(fs.clone(), &paths);
@@ -139,6 +147,7 @@ impl GuiRuntime {
     }
 
     pub fn cleanup_engine(&self, options: CleanupOptions) -> CleanupEngine {
+        let deleter: Arc<dyn RebootDeleter> = Arc::new(rbu_win32::Win32RebootDeleter::new());
         CleanupEngine::new(
             self.fs.clone(),
             self.registry.clone(),
@@ -148,6 +157,9 @@ impl GuiRuntime {
             self.paths.clone(),
             options,
         )
+        // The engine only consults it when the caller opted in, so a default
+        // run still never touches the reboot path.
+        .with_reboot_deleter(deleter)
     }
 
     pub fn backup_root(&self) -> Option<PathBuf> {
@@ -159,11 +171,10 @@ impl GuiRuntime {
     }
 
     pub fn dead_registry_backup_root(&self) -> Option<PathBuf> {
-        self.paths.local_appdata.clone().map(|root| {
-            root.join("rbu")
-                .join("backups")
-                .join(format!("dead-registry-{}", now_seconds()))
-        })
+        self.paths
+            .local_appdata
+            .as_ref()
+            .map(|root| rbu_core::dead_registry_backup_directory(root, now_seconds()))
     }
 
     pub fn warnings(&self) -> Vec<String> {

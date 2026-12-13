@@ -157,6 +157,116 @@ pub(super) fn toolbar(ui: &mut Ui, state: &mut StartupUiState) {
     });
 }
 
+/// What the contextual selection bar reported this frame.
+#[derive(Default)]
+pub(super) struct BulkBar {
+    pub action: Option<BulkAction>,
+    pub restart_as_admin: bool,
+    /// Whether the bar was on screen, so the caller keeps the table's gap right.
+    pub drawn: bool,
+}
+
+/// Contextual bulk actions for the current selection.
+///
+/// Machine-wide entries an unelevated RBU cannot touch are counted here rather
+/// than silently dropped: the bar states how many will be skipped and offers the
+/// one control that makes them reachable.
+pub(super) fn bulk_bar(ui: &mut Ui, state: &mut StartupUiState, plan: &BulkPlan) -> BulkBar {
+    let mut bar = BulkBar::default();
+    let selected = state.selection.count();
+    if selected == 0 {
+        return bar;
+    }
+    bar.drawn = true;
+    let tokens = *theme::tokens(ui);
+    let busy = state.busy;
+    let blocked = plan.is_empty();
+    let mut cleared = false;
+
+    ui.add_space(6.0);
+    egui::Frame::new()
+        .fill(tokens.accent_soft)
+        .stroke(egui::Stroke::new(1.0, tokens.accent_border))
+        .corner_radius(6)
+        .inner_margin(Margin::symmetric(10, 5))
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(theme::semibold(
+                    if selected == 1 {
+                        "1 selected".to_owned()
+                    } else {
+                        format!("{selected} selected")
+                    },
+                    12.0,
+                ));
+                if plan.skipped > 0 {
+                    let text = if plan.skipped == 1 {
+                        "· 1 machine-wide entry needs administrator".to_owned()
+                    } else {
+                        format!("· {} machine-wide entries need administrator", plan.skipped)
+                    };
+                    ui.label(RichText::new(text).size(11.0).color(tokens.accent_text))
+                        .on_hover_text(MACHINE_ELEVATION_REASON);
+                    if ghost_button(ui, "Restart as admin")
+                        .on_hover_text("Relaunch RBU elevated to reach machine-wide entries")
+                        .clicked()
+                    {
+                        bar.restart_as_admin = true;
+                    }
+                }
+
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let delete = ui
+                        .add_enabled_ui(!busy && !blocked, |ui| {
+                            danger_ghost_button(ui, "Delete selected")
+                        })
+                        .inner;
+                    let delete = if blocked {
+                        delete.on_disabled_hover_text(MACHINE_ELEVATION_REASON)
+                    } else {
+                        delete.on_hover_text("Delete the selected startup entries")
+                    };
+                    if delete.clicked() {
+                        bar.action = Some(BulkAction::Delete);
+                    }
+
+                    for (action, label) in [
+                        (BulkAction::Disable, "Disable selected"),
+                        (BulkAction::Enable, "Enable selected"),
+                    ] {
+                        let button = ui
+                            .add_enabled_ui(!busy && !blocked, |ui| secondary_button(ui, label))
+                            .inner;
+                        let button = if blocked {
+                            button.on_disabled_hover_text(MACHINE_ELEVATION_REASON)
+                        } else {
+                            button.on_hover_text(match action {
+                                BulkAction::Enable => "Start every selected entry with Windows",
+                                _ => "Stop every selected entry from starting with Windows",
+                            })
+                        };
+                        if button.clicked() {
+                            bar.action = Some(action);
+                        }
+                    }
+
+                    if ghost_button(ui, "Clear")
+                        .on_hover_text("Keep the rows but drop the selection")
+                        .clicked()
+                    {
+                        cleared = true;
+                    }
+                });
+            });
+        });
+    ui.add_space(6.0);
+
+    if cleared {
+        state.selection.clear();
+    }
+    bar
+}
+
 pub(super) fn filtered_empty(ui: &mut Ui, state: &mut StartupUiState, tokens: &theme::Tokens) {
     let mut cleared = false;
     egui::Frame::new()

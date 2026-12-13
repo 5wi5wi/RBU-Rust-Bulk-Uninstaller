@@ -31,6 +31,8 @@ pub struct TreemapTile {
     /// `None` only for the aggregate `Other` tile.
     pub app_id: Option<String>,
     pub label: String,
+    /// `label` elided to this tile's painted width, cached with the layout.
+    pub elided_label: String,
     pub bytes: u64,
     /// Palette index `0..=6`; see [`theme::treemap_tints`].
     pub tone: usize,
@@ -80,6 +82,9 @@ pub struct TreemapCache {
     height: u32,
     scale: TreemapScale,
     hide_games: bool,
+    /// Fonts are laid out in points, but a DPI/zoom change can still alter a
+    /// label's measured width, so it joins the layout key.
+    font_scale: f32,
     tiles: Vec<TreemapTile>,
     summary_revision: u64,
     summary_hide_games: bool,
@@ -87,6 +92,8 @@ pub struct TreemapCache {
     summary: TreemapSummary,
     /// Test hook: number of squarified layouts computed.
     recomputes: u32,
+    /// Test hook: number of labels measured and elided.
+    elide_computations: u32,
 }
 
 impl TreemapCache {
@@ -123,6 +130,7 @@ impl TreemapCache {
 
     pub fn tiles(
         &mut self,
+        ctx: &egui::Context,
         model: &AppListModel,
         size: Vec2,
         scale: TreemapScale,
@@ -130,6 +138,7 @@ impl TreemapCache {
     ) -> &[TreemapTile] {
         let width = size.x.max(0.0).round() as u32;
         let height = size.y.max(0.0).round() as u32;
+        let font_scale = ctx.pixels_per_point();
         if width == 0 || height == 0 {
             self.tiles.clear();
             self.revision = model.revision;
@@ -137,24 +146,46 @@ impl TreemapCache {
             self.height = height;
             self.scale = scale;
             self.hide_games = hide_games;
+            self.font_scale = font_scale;
             return &self.tiles;
         }
         let stale = self.revision != model.revision
             || self.width != width
             || self.height != height
             || self.scale != scale
-            || self.hide_games != hide_games;
+            || self.hide_games != hide_games
+            || self.font_scale != font_scale;
         if stale {
             let bounds = Rect::from_min_size(Pos2::ZERO, vec2(width as f32, height as f32));
             self.tiles = build(model, bounds, scale, hide_games);
+            self.elide_labels(ctx);
             self.revision = model.revision;
             self.width = width;
             self.height = height;
             self.scale = scale;
             self.hide_games = hide_games;
+            self.font_scale = font_scale;
             self.recomputes += 1;
         }
         &self.tiles
+    }
+
+    /// Measure each label once per layout, not once per frame.
+    fn elide_labels(&mut self, ctx: &egui::Context) {
+        let font = FontId::new(12.0, theme::semibold_family());
+        let mut computed = 0;
+        for tile in &mut self.tiles {
+            let width = (tile.rect.width() - 2.0 * INSET).max(0.0);
+            let height = (tile.rect.height() - 2.0 * INSET).max(0.0);
+            // Below these painted sizes `draw_label` shows nothing at all.
+            if width < 54.0 || height < 20.0 {
+                tile.elided_label = tile.label.clone();
+                continue;
+            }
+            tile.elided_label = elide(ctx, &tile.label, &font, (width - 10.0).max(0.0));
+            computed += 1;
+        }
+        self.elide_computations = self.elide_computations.saturating_add(computed);
     }
 }
 
@@ -244,6 +275,7 @@ fn build(
         tiles.push(TreemapTile {
             app_id: Some(item.app.id.clone()),
             label: item.app.display_name.clone(),
+            elided_label: String::new(),
             bytes: item.bytes,
             tone: tone_index(item.app),
             rect: rects.get(index).copied().unwrap_or(Rect::NOTHING),
@@ -254,6 +286,7 @@ fn build(
         tiles.push(TreemapTile {
             app_id: None,
             label: "Other".to_owned(),
+            elided_label: String::new(),
             bytes: group.bytes,
             tone: 6,
             rect: rects.last().copied().unwrap_or(Rect::NOTHING),
@@ -263,10 +296,10 @@ fn build(
     tiles
 }
 
-/// Games often land under `Registry`; match launcher commands and install paths
-/// instead of trusting the source provider alone.
+/// Games often land under `Registry`; match launcher sources, commands and
+/// install paths instead of trusting the source provider alone.
 pub fn is_game(app: &AppEntry) -> bool {
-    if app.source == AppSource::Steam {
+    if app.source.is_game() {
         return true;
     }
     let command = [
@@ -278,14 +311,17 @@ pub fn is_game(app: &AppEntry) -> bool {
     .collect::<Vec<_>>()
     .join(" ")
     .to_lowercase();
-    const COMMAND_MARKERS: [&str; 7] = [
+    const COMMAND_MARKERS: [&str; 10] = [
         "steam://uninstall/",
         "com.epicgames.launcher",
         "origin://",
         "eadesktop",
         "uplay://",
+        "ubisoftconnect://",
+        "goggalaxy://",
         "riotclient",
         "battle.net",
+        "xboxgames",
     ];
     if COMMAND_MARKERS
         .iter()
@@ -323,7 +359,11 @@ fn tone_index(app: &AppEntry) -> usize {
         AppSource::Registry => 0,
         AppSource::Msi => 1,
         AppSource::AppX => 2,
-        AppSource::Steam => 3,
+        AppSource::Steam
+        | AppSource::Epic
+        | AppSource::Gog
+        | AppSource::Ea
+        | AppSource::Ubisoft => 3,
         AppSource::Winget | AppSource::Scoop | AppSource::Chocolatey => 4,
         AppSource::Orphaned => 5,
     }
@@ -520,7 +560,7 @@ pub fn show(
                     let (strip, response) =
                         ui.allocate_exact_size(vec2(strip_width, STRIP_HEIGHT), Sense::click());
                     let offset = strip.min.to_vec2();
-                    let tiles = cache.tiles(model, strip.size(), scale, hide_games);
+                    let tiles = cache.tiles(ui.ctx(), model, strip.size(), scale, hide_games);
                     let painter = ui.painter().with_clip_rect(strip);
 
                     let pointer = ui.ctx().pointer_hover_pos();
@@ -589,7 +629,7 @@ pub fn show(
                         }
 
                         let foreground = tint.foreground;
-                        draw_label(ui, &painter, inset, &tile.label, tile.bytes, foreground);
+                        draw_label(&painter, inset, &tile.elided_label, tile.bytes, foreground);
                     }
 
                     if hovered.is_some() {
@@ -665,27 +705,18 @@ fn chevron(ui: &mut Ui, expanded: bool) -> bool {
     response.on_hover_text(label).clicked()
 }
 
-fn draw_label(
-    ui: &Ui,
-    painter: &egui::Painter,
-    rect: Rect,
-    label: &str,
-    bytes: u64,
-    foreground: Color32,
-) {
+fn draw_label(painter: &egui::Painter, rect: Rect, label: &str, bytes: u64, foreground: Color32) {
     let width = rect.width();
     let height = rect.height();
     if width < 54.0 || height < 20.0 {
         return;
     }
     let clipped = painter.with_clip_rect(rect.shrink(4.0));
-    let inner = (width - 10.0).max(0.0);
     let font = FontId::new(12.0, theme::semibold_family());
-    let name = elide(ui, label, &font, inner);
     clipped.text(
         rect.left_top() + vec2(5.0, 4.0),
         Align2::LEFT_TOP,
-        name,
+        label,
         font,
         foreground,
     );
@@ -700,11 +731,11 @@ fn draw_label(
     }
 }
 
-/// Character-wise ellipsis. Only large tiles call this, so the O(n^2) measure
-/// cost is bounded.
-fn elide(ui: &Ui, text: &str, font: &FontId, max_width: f32) -> String {
+/// Character-wise ellipsis. Runs once per layout, when the tile cache is
+/// rebuilt, instead of once per tile per frame.
+fn elide(ctx: &egui::Context, text: &str, font: &FontId, max_width: f32) -> String {
     let measure = |candidate: &str| {
-        ui.ctx().fonts_mut(|fonts| {
+        ctx.fonts_mut(|fonts| {
             fonts
                 .layout_no_wrap(candidate.to_owned(), font.clone(), Color32::WHITE)
                 .size()
@@ -828,6 +859,18 @@ mod tests {
         Rect::from_min_size(Pos2::ZERO, vec2(1000.0, STRIP_HEIGHT))
     }
 
+    /// One context for the whole test binary: label metrics need initialized
+    /// fonts, and reusing it preserves the cached galleys across calls.
+    fn test_ctx() -> &'static egui::Context {
+        static CTX: std::sync::OnceLock<egui::Context> = std::sync::OnceLock::new();
+        CTX.get_or_init(|| {
+            let ctx = egui::Context::default();
+            theme::install_fonts(&ctx);
+            let _ = ctx.run_ui(Default::default(), |_| {});
+            ctx
+        })
+    }
+
     fn model_with(sizes: &[u64]) -> AppListModel {
         let mut model = AppListModel::default();
         model.set_apps(
@@ -893,7 +936,13 @@ mod tests {
         let expected: u64 = sizes.iter().sum();
         let model = model_with(&sizes);
         let mut cache = TreemapCache::default();
-        let tiles = cache.tiles(&model, bounds().size(), TreemapScale::Linear, false);
+        let tiles = cache.tiles(
+            test_ctx(),
+            &model,
+            bounds().size(),
+            TreemapScale::Linear,
+            false,
+        );
         assert!(tiles.len() <= MAX_TILES + 1);
         let emitted: u64 = tiles.iter().map(|tile| tile.bytes).sum();
         assert_eq!(emitted, expected);
@@ -920,7 +969,13 @@ mod tests {
         let sizes = vec![100; MAX_TILES + 1];
         let model = model_with(&sizes);
         let mut cache = TreemapCache::default();
-        let tiles = cache.tiles(&model, bounds().size(), TreemapScale::Linear, false);
+        let tiles = cache.tiles(
+            test_ctx(),
+            &model,
+            bounds().size(),
+            TreemapScale::Linear,
+            false,
+        );
         assert_eq!(tiles.len(), MAX_TILES + 1);
         assert!(tiles.iter().all(|tile| tile.other.is_none()));
     }
@@ -929,13 +984,32 @@ mod tests {
     fn cache_reuses_layout_until_key_changes() {
         let mut model = model_with(&[500, 400, 300, 200, 100]);
         let mut cache = TreemapCache::default();
-        cache.tiles(&model, bounds().size(), TreemapScale::Linear, false);
-        cache.tiles(&model, bounds().size(), TreemapScale::Linear, false);
+        cache.tiles(
+            test_ctx(),
+            &model,
+            bounds().size(),
+            TreemapScale::Linear,
+            false,
+        );
+        cache.tiles(
+            test_ctx(),
+            &model,
+            bounds().size(),
+            TreemapScale::Linear,
+            false,
+        );
         assert_eq!(cache.recomputes, 1);
         model.set_search("App".into());
-        cache.tiles(&model, bounds().size(), TreemapScale::Linear, false);
+        cache.tiles(
+            test_ctx(),
+            &model,
+            bounds().size(),
+            TreemapScale::Linear,
+            false,
+        );
         assert_eq!(cache.recomputes, 2);
         cache.tiles(
+            test_ctx(),
             &model,
             vec2(900.0, STRIP_HEIGHT),
             TreemapScale::Linear,
@@ -943,6 +1017,7 @@ mod tests {
         );
         assert_eq!(cache.recomputes, 3);
         cache.tiles(
+            test_ctx(),
             &model,
             vec2(900.0, STRIP_HEIGHT),
             TreemapScale::Balanced,
@@ -950,6 +1025,7 @@ mod tests {
         );
         assert_eq!(cache.recomputes, 4);
         cache.tiles(
+            test_ctx(),
             &model,
             vec2(900.0, STRIP_HEIGHT),
             TreemapScale::Balanced,
@@ -980,6 +1056,22 @@ mod tests {
         xbox.install_location = Some(r"C:\XboxGames\Forza".into());
         assert!(is_game(&xbox));
 
+        let mut gog = AppEntry::new("registry:gog-game", "Cyberpunk 2077", AppSource::Registry);
+        gog.install_location = Some(r"C:\GOG Galaxy\Games\Cyberpunk 2077".into());
+        assert!(is_game(&gog));
+
+        for source in [
+            AppSource::Epic,
+            AppSource::Gog,
+            AppSource::Ea,
+            AppSource::Ubisoft,
+        ] {
+            let mut launched = AppEntry::new("game:1", "Launcher Game", source);
+            launched.install_location = Some(r"D:\Custom Library\Game".into());
+            assert!(is_game(&launched), "{source:?} is a game source");
+            assert_eq!(tone_index(&launched), 3, "{source:?} uses the amber tone");
+        }
+
         let mut visual_studio =
             AppEntry::new("msi:vs", "Visual Studio Community 2022", AppSource::Msi);
         visual_studio.install_location =
@@ -999,6 +1091,44 @@ mod tests {
     }
 
     #[test]
+    fn hide_games_removes_launcher_tiles_and_counts_them() {
+        let mut tool = AppEntry::new("reg:tool", "Editor", AppSource::Registry);
+        tool.estimated_size_bytes = Some(600);
+
+        for source in [
+            AppSource::Epic,
+            AppSource::Gog,
+            AppSource::Ea,
+            AppSource::Ubisoft,
+        ] {
+            let mut game = AppEntry::new("game:1", "Game", source);
+            game.estimated_size_bytes = Some(400);
+
+            let mut model = AppListModel::default();
+            model.set_apps(vec![tool.clone(), game]);
+
+            let mut cache = TreemapCache::default();
+            let hidden = cache.summary(&model, true);
+            assert_eq!(hidden.hidden_games, 1, "{source:?}");
+            assert_eq!(hidden.total_bytes, 600, "{source:?}");
+
+            let tiles = cache.tiles(
+                test_ctx(),
+                &model,
+                bounds().size(),
+                TreemapScale::Linear,
+                true,
+            );
+            assert_eq!(tiles.len(), 1, "{source:?}");
+            assert_eq!(tiles[0].label, "Editor", "{source:?}");
+
+            let shown = cache.summary(&model, false);
+            assert_eq!(shown.hidden_games, 0, "{source:?}");
+            assert_eq!(shown.total_bytes, 1000, "{source:?}");
+        }
+    }
+
+    #[test]
     fn balanced_scale_enlarges_small_tiles_but_keeps_true_bytes() {
         let mut sizes = vec![1_000_000_000u64; 10];
         sizes.insert(0, 180_000_000_000);
@@ -1007,11 +1137,11 @@ mod tests {
 
         let mut linear_cache = TreemapCache::default();
         let linear = linear_cache
-            .tiles(&model, strip, TreemapScale::Linear, false)
+            .tiles(test_ctx(), &model, strip, TreemapScale::Linear, false)
             .to_vec();
         let mut balanced_cache = TreemapCache::default();
         let balanced = balanced_cache
-            .tiles(&model, strip, TreemapScale::Balanced, false)
+            .tiles(test_ctx(), &model, strip, TreemapScale::Balanced, false)
             .to_vec();
 
         let area = |tiles: &[TreemapTile]| {
@@ -1052,13 +1182,112 @@ mod tests {
         model.recompute();
         let mut cache = TreemapCache::default();
         let shown = cache
-            .tiles(&model, bounds().size(), TreemapScale::Linear, false)
+            .tiles(
+                test_ctx(),
+                &model,
+                bounds().size(),
+                TreemapScale::Linear,
+                false,
+            )
             .to_vec();
         assert_eq!(shown.len(), 2);
         let hidden = cache
-            .tiles(&model, bounds().size(), TreemapScale::Linear, true)
+            .tiles(
+                test_ctx(),
+                &model,
+                bounds().size(),
+                TreemapScale::Linear,
+                true,
+            )
             .to_vec();
         assert_eq!(hidden.len(), 1);
         assert_eq!(hidden[0].label, "App 1");
+    }
+
+    #[test]
+    fn elided_labels_are_cached_until_the_layout_or_revision_changes() {
+        let ctx = test_ctx();
+        let mut model = model_with(&[10_000_000_000]);
+        model.apps[0].display_name =
+            "A very long application name that cannot fit a narrow tile".to_owned();
+        model.recompute();
+
+        let mut cache = TreemapCache::default();
+        let small = vec2(140.0, STRIP_HEIGHT);
+        let tiles = cache.tiles(ctx, &model, small, TreemapScale::Linear, false);
+        let first = tiles[0].elided_label.clone();
+        assert!(first.ends_with('…'), "expected an elided label: {first:?}");
+        let measured = cache.elide_computations;
+        assert!(measured > 0);
+
+        // A repaint with the same layout key must not measure anything again.
+        cache.tiles(ctx, &model, small, TreemapScale::Linear, false);
+        assert_eq!(cache.elide_computations, measured);
+
+        // A resize rebuilds the layout and its labels.
+        cache.tiles(
+            ctx,
+            &model,
+            vec2(700.0, STRIP_HEIGHT),
+            TreemapScale::Linear,
+            false,
+        );
+        assert!(cache.elide_computations > measured);
+
+        // A data revision change rebuilds them too.
+        let before_revision = cache.elide_computations;
+        model.recompute();
+        cache.tiles(
+            ctx,
+            &model,
+            vec2(700.0, STRIP_HEIGHT),
+            TreemapScale::Linear,
+            false,
+        );
+        assert!(cache.elide_computations > before_revision);
+    }
+
+    #[test]
+    fn dpi_scale_invalidates_cached_labels() {
+        let ctx = egui::Context::default();
+        theme::install_fonts(&ctx);
+        let _ = ctx.run_ui(Default::default(), |_| {});
+        let model = model_with(&[10_000_000_000]);
+        let size = vec2(700.0, STRIP_HEIGHT);
+        let mut cache = TreemapCache::default();
+        cache.tiles(&ctx, &model, size, TreemapScale::Linear, false);
+        let computed = cache.elide_computations;
+
+        ctx.set_pixels_per_point(2.0);
+        // `set_pixels_per_point` takes effect at the start of the next pass.
+        let _ = ctx.run_ui(Default::default(), |_| {});
+        cache.tiles(&ctx, &model, size, TreemapScale::Linear, false);
+        assert!(
+            cache.elide_computations > computed,
+            "a DPI change must re-measure labels"
+        );
+    }
+
+    #[test]
+    fn painted_tiles_use_the_cached_elided_label() {
+        use crate::state::settings::ThemeSetting;
+        use crate::test_support::{paint, texts};
+
+        let mut model = model_with(&[10_000_000_000]);
+        model.apps[0].display_name =
+            "A very long application name that cannot fit a narrow tile".to_owned();
+        model.recompute();
+        let mut cache = TreemapCache::default();
+        let shapes = paint(240.0, 180.0, ThemeSetting::Light, |ui| {
+            show(ui, &model, &mut cache, true, TreemapScale::Linear, false);
+        });
+        let painted = texts(&shapes);
+        assert!(
+            painted.iter().any(|(text, _)| text.ends_with('…')),
+            "no elided label painted: {painted:?}"
+        );
+        assert!(!painted
+            .iter()
+            .any(|(text, _)| text == "A very long application name that cannot fit a narrow tile"));
     }
 }

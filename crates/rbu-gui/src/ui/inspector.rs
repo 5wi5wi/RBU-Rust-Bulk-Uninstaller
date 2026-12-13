@@ -5,7 +5,7 @@ use egui::{
     pos2, Align, Color32, CornerRadius, FontId, Layout, Margin, Response, RichText, Sense, Stroke,
     Ui, Vec2,
 };
-use rbu_core::AppEntry;
+use rbu_core::{AppEntry, QuietSupport};
 
 use crate::state::sort::source_label;
 use crate::state::view_model::{
@@ -28,6 +28,39 @@ const PAGE_GUTTER: f32 = 24.0;
 const CTA_HEIGHT: f32 = 30.0;
 const FOOTER_HEIGHT: f32 = CTA_HEIGHT + 25.0;
 
+/// Text buffer behind the Inspector's custom quiet-flags editor.
+///
+/// Owned by the app, not the model: a half-typed flag string is UI state and
+/// must never be persisted or queued.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct QuietEdit {
+    pub app_id: String,
+    pub text: String,
+}
+
+impl QuietEdit {
+    /// Points the buffer at `app_id`, seeding it from the saved override.
+    pub fn seed(&mut self, app: &AppEntry, model: &AppListModel) {
+        if self.app_id == app.id {
+            return;
+        }
+        self.app_id = app.id.clone();
+        self.text = model
+            .quiet_override_for(&app.id)
+            .unwrap_or_default()
+            .to_owned();
+    }
+}
+
+/// The non-app inputs the panel needs, bundled so the signature stays readable:
+/// icon painting, the quiet-flags draft, and the removal gate.
+pub struct InspectorContext<'a> {
+    pub quiet_edit: &'a mut QuietEdit,
+    pub icons: &'a mut IconCache,
+    pub requests: &'a Sender<IconRequest>,
+    pub can_remove: bool,
+}
+
 /// Panel range for the current viewport; clamps the cap so the table keeps a
 /// usable width on a 960px window.
 pub fn width_range(viewport_width: f32) -> RangeInclusive<f32> {
@@ -39,9 +72,7 @@ pub fn show(
     ui: &mut Ui,
     app: &AppEntry,
     model: &AppListModel,
-    icons: &mut IconCache,
-    requests: &Sender<IconRequest>,
-    can_remove: bool,
+    context: &mut InspectorContext<'_>,
     actions: &mut Vec<RowAction>,
 ) {
     let tokens = *theme::tokens(ui);
@@ -63,7 +94,7 @@ pub fn show(
             .show(ui, |ui| {
                 ui.set_min_width(content_width);
                 ui.set_max_width(content_width);
-                body(ui, app, model, icons, requests, can_remove, actions);
+                body(ui, app, model, context, actions);
             });
 
         // The primary CTA is pinned below the scroll region, not scrolled with it.
@@ -72,13 +103,18 @@ pub fn show(
         let (rule, _) = ui.allocate_exact_size(Vec2::new(width, 1.0), Sense::hover());
         ui.painter().rect_filled(rule, 0.0, tokens.divider);
         ui.add_space(8.0);
+        let protected = model.is_protected(&app.id);
         let uninstall = ui
-            .add_enabled_ui(!model.show_hidden, |ui| primary_cta(ui, "Uninstall"))
+            .add_enabled_ui(!model.show_hidden && !protected, |ui| {
+                primary_cta(ui, "Uninstall")
+            })
             .inner;
-        if uninstall
-            .on_hover_text("Unhide the app to uninstall it")
-            .clicked()
-        {
+        let tip = if model.show_hidden {
+            "Unhide the app to uninstall it"
+        } else {
+            "Unprotect the app to uninstall it"
+        };
+        if uninstall.on_hover_text(tip).clicked() {
             actions.push(RowAction::Uninstall(app.id.clone()));
         }
     });
@@ -88,14 +124,12 @@ fn body(
     ui: &mut Ui,
     app: &AppEntry,
     model: &AppListModel,
-    icons: &mut IconCache,
-    requests: &Sender<IconRequest>,
-    can_remove: bool,
+    context: &mut InspectorContext<'_>,
     actions: &mut Vec<RowAction>,
 ) {
     let tokens = *theme::tokens(ui);
     ui.horizontal(|ui| {
-        app_icon(ui, app, 36.0, icons, requests);
+        app_icon(ui, app, 36.0, context.icons, context.requests);
         ui.add_space(2.0);
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             if close_button(ui) {
@@ -148,6 +182,14 @@ fn body(
         }
         if app.is_system_component {
             badge(ui, "System", Tone::Neutral, "Flagged as a system component");
+        }
+        if model.is_protected(&app.id) {
+            badge(
+                ui,
+                "Protected",
+                Tone::Accent,
+                "Excluded from bulk uninstalls and uninstall queues",
+            );
         }
     });
 
@@ -268,6 +310,23 @@ fn body(
         {
             actions.push(RowAction::SearchWeb(app.id.clone()));
         }
+        let protected = model.is_protected(&app.id);
+        let protect_label = if protected {
+            "Unprotect app"
+        } else {
+            "Protect app"
+        };
+        let protect_tip = if protected {
+            "Include this app in bulk uninstalls again"
+        } else {
+            "Exclude this app from bulk uninstalls and queues"
+        };
+        if row_button(ui, true, row_ghost_button(ui, protect_label, true))
+            .on_hover_text(protect_tip)
+            .clicked()
+        {
+            actions.push(RowAction::ToggleProtect(app.id.clone()));
+        }
         // `ghost_button` pins TextWrapMode::Extend, so the label never wraps mid-word
         // at MIN_WIDTH; it wraps to the next line instead.
         let hide_label = if model.show_hidden {
@@ -293,10 +352,15 @@ fn body(
         }
     });
 
+    if has_uninstaller {
+        section(ui, "Custom quiet flags");
+        quiet_flags_editor(ui, app, model, context.quiet_edit, actions);
+    }
+
     if model.is_dead_registry(&app.id) {
         ui.add_space(6.0);
         let remove = ui
-            .add_enabled_ui(can_remove, |ui| {
+            .add_enabled_ui(context.can_remove, |ui| {
                 danger_ghost_button(ui, "Remove dead entry…")
             })
             .inner;
@@ -329,6 +393,79 @@ fn body(
     {
         actions.push(RowAction::EditNote(app.id.clone()));
     }
+}
+
+/// Edits the per-app silent flags and previews the command they produce.
+///
+/// The field is only offered when the scan resolved an executable, because the
+/// override is appended to that executable's argument list; it never replaces
+/// the program. Validation lives in `rbu_core` so the queue applies exactly
+/// what the preview shows.
+fn quiet_flags_editor(
+    ui: &mut Ui,
+    app: &AppEntry,
+    model: &AppListModel,
+    quiet_edit: &mut QuietEdit,
+    actions: &mut Vec<RowAction>,
+) {
+    let tokens = *theme::tokens(ui);
+    let Some(program) = model.uninstaller_paths.get(&app.id) else {
+        ui.label(
+            RichText::new("No local uninstaller executable was found")
+                .size(11.0)
+                .color(tokens.text_faint),
+        );
+        return;
+    };
+    let hint = match app.quiet_support {
+        QuietSupport::Unknown | QuietSupport::Uncertain => "/S or /VERYSILENT",
+        _ => "Extra silent flags",
+    };
+    ui.add_sized(
+        [ui.available_width(), 26.0],
+        egui::TextEdit::singleline(&mut quiet_edit.text).hint_text(hint),
+    )
+    .on_hover_text("Appended to the resolved uninstaller; never passed through a shell");
+    let parsed = rbu_core::quiet_override_tokens(&quiet_edit.text);
+    match &parsed {
+        Ok(overrides) => {
+            let preview =
+                rbu_core::preview_with_override(program, app.uninstaller_command(), overrides);
+            mono_block(ui, &preview);
+        }
+        Err(error) => {
+            ui.label(
+                RichText::new(error.as_str())
+                    .size(11.0)
+                    .color(tokens.danger),
+            );
+        }
+    }
+    ui.horizontal_wrapped(|ui| {
+        super::ghost_visuals(ui);
+        let can_apply = parsed.is_ok();
+        if row_button(
+            ui,
+            can_apply,
+            row_ghost_button(ui, "Apply flags", can_apply),
+        )
+        .on_hover_text("Save these flags for future uninstall runs")
+        .on_disabled_hover_text("Fix the flags before saving")
+        .clicked()
+        {
+            actions.push(RowAction::ApplyQuietOverride {
+                app_id: app.id.clone(),
+                text: quiet_edit.text.clone(),
+            });
+        }
+        let active = model.quiet_override_for(&app.id).is_some();
+        if row_button(ui, active, row_ghost_button(ui, "Clear", active))
+            .on_hover_text("Remove the saved silent flags")
+            .clicked()
+        {
+            actions.push(RowAction::ClearQuietOverride(app.id.clone()));
+        }
+    });
 }
 
 /// Compact 26x26 painted × ghost icon button for Close.
@@ -497,7 +634,8 @@ mod tests {
     use crate::state::settings::ThemeSetting;
     use crate::state::view_model::AppListModel;
     use crate::test_support::{
-        hairline_rects, is_opaque, paint, rects_with_radius, text_color, text_past, texts, THEMES,
+        hairline_rects, is_opaque, paint, rects_with_radius, text_color, text_past, text_runs,
+        texts, THEMES,
     };
     use crate::theme;
     use crate::ui::table::RowAction;
@@ -518,6 +656,24 @@ mod tests {
         app
     }
 
+    fn show_inspector(
+        ui: &mut egui::Ui,
+        app: &AppEntry,
+        model: &AppListModel,
+        edit: &mut super::QuietEdit,
+        icons: &mut IconCache,
+        requests: &mpsc::Sender<IconRequest>,
+        actions: &mut Vec<RowAction>,
+    ) {
+        let mut context = super::InspectorContext {
+            quiet_edit: edit,
+            icons,
+            requests,
+            can_remove: true,
+        };
+        super::show(ui, app, model, &mut context, actions);
+    }
+
     /// Paints the real inspector card and audits it against DESIGN.md: an
     /// elevated `surface` card, `well` mono blocks, opaque `divider` hairlines, and
     /// no text painted past the panel.
@@ -532,7 +688,15 @@ mod tests {
         for theme_setting in THEMES {
             let mut actions: Vec<RowAction> = Vec::new();
             let shapes = paint(DEFAULT_WIDTH, 1400.0, theme_setting, |ui| {
-                super::show(ui, &app, &model, &mut icons, &requests, true, &mut actions);
+                show_inspector(
+                    ui,
+                    &app,
+                    &model,
+                    &mut super::QuietEdit::default(),
+                    &mut icons,
+                    &requests,
+                    &mut actions,
+                );
             });
 
             // Card: radius 8. Wells (Location, Uninstall command, Registry key):
@@ -597,13 +761,13 @@ mod tests {
         let tokens = theme::tokens_for(false);
 
         let shapes = paint(DEFAULT_WIDTH, 1400.0, ThemeSetting::Light, |ui| {
-            super::show(
+            show_inspector(
                 ui,
                 &app,
                 &model,
+                &mut super::QuietEdit::default(),
                 &mut icons,
                 &requests,
-                true,
                 &mut Vec::new(),
             );
         });
@@ -617,13 +781,13 @@ mod tests {
         paths.insert("alpha".to_string(), PathBuf::from(r"C:\Alpha\unins000.exe"));
         model.set_uninstaller_paths(paths);
         let shapes = paint(DEFAULT_WIDTH, 1400.0, ThemeSetting::Light, |ui| {
-            super::show(
+            show_inspector(
                 ui,
                 &app,
                 &model,
+                &mut super::QuietEdit::default(),
                 &mut icons,
                 &requests,
-                true,
                 &mut Vec::new(),
             );
         });
@@ -631,6 +795,128 @@ mod tests {
             text_color(&shapes, "SHA-256"),
             Some(tokens.text),
             "a resolved uninstaller enables the digest action"
+        );
+    }
+
+    fn model_with_uninstaller(app: &AppEntry) -> AppListModel {
+        let mut model = AppListModel::default();
+        model.set_apps(vec![app.clone()]);
+        let mut paths = std::collections::BTreeMap::new();
+        paths.insert(
+            app.id.clone(),
+            PathBuf::from(r"C:\Program Files\Alpha\unins000.exe"),
+        );
+        model.set_uninstaller_paths(paths);
+        model
+    }
+
+    /// A protected app names the state, offers the unprotect action and blocks
+    /// the uninstall CTA in both themes.
+    #[test]
+    fn protected_app_paints_its_badge_and_blocks_the_cta_in_both_themes() {
+        let app = sample_app();
+        let mut model = model_with_uninstaller(&app);
+        model.set_protected(std::collections::BTreeSet::from(["alpha".to_owned()]));
+        for theme_setting in THEMES {
+            let tokens = theme::tokens_for(theme_setting == ThemeSetting::Dark);
+            let mut icons = IconCache::default();
+            let (requests, _service) = mpsc::channel::<IconRequest>();
+            let shapes = paint(DEFAULT_WIDTH, 1400.0, theme_setting, |ui| {
+                show_inspector(
+                    ui,
+                    &app,
+                    &model,
+                    &mut super::QuietEdit::default(),
+                    &mut icons,
+                    &requests,
+                    &mut Vec::new(),
+                );
+            });
+            let painted = texts(&shapes);
+            assert!(
+                painted.iter().any(|(text, _)| text == "Protected"),
+                "{theme_setting:?}: the protected badge is missing"
+            );
+            assert!(
+                painted.iter().any(|(text, _)| text == "Unprotect app"),
+                "{theme_setting:?}: the unprotect action is missing"
+            );
+            assert!(
+                text_runs(&shapes, "Uninstall")
+                    .iter()
+                    .any(|run| run.color == tokens.text_faint),
+                "{theme_setting:?}: the CTA must read as disabled for a protected app"
+            );
+            assert!(text_past(&shapes, DEFAULT_WIDTH).is_empty());
+        }
+    }
+
+    /// The flags field previews the exact command the queue will run.
+    #[test]
+    fn quiet_override_editor_previews_the_resulting_command() {
+        let app = sample_app();
+        let model = model_with_uninstaller(&app);
+        let mut edit = super::QuietEdit {
+            app_id: "alpha".into(),
+            text: "/VERYSILENT /NORESTART".into(),
+        };
+        for theme_setting in THEMES {
+            let mut icons = IconCache::default();
+            let (requests, _service) = mpsc::channel::<IconRequest>();
+            let shapes = paint(DEFAULT_WIDTH, 1400.0, theme_setting, |ui| {
+                show_inspector(
+                    ui,
+                    &app,
+                    &model,
+                    &mut edit,
+                    &mut icons,
+                    &requests,
+                    &mut Vec::new(),
+                );
+            });
+            let preview = texts(&shapes)
+                .into_iter()
+                .map(|(text, _)| text)
+                .find(|text| text.contains("unins000.exe") && text.contains("/VERYSILENT"))
+                .unwrap_or_else(|| panic!("{theme_setting:?}: the command preview is missing"));
+            assert!(
+                preview.starts_with(r#""C:\Program Files\Alpha\unins000.exe""#),
+                "{theme_setting:?}: preview starts with the resolved executable: {preview}"
+            );
+            assert!(
+                preview.contains("/S /VERYSILENT /NORESTART"),
+                "{theme_setting:?}: the recorded flags precede the override: {preview}"
+            );
+            assert!(text_past(&shapes, DEFAULT_WIDTH).is_empty());
+        }
+    }
+
+    #[test]
+    fn an_invalid_quiet_override_paints_its_error() {
+        let app = sample_app();
+        let model = model_with_uninstaller(&app);
+        let mut edit = super::QuietEdit {
+            app_id: "alpha".into(),
+            text: "/S\ncalc".into(),
+        };
+        let mut icons = IconCache::default();
+        let (requests, _service) = mpsc::channel::<IconRequest>();
+        let shapes = paint(DEFAULT_WIDTH, 1400.0, ThemeSetting::Light, |ui| {
+            show_inspector(
+                ui,
+                &app,
+                &model,
+                &mut edit,
+                &mut icons,
+                &requests,
+                &mut Vec::new(),
+            );
+        });
+        assert!(
+            texts(&shapes)
+                .iter()
+                .any(|(text, _)| text.contains("control characters")),
+            "the validation error must be visible next to the field"
         );
     }
 

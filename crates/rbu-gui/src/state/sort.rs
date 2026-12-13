@@ -164,6 +164,10 @@ pub fn source_label(source: AppSource) -> &'static str {
         AppSource::Scoop => "Scoop",
         AppSource::Chocolatey => "Chocolatey",
         AppSource::Steam => "Steam",
+        AppSource::Epic => "Epic",
+        AppSource::Gog => "GOG",
+        AppSource::Ea => "EA",
+        AppSource::Ubisoft => "Ubisoft",
         AppSource::Orphaned => "Orphaned",
     }
 }

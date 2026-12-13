@@ -8,6 +8,9 @@ use rayon::prelude::*;
 
 use crate::command::{parse_command, CommandArgument, CommandSpec, ParsedCommand};
 use crate::model::{AppEntry, AppSource, InstallerType, QuietSupport};
+use crate::package_id::{
+    choco_uninstall_command, scoop_uninstall_command, winget_uninstall_command,
+};
 use crate::ports::FileSystem;
 use crate::util::normalize_path_key;
 
@@ -60,11 +63,11 @@ impl InstallerHeuristics {
         let pending: Vec<Pending> = apps
             .par_iter()
             .map(|app| {
-                if let Some(installer_type) = source_installer_type(app.source) {
-                    return Pending::Resolved(installer_type);
-                }
                 if app.installer_type != InstallerType::Unknown {
                     return Pending::Resolved(app.installer_type);
+                }
+                if let Some(installer_type) = source_installer_type(app.source) {
+                    return Pending::Resolved(installer_type);
                 }
                 if has_msi_signal(app) {
                     return Pending::Resolved(InstallerType::Msi);
@@ -124,11 +127,13 @@ impl InstallerHeuristics {
     }
 
     fn detect(&self, app: &AppEntry) -> InstallerType {
-        if let Some(installer_type) = source_installer_type(app.source) {
-            return installer_type;
-        }
+        // A provider (or a dedupe merge with a Registry entry) may already know
+        // the concrete installer; never overwrite it with a launcher default.
         if app.installer_type != InstallerType::Unknown {
             return app.installer_type;
+        }
+        if let Some(installer_type) = source_installer_type(app.source) {
+            return installer_type;
         }
         let commands = self.commands(app);
         let markers = self.pe_markers(&commands);
@@ -144,10 +149,6 @@ impl InstallerHeuristics {
             app.quiet_support = QuietSupport::Supported;
             return;
         }
-        if app.installer_type == InstallerType::Steam {
-            app.quiet_support = QuietSupport::Unsupported;
-            return;
-        }
         if app
             .quiet_uninstall_string
             .as_deref()
@@ -156,19 +157,24 @@ impl InstallerHeuristics {
             app.quiet_support = QuietSupport::Supported;
             return;
         }
+        if app.installer_type == InstallerType::Steam {
+            app.quiet_support = QuietSupport::Unsupported;
+            return;
+        }
 
         let quiet = match app.installer_type {
-            InstallerType::Winget => app.id.strip_prefix("winget:").map(|id| {
-                format!("winget uninstall --id {id} --silent --accept-source-agreements")
-            }),
+            InstallerType::Winget => app
+                .id
+                .strip_prefix("winget:")
+                .and_then(winget_uninstall_command),
             InstallerType::Scoop => app
                 .id
                 .strip_prefix("scoop:")
-                .map(|name| format!("scoop uninstall {name}")),
+                .and_then(scoop_uninstall_command),
             InstallerType::Chocolatey => app
                 .id
                 .strip_prefix("choco:")
-                .map(|id| format!("choco uninstall {id} -y --no-progress")),
+                .and_then(choco_uninstall_command),
             InstallerType::AppX
             | InstallerType::Steam
             | InstallerType::Portable
@@ -280,7 +286,12 @@ fn source_installer_type(source: AppSource) -> Option<InstallerType> {
         AppSource::Chocolatey => Some(InstallerType::Chocolatey),
         AppSource::Winget => Some(InstallerType::Winget),
         AppSource::Msi => Some(InstallerType::Msi),
-        AppSource::Registry | AppSource::Orphaned => None,
+        AppSource::Epic
+        | AppSource::Gog
+        | AppSource::Ea
+        | AppSource::Ubisoft
+        | AppSource::Registry
+        | AppSource::Orphaned => None,
     }
 }
 
@@ -460,15 +471,24 @@ fn synthesize_msi(parsed: &ParsedCommand) -> Option<String> {
 }
 
 fn extract_guid(text: &str) -> Option<String> {
-    let start = text.find('{')?;
-    let end = text[start..].find('}')? + start;
-    let candidate = &text[start..=end];
-    let inner = &candidate[1..candidate.len() - 1];
-    (inner.len() == 36
-        && inner
-            .chars()
-            .all(|character| character.is_ascii_hexdigit() || character == '-'))
-    .then(|| candidate.to_string())
+    let mut index = 0;
+    while let Some(offset) = text[index..].find('{') {
+        let start = index + offset;
+        let Some(end) = text[start..].find('}') else {
+            break;
+        };
+        let candidate = &text[start..=start + end];
+        let inner = &candidate[1..candidate.len() - 1];
+        if inner.len() == 36
+            && inner
+                .chars()
+                .all(|character| character.is_ascii_hexdigit() || character == '-')
+        {
+            return Some(candidate.to_string());
+        }
+        index = start + end + 1;
+    }
+    None
 }
 
 #[cfg(test)]
@@ -600,7 +620,7 @@ mod tests {
         h.apply(&mut winget);
         assert_eq!(
             winget.quiet_uninstall_string.as_deref(),
-            Some("winget uninstall --id Git.Git --silent --accept-source-agreements")
+            Some(r#"winget uninstall --id "Git.Git" --silent --accept-source-agreements"#)
         );
 
         let mut choco = AppEntry::new("choco:git", "Git", AppSource::Chocolatey);
@@ -608,7 +628,20 @@ mod tests {
         h.apply(&mut choco);
         assert_eq!(
             choco.quiet_uninstall_string.as_deref(),
-            Some("choco uninstall git -y --no-progress")
+            Some(r#"choco uninstall "git" -y --no-progress"#)
+        );
+    }
+
+    #[test]
+    fn refuses_to_synthesize_a_command_for_a_hostile_package_id() {
+        let h = InstallerHeuristics::new(Arc::new(InMemoryFileSystem::new()));
+        let mut entry = AppEntry::new("winget:demo\" & calc & \"", "Evil", AppSource::Winget);
+        entry.uninstall_string = Some("winget uninstall demo".into());
+        h.apply(&mut entry);
+        assert!(
+            entry.quiet_uninstall_string.is_none(),
+            "synthesized {:?}",
+            entry.quiet_uninstall_string
         );
     }
 
@@ -669,5 +702,15 @@ mod tests {
         assert!(apps
             .iter()
             .all(|app| app.installer_type == InstallerType::InnoSetup));
+    }
+
+    #[test]
+    fn extract_guid_scans_past_non_guid_braces() {
+        let text = r#"setup.exe --note "{not-a-guid}" /X{AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE}"#;
+        assert_eq!(
+            extract_guid(text).as_deref(),
+            Some("{AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE}")
+        );
+        assert_eq!(extract_guid(r#"setup.exe "{not-a-guid}""#), None);
     }
 }

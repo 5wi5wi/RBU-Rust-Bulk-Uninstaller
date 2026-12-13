@@ -4,6 +4,31 @@
 use super::rows::RowView;
 use super::*;
 
+/// Label for the bulk-aware hide/unhide item.
+fn hide_label(show_hidden: bool, count: usize) -> String {
+    match (show_hidden, count) {
+        (true, 1) => "Unhide app".to_owned(),
+        (true, count) => format!("Unhide {count} selected apps"),
+        (false, 1) => "Hide app".to_owned(),
+        (false, count) => format!("Hide {count} selected apps"),
+    }
+}
+
+fn protect_label(protected: bool) -> &'static str {
+    if protected {
+        "Unprotect app"
+    } else {
+        "Protect app"
+    }
+}
+
+/// The Hidden tab is a management view: an app has to be unhidden before it
+/// can be uninstalled, so neither the separator nor the `Uninstall` item is
+/// painted there.
+fn shows_uninstall(show_hidden: bool) -> bool {
+    !show_hidden
+}
+
 pub(super) fn show(response: egui::Response, view: &mut RowView<'_>) {
     response.context_menu(|ui| {
         if ui.button("Show details").clicked() {
@@ -139,6 +164,21 @@ pub(super) fn show(response: egui::Response, view: &mut RowView<'_>) {
             view.actions.push(RowAction::EditNote(view.app_id.clone()));
             ui.close();
         }
+        ui.separator();
+        // Exporting always acts on the selection, the same target the
+        // selection bar and the Tools ▾ entry use.
+        if ui
+            .add_enabled(
+                !view.model.selected.is_empty(),
+                egui::Button::new("Export selected…"),
+            )
+            .on_hover_text("Write the selected apps as app IDs, CSV, or JSON")
+            .on_disabled_hover_text("Select one or more apps first")
+            .clicked()
+        {
+            view.actions.push(RowAction::ExportSelected);
+            ui.close();
+        }
 
         // Hiding is bulk-aware: right-clicking inside a multi-row
         // selection acts on the whole selection.
@@ -149,26 +189,29 @@ pub(super) fn show(response: egui::Response, view: &mut RowView<'_>) {
             vec![view.app_id.clone()]
         };
         let count = targets.len();
-        if view.model.show_hidden {
-            let label = if count > 1 {
-                format!("Unhide {count} selected apps")
+        let label = hide_label(view.model.show_hidden, count);
+        if ui.button(label).clicked() {
+            let action = if view.model.show_hidden {
+                RowAction::UnhideApps(targets)
             } else {
-                "Unhide view.app".to_owned()
+                RowAction::HideApps(targets)
             };
-            if ui.button(label).clicked() {
-                view.actions.push(RowAction::UnhideApps(targets));
-                ui.close();
-            }
-        } else {
-            let label = if count > 1 {
-                format!("Hide {count} selected apps")
+            view.actions.push(action);
+            ui.close();
+        }
+
+        if ui
+            .button(protect_label(view.model.is_protected(&view.app_id)))
+            .on_hover_text(if view.model.is_protected(&view.app_id) {
+                "Include the app in bulk uninstalls again"
             } else {
-                "Hide view.app".to_owned()
-            };
-            if ui.button(label).clicked() {
-                view.actions.push(RowAction::HideApps(targets));
-                ui.close();
-            }
+                "Exclude the app from bulk uninstalls and uninstall queues"
+            })
+            .clicked()
+        {
+            view.actions
+                .push(RowAction::ToggleProtect(view.app_id.clone()));
+            ui.close();
         }
 
         if view.model.is_dead_registry(&view.app_id) {
@@ -195,12 +238,19 @@ pub(super) fn show(response: egui::Response, view: &mut RowView<'_>) {
                 ui.close();
             }
         }
-        ui.separator();
-        // The Hidden tab is a management view: an view.app has to be
-        // unhidden before it can be uninstalled.
-        if !view.model.show_hidden && ui.button("Uninstall").clicked() {
-            view.actions.push(RowAction::Uninstall(view.app_id.clone()));
-            ui.close();
+        if shows_uninstall(view.model.show_hidden) {
+            ui.separator();
+            // Protected apps are refused by the queue, so the item explains the
+            // block instead of silently doing nothing.
+            let protected = view.model.is_protected(&view.app_id);
+            if ui
+                .add_enabled(!protected, egui::Button::new("Uninstall"))
+                .on_disabled_hover_text("Unprotect the app to uninstall it")
+                .clicked()
+            {
+                view.actions.push(RowAction::Uninstall(view.app_id.clone()));
+                ui.close();
+            }
         }
     });
 }
@@ -244,4 +294,26 @@ fn copy_summary(app: &AppEntry, location: Option<&str>) -> String {
         or_dash(location),
         or_dash(command),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hide_labels_name_the_action_not_the_view() {
+        assert_eq!(hide_label(false, 1), "Hide app");
+        assert_eq!(hide_label(true, 1), "Unhide app");
+        assert_eq!(hide_label(false, 3), "Hide 3 selected apps");
+        assert_eq!(hide_label(true, 3), "Unhide 3 selected apps");
+    }
+
+    #[test]
+    fn hidden_tab_has_no_uninstall_tail_and_no_dangling_separator() {
+        assert!(shows_uninstall(false));
+        assert!(
+            !shows_uninstall(true),
+            "the Hidden tab must not paint the separator or the Uninstall item"
+        );
+    }
 }

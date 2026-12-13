@@ -5,8 +5,9 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use rbu_core::runner::{
-    AppxRemover, LockingProcess, ProcessControl, ProcessLauncher, ProcessOutcome, QueueItemStatus,
-    RunnerDeps, RunnerError, RunningProcess, Sleeper, UninstallOptions, UninstallQueue,
+    AppxRemover, LockingProcess, ProcessControl, ProcessLauncher, ProcessOutcome, QueueEvent,
+    QueueItemStatus, RunnerDeps, RunnerError, RunningProcess, Sleeper, UninstallOptions,
+    UninstallQueue,
 };
 use rbu_core::{
     AppEntry, AppSource, CommandSpec, InstallerType, RealFileSystem, RestorePointError,
@@ -17,6 +18,7 @@ use rbu_core::{
 enum Behavior {
     Exit(i32),
     Timeout,
+    LaunchError,
 }
 
 struct FakeLauncher {
@@ -67,6 +69,10 @@ impl ProcessLauncher for FakeLauncher {
             .unwrap()
             .pop_front()
             .unwrap_or(Behavior::Exit(0));
+        if matches!(behavior, Behavior::LaunchError) {
+            self.active.fetch_sub(1, Ordering::SeqCst);
+            return Err(RunnerError::Launch("launch failed".into()));
+        }
         Ok(Box::new(FakeProcess {
             active: self.active.clone(),
             behavior,
@@ -100,6 +106,7 @@ impl RunningProcess for FakeProcess {
                 Ok(ProcessOutcome::Exited(code))
             }
             Behavior::Timeout => Ok(ProcessOutcome::TimedOut),
+            Behavior::LaunchError => unreachable!("a failed launch never yields a process"),
         }
     }
 
@@ -152,6 +159,7 @@ impl RestorePointService for FakeRestore {
 
 struct FakeControl {
     locks: Vec<LockingProcess>,
+    uninspectable: bool,
     killed: Mutex<Vec<u32>>,
 }
 
@@ -159,6 +167,7 @@ impl FakeControl {
     fn empty() -> Arc<Self> {
         Arc::new(Self {
             locks: Vec::new(),
+            uninspectable: false,
             killed: Mutex::new(Vec::new()),
         })
     }
@@ -169,6 +178,16 @@ impl FakeControl {
                 pid,
                 name: "locker.exe".to_string(),
             }],
+            uninspectable: false,
+            killed: Mutex::new(Vec::new()),
+        })
+    }
+
+    /// Lock inspection itself fails, as it does when Restart Manager is unavailable.
+    fn uninspectable() -> Arc<Self> {
+        Arc::new(Self {
+            locks: Vec::new(),
+            uninspectable: true,
             killed: Mutex::new(Vec::new()),
         })
     }
@@ -176,6 +195,9 @@ impl FakeControl {
 
 impl ProcessControl for FakeControl {
     fn find_locking(&self, _path: &Path) -> Result<Vec<LockingProcess>, RunnerError> {
+        if self.uninspectable {
+            return Err(RunnerError::wait("restart manager unavailable".to_string()));
+        }
         Ok(self.locks.clone())
     }
 
@@ -299,6 +321,32 @@ fn dry_run_spawns_nothing() {
 }
 
 #[test]
+fn launch_failure_does_not_invent_an_exit_code() {
+    let dir = tempfile::tempdir().unwrap();
+    let summary = run(
+        vec![app(
+            dir.path(),
+            "demo",
+            InstallerType::InnoSetup,
+            AppSource::Registry,
+            true,
+        )],
+        base_options(),
+        deps(
+            FakeLauncher::new([Behavior::LaunchError]),
+            FakeRestore::ok(),
+            FakeControl::empty(),
+            FakeAppx::new(),
+        ),
+    );
+    assert_eq!(summary.results[0].status, QueueItemStatus::Failed);
+    assert_eq!(
+        summary.results[0].exit_code, None,
+        "a launch that never produced a process has no exit code"
+    );
+}
+
+#[test]
 fn quiet_success_creates_restore_point() {
     let dir = tempfile::tempdir().unwrap();
     let launcher = FakeLauncher::new([Behavior::Exit(0)]);
@@ -329,6 +377,105 @@ fn quiet_success_creates_restore_point() {
     assert_eq!(restore.calls.load(Ordering::SeqCst), 1);
     assert_eq!(launcher.commands().len(), 1);
     assert!(launcher.commands()[0].ends_with(" /S"));
+}
+
+#[test]
+fn custom_quiet_override_appends_tokenized_arguments() {
+    let dir = tempfile::tempdir().unwrap();
+    let launcher = FakeLauncher::new([Behavior::Exit(0)]);
+    let mut options = UninstallOptions {
+        create_restore_point: false,
+        ..base_options()
+    };
+    options.quiet_overrides.insert(
+        "demo".into(),
+        r#"/VERYSILENT /DIR="C:\Program Files\Demo""#.into(),
+    );
+    let summary = run(
+        vec![app(
+            dir.path(),
+            "demo",
+            InstallerType::Unknown,
+            AppSource::Registry,
+            false,
+        )],
+        options,
+        deps(
+            launcher.clone(),
+            FakeRestore::ok(),
+            FakeControl::empty(),
+            FakeAppx::new(),
+        ),
+    );
+    assert_eq!(summary.succeeded(), 1);
+    let command = &launcher.commands()[0];
+    assert!(
+        command.ends_with(r#"/uninstall /VERYSILENT "/DIR=C:\Program Files\Demo""#),
+        "override tokens are appended as argv entries: {command}"
+    );
+}
+
+#[test]
+fn custom_quiet_override_is_scoped_to_its_app_and_to_quiet_mode() {
+    let dir = tempfile::tempdir().unwrap();
+    let launcher = FakeLauncher::new([Behavior::Exit(0)]);
+    let mut options = UninstallOptions {
+        create_restore_point: false,
+        quiet: false,
+        ..base_options()
+    };
+    options
+        .quiet_overrides
+        .insert("solo".into(), "/VERYSILENT".into());
+    run(
+        vec![app(
+            dir.path(),
+            "solo",
+            InstallerType::Unknown,
+            AppSource::Registry,
+            false,
+        )],
+        options,
+        deps(
+            launcher.clone(),
+            FakeRestore::ok(),
+            FakeControl::empty(),
+            FakeAppx::new(),
+        ),
+    );
+    assert!(
+        launcher.commands()[0].ends_with("/uninstall"),
+        "a quiet override must not leak into an interactive run"
+    );
+
+    let launcher = FakeLauncher::new([Behavior::Exit(0)]);
+    let mut options = UninstallOptions {
+        create_restore_point: false,
+        ..base_options()
+    };
+    options
+        .quiet_overrides
+        .insert("someone-else".into(), "/VERYSILENT".into());
+    run(
+        vec![app(
+            dir.path(),
+            "solo",
+            InstallerType::Unknown,
+            AppSource::Registry,
+            false,
+        )],
+        options,
+        deps(
+            launcher.clone(),
+            FakeRestore::ok(),
+            FakeControl::empty(),
+            FakeAppx::new(),
+        ),
+    );
+    assert!(
+        !launcher.commands()[0].contains("/VERYSILENT"),
+        "an override keyed to a different app must not apply"
+    );
 }
 
 #[test]
@@ -724,4 +871,42 @@ fn missing_uninstaller_is_skipped() {
     );
     assert_eq!(summary.results[0].status, QueueItemStatus::Skipped);
     assert!(launcher.commands().is_empty());
+}
+
+#[test]
+fn lock_inspection_failure_reports_one_terminal_event() {
+    // This path used to announce a skip twice (a separate skip event plus the
+    // finished event), which made the wizard count one app as two. The queue
+    // must emit exactly one terminal event per app.
+    let dir = tempfile::tempdir().unwrap();
+    let (queue, events) = UninstallQueue::new(
+        vec![app(
+            dir.path(),
+            "demo",
+            InstallerType::InnoSetup,
+            AppSource::Registry,
+            true,
+        )],
+        base_options(),
+        deps(
+            FakeLauncher::new([]),
+            FakeRestore::ok(),
+            FakeControl::uninspectable(),
+            FakeAppx::new(),
+        ),
+    );
+    let summary = queue.run();
+    let events: Vec<QueueEvent> = events.events.try_iter().collect();
+
+    assert_eq!(summary.results[0].status, QueueItemStatus::Skipped);
+    let finished = events
+        .iter()
+        .filter(|event| matches!(event, QueueEvent::AppFinished { .. }))
+        .count();
+    assert_eq!(finished, 1, "exactly one terminal event per app");
+    let message = summary.results[0].message.clone().unwrap_or_default();
+    assert!(
+        message.contains("could not inspect locking processes"),
+        "reason should survive on the finished result: {message}"
+    );
 }

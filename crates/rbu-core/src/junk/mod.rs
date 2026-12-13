@@ -4,11 +4,13 @@ mod backup;
 mod cleanup;
 mod model;
 mod paths;
+mod reboot;
 mod registry;
 
 pub use backup::{BackupEntry, BackupManifest, RegistryBackup};
 pub use cleanup::{CleanupEngine, CleanupOptions, CleanupReport, CleanupResult, CleanupStatus};
 pub use model::{JunkCandidate, JunkFailure, JunkKind, JunkReport};
+pub use reboot::{RebootScheduleFailure, RebootScheduleReport, RebootScheduler};
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -99,8 +101,14 @@ impl JunkScanner {
         target: Option<PathBuf>,
         assessment: SafetyAssessment,
     ) -> JunkCandidate {
+        // The safety pass already walked this tree; reuse its counts instead of
+        // traversing the directory a second time. The fallback only runs for
+        // paths whose walk could not produce a complete count.
         let size_bytes = if assessment.level >= ConfidenceLevel::Good {
-            directory_size(self.fs.as_ref(), &path)
+            assessment
+                .stats
+                .map(|(bytes, _)| bytes)
+                .or_else(|| directory_size(self.fs.as_ref(), &path))
         } else {
             None
         };

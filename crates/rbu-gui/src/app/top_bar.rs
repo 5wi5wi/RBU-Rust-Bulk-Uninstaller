@@ -117,7 +117,7 @@ impl RbuApp {
                             self.change_tab(Tab::Hidden);
                         }
                         ui.add_space(6.0);
-                        if let Some(preferences) = ui::tools::menu(
+                        let menu = ui::tools::menu(
                             ui,
                             &mut self.tools,
                             &mut self.history_ui,
@@ -127,14 +127,19 @@ impl RbuApp {
                                 wizard_open: self.wizard.open,
                                 can_scan: self.apps_loaded && !self.scanning,
                                 history_ready: self.history.is_some(),
+                                selected: self.model.selected_count(),
                             },
-                        ) {
+                        );
+                        if let Some(preferences) = menu.preferences {
                             // Keep an open wizard's cards on the same values, then
                             // persist the new defaults for future runs.
                             self.wizard_prefs = preferences;
                             self.wizard_prefs_edited = true;
                             self.wizard.options = preferences.options();
                             self.settings_dirty = true;
+                        }
+                        if menu.export {
+                            self.open_export();
                         }
 
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {

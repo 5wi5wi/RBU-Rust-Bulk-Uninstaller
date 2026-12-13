@@ -265,4 +265,40 @@ mod tests {
             ))
             .is_none());
     }
+
+    #[test]
+    fn non_queued_app_keeps_shared_publisher_folders_protected() {
+        // `Widget Pro` is removed while `Widget Reader` was never queued but is
+        // still installed. Its install path puts the shared publisher folder in
+        // the ancestor index, so leftover cleanup must not offer the folder.
+        let mut remaining = AppEntry::new("reg:2", "Widget Reader", AppSource::Registry);
+        remaining.publisher = Some("Acme Corp".into());
+        remaining.install_location =
+            Some(PathBuf::from(r"C:\Program Files\Acme Corp\Widget Reader"));
+
+        let populated = RemainingIndex::new(&[remaining]);
+        for (candidate, role) in [
+            (r"c:\program files\acme corp", PathRole::PublisherDirectory),
+            (
+                r"c:\users\a\appdata\roaming\acme corp",
+                PathRole::PublisherDirectory,
+            ),
+            (
+                r"c:\program files\acme corp\widget reader",
+                PathRole::AppDataDirectory,
+            ),
+        ] {
+            assert!(
+                populated.path_conflict(candidate, &role).is_some(),
+                "{candidate} is shared with a still-installed app"
+            );
+        }
+
+        // The same candidates are unprotected when the remaining set is empty,
+        // which is exactly what a queued-only slice produces.
+        let empty = RemainingIndex::new(&[]);
+        assert!(empty
+            .path_conflict(r"c:\program files\acme corp", &PathRole::PublisherDirectory)
+            .is_none());
+    }
 }
