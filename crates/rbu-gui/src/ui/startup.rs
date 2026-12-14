@@ -1148,6 +1148,32 @@ mod tests {
         }
     }
 
+    fn header_left(shapes: &[egui::epaint::ClippedShape], label: &str) -> f32 {
+        crate::test_support::texts(shapes)
+            .into_iter()
+            .find(|(text, _)| text == label)
+            .map(|(_, rect)| rect.left())
+            .unwrap_or_else(|| panic!("the table paints the {label:?} header"))
+    }
+
+    #[test]
+    fn command_column_grows_with_the_window_on_the_same_context() {
+        // One harness, so the resize reflow sees the width change the way a
+        // live window resize does instead of building a fresh table.
+        let mut harness = Harness::new(state(), ThemeSetting::Light, false);
+        let narrow = harness.paint(960.0, 600.0);
+        let wide = harness.paint(1400.0, 600.0);
+        let narrow_width =
+            header_left(&narrow.shapes, "App") - header_left(&narrow.shapes, "Command");
+        let wide_width = header_left(&wide.shapes, "App") - header_left(&wide.shapes, "Command");
+        assert!(
+            wide_width > narrow_width + 100.0,
+            "Command must grow with the window: {narrow_width:.1} vs {wide_width:.1}"
+        );
+        assert!(narrow.escaped.is_empty(), "{:?}", narrow.escaped);
+        assert!(wide.escaped.is_empty(), "{:?}", wide.escaped);
+    }
+
     fn press(
         state: &mut StartupUiState,
         elevated: bool,

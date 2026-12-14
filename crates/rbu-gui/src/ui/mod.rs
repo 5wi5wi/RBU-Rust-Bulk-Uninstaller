@@ -154,23 +154,6 @@ pub fn status_cell(ui: &mut Ui, text: &str, tone: Tone, tooltip: &str) -> Respon
     badge(ui, text, tone, tooltip)
 }
 
-/// Muted category pill for startup metadata (source, scope).
-///
-/// Uses [`theme::PillTone`] rather than [`Tone`] so a category never reads as a
-/// status color; the tooltip carries the full label.
-pub fn category_pill(ui: &mut Ui, text: &str, tone: theme::PillTone, tooltip: &str) -> Response {
-    let (fill, color) = theme::pill(theme::tokens(ui), tone);
-    Frame::new()
-        .fill(fill)
-        .corner_radius(CornerRadius::same(9))
-        .inner_margin(Margin::symmetric(6, 2))
-        .show(ui, |ui| {
-            ui.label(RichText::new(text).size(11.0).color(color));
-        })
-        .response
-        .on_hover_text(tooltip)
-}
-
 /// Painted sort arrow: a 7x4px triangle, never a font glyph.
 pub fn sort_chevron(ui: &Ui, rect: Rect, ascending: bool, color: Color32) {
     let center = rect.center();

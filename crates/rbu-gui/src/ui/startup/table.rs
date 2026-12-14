@@ -128,7 +128,12 @@ pub(super) fn table(
         // Content rect, already 1px inside the card stroke: the header band and
         // every divider stay off the rounded border.
         let table_rect = ui.max_rect();
-        let columns = visible_columns(ui.available_width());
+        let available = ui.available_width();
+        let columns = visible_columns(available);
+        let width_id = egui::Id::new("startup-table-width");
+        let last: Option<f32> = ui.data(|data| data.get_temp(width_id));
+        let resized = last.is_some_and(|last| (last - available).abs() > 1.0);
+        ui.data_mut(|data| data.insert_temp(width_id, available));
         // Header band sits inside the card stroke; only its top corners round.
         ui.painter().rect_filled(
             Rect::from_min_size(table_rect.min, Vec2::new(table_rect.width(), HEADER_HEIGHT)),
@@ -152,15 +157,10 @@ pub(super) fn table(
             .cell_layout(Layout::left_to_right(Align::Center))
             .column(Column::exact(SELECT_WIDTH))
             .column(Column::exact(ICON_WIDTH))
-            .column(Column::remainder().at_least(NAME_MIN).clip(true))
-            // `initial` must equal `at_least`: egui_extras never shrinks an
-            // initial column, so a larger initial would overflow the card once
-            // the Inspector opens. Name takes the slack instead.
-            .column(
-                Column::initial(COMMAND_MIN)
-                    .at_least(COMMAND_MIN)
-                    .clip(true),
-            );
+            // Name keeps its 150px minimum; Command takes the leftover
+            // width and expands with the window.
+            .column(Column::initial(NAME_MIN).at_least(NAME_MIN).clip(true))
+            .column(Column::remainder().at_least(COMMAND_MIN).clip(true));
         if columns.app {
             builder = builder.column(Column::initial(APP_MIN).at_least(APP_MIN).clip(true));
         }
@@ -172,6 +172,9 @@ pub(super) fn table(
         }
         if columns.status {
             builder = builder.column(Column::initial(STATUS_MIN).at_least(STATUS_MIN).clip(true));
+        }
+        if resized {
+            builder.reset();
         }
         // `None` keeps a keyboard step from re-centering the view; only an
         // off-screen row scrolls.
@@ -849,8 +852,8 @@ mod tests {
     fn source_scope_and_status_never_paint_a_pill() {
         let mut harness = Harness::new(vec![entry(), machine_entry()]);
         let shapes = harness.run(Vec::new(), Modifiers::NONE, true);
-        // `category_pill` and `badge` paint radius-9 pills; the startup cells
-        // are plain text plus a status dot, so no such shape may exist.
+        // `badge` paints radius-9 pills; the startup cells are plain text
+        // plus a status dot, so no such shape may exist.
         assert!(
             rects_with_radius(&shapes, 9).is_empty(),
             "startup cells must not paint pills"
