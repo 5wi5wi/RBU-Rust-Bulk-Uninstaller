@@ -13,9 +13,9 @@ use egui::Context;
 use rbu_core::{
     is_dead_registry_entry, remove_dead_registry_entries, AppEntry, CleanupOptions, CleanupReport,
     ConfidenceLevel, DeadRegistryRemovalResult, DeleteMode, DiscoveryReport, ElevationError,
-    JunkCandidate, JunkFailure, ProgramFilesReport, ProgramFilesScanner, QueueControl, QueueEvent,
-    QueueEvents, QueueSummary, RealFileSystem, RegistryKey, RemoveOutcome, StartupEntry,
-    StartupError, StartupListing, StartupScope, StartupSource, UninstallQueue,
+    FileSystem, JunkCandidate, JunkFailure, ProgramFilesReport, ProgramFilesScanner, QueueControl,
+    QueueEvent, QueueEvents, QueueSummary, RealFileSystem, RegistryKey, RemoveOutcome,
+    StartupEntry, StartupError, StartupListing, StartupScope, StartupSource, UninstallQueue,
 };
 
 use crate::state::export::ExportFormat;
@@ -982,6 +982,21 @@ fn scheduled_tasks_root(runtime: &GuiRuntime) -> Option<PathBuf> {
         .map(|root| root.join(r"System32\Tasks"))
 }
 
+/// Task XML is tiny metadata; cap the read so a corrupt path cannot balloon it.
+const SCHEDULED_TASK_XML_LIMIT: usize = 256 * 1024;
+
+/// Read a scheduled-task XML as text. Task Scheduler stores UTF-16 LE, which
+/// `read_to_string` rejects as invalid UTF-8, so decode the raw bytes instead.
+/// Empty bytes are unreadable, reported as `None` so callers can skip or
+/// refuse rather than classify an empty definition.
+fn read_scheduled_task_xml(fs: &dyn FileSystem, path: &Path) -> std::io::Result<Option<String>> {
+    let bytes = fs.read_prefix(path, SCHEDULED_TASK_XML_LIMIT)?;
+    if bytes.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(rbu_core::util::decode_text(&bytes)))
+}
+
 /// Scope of every scheduled-task candidate, read from its definition file.
 ///
 /// `rbu-win32` owns the principal rules; this only supplies the file contents.
@@ -999,7 +1014,7 @@ fn scheduled_task_scopes(
         let Some(path) = candidate.path.as_ref() else {
             continue;
         };
-        let Ok(xml) = runtime.fs.read_to_string(path) else {
+        let Ok(Some(xml)) = read_scheduled_task_xml(runtime.fs.as_ref(), path) else {
             continue;
         };
         scopes.insert(candidate.id.clone(), rbu_win32::scheduled_task_scope(&xml));
@@ -1023,10 +1038,9 @@ fn disable_scheduled_task(runtime: &GuiRuntime, task_file: &Path) -> Result<Stri
             task_file.display()
         ));
     };
-    let xml = runtime
-        .fs
-        .read_to_string(task_file)
-        .map_err(|error| format!("Could not read the task definition: {error}"))?;
+    let xml = read_scheduled_task_xml(runtime.fs.as_ref(), task_file)
+        .map_err(|error| format!("Could not read the task definition: {error}"))?
+        .ok_or_else(|| "Could not read the task definition: file is empty".to_owned())?;
     let scope = rbu_win32::scheduled_task_scope(&xml);
     if scope == StartupScope::Machine && !runtime.elevated {
         return Err(
@@ -1173,5 +1187,34 @@ mod tests {
         let missing = dir.path().join("gone");
         let error = validate_open_target(&missing).expect_err("a missing dir must be refused");
         assert!(error.contains("no longer available"), "{error}");
+    }
+
+    #[test]
+    fn utf16le_bom_task_xml_decodes_to_machine_scope() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("machine-task.xml");
+        let xml = r#"<?xml version="1.0" encoding="UTF-16"?>
+<Task><Principals><Principal id="Author"><UserId>S-1-5-18</UserId></Principal></Principals></Task>"#;
+        let mut bytes = vec![0xFF, 0xFE];
+        bytes.extend(xml.encode_utf16().flat_map(u16::to_le_bytes));
+        std::fs::write(&path, &bytes).unwrap();
+
+        // Task Scheduler's UTF-16 LE must not go through `read_to_string`.
+        assert!(RealFileSystem.read_to_string(&path).is_err());
+
+        let decoded = read_scheduled_task_xml(&RealFileSystem, &path)
+            .unwrap()
+            .expect("a non-empty task definition must decode");
+        assert_eq!(
+            rbu_win32::scheduled_task_scope(&decoded),
+            StartupScope::Machine
+        );
+
+        let empty = dir.path().join("empty-task.xml");
+        std::fs::write(&empty, b"").unwrap();
+        assert_eq!(
+            read_scheduled_task_xml(&RealFileSystem, &empty).unwrap(),
+            None
+        );
     }
 }

@@ -135,7 +135,7 @@ impl RbuApp {
                             // persist the new defaults for future runs.
                             self.wizard_prefs = preferences;
                             self.wizard_prefs_edited = true;
-                            self.wizard.options = preferences.options();
+                            preferences.apply_to(&mut self.wizard.options);
                             self.settings_dirty = true;
                         }
                         if menu.export {

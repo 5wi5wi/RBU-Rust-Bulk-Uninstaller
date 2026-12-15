@@ -11,6 +11,7 @@ impl RbuApp {
             || self.dead_registry.open
             || self.update_ui.open
             || self.history_ui.open
+            || self.export.open
             || self.tools.modal_open()
     }
 
@@ -93,5 +94,135 @@ impl RbuApp {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::worker::icons::{IconRequest, IconResult, IconService};
+
+    fn test_app(ctx: &egui::Context) -> RbuApp {
+        let (command_tx, _command_rx) = std::sync::mpsc::channel::<GuiCommand>();
+        let (_event_tx, event_rx) = std::sync::mpsc::channel::<GuiEvent>();
+        let (requests, _request_rx) = std::sync::mpsc::channel::<IconRequest>();
+        let (_result_tx, results) = std::sync::mpsc::channel::<IconResult>();
+        let (_update_tx, update_rx) = std::sync::mpsc::channel::<UpdateInfo>();
+        RbuApp {
+            model: Default::default(),
+            theme: ThemeSetting::System,
+            tab: Tab::Applications,
+            pending_restore: None,
+            command_tx,
+            event_rx,
+            icons: Default::default(),
+            icon_service: IconService { requests, results },
+            update_rx,
+            update: None,
+            update_ui: Default::default(),
+            app_icon: ctx.load_texture(
+                "test-app-icon",
+                egui::ColorImage::from_rgba_unmultiplied([1, 1], &[255, 255, 255, 255]),
+                egui::TextureOptions::LINEAR,
+            ),
+            persist: None,
+            history: None,
+            history_ui: Default::default(),
+            settings_dirty: false,
+            applied_theme: None,
+            applied_dark: None,
+            scanning: false,
+            engine_ready: false,
+            elevated: false,
+            warnings: Vec::new(),
+            provider_failures: Vec::new(),
+            status: None,
+            startup: Default::default(),
+            wizard: Default::default(),
+            tools: Default::default(),
+            export: Default::default(),
+            dead_registry: Default::default(),
+            apps_loaded: false,
+            note_editor: None,
+            quiet_edit: Default::default(),
+            search_id: egui::Id::new("rbu-app-search"),
+            focus_search: false,
+            show_treemap: true,
+            treemap_scale: Default::default(),
+            treemap_hide_games: false,
+            wizard_prefs: Default::default(),
+            wizard_prefs_edited: false,
+            treemap: Default::default(),
+            scroll_to_focused: None,
+            window: None,
+            window_dirty_at: None,
+        }
+    }
+
+    #[test]
+    fn export_modal_blocks_shortcuts() {
+        let ctx = egui::Context::default();
+        let mut app = test_app(&ctx);
+        assert!(!app.modal_open());
+        app.export.begin(vec!["alpha".to_owned()]);
+        assert!(app.modal_open());
+        assert!(!app.table_keys_available(&ctx));
+    }
+
+    #[test]
+    fn pending_reboot_history_update_waits_for_history_and_retries_after_save_failure() {
+        let ctx = egui::Context::default();
+        let mut app = test_app(&ctx);
+        let dir = tempfile::tempdir().unwrap();
+        let history_dir = dir.path().join("history");
+        let path = history_dir.join("uninstall-history.json");
+        let mut history = UninstallHistory::load(path);
+        history
+            .record(vec![UninstallHistoryEntry {
+                timestamp: 100,
+                display_name: "Target".into(),
+                publisher: None,
+                version: None,
+                source: "Registry".into(),
+                reclaimed_bytes: 10,
+                outcome: RemovalOutcome::PartialCleanup,
+                backup_dir: None,
+            }])
+            .unwrap();
+        app.wizard
+            .set_pending_reboot_history_update_for_test(100, vec!["Target".into()]);
+
+        // Without loaded history, the pending promotion must not be dropped.
+        app.apply_pending_reboot_history_update();
+        assert!(app.wizard.pending_reboot_history_update().is_some());
+
+        // A failed save keeps the promotion queued and the entry unchanged.
+        app.history = Some(history);
+        std::fs::remove_dir_all(&history_dir).unwrap();
+        std::fs::write(&history_dir, b"not a directory").unwrap();
+        app.apply_pending_reboot_history_update();
+        assert!(app.wizard.pending_reboot_history_update().is_some());
+        assert_eq!(
+            app.history.as_ref().unwrap().entries()[0].outcome,
+            RemovalOutcome::PartialCleanup
+        );
+
+        // Once saving is possible again, the retry applies it exactly once.
+        std::fs::remove_file(&history_dir).unwrap();
+        app.apply_pending_reboot_history_update();
+        assert!(app.wizard.pending_reboot_history_update().is_none());
+        let history = app.history.as_ref().unwrap();
+        assert_eq!(history.entries().len(), 1);
+        assert_eq!(
+            history.entries()[0].outcome,
+            RemovalOutcome::RebootScheduled
+        );
+        let generation = history.generation();
+        app.apply_pending_reboot_history_update();
+        assert_eq!(
+            app.history.as_ref().unwrap().generation(),
+            generation,
+            "a second call is a no-op"
+        );
     }
 }

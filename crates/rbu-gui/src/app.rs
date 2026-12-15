@@ -190,6 +190,34 @@ impl RbuApp {
         options.quiet_overrides = self.model.quiet_overrides.clone();
         options
     }
+
+    /// Applies a queued reboot-scheduling promotion to the recorded history.
+    ///
+    /// Consumes the wizard's pending update only once history is loaded, so
+    /// an update queued before the worker reported its path is not dropped.
+    fn apply_pending_reboot_history_update(&mut self) {
+        if self.history.is_none() {
+            return;
+        }
+        let Some((timestamp, display_names)) = self.wizard.pending_reboot_history_update().cloned()
+        else {
+            return;
+        };
+        let result = self
+            .history
+            .as_mut()
+            .expect("checked above")
+            .mark_reboot_scheduled(timestamp, &display_names);
+        match result {
+            Ok(changed) => {
+                self.wizard.clear_reboot_history_update();
+                if changed > 0 {
+                    self.history_ui.invalidate_view();
+                }
+            }
+            Err(error) => self.set_error(format!("Could not save uninstall history: {error}")),
+        }
+    }
 }
 
 mod actions;
@@ -215,6 +243,7 @@ impl eframe::App for RbuApp {
         let closing = ctx.input(|input| input.viewport().close_requested());
         self.drain_events(&ctx);
         self.record_wizard_history();
+        self.apply_pending_reboot_history_update();
         self.sync_hidden_view();
         self.drain_icon_results(&ctx);
         while let Ok(info) = self.update_rx.try_recv() {

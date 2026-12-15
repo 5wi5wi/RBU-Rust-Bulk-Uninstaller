@@ -267,6 +267,14 @@ pub(super) fn show(
     });
 }
 
+/// Whether disabling a task must wait for elevation.
+///
+/// Only a proven user-scoped task can be disabled unelevated; a machine-wide
+/// task and an unknown-scope task (`None`) are both blocked conservatively.
+fn disable_task_blocked(scope: Option<rbu_core::StartupScope>, elevated: bool) -> bool {
+    scope != Some(rbu_core::StartupScope::User) && !elevated
+}
+
 /// Second line of a manual-review row: the status of the last action and the
 /// repair actions themselves.
 ///
@@ -288,10 +296,11 @@ fn manual_action_row(
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             match candidate.kind {
                 rbu_core::JunkKind::ScheduledTask => {
-                    // A machine-wide task needs administrator rights; the
-                    // worker reports it, with the path it would have touched.
+                    // Only a proven user task needs no administrator rights;
+                    // machine-wide and unknown-scope tasks stay gated until
+                    // elevated. The worker repeats the machine-wide guard.
                     let scope = wizard.task_scope(&candidate.id);
-                    let blocked = scope == Some(rbu_core::StartupScope::Machine) && !elevated;
+                    let blocked = disable_task_blocked(scope, elevated);
                     let busy = action.is_busy();
                     let enabled = !busy && !blocked;
                     // The label stays constant; the status line names the
@@ -299,12 +308,17 @@ fn manual_action_row(
                     let response = ui
                         .add_enabled_ui(enabled, |ui| secondary_button(ui, "Disable task"))
                         .inner;
-                    let response = if blocked {
+                    let response = if scope.is_none() {
+                        if enabled {
+                            response.on_hover_text("The task's scope could not be determined")
+                        } else {
+                            response
+                                .on_disabled_hover_text("The task's scope could not be determined")
+                        }
+                    } else if blocked {
                         response.on_disabled_hover_text(
                             "Restart RBU as administrator to disable a machine-wide task",
                         )
-                    } else if scope.is_none() {
-                        response.on_hover_text("The task's scope could not be determined")
                     } else {
                         response.on_hover_text("Disable this task without deleting it")
                     };
@@ -412,5 +426,21 @@ fn apply_manual_request(
                 wizard.error = Some("The engine worker is not running".to_owned());
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::disable_task_blocked;
+    use rbu_core::StartupScope;
+
+    #[test]
+    fn disable_task_gate_blocks_non_user_scopes_when_unelevated() {
+        assert!(disable_task_blocked(None, false));
+        assert!(disable_task_blocked(Some(StartupScope::Machine), false));
+        assert!(!disable_task_blocked(Some(StartupScope::User), false));
+        assert!(!disable_task_blocked(None, true));
+        assert!(!disable_task_blocked(Some(StartupScope::Machine), true));
+        assert!(!disable_task_blocked(Some(StartupScope::User), true));
     }
 }

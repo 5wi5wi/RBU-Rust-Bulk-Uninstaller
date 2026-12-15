@@ -114,7 +114,7 @@ pub fn show(
         } else {
             "Unprotect the app to uninstall it"
         };
-        if uninstall.on_hover_text(tip).clicked() {
+        if uninstall.on_disabled_hover_text(tip).clicked() {
             actions.push(RowAction::Uninstall(app.id.clone()));
         }
     });
@@ -962,5 +962,146 @@ mod tests {
         assert_eq!(*width_range(800.0).end(), MIN_WIDTH);
         assert_eq!(*width_range(720.0).end(), MIN_WIDTH);
         assert_eq!(*width_range(1920.0).end(), MAX_WIDTH);
+    }
+
+    /// Persistent-context harness for tooltip tests: `paint` builds a fresh
+    /// context per call, which can never settle a hover tooltip.
+    struct HoverHarness {
+        ctx: egui::Context,
+        app: AppEntry,
+        model: AppListModel,
+        icons: IconCache,
+        requests: mpsc::Sender<IconRequest>,
+        _request_rx: mpsc::Receiver<IconRequest>,
+        edit: super::QuietEdit,
+        actions: Vec<RowAction>,
+    }
+
+    impl HoverHarness {
+        fn new(model: AppListModel) -> Self {
+            let ctx = egui::Context::default();
+            theme::install_fonts(&ctx);
+            let mut applied_theme = None;
+            let mut applied_dark = None;
+            theme::apply(
+                &ctx,
+                ThemeSetting::Light,
+                &mut applied_theme,
+                &mut applied_dark,
+            );
+            let active = ctx.theme();
+            let mut style = (*ctx.style_of(active)).clone();
+            style.animation_time = 0.0;
+            style.interaction.tooltip_delay = 0.0;
+            style.interaction.show_tooltips_only_when_still = false;
+            ctx.set_style_of(active, style);
+            let (requests, _request_rx) = mpsc::channel::<IconRequest>();
+            Self {
+                ctx,
+                app: sample_app(),
+                model,
+                icons: IconCache::default(),
+                requests,
+                _request_rx,
+                edit: super::QuietEdit {
+                    app_id: "alpha".into(),
+                    text: String::new(),
+                },
+                actions: Vec::new(),
+            }
+        }
+
+        fn run(&mut self, events: Vec<egui::Event>) -> Vec<egui::epaint::ClippedShape> {
+            let Self {
+                ctx,
+                app,
+                model,
+                icons,
+                requests,
+                edit,
+                actions,
+                ..
+            } = self;
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(DEFAULT_WIDTH, 1400.0),
+                )),
+                events,
+                ..Default::default()
+            };
+            ctx.run_ui(input, |ui| {
+                show_inspector(ui, app, model, edit, icons, requests, actions);
+            })
+            .shapes
+        }
+
+        /// Settles the card, hovers the Uninstall CTA, runs settled frames and
+        /// returns the painted texts of the last frame.
+        fn hover_uninstall_cta(&mut self) -> Vec<(String, egui::Rect)> {
+            let settled = self.run(Vec::new());
+            let cta = texts(&settled)
+                .iter()
+                .rev()
+                .find(|(text, _)| text == "Uninstall")
+                .map(|(_, rect)| rect.center())
+                .expect("the Uninstall CTA label paints");
+            self.run(vec![egui::Event::PointerMoved(cta)]);
+            let mut shapes = Vec::new();
+            for _ in 0..4 {
+                shapes = self.run(Vec::new());
+            }
+            texts(&shapes)
+        }
+    }
+
+    #[test]
+    fn protected_app_uninstall_cta_shows_disabled_tip_on_hover() {
+        let app = sample_app();
+        let mut model = model_with_uninstaller(&app);
+        model.set_protected(std::collections::BTreeSet::from(["alpha".to_owned()]));
+        let painted = HoverHarness::new(model).hover_uninstall_cta();
+        assert!(
+            painted
+                .iter()
+                .any(|(text, _)| text == "Unprotect the app to uninstall it"),
+            "disabled CTA must explain itself on hover: {painted:?}"
+        );
+    }
+
+    #[test]
+    fn hidden_app_uninstall_cta_shows_disabled_tip_on_hover() {
+        let app = sample_app();
+        let mut model = model_with_uninstaller(&app);
+        // Protected too: the hidden explanation keeps precedence.
+        model.set_protected(std::collections::BTreeSet::from(["alpha".to_owned()]));
+        model.show_hidden = true;
+        let painted = HoverHarness::new(model).hover_uninstall_cta();
+        assert!(
+            painted
+                .iter()
+                .any(|(text, _)| text == "Unhide the app to uninstall it"),
+            "disabled CTA must explain itself on hover: {painted:?}"
+        );
+        assert!(
+            !painted
+                .iter()
+                .any(|(text, _)| text == "Unprotect the app to uninstall it"),
+            "hidden state must not show the protected explanation: {painted:?}"
+        );
+    }
+
+    #[test]
+    fn enabled_app_uninstall_cta_shows_no_disabled_tip_on_hover() {
+        let app = sample_app();
+        let model = model_with_uninstaller(&app);
+        let painted = HoverHarness::new(model).hover_uninstall_cta();
+        assert!(
+            !painted
+                .iter()
+                .any(|(text, _)| text == "Unprotect the app to uninstall it"
+                    || text == "Unhide the app to uninstall it"),
+            "enabled CTA must never show a disabled-state tip: {painted:?}"
+        );
     }
 }

@@ -111,6 +111,15 @@ impl WizardPreferences {
             quiet_overrides: BTreeMap::new(),
         }
     }
+
+    /// Applies only the four saved preferences to an in-flight run, preserving
+    /// `quiet_overrides` and every other option the run already carries.
+    pub fn apply_to(self, options: &mut WizardOptions) {
+        options.quiet = self.quiet;
+        options.kill_locking = self.kill_locking;
+        options.restore_point = self.restore_point;
+        options.backup_registry = self.backup_registry;
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -202,6 +211,12 @@ pub struct WizardState {
     pub did_modify_apps: bool,
     /// The finished run was already appended to the Uninstall History log.
     history_recorded: bool,
+    /// Timestamp `take_history` assigned to this run's entries, so a later
+    /// reboot-scheduling follow-up can promote those exact entries.
+    history_timestamp: Option<u64>,
+    /// Display names queued for a `RebootScheduled` promotion, with the
+    /// recorded run's timestamp, until the app consumes them.
+    pending_reboot_history_update: Option<(u64, Vec<String>)>,
 }
 
 impl Default for WizardState {
@@ -230,6 +245,8 @@ impl Default for WizardState {
             error: None,
             did_modify_apps: false,
             history_recorded: false,
+            history_timestamp: None,
+            pending_reboot_history_update: None,
         }
     }
 }
@@ -270,6 +287,8 @@ impl WizardState {
         self.error = None;
         self.did_modify_apps = false;
         self.history_recorded = false;
+        self.history_timestamp = None;
+        self.pending_reboot_history_update = None;
     }
 
     pub fn close(&mut self) {
@@ -579,10 +598,105 @@ impl WizardState {
                 report.scheduled_for_reboot()
             ));
         }
-        // The engine owns the folder name; the history entry only stores it.
-        self.cleanup_backup_dir = report.backup_directory.clone();
-        self.cleanup = Some(report);
+        // A follow-up report (reboot scheduling from the Done screen) merges
+        // into the first report instead of replacing it, so first-pass
+        // results stay on screen. Its newly scheduled owners also queue a
+        // history promotion: those entries were already recorded.
+        if self.history_recorded && self.cleanup.is_some() {
+            if let Some(timestamp) = self.history_timestamp {
+                let mut names: Vec<String> = Vec::new();
+                for result in &report.results {
+                    if result.status != CleanupStatus::ScheduledForReboot {
+                        continue;
+                    }
+                    let Some(candidate) = self
+                        .leftovers
+                        .iter()
+                        .find(|candidate| candidate.id == result.candidate_id)
+                    else {
+                        continue;
+                    };
+                    for app_id in &candidate.app_ids {
+                        let Some(owner) =
+                            self.results.iter().find(|queued| &queued.app_id == app_id)
+                        else {
+                            continue;
+                        };
+                        if !names.contains(&owner.display_name) {
+                            names.push(owner.display_name.clone());
+                        }
+                    }
+                }
+                if !names.is_empty() {
+                    match &mut self.pending_reboot_history_update {
+                        Some((pending_timestamp, pending_names))
+                            if *pending_timestamp == timestamp =>
+                        {
+                            for name in names {
+                                if !pending_names.contains(&name) {
+                                    pending_names.push(name);
+                                }
+                            }
+                        }
+                        pending => *pending = Some((timestamp, names)),
+                    }
+                }
+            }
+        }
+        if let Some(mut existing) = self.cleanup.take() {
+            for incoming in report.results {
+                if let Some(slot) = existing
+                    .results
+                    .iter_mut()
+                    .find(|result| result.candidate_id == incoming.candidate_id)
+                {
+                    *slot = incoming;
+                } else {
+                    existing.results.push(incoming);
+                }
+            }
+            existing.aborted |= report.aborted;
+            for path in report.locked_paths {
+                if !existing.locked_paths.contains(&path) {
+                    existing.locked_paths.push(path);
+                }
+            }
+            existing.backup_directory = existing.backup_directory.or(report.backup_directory);
+            // Preserve the first pass's cleanup_backup_dir; the history
+            // entries recorded from it already point there.
+            self.cleanup = Some(existing);
+        } else {
+            // The engine owns the folder name; the history entry only stores it.
+            self.cleanup_backup_dir = report.backup_directory.clone();
+            self.cleanup = Some(report);
+        }
         self.step = WizardStep::Done;
+    }
+
+    /// One-shot pending `RebootScheduled` promotion queued by a follow-up
+    /// cleanup: the recorded run's timestamp and the owners' display names.
+    pub fn take_reboot_history_update(&mut self) -> Option<(u64, Vec<String>)> {
+        self.pending_reboot_history_update.take()
+    }
+
+    /// The pending promotion without consuming it, so the app can retry after
+    /// a failed history save.
+    pub fn pending_reboot_history_update(&self) -> Option<&(u64, Vec<String>)> {
+        self.pending_reboot_history_update.as_ref()
+    }
+
+    /// Drops the pending promotion once it has been applied successfully.
+    pub fn clear_reboot_history_update(&mut self) -> Option<(u64, Vec<String>)> {
+        self.pending_reboot_history_update.take()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_pending_reboot_history_update_for_test(
+        &mut self,
+        timestamp: u64,
+        display_names: Vec<String>,
+    ) {
+        self.pending_reboot_history_update = Some((timestamp, display_names));
     }
 
     /// Locked leftovers still worth offering the reboot fallback for.
@@ -695,6 +809,7 @@ impl WizardState {
         let backup_dir = self.cleanup_backup_dir.clone();
 
         let timestamp = now_seconds();
+        self.history_timestamp = Some(timestamp);
         self.results
             .iter()
             .filter_map(|result| {
@@ -881,7 +996,7 @@ mod tests {
         is_machine_wide, is_selectable, leftover_scan_inputs, sample_candidate, ConsentPrompt,
         ManualAction, PersistedState, WizardOptions, WizardPreferences, WizardState, WizardStep,
     };
-    use crate::state::history::RemovalOutcome;
+    use crate::state::history::{RemovalOutcome, UninstallHistory};
     use rbu_core::{
         AppEntry, AppSource, CleanupReport, CleanupResult, CleanupStatus, ConfidenceLevel,
         InstallerType, JunkCandidate, JunkKind, QueueEvent, QueueItemStatus, QueueResult,
@@ -909,6 +1024,73 @@ mod tests {
         wizard.on_leftovers(vec![locked_candidate(path)], Vec::new());
         wizard.leftover_selected = ["junk:locked".to_owned()].into_iter().collect();
         wizard
+    }
+
+    /// A run whose first cleanup failed on a locked registry leftover and
+    /// cleaned another one, already recorded in `history` as PartialCleanup.
+    fn partial_locked_run(
+        path: &str,
+    ) -> (
+        WizardState,
+        tempfile::TempDir,
+        UninstallHistory,
+        PathBuf,
+        u64,
+    ) {
+        let backup = PathBuf::from(r"C:\backups\gui-uninstall-1700000000");
+        let mut installed = app("app");
+        installed.estimated_size_bytes = Some(1_000);
+        let mut wizard = WizardState::default();
+        wizard.open(vec![installed]);
+        wizard.results = vec![result("app", QueueItemStatus::Succeeded)];
+
+        let mut locked = locked_candidate(path);
+        locked.kind = JunkKind::UninstallRegistryKey;
+        let mut other = sample_candidate(
+            "junk:other",
+            JunkKind::InstallDirectory,
+            ConfidenceLevel::Good,
+            false,
+        );
+        other.size_bytes = Some(500);
+        wizard.on_leftovers(vec![locked, other], Vec::new());
+        wizard.on_cleanup(CleanupReport {
+            results: vec![
+                CleanupResult {
+                    candidate_id: "junk:locked".into(),
+                    kind: JunkKind::UninstallRegistryKey,
+                    display: path.into(),
+                    status: CleanupStatus::Failed,
+                    message: "sharing violation".into(),
+                },
+                CleanupResult {
+                    candidate_id: "junk:other".into(),
+                    kind: JunkKind::InstallDirectory,
+                    display: "other".into(),
+                    status: CleanupStatus::Cleaned,
+                    message: "deleted".into(),
+                },
+            ],
+            backup_directory: Some(backup.clone()),
+            aborted: false,
+            locked_paths: vec![
+                PathBuf::from(path),
+                PathBuf::from(r"C:\Program Files\Acme\Other"),
+            ],
+        });
+
+        let entries = wizard.take_history();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].outcome, RemovalOutcome::PartialCleanup);
+        assert_eq!(entries[0].backup_dir.as_deref(), Some(backup.as_path()));
+        assert_eq!(entries[0].reclaimed_bytes, 1_500);
+        let timestamp = entries[0].timestamp;
+        assert!(timestamp > 0);
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut history = UninstallHistory::load(dir.path().join("uninstall-history.json"));
+        history.record(entries).unwrap();
+        (wizard, dir, history, backup, timestamp)
     }
 
     #[test]
@@ -992,6 +1174,11 @@ mod tests {
         assert_eq!(
             entries[0].reclaimed_bytes, 0,
             "a reboot-scheduled leftover is still on disk, so its bytes are not reclaimed yet"
+        );
+        assert_eq!(
+            wizard.take_reboot_history_update(),
+            None,
+            "a first-pass schedule is recorded directly, with no pending promotion"
         );
     }
 
@@ -1871,5 +2058,228 @@ mod tests {
             "a rescan must not inherit a stale scope"
         );
         assert_eq!(wizard.manual_action("task"), ManualAction::Idle);
+    }
+
+    #[test]
+    fn follow_up_before_history_is_recorded_still_records_reboot_scheduled() {
+        let path = r"C:\Program Files\Acme\Acme Editor";
+        let mut wizard = locked_run(path);
+        wizard.results = vec![result("app", QueueItemStatus::Succeeded)];
+        wizard.on_cleanup(CleanupReport {
+            results: vec![CleanupResult {
+                candidate_id: "junk:locked".into(),
+                kind: JunkKind::InstallDirectory,
+                display: path.into(),
+                status: CleanupStatus::Failed,
+                message: "sharing violation".into(),
+            }],
+            backup_directory: None,
+            aborted: false,
+            locked_paths: vec![std::path::PathBuf::from(path)],
+        });
+        assert!(wizard.begin_reboot_schedule());
+        wizard.on_cleanup(CleanupReport {
+            results: vec![CleanupResult {
+                candidate_id: "junk:locked".into(),
+                kind: JunkKind::InstallDirectory,
+                display: path.into(),
+                status: CleanupStatus::ScheduledForReboot,
+                message: "locked; scheduled for deletion on reboot".into(),
+            }],
+            backup_directory: None,
+            aborted: false,
+            locked_paths: vec![std::path::PathBuf::from(path)],
+        });
+
+        assert_eq!(
+            wizard.take_reboot_history_update(),
+            None,
+            "nothing is queued because history had not been recorded yet"
+        );
+        let entries = wizard.take_history();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].outcome, RemovalOutcome::RebootScheduled);
+    }
+
+    #[test]
+    fn follow_up_reboot_schedule_merges_and_queues_history_promotion() {
+        let path = r"C:\Program Files\Acme\Acme Editor";
+        let (mut wizard, dir, mut history, backup, timestamp) = partial_locked_run(path);
+        assert!(wizard.begin_reboot_schedule());
+
+        wizard.on_cleanup(CleanupReport {
+            results: vec![CleanupResult {
+                candidate_id: "junk:locked".into(),
+                kind: JunkKind::UninstallRegistryKey,
+                display: path.into(),
+                status: CleanupStatus::ScheduledForReboot,
+                message: "locked; scheduled for deletion on reboot".into(),
+            }],
+            backup_directory: Some(PathBuf::from(r"C:\backups\second")),
+            aborted: true,
+            locked_paths: vec![
+                PathBuf::from(path),
+                PathBuf::from(r"C:\Program Files\Acme\Second"),
+            ],
+        });
+
+        let cleanup = wizard.cleanup.as_ref().expect("merged cleanup report");
+        assert_eq!(cleanup.results.len(), 2);
+        assert_eq!(cleanup.results[0].candidate_id, "junk:locked");
+        assert_eq!(
+            cleanup.results[0].status,
+            CleanupStatus::ScheduledForReboot,
+            "the follow-up replaces the failed result in place"
+        );
+        assert_eq!(cleanup.results[1].candidate_id, "junk:other");
+        assert_eq!(
+            cleanup.results[1].status,
+            CleanupStatus::Cleaned,
+            "the first-pass result is preserved"
+        );
+        assert!(cleanup.aborted, "aborted is the OR of both passes");
+        assert_eq!(
+            cleanup.backup_directory.as_deref(),
+            Some(backup.as_path()),
+            "the first backup directory wins"
+        );
+        assert_eq!(
+            wizard.cleanup_backup_dir.as_deref(),
+            Some(backup.as_path()),
+            "the first-pass cleanup_backup_dir is preserved"
+        );
+        assert_eq!(
+            cleanup.locked_paths,
+            vec![
+                PathBuf::from(path),
+                PathBuf::from(r"C:\Program Files\Acme\Other"),
+                PathBuf::from(r"C:\Program Files\Acme\Second"),
+            ],
+            "locked paths are a deduplicated union in first-seen order"
+        );
+        assert!(
+            wizard.take_history().is_empty(),
+            "the recorded run is never recorded twice"
+        );
+
+        let peeked = wizard
+            .pending_reboot_history_update()
+            .cloned()
+            .expect("a scheduled follow-up queues a history promotion");
+        assert_eq!(peeked, (timestamp, vec!["app".to_owned()]));
+        assert_eq!(
+            wizard.pending_reboot_history_update().cloned(),
+            Some(peeked),
+            "inspecting the pending promotion does not consume it"
+        );
+        let pending = wizard
+            .take_reboot_history_update()
+            .expect("a scheduled follow-up queues a history promotion");
+        assert_eq!(pending, (timestamp, vec!["app".to_owned()]));
+        assert_eq!(wizard.take_reboot_history_update(), None, "one-shot");
+
+        assert_eq!(
+            history
+                .mark_reboot_scheduled(pending.0, &pending.1)
+                .unwrap(),
+            1
+        );
+        assert_eq!(history.entries().len(), 1, "no duplicate entry is created");
+        let entry = &history.entries()[0];
+        assert_eq!(entry.outcome, RemovalOutcome::RebootScheduled);
+        assert_eq!(entry.reclaimed_bytes, 1_500);
+        assert_eq!(entry.backup_dir.as_deref(), Some(backup.as_path()));
+
+        let reloaded = UninstallHistory::load(dir.path().join("uninstall-history.json"));
+        assert_eq!(reloaded.entries().len(), 1);
+        assert_eq!(
+            reloaded.entries()[0].outcome,
+            RemovalOutcome::RebootScheduled,
+            "the promotion survives a reload"
+        );
+    }
+
+    #[test]
+    fn failed_follow_up_schedule_leaves_history_partial_and_no_promotion() {
+        let path = r"C:\Program Files\Acme\Acme Editor";
+        let (mut wizard, _dir, history, backup, _timestamp) = partial_locked_run(path);
+        assert!(wizard.begin_reboot_schedule());
+
+        wizard.on_cleanup(CleanupReport {
+            results: vec![CleanupResult {
+                candidate_id: "junk:locked".into(),
+                kind: JunkKind::UninstallRegistryKey,
+                display: path.into(),
+                status: CleanupStatus::Failed,
+                message: "sharing violation; deletion on reboot not scheduled: \
+                          needs administrator rights"
+                    .into(),
+            }],
+            backup_directory: Some(PathBuf::from(r"C:\backups\second")),
+            aborted: false,
+            locked_paths: vec![PathBuf::from(path)],
+        });
+
+        let cleanup = wizard.cleanup.as_ref().expect("merged cleanup report");
+        assert_eq!(cleanup.results.len(), 2);
+        assert_eq!(cleanup.results[0].candidate_id, "junk:locked");
+        assert_eq!(cleanup.results[0].status, CleanupStatus::Failed);
+        assert!(
+            cleanup.results[0]
+                .message
+                .contains("needs administrator rights"),
+            "the follow-up failure replaces the first message: {:?}",
+            cleanup.results[0].message
+        );
+        assert_eq!(cleanup.results[1].candidate_id, "junk:other");
+        assert_eq!(cleanup.results[1].status, CleanupStatus::Cleaned);
+        assert_eq!(cleanup.backup_directory.as_deref(), Some(backup.as_path()));
+        assert_eq!(wizard.cleanup_backup_dir.as_deref(), Some(backup.as_path()));
+        assert!(wizard.take_history().is_empty());
+        assert_eq!(
+            wizard.take_reboot_history_update(),
+            None,
+            "a failed follow-up queues no promotion"
+        );
+        assert_eq!(history.entries().len(), 1);
+        assert_eq!(
+            history.entries()[0].outcome,
+            RemovalOutcome::PartialCleanup,
+            "the recorded history entry is untouched"
+        );
+        assert_eq!(
+            wizard.locked_leftovers().len(),
+            1,
+            "the leftover is still offered for a retry"
+        );
+    }
+
+    #[test]
+    fn preferences_apply_to_preserves_quiet_overrides() {
+        let preferences = WizardPreferences {
+            quiet: false,
+            kill_locking: true,
+            restore_point: false,
+            backup_registry: false,
+        };
+        let mut options = WizardOptions {
+            quiet: true,
+            kill_locking: false,
+            restore_point: true,
+            backup_registry: true,
+            quiet_overrides: BTreeMap::from([("app".into(), "/S".into())]),
+        };
+
+        preferences.apply_to(&mut options);
+
+        assert!(!options.quiet);
+        assert!(options.kill_locking);
+        assert!(!options.restore_point);
+        assert!(!options.backup_registry);
+        assert_eq!(
+            options.quiet_overrides.get("app").map(String::as_str),
+            Some("/S"),
+            "in-flight per-app overrides survive applying preferences"
+        );
     }
 }

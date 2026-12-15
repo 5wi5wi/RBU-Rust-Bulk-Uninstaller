@@ -301,6 +301,44 @@ impl UninstallHistory {
         save_history(&self.path, &self.entries)
     }
 
+    /// Promotes entries recorded for one wizard run to `RebootScheduled`.
+    ///
+    /// Identity choice: entries carry no unique id, so an entry is identified
+    /// by the `(timestamp, display_name)` pair — the timestamp `take_history`
+    /// assigned to that run and the name the history row shows. Every entry
+    /// matching the pair is promoted in place; no entry is created, and
+    /// `reclaimed_bytes`, `backup_dir`, publisher, version, source and
+    /// display name are preserved. Idempotent: when nothing changes (no
+    /// match, or already `RebootScheduled`) this returns `Ok(0)` without
+    /// bumping the generation or saving. Otherwise it persists the updated log
+    /// via [`save_history`], then installs the entries and bumps the generation,
+    /// returning the number of entries changed. A failed save leaves the
+    /// in-memory entries and generation untouched so the caller can retry.
+    pub fn mark_reboot_scheduled(
+        &mut self,
+        timestamp: u64,
+        display_names: &[String],
+    ) -> Result<usize, String> {
+        let mut entries = self.entries.clone();
+        let mut changed = 0;
+        for entry in &mut entries {
+            if entry.timestamp == timestamp
+                && display_names.contains(&entry.display_name)
+                && entry.outcome != RemovalOutcome::RebootScheduled
+            {
+                entry.outcome = RemovalOutcome::RebootScheduled;
+                changed += 1;
+            }
+        }
+        if changed == 0 {
+            return Ok(0);
+        }
+        save_history(&self.path, &entries)?;
+        self.entries = entries;
+        self.generation = self.generation.wrapping_add(1);
+        Ok(changed)
+    }
+
     pub fn clear(&mut self) -> Result<(), String> {
         self.entries.clear();
         self.generation = self.generation.wrapping_add(1);
@@ -687,5 +725,135 @@ mod tests {
         history.record(vec![entry("Gamma", 1, 1)]).unwrap();
         assert!(view.sync(&history, "beta"), "a new generation rebuilds");
         assert_eq!(view.indices(), &[1]);
+    }
+
+    #[test]
+    fn mark_reboot_scheduled_promotes_only_the_matching_entry_idempotently() {
+        let dir = tempfile::tempdir().unwrap();
+        let backup = dir.path().join("backups").join("run");
+        let mut history = store(dir.path());
+        history
+            .record(vec![
+                UninstallHistoryEntry {
+                    outcome: RemovalOutcome::PartialCleanup,
+                    backup_dir: Some(backup.clone()),
+                    ..entry("Target", 100, 512)
+                },
+                entry("Target", 200, 999),
+                entry("Other", 100, 123),
+            ])
+            .unwrap();
+
+        let generation = history.generation();
+        let changed = history
+            .mark_reboot_scheduled(100, &["Target".to_owned()])
+            .unwrap();
+        assert_eq!(changed, 1);
+        assert_eq!(history.generation(), generation.wrapping_add(1));
+        assert_eq!(
+            history.entries().len(),
+            3,
+            "no duplicate entries are created"
+        );
+
+        let promoted = history
+            .entries()
+            .iter()
+            .find(|entry| entry.timestamp == 100 && entry.display_name == "Target")
+            .unwrap();
+        assert_eq!(promoted.outcome, RemovalOutcome::RebootScheduled);
+        assert_eq!(promoted.reclaimed_bytes, 512);
+        assert_eq!(promoted.backup_dir.as_deref(), Some(backup.as_path()));
+        assert_eq!(promoted.publisher.as_deref(), Some("Example Publisher"));
+        assert_eq!(promoted.version.as_deref(), Some("1.2.3"));
+        assert_eq!(promoted.source, "Registry");
+
+        let untouched = history
+            .entries()
+            .iter()
+            .filter(|entry| !(entry.timestamp == 100 && entry.display_name == "Target"))
+            .collect::<Vec<_>>();
+        assert_eq!(untouched.len(), 2);
+        assert!(untouched
+            .iter()
+            .all(|entry| entry.outcome == RemovalOutcome::Uninstalled));
+        assert!(untouched.iter().any(|entry| entry.reclaimed_bytes == 999));
+        assert!(untouched.iter().any(|entry| entry.reclaimed_bytes == 123));
+
+        // The promotion survives a reload from disk.
+        let reloaded = store(dir.path());
+        assert_eq!(
+            reloaded
+                .entries()
+                .iter()
+                .find(|entry| entry.timestamp == 100 && entry.display_name == "Target")
+                .unwrap()
+                .outcome,
+            RemovalOutcome::RebootScheduled
+        );
+
+        // Idempotent: a second call, and a call matching nothing, change
+        // neither the entries nor the generation.
+        let generation = history.generation();
+        assert_eq!(
+            history
+                .mark_reboot_scheduled(100, &["Target".to_owned()])
+                .unwrap(),
+            0
+        );
+        assert_eq!(
+            history
+                .mark_reboot_scheduled(999, &["Missing".to_owned()])
+                .unwrap(),
+            0
+        );
+        assert_eq!(history.generation(), generation);
+        assert_eq!(history.entries().len(), 3);
+    }
+
+    #[test]
+    fn failed_promotion_save_keeps_entries_for_retry() {
+        let dir = tempfile::tempdir().unwrap();
+        let history_dir = dir.path().join("history");
+        let path = history_dir.join("uninstall-history.json");
+        let mut history = UninstallHistory::load(path.clone());
+        history
+            .record(vec![UninstallHistoryEntry {
+                outcome: RemovalOutcome::PartialCleanup,
+                ..entry("Target", 100, 512)
+            }])
+            .unwrap();
+        let generation = history.generation();
+
+        // Replace the history folder with a regular file so saving fails.
+        std::fs::remove_dir_all(&history_dir).unwrap();
+        std::fs::write(&history_dir, b"not a directory").unwrap();
+        let error = history
+            .mark_reboot_scheduled(100, &["Target".to_owned()])
+            .expect_err("saving into a file path must fail");
+        assert!(!error.is_empty());
+        assert_eq!(
+            history.entries()[0].outcome,
+            RemovalOutcome::PartialCleanup,
+            "a failed save must not mutate the in-memory entry"
+        );
+        assert_eq!(history.generation(), generation);
+
+        // Removing the blocker lets a later retry persist the promotion.
+        std::fs::remove_file(&history_dir).unwrap();
+        assert_eq!(
+            history
+                .mark_reboot_scheduled(100, &["Target".to_owned()])
+                .unwrap(),
+            1
+        );
+        assert_eq!(
+            history.entries()[0].outcome,
+            RemovalOutcome::RebootScheduled
+        );
+        assert_eq!(
+            load_history(&path).entries[0].outcome,
+            RemovalOutcome::RebootScheduled
+        );
     }
 }
