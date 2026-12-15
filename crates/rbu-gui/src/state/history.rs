@@ -141,8 +141,8 @@ pub fn history_path() -> PathBuf {
 /// `.reg` files under `directory`, sorted by file name and capped at
 /// [`BACKUP_FILE_LIMIT`].
 ///
-/// The History modal probes this once per backup folder when it opens, then
-/// reuses the list: a paint pass must never walk the filesystem. A missing or
+/// The worker enumerates this once per backup folder per history snapshot,
+/// then the modal reuses the list: a paint pass must never walk the filesystem. A missing or
 /// unreadable folder reports no files instead of an error, because "the run
 /// left nothing to restore" and "the folder was deleted" are the same state to
 /// the user: the restore action is unavailable.
@@ -263,11 +263,15 @@ pub struct UninstallHistory {
 
 impl UninstallHistory {
     pub fn load(path: PathBuf) -> Self {
-        let HistoryLoad { entries, warning } = load_history(&path);
+        Self::from_loaded(path.clone(), load_history(&path))
+    }
+
+    /// Builds from a load the worker already performed off the UI thread.
+    pub fn from_loaded(path: PathBuf, loaded: HistoryLoad) -> Self {
         Self {
             path,
-            entries,
-            warning,
+            entries: loaded.entries,
+            warning: loaded.warning,
             generation: 0,
         }
     }

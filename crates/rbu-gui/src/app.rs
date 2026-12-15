@@ -7,9 +7,7 @@ use rbu_core::ProviderFailure;
 use crate::persist::PersistService;
 use crate::state::dead_registry::{DeadRegistryState, DeadRegistryTarget};
 use crate::state::export::ExportState;
-use crate::state::history::{
-    now_seconds, RemovalOutcome, UninstallHistory, UninstallHistoryEntry, HISTORY_FILE,
-};
+use crate::state::history::{now_seconds, RemovalOutcome, UninstallHistory, UninstallHistoryEntry};
 use crate::state::restart::{self, RestartState, WizardResume};
 use crate::state::settings::{PersistedState, Tab, ThemeSetting, TreemapScale, WindowPlacement};
 use crate::state::sort::source_label;
@@ -213,6 +211,9 @@ impl RbuApp {
                 self.wizard.clear_reboot_history_update();
                 if changed > 0 {
                     self.history_ui.invalidate_view();
+                    // The outcome changed on disk; ask the worker for a fresh
+                    // snapshot so an earlier in-flight load cannot win later.
+                    let _ = self.command_tx.send(GuiCommand::LoadHistory);
                 }
             }
             Err(error) => self.set_error(format!("Could not save uninstall history: {error}")),

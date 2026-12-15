@@ -1,7 +1,7 @@
 pub mod icons;
 pub mod runtime;
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -19,6 +19,9 @@ use rbu_core::{
 };
 
 use crate::state::export::ExportFormat;
+use crate::state::history::{
+    backup_reg_files, load_history, UninstallHistory, UninstallHistoryEntry, HISTORY_FILE,
+};
 use crate::state::restart::{self, RestartState};
 use crate::state::settings::{load_state, state_path, PersistedState};
 use crate::state::wizard::{is_selectable, leftover_scan_inputs, WizardOptions};
@@ -32,6 +35,8 @@ pub enum GuiCommand {
         options: WizardOptions,
     },
     QueueControl(QueueControl),
+    /// Reload the history log and its backup folders off the UI thread.
+    LoadHistory,
     LoadStartup,
     SetStartup {
         id: String,
@@ -124,7 +129,13 @@ pub enum GuiEvent {
     /// Uninstaller executables that resolved for the last scan, so row actions can
     /// be enabled without touching the filesystem from `App::ui`.
     UninstallerPaths(BTreeMap<String, PathBuf>),
-    DeadRegistryReady(BTreeSet<String>),
+    /// Dead app ids mapped to whether their install folder exists (computed here).
+    DeadRegistryReady(BTreeMap<String, bool>),
+    /// History log plus the worker-enumerated `.reg` backups per entry index.
+    HistoryLoaded {
+        history: UninstallHistory,
+        backups: BTreeMap<usize, (PathBuf, Vec<PathBuf>)>,
+    },
     DeadRegistryEntriesRemoved(Vec<DeadRegistryRemovalResult>),
     StartupLoading,
     StartupLoaded(StartupListing),
@@ -222,6 +233,7 @@ pub fn spawn(ctx: Context) -> (Sender<GuiCommand>, Receiver<GuiEvent>) {
 fn run_worker(ctx: Context, commands: Receiver<GuiCommand>, events: Sender<GuiEvent>) {
     let runtime = GuiRuntime::new();
     let state_path = state_path();
+    let history_path = state_path.with_file_name(HISTORY_FILE);
     let loaded = load_state(&state_path);
     let mut warnings = runtime.warnings();
     if let Some(warning) = loaded.warning {
@@ -237,6 +249,10 @@ fn run_worker(ctx: Context, commands: Receiver<GuiCommand>, events: Sender<GuiEv
             elevated: runtime.elevated,
         },
     );
+
+    // Initial history snapshot here, so the History menu is ready with no
+    // filesystem access on the UI thread.
+    load_history_snapshot(&ctx, &events, &history_path);
 
     // Best-effort cleanup of updater staging left by an earlier run. This thread
     // is already off the UI path, and a locked entry is skipped silently.
@@ -288,6 +304,9 @@ fn run_worker(ctx: Context, commands: Receiver<GuiCommand>, events: Sender<GuiEv
                         let _ = active_queue.events.control.send(control);
                     }
                     GuiCommand::Shutdown => return,
+                    GuiCommand::LoadHistory => {
+                        load_history_snapshot(&ctx, &events, &history_path);
+                    }
                     _ => emit(
                         &ctx,
                         &events,
@@ -463,6 +482,9 @@ fn run_worker(ctx: Context, commands: Receiver<GuiCommand>, events: Sender<GuiEv
                 &events,
                 GuiEvent::OperationFailed("No uninstall queue is running".into()),
             ),
+            GuiCommand::LoadHistory => {
+                load_history_snapshot(&ctx, &events, &history_path);
+            }
             GuiCommand::LoadStartup => {
                 emit(&ctx, &events, GuiEvent::StartupLoading);
                 emit(
@@ -887,11 +909,17 @@ fn scan(
 ) {
     emit(ctx, events, GuiEvent::ScanStarted);
     let report = runtime.discovery.discover();
-    let dead: BTreeSet<String> = report
+    let dead: BTreeMap<String, bool> = report
         .apps
         .iter()
         .filter(|app| is_dead_registry_entry(app, runtime.fs.as_ref()))
-        .map(|app| app.id.clone())
+        .map(|app| {
+            let install_exists = app
+                .install_location
+                .as_ref()
+                .is_some_and(|path| runtime.fs.is_dir(path));
+            (app.id.clone(), install_exists)
+        })
         .collect();
     // Resolve uninstaller executables on this thread: the row actions need the
     // answer but `App::ui` must never stat the filesystem.
@@ -908,6 +936,30 @@ fn scan(
     emit(ctx, events, GuiEvent::AppsLoaded(report));
     emit(ctx, events, GuiEvent::UninstallerPaths(paths));
     emit(ctx, events, GuiEvent::DeadRegistryReady(dead));
+}
+
+/// Backup folders enumeration for the History modal, done on this thread so
+/// painting never walks the filesystem. Only entries that still have `.reg`
+/// files are cached, keyed by entry index in the loaded log.
+fn history_backup_cache(
+    entries: &[UninstallHistoryEntry],
+) -> BTreeMap<usize, (PathBuf, Vec<PathBuf>)> {
+    entries
+        .iter()
+        .enumerate()
+        .filter_map(|(index, entry)| {
+            let directory = entry.backup_dir.as_deref()?;
+            let files = backup_reg_files(directory);
+            (!files.is_empty()).then(|| (index, (directory.to_path_buf(), files)))
+        })
+        .collect()
+}
+
+fn load_history_snapshot(ctx: &Context, events: &Sender<GuiEvent>, history_path: &Path) {
+    let history =
+        UninstallHistory::from_loaded(history_path.to_path_buf(), load_history(history_path));
+    let backups = history_backup_cache(history.entries());
+    emit(ctx, events, GuiEvent::HistoryLoaded { history, backups });
 }
 
 fn finish_startup_mutation(
@@ -1215,6 +1267,43 @@ mod tests {
         assert_eq!(
             read_scheduled_task_xml(&RealFileSystem, &empty).unwrap(),
             None
+        );
+    }
+
+    #[test]
+    fn history_backup_cache_indexes_only_reg_backups() {
+        let dir = tempfile::tempdir().unwrap();
+        let backup = dir.path().join("backups");
+        std::fs::create_dir_all(&backup).unwrap();
+        std::fs::write(backup.join("b.reg"), b"x").unwrap();
+        std::fs::write(backup.join("a.REG"), b"x").unwrap();
+        std::fs::write(backup.join("notes.txt"), b"x").unwrap();
+        let entries = vec![
+            UninstallHistoryEntry {
+                display_name: "Ghost".into(),
+                backup_dir: Some(backup.clone()),
+                ..UninstallHistoryEntry::default()
+            },
+            UninstallHistoryEntry {
+                display_name: "NoBackup".into(),
+                ..UninstallHistoryEntry::default()
+            },
+            UninstallHistoryEntry {
+                display_name: "Gone".into(),
+                backup_dir: Some(dir.path().join("missing")),
+                ..UninstallHistoryEntry::default()
+            },
+        ];
+        let cache = history_backup_cache(&entries);
+        assert_eq!(cache.len(), 1);
+        let (directory, files) = &cache[&0];
+        assert_eq!(directory, &backup);
+        assert_eq!(
+            files
+                .iter()
+                .map(|path| path.file_name().unwrap().to_string_lossy().into_owned())
+                .collect::<Vec<_>>(),
+            vec!["a.REG".to_string(), "b.reg".to_string()]
         );
     }
 }

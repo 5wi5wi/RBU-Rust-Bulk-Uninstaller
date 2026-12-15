@@ -33,6 +33,9 @@ pub struct AppListModel {
     pub notes: BTreeMap<String, String>,
     /// Registry-sourced apps whose uninstaller is missing; drives the removal action.
     pub dead_registry: BTreeSet<String>,
+    /// Worker-computed install-folder presence per dead-registry app id, so the
+    /// confirmation modal never stats the filesystem from the UI thread.
+    dead_registry_install_locations: BTreeMap<String, bool>,
     /// Apps the user hid from the Applications list.
     pub hidden: BTreeSet<String>,
     /// Apps the user protected: never selected in bulk and never queued.
@@ -79,6 +82,8 @@ impl AppListModel {
         self.selected.retain(|id| existing.contains(id.as_str()));
         self.dead_registry
             .retain(|id| existing.contains(id.as_str()));
+        self.dead_registry_install_locations
+            .retain(|id, _| existing.contains(id.as_str()));
         self.verifying.retain(|id| existing.contains(id.as_str()));
         self.anchor = self
             .anchor
@@ -87,17 +92,30 @@ impl AppListModel {
         self.recompute();
     }
 
-    pub fn set_dead_registry(&mut self, ids: BTreeSet<String>) {
+    pub fn set_dead_registry(&mut self, entries: BTreeMap<String, bool>) {
         let existing: BTreeSet<&str> = self.apps.iter().map(|app| app.id.as_str()).collect();
-        self.dead_registry = ids
+        self.dead_registry_install_locations = entries
             .into_iter()
-            .filter(|id| existing.contains(id.as_str()))
+            .filter(|(id, _)| existing.contains(id.as_str()))
+            .collect();
+        self.dead_registry = self
+            .dead_registry_install_locations
+            .keys()
+            .cloned()
             .collect();
         self.recompute();
     }
 
     pub fn is_dead_registry(&self, id: &str) -> bool {
         self.dead_registry.contains(id)
+    }
+
+    /// Install-folder presence the worker computed for a dead-registry app.
+    pub fn dead_registry_install_exists(&self, id: &str) -> bool {
+        self.dead_registry_install_locations
+            .get(id)
+            .copied()
+            .unwrap_or(false)
     }
 
     pub fn set_hidden(&mut self, hidden: BTreeSet<String>) {
@@ -863,9 +881,15 @@ mod tests {
         model.filters.invalid_only = true;
         model.recompute();
         assert_eq!(model.visible_count(), 1);
-        model.set_dead_registry(["Beta".to_string()].into_iter().collect());
+        model.set_dead_registry(BTreeMap::from([("Beta".to_string(), true)]));
         assert!(model.is_dead_registry("Beta"));
+        assert!(model.dead_registry_install_exists("Beta"));
+        assert!(!model.dead_registry_install_exists("Alpha"));
         assert_eq!(model.visible_count(), 2);
+        // A rescan that drops the app also drops its cached folder presence.
+        model.set_apps(vec![app("Alpha")]);
+        assert!(!model.is_dead_registry("Beta"));
+        assert!(!model.dead_registry_install_exists("Beta"));
     }
 
     #[test]

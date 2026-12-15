@@ -15,7 +15,7 @@ pub struct DeadRegistryTarget {
 }
 
 impl DeadRegistryTarget {
-    pub fn from_app(app: &AppEntry) -> Option<Self> {
+    pub fn from_app(app: &AppEntry, install_location_exists: bool) -> Option<Self> {
         let key = app.registry_key.as_ref()?;
         let hive = match key.hive {
             RegistryHive::Hklm => "HKLM",
@@ -30,10 +30,7 @@ impl DeadRegistryTarget {
             display_name: app.display_name.clone(),
             key_path: format!("{hive}{view}\\{}", key.path),
             size_bytes: app.estimated_size_bytes,
-            install_location_exists: app
-                .install_location
-                .as_ref()
-                .is_some_and(|path| path.is_dir()),
+            install_location_exists,
             requires_elevation: key.hive == RegistryHive::Hklm,
         })
     }
@@ -186,9 +183,12 @@ mod tests {
             r"Software\Microsoft\Windows\CurrentVersion\Uninstall\Ghost",
         ));
         app.install_location = Some(PathBuf::from(r"C:\definitely-not-here-rbu"));
-        let target = DeadRegistryTarget::from_app(&app).unwrap();
+        let target = DeadRegistryTarget::from_app(&app, false).unwrap();
         assert!(target.requires_elevation);
         assert!(target.key_path.contains("HKLM (32-bit)"));
         assert!(!target.install_location_exists);
+        // The precomputed answer is stored verbatim; no filesystem probe here.
+        let target = DeadRegistryTarget::from_app(&app, true).unwrap();
+        assert!(target.install_location_exists);
     }
 }

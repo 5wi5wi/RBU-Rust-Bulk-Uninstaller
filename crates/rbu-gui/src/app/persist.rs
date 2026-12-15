@@ -73,8 +73,13 @@ impl RbuApp {
             return;
         }
         if let Some(history) = self.history.as_mut() {
-            if let Err(error) = history.record(entries) {
-                self.set_error(format!("Could not save uninstall history: {error}"));
+            match history.record(entries) {
+                Ok(()) => {
+                    let _ = self.command_tx.send(GuiCommand::LoadHistory);
+                }
+                Err(error) => {
+                    self.set_error(format!("Could not save uninstall history: {error}"));
+                }
             }
         }
     }
@@ -115,8 +120,13 @@ impl RbuApp {
             return;
         }
         if let Some(history) = self.history.as_mut() {
-            if let Err(error) = history.record(entries) {
-                self.set_error(format!("Could not save uninstall history: {error}"));
+            match history.record(entries) {
+                Ok(()) => {
+                    let _ = self.command_tx.send(GuiCommand::LoadHistory);
+                }
+                Err(error) => {
+                    self.set_error(format!("Could not save uninstall history: {error}"));
+                }
             }
         }
     }

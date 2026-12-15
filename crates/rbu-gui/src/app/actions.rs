@@ -208,7 +208,9 @@ impl RbuApp {
             .iter()
             .filter(|id| self.model.is_dead_registry(id))
             .filter_map(|id| self.model.app(id))
-            .filter_map(DeadRegistryTarget::from_app)
+            .filter_map(|app| {
+                DeadRegistryTarget::from_app(app, self.model.dead_registry_install_exists(&app.id))
+            })
             .collect();
         self.dead_registry.begin(targets);
     }

@@ -334,6 +334,20 @@ pub fn plan_bulk<'a>(
     plan
 }
 
+/// Drops delete-confirmation targets that a refresh removed from the listing.
+///
+/// Matching is case-insensitive, mirroring `StartupManager::find` in rbu-core,
+/// and survivor order is preserved. Returns `true` when anything was removed.
+pub fn retain_present_delete_targets(targets: &mut Vec<String>, entries: &[StartupEntry]) -> bool {
+    let before = targets.len();
+    targets.retain(|id| {
+        entries
+            .iter()
+            .any(|entry| entry.id.eq_ignore_ascii_case(id))
+    });
+    targets.len() != before
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct StartupViewKey {
     revision: u64,
@@ -384,8 +398,8 @@ impl StartupView {
 #[cfg(test)]
 mod tests {
     use super::{
-        plan_bulk, sort_indices, source_label, view_indices, BulkAction, StartupFilters,
-        StartupSelection, StartupSort, StartupSortColumn, StartupView,
+        plan_bulk, retain_present_delete_targets, sort_indices, source_label, view_indices,
+        BulkAction, StartupFilters, StartupSelection, StartupSort, StartupSortColumn, StartupView,
     };
     use crate::state::sort::SortDirection;
     use crate::state::table_nav::RangeSelection;
@@ -879,5 +893,39 @@ mod tests {
             plan.summary(BulkAction::Disable, false),
             "Disabled 0 · skipped 1 machine-wide entry, restart as administrator to change them"
         );
+    }
+
+    #[test]
+    fn retain_present_delete_targets_keeps_survivors_in_order_case_insensitively() {
+        let entries = sample();
+        let mut targets = vec![
+            entries[2].id.clone(),
+            "run:gone".to_owned(),
+            entries[0].id.to_uppercase(),
+            entries[1].id.clone(),
+        ];
+        assert!(retain_present_delete_targets(&mut targets, &entries));
+        assert_eq!(
+            targets,
+            vec![
+                entries[2].id.clone(),
+                entries[0].id.to_uppercase(),
+                entries[1].id.clone(),
+            ],
+            "partial survival keeps the survivors in target order, case-insensitively"
+        );
+        // Nothing left to prune on a second pass.
+        assert!(!retain_present_delete_targets(&mut targets, &entries));
+    }
+
+    #[test]
+    fn retain_present_delete_targets_clears_all_for_an_empty_listing() {
+        let entries = sample();
+        let mut targets = vec![entries[0].id.clone(), entries[1].id.clone()];
+        assert!(retain_present_delete_targets(&mut targets, &[]));
+        assert!(targets.is_empty());
+
+        // An empty target list is already reconciled.
+        assert!(!retain_present_delete_targets(&mut targets, &entries));
     }
 }

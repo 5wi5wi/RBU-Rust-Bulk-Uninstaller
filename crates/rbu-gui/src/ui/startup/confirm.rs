@@ -29,21 +29,34 @@ pub fn show_delete_confirm(
     state: &mut StartupUiState,
     commands: &Sender<GuiCommand>,
 ) {
+    // Defensively reconcile even if targets were mutated elsewhere: a stale
+    // id must never reach the heading, summary or a delete command.
+    {
+        let entries: &[StartupEntry] = state
+            .listing
+            .as_ref()
+            .map_or(&[], |listing| listing.entries.as_slice());
+        retain_present_delete_targets(&mut state.delete_targets, entries);
+    }
     if state.delete_targets.is_empty() {
         return;
     }
     let targets = state.delete_targets.clone();
     let multiple = targets.len() > 1;
     let tokens = theme::tokens_for(ctx.style_of(ctx.theme()).visuals.dark_mode);
-    // Names for the entries that are still listed; a refresh can drop the rest
-    // while the dialog is open.
+    // Reconciled targets are all still listed, so names aligns with targets.
     let names: Vec<String> = targets
         .iter()
         .filter_map(|id| {
             state
                 .listing
                 .as_ref()
-                .and_then(|listing| listing.entries.iter().find(|entry| &entry.id == id))
+                .and_then(|listing| {
+                    listing
+                        .entries
+                        .iter()
+                        .find(|entry| entry.id.eq_ignore_ascii_case(id))
+                })
                 .map(|entry| entry.name.clone())
         })
         .collect();
@@ -75,13 +88,6 @@ pub fn show_delete_confirm(
             );
             ui.add_space(6.0);
             match names.len() {
-                0 => {
-                    ui.label(
-                        RichText::new("These entries are no longer in the list.")
-                            .size(12.0)
-                            .color(tokens.text_muted),
-                    );
-                }
                 1 => {
                     ui.label(theme::semibold(&names[0], 13.0));
                     ui.add_space(2.0);
@@ -103,14 +109,6 @@ pub fn show_delete_confirm(
                         );
                     }
                 }
-            }
-            if names.len() < targets.len() {
-                ui.add_space(4.0);
-                ui.label(
-                    RichText::new("Some of them are no longer in the list.")
-                        .size(11.0)
-                        .color(tokens.text_faint),
-                );
             }
             ui.add_space(12.0);
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {

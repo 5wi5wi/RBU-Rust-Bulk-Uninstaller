@@ -251,7 +251,10 @@ pub fn menu(
 
     match action {
         // Reading the history log stays available while the wizard is open.
-        Some(MenuAction::History) => history.begin(),
+        Some(MenuAction::History) => {
+            history.begin();
+            commands.send(GuiCommand::LoadHistory).ok();
+        }
         _ if wizard_open => {}
         Some(MenuAction::Cleanup) => {
             tools.program_files.begin();

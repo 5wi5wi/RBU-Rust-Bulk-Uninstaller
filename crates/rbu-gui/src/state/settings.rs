@@ -235,12 +235,16 @@ pub fn save_state(path: &Path, state: &PersistedState) -> Result<(), String> {
     let json = serde_json::to_vec_pretty(state).map_err(|error| error.to_string())?;
     let temporary = path.with_extension("json.tmp");
     fs::write(&temporary, json).map_err(|error| error.to_string())?;
-    // shortcut: remove-then-rename is not fully atomic on Windows, upgrade to
-    // ReplaceFileW if settings corruption becomes a real risk.
-    if path.exists() {
-        fs::remove_file(path).map_err(|error| error.to_string())?;
+    if let Err(error) = fs::rename(&temporary, path) {
+        // A reader that still holds the file open can block the replace; fall
+        // back to remove-then-rename so the state is at least persisted.
+        let _ = fs::remove_file(path);
+        if let Err(fallback) = fs::rename(&temporary, path) {
+            let _ = fs::remove_file(&temporary);
+            return Err(format!("{error} ({fallback})"));
+        }
     }
-    fs::rename(&temporary, path).map_err(|error| error.to_string())
+    Ok(())
 }
 
 #[cfg(test)]
@@ -290,6 +294,23 @@ mod tests {
         assert_eq!(loaded.state, state);
         assert_eq!(loaded.state.hidden_app_ids.len(), 2);
         assert!(loaded.state.window.is_some_and(|window| window.maximized));
+    }
+
+    #[test]
+    fn overwrites_existing_settings_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("gui-state.json");
+        save_state(&path, &PersistedState::default()).unwrap();
+        let second = PersistedState {
+            theme: ThemeSetting::Dark,
+            show_treemap: false,
+            ..PersistedState::default()
+        };
+        save_state(&path, &second).unwrap();
+        let loaded = load_state(&path);
+        assert!(loaded.warning.is_none());
+        assert_eq!(loaded.state, second);
+        assert!(!path.with_extension("json.tmp").exists());
     }
 
     #[test]

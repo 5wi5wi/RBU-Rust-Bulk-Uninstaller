@@ -35,14 +35,8 @@ impl RbuApp {
                     self.model.set_hidden(state.hidden_app_ids);
                     self.model.set_protected(state.protected_ids);
                     self.model.set_quiet_overrides(state.quiet_overrides);
-                    let history = UninstallHistory::load(state_path.with_file_name(HISTORY_FILE));
-                    if let Some(warning) = history.warning() {
-                        self.warnings.push(warning.to_owned());
-                    }
-                    self.history = Some(history);
-                    // A reloaded file starts at generation zero again, so the
-                    // filter memo must not trust its old fingerprint.
-                    self.history_ui.invalidate_view();
+                    // History arrives separately via HistoryLoaded, loaded by
+                    // the worker so this thread does no filesystem I/O.
                     self.persist = Some(PersistService::spawn(state_path));
                     self.warnings.extend(warnings);
                     self.elevated = elevated;
@@ -93,8 +87,24 @@ impl RbuApp {
                         at: Instant::now(),
                     });
                 }
-                GuiEvent::DeadRegistryReady(ids) => {
-                    self.model.set_dead_registry(ids);
+                GuiEvent::DeadRegistryReady(entries) => {
+                    self.model.set_dead_registry(entries);
+                }
+                GuiEvent::HistoryLoaded { history, backups } => {
+                    // The first snapshot is the initial load: only it auctions
+                    // its warning to the banner, later reloads stay silent.
+                    let initial = self.history.is_none();
+                    let warning = history.warning().map(str::to_owned);
+                    self.history = Some(history);
+                    if initial {
+                        if let Some(warning) = warning {
+                            self.warnings.push(warning);
+                        }
+                    }
+                    // A reloaded file starts at generation zero again, so the
+                    // filter memo must not trust its old fingerprint.
+                    self.history_ui.invalidate_view();
+                    self.history_ui.install_backups(backups);
                 }
                 GuiEvent::UninstallerPaths(paths) => {
                     self.model.set_uninstaller_paths(paths);

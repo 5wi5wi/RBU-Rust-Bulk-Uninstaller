@@ -8,9 +8,7 @@ use std::sync::mpsc::Sender;
 use egui::{Align, CornerRadius, Id, Layout, Margin, Rect, RichText, Stroke, Vec2};
 use egui_extras::{Column, TableBuilder};
 
-use crate::state::history::{
-    backup_reg_files, HistoryView, RemovalOutcome, UninstallHistory, UninstallHistoryEntry,
-};
+use crate::state::history::{HistoryView, RemovalOutcome, UninstallHistory, UninstallHistoryEntry};
 use crate::state::view_model::format_size;
 use crate::theme;
 use crate::ui::toolbar::filter_field;
@@ -53,7 +51,9 @@ pub struct HistoryUiState {
     notice: Option<String>,
     /// Backup folder and its `.reg` files, for each entry that has them.
     backups: BTreeMap<usize, (PathBuf, Vec<PathBuf>)>,
-    backup_generation: Option<u64>,
+    /// A worker snapshot has been installed since the last open/clear, so the
+    /// modal may preselect from it. Painting never probes folders itself.
+    backups_ready: bool,
     /// Memoized filtered rows and pre-formatted UTC timestamps.
     view: HistoryView,
 }
@@ -70,10 +70,10 @@ impl HistoryUiState {
         self.error = None;
         self.notice = None;
         self.selected = None;
-        // A reopened modal must re-probe the folders: the user may have deleted
-        // them since the last look.
+        // The worker re-enumerates the folders on open: the user may have
+        // deleted them since the last look, so the stale cache cannot select.
         self.backups.clear();
-        self.backup_generation = None;
+        self.backups_ready = false;
     }
 
     pub fn close(&mut self) {
@@ -88,27 +88,27 @@ impl HistoryUiState {
     /// unless the query or the history actually changed.
     fn sync(&mut self, history: &UninstallHistory) {
         self.view.sync(history, &self.query);
-        self.sync_backups(history);
         self.prune_selection();
     }
 
-    /// Probes each entry's backup folder once per history generation.
-    fn sync_backups(&mut self, history: &UninstallHistory) {
-        let generation = history.generation();
-        if self.backup_generation == Some(generation) {
-            return;
-        }
-        self.backup_generation = Some(generation);
+    /// Installs the backup enumeration the worker computed off the UI thread.
+    ///
+    /// Pruning runs here too: a folder the worker no longer finds drops the
+    /// selection (and any armed restore) in the same drain that installs it.
+    pub fn install_backups(&mut self, backups: BTreeMap<usize, (PathBuf, Vec<PathBuf>)>) {
+        self.backups = backups;
+        self.backups_ready = true;
+        self.prune_selection();
+    }
+
+    /// Drops the cache and selection immediately, before the worker's fresh
+    /// snapshot (or lack of one) arrives.
+    pub fn clear_backups(&mut self) {
         self.backups.clear();
-        for (index, entry) in history.entries().iter().enumerate() {
-            let Some(directory) = entry.backup_dir.as_deref() else {
-                continue;
-            };
-            let files = backup_reg_files(directory);
-            if !files.is_empty() {
-                self.backups.insert(index, (directory.to_path_buf(), files));
-            }
-        }
+        self.backups_ready = false;
+        self.preselected = false;
+        self.selected = None;
+        self.restore_armed = false;
     }
 
     /// Keeps the selection honest: a row that stopped having backups loses it.
@@ -148,7 +148,6 @@ impl HistoryUiState {
     /// because a fresh file starts at generation zero again.
     pub fn invalidate_view(&mut self) {
         self.view = HistoryView::default();
-        self.backup_generation = None;
     }
 
     /// Folds a restore result back into the modal.
@@ -213,7 +212,9 @@ pub fn show(
             // Land once on the newest run that still has a backup, so the
             // actions below start with a target; after that the selection is
             // the user's, including a deliberate "no backup" row.
-            if !state.preselected {
+            // Wait for the worker's fresh cache: preselecting from an empty
+            // pre-load cache would miss the newest backup entirely.
+            if !state.preselected && state.backups_ready {
                 state.preselected = true;
                 state.selected = state.newest_backup();
             }
@@ -242,7 +243,7 @@ pub fn show(
             ui.add_space(10.0);
             hairline(ui, tokens.divider);
             ui.add_space(8.0);
-            footer(ui, state, history, tokens);
+            footer(ui, state, history, tokens, commands);
         });
 
     if modal.should_close() {
@@ -696,6 +697,7 @@ fn footer(
     state: &mut HistoryUiState,
     history: &mut UninstallHistory,
     tokens: &theme::Tokens,
+    commands: &Sender<GuiCommand>,
 ) {
     ui.horizontal(|ui| {
         if state.clear_armed {
@@ -705,6 +707,8 @@ fn footer(
                         state.clear_armed = false;
                         state.error = None;
                         state.query.clear();
+                        state.clear_backups();
+                        let _ = commands.send(GuiCommand::LoadHistory);
                     }
                     Err(error) => {
                         state.clear_armed = false;
@@ -833,6 +837,22 @@ mod tests {
             ])
             .unwrap();
         (history, backup)
+    }
+
+    /// Simulates the worker snapshot: enumerates folders here (test-only) and
+    /// hands the result to the modal exactly as `HistoryLoaded` would.
+    fn install_cache(state: &mut HistoryUiState, history: &UninstallHistory) {
+        let backups = history
+            .entries()
+            .iter()
+            .enumerate()
+            .filter_map(|(index, entry)| {
+                let directory = entry.backup_dir.as_deref()?;
+                let files = crate::state::history::backup_reg_files(directory);
+                (!files.is_empty()).then(|| (index, (directory.to_path_buf(), files)))
+            })
+            .collect();
+        state.install_backups(backups);
     }
 
     /// Painted audit of the populated modal in both themes: 680px radius-10 card,
@@ -1022,6 +1042,7 @@ mod tests {
                 open: true,
                 ..HistoryUiState::default()
             };
+            install_cache(&mut state, &history);
             let shapes = paint_modal(theme_setting, &mut history, &mut state);
             let painted = texts(&shapes);
             let has = |label: &str| painted.iter().any(|(text, _)| text == label);
@@ -1089,6 +1110,8 @@ mod tests {
             open: true,
             ..HistoryUiState::default()
         };
+        // The worker snapshot after the deletion carries no cache entry.
+        install_cache(&mut state, &history);
         let shapes = paint_modal(ThemeSetting::Light, &mut history, &mut state);
         let painted = texts(&shapes);
         assert!(!painted.iter().any(|(text, _)| text == "Restore .reg"));
@@ -1103,6 +1126,7 @@ mod tests {
             restore_armed: true,
             ..HistoryUiState::default()
         };
+        install_cache(&mut state, &history);
         let shapes = paint_modal(ThemeSetting::Dark, &mut history, &mut state);
         let painted = texts(&shapes);
         assert!(painted.iter().any(|(text, _)| text == "Confirm restore"));
@@ -1134,5 +1158,50 @@ mod tests {
         let painted = texts(&shapes);
         assert!(!painted.iter().any(|(text, _)| text == "Restore .reg"));
         assert!(!painted.iter().any(|(text, _)| text == "Registry backup"));
+    }
+
+    /// Painting renders only from the installed cache: deleting the folder
+    /// underneath changes nothing until the worker installs a fresh snapshot,
+    /// and a fresh empty snapshot prunes the vanished selection.
+    #[test]
+    fn cached_backups_render_without_probing_and_fresh_cache_prunes() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut history, backup) = with_backup(dir.path());
+        let mut state = HistoryUiState {
+            open: true,
+            ..HistoryUiState::default()
+        };
+        install_cache(&mut state, &history);
+        std::fs::remove_dir_all(&backup).unwrap();
+
+        let shapes = paint_modal(ThemeSetting::Light, &mut history, &mut state);
+        let painted = texts(&shapes);
+        assert!(painted.iter().any(|(text, _)| text == "2 .reg files"));
+        assert_eq!(
+            state.selected_backup().map(|(_, files)| files.len()),
+            Some(2)
+        );
+
+        // The worker's fresh snapshot (folder gone) prunes the selection.
+        state.restore_armed = true;
+        state.install_backups(BTreeMap::new());
+        assert_eq!(state.selected, None);
+        assert!(!state.restore_armed);
+        assert!(state.selected_backup().is_none());
+    }
+
+    /// Before any worker snapshot lands, painting selects nothing rather than
+    /// locking in an empty preselection.
+    #[test]
+    fn preselection_waits_for_the_worker_cache() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut history, _backup) = with_backup(dir.path());
+        let mut state = HistoryUiState {
+            open: true,
+            ..HistoryUiState::default()
+        };
+        let _ = paint_modal(ThemeSetting::Light, &mut history, &mut state);
+        assert_eq!(state.selected, None);
+        assert!(!state.preselected);
     }
 }

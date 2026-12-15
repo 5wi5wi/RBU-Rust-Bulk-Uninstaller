@@ -9,8 +9,8 @@ use egui_extras::{Column, TableBuilder};
 use rbu_core::{StartupEntry, StartupListing, StartupScope, StartupSource};
 
 use crate::state::startup::{
-    plan_bulk, scope_label, source_label, BulkAction, BulkPlan, StartupFilters, StartupSelection,
-    StartupSort, StartupSortColumn, StartupView,
+    plan_bulk, retain_present_delete_targets, scope_label, source_label, BulkAction, BulkPlan,
+    StartupFilters, StartupSelection, StartupSort, StartupSortColumn, StartupView,
 };
 use crate::state::view_model::AppListModel;
 use crate::theme;
@@ -139,6 +139,10 @@ pub struct StartupUiState {
 impl StartupUiState {
     /// Installs a freshly loaded listing and invalidates the cached row order.
     pub fn set_listing(&mut self, listing: StartupListing) {
+        // A refresh can drop entries a pending delete confirmation covers:
+        // prune stale ids so counts, labels and commands only ever name
+        // entries still in the listing (empty prunes to a dismissed dialog).
+        retain_present_delete_targets(&mut self.delete_targets, &listing.entries);
         self.listing = Some(listing);
         self.revision += 1;
         self.loading = false;
@@ -451,7 +455,8 @@ struct TableView<'a> {
 #[cfg(test)]
 mod tests {
     use super::{
-        handle_keys, show, StartupAction, StartupContext, StartupUiState, MIN_TABLE_WIDTH,
+        handle_keys, show, show_delete_confirm, StartupAction, StartupContext, StartupUiState,
+        MIN_TABLE_WIDTH,
     };
     use crate::state::settings::ThemeSetting;
     use crate::state::startup::{StartupFilters, StartupSort, StartupSortColumn};
@@ -1246,5 +1251,52 @@ mod tests {
             !state.delete_targets.contains(&first),
             "the machine-wide row stays out of the confirmation"
         );
+    }
+
+    #[test]
+    fn refresh_prunes_stale_delete_confirmation_targets() {
+        let mut state = state();
+        let ids = select_first(&mut state, 2);
+        state.delete_targets = ids.clone();
+
+        // The first target vanishes mid-confirmation: only the second remains.
+        let mut refreshed = listing();
+        refreshed.entries.remove(0);
+        state.set_listing(refreshed);
+        assert_eq!(
+            state.delete_targets,
+            vec![ids[1].clone()],
+            "the vanished target is gone and the survivor stays"
+        );
+
+        // An empty refresh removes every target, dismissing the dialog.
+        state.set_listing(StartupListing::default());
+        assert!(state.delete_targets.is_empty());
+    }
+
+    #[test]
+    fn confirm_prunes_stale_targets_defensively_without_sending() {
+        let mut state = state();
+        let ids = select_first(&mut state, 2);
+        // Bypass `set_listing` pruning, as a mutation elsewhere would.
+        state.delete_targets = vec![ids[0].clone(), "run:gone".to_owned(), ids[1].clone()];
+        let ctx = egui::Context::default();
+        theme::install_fonts(&ctx);
+        let (commands, sent) = mpsc::channel();
+        let _ = ctx.run_ui(egui::RawInput::default(), |_ui| {
+            show_delete_confirm(&ctx, &mut state, &commands);
+        });
+        assert_eq!(state.delete_targets, vec![ids[0].clone(), ids[1].clone()]);
+        assert!(
+            sent.try_iter().collect::<Vec<_>>().is_empty(),
+            "pruning alone sends no delete command"
+        );
+
+        // All stale: the confirm early-returns with no targets left.
+        state.delete_targets = vec!["run:gone".to_owned()];
+        let _ = ctx.run_ui(egui::RawInput::default(), |_ui| {
+            show_delete_confirm(&ctx, &mut state, &commands);
+        });
+        assert!(state.delete_targets.is_empty());
     }
 }
