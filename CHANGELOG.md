@@ -1,8 +1,14 @@
-## [0.5.1] - 2026-12-13
+## [0.5.2] - 2026-12-15
 
 ### 🚀 Features
 
 - *(gui)* Unify Startup Manager layout, icons, inspector, and shortcuts with Applications
+
+### 🐛 Bug Fixes
+
+- *(gui)* Make Startup Command column flex on resize and remove unused category_pill
+- *(gui)* Decode UTF-16 task XML, harden updater, preserve wizard state, and block export modal shortcuts
+- *(gui)* Move history/dead-registry I/O off UI thread, make settings save atomic, and reconcile startup confirm
 ## [0.5.0] - 2026-12-13
 
 ### 🚀 Features
@@ -22,10 +28,6 @@
 ### 🚜 Refactor
 
 - *(gui)* Polish theme contrast, focus rings, UX, and split monoliths
-
-### 💼 Other
-
-- V0.5.0 — audit fixes, security hardening, perf, CLI parity & new features
 ## [0.3.0] - 2026-12-09
 
 ### 🚀 Features
