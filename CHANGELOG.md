@@ -1,25 +1,32 @@
 ## [0.5.2] - 2026-12-15
 
+### 🐛 Bug Fixes
+
+- *(gui)* Make Startup Command column flex on resize and remove unused category_pill
+- *(core,win32,cli)* Resolve UTF-8 path panic, HRESULT reboot fallback, regedit, startup scope, and CLI JSON errors
+- *(gui)* Decode UTF-16 task XML, harden updater, preserve wizard state, and block export modal shortcuts
+- *(gui)* Move history/dead-registry I/O off UI thread, make settings save atomic, and reconcile startup confirm
+## [0.5.1] - 2026-12-13
+
 ### 🚀 Features
 
 - *(gui)* Unify Startup Manager layout, icons, inspector, and shortcuts with Applications
 
-### 🐛 Bug Fixes
+### ⚙️ Miscellaneous Tasks
 
-- *(gui)* Make Startup Command column flex on resize and remove unused category_pill
-- *(gui)* Decode UTF-16 task XML, harden updater, preserve wizard state, and block export modal shortcuts
-- *(gui)* Move history/dead-registry I/O off UI thread, make settings save atomic, and reconcile startup confirm
+- Untrack local config and documentation files
+- Restore deny.toml
 ## [0.5.0] - 2026-12-13
 
 ### 🚀 Features
 
-- *(core,gui)* Add dead-registry removal, hidden apps tab, copy submenu, and saved window placement
-- *(gui)* Redesign startup manager with column sorting, filters, and Fluent styling
-- *(core,win32,gui)* Add SHA-256 verified in-app updater for installer and portable builds
-- *(gui)* Redesign Fluent surface hierarchy, titlebar, table layout, and badges
-- *(gui,win32,core)* Add table keyboard nav, triage actions, UAC updater handoff, and modal audit
-- *(core,gui)* Add persistent uninstall history modal with reclaimed-space summary
 - *(gui)* Persist all wizard options and harden settings flush (closes #2)
+## [0.4.0] - 2026-12-11
+
+### 🐛 Bug Fixes
+
+- *(core,win32,cli)* Harden Win32 soundness, path safety, and CLI
+- *(core,win32)* Sanitize dead-registry backup paths and request KEY_SET_VALUE on delete_tree
 
 ### ⚡ Performance
 
@@ -28,23 +35,122 @@
 ### 🚜 Refactor
 
 - *(gui)* Polish theme contrast, focus rings, UX, and split monoliths
+
+### ⚙️ Miscellaneous Tasks
+
+- *(release)* Bump version to 0.4.0
+## [0.3.3] - 2026-12-11
+
+### 🚀 Features
+
+- *(gui,win32,core)* Add table keyboard nav, triage actions, UAC updater handoff, and modal audit
+- *(core,gui)* Add persistent uninstall history modal with reclaimed-space summary
+
+### 📚 Documentation
+
+- *(assets)* Replace legacy screenshot with Dark and Light v0.3.2 captures
+
+### ⚙️ Miscellaneous Tasks
+
+- *(release)* Bump version to 0.3.3
+## [0.3.2] - 2026-12-11
+
+### 🚀 Features
+
+- *(gui)* Redesign Fluent surface hierarchy, titlebar, table layout, and badges
+
+### ⚙️ Miscellaneous Tasks
+
+- *(release)* Bump version to 0.3.2
+## [0.3.1] - 2026-12-10
+
+### 🚀 Features
+
+- *(core,gui)* Add dead-registry removal, hidden apps tab, copy submenu, and saved window placement
+- *(gui)* Redesign startup manager with column sorting, filters, and Fluent styling
+- *(core,win32,gui)* Add SHA-256 verified in-app updater for installer and portable builds
+
+### 📚 Documentation
+
+- *(readme)* Embed comparison video and update screenshot and icon
+
+### ⚙️ Miscellaneous Tasks
+
+- *(release)* Bump version to 0.3.1
 ## [0.3.0] - 2026-12-09
 
 ### 🚀 Features
 
-- *(gui)* Preserve state across admin restart and add startup update checker
 - *(core,gui,win32)* Add disk footprint treemap, tools menu, new icon, and UI fixes
 
 ### 🐛 Bug Fixes
 
-- *(ci)* Resolve clippy 1.100 lint, workspace metadata, checkout v5, and untrack local agent files
-- *(core,gui)* Handle unelevated quiet MSI failures and auto-rescan after uninstall
 - *(gui)* Use sort_unstable_by_key in treemap to satisfy clippy
+
+### ⚙️ Miscellaneous Tasks
+
+- *(release)* Bump version to 0.3.0
+## [0.2.3] - 2026-12-09
+
+### ⚡ Performance
+
+- *(core,win32)* Parallelize registry/msi/orphan scans and cache signatures
+
+### ⚙️ Miscellaneous Tasks
+
+- *(release)* Bump version to 0.2.3
+## [0.2.2] - 2026-12-08
+
+### 🚀 Features
+
+- *(gui)* Preserve state across admin restart and add startup update checker
+
+### ⚙️ Miscellaneous Tasks
+
+- *(release)* Bump version to 0.2.2
+## [0.2.1] - 2026-12-08
+
+### 🐛 Bug Fixes
+
+- *(installer)* Enforce Inno Setup 6.3+ via ISPP VER guard in rbu.iss
+- *(core,gui)* Handle unelevated quiet MSI failures and auto-rescan after uninstall
+
+### 📚 Documentation
+
+- *(readme)* Rewrite README with BCU Rust rewrite overview, logo, and screenshot
+
+### ⚙️ Miscellaneous Tasks
+
+- *(release)* Bump version to 0.2.1
+## [0.2.0] - 2026-12-07
+
+### 🐛 Bug Fixes
+
+- *(installer)* Detect Inno Setup version via --version and bump to 0.2.0
+- *(installer)* Enforce Inno Setup 6.3+ via ISPP VER guard in rbu.iss
 
 ### ⚡ Performance
 
 - *(core,win32)* Add tracing/benches, parallelize heuristics & AppX, index safety paths
-- *(core,win32)* Parallelize registry/msi/orphan scans and cache signatures
+## [0.1.0] - 2026-12-07
+
+### 🚀 Features
+
+- Complete phase 1 discovery engine
+- Complete phase 2 heuristics and uninstall queue
+- Complete phase 3 leftover scanner and safety engine
+- Complete phase 5 native egui desktop gui
+- Complete phase 6 release hardening, resources, elevation, packaging, and CI
+- *(installer)* Add x64 and ARM64 Inno Setup installers to release workflow
+
+### 🐛 Bug Fixes
+
+- Resolve live smoke-test issues across appx, msi, orphans, heuristics, and startup
+- *(ci)* Resolve clippy 1.100 lint, workspace metadata, checkout v5, and untrack local agent files
+- *(ci)* Replace remaining chunks_exact calls with as_chunks for rust 1.100 clippy
+- *(tests)* Make junk integration tests independent of runner temp paths
+- *(ci)* Pass --repo to gh release create
+- *(installer)* Prefer real ISCC.exe over Chocolatey shim in version check
 
 ### 🚜 Refactor
 
@@ -52,5 +158,13 @@
 
 ### 🎨 Styling
 
+- *(gui)* Add DESIGN.md token system, Windows fonts, and egui UI polish
+- *(gui)* Integrating the top bar and a UI improvments
 - *(gui)* Modernize rbu-gui with Fluent/Linear tokens, dividers, and ghost controls
 - *(gui)* Modernize rbu-gui with Fluent/Linear tokens, dividers, and ghost controls
+
+### ⚙️ Miscellaneous Tasks
+
+- Initial bcu-rs setup, skills, and commands
+- Exclude generated graph and tooling from github language stats
+- Ignore graphify-out and opencode.json
