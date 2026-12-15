@@ -117,6 +117,14 @@ fn strip_prefix_ignore_case(path: &Path, prefix: &Path) -> Option<PathBuf> {
     }
     // Slice the original string so the caller keeps the real casing.
     let remainder = &text[lowered_prefix.len().min(text.len())..];
+    // A string prefix is not a path prefix: `...\TasksOther\...` must not
+    // match the `...\Tasks` root. Require a separator boundary on one side.
+    let prefix_ends_with_separator =
+        lowered_prefix.ends_with('\\') || lowered_prefix.ends_with('/');
+    let remainder_starts_with_separator = remainder.starts_with('\\') || remainder.starts_with('/');
+    if !prefix_ends_with_separator && !remainder_starts_with_separator {
+        return None;
+    }
     let remainder = remainder.trim_start_matches(['\\', '/']);
     if remainder.is_empty() {
         return None;
@@ -158,11 +166,33 @@ mod tests {
             scheduled_task_location(root, Path::new(r"c:\windows\system32\tasks\Plain")),
             Some(r"\Plain".to_owned())
         );
+        // A root carrying its own trailing separator, and forward slashes,
+        // are still inside the root.
+        assert_eq!(
+            scheduled_task_location(
+                Path::new(r"C:\Windows\System32\Tasks\"),
+                Path::new(r"C:\Windows\System32\Tasks\Vendor\Updater")
+            ),
+            Some(r"\Vendor\Updater".to_owned())
+        );
+        assert_eq!(
+            scheduled_task_location(root, Path::new("C:/Windows/System32/Tasks/Vendor/Updater")),
+            Some(r"\Vendor\Updater".to_owned())
+        );
     }
 
     #[test]
     fn location_refuses_files_outside_the_tasks_root() {
         let root = Path::new(r"C:\Windows\System32\Tasks");
+        // A sibling whose name merely starts with the root name is outside it.
+        assert_eq!(
+            scheduled_task_location(root, Path::new(r"C:\Windows\System32\TasksOther\Updater")),
+            None
+        );
+        assert_eq!(
+            scheduled_task_location(root, Path::new(r"c:\windows\system32\tasks2\Updater")),
+            None
+        );
         assert_eq!(
             scheduled_task_location(root, Path::new(r"C:\Windows\System32\drivers\etc\hosts")),
             None

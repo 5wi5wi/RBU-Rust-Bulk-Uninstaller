@@ -55,15 +55,27 @@ fn recycle(path: &Path) -> Result<RemoveOutcome, Win32Error> {
     }
     // SAFETY: `operation` is still live; the out pointer is valid.
     let aborted: BOOL = unsafe { operation.GetAnyOperationsAborted()? };
-    if aborted.as_bool() {
-        return Err(Win32Error::Message(
-            "IFileOperation aborted without recycling the path".into(),
-        ));
+    finish_recycle(aborted.as_bool(), path.exists())
+}
+
+/// Decide the outcome once `IFileOperation` has run.
+///
+/// Both failure branches carry `ERROR_ACCESS_DENIED` (5) rather than a
+/// message-only error: an aborted or silently ineffective recycle almost
+/// always means a live process still holds the path, and callers gate the
+/// reboot-delete fallback on `RemoveError::is_sharing_violation`.
+fn finish_recycle(aborted: bool, still_exists: bool) -> Result<RemoveOutcome, Win32Error> {
+    if aborted {
+        return Err(Win32Error::Windows {
+            code: ERROR_ACCESS_DENIED.0 as i32,
+            message: "IFileOperation aborted without recycling the path".into(),
+        });
     }
-    if path.exists() {
-        return Err(Win32Error::Message(
-            "IFileOperation did not remove the path".into(),
-        ));
+    if still_exists {
+        return Err(Win32Error::Windows {
+            code: ERROR_ACCESS_DENIED.0 as i32,
+            message: "IFileOperation did not remove the path".into(),
+        });
     }
     Ok(RemoveOutcome::Recycled)
 }
@@ -197,5 +209,55 @@ mod tests {
             RemoveOutcome::PermanentlyDeleted
         );
         assert!(!tree.exists());
+    }
+
+    #[test]
+    fn finish_recycle_aborted_is_a_sharing_violation() {
+        let error = finish_recycle(true, false).expect_err("aborted recycle must fail");
+        assert_eq!(error.code(), ERROR_ACCESS_DENIED.0 as i32);
+
+        let remove = to_remove_error(error);
+        assert!(remove.is_sharing_violation(), "{remove}");
+        assert!(
+            remove.message.contains("aborted without recycling"),
+            "{}",
+            remove.message
+        );
+    }
+
+    #[test]
+    fn finish_recycle_still_exists_is_a_sharing_violation() {
+        let error = finish_recycle(false, true).expect_err("unremoved path must fail");
+        assert_eq!(error.code(), ERROR_ACCESS_DENIED.0 as i32);
+
+        let remove = to_remove_error(error);
+        assert!(remove.is_sharing_violation(), "{remove}");
+        assert!(
+            remove.message.contains("did not remove the path"),
+            "{}",
+            remove.message
+        );
+    }
+
+    #[test]
+    fn finish_recycle_success_returns_recycled() {
+        assert_eq!(
+            finish_recycle(false, false).expect("successful recycle"),
+            RemoveOutcome::Recycled
+        );
+    }
+
+    #[test]
+    fn hresult_sharing_codes_classify_as_sharing_violations() {
+        for code in [0x8007_0020_u32 as i32, 0x8027_0009_u32 as i32] {
+            let remove = to_remove_error(Win32Error::Windows {
+                code,
+                message: "locked".into(),
+            });
+            assert!(
+                remove.is_sharing_violation(),
+                "code {code:#010x} must be a sharing violation"
+            );
+        }
     }
 }

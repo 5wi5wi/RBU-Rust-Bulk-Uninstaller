@@ -6,7 +6,9 @@ use std::path::Path;
 use crate::model::AppEntry;
 use crate::ports::{RegistryHive, RegistryKey, RegistryView};
 use crate::safety::PathRole;
-use crate::util::{exe_path_from_command, normalize_name_key, normalize_path_key};
+use crate::util::{
+    exe_path_from_command, is_specific_install_root, normalize_name_key, normalize_path_key,
+};
 
 /// Pre-normalized view of the apps that stay installed. Built once per engine.
 pub struct RemainingIndex {
@@ -35,7 +37,7 @@ impl RemainingIndex {
         for app in remaining {
             if let Some(location) = app.install_location.as_deref() {
                 let normalized = normalize_path_key(location);
-                if !normalized.is_empty() {
+                if is_specific_install_root(&normalized) {
                     install_exact
                         .entry(normalized.clone())
                         .or_insert_with(|| app.display_name.clone());
@@ -57,7 +59,7 @@ impl RemainingIndex {
                     continue;
                 };
                 let normalized = normalize_path_key(&parent);
-                if normalized.is_empty() {
+                if !is_specific_install_root(&normalized) {
                     continue;
                 }
                 install_exact
@@ -299,6 +301,38 @@ mod tests {
         let empty = RemainingIndex::new(&[]);
         assert!(empty
             .path_conflict(r"c:\program files\acme corp", &PathRole::PublisherDirectory)
+            .is_none());
+    }
+
+    #[test]
+    fn generic_install_location_does_not_block_cleanup_underneath() {
+        // An app reporting the shared `Program Files` container as its install
+        // location must not hard-block every candidate underneath it.
+        let mut app = AppEntry::new("reg:unrelated", "Unrelated Reader", AppSource::Registry);
+        app.install_location = Some(PathBuf::from(r"C:\Program Files"));
+
+        let index = RemainingIndex::new(&[app]);
+        assert!(index
+            .path_conflict(
+                r"c:\program files\unrelated app",
+                &PathRole::AppDataDirectory
+            )
+            .is_none());
+    }
+
+    #[test]
+    fn generic_exe_parent_does_not_block_cleanup_underneath() {
+        // Same problem class via the uninstall command: an exe directly in
+        // `Program Files` must not poison the index for everything below it.
+        let mut app = AppEntry::new("reg:unrelated", "Unrelated Reader", AppSource::Registry);
+        app.uninstall_string = Some(r"C:\Program Files\uninstall.exe".into());
+
+        let index = RemainingIndex::new(&[app]);
+        assert!(index
+            .path_conflict(
+                r"c:\program files\unrelated app",
+                &PathRole::AppDataDirectory
+            )
             .is_none());
     }
 }

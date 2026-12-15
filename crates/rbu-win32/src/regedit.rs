@@ -19,8 +19,30 @@ use std::os::windows::process::CommandExt;
 /// of child processes.
 const MAX_BACKUP_FILES: usize = 512;
 
+/// Resolve `regedit.exe` from `%SystemRoot%` rather than `PATH`, mirroring
+/// the `explorer.exe` resolution in the GUI worker.
+///
+/// `PATH` can contain user-writable directories, so a `regedit.exe` dropped
+/// there would run instead of the system editor. `regedit.exe` sits at the
+/// root of the Windows directory, not in `System32`.
+fn regedit_program() -> Result<PathBuf, Win32Error> {
+    let root = std::env::var_os("SystemRoot")
+        .map(PathBuf::from)
+        .ok_or_else(|| Win32Error::Message("SystemRoot is not set".to_owned()))?;
+    regedit_in(&root).ok_or_else(|| {
+        Win32Error::Message(format!("{} is missing", root.join("regedit.exe").display()))
+    })
+}
+
+/// The resolved `regedit.exe` inside `system_root`, when it exists.
+fn regedit_in(system_root: &Path) -> Option<PathBuf> {
+    let program = system_root.join("regedit.exe");
+    program.is_file().then_some(program)
+}
+
 /// Write the key to Regedit's LastKey value and launch `regedit.exe -m`.
 pub fn open_regedit_at(key: &RegistryKey) -> Result<(), Win32Error> {
+    let program = regedit_program()?;
     let path = last_key_path(key);
     let mut data = Vec::with_capacity(path.len() * 2 + 2);
     for unit in path.encode_utf16().chain(std::iter::once(0)) {
@@ -39,7 +61,7 @@ pub fn open_regedit_at(key: &RegistryKey) -> Result<(), Win32Error> {
         message: error.message,
     })?;
 
-    Command::new("regedit.exe")
+    Command::new(program)
         .arg("-m")
         .spawn()
         .map(|_| ())
@@ -52,7 +74,9 @@ fn last_key_path(key: &RegistryKey) -> String {
         RegistryHive::Hkcu => "HKEY_CURRENT_USER",
     };
     let path = key.path.trim_start_matches('\\');
-    let path = if key.view == RegistryView::Native32 {
+    // Only HKLM 32-bit views redirect through WOW6432Node; HKCU 32-bit keys
+    // live at their plain path (mirror of rbu-core's backup registry_path).
+    let path = if key.hive == RegistryHive::Hklm && key.view == RegistryView::Native32 {
         let lower = path.to_ascii_lowercase();
         if lower.starts_with(r"software\") && !lower.starts_with(r"software\wow6432node\") {
             format!(r"Software\WOW6432Node\{}", &path[r"Software\".len()..])
@@ -164,7 +188,7 @@ fn validate_backup_file(path: &Path) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{import_registry_backups, last_key_path, validate_backup_file};
+    use super::{import_registry_backups, last_key_path, regedit_in, validate_backup_file};
     use rbu_core::{RegistryHive, RegistryKey, RegistryView};
     use std::path::{Path, PathBuf};
 
@@ -192,6 +216,41 @@ mod tests {
             last_key_path(&key),
             r"Computer\HKEY_LOCAL_MACHINE\Software\WOW6432Node\Vendor\App"
         );
+    }
+
+    #[test]
+    fn hkcu_32_bit_view_has_no_wow6432node_redirect() {
+        let key = RegistryKey::new(
+            RegistryHive::Hkcu,
+            RegistryView::Native32,
+            r"Software\Vendor\App",
+        );
+        assert_eq!(
+            last_key_path(&key),
+            r"Computer\HKEY_CURRENT_USER\Software\Vendor\App"
+        );
+    }
+
+    #[test]
+    fn already_redirected_hklm_path_is_not_doubled() {
+        let key = RegistryKey::new(
+            RegistryHive::Hklm,
+            RegistryView::Native32,
+            r"Software\WOW6432Node\Vendor\App",
+        );
+        assert_eq!(
+            last_key_path(&key),
+            r"Computer\HKEY_LOCAL_MACHINE\Software\WOW6432Node\Vendor\App"
+        );
+    }
+
+    #[test]
+    fn regedit_in_finds_a_created_regedit_exe() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(regedit_in(dir.path()), None);
+        let program = dir.path().join("regedit.exe");
+        std::fs::write(&program, b"").unwrap();
+        assert_eq!(regedit_in(dir.path()), Some(program));
     }
 
     #[test]

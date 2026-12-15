@@ -414,7 +414,7 @@ pub fn exe_path_from_command(command: &str) -> Option<PathBuf> {
         return (!quoted.is_empty()).then(|| PathBuf::from(quoted));
     }
 
-    let lower = expanded.to_lowercase();
+    let lower = expanded.to_ascii_lowercase();
     let end = lower.find(".exe")? + 4;
     let path = expanded[..end].trim();
     (!path.is_empty()).then(|| PathBuf::from(path))
@@ -448,7 +448,7 @@ const GENERIC_ROOT_NAMES: [&str; 7] = [
 /// A drive root (`c:\\`), a bare UNC share, and the well-known shared containers
 /// above are rejected; anything narrower is kept, so `d:\\games` still owns the
 /// games installed underneath it.
-fn is_specific_install_root(key: &str) -> bool {
+pub(crate) fn is_specific_install_root(key: &str) -> bool {
     let parts: Vec<&str> = key.split('\\').filter(|part| !part.is_empty()).collect();
     match parts.last() {
         Some(name) if parts.len() > 1 => !GENERIC_ROOT_NAMES.contains(name),
@@ -615,6 +615,12 @@ mod tests {
             Some(PathBuf::from("MsiExec.exe"))
         );
         assert_eq!(exe_path_from_command("no executable here"), None);
+        // U+0130 lowercases to a longer UTF-8 sequence; the `.exe` offset must
+        // stay in the original string's coordinate space (regression: panic).
+        assert_eq!(
+            exe_path_from_command("\u{0130}.exe /S"),
+            Some(PathBuf::from("\u{0130}.exe"))
+        );
     }
 
     #[test]

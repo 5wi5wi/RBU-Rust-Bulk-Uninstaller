@@ -4,12 +4,17 @@ use rbu_core::util::decode_xml_entities;
 use rbu_core::{
     StartupEntry, StartupError, StartupFailure, StartupListing, StartupScope, StartupSource,
 };
+use std::ffi::c_void;
+
 use windows::core::{BSTR, GUID};
+use windows::Win32::Foundation::{CloseHandle, HANDLE};
+use windows::Win32::Security::{GetTokenInformation, IsValidSid, TokenUser, PSID, TOKEN_QUERY};
 use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER};
 use windows::Win32::System::TaskScheduler::{
     IRegisteredTask, IRegisteredTaskCollection, ITaskFolder, ITaskFolderCollection, ITaskService,
     TASK_ENUM_HIDDEN,
 };
+use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 use windows::Win32::System::Variant::{VARIANT, VT_I4};
 
 use crate::com::with_sta;
@@ -258,17 +263,34 @@ const MACHINE_PRINCIPALS: &[&str] = &[
 /// same rule for callers that only have the definition file.
 pub(super) fn task_scope(xml: &str) -> StartupScope {
     let current_user = std::env::var("USERNAME").ok();
-    task_scope_with(xml, current_user.as_deref())
+    let current_sid = current_user_sid();
+    task_scope_with(xml, current_user.as_deref(), current_sid.as_deref())
 }
 
-fn task_scope_with(xml: &str, current_user: Option<&str>) -> StartupScope {
+fn task_scope_with(
+    xml: &str,
+    current_user: Option<&str>,
+    current_sid: Option<&str>,
+) -> StartupScope {
     let Some(principal) = xml_tag(xml, "UserId").or_else(|| xml_tag(xml, "GroupId")) else {
         return StartupScope::Machine;
     };
     let principal = principal.trim();
-    let lowered = principal.to_ascii_lowercase();
-    if principal.is_empty() || MACHINE_PRINCIPALS.contains(&lowered.as_str()) {
+    if principal.is_empty() {
         return StartupScope::Machine;
+    }
+    // Well-known/service principals stay machine-wide even when they happen
+    // to equal the current user's SID (e.g. a service running as SYSTEM).
+    let lowered = principal.to_ascii_lowercase();
+    if MACHINE_PRINCIPALS.contains(&lowered.as_str()) {
+        return StartupScope::Machine;
+    }
+    // Tasks often name the account by SID (`S-1-5-21-...`), which never
+    // matches `%USERNAME%`; compare against the SID string first.
+    if let Some(current_sid) = current_sid.map(str::trim).filter(|sid| !sid.is_empty()) {
+        if principal.eq_ignore_ascii_case(current_sid) {
+            return StartupScope::User;
+        }
     }
     let Some(current_user) = current_user.map(str::trim).filter(|user| !user.is_empty()) else {
         return StartupScope::Machine;
@@ -280,6 +302,119 @@ fn task_scope_with(xml: &str, current_user: Option<&str>) -> StartupScope {
         // machine-wide one.
         StartupScope::Machine
     }
+}
+
+/// The current user's SID as an `S-1-5-...` string, from the process token.
+///
+/// `None` on any failure; callers keep the `%USERNAME%` fallback (the
+/// conservative outcome classifies unmatched tasks as machine-wide).
+fn current_user_sid() -> Option<String> {
+    let mut token = HANDLE(std::ptr::null_mut());
+    // SAFETY: `GetCurrentProcess` returns a pseudo-handle that needs no
+    // closing, and `token` is a valid out pointer for the owned access token.
+    if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) }.is_err() {
+        return None;
+    }
+    let sid = token_user_sid(token);
+    // SAFETY: `token` is the owned handle returned by `OpenProcessToken`
+    // above and has not been closed yet.
+    let _ = unsafe { CloseHandle(token) };
+    sid
+}
+
+/// Read the user SID out of `token` with `GetTokenInformation(TokenUser)`.
+///
+/// `token` must be a live token handle; it stays owned by the caller.
+fn token_user_sid(token: HANDLE) -> Option<String> {
+    let mut needed = 0u32;
+    // SAFETY: a null buffer with zero length only queries the required size;
+    // `needed` is a valid out pointer. This call is expected to fail with
+    // ERROR_INSUFFICIENT_BUFFER while reporting that size.
+    let _ = unsafe { GetTokenInformation(token, TokenUser, None, 0, &mut needed) };
+    if needed == 0 {
+        return None;
+    }
+    let mut buffer = vec![0u8; needed as usize];
+    let mut returned = 0u32;
+    // SAFETY: `buffer` is sized to the queried length, its pointer is valid
+    // for writes of that many bytes, and `token` is live for the call.
+    let result = unsafe {
+        GetTokenInformation(
+            token,
+            TokenUser,
+            Some(buffer.as_mut_ptr() as *mut c_void),
+            needed,
+            &mut returned,
+        )
+    };
+    if result.is_err() {
+        return None;
+    }
+    // Only the bytes the OS actually wrote are initialized. Keep every later
+    // read inside that prefix, not merely inside the allocation.
+    let written = (returned as usize).min(buffer.len());
+    if written < std::mem::size_of::<PSID>() {
+        return None;
+    }
+    // TOKEN_USER's first field is the SID pointer, stored inside this same
+    // buffer after the struct. Read it unaligned: a `Vec<u8>` carries no
+    // alignment guarantee for the struct on paper.
+    // SAFETY: `GetTokenInformation` filled at least the TOKEN_USER prefix of
+    // `buffer` (`written` bytes), so reading its first field stays inside the
+    // initialized allocation.
+    let sid: PSID = unsafe { std::ptr::read_unaligned(buffer.as_ptr() as *const PSID) };
+    if sid.0.is_null() {
+        return None;
+    }
+    let buffer_start = buffer.as_ptr() as usize;
+    let sid_start = sid.0 as usize;
+    let offset = sid_start.checked_sub(buffer_start)?;
+    // Prove the whole declared SID fits in the initialized prefix before any
+    // API that dereferences it. A pointer one byte inside the buffer is not
+    // enough for `IsValidSid`: it reads the header and subauthorities.
+    let bytes = sid_bytes(&buffer[..written], offset)?;
+    // SAFETY: `sid` equals `buffer_start + offset`, and `bytes` proves that
+    // the complete declared SID is initialized within `buffer`; `IsValidSid`
+    // therefore cannot read past the allocation.
+    if !unsafe { IsValidSid(sid) }.as_bool() {
+        return None;
+    }
+    format_sid(bytes)
+}
+
+/// The byte slice of the SID at `offset`, when `buffer` contains its complete
+/// 8-byte header and every subauthority the header declares.
+fn sid_bytes(buffer: &[u8], offset: usize) -> Option<&[u8]> {
+    let header = buffer.get(offset..offset.checked_add(8)?)?;
+    let count = header[1] as usize;
+    let length = 8usize.checked_add(count.checked_mul(4)?)?;
+    buffer.get(offset..offset.checked_add(length)?)
+}
+
+/// Format a binary SID as `S-<revision>-<authority>-<subauthority...>`: the
+/// identifier authority is 6 big-endian bytes and each subauthority a
+/// little-endian `u32`. Hand-rolled because `Win32_Security_Authorization`
+/// (with `ConvertSidToStringSidW`) is not an enabled feature.
+fn format_sid(bytes: &[u8]) -> Option<String> {
+    if bytes.len() < 8 {
+        return None;
+    }
+    let revision = bytes[0];
+    let count = bytes[1] as usize;
+    if bytes.len() < 8usize.checked_add(count.checked_mul(4)?)? {
+        return None;
+    }
+    // The authority is 6 bytes; pad it into the top of a `u64` to read it BE.
+    let mut authority_bytes = [0u8; 8];
+    authority_bytes[2..].copy_from_slice(&bytes[2..8]);
+    let authority = u64::from_be_bytes(authority_bytes);
+    let mut text = format!("S-{revision}-{authority}");
+    for index in 0..count {
+        let start = 8 + index * 4;
+        let subauthority = u32::from_le_bytes(bytes[start..start + 4].try_into().ok()?);
+        text.push_str(&format!("-{subauthority}"));
+    }
+    Some(text)
 }
 
 /// The account part of `DOMAIN\user`; identities without a domain pass through.
@@ -461,28 +596,137 @@ mod tests {
         };
 
         assert_eq!(
-            task_scope_with(&task("UserId", "DESKTOP\\alice"), Some("alice")),
+            task_scope_with(&task("UserId", "DESKTOP\\alice"), Some("alice"), None),
             StartupScope::User
         );
         assert_eq!(
-            task_scope_with(&task("UserId", "alice"), Some("alice")),
+            task_scope_with(&task("UserId", "alice"), Some("alice"), None),
             StartupScope::User
         );
         assert_eq!(
-            task_scope_with(&task("UserId", "S-1-5-18"), Some("alice")),
+            task_scope_with(&task("UserId", "S-1-5-18"), Some("alice"), None),
             StartupScope::Machine
         );
         assert_eq!(
-            task_scope_with(&task("GroupId", "S-1-5-32-545"), Some("alice")),
+            task_scope_with(&task("GroupId", "S-1-5-32-545"), Some("alice"), None),
             StartupScope::Machine
         );
         assert_eq!(
-            task_scope_with(&task("UserId", "DESKTOP\\bob"), Some("alice")),
+            task_scope_with(&task("UserId", "DESKTOP\\bob"), Some("alice"), None),
             StartupScope::Machine
         );
         assert_eq!(
-            task_scope_with("<Task/>", Some("alice")),
+            task_scope_with("<Task/>", Some("alice"), None),
             StartupScope::Machine
         );
+    }
+
+    #[test]
+    fn classifies_task_scope_from_the_user_sid() {
+        let task = |tag: &str, value: &str| {
+            format!("<Task><Principals><Principal><{tag}>{value}</{tag}></Principal></Principals></Task>")
+        };
+        let alice_sid = "S-1-5-21-3623801015-3369982906-596353826-1001";
+        let bob_sid = "S-1-5-21-3623801015-3369982906-596353826-1002";
+
+        // A SID principal matching the current user is user-scoped, even
+        // without (or against) a username to compare against.
+        assert_eq!(
+            task_scope_with(&task("UserId", alice_sid), None, Some(alice_sid)),
+            StartupScope::User
+        );
+        assert_eq!(
+            task_scope_with(&task("UserId", alice_sid), Some("alice"), Some(alice_sid)),
+            StartupScope::User
+        );
+        assert_eq!(
+            task_scope_with(
+                &task("UserId", alice_sid),
+                Some("alice"),
+                Some(&alice_sid.to_ascii_lowercase())
+            ),
+            StartupScope::User
+        );
+        assert_eq!(
+            task_scope_with(&task("GroupId", alice_sid), None, Some(alice_sid)),
+            StartupScope::User
+        );
+        // Another user's SID is machine-scoped, username match or not.
+        assert_eq!(
+            task_scope_with(&task("UserId", bob_sid), Some("alice"), Some(alice_sid)),
+            StartupScope::Machine
+        );
+        // Well-known SIDs stay machine-wide even when equal to the current SID.
+        assert_eq!(
+            task_scope_with(&task("UserId", "S-1-5-18"), Some("alice"), Some("S-1-5-18")),
+            StartupScope::Machine
+        );
+        assert_eq!(
+            task_scope_with(
+                &task("GroupId", "S-1-5-32-545"),
+                Some("alice"),
+                Some("S-1-5-32-545")
+            ),
+            StartupScope::Machine
+        );
+        // Missing SID falls back to the username; a SID principal with no
+        // SID to compare cannot be proven user-scoped.
+        assert_eq!(
+            task_scope_with(&task("UserId", alice_sid), Some("alice"), None),
+            StartupScope::Machine
+        );
+        // Missing identities and empty principals fall back to machine.
+        assert_eq!(
+            task_scope_with(&task("UserId", "alice"), None, None),
+            StartupScope::Machine
+        );
+        assert_eq!(
+            task_scope_with(&task("UserId", "alice"), Some(""), Some("")),
+            StartupScope::Machine
+        );
+        assert_eq!(
+            task_scope_with(&task("UserId", ""), Some("alice"), Some(alice_sid)),
+            StartupScope::Machine
+        );
+    }
+
+    #[test]
+    fn formats_a_synthetic_sid() {
+        let mut bytes = vec![1u8, 4];
+        bytes.extend_from_slice(&5u64.to_be_bytes()[2..]);
+        for subauthority in [21u32, 3623801015, 3369982906, 596353826] {
+            bytes.extend_from_slice(&subauthority.to_le_bytes());
+        }
+        assert_eq!(
+            format_sid(&bytes),
+            Some("S-1-5-21-3623801015-3369982906-596353826".to_owned())
+        );
+        // Truncated SIDs (short header or missing subauthorities) are refused.
+        assert_eq!(format_sid(&bytes[..7]), None);
+        assert_eq!(format_sid(&bytes[..bytes.len() - 1]), None);
+    }
+
+    #[test]
+    fn sid_bytes_requires_the_whole_declared_sid() {
+        let mut bytes = vec![1u8, 1];
+        bytes.extend_from_slice(&5u64.to_be_bytes()[2..]);
+        bytes.extend_from_slice(&21u32.to_le_bytes());
+        assert_eq!(sid_bytes(&bytes, 0), Some(bytes.as_slice()));
+        assert_eq!(sid_bytes(&bytes[..7], 0), None);
+        assert_eq!(sid_bytes(&bytes, 8), None);
+        assert_eq!(sid_bytes(&bytes[..bytes.len() - 1], 0), None);
+        assert_eq!(sid_bytes(&bytes, usize::MAX), None);
+
+        // A header that declares four subauthorities but carries none is
+        // rejected before any SID-reading Win32 call can see it.
+        let mut declared = vec![1u8, 4];
+        declared.extend_from_slice(&5u64.to_be_bytes()[2..]);
+        assert_eq!(sid_bytes(&declared, 0), None);
+    }
+
+    #[test]
+    fn current_user_sid_is_a_sid_string() {
+        let sid = current_user_sid().expect("the process token yields a user SID");
+        assert!(sid.starts_with("S-1-"), "unexpected SID shape: {sid}");
     }
 }

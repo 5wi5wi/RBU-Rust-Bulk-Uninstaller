@@ -326,7 +326,7 @@ fn run_one(shared: &Arc<Shared>, index: usize, app: &AppEntry) {
         });
 
         match run_process(shared, &command) {
-            Ok(ProcessOutcome::Exited(code)) => {
+            Ok(RunOutcome::Exited(code)) => {
                 last_code = Some(code);
                 match classify_exit(code) {
                     ExitKind::Success => {
@@ -390,15 +390,29 @@ fn run_one(shared: &Arc<Shared>, index: usize, app: &AppEntry) {
                             finish_result(shared, index, result);
                             return;
                         }
-                        if !wait_before_retry(shared, app, attempt, code, "installer busy") {
-                            let result = result_for(
-                                app,
-                                QueueItemStatus::Cancelled,
-                                attempt,
-                                Some("queue aborted".into()),
-                            );
-                            finish_result(shared, index, result);
-                            return;
+                        match wait_before_retry(shared, app, attempt, Some(code), "installer busy")
+                        {
+                            RetryWaitOutcome::Elapsed => {}
+                            RetryWaitOutcome::Skipped => {
+                                let result = result_for(
+                                    app,
+                                    QueueItemStatus::Skipped,
+                                    attempt,
+                                    Some("skipped".into()),
+                                );
+                                finish_result(shared, index, result);
+                                return;
+                            }
+                            RetryWaitOutcome::Aborted => {
+                                let result = result_for(
+                                    app,
+                                    QueueItemStatus::Cancelled,
+                                    attempt,
+                                    Some("queue aborted".into()),
+                                );
+                                finish_result(shared, index, result);
+                                return;
+                            }
                         }
                     }
                     ExitKind::Retryable => {
@@ -410,20 +424,39 @@ fn run_one(shared: &Arc<Shared>, index: usize, app: &AppEntry) {
                             finish_result(shared, index, result);
                             return;
                         }
-                        if !wait_before_retry(shared, app, attempt, code, "uninstall failed") {
-                            let result = result_for(
-                                app,
-                                QueueItemStatus::Cancelled,
-                                attempt,
-                                Some("queue aborted".into()),
-                            );
-                            finish_result(shared, index, result);
-                            return;
+                        match wait_before_retry(
+                            shared,
+                            app,
+                            attempt,
+                            Some(code),
+                            "uninstall failed",
+                        ) {
+                            RetryWaitOutcome::Elapsed => {}
+                            RetryWaitOutcome::Skipped => {
+                                let result = result_for(
+                                    app,
+                                    QueueItemStatus::Skipped,
+                                    attempt,
+                                    Some("skipped".into()),
+                                );
+                                finish_result(shared, index, result);
+                                return;
+                            }
+                            RetryWaitOutcome::Aborted => {
+                                let result = result_for(
+                                    app,
+                                    QueueItemStatus::Cancelled,
+                                    attempt,
+                                    Some("queue aborted".into()),
+                                );
+                                finish_result(shared, index, result);
+                                return;
+                            }
                         }
                     }
                 }
             }
-            Ok(ProcessOutcome::TimedOut) => {
+            Ok(RunOutcome::TimedOut) => {
                 if attempt >= max_attempts {
                     let result = result_for(
                         app,
@@ -434,16 +467,49 @@ fn run_one(shared: &Arc<Shared>, index: usize, app: &AppEntry) {
                     finish_result(shared, index, result);
                     return;
                 }
-                if !wait_before_retry(shared, app, attempt, 0, "uninstall timed out") {
-                    let result = result_for(
-                        app,
-                        QueueItemStatus::Cancelled,
-                        attempt,
-                        Some("queue aborted".into()),
-                    );
-                    finish_result(shared, index, result);
-                    return;
+                match wait_before_retry(shared, app, attempt, None, "uninstall timed out") {
+                    RetryWaitOutcome::Elapsed => {}
+                    RetryWaitOutcome::Skipped => {
+                        let result = result_for(
+                            app,
+                            QueueItemStatus::Skipped,
+                            attempt,
+                            Some("skipped".into()),
+                        );
+                        finish_result(shared, index, result);
+                        return;
+                    }
+                    RetryWaitOutcome::Aborted => {
+                        let result = result_for(
+                            app,
+                            QueueItemStatus::Cancelled,
+                            attempt,
+                            Some("queue aborted".into()),
+                        );
+                        finish_result(shared, index, result);
+                        return;
+                    }
                 }
+            }
+            Ok(RunOutcome::Skipped) => {
+                let result = result_for(
+                    app,
+                    QueueItemStatus::Skipped,
+                    attempt,
+                    Some("skipped".into()),
+                );
+                finish_result(shared, index, result);
+                return;
+            }
+            Ok(RunOutcome::Aborted) => {
+                let result = result_for(
+                    app,
+                    QueueItemStatus::Cancelled,
+                    attempt,
+                    Some("queue aborted".into()),
+                );
+                finish_result(shared, index, result);
+                return;
             }
             Err(error) => {
                 let result = result_for(
@@ -566,25 +632,39 @@ fn command_for(app: &AppEntry, shared: &Shared) -> Result<(CommandSpec, bool), S
     Ok((spec, interactive && !overridden))
 }
 
-fn run_process(shared: &Shared, command: &CommandSpec) -> Result<ProcessOutcome, RunnerError> {
+/// Outcome of one launched process, distinguishing control-driven stops from
+/// a real exit so no exit code is ever fabricated for them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RunOutcome {
+    Exited(i32),
+    TimedOut,
+    Skipped,
+    Aborted,
+}
+
+fn run_process(shared: &Shared, command: &CommandSpec) -> Result<RunOutcome, RunnerError> {
     let mut process = shared.deps.launcher.launch(command)?;
     let started = Instant::now();
 
     loop {
         shared.poll_controls();
-        if shared.aborted() || shared.take_skip_current() {
+        if shared.aborted() {
             let _ = process.terminate();
-            return Ok(ProcessOutcome::Exited(1223));
+            return Ok(RunOutcome::Aborted);
+        }
+        if shared.take_skip_current() {
+            let _ = process.terminate();
+            return Ok(RunOutcome::Skipped);
         }
 
         let elapsed = started.elapsed();
         if elapsed >= shared.options.timeout {
             let _ = process.terminate();
-            return Ok(ProcessOutcome::TimedOut);
+            return Ok(RunOutcome::TimedOut);
         }
         let slice = POLL_INTERVAL.min(shared.options.timeout - elapsed);
         match process.wait(slice) {
-            Ok(ProcessOutcome::Exited(code)) => return Ok(ProcessOutcome::Exited(code)),
+            Ok(ProcessOutcome::Exited(code)) => return Ok(RunOutcome::Exited(code)),
             Ok(ProcessOutcome::TimedOut) => continue,
             Err(error) => {
                 let _ = process.terminate();
@@ -594,19 +674,27 @@ fn run_process(shared: &Shared, command: &CommandSpec) -> Result<ProcessOutcome,
     }
 }
 
+/// Why a retry wait ended: the delay elapsed, or a control stopped it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RetryWaitOutcome {
+    Elapsed,
+    Skipped,
+    Aborted,
+}
+
 fn wait_before_retry(
     shared: &Shared,
     app: &AppEntry,
     attempt: u32,
-    exit_code: i32,
+    exit_code: Option<i32>,
     reason: &str,
-) -> bool {
+) -> RetryWaitOutcome {
     let factor = 1u32 << attempt.saturating_sub(1).min(5);
     let delay = shared.options.retry_delay.saturating_mul(factor);
     shared.emit(QueueEvent::AppRetrying {
         app_id: app.id.clone(),
         attempt: attempt + 1,
-        exit_code: Some(exit_code),
+        exit_code,
         delay_ms: delay.as_millis().min(u128::from(u32::MAX)) as u64,
         reason: reason.to_string(),
     });
@@ -614,8 +702,11 @@ fn wait_before_retry(
     let deadline = Instant::now() + delay;
     while Instant::now() < deadline {
         shared.poll_controls();
-        if shared.aborted() || shared.take_skip_current() || shared.is_skipped(&app.id) {
-            return false;
+        if shared.aborted() {
+            return RetryWaitOutcome::Aborted;
+        }
+        if shared.take_skip_current() || shared.is_skipped(&app.id) {
+            return RetryWaitOutcome::Skipped;
         }
         let remaining = deadline.saturating_duration_since(Instant::now());
         shared
@@ -623,7 +714,14 @@ fn wait_before_retry(
             .sleeper
             .sleep(remaining.min(Duration::from_millis(100)));
     }
-    !shared.aborted()
+    shared.poll_controls();
+    if shared.aborted() {
+        return RetryWaitOutcome::Aborted;
+    }
+    if shared.take_skip_current() || shared.is_skipped(&app.id) {
+        return RetryWaitOutcome::Skipped;
+    }
+    RetryWaitOutcome::Elapsed
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

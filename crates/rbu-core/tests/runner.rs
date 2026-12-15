@@ -5,9 +5,9 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use rbu_core::runner::{
-    AppxRemover, LockingProcess, ProcessControl, ProcessLauncher, ProcessOutcome, QueueEvent,
-    QueueItemStatus, RunnerDeps, RunnerError, RunningProcess, Sleeper, UninstallOptions,
-    UninstallQueue,
+    AppxRemover, LockingProcess, ProcessControl, ProcessLauncher, ProcessOutcome, QueueControl,
+    QueueEvent, QueueItemStatus, RunnerDeps, RunnerError, RunningProcess, Sleeper,
+    UninstallOptions, UninstallQueue,
 };
 use rbu_core::{
     AppEntry, AppSource, CommandSpec, InstallerType, RealFileSystem, RestorePointError,
@@ -665,6 +665,7 @@ fn interactive_cancel_is_not_retried() {
         ),
     );
     assert_eq!(summary.results[0].status, QueueItemStatus::Cancelled);
+    assert_eq!(summary.results[0].exit_code, Some(1223));
     assert_eq!(summary.results[0].attempts, 1);
     assert_eq!(launcher.commands().len(), 1);
 }
@@ -779,7 +780,207 @@ fn timeout_marks_item_timed_out() {
         ),
     );
     assert_eq!(summary.results[0].status, QueueItemStatus::TimedOut);
+    assert_eq!(summary.results[0].exit_code, None);
     assert_eq!(launcher.commands().len(), 1);
+}
+
+#[test]
+fn timeout_retry_emits_no_exit_code() {
+    let dir = tempfile::tempdir().unwrap();
+    let launcher = FakeLauncher::new([Behavior::Timeout, Behavior::Timeout]);
+    let options = UninstallOptions {
+        timeout: Duration::from_millis(1),
+        max_retries: 1,
+        ..base_options()
+    };
+    let (queue, events) = UninstallQueue::new(
+        vec![app(
+            dir.path(),
+            "demo",
+            InstallerType::InnoSetup,
+            AppSource::Registry,
+            true,
+        )],
+        options,
+        deps(
+            launcher.clone(),
+            FakeRestore::ok(),
+            FakeControl::empty(),
+            FakeAppx::new(),
+        ),
+    );
+    let summary = queue.run();
+    let events: Vec<QueueEvent> = events.events.try_iter().collect();
+
+    let retrying: Vec<Option<i32>> = events
+        .iter()
+        .filter_map(|event| match event {
+            QueueEvent::AppRetrying { exit_code, .. } => Some(*exit_code),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(retrying, [None], "a timeout retry has no real exit code");
+    assert_eq!(summary.results[0].status, QueueItemStatus::TimedOut);
+    assert_eq!(summary.results[0].exit_code, None);
+    assert_eq!(summary.results[0].attempts, 2);
+    assert_eq!(launcher.commands().len(), 2);
+}
+
+/// Run one app whose process never exits, send `control` once it has started,
+/// and return the summary plus the launcher observations.
+fn run_midrun_control(
+    control: QueueControl,
+) -> (rbu_core::runner::QueueSummary, Arc<FakeLauncher>) {
+    let dir = tempfile::tempdir().unwrap();
+    let launcher = FakeLauncher::new([Behavior::Timeout]);
+    let options = UninstallOptions {
+        timeout: Duration::from_secs(60),
+        max_retries: 0,
+        ..base_options()
+    };
+    let (queue, events) = UninstallQueue::new(
+        vec![app(
+            dir.path(),
+            "demo",
+            InstallerType::InnoSetup,
+            AppSource::Registry,
+            true,
+        )],
+        options,
+        deps(
+            launcher.clone(),
+            FakeRestore::ok(),
+            FakeControl::empty(),
+            FakeAppx::new(),
+        ),
+    );
+    let handle = std::thread::spawn(move || queue.run());
+    loop {
+        match events.events.recv_timeout(Duration::from_secs(5)) {
+            Ok(QueueEvent::AppStarted { .. }) => break,
+            Ok(_) => continue,
+            Err(error) => panic!("queue did not start: {error}"),
+        }
+    }
+    events.control.send(control).unwrap();
+    let summary = handle.join().unwrap();
+    (summary, launcher)
+}
+
+#[test]
+fn midrun_skip_current_skips_without_exit_code() {
+    let (summary, launcher) = run_midrun_control(QueueControl::SkipCurrent);
+    assert_eq!(summary.results[0].status, QueueItemStatus::Skipped);
+    assert_eq!(summary.results[0].exit_code, None);
+    assert_eq!(summary.results[0].message.as_deref(), Some("skipped"));
+    assert_eq!(summary.results[0].attempts, 1);
+    assert_eq!(launcher.commands().len(), 1);
+    assert!(!summary.aborted);
+}
+
+#[test]
+fn midrun_abort_cancels_without_exit_code() {
+    let (summary, launcher) = run_midrun_control(QueueControl::Abort);
+    assert_eq!(summary.results[0].status, QueueItemStatus::Cancelled);
+    assert_eq!(summary.results[0].exit_code, None);
+    assert_eq!(summary.results[0].message.as_deref(), Some("queue aborted"));
+    assert_eq!(summary.results[0].attempts, 1);
+    assert_eq!(launcher.commands().len(), 1);
+    assert!(summary.aborted);
+}
+
+/// Run one app until it reaches a retry wait, send `control`, and return the
+/// summary plus the launcher observations.
+fn run_control_during_retry(
+    behavior: Behavior,
+    options: UninstallOptions,
+    control: QueueControl,
+) -> (rbu_core::runner::QueueSummary, Arc<FakeLauncher>) {
+    let dir = tempfile::tempdir().unwrap();
+    let launcher = FakeLauncher::new([behavior]);
+    let (queue, events) = UninstallQueue::new(
+        vec![app(
+            dir.path(),
+            "demo",
+            InstallerType::InnoSetup,
+            AppSource::Registry,
+            true,
+        )],
+        options,
+        deps(
+            launcher.clone(),
+            FakeRestore::ok(),
+            FakeControl::empty(),
+            FakeAppx::new(),
+        ),
+    );
+    let handle = std::thread::spawn(move || queue.run());
+    loop {
+        match events.events.recv_timeout(Duration::from_secs(5)) {
+            Ok(QueueEvent::AppRetrying { .. }) => break,
+            Ok(_) => continue,
+            Err(error) => panic!("queue did not reach retry wait: {error}"),
+        }
+    }
+    events.control.send(control).unwrap();
+    let summary = handle.join().unwrap();
+    (summary, launcher)
+}
+
+#[test]
+fn retry_wait_skip_current_skips_without_exit_code() {
+    let options = UninstallOptions {
+        max_retries: 2,
+        retry_delay: Duration::from_secs(60),
+        ..base_options()
+    };
+    let (summary, launcher) =
+        run_control_during_retry(Behavior::Exit(1), options, QueueControl::SkipCurrent);
+    assert_eq!(summary.results[0].status, QueueItemStatus::Skipped);
+    assert_eq!(summary.results[0].exit_code, None);
+    assert_eq!(summary.results[0].message.as_deref(), Some("skipped"));
+    assert_eq!(summary.results[0].attempts, 1);
+    assert_eq!(launcher.commands().len(), 1);
+    assert!(!summary.aborted);
+}
+
+#[test]
+fn retry_wait_skip_app_skips_without_exit_code() {
+    let options = UninstallOptions {
+        timeout: Duration::from_millis(1),
+        max_retries: 1,
+        retry_delay: Duration::from_secs(60),
+        ..base_options()
+    };
+    let (summary, launcher) = run_control_during_retry(
+        Behavior::Timeout,
+        options,
+        QueueControl::SkipApp {
+            app_id: "demo".into(),
+        },
+    );
+    assert_eq!(summary.results[0].status, QueueItemStatus::Skipped);
+    assert_eq!(summary.results[0].exit_code, None);
+    assert_eq!(summary.results[0].attempts, 1);
+    assert_eq!(launcher.commands().len(), 1);
+    assert!(!summary.aborted);
+}
+
+#[test]
+fn retry_wait_abort_cancels_without_exit_code() {
+    let options = UninstallOptions {
+        max_retries: 2,
+        retry_delay: Duration::from_secs(60),
+        ..base_options()
+    };
+    let (summary, launcher) =
+        run_control_during_retry(Behavior::Exit(1), options, QueueControl::Abort);
+    assert_eq!(summary.results[0].status, QueueItemStatus::Cancelled);
+    assert_eq!(summary.results[0].exit_code, None);
+    assert_eq!(summary.results[0].message.as_deref(), Some("queue aborted"));
+    assert_eq!(summary.results[0].attempts, 1);
+    assert_eq!(launcher.commands().len(), 1);
+    assert!(summary.aborted);
 }
 
 #[test]

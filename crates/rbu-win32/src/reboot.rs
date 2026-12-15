@@ -21,6 +21,10 @@ use crate::elevation::Win32Elevation;
 /// `FILE_ATTRIBUTE_REPARSE_POINT`; a symlink or junction carries this flag.
 const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
 
+/// `ERROR_ACCESS_DENIED` in its `FACILITY_WIN32` HRESULT form, which is how
+/// the `windows` crate may surface the failure.
+const ERROR_ACCESS_DENIED_HRESULT: i32 = 0x8007_0005_u32 as i32;
+
 #[derive(Debug, Clone, Copy)]
 pub struct Win32RebootDeleter {
     /// The process token cannot change while the process lives, so the check
@@ -95,13 +99,18 @@ impl RebootDeleter for Win32RebootDeleter {
         };
         result.map_err(|error| {
             let code = error.code().0;
-            let kind = if code == ERROR_ACCESS_DENIED.0 as i32 {
-                RebootDeleteErrorKind::ElevationRequired
-            } else {
-                RebootDeleteErrorKind::Io
-            };
-            RebootDeleteError::new(kind, code, error.message())
+            RebootDeleteError::new(kind_for_code(code), code, error.message())
         })
+    }
+}
+
+/// `MoveFileExW` needs an administrator token, so an access-denied failure
+/// (bare or HRESULT form) means elevation is missing, not a generic I/O fault.
+fn kind_for_code(code: i32) -> RebootDeleteErrorKind {
+    if code == ERROR_ACCESS_DENIED.0 as i32 || code == ERROR_ACCESS_DENIED_HRESULT {
+        RebootDeleteErrorKind::ElevationRequired
+    } else {
+        RebootDeleteErrorKind::Io
     }
 }
 
@@ -149,5 +158,32 @@ mod tests {
 
         assert!(error.is_elevation_required());
         assert_eq!(error.kind, RebootDeleteErrorKind::ElevationRequired);
+    }
+
+    #[test]
+    fn access_denied_codes_require_elevation_in_both_forms() {
+        assert_eq!(
+            kind_for_code(ERROR_ACCESS_DENIED.0 as i32),
+            RebootDeleteErrorKind::ElevationRequired
+        );
+        assert_eq!(kind_for_code(5), RebootDeleteErrorKind::ElevationRequired);
+        assert_eq!(
+            kind_for_code(ERROR_ACCESS_DENIED_HRESULT),
+            RebootDeleteErrorKind::ElevationRequired
+        );
+        assert_eq!(
+            kind_for_code(0x8007_0005_u32 as i32),
+            RebootDeleteErrorKind::ElevationRequired
+        );
+    }
+
+    #[test]
+    fn non_access_denied_codes_are_io() {
+        assert_eq!(kind_for_code(32), RebootDeleteErrorKind::Io);
+        assert_eq!(
+            kind_for_code(0x8007_0020_u32 as i32),
+            RebootDeleteErrorKind::Io
+        );
+        assert_eq!(kind_for_code(2), RebootDeleteErrorKind::Io);
     }
 }

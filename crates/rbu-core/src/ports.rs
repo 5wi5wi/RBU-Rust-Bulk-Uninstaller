@@ -345,13 +345,32 @@ impl RemoveError {
     ///
     /// `IFileOperation` reports `ERROR_ACCESS_DENIED` for an in-use item that
     /// denies delete sharing, and the Win32 file APIs report the two lock
-    /// codes directly.
+    /// codes directly. COM and shell callers may instead surface the
+    /// `FACILITY_WIN32` HRESULT forms of those codes, or the shell copy
+    /// engine's sharing-violation code, so all of those forms count here.
     pub fn is_sharing_violation(&self) -> bool {
-        matches!(self.code, ERROR_ACCESS_DENIED_CODE | 32 | 33)
+        // Compare as `u32` so the negative `i32` bit patterns of FAILED
+        // HRESULTs match their unsigned constants.
+        [
+            ERROR_ACCESS_DENIED_CODE as u32,
+            ERROR_SHARING_VIOLATION_CODE,
+            ERROR_LOCK_VIOLATION_CODE,
+            HRESULT_ERROR_ACCESS_DENIED,
+            HRESULT_ERROR_SHARING_VIOLATION,
+            HRESULT_ERROR_LOCK_VIOLATION,
+            COPYENGINE_E_SHARING_VIOLATION,
+        ]
+        .contains(&(self.code as u32))
     }
 }
 
 const ERROR_ACCESS_DENIED_CODE: i32 = 5;
+const ERROR_SHARING_VIOLATION_CODE: u32 = 32;
+const ERROR_LOCK_VIOLATION_CODE: u32 = 33;
+const HRESULT_ERROR_ACCESS_DENIED: u32 = 0x8007_0005;
+const HRESULT_ERROR_SHARING_VIOLATION: u32 = 0x8007_0020;
+const HRESULT_ERROR_LOCK_VIOLATION: u32 = 0x8007_0021;
+const COPYENGINE_E_SHARING_VIOLATION: u32 = 0x8027_0009;
 
 /// Deletes a file tree or returns it to the Recycle Bin.
 pub trait FileRemover: Send + Sync {
@@ -568,4 +587,36 @@ pub trait KnownFolders: Send + Sync {
 pub trait AppProvider: Send + Sync {
     fn name(&self) -> &'static str;
     fn discover(&self) -> Result<Vec<AppEntry>, ProviderError>;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn remove_error_classifies_bare_and_hresult_sharing_violations() {
+        let sharing_codes = [
+            ERROR_ACCESS_DENIED_CODE,
+            ERROR_SHARING_VIOLATION_CODE as i32,
+            ERROR_LOCK_VIOLATION_CODE as i32,
+            HRESULT_ERROR_ACCESS_DENIED as i32,
+            HRESULT_ERROR_SHARING_VIOLATION as i32,
+            HRESULT_ERROR_LOCK_VIOLATION as i32,
+            COPYENGINE_E_SHARING_VIOLATION as i32,
+        ];
+        for code in sharing_codes {
+            assert!(
+                RemoveError::new(code, "locked").is_sharing_violation(),
+                "code {code:#010x} must be a sharing violation"
+            );
+        }
+
+        let non_sharing_codes = [0, 2, -1, 0x8007_0002_u32 as i32, 0x8027_0001_u32 as i32];
+        for code in non_sharing_codes {
+            assert!(
+                !RemoveError::new(code, "other").is_sharing_violation(),
+                "code {code:#010x} must not be a sharing violation"
+            );
+        }
+    }
 }

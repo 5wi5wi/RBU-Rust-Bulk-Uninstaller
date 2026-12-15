@@ -77,7 +77,7 @@ pub fn run(args: UpdateArgs, _context: &Context) -> Result<ExitStatus, CommandEr
         return Ok(ExitStatus::Success);
     }
 
-    let applied = apply(&plan, &target, &user_agent)?;
+    let applied = apply(&plan, &target, &user_agent, args.json)?;
     let mut output = plan_output(current, &info, &target, &plan);
     output.sha256 = Some(applied.digest.clone());
     output.applied = true;
@@ -184,8 +184,9 @@ fn apply(
     plan: &UpdatePlan,
     target: &LocalTarget,
     user_agent: &str,
+    json: bool,
 ) -> Result<Applied, CommandError> {
-    let file_name = asset_file_name(plan)?;
+    let file_name = asset_file_name(plan, json)?;
 
     let manifest = http_get(
         &plan.checksums.browser_download_url,
@@ -194,13 +195,10 @@ fn apply(
         MAX_MANIFEST_BYTES,
     )
     .map_err(|error| {
-        CommandError::fatal(format!("could not download SHA256SUMS.txt: {error}"), false)
+        CommandError::fatal(format!("could not download SHA256SUMS.txt: {error}"), json)
     })?;
     let manifest = String::from_utf8(manifest).map_err(|error| {
-        CommandError::fatal(
-            format!("SHA256SUMS.txt was not valid UTF-8: {error}"),
-            false,
-        )
+        CommandError::fatal(format!("SHA256SUMS.txt was not valid UTF-8: {error}"), json)
     })?;
     let entries = parse_checksums(&manifest);
     let expected = expected_digest(&entries, &file_name)
@@ -209,13 +207,13 @@ fn apply(
                 format!(
                     "SHA256SUMS.txt does not list {file_name}; refusing to install an unverified download"
                 ),
-                false,
+                json,
             )
         })?
         .to_owned();
 
     let staging_root = rbu_core::staging::staging_root().ok_or_else(|| {
-        CommandError::fatal("could not resolve %LOCALAPPDATA% for update staging", false)
+        CommandError::fatal("could not resolve %LOCALAPPDATA% for update staging", json)
     })?;
     let staging = rbu_core::staging::create_staged_dir(
         &staging_root,
@@ -224,7 +222,7 @@ fn apply(
     .map_err(|error| {
         CommandError::fatal(
             format!("could not create the update staging folder: {error}"),
-            false,
+            json,
         )
     })?;
     let payload = staging.join(&file_name);
@@ -237,12 +235,12 @@ fn apply(
     )
     .map_err(|error| {
         let _ = std::fs::remove_dir_all(&staging);
-        CommandError::fatal(format!("could not download {file_name}: {error}"), false)
+        CommandError::fatal(format!("could not download {file_name}: {error}"), json)
     })?;
 
     let digest = sha256_file(&payload).map_err(|error| {
         let _ = std::fs::remove_dir_all(&staging);
-        CommandError::fatal(format!("could not hash {file_name}: {error}"), false)
+        CommandError::fatal(format!("could not hash {file_name}: {error}"), json)
     })?;
     if digest != expected {
         let _ = std::fs::remove_dir_all(&staging);
@@ -251,7 +249,7 @@ fn apply(
                 "SHA-256 mismatch for {file_name}: expected {expected}, got {digest} after {written} bytes. \
                  The download was deleted and nothing was installed."
             ),
-            false,
+            json,
         ));
     }
 
@@ -262,7 +260,7 @@ fn apply(
                 |error| {
                     CommandError::fatal(
                         format!("could not start the update installer: {error}"),
-                        false,
+                        json,
                     )
                 },
             )?;
@@ -279,20 +277,20 @@ fn apply(
             if target.scope == InstallScope::Machine && !Win32Elevation::new().is_elevated() {
                 return Err(CommandError::fatal(
                     "this copy lives under Program Files; restart RBU as administrator to update it",
-                    false,
+                    json,
                 ));
             }
             let staged = staging.join("staged");
             extract_zip(&payload, &staged).map_err(|error| {
                 CommandError::fatal(
                     format!("could not unpack the update archive: {error}"),
-                    false,
+                    json,
                 )
             })?;
             let exe = target.dir.join("rbu.exe");
             rbu_win32::spawn_portable_update(&staged, &target.dir, &exe, std::process::id())
                 .map_err(|error| {
-                    CommandError::fatal(format!("could not start the file update: {error}"), false)
+                    CommandError::fatal(format!("could not start the file update: {error}"), json)
                 })?;
             Ok(Applied {
                 digest,
@@ -303,7 +301,7 @@ fn apply(
 }
 
 /// The release asset name becomes a file name, so it must not carry a path.
-fn asset_file_name(plan: &UpdatePlan) -> Result<String, CommandError> {
+fn asset_file_name(plan: &UpdatePlan, json: bool) -> Result<String, CommandError> {
     let name = plan.download.name.as_str();
     if name.is_empty()
         || name.contains('/')
@@ -313,7 +311,7 @@ fn asset_file_name(plan: &UpdatePlan) -> Result<String, CommandError> {
     {
         return Err(CommandError::fatal(
             format!("unexpected asset name {name:?}"),
-            false,
+            json,
         ));
     }
     Ok(name.to_owned())
@@ -477,9 +475,8 @@ mod tests {
         assert!(error.contains("SHA256SUMS.txt"), "{error}");
     }
 
-    #[test]
-    fn asset_names_with_a_path_are_refused() {
-        let plan = UpdatePlan {
+    fn bad_asset_plan() -> UpdatePlan {
+        UpdatePlan {
             version: "0.5.0".into(),
             arch: Arch::X86_64,
             kind: AssetKind::Installer,
@@ -488,8 +485,56 @@ mod tests {
                 browser_download_url: String::new(),
             },
             checksums: asset("SHA256SUMS.txt"),
-        };
-        assert!(asset_file_name(&plan).is_err());
+        }
+    }
+
+    #[test]
+    fn asset_names_with_a_path_are_refused() {
+        let plan = bad_asset_plan();
+        assert!(asset_file_name(&plan, false).is_err());
+    }
+
+    #[test]
+    fn asset_file_name_json_error_carries_the_json_flag() {
+        let error = asset_file_name(&bad_asset_plan(), true).unwrap_err();
+        assert!(error.json);
+        assert!(!error.usage);
+        assert!(
+            error.message.contains("unexpected asset name"),
+            "{}",
+            error.message
+        );
+    }
+
+    #[test]
+    fn apply_with_invalid_asset_and_json_reports_a_json_error() {
+        let target = target(Arch::X86_64, InstallMode::Installed, InstallScope::PerUser);
+        // `apply` validates the asset name before any network or Win32 I/O.
+        let error = apply(&bad_asset_plan(), &target, "RBU/test", true)
+            .err()
+            .expect("invalid asset name must fail");
+        assert!(error.json);
+        assert!(!error.usage);
+        assert!(
+            error.message.contains("unexpected asset name"),
+            "{}",
+            error.message
+        );
+    }
+
+    #[test]
+    fn apply_with_invalid_asset_without_json_reports_a_plain_error() {
+        let target = target(Arch::X86_64, InstallMode::Installed, InstallScope::PerUser);
+        let error = apply(&bad_asset_plan(), &target, "RBU/test", false)
+            .err()
+            .expect("invalid asset name must fail");
+        assert!(!error.json);
+        assert!(!error.usage);
+        assert!(
+            error.message.contains("unexpected asset name"),
+            "{}",
+            error.message
+        );
     }
 
     #[test]
