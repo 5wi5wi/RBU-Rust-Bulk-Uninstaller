@@ -522,6 +522,25 @@ pub fn cmp_ignore_case(left: &str, right: &str) -> std::cmp::Ordering {
     left.to_lowercase().cmp(&right.to_lowercase())
 }
 
+/// Format a byte count Explorer-style, base 1024, capped at GB.
+///
+/// Labels stay `KB`/`MB`/`GB` (matching Windows Explorer and the historical
+/// GUI) even though the divisor is 1024, so CLI and GUI agree on every size.
+pub fn format_bytes(bytes: u64) -> String {
+    const UNITS: [&str; 4] = ["B", "KB", "MB", "GB"];
+    let mut value = bytes as f64;
+    let mut unit = 0;
+    while value >= 1024.0 && unit + 1 < UNITS.len() {
+        value /= 1024.0;
+        unit += 1;
+    }
+    if unit == 0 {
+        format!("{bytes} B")
+    } else {
+        format!("{value:.1} {}", UNITS[unit])
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -651,6 +670,19 @@ mod tests {
             !hostile.ends_with('.') && !hostile.ends_with(' '),
             "{hostile}"
         );
+    }
+
+    #[test]
+    fn formats_bytes_base_1024() {
+        assert_eq!(format_bytes(0), "0 B");
+        assert_eq!(format_bytes(512), "512 B");
+        assert_eq!(format_bytes(1023), "1023 B");
+        assert_eq!(format_bytes(1024), "1.0 KB");
+        assert_eq!(format_bytes(1536), "1.5 KB");
+        assert_eq!(format_bytes(1024 * 1024), "1.0 MB");
+        assert_eq!(format_bytes(1024 * 1024 * 1024), "1.0 GB");
+        assert_eq!(format_bytes(13_500_000), "12.9 MB");
+        assert_eq!(format_bytes(1_500_000_000), "1.4 GB");
     }
 
     #[test]

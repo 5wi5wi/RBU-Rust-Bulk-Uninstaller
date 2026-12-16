@@ -38,6 +38,9 @@ fn launch(command: &CommandSpec) -> Result<Box<dyn RunningProcess>, Win32Error> 
         .as_ref()
         .map_or(PCWSTR::null(), |path| PCWSTR(path.as_ptr()));
 
+    // Create the job before spawning so a job failure cannot leak a child.
+    let job = Win32Job::create()?;
+
     let startup = STARTUPINFOW {
         cb: std::mem::size_of::<STARTUPINFOW>() as u32,
         ..Default::default()
@@ -64,17 +67,17 @@ fn launch(command: &CommandSpec) -> Result<Box<dyn RunningProcess>, Win32Error> 
 
     let process = OwnedHandle(process_info.hProcess);
     let thread = OwnedHandle(process_info.hThread);
-    let job = Win32Job::create()?;
-    if let Err(error) = job.assign(process.0) {
-        // The child was created suspended and is not in the job yet, so nothing
-        // else will terminate it once these handles close.
-        // SAFETY: the handle is live and owned here; terminating it only ends
-        // the suspended child this call created.
+    // Declared after the owned handles so it drops first on error paths,
+    // terminating the still-suspended child while `process` is still open.
+    let mut guard = SuspendedProcessGuard::new(process.0, |handle| {
+        // SAFETY: the handle is live and owned by the caller for the whole
+        // guard lifetime; terminating it only ends the suspended child this
+        // call created. The guard never closes the handle itself.
         unsafe {
-            let _ = TerminateProcess(process.0, 1);
+            let _ = TerminateProcess(handle, 1);
         }
-        return Err(error);
-    }
+    });
+    job.assign(process.0)?;
 
     // SAFETY: the thread handle was returned by CreateProcessW and remains
     // valid until the owned handle is closed.
@@ -82,11 +85,53 @@ fn launch(command: &CommandSpec) -> Result<Box<dyn RunningProcess>, Win32Error> 
         return Err(Win32Error::last());
     }
 
+    guard.disarm();
     Ok(Box::new(Win32RunningProcess {
         process,
         job,
         pid: process_info.dwProcessId,
     }))
+}
+
+/// Terminates a still-suspended child on drop unless [`Self::disarm`]ed.
+///
+/// The guard does not own or close the process handle: the caller's
+/// `OwnedHandle` remains the sole owner. The termination callback is
+/// injectable so tests can assert drop/disarm behaviour with a fake instead
+/// of a real process; production passes a closure calling `TerminateProcess`.
+struct SuspendedProcessGuard<F>
+where
+    F: FnOnce(HANDLE),
+{
+    process: HANDLE,
+    terminate: Option<F>,
+}
+
+impl<F> SuspendedProcessGuard<F>
+where
+    F: FnOnce(HANDLE),
+{
+    fn new(process: HANDLE, terminate: F) -> Self {
+        Self {
+            process,
+            terminate: Some(terminate),
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.terminate.take();
+    }
+}
+
+impl<F> Drop for SuspendedProcessGuard<F>
+where
+    F: FnOnce(HANDLE),
+{
+    fn drop(&mut self) {
+        if let Some(terminate) = self.terminate.take() {
+            terminate(self.process);
+        }
+    }
 }
 
 struct Win32RunningProcess {
@@ -347,6 +392,42 @@ mod tests {
                 "{name} should be rejected"
             );
         }
+    }
+
+    #[test]
+    fn suspended_guard_terminates_on_drop_without_disarm() {
+        use std::cell::Cell;
+        use std::rc::Rc;
+
+        let terminated = Rc::new(Cell::new(0usize));
+        let seen = Rc::clone(&terminated);
+        let fake = HANDLE(0x1234usize as *mut std::ffi::c_void);
+        {
+            let _guard = SuspendedProcessGuard::new(fake, move |handle| {
+                seen.set(handle.0 as usize);
+            });
+        }
+        assert_eq!(terminated.get(), 0x1234, "guard should terminate on drop");
+    }
+
+    #[test]
+    fn suspended_guard_does_not_terminate_after_disarm() {
+        use std::cell::Cell;
+        use std::rc::Rc;
+
+        let terminated = Rc::new(Cell::new(false));
+        let seen = Rc::clone(&terminated);
+        let fake = HANDLE(0x5678usize as *mut std::ffi::c_void);
+        {
+            let mut guard = SuspendedProcessGuard::new(fake, move |_handle| {
+                seen.set(true);
+            });
+            guard.disarm();
+        }
+        assert!(
+            !terminated.get(),
+            "disarmed guard must not terminate on drop"
+        );
     }
 
     #[test]

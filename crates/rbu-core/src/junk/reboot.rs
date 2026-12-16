@@ -112,7 +112,21 @@ impl RebootScheduler {
                 continue;
             }
             let children = if self.fs.is_dir(&current) {
-                self.fs.read_dir_meta(&current).unwrap_or_default()
+                match self.fs.read_dir_meta(&current) {
+                    Ok(children) => children,
+                    Err(error) => {
+                        report.failures.push(RebootScheduleFailure {
+                            path: current.clone(),
+                            kind: RebootDeleteErrorKind::Io,
+                            message: format!(
+                                "failed to read directory {} for reboot scheduling: {error}",
+                                current.display()
+                            ),
+                        });
+                        mark_parent(&mut compromised, depth);
+                        continue;
+                    }
+                }
             } else {
                 Vec::new()
             };
@@ -375,6 +389,99 @@ mod tests {
 
         assert!(report.scheduled.is_empty());
         assert!(report.blocked_by_elevation());
+    }
+
+    /// Delegates to `inner` except `read_dir_meta` fails for one directory.
+    struct FailingReadDirMetaFs {
+        inner: InMemoryFileSystem,
+        failing: PathBuf,
+    }
+
+    impl crate::ports::FileSystem for FailingReadDirMetaFs {
+        fn read_dir(&self, path: &Path) -> std::io::Result<Vec<crate::ports::DirEntryInfo>> {
+            self.inner.read_dir(path)
+        }
+
+        fn read_to_string(&self, path: &Path) -> std::io::Result<String> {
+            self.inner.read_to_string(path)
+        }
+
+        fn read_prefix(&self, path: &Path, limit: usize) -> std::io::Result<Vec<u8>> {
+            self.inner.read_prefix(path, limit)
+        }
+
+        fn exists(&self, path: &Path) -> bool {
+            self.inner.exists(path)
+        }
+
+        fn is_dir(&self, path: &Path) -> bool {
+            self.inner.is_dir(path)
+        }
+
+        fn file_size(&self, path: &Path) -> Option<u64> {
+            self.inner.file_size(path)
+        }
+
+        fn is_reparse_point(&self, path: &Path) -> bool {
+            self.inner.is_reparse_point(path)
+        }
+
+        fn read_dir_meta(&self, path: &Path) -> std::io::Result<Vec<crate::ports::DirEntryMeta>> {
+            if path == self.failing {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "access denied reading directory",
+                ));
+            }
+            self.inner.read_dir_meta(path)
+        }
+    }
+
+    #[test]
+    fn unreadable_directory_is_an_io_failure_and_compromises_its_parent() {
+        let root = Path::new(r"C:\Program Files\Demo");
+        let blocked = root.join("blocked");
+        let readable = root.join("readable.txt");
+        let inner = InMemoryFileSystem::new()
+            .with_file(blocked.join("hidden.bin"), b"x")
+            .with_file(&readable, b"y");
+        let fs = FailingReadDirMetaFs {
+            inner,
+            failing: blocked.clone(),
+        };
+        let deleter = Arc::new(RecordingDeleter::default());
+
+        let report = RebootScheduler::new(Arc::new(fs), deleter.clone()).schedule(root);
+
+        assert!(
+            report.failures.iter().any(|failure| {
+                failure.path == blocked
+                    && failure.kind == RebootDeleteErrorKind::Io
+                    && failure.message.contains("access denied")
+            }),
+            "the unreadable directory must be an Io failure naming the error: {report:?}"
+        );
+        assert!(
+            !report.scheduled.contains(&blocked),
+            "the unreadable directory must not be scheduled: {report:?}"
+        );
+        assert!(
+            !report.scheduled.contains(&root.to_path_buf()),
+            "the parent cannot be empty at boot once a child failed: {report:?}"
+        );
+        assert!(
+            !report
+                .scheduled
+                .iter()
+                .any(|path| path.ends_with("hidden.bin")),
+            "children of the unreadable directory are never descended into: {report:?}"
+        );
+        assert!(
+            report.scheduled.contains(&readable),
+            "a readable sibling is still scheduled: {report:?}"
+        );
+        assert!(!deleter.order().contains(&"blocked".to_owned()));
+        assert!(!deleter.order().contains(&"Demo".to_owned()));
     }
 
     #[test]

@@ -225,6 +225,11 @@ fn apply(
             json,
         )
     })?;
+    // Armed for every path below: download/hash failures, elevation rejection,
+    // extract/launch/spawn errors all drop it and remove `staging`. Only a
+    // successful handoff disarms it (the installer needs its payload; the
+    // portable helper removes the parent staging dir in its `finally`).
+    let staging_guard = rbu_win32::StagingGuard::new(staging.clone());
     let payload = staging.join(&file_name);
     let written = http_download(
         &plan.download.browser_download_url,
@@ -234,16 +239,13 @@ fn apply(
         MAX_ASSET_BYTES,
     )
     .map_err(|error| {
-        let _ = std::fs::remove_dir_all(&staging);
         CommandError::fatal(format!("could not download {file_name}: {error}"), json)
     })?;
 
     let digest = sha256_file(&payload).map_err(|error| {
-        let _ = std::fs::remove_dir_all(&staging);
         CommandError::fatal(format!("could not hash {file_name}: {error}"), json)
     })?;
     if digest != expected {
-        let _ = std::fs::remove_dir_all(&staging);
         return Err(CommandError::fatal(
             format!(
                 "SHA-256 mismatch for {file_name}: expected {expected}, got {digest} after {written} bytes. \
@@ -264,6 +266,7 @@ fn apply(
                     )
                 },
             )?;
+            staging_guard.keep();
             Ok(Applied {
                 digest,
                 message:
@@ -287,11 +290,12 @@ fn apply(
                     json,
                 )
             })?;
-            let exe = target.dir.join("rbu.exe");
-            rbu_win32::spawn_portable_update(&staged, &target.dir, &exe, std::process::id())
+            // `None`: the CLI must not relaunch itself after the file swap.
+            rbu_win32::spawn_portable_update(&staged, &target.dir, None, std::process::id())
                 .map_err(|error| {
                     CommandError::fatal(format!("could not start the file update: {error}"), json)
                 })?;
+            staging_guard.keep();
             Ok(Applied {
                 digest,
                 message: "file update queued; the swap runs after this process exits".into(),

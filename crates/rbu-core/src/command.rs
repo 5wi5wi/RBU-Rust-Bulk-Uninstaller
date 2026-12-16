@@ -101,7 +101,7 @@ pub fn parse_command(raw: &str, fs: &dyn FileSystem) -> ParsedCommand {
 
     let expanded = expand_env_vars(trimmed);
 
-    if trimmed.starts_with('"') {
+    if expanded.starts_with('"') {
         return parse_quoted(&expanded, fs);
     }
 
@@ -456,6 +456,36 @@ mod tests {
     fn parses_quoted_program() {
         let fs = fs_with(&[r"C:\Program Files\Demo\unins000.exe"]);
         let parsed = parse_command(r#""C:\Program Files\Demo\unins000.exe" /S"#, &fs);
+        assert_eq!(
+            parsed.program,
+            PathBuf::from(r"C:\Program Files\Demo\unins000.exe")
+        );
+        assert_eq!(parsed.arguments, vec!["/S"]);
+        assert!(parsed.program_exists);
+    }
+
+    #[test]
+    fn env_expansion_introducing_leading_quote_uses_quoted_parsing() {
+        let var = "RBU_TEST_L1_QUOTED_ENV_CMD";
+        std::env::set_var(var, r#""C:\Program Files\Demo\unins000.exe" /S"#);
+        let fs = fs_with(&[r"C:\Program Files\Demo\unins000.exe"]);
+        let parsed = parse_command(&format!("%{var}%"), &fs);
+        std::env::remove_var(var);
+        assert_eq!(
+            parsed.program,
+            PathBuf::from(r"C:\Program Files\Demo\unins000.exe")
+        );
+        assert_eq!(parsed.arguments, vec!["/S"]);
+        assert!(parsed.program_exists);
+    }
+
+    #[test]
+    fn quoted_env_expansion_inside_quotes_uses_expanded_program() {
+        let var = "RBU_TEST_L1_QUOTED_ENV_PATH";
+        std::env::set_var(var, r"C:\Program Files\Demo\unins000.exe");
+        let fs = fs_with(&[r"C:\Program Files\Demo\unins000.exe"]);
+        let parsed = parse_command(&format!(r#""%{var}%" /S"#), &fs);
+        std::env::remove_var(var);
         assert_eq!(
             parsed.program,
             PathBuf::from(r"C:\Program Files\Demo\unins000.exe")

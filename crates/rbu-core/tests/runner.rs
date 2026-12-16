@@ -479,6 +479,42 @@ fn custom_quiet_override_is_scoped_to_its_app_and_to_quiet_mode() {
 }
 
 #[test]
+fn whitespace_quiet_override_preserves_interactive_fallback() {
+    let dir = tempfile::tempdir().unwrap();
+    let launcher = FakeLauncher::new([Behavior::Exit(1), Behavior::Exit(1), Behavior::Exit(1)]);
+    let mut options = base_options();
+    assert!(options.quiet, "test requires quiet mode");
+    options.quiet_overrides.insert("demo".into(), "   ".into());
+    let summary = run(
+        vec![app(
+            dir.path(),
+            "demo",
+            InstallerType::Unknown,
+            AppSource::Registry,
+            false,
+        )],
+        options,
+        deps(
+            launcher.clone(),
+            FakeRestore::ok(),
+            FakeControl::empty(),
+            FakeAppx::new(),
+        ),
+    );
+    assert_eq!(summary.results[0].status, QueueItemStatus::Failed);
+    assert_eq!(
+        summary.results[0].attempts, 1,
+        "a whitespace-only override must not flip the interactive fallback to a retryable silent run"
+    );
+    assert_eq!(launcher.commands().len(), 1);
+    assert!(
+        launcher.commands()[0].ends_with(" /uninstall"),
+        "no override tokens should be appended: {}",
+        launcher.commands()[0]
+    );
+}
+
+#[test]
 fn reboot_exit_code_is_reported() {
     let dir = tempfile::tempdir().unwrap();
     let launcher = FakeLauncher::new([Behavior::Exit(3010)]);

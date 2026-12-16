@@ -1,6 +1,7 @@
 use std::cmp::Ordering;
 
 use rbu_core::ports::FileSystem;
+use rbu_core::util::format_bytes;
 use rbu_core::{AppEntry, CertificateStatus, DiscoveryReport};
 
 use crate::cli::{ListArgs, SortField};
@@ -60,7 +61,7 @@ pub fn run(args: ListArgs, context: &Context) -> Result<ExitStatus, CommandError
             source_name(app.source),
             installer_name(app.installer_type),
             app.estimated_size_bytes
-                .map(human_size)
+                .map(format_bytes)
                 .unwrap_or_else(|| "-".into()),
         ));
     }
@@ -142,26 +143,12 @@ fn option_order<T: Ord>(left: Option<T>, right: Option<T>, desc: bool) -> Orderi
     }
 }
 
-fn human_size(bytes: u64) -> String {
-    const UNITS: [&str; 4] = ["B", "KB", "MB", "GB"];
-    let mut value = bytes as f64;
-    let mut unit = 0;
-    while value >= 1000.0 && unit + 1 < UNITS.len() {
-        value /= 1000.0;
-        unit += 1;
-    }
-    if unit == 0 {
-        format!("{bytes} B")
-    } else {
-        format!("{value:.1} {}", UNITS[unit])
-    }
-}
-
 #[cfg(test)]
 mod tests {
-    use super::{human_size, keep_app, option_order, sort_apps};
+    use super::{keep_app, option_order, sort_apps};
     use crate::cli::{ListArgs, SortField};
     use rbu_core::ports::FileSystem;
+    use rbu_core::util::format_bytes;
     use rbu_core::{
         AppEntry, AppSource, CertificateStatus, DirEntryInfo, RegistryHive, RegistryKey,
         RegistryView,
@@ -356,8 +343,8 @@ mod tests {
 
     #[test]
     fn formats_human_readable_sizes() {
-        assert_eq!(human_size(512), "512 B");
-        assert_eq!(human_size(13_500_000), "13.5 MB");
-        assert_eq!(human_size(1_500_000_000), "1.5 GB");
+        assert_eq!(format_bytes(512), "512 B");
+        assert_eq!(format_bytes(13_500_000), "12.9 MB");
+        assert_eq!(format_bytes(1_500_000_000), "1.4 GB");
     }
 }

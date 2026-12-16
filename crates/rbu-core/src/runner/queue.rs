@@ -625,8 +625,10 @@ fn command_for(app: &AppEntry, shared: &Shared) -> Result<(CommandSpec, bool), S
             .get(&app.id)
             .and_then(|extra| quiet_override_tokens(extra).ok())
         {
-            spec.push_arguments(tokens);
-            overridden = true;
+            if !tokens.is_empty() {
+                spec.push_arguments(tokens);
+                overridden = true;
+            }
         }
     }
     Ok((spec, interactive && !overridden))

@@ -133,10 +133,24 @@ fn collect_appdata(
     found: &mut Vec<ScannedPath>,
 ) {
     let variants = name_variants(app);
+    // `variants` also contains the bare publisher, so it alone cannot tell an
+    // app folder named after its publisher (Spotify) from a publisher
+    // container (Acme for Acme Editor). The display-name variants can.
+    let display_variants = app_name_variants(&app.display_name);
     let publisher = app.publisher.as_deref().map(normalize_name_key);
 
     for root in &snapshot.roots {
         for (path, leaf_key) in &root.dirs {
+            if variants.contains(leaf_key) && display_variants.contains(leaf_key) {
+                found.push(ScannedPath {
+                    app_index,
+                    path: path.clone(),
+                    kind: JunkKind::AppDataDirectory,
+                    role: PathRole::AppDataDirectory,
+                    target: None,
+                });
+                continue;
+            }
             let is_publisher = publisher.as_deref() == Some(leaf_key.as_str());
             if is_publisher {
                 // Publisher folders are only expanded for actual publisher
@@ -144,7 +158,13 @@ fn collect_appdata(
                 let children = publisher_children
                     .entry(path.clone())
                     .or_insert_with(|| child_dirs(snapshot.fs, path));
-                if children.is_empty() {
+                // Empty means no entries at all: loose files count too, and
+                // an unreadable folder is treated as not empty.
+                let is_empty = snapshot
+                    .fs
+                    .read_dir(path)
+                    .is_ok_and(|entries| entries.is_empty());
+                if is_empty {
                     found.push(ScannedPath {
                         app_index,
                         path: path.clone(),
@@ -529,6 +549,109 @@ mod tests {
             })
             .collect();
         assert!(names.contains(&"Acme Editor".to_string()));
+    }
+
+    #[test]
+    fn file_only_publisher_directory_is_not_emitted_as_publisher_directory() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let paths = SystemPaths::for_test(temp.path());
+        let app = app();
+        let appdata = paths.appdata.clone().unwrap();
+        let publisher_dir = appdata.join("Acme");
+        let fs = InMemoryFileSystem::new().with_file(publisher_dir.join("loose.txt"), b"x");
+        let snapshot = AppDataSnapshot::capture(&fs, &paths);
+        let mut children = HashMap::new();
+        let mut found = Vec::new();
+        collect_appdata(&snapshot, &app, 0, &mut children, &mut found);
+        assert!(
+            !found.iter().any(|candidate| {
+                candidate.path == publisher_dir && candidate.kind == JunkKind::PublisherDirectory
+            }),
+            "a publisher folder holding loose files is not empty: {found:?}",
+            found = found
+                .iter()
+                .map(|candidate| (&candidate.path, candidate.kind))
+                .collect::<Vec<_>>()
+        );
+        assert!(
+            !found
+                .iter()
+                .any(|candidate| candidate.path == publisher_dir),
+            "a file-only publisher folder must not be emitted at all: {found:?}",
+            found = found
+                .iter()
+                .map(|candidate| (&candidate.path, candidate.kind))
+                .collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn app_named_after_its_publisher_is_emitted_as_appdata_directory() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let paths = SystemPaths::for_test(temp.path());
+        let mut named = AppEntry::new("spotify", "Spotify", AppSource::Registry);
+        named.publisher = Some("Spotify".into());
+        let appdata = paths.appdata.clone().unwrap();
+        let app_dir = appdata.join("Spotify");
+        let fs = InMemoryFileSystem::new().with_file(app_dir.join("data.bin"), b"x");
+        let snapshot = AppDataSnapshot::capture(&fs, &paths);
+        let mut children = HashMap::new();
+        let mut found = Vec::new();
+        collect_appdata(&snapshot, &named, 0, &mut children, &mut found);
+        assert!(
+            found.iter().any(|candidate| {
+                candidate.path == app_dir && candidate.kind == JunkKind::AppDataDirectory
+            }),
+            "display_name == publisher must not be skipped as a container: {found:?}",
+            found = found
+                .iter()
+                .map(|candidate| (&candidate.path, candidate.kind))
+                .collect::<Vec<_>>()
+        );
+        assert!(
+            !found.iter().any(|candidate| {
+                candidate.path == app_dir && candidate.kind == JunkKind::PublisherDirectory
+            }),
+            "the app folder itself is not an empty publisher folder: {found:?}",
+            found = found
+                .iter()
+                .map(|candidate| (&candidate.path, candidate.kind))
+                .collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn publisher_container_with_matching_child_is_expanded_not_emitted_as_appdata() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let paths = SystemPaths::for_test(temp.path());
+        let app = app();
+        let appdata = paths.appdata.clone().unwrap();
+        let container = appdata.join("Acme");
+        let child = container.join("Acme Editor");
+        let fs = InMemoryFileSystem::new().with_file(child.join("cache.bin"), b"x");
+        let snapshot = AppDataSnapshot::capture(&fs, &paths);
+        let mut children = HashMap::new();
+        let mut found = Vec::new();
+        collect_appdata(&snapshot, &app, 0, &mut children, &mut found);
+        assert!(
+            !found.iter().any(|candidate| candidate.path == container),
+            "a publisher container must not be emitted itself: {found:?}",
+            found = found
+                .iter()
+                .map(|candidate| (&candidate.path, candidate.kind))
+                .collect::<Vec<_>>()
+        );
+        assert!(
+            found
+                .iter()
+                .any(|candidate| candidate.path == child
+                    && candidate.kind == JunkKind::AppDataDirectory),
+            "the matching app child inside the publisher container must still be emitted: {found:?}",
+            found = found
+                .iter()
+                .map(|candidate| (&candidate.path, candidate.kind))
+                .collect::<Vec<_>>()
+        );
     }
 
     #[test]

@@ -3,7 +3,7 @@
 use std::fs;
 
 use rbu_core::update::{extract_zip, AssetKind};
-use rbu_win32::UpdateLaunchError;
+use rbu_win32::{StagingGuard, UpdateLaunchError};
 
 use super::PreparedUpdate;
 
@@ -48,19 +48,30 @@ fn launch_portable(prepared: &PreparedUpdate, elevated: bool) -> Result<(), Stri
     }
     let staged = prepared.staged_dir();
     let _ = fs::remove_dir_all(&staged);
+    // Guard only `staged`: on error the caller keeps `PreparedUpdate`
+    // (payload + temp_dir) for retry; on success the helper owns cleanup.
+    let staging_guard = StagingGuard::new(staged.clone());
     fs::create_dir_all(&staged)
         .map_err(|error| format!("could not create {}: {error}", staged.display()))?;
     extract_zip(&prepared.payload, &staged)
         .map_err(|error| format!("could not unpack the update archive: {error}"))?;
     let gui = prepared.target_dir.join("rbu-gui.exe");
-    rbu_win32::spawn_portable_update(&staged, &prepared.target_dir, &gui, std::process::id())
-        .map(drop)
-        .map_err(|error| format!("could not start the file update: {error}"))
+    rbu_win32::spawn_portable_update(
+        &staged,
+        &prepared.target_dir,
+        Some(&gui),
+        std::process::id(),
+    )
+    .map(drop)
+    .map_err(|error| format!("could not start the file update: {error}"))?;
+    staging_guard.keep();
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
-    use super::launch_error_message;
+    use super::*;
+    use rbu_core::update::{Arch, ReleaseAsset};
     use rbu_win32::UpdateLaunchError;
 
     #[test]
@@ -79,5 +90,41 @@ mod tests {
             launch_error_message(UpdateLaunchError::Failed("could not start".into())),
             "could not start"
         );
+    }
+
+    #[test]
+    fn failed_extract_cleans_only_the_staged_subdirectory() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let temp_dir = dir.path().join("prepared");
+        std::fs::create_dir_all(&temp_dir).expect("prepared dir");
+        let payload = temp_dir.join("rbu.zip");
+        std::fs::write(&payload, b"not a zip").expect("payload");
+        let prepared = PreparedUpdate {
+            plan: rbu_core::update::UpdatePlan {
+                version: "0.5.0".into(),
+                arch: Arch::X86_64,
+                kind: AssetKind::Portable,
+                download: ReleaseAsset {
+                    name: "rbu.zip".into(),
+                    browser_download_url: "https://example.invalid/rbu.zip".into(),
+                },
+                checksums: ReleaseAsset {
+                    name: "SHA256SUMS.txt".into(),
+                    browser_download_url: "https://example.invalid/SHA256SUMS.txt".into(),
+                },
+            },
+            scope: rbu_core::update::InstallScope::PerUser,
+            target_dir: dir.path().join("target"),
+            temp_dir: temp_dir.clone(),
+            payload: payload.clone(),
+        };
+        let staged = prepared.staged_dir();
+
+        let error = launch_portable(&prepared, false).expect_err("bad zip must fail");
+
+        assert!(error.contains("could not unpack"), "{error}");
+        assert!(!staged.exists(), "extract failure must clean staged");
+        assert!(temp_dir.exists(), "prepared temp_dir is retained for retry");
+        assert!(payload.exists(), "payload is retained for retry");
     }
 }

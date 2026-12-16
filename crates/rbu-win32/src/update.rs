@@ -183,25 +183,65 @@ pub fn cleanup_stale_update_temp() -> usize {
     cleanup_stale_update_temp_in(&root, std::process::id())
 }
 
+/// Removes its directory on drop unless [`keep`](Self::keep) was called, so
+/// every early return in an update flow cleans up its staging directory while
+/// a successful handoff (installer or portable helper) keeps it.
+pub struct StagingGuard {
+    dir: PathBuf,
+    armed: bool,
+}
+
+impl StagingGuard {
+    pub fn new(dir: PathBuf) -> Self {
+        Self { dir, armed: true }
+    }
+
+    /// Disarm the guard: the caller (or the detached helper) owns the directory now.
+    pub fn keep(mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for StagingGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+}
+
 /// A PowerShell literal: single quotes, with embedded quotes doubled.
 fn ps_literal(path: &Path) -> String {
     format!("'{}'", path.to_string_lossy().replace('\'', "''"))
 }
 
-/// The detached helper that replaces a portable copy once the GUI has exited.
+/// The detached helper that replaces a portable copy once the old process exits.
 ///
 /// Windows locks running executables, so the copy happens after the process is
 /// gone. Everything is a single-quoted literal, and the script is run with
-/// `-File` so no shell ever parses a path.
-pub fn portable_update_script(staged: &Path, target: &Path, gui: &Path, pid: u32) -> String {
+/// `-File` so no shell ever parses a path. When `relaunch_exe` is `Some`, the
+/// helper relaunches that executable after the swap (the GUI); when it is
+/// `None` (the CLI) there is no relaunch at all.
+pub fn portable_update_script(
+    staged: &Path,
+    target: &Path,
+    relaunch_exe: Option<&Path>,
+    pid: u32,
+) -> String {
+    let gui_line =
+        relaunch_exe.map_or_else(String::new, |gui| format!("$gui = {}\n", ps_literal(gui)));
+    let relaunch_line = if relaunch_exe.is_some() {
+        "\n    Start-Process -FilePath $gui -WorkingDirectory $target\n"
+    } else {
+        ""
+    };
     format!(
         r#"# RBU portable update helper.
 $ErrorActionPreference = 'Stop'
 $targetPid = {pid}
 $staged = {staged}
 $target = {target}
-$gui = {gui}
-
+{gui_line}
 try {{
     $deadline = [DateTime]::UtcNow.AddSeconds({wait})
     while ([DateTime]::UtcNow -lt $deadline) {{
@@ -212,9 +252,7 @@ try {{
     Get-ChildItem -LiteralPath $staged -Force | ForEach-Object {{
         Copy-Item -LiteralPath $_.FullName -Destination $target -Recurse -Force
     }}
-
-    Start-Process -FilePath $gui -WorkingDirectory $target
-}}
+{relaunch_line}}}
 finally {{
     Remove-Item -LiteralPath (Split-Path -Parent $staged) -Recurse -Force -ErrorAction SilentlyContinue
     Remove-Item -LiteralPath $MyInvocation.MyCommand.Path -Force -ErrorAction SilentlyContinue
@@ -222,7 +260,8 @@ finally {{
 "#,
         staged = ps_literal(staged),
         target = ps_literal(target),
-        gui = ps_literal(gui),
+        gui_line = gui_line,
+        relaunch_line = relaunch_line,
         wait = PORTABLE_WAIT_SECONDS,
     )
 }
@@ -240,13 +279,13 @@ fn powershell() -> PathBuf {
 pub fn spawn_portable_update(
     staged: &Path,
     target: &Path,
-    gui: &Path,
+    relaunch_exe: Option<&Path>,
     pid: u32,
 ) -> Result<PathBuf, Win32Error> {
     let root = rbu_core::staging::staging_root().ok_or_else(|| {
         Win32Error::Message("could not resolve %LOCALAPPDATA% for the updater script".into())
     })?;
-    let script = portable_update_script(staged, target, gui, pid);
+    let script = portable_update_script(staged, target, relaunch_exe, pid);
     // PowerShell 5.1 reads a BOM-less script as ANSI, which mangles non-ASCII
     // user names in the paths above.
     let mut body = Vec::with_capacity(script.len() + 3);
@@ -300,7 +339,7 @@ mod tests {
         let script = portable_update_script(
             Path::new(r"C:\Temp\rbu-update-0.4.0\staged"),
             Path::new(r"C:\Users\ana\AppData\Local\Programs\RBU"),
-            Path::new(r"C:\Program Files\RBU\rbu-gui.exe"),
+            Some(Path::new(r"C:\Program Files\RBU\rbu-gui.exe")),
             4242,
         );
         assert!(script.contains("$targetPid = 4242"));
@@ -311,11 +350,28 @@ mod tests {
     }
 
     #[test]
+    fn script_without_relaunch_skips_gui_and_start_process() {
+        let script = portable_update_script(
+            Path::new(r"C:\Temp\rbu-update-0.4.0\staged"),
+            Path::new(r"C:\Users\ana\AppData\Local\Programs\RBU"),
+            None,
+            4242,
+        );
+        assert!(!script.contains("Start-Process"), "{script}");
+        assert!(!script.contains("$gui"), "{script}");
+        // The swap itself is unchanged: wait for the old pid, copy, clean up.
+        assert!(script.contains("$targetPid = 4242"));
+        assert!(script.contains("AddSeconds(60)"));
+        assert!(script.contains("Copy-Item"));
+        assert!(script.contains("Remove-Item"));
+    }
+
+    #[test]
     fn script_escapes_quotes_in_paths() {
         let script = portable_update_script(
             Path::new(r"C:\Temp\o'brien\staged"),
             Path::new(r"C:\Temp\o'brien\rbu"),
-            Path::new(r"C:\Temp\o'brien\rbu\rbu-gui.exe"),
+            Some(Path::new(r"C:\Temp\o'brien\rbu\rbu-gui.exe")),
             7,
         );
         assert!(script.contains(r"$target = 'C:\Temp\o''brien\rbu'"));
@@ -434,5 +490,31 @@ mod tests {
         let temp = tempfile::tempdir().expect("temp dir");
         let missing = temp.path().join("no-such-directory");
         assert_eq!(cleanup_stale_update_temp_in(&missing, 1), 0);
+    }
+
+    #[test]
+    fn staging_guard_removes_its_directory_on_drop() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let staging = temp.path().join("staging");
+        std::fs::create_dir_all(staging.join("nested")).expect("staging dir");
+        std::fs::write(staging.join("nested").join("payload"), b"x").expect("payload");
+
+        drop(StagingGuard::new(staging.clone()));
+
+        assert!(
+            !staging.exists(),
+            "an armed guard must remove its directory"
+        );
+    }
+
+    #[test]
+    fn kept_staging_guard_leaves_its_directory() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let staging = temp.path().join("staging");
+        std::fs::create_dir_all(&staging).expect("staging dir");
+
+        StagingGuard::new(staging.clone()).keep();
+
+        assert!(staging.exists(), "a kept guard must leave its directory");
     }
 }

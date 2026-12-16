@@ -52,5 +52,5 @@ pub use startup::{scheduled_task_location, scheduled_task_scope, Win32StartupSto
 pub use update::{
     cleanup_stale_update_temp, cleanup_stale_update_temp_in, installer_arguments, installer_launch,
     launch_installer, launch_installer_checked, spawn_portable_update, InstallerLaunch,
-    UpdateLaunchError,
+    StagingGuard, UpdateLaunchError,
 };

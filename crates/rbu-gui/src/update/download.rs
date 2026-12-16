@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 use rbu_core::update::{
     expected_digest, parse_checksums, select_assets, InstallScope, Sha256Digest, UpdatePlan,
 };
+use rbu_win32::StagingGuard;
 
 use super::{current_version, get_following_validated_redirects, UpdateInfo, UpdateTarget};
 
@@ -51,33 +52,6 @@ pub struct PreparedUpdate {
 impl PreparedUpdate {
     pub fn staged_dir(&self) -> PathBuf {
         self.temp_dir.join("staged")
-    }
-}
-
-/// Removes the staging directory on drop unless [`keep`](Self::keep) was
-/// called, so every early return in `prepare` cleans up while a verified
-/// payload survives.
-struct StagingGuard {
-    dir: PathBuf,
-    armed: bool,
-}
-
-impl StagingGuard {
-    fn new(dir: PathBuf) -> Self {
-        Self { dir, armed: true }
-    }
-
-    /// Disarm the guard: the caller owns the directory now.
-    fn keep(mut self) {
-        self.armed = false;
-    }
-}
-
-impl Drop for StagingGuard {
-    fn drop(&mut self) {
-        if self.armed {
-            let _ = fs::remove_dir_all(&self.dir);
-        }
     }
 }
 

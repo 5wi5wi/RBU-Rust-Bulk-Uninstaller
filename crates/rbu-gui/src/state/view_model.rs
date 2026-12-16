@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
-use rbu_core::util::InstallOwnerIndex;
+use rbu_core::util::{format_bytes, InstallOwnerIndex};
 use rbu_core::{
     AppEntry, AppSource, Architecture, CertificateStatus, InstallerType, QuietSupport,
     RegistryHive, RegistryView,
@@ -591,21 +591,7 @@ impl AppListModel {
 }
 
 pub fn format_size(bytes: Option<u64>) -> String {
-    let Some(bytes) = bytes else {
-        return "—".into();
-    };
-    const UNITS: [&str; 4] = ["B", "KB", "MB", "GB"];
-    let mut value = bytes as f64;
-    let mut unit = 0;
-    while value >= 1024.0 && unit + 1 < UNITS.len() {
-        value /= 1024.0;
-        unit += 1;
-    }
-    if unit == 0 {
-        format!("{bytes} B")
-    } else {
-        format!("{value:.1} {}", UNITS[unit])
-    }
+    bytes.map_or_else(|| "—".into(), format_bytes)
 }
 
 pub fn format_date(date: Option<Date>) -> String {
