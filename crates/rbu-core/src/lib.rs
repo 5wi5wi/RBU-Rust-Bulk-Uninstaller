@@ -40,7 +40,7 @@ pub use dead_registry::{
     backup_directory as dead_registry_backup_directory, is_dead_registry_entry,
     remove_dead_registry_entries, requires_elevation, DeadRegistryRemovalResult,
 };
-pub use engine::{DiscoveryEngine, DiscoveryOptions};
+pub use engine::{DiscoveryEngine, DiscoveryOptions, DiscoverySources};
 pub use error::ProviderError;
 pub use export::{
     app_id_list, csv_bytes, installer_name, json_bytes, parse_app_id_list, source_name,

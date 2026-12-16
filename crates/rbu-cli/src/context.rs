@@ -4,19 +4,13 @@ use std::sync::{Arc, OnceLock};
 
 use rbu_core::junk::JunkScanner;
 use rbu_core::ports::{
-    AppProvider, FileRemover, FileSystem, FileWriter, KnownFolder, KnownFolderError,
-    RealFileSystem, RealFileWriter, RebootDeleter, RegistryReader, RegistryWriter,
-    RestorePointService, ShortcutResolver, SignatureVerifier,
-};
-use rbu_core::providers::{
-    AppxAppProvider, ChocolateyAppProvider, EaAppProvider, EpicAppProvider, GogAppProvider,
-    MsiAppProvider, OrphanScanner, RegistryAppProvider, ScoopAppProvider, SteamAppProvider,
-    UbisoftAppProvider, WingetAppProvider,
+    FileRemover, FileSystem, FileWriter, KnownFolder, KnownFolderError, RealFileSystem,
+    RealFileWriter, RebootDeleter, RegistryReader, RegistryWriter, RestorePointService,
+    ShortcutResolver, SignatureVerifier,
 };
 use rbu_core::runner::{ProcessControl, ProcessLauncher, Sleeper, SystemSleeper};
-use rbu_core::signature::SignatureVerification;
 use rbu_core::{
-    DiscoveryEngine, DiscoveryOptions, ElevationService, InstallerHeuristics, StartupManager,
+    DiscoveryEngine, DiscoveryOptions, DiscoverySources, ElevationService, StartupManager,
     StartupStore, SystemPaths,
 };
 use rbu_win32::{
@@ -94,48 +88,22 @@ impl Context {
     /// provider setup and the signature-cache read entirely.
     pub fn discovery(&self) -> &DiscoveryEngine {
         self.discovery.get_or_init(|| {
-            let providers: Vec<Box<dyn AppProvider>> = vec![
-                Box::new(RegistryAppProvider::new(self.registry.clone())),
-                Box::new(MsiAppProvider::new(Arc::new(Win32MsiProducts::new()))),
-                Box::new(AppxAppProvider::new(Arc::new(Win32AppxPackages::new()))),
-                Box::new(WingetAppProvider::new(
-                    self.fs.clone(),
-                    self.paths.winget_packages.clone(),
-                )),
-                Box::new(ScoopAppProvider::new(
-                    self.fs.clone(),
-                    self.paths.scoop_root.clone(),
-                )),
-                Box::new(ChocolateyAppProvider::new(
-                    self.fs.clone(),
-                    self.paths.chocolatey_lib.clone(),
-                )),
-                Box::new(SteamAppProvider::new(
-                    self.fs.clone(),
-                    self.paths.steam_root.clone(),
-                )),
-                Box::new(EpicAppProvider::new(
-                    self.fs.clone(),
-                    self.paths.epic_manifests.clone(),
-                )),
-                Box::new(GogAppProvider::new(self.registry.clone())),
-                Box::new(EaAppProvider::new(self.registry.clone())),
-                Box::new(UbisoftAppProvider::new(self.registry.clone())),
-            ];
-
-            let orphan = OrphanScanner::new(self.fs.clone(), &self.paths);
             let verifier: Arc<dyn SignatureVerifier> = Arc::new(Win32SignatureVerifier::new());
             let options = DiscoveryOptions {
                 verify_signatures: self.verify_signatures,
                 ..DiscoveryOptions::default()
             };
-            DiscoveryEngine::new(
-                providers,
-                Some(orphan),
-                Some(SignatureVerification::new(self.fs.clone(), verifier)),
+            DiscoveryEngine::default_windows(
+                DiscoverySources {
+                    fs: self.fs.clone(),
+                    registry: self.registry.clone(),
+                    msi_products: Arc::new(Win32MsiProducts::new()),
+                    appx_packages: Arc::new(Win32AppxPackages::new()),
+                    signature_verifier: verifier,
+                },
+                &self.paths,
                 options,
             )
-            .with_heuristics(InstallerHeuristics::new(self.fs.clone()))
         })
     }
 

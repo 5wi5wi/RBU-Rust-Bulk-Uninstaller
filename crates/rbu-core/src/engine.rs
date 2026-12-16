@@ -1,10 +1,19 @@
+use std::sync::Arc;
+
 use rayon::prelude::*;
 
 use crate::dedupe::dedupe;
 use crate::heuristics::InstallerHeuristics;
 use crate::model::{AppEntry, DiscoveryReport, ProviderFailure};
-use crate::ports::AppProvider;
-use crate::providers::orphan::OrphanScanner;
+use crate::paths::SystemPaths;
+use crate::ports::{
+    AppProvider, AppxPackageSource, FileSystem, MsiProductSource, RegistryReader, SignatureVerifier,
+};
+use crate::providers::{
+    AppxAppProvider, ChocolateyAppProvider, EaAppProvider, EpicAppProvider, GogAppProvider,
+    MsiAppProvider, OrphanScanner, RegistryAppProvider, ScoopAppProvider, SteamAppProvider,
+    UbisoftAppProvider, WingetAppProvider,
+};
 use crate::signature::SignatureVerification;
 
 /// Controls optional discovery passes.
@@ -23,6 +32,20 @@ impl Default for DiscoveryOptions {
             scan_orphans: true,
         }
     }
+}
+
+/// Platform adapters needed to assemble the standard Windows discovery engine.
+pub struct DiscoverySources {
+    /// File-system access shared by providers, orphan scanning, signature verification and heuristics.
+    pub fs: Arc<dyn FileSystem>,
+    /// Registry access used by registry-backed providers.
+    pub registry: Arc<dyn RegistryReader>,
+    /// Windows Installer product source supplied by the platform crate.
+    pub msi_products: Arc<dyn MsiProductSource>,
+    /// AppX/WinRT package source supplied by the platform crate.
+    pub appx_packages: Arc<dyn AppxPackageSource>,
+    /// Authenticode verifier used by the signature-verification pass.
+    pub signature_verifier: Arc<dyn SignatureVerifier>,
 }
 
 /// Runs providers in parallel, then the optional orphan pass, dedupe and
@@ -49,6 +72,49 @@ impl DiscoveryEngine {
             heuristics: None,
             options,
         }
+    }
+
+    /// Build the standard Windows discovery engine shared by the CLI and GUI.
+    /// Registers all 11 providers in canonical order and wires the orphan
+    /// scanner, signature verification and installer heuristics.
+    pub fn default_windows(
+        sources: DiscoverySources,
+        paths: &SystemPaths,
+        options: DiscoveryOptions,
+    ) -> Self {
+        let providers: Vec<Box<dyn AppProvider>> = vec![
+            Box::new(RegistryAppProvider::new(sources.registry.clone())),
+            Box::new(MsiAppProvider::new(sources.msi_products)),
+            Box::new(AppxAppProvider::new(sources.appx_packages)),
+            Box::new(WingetAppProvider::new(
+                sources.fs.clone(),
+                paths.winget_packages.clone(),
+            )),
+            Box::new(ScoopAppProvider::new(
+                sources.fs.clone(),
+                paths.scoop_root.clone(),
+            )),
+            Box::new(ChocolateyAppProvider::new(
+                sources.fs.clone(),
+                paths.chocolatey_lib.clone(),
+            )),
+            Box::new(SteamAppProvider::new(
+                sources.fs.clone(),
+                paths.steam_root.clone(),
+            )),
+            Box::new(EpicAppProvider::new(
+                sources.fs.clone(),
+                paths.epic_manifests.clone(),
+            )),
+            Box::new(GogAppProvider::new(sources.registry.clone())),
+            Box::new(EaAppProvider::new(sources.registry.clone())),
+            Box::new(UbisoftAppProvider::new(sources.registry)),
+        ];
+
+        let orphan = OrphanScanner::new(sources.fs.clone(), paths);
+        let signatures = SignatureVerification::new(sources.fs.clone(), sources.signature_verifier);
+        let heuristics = InstallerHeuristics::new(sources.fs);
+        Self::new(providers, Some(orphan), Some(signatures), options).with_heuristics(heuristics)
     }
 
     pub fn with_heuristics(mut self, heuristics: InstallerHeuristics) -> Self {
@@ -112,5 +178,76 @@ impl DiscoveryEngine {
         });
 
         DiscoveryReport { apps, failures }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+
+    use super::*;
+    use crate::error::ProviderError;
+    use crate::model::CertificateStatus;
+    use crate::ports::{AppxPackageInfo, MsiProduct};
+    use crate::test_support::{InMemoryFileSystem, MockRegistry};
+
+    struct StubMsiProducts;
+
+    impl MsiProductSource for StubMsiProducts {
+        fn products(&self) -> Result<Vec<MsiProduct>, ProviderError> {
+            Ok(Vec::new())
+        }
+    }
+
+    struct StubAppxPackages;
+
+    impl AppxPackageSource for StubAppxPackages {
+        fn packages(&self) -> Result<Vec<AppxPackageInfo>, ProviderError> {
+            Ok(Vec::new())
+        }
+    }
+
+    struct StubSignatureVerifier;
+
+    impl SignatureVerifier for StubSignatureVerifier {
+        fn verify(&self, _path: &Path) -> CertificateStatus {
+            CertificateStatus::Unchecked
+        }
+    }
+
+    #[test]
+    fn default_windows_registers_all_providers_in_canonical_order() {
+        let engine = DiscoveryEngine::default_windows(
+            DiscoverySources {
+                fs: Arc::new(InMemoryFileSystem::new()),
+                registry: Arc::new(MockRegistry::new()),
+                msi_products: Arc::new(StubMsiProducts),
+                appx_packages: Arc::new(StubAppxPackages),
+                signature_verifier: Arc::new(StubSignatureVerifier),
+            },
+            &SystemPaths::default(),
+            DiscoveryOptions::default(),
+        );
+
+        assert_eq!(
+            engine
+                .providers
+                .iter()
+                .map(|provider| provider.name())
+                .collect::<Vec<_>>(),
+            [
+                "registry",
+                "msi",
+                "appx",
+                "winget",
+                "scoop",
+                "chocolatey",
+                "steam",
+                "epic",
+                "gog",
+                "ea",
+                "ubisoft"
+            ]
+        );
     }
 }

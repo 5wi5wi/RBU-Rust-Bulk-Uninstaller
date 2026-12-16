@@ -1,23 +1,22 @@
 //! Streaming download with the mandatory SHA-256 gate.
 
 use std::fmt;
-use std::fs::{self, File};
-use std::io::{Read, Write};
+use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use rbu_core::update::{
-    expected_digest, parse_checksums, select_assets, InstallScope, Sha256Digest, UpdatePlan,
+    expected_digest, parse_checksums, select_assets, sha256_file, InstallScope, UpdatePlan,
 };
+use rbu_win32::http::{http_download_with_progress, http_get, DownloadError};
 use rbu_win32::StagingGuard;
 
-use super::{current_version, get_following_validated_redirects, UpdateInfo, UpdateTarget};
+use super::{current_version, UpdateInfo, UpdateTarget};
 
 /// A release check caps the manifest; a checksum file is never large.
 const MAX_MANIFEST_BYTES: u64 = 64 * 1024;
 const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(600);
-const CHUNK: usize = 64 * 1024;
 const PROGRESS_INTERVAL: Duration = Duration::from_millis(120);
 /// An installer or portable archive is capped so a broken server cannot fill the disk.
 const MAX_ASSET_BYTES: u64 = 512 * 1024 * 1024;
@@ -86,9 +85,7 @@ pub fn prepare(
     let staging_guard = StagingGuard::new(temp_dir.clone());
 
     let payload = temp_dir.join(&file_name);
-    let agent = download_agent();
-    let actual = download_file(
-        &agent,
+    download_file(
         &plan.download.browser_download_url,
         &payload,
         cancel,
@@ -98,7 +95,7 @@ pub fn prepare(
 
     // Any unverified byte is deleted, including the manifest being unusable:
     // returning the error drops `staging_guard`, which removes `temp_dir`.
-    verify_download(&agent, &plan, &payload, &file_name, &actual)?;
+    verify_download(&plan, &payload, &file_name)?;
     ensure_not_cancelled(cancel, &payload)?;
 
     staging_guard.keep();
@@ -134,30 +131,23 @@ fn asset_file_name(plan: &UpdatePlan) -> Result<String, PrepareError> {
     Ok(name.to_owned())
 }
 
-fn verify_download(
-    agent: &ureq::Agent,
-    plan: &UpdatePlan,
-    payload: &Path,
-    file_name: &str,
-    actual: &str,
-) -> Result<(), PrepareError> {
-    let expected = expected_digest_from(agent, plan, file_name)?;
-    verify_hashed(payload, file_name, &expected, actual)
+fn verify_download(plan: &UpdatePlan, payload: &Path, file_name: &str) -> Result<(), PrepareError> {
+    let expected = expected_digest_from(plan, file_name)?;
+    let actual = sha256_file(payload)
+        .map_err(|error| failed(format!("could not hash {}: {error}", payload.display())))?;
+    verify_hashed(payload, file_name, &expected, &actual)
 }
 
-fn expected_digest_from(
-    agent: &ureq::Agent,
-    plan: &UpdatePlan,
-    file_name: &str,
-) -> Result<String, PrepareError> {
-    let mut response =
-        get_following_validated_redirects(agent, &plan.checksums.browser_download_url)
-            .map_err(|error| failed(format!("could not download SHA256SUMS.txt: {error}")))?;
-    let manifest = response
-        .body_mut()
-        .with_config()
-        .limit(MAX_MANIFEST_BYTES)
-        .read_to_string()
+fn expected_digest_from(plan: &UpdatePlan, file_name: &str) -> Result<String, PrepareError> {
+    let user_agent = format!("RBU/{}", current_version());
+    let manifest_bytes = http_get(
+        &plan.checksums.browser_download_url,
+        &user_agent,
+        DOWNLOAD_TIMEOUT,
+        MAX_MANIFEST_BYTES,
+    )
+    .map_err(|error| failed(format!("could not download SHA256SUMS.txt: {error}")))?;
+    let manifest = String::from_utf8(manifest_bytes)
         .map_err(|error| failed(format!("could not read SHA256SUMS.txt: {error}")))?;
     let entries = parse_checksums(&manifest);
     expected_digest(&entries, file_name)
@@ -169,116 +159,39 @@ fn expected_digest_from(
         })
 }
 
-fn download_agent() -> ureq::Agent {
-    let tls = ureq::tls::TlsConfig::builder()
-        .provider(ureq::tls::TlsProvider::NativeTls)
-        .root_certs(ureq::tls::RootCerts::PlatformVerifier)
-        .build();
-    let config = ureq::Agent::config_builder()
-        .tls_config(tls)
-        .timeout_global(Some(DOWNLOAD_TIMEOUT))
-        .http_status_as_error(true)
-        // Redirects are followed by `get_following_validated_redirects`, which
-        // vets every hop against the shared core policy. With automatic
-        // following on, ureq would chase a hostile `Location` first.
-        .max_redirects(0)
-        .user_agent(format!("RBU/{}", current_version()))
-        .build();
-    ureq::Agent::new_with_config(config)
-}
-
 fn download_file(
-    agent: &ureq::Agent,
     url: &str,
     path: &Path,
     cancel: &AtomicBool,
     progress: &mut impl FnMut(u64, u64),
-) -> Result<String, PrepareError> {
-    let mut response = get_following_validated_redirects(agent, url)
-        .map_err(|error| failed(format!("download failed: {error}")))?;
-    let total = response
-        .headers()
-        .get("content-length")
-        .and_then(|value| value.to_str().ok())
-        .and_then(|value| value.parse::<u64>().ok())
-        .unwrap_or(0);
-
-    let mut reader = response.body_mut().as_reader();
-    copy_and_hash(&mut reader, path, cancel, progress, total)
-}
-
-/// Copy `reader` into `path`, hashing each chunk as it is written so the
-/// archive never has to be read back from disk to verify it.
-fn copy_and_hash(
-    reader: &mut impl Read,
-    path: &Path,
-    cancel: &AtomicBool,
-    progress: &mut impl FnMut(u64, u64),
-    total: u64,
-) -> Result<String, PrepareError> {
-    copy_and_hash_with_limit(reader, path, cancel, progress, total, MAX_ASSET_BYTES)
-}
-
-/// [`copy_and_hash`] with an explicit byte cap, enforced against the bytes
-/// actually read (never `content-length`) before the offending chunk is
-/// written. Every error/cancel path closes the file and deletes it.
-fn copy_and_hash_with_limit(
-    reader: &mut impl Read,
-    path: &Path,
-    cancel: &AtomicBool,
-    progress: &mut impl FnMut(u64, u64),
-    total: u64,
-    max_bytes: u64,
-) -> Result<String, PrepareError> {
-    let mut file = File::create(path)
-        .map_err(|error| failed(format!("could not write {}: {error}", path.display())))?;
-    let mut digest = Sha256Digest::new();
-    let mut buffer = vec![0_u8; CHUNK];
-    let mut downloaded = 0_u64;
+) -> Result<u64, PrepareError> {
+    let mut total = 0u64;
     let mut last_emit = Instant::now();
-
-    // Run to completion first so the cleanup below drops `file` before
-    // removing the partial payload on every error path (read, write, flush,
-    // over-limit and cancel alike).
-    let result = (|| -> Result<(), PrepareError> {
-        progress(0, total);
-        loop {
-            if cancel.load(Ordering::Relaxed) {
-                return Err(PrepareError::Cancelled);
-            }
-            let read = reader
-                .read(&mut buffer)
-                .map_err(|error| failed(format!("download interrupted: {error}")))?;
-            if read == 0 {
-                break;
-            }
-            if read as u64 > max_bytes.saturating_sub(downloaded) {
-                return Err(failed(format!(
-                    "download exceeds the {max_bytes} byte limit; \
-                     refusing to keep a partial file"
-                )));
-            }
-            file.write_all(&buffer[..read])
-                .map_err(|error| failed(format!("could not write {}: {error}", path.display())))?;
-            digest.update(&buffer[..read]);
-            downloaded += read as u64;
-            if last_emit.elapsed() >= PROGRESS_INTERVAL {
+    let written = http_download_with_progress(
+        url,
+        path,
+        &format!("RBU/{}", current_version()),
+        DOWNLOAD_TIMEOUT,
+        MAX_ASSET_BYTES,
+        || cancel.load(Ordering::Relaxed),
+        |downloaded, reported_total| {
+            total = reported_total;
+            if downloaded == 0 {
+                last_emit = Instant::now();
+                progress(0, total);
+            } else if last_emit.elapsed() >= PROGRESS_INTERVAL {
                 last_emit = Instant::now();
                 progress(downloaded, total);
             }
-        }
-        file.flush()
-            .map_err(|error| failed(format!("could not write {}: {error}", path.display())))?;
-        Ok(())
-    })();
-    drop(file);
-    if let Err(error) = result {
-        let _ = fs::remove_file(path);
-        return Err(error);
-    }
+        },
+    )
+    .map_err(|error| match error {
+        DownloadError::Cancelled => PrepareError::Cancelled,
+        DownloadError::Win32(error) => failed(format!("download failed: {error}")),
+    })?;
     // Final tick also tells the UI the download stage is over.
-    progress(downloaded, total);
-    Ok(digest.finish_hex())
+    progress(written, total);
+    Ok(written)
 }
 
 fn ensure_not_cancelled(cancel: &AtomicBool, path: &Path) -> Result<(), PrepareError> {
@@ -289,7 +202,7 @@ fn ensure_not_cancelled(cancel: &AtomicBool, path: &Path) -> Result<(), PrepareE
     Err(PrepareError::Cancelled)
 }
 
-/// Compare a digest already computed while streaming the file to disk.
+/// Compare the expected digest against one computed from the file on disk.
 fn verify_hashed(
     path: &Path,
     file_name: &str,
@@ -313,7 +226,6 @@ fn failed(message: impl Into<String>) -> PrepareError {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rbu_core::update::resolve_redirect;
 
     #[test]
     fn rejects_asset_names_that_carry_a_path() {
@@ -360,8 +272,6 @@ mod tests {
 
     #[test]
     fn matching_digest_passes_and_a_mismatch_deletes_the_file() {
-        use rbu_core::update::sha256_file;
-
         let dir = tempfile::tempdir().expect("temp dir");
         let path = dir.path().join("rbu.zip");
         std::fs::write(&path, b"release bytes").expect("write payload");
@@ -376,128 +286,6 @@ mod tests {
             matches!(&error, PrepareError::Failed(message) if message.contains("SHA-256 mismatch"))
         );
         assert!(!path.exists(), "an unverified file must be deleted");
-    }
-
-    #[test]
-    fn streaming_hash_matches_the_file_digest() {
-        use rbu_core::update::sha256_file;
-
-        let dir = tempfile::tempdir().expect("temp dir");
-        let path = dir.path().join("rbu.zip");
-        let bytes = b"streamed release bytes".repeat(1024);
-        let total = bytes.len() as u64;
-        let mut reader = std::io::Cursor::new(bytes);
-        let cancel = AtomicBool::new(false);
-        let mut progress = |_, _| {};
-
-        let actual = copy_and_hash(&mut reader, &path, &cancel, &mut progress, total)
-            .expect("streaming hash");
-
-        assert_eq!(actual, sha256_file(&path).expect("read-back digest"));
-        assert!(path.exists(), "a hashed payload stays until verified");
-    }
-
-    #[test]
-    fn streaming_digest_mismatch_deletes_the_payload() {
-        let dir = tempfile::tempdir().expect("temp dir");
-        let path = dir.path().join("rbu.zip");
-        let mut reader = std::io::Cursor::new(b"release bytes".to_vec());
-        let cancel = AtomicBool::new(false);
-        let mut progress = |_, _| {};
-        let actual =
-            copy_and_hash(&mut reader, &path, &cancel, &mut progress, 13).expect("streaming hash");
-
-        let error =
-            verify_hashed(&path, "rbu.zip", &"0".repeat(64), &actual).expect_err("mismatch");
-        assert!(
-            matches!(&error, PrepareError::Failed(message) if message.contains("SHA-256 mismatch"))
-        );
-        assert!(!path.exists(), "an unverified payload must be deleted");
-    }
-
-    #[test]
-    fn streaming_cancel_deletes_the_partial_payload() {
-        let dir = tempfile::tempdir().expect("temp dir");
-        let path = dir.path().join("rbu.zip");
-        let mut reader = std::io::Cursor::new(vec![7u8; 4096]);
-        let cancel = AtomicBool::new(true);
-        let mut progress = |_, _| {};
-
-        let error =
-            copy_and_hash(&mut reader, &path, &cancel, &mut progress, 4096).expect_err("cancelled");
-
-        assert!(matches!(error, PrepareError::Cancelled));
-        assert!(!path.exists(), "a cancelled payload must be deleted");
-    }
-
-    #[test]
-    fn payload_over_the_byte_limit_is_rejected_and_deleted() {
-        let dir = tempfile::tempdir().expect("temp dir");
-        let path = dir.path().join("rbu.zip");
-        let mut reader = std::io::Cursor::new(vec![7u8; 16]);
-        let cancel = AtomicBool::new(false);
-        let mut progress = |_, _| {};
-
-        let error = copy_and_hash_with_limit(&mut reader, &path, &cancel, &mut progress, 16, 8)
-            .expect_err("over-limit payload must be rejected");
-
-        assert!(
-            matches!(&error, PrepareError::Failed(message) if message.contains("8 byte limit")),
-            "{error}"
-        );
-        assert!(!path.exists(), "an over-limit payload must be deleted");
-    }
-
-    #[test]
-    fn payload_exactly_at_the_byte_limit_is_accepted_and_hashed() {
-        use rbu_core::update::sha256_file;
-
-        let dir = tempfile::tempdir().expect("temp dir");
-        let path = dir.path().join("rbu.zip");
-        let bytes = vec![7u8; 16];
-        let total = bytes.len() as u64;
-        let mut reader = std::io::Cursor::new(bytes);
-        let cancel = AtomicBool::new(false);
-        let mut progress = |_, _| {};
-
-        let actual =
-            copy_and_hash_with_limit(&mut reader, &path, &cancel, &mut progress, total, total)
-                .expect("exactly-at-limit payload");
-
-        assert_eq!(actual, sha256_file(&path).expect("read-back digest"));
-        assert!(path.exists(), "an at-limit payload stays until verified");
-    }
-
-    #[test]
-    fn read_error_deletes_the_partial_payload() {
-        struct PartialThenFail {
-            sent: bool,
-        }
-        impl Read for PartialThenFail {
-            fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
-                if self.sent {
-                    return Err(std::io::Error::other("read blew up"));
-                }
-                self.sent = true;
-                buffer[..3].copy_from_slice(b"abc");
-                Ok(3)
-            }
-        }
-
-        let dir = tempfile::tempdir().expect("temp dir");
-        let path = dir.path().join("rbu.zip");
-        let mut reader = PartialThenFail { sent: false };
-        let cancel = AtomicBool::new(false);
-        let mut progress = |_, _| {};
-
-        let error =
-            copy_and_hash(&mut reader, &path, &cancel, &mut progress, 16).expect_err("read error");
-
-        assert!(
-            matches!(&error, PrepareError::Failed(message) if message.contains("download interrupted")),
-            "{error}"
-        );
-        assert!(!path.exists(), "a partial payload must be deleted");
     }
 
     #[test]
@@ -543,63 +331,5 @@ mod tests {
 
         assert!(matches!(result, Err(PrepareError::Cancelled)));
         assert!(!staging.exists(), "a cancelled flow must remove staging");
-    }
-
-    const RELEASE_URL: &str =
-        "https://github.com/5wi5wi/RBU-Rust-Bulk-Uninstaller/releases/download/v0.4.0/rbu.zip";
-
-    // The GUI deliberately follows the shared core policy: only absolute
-    // HTTPS locations on trusted or same-origin hosts are accepted, so
-    // relative same-origin paths (accepted by the old GUI resolver) are now
-    // refused before any request is made for them.
-    #[test]
-    fn refuses_redirects_to_untrusted_targets() {
-        for location in [
-            "http://github.com/5wi5wi/rbu/releases/download/rbu.zip",
-            "https://evil.example/rbu.zip",
-            "https://github.com.evil.example/rbu.zip",
-            "https://user@github.com/rbu.zip",
-            "https://github.com:8443/rbu.zip",
-            "//evil.example/rbu.zip",
-            "//objects.githubusercontent.com/asset/1",
-            "/5wi5wi/RBU-Rust-Bulk-Uninstaller/releases/download/v0.4.0/rbu.zip",
-            "../../etc/passwd",
-            "rbu.zip",
-            "",
-        ] {
-            resolve_redirect(RELEASE_URL, location, 0)
-                .expect_err(&format!("accepted {location:?}"));
-        }
-    }
-
-    #[test]
-    fn the_download_agent_never_follows_redirects_on_its_own() {
-        assert_eq!(
-            download_agent().config().max_redirects(),
-            0,
-            "blind redirect following must stay off"
-        );
-    }
-
-    #[test]
-    fn accepts_absolute_same_origin_and_trusted_redirect_targets() {
-        assert_eq!(
-            resolve_redirect(
-                RELEASE_URL,
-                "https://objects.githubusercontent.com/asset/1",
-                0
-            )
-            .expect("trusted hop"),
-            "https://objects.githubusercontent.com/asset/1"
-        );
-        assert_eq!(
-            resolve_redirect(
-                RELEASE_URL,
-                "https://github.com/5wi5wi/RBU-Rust-Bulk-Uninstaller/releases/download/v0.4.0/rbu.zip",
-                0,
-            )
-            .expect("absolute same-origin hop"),
-            "https://github.com/5wi5wi/RBU-Rust-Bulk-Uninstaller/releases/download/v0.4.0/rbu.zip"
-        );
     }
 }

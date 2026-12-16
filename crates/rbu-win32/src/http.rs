@@ -9,6 +9,9 @@
 //! [`rbu_core::update::resolve_redirect`], and at most
 //! [`rbu_core::update::MAX_REDIRECT_HOPS`] hops are followed. Every response is
 //! capped while it streams, and a failed download leaves no partial file.
+//! [`http_download_with_progress`] additionally polls a cancellation flag
+//! before each chunk and reports `(downloaded, total)` progress, returning
+//! [`DownloadError::Cancelled`] when the caller asks to stop.
 
 use std::ffi::c_void;
 use std::fs::File;
@@ -23,7 +26,8 @@ use windows::Win32::Networking::WinHttp::{
     WinHttpReadData, WinHttpReceiveResponse, WinHttpSendRequest, WinHttpSetOption,
     WinHttpSetTimeouts, WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, WINHTTP_FLAG_SECURE,
     WINHTTP_OPTION_REDIRECT_POLICY, WINHTTP_OPTION_REDIRECT_POLICY_NEVER,
-    WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_QUERY_LOCATION, WINHTTP_QUERY_STATUS_CODE,
+    WINHTTP_QUERY_CONTENT_LENGTH, WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_QUERY_LOCATION,
+    WINHTTP_QUERY_STATUS_CODE,
 };
 
 use crate::error::Win32Error;
@@ -32,6 +36,28 @@ use crate::error::Win32Error;
 const READ_CHUNK: usize = 64 * 1024;
 /// HTTPS port; WinHTTP's default for secure requests.
 const HTTPS_PORT: u16 = 443;
+
+/// Why a streaming download stopped.
+#[derive(Debug, thiserror::Error)]
+pub enum DownloadError {
+    /// The caller's cancellation flag was set before a chunk was read.
+    #[error("the download was cancelled")]
+    Cancelled,
+    /// Any platform or I/O failure surfaced by the transfer.
+    #[error(transparent)]
+    Win32(#[from] Win32Error),
+}
+
+impl From<DownloadError> for Win32Error {
+    fn from(error: DownloadError) -> Self {
+        match error {
+            DownloadError::Cancelled => {
+                Win32Error::Message("the download was cancelled".to_owned())
+            }
+            DownloadError::Win32(error) => error,
+        }
+    }
+}
 
 /// Owns one WinHTTP handle and closes it on drop.
 ///
@@ -200,8 +226,8 @@ fn status_code(request: &Handle) -> Result<u16, Win32Error> {
         .map_err(|_| Win32Error::Message(format!("unexpected HTTP status value {status}")))
 }
 
-/// Read the `Location` header of a redirect response.
-fn location_header(request: &Handle) -> Result<String, Win32Error> {
+/// Read one single-valued response header as a string.
+fn header_string(request: &Handle, query: u32) -> Result<String, Win32Error> {
     let mut length = 0u32;
     let mut index = 0u32;
     // SAFETY: this is the documented size probe: a null buffer makes WinHTTP
@@ -210,7 +236,7 @@ fn location_header(request: &Handle) -> Result<String, Win32Error> {
     let _ = unsafe {
         WinHttpQueryHeaders(
             request.0,
-            WINHTTP_QUERY_LOCATION,
+            query,
             PCWSTR::null(),
             None,
             &mut length,
@@ -219,7 +245,7 @@ fn location_header(request: &Handle) -> Result<String, Win32Error> {
     };
     if length == 0 {
         return Err(Win32Error::Message(
-            "the redirect response has no Location header".into(),
+            "the response has no such header".into(),
         ));
     }
     let mut buffer = vec![0u16; (length as usize).div_ceil(2)];
@@ -228,7 +254,7 @@ fn location_header(request: &Handle) -> Result<String, Win32Error> {
     unsafe {
         WinHttpQueryHeaders(
             request.0,
-            WINHTTP_QUERY_LOCATION,
+            query,
             PCWSTR::null(),
             Some(buffer.as_mut_ptr().cast()),
             &mut length,
@@ -239,15 +265,31 @@ fn location_header(request: &Handle) -> Result<String, Win32Error> {
         .iter()
         .position(|unit| *unit == 0)
         .unwrap_or(buffer.len());
-    let location = String::from_utf16(&buffer[..end]).map_err(|error| {
-        Win32Error::Message(format!("the Location header was not valid UTF-16: {error}"))
-    })?;
+    String::from_utf16(&buffer[..end]).map_err(|error| {
+        Win32Error::Message(format!("a response header was not valid UTF-16: {error}"))
+    })
+}
+
+/// Read the `Location` header of a redirect response.
+fn location_header(request: &Handle) -> Result<String, Win32Error> {
+    let location = header_string(request, WINHTTP_QUERY_LOCATION)
+        .map_err(|_| Win32Error::Message("the redirect response has no Location header".into()))?;
     if location.is_empty() {
         return Err(Win32Error::Message(
             "the redirect response has an empty Location header".into(),
         ));
     }
     Ok(location)
+}
+
+/// The final response's `Content-Length`, or 0 when it is missing, invalid,
+/// or the body is chunked. Used for progress reporting only, never as a
+/// trust decision: the byte cap is enforced against bytes actually read.
+fn content_length(request: &Handle) -> u64 {
+    header_string(request, WINHTTP_QUERY_CONTENT_LENGTH)
+        .ok()
+        .and_then(|value| value.trim().parse::<u64>().ok())
+        .unwrap_or(0)
 }
 
 /// Follow redirects manually, validating every hop against the origin.
@@ -273,36 +315,93 @@ fn fetch(session: &Handle, url: &str) -> Result<Exchange, Win32Error> {
     }
 }
 
-/// Read the response body in chunks, enforcing `max_bytes` before each sink call.
-fn read_body(
-    request: &Handle,
-    max_bytes: u64,
+/// Read one chunk from a received response. Returns 0 at end of body.
+fn winhttp_read(request: &Handle, buffer: &mut [u8]) -> Result<usize, Win32Error> {
+    let mut read = 0u32;
+    // SAFETY: the buffer is valid for `buffer.len()` bytes and `read` is a
+    // live out-parameter owned by this stack frame.
+    unsafe {
+        WinHttpReadData(
+            request.0,
+            buffer.as_mut_ptr().cast(),
+            buffer.len() as u32,
+            &mut read,
+        )?;
+    }
+    Ok(read as usize)
+}
+
+/// Drive a chunk reader into a sink: poll `cancel` before each read, enforce
+/// `max_bytes` against bytes actually read (before the sink sees the
+/// offending chunk), and report `(downloaded, total)` progress — an initial
+/// `(0, total)` before the first read, then one tick per accepted chunk. No
+/// extra final tick is synthesized here; callers own throttling/final ticks.
+fn stream_body(
+    read_chunk: &mut dyn FnMut(&mut [u8]) -> Result<usize, Win32Error>,
     sink: &mut dyn FnMut(&[u8]) -> Result<(), Win32Error>,
-) -> Result<u64, Win32Error> {
+    total: u64,
+    max_bytes: u64,
+    cancel: &dyn Fn() -> bool,
+    progress: &mut dyn FnMut(u64, u64),
+) -> Result<u64, DownloadError> {
+    progress(0, total);
     let mut buffer = vec![0u8; READ_CHUNK];
-    let mut total = 0u64;
+    let mut downloaded = 0u64;
     loop {
-        let mut read = 0u32;
-        // SAFETY: the buffer is valid for `READ_CHUNK` bytes and `read` is a
-        // live out-parameter owned by this stack frame.
-        unsafe {
-            WinHttpReadData(
-                request.0,
-                buffer.as_mut_ptr().cast(),
-                READ_CHUNK as u32,
-                &mut read,
-            )?;
+        if cancel() {
+            return Err(DownloadError::Cancelled);
         }
+        let read = read_chunk(&mut buffer).map_err(|error| {
+            DownloadError::Win32(Win32Error::Message(format!(
+                "download interrupted: {error}"
+            )))
+        })?;
         if read == 0 {
-            return Ok(total);
+            return Ok(downloaded);
         }
-        total = total.saturating_add(u64::from(read));
-        if total > max_bytes {
+        if read as u64 > max_bytes.saturating_sub(downloaded) {
             return Err(Win32Error::Message(format!(
                 "the response is larger than the {max_bytes} byte limit"
-            )));
+            ))
+            .into());
         }
-        sink(&buffer[..read as usize])?;
+        sink(&buffer[..read])?;
+        downloaded += read as u64;
+        progress(downloaded, total);
+    }
+}
+
+/// [`stream_body`] into `destination`: creates the file, flushes on success,
+/// and on cancel/read/write/limit/flush failure drops the file first and
+/// removes the partial destination before returning the error.
+fn copy_to_file(
+    read_chunk: &mut dyn FnMut(&mut [u8]) -> Result<usize, Win32Error>,
+    destination: &Path,
+    total: u64,
+    max_bytes: u64,
+    cancel: &dyn Fn() -> bool,
+    progress: &mut dyn FnMut(u64, u64),
+) -> Result<u64, DownloadError> {
+    let mut file = File::create(destination).map_err(Win32Error::from)?;
+    let result = stream_body(
+        read_chunk,
+        &mut |chunk| file.write_all(chunk).map_err(Win32Error::from),
+        total,
+        max_bytes,
+        cancel,
+        progress,
+    )
+    .and_then(|written| {
+        file.flush().map_err(Win32Error::from)?;
+        Ok(written)
+    });
+    match result {
+        Ok(written) => Ok(written),
+        Err(error) => {
+            drop(file);
+            let _ = std::fs::remove_file(destination);
+            Err(error)
+        }
     }
 }
 
@@ -318,11 +417,20 @@ pub fn http_get(
 ) -> Result<Vec<u8>, Win32Error> {
     let session = session(user_agent, timeout)?;
     let exchange = fetch(&session, url)?;
+    let total = content_length(&exchange.request);
     let mut body = Vec::new();
-    read_body(&exchange.request, max_bytes, &mut |chunk| {
-        body.extend_from_slice(chunk);
-        Ok(())
-    })?;
+    let mut read_chunk = |buffer: &mut [u8]| winhttp_read(&exchange.request, buffer);
+    stream_body(
+        &mut read_chunk,
+        &mut |chunk| {
+            body.extend_from_slice(chunk);
+            Ok(())
+        },
+        total,
+        max_bytes,
+        &|| false,
+        &mut |_, _| {},
+    )?;
     Ok(body)
 }
 
@@ -338,23 +446,44 @@ pub fn http_download(
     timeout: Duration,
     max_bytes: u64,
 ) -> Result<u64, Win32Error> {
+    Ok(http_download_with_progress(
+        url,
+        destination,
+        user_agent,
+        timeout,
+        max_bytes,
+        || false,
+        |_, _| {},
+    )?)
+}
+
+/// Stream an HTTPS resource to `destination`, polling `cancel` before each
+/// chunk and reporting `(downloaded, total)` progress (`total` is the final
+/// response's `Content-Length`, or 0 when unknown/chunked). Cancellation,
+/// read/write/flush failures, and exceeding `max_bytes` delete the partial
+/// destination. Unverified bytes are the caller's to reject (e.g. by digest).
+pub fn http_download_with_progress(
+    url: &str,
+    destination: &Path,
+    user_agent: &str,
+    timeout: Duration,
+    max_bytes: u64,
+    cancel: impl Fn() -> bool,
+    progress: impl FnMut(u64, u64),
+) -> Result<u64, DownloadError> {
     let session = session(user_agent, timeout)?;
     let exchange = fetch(&session, url)?;
-    let mut file = File::create(destination)?;
-    let result = read_body(&exchange.request, max_bytes, &mut |chunk| {
-        file.write_all(chunk).map_err(Win32Error::from)
-    });
-    match result {
-        Ok(total) => {
-            file.flush()?;
-            Ok(total)
-        }
-        Err(error) => {
-            drop(file);
-            let _ = std::fs::remove_file(destination);
-            Err(error)
-        }
-    }
+    let total = content_length(&exchange.request);
+    let mut progress = progress;
+    let mut read_chunk = |buffer: &mut [u8]| winhttp_read(&exchange.request, buffer);
+    copy_to_file(
+        &mut read_chunk,
+        destination,
+        total,
+        max_bytes,
+        &cancel,
+        &mut progress,
+    )
 }
 
 #[cfg(test)]
@@ -413,5 +542,220 @@ mod tests {
         )
         .expect("GitHub's latest-release redirect must be followed");
         assert!(!body.is_empty(), "the redirect target returned no body");
+    }
+
+    use std::io::Read as _;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    /// Drive [`copy_to_file`] from an in-memory cursor (the ported GUI
+    /// streaming tests, minus the network transport).
+    fn copy_bytes(
+        bytes: Vec<u8>,
+        path: &Path,
+        total: u64,
+        max_bytes: u64,
+        cancel: &dyn Fn() -> bool,
+        progress: &mut dyn FnMut(u64, u64),
+    ) -> Result<u64, DownloadError> {
+        let mut cursor = std::io::Cursor::new(bytes);
+        let mut read_chunk = |buffer: &mut [u8]| cursor.read(buffer).map_err(Win32Error::from);
+        copy_to_file(&mut read_chunk, path, total, max_bytes, cancel, progress)
+    }
+
+    #[test]
+    fn payload_over_the_byte_limit_is_rejected_and_deleted() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("rbu.zip");
+
+        let error = copy_bytes(vec![7u8; 16], &path, 16, 8, &|| false, &mut |_, _| {})
+            .expect_err("over-limit payload must be rejected");
+
+        assert!(
+            matches!(&error, DownloadError::Win32(message) if message.to_string().contains("8 byte limit")),
+            "{error}"
+        );
+        assert!(!path.exists(), "an over-limit payload must be deleted");
+    }
+
+    #[test]
+    fn payload_exactly_at_the_byte_limit_is_accepted() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("rbu.zip");
+
+        let written = copy_bytes(vec![7u8; 16], &path, 16, 16, &|| false, &mut |_, _| {})
+            .expect("exactly-at-limit payload");
+
+        assert_eq!(written, 16);
+        assert_eq!(std::fs::read(&path).expect("payload"), vec![7u8; 16]);
+    }
+
+    #[test]
+    fn cancel_during_streaming_deletes_the_partial_and_reports_cancelled() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("rbu.zip");
+        // Flip the flag once the first chunk lands; the next loop poll stops.
+        // The reader yields 1 KiB at a time so a chunk remains after the flip.
+        let cancelled = AtomicBool::new(false);
+        let mut offset = 0usize;
+        let data = vec![7u8; 4096];
+        let mut read_chunk = |buffer: &mut [u8]| -> Result<usize, Win32Error> {
+            let left = data.len() - offset;
+            let read = left.min(1024).min(buffer.len());
+            buffer[..read].copy_from_slice(&data[offset..offset + read]);
+            offset += read;
+            Ok(read)
+        };
+
+        let error = copy_to_file(
+            &mut read_chunk,
+            &path,
+            4096,
+            u64::MAX,
+            &|| cancelled.load(Ordering::Relaxed),
+            &mut |downloaded, _| {
+                if downloaded > 0 {
+                    cancelled.store(true, Ordering::Relaxed);
+                }
+            },
+        )
+        .expect_err("cancel during streaming");
+
+        assert!(matches!(error, DownloadError::Cancelled), "{error}");
+        assert!(!path.exists(), "a cancelled payload must be deleted");
+    }
+
+    #[test]
+    fn read_error_surfaces_download_interrupted_and_deletes_the_partial() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("rbu.zip");
+        let mut sent = false;
+        let mut read_chunk = |buffer: &mut [u8]| -> Result<usize, Win32Error> {
+            if sent {
+                return Err(Win32Error::Message("read blew up".into()));
+            }
+            sent = true;
+            buffer[..3].copy_from_slice(b"abc");
+            Ok(3)
+        };
+
+        let error = copy_to_file(
+            &mut read_chunk,
+            &path,
+            16,
+            u64::MAX,
+            &|| false,
+            &mut |_, _| {},
+        )
+        .expect_err("read error");
+
+        assert!(
+            matches!(&error, DownloadError::Win32(message) if message.to_string().contains("download interrupted: read blew up")),
+            "{error}"
+        );
+        assert!(!path.exists(), "a partial payload must be deleted");
+    }
+
+    #[test]
+    fn progress_reports_the_initial_tick_and_advances_per_chunk() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("rbu.zip");
+        let data = [7u8; 16];
+        let mut offset = 0usize;
+        let mut read_chunk = |buffer: &mut [u8]| -> Result<usize, Win32Error> {
+            let left = data.len() - offset;
+            let read = left.min(4).min(buffer.len());
+            buffer[..read].copy_from_slice(&data[offset..offset + read]);
+            offset += read;
+            Ok(read)
+        };
+        let mut events = Vec::new();
+
+        let written = copy_to_file(
+            &mut read_chunk,
+            &path,
+            16,
+            u64::MAX,
+            &|| false,
+            &mut |downloaded, total| events.push((downloaded, total)),
+        )
+        .expect("streamed payload");
+
+        assert_eq!(written, 16);
+        assert_eq!(
+            events,
+            vec![(0, 16), (4, 16), (8, 16), (12, 16), (16, 16)],
+            "initial tick, then one tick per accepted chunk, no extra final tick"
+        );
+    }
+
+    #[test]
+    fn download_with_progress_rejects_plain_http_before_creating_the_destination() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("rbu.zip");
+
+        let error = http_download_with_progress(
+            "http://github.com/5wi5wi/rbu.zip",
+            &path,
+            "RBU/test",
+            Duration::from_secs(1),
+            1024,
+            || false,
+            |_, _| {},
+        )
+        .expect_err("plain http must not be requested");
+
+        assert!(
+            matches!(&error, DownloadError::Win32(message) if message.to_string().contains("https")),
+            "{error}"
+        );
+        assert!(!path.exists(), "destination must not be created");
+    }
+
+    const RELEASE_URL: &str =
+        "https://github.com/5wi5wi/RBU-Rust-Bulk-Uninstaller/releases/download/v0.4.0/rbu.zip";
+
+    // Ported from the GUI updater: only absolute HTTPS locations on trusted
+    // or same-origin hosts are accepted, so relative same-origin paths and
+    // every untrusted shape are refused before any request is made for them.
+    #[test]
+    fn refuses_redirects_to_untrusted_targets() {
+        for location in [
+            "http://github.com/5wi5wi/rbu/releases/download/rbu.zip",
+            "https://evil.example/rbu.zip",
+            "https://github.com.evil.example/rbu.zip",
+            "https://user@github.com/rbu.zip",
+            "https://github.com:8443/rbu.zip",
+            "//evil.example/rbu.zip",
+            "//objects.githubusercontent.com/asset/1",
+            "/5wi5wi/RBU-Rust-Bulk-Uninstaller/releases/download/v0.4.0/rbu.zip",
+            "../../etc/passwd",
+            "rbu.zip",
+            "",
+        ] {
+            resolve_redirect(RELEASE_URL, location, 0)
+                .expect_err(&format!("accepted {location:?}"));
+        }
+    }
+
+    #[test]
+    fn accepts_absolute_same_origin_and_trusted_redirect_targets() {
+        assert_eq!(
+            resolve_redirect(
+                RELEASE_URL,
+                "https://objects.githubusercontent.com/asset/1",
+                0
+            )
+            .expect("trusted hop"),
+            "https://objects.githubusercontent.com/asset/1"
+        );
+        assert_eq!(
+            resolve_redirect(
+                RELEASE_URL,
+                "https://github.com/5wi5wi/RBU-Rust-Bulk-Uninstaller/releases/download/v0.4.0/rbu.zip",
+                0,
+            )
+            .expect("absolute same-origin hop"),
+            "https://github.com/5wi5wi/RBU-Rust-Bulk-Uninstaller/releases/download/v0.4.0/rbu.zip"
+        );
     }
 }

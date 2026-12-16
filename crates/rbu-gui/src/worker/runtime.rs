@@ -6,19 +6,13 @@ use std::sync::Arc;
 
 use rbu_core::junk::JunkScanner;
 use rbu_core::ports::{
-    AppProvider, ElevationService, FileRemover, FileSystem, FileWriter, KnownFolder,
-    KnownFolderError, RealFileSystem, RealFileWriter, RebootDeleter, RegistryReader,
-    RegistryWriter, RestorePointService, ShortcutResolver, SignatureVerifier,
-};
-use rbu_core::providers::{
-    AppxAppProvider, ChocolateyAppProvider, EaAppProvider, EpicAppProvider, GogAppProvider,
-    MsiAppProvider, OrphanScanner, RegistryAppProvider, ScoopAppProvider, SteamAppProvider,
-    UbisoftAppProvider, WingetAppProvider,
+    ElevationService, FileRemover, FileSystem, FileWriter, KnownFolder, KnownFolderError,
+    RealFileSystem, RealFileWriter, RebootDeleter, RegistryReader, RegistryWriter,
+    RestorePointService, ShortcutResolver, SignatureVerifier,
 };
 use rbu_core::runner::{ProcessControl, ProcessLauncher, Sleeper, SystemSleeper};
-use rbu_core::signature::SignatureVerification;
 use rbu_core::{
-    CleanupEngine, CleanupOptions, DiscoveryEngine, DiscoveryOptions, InstallerHeuristics,
+    CleanupEngine, CleanupOptions, DiscoveryEngine, DiscoveryOptions, DiscoverySources,
     StartupManager, StartupStore, SystemPaths,
 };
 use rbu_win32::{
@@ -63,39 +57,18 @@ impl GuiRuntime {
         let remover: Arc<dyn FileRemover> = Arc::new(rbu_win32::Win32FileRemover::new());
         let writer: Arc<dyn FileWriter> = Arc::new(RealFileWriter);
 
-        let providers: Vec<Box<dyn AppProvider>> = vec![
-            Box::new(RegistryAppProvider::new(registry.clone())),
-            Box::new(MsiAppProvider::new(Arc::new(Win32MsiProducts::new()))),
-            Box::new(AppxAppProvider::new(Arc::new(Win32AppxPackages::new()))),
-            Box::new(WingetAppProvider::new(
-                fs.clone(),
-                paths.winget_packages.clone(),
-            )),
-            Box::new(ScoopAppProvider::new(fs.clone(), paths.scoop_root.clone())),
-            Box::new(ChocolateyAppProvider::new(
-                fs.clone(),
-                paths.chocolatey_lib.clone(),
-            )),
-            Box::new(SteamAppProvider::new(fs.clone(), paths.steam_root.clone())),
-            Box::new(EpicAppProvider::new(
-                fs.clone(),
-                paths.epic_manifests.clone(),
-            )),
-            Box::new(GogAppProvider::new(registry.clone())),
-            Box::new(EaAppProvider::new(registry.clone())),
-            Box::new(UbisoftAppProvider::new(registry.clone())),
-        ];
-
-        let orphan = OrphanScanner::new(fs.clone(), &paths);
         let verifier: Arc<dyn SignatureVerifier> = Arc::new(Win32SignatureVerifier::new());
-        let signatures = SignatureVerification::new(fs.clone(), verifier.clone());
-        let discovery = DiscoveryEngine::new(
-            providers,
-            Some(orphan),
-            Some(signatures),
+        let discovery = DiscoveryEngine::default_windows(
+            DiscoverySources {
+                fs: fs.clone(),
+                registry: registry.clone(),
+                msi_products: Arc::new(Win32MsiProducts::new()),
+                appx_packages: Arc::new(Win32AppxPackages::new()),
+                signature_verifier: verifier.clone(),
+            },
+            &paths,
             DiscoveryOptions::default(),
-        )
-        .with_heuristics(InstallerHeuristics::new(fs.clone()));
+        );
 
         let store: Arc<dyn StartupStore> = Arc::new(Win32StartupStore::new(&paths));
         let startup = StartupManager::new(store);
