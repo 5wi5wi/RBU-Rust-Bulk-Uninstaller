@@ -141,7 +141,32 @@ impl RbuApp {
                 GuiEvent::StartupFailed(message) => {
                     self.startup.loading = false;
                     self.startup.busy = false;
+                    self.startup.batch_pending = false;
                     self.startup.error = Some(message);
+                }
+                GuiEvent::StartupBatchFinished {
+                    listing,
+                    action,
+                    succeeded,
+                    failures,
+                } => {
+                    self.startup.apply_batch_finished(listing);
+                    self.icons
+                        .retain_live(&self.model.apps, self.startup.entries());
+                    if failures.is_empty() {
+                        self.set_status(format!("{} {succeeded}", action.done()));
+                    } else {
+                        let mut message = format!(
+                            "{} {succeeded} succeeded, {} failed",
+                            action.done(),
+                            failures.len()
+                        );
+                        for failure in &failures {
+                            message.push_str(&format!("\n{}: {}", failure.name, failure.message));
+                        }
+                        self.startup.error = Some(message.clone());
+                        self.set_error(message);
+                    }
                 }
                 GuiEvent::Queue(event) => {
                     if self.wizard.open {
@@ -235,9 +260,10 @@ impl RbuApp {
                     if self.tools.restore.busy {
                         self.tools.restore.on_finished(Err(message.clone()));
                     }
-                    if self.startup.loading || self.startup.busy {
+                    if self.startup.loading || self.startup.busy || self.startup.batch_pending {
                         self.startup.loading = false;
                         self.startup.busy = false;
+                        self.startup.batch_pending = false;
                         self.startup.error = Some(message.clone());
                     }
                     self.scanning = false;
@@ -291,8 +317,11 @@ impl RbuApp {
 mod tests {
     use super::*;
     use crate::state::sort::SortKey;
+    use crate::state::startup::BulkAction;
     use crate::ui::update::UpdatePhase;
     use crate::worker::icons::{IconRequest, IconResult, IconService};
+    use crate::worker::StartupMutationFailure;
+    use rbu_core::StartupListing;
 
     fn test_app(ctx: &egui::Context) -> (RbuApp, std::sync::mpsc::Sender<GuiEvent>) {
         let (command_tx, _command_rx) = std::sync::mpsc::channel::<GuiCommand>();
@@ -437,6 +466,7 @@ mod tests {
         app.tools.restore.busy = true;
         app.startup.loading = true;
         app.startup.busy = true;
+        app.startup.batch_pending = true;
         app.scanning = true;
         app.wizard.leftover_scanning = true;
         event_tx
@@ -453,6 +483,7 @@ mod tests {
         assert!(app.tools.restore.result.is_some());
         assert!(!app.startup.loading);
         assert!(!app.startup.busy);
+        assert!(!app.startup.batch_pending);
         assert!(app.startup.error.is_some());
         assert!(!app.scanning);
         assert!(!app.wizard.leftover_scanning);
@@ -501,6 +532,101 @@ mod tests {
         let status = app.status.as_ref().expect("the failure sets a status");
         assert!(status.error);
         assert_eq!(status.text, "boom");
+    }
+
+    #[test]
+    fn batch_finished_unlocks_and_sets_status() {
+        let ctx = egui::Context::default();
+        let (mut app, event_tx) = test_app(&ctx);
+        app.startup.loading = true;
+        app.startup.busy = true;
+        app.startup.batch_pending = true;
+        event_tx
+            .send(GuiEvent::StartupBatchFinished {
+                listing: StartupListing::default(),
+                action: BulkAction::Enable,
+                succeeded: 2,
+                failures: Vec::new(),
+            })
+            .unwrap();
+        app.drain_events(&ctx);
+        assert!(!app.startup.loading);
+        assert!(!app.startup.busy);
+        assert!(!app.startup.batch_pending);
+        assert!(app.startup.error.is_none());
+        let status = app.status.as_ref().expect("the batch sets a status");
+        assert!(!status.error);
+        assert_eq!(status.text, "Enabled 2");
+    }
+
+    #[test]
+    fn batch_with_failures_aggregates_every_failure_and_sets_startup_error() {
+        let ctx = egui::Context::default();
+        let (mut app, event_tx) = test_app(&ctx);
+        app.startup.busy = true;
+        app.startup.batch_pending = true;
+        event_tx
+            .send(GuiEvent::StartupBatchFinished {
+                listing: StartupListing::default(),
+                action: BulkAction::Disable,
+                succeeded: 1,
+                failures: vec![
+                    StartupMutationFailure {
+                        id: "alpha".to_owned(),
+                        name: "Alpha".to_owned(),
+                        message: "startup error 5: denied — run elevated for machine-wide entries"
+                            .to_owned(),
+                    },
+                    StartupMutationFailure {
+                        id: "beta".to_owned(),
+                        name: "Beta".to_owned(),
+                        message: "startup error 42: boom".to_owned(),
+                    },
+                ],
+            })
+            .unwrap();
+        app.drain_events(&ctx);
+        assert!(!app.startup.busy);
+        assert!(!app.startup.batch_pending);
+        let error = app
+            .startup
+            .error
+            .as_ref()
+            .expect("aggregated startup error");
+        assert!(error.contains("Disabled 1 succeeded, 2 failed"), "{error}");
+        assert!(error.contains("Alpha: startup error 5: denied"), "{error}");
+        assert!(error.contains("Beta: startup error 42: boom"), "{error}");
+        let status = app.status.as_ref().expect("the failure sets a status");
+        assert!(status.error);
+        assert_eq!(&status.text, error);
+    }
+
+    #[test]
+    fn busy_stays_true_until_completion_event() {
+        let ctx = egui::Context::default();
+        let (mut app, event_tx) = test_app(&ctx);
+        app.startup.busy = true;
+        app.startup.batch_pending = true;
+        event_tx
+            .send(GuiEvent::StartupLoaded(StartupListing::default()))
+            .unwrap();
+        app.drain_events(&ctx);
+        assert!(
+            app.startup.busy && app.startup.batch_pending,
+            "a stray listing must not unlock a pending batch"
+        );
+        assert!(app.startup.listing.is_some());
+        event_tx
+            .send(GuiEvent::StartupBatchFinished {
+                listing: StartupListing::default(),
+                action: BulkAction::Enable,
+                succeeded: 1,
+                failures: Vec::new(),
+            })
+            .unwrap();
+        app.drain_events(&ctx);
+        assert!(!app.startup.busy);
+        assert!(!app.startup.batch_pending);
     }
 
     #[test]

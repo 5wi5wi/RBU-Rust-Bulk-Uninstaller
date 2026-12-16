@@ -15,7 +15,8 @@ use rbu_core::{
     ConfidenceLevel, DeadRegistryRemovalResult, DeleteMode, DiscoveryReport, ElevationError,
     FileSystem, JunkCandidate, JunkFailure, ProgramFilesReport, ProgramFilesScanner, QueueControl,
     QueueEvent, QueueEvents, QueueSummary, RealFileSystem, RegistryKey, RemoveOutcome,
-    StartupEntry, StartupError, StartupListing, StartupScope, StartupSource, UninstallQueue,
+    StartupEntry, StartupError, StartupListing, StartupManager, StartupScope, StartupSource,
+    UninstallQueue,
 };
 
 use crate::state::export::ExportFormat;
@@ -24,6 +25,7 @@ use crate::state::history::{
 };
 use crate::state::restart::{self, RestartState};
 use crate::state::settings::{load_state, state_path};
+use crate::state::startup::BulkAction;
 use crate::state::wizard::{is_selectable, leftover_scan_inputs, WizardOptions};
 use crate::update::{self, PrepareError, PreparedUpdate, UpdateInfo};
 use runtime::GuiRuntime;
@@ -42,8 +44,12 @@ pub enum GuiCommand {
         id: String,
         enabled: bool,
     },
-    DeleteStartup {
-        id: String,
+    SetStartupBatch {
+        ids: Vec<String>,
+        enabled: bool,
+    },
+    DeleteStartupBatch {
+        ids: Vec<String>,
     },
     Cleanup {
         candidate_ids: Vec<String>,
@@ -139,6 +145,14 @@ pub enum GuiEvent {
     StartupLoading,
     StartupLoaded(StartupListing),
     StartupFailed(String),
+    /// One bulk startup mutation finished: the post-batch listing plus every
+    /// per-item outcome, so the GUI reports successes and failures together.
+    StartupBatchFinished {
+        listing: StartupListing,
+        action: BulkAction,
+        succeeded: usize,
+        failures: Vec<StartupMutationFailure>,
+    },
     Queue(QueueEvent),
     UninstallFailed(String),
     LeftoverScanning,
@@ -197,6 +211,15 @@ pub enum GuiEvent {
     UpdateFailed(String),
     /// The update helper owns the binaries now; the window must exit.
     UpdateApplied,
+}
+
+/// One failed item of a bulk startup mutation. `name` falls back to `id`
+/// when the entry was already gone before the batch ran.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StartupMutationFailure {
+    pub id: String,
+    pub name: String,
+    pub message: String,
 }
 
 pub struct FolderDeletion {
@@ -504,13 +527,16 @@ fn run_worker(ctx: Context, commands: Receiver<GuiCommand>, events: Sender<GuiEv
                     .and_then(|entry| runtime.startup.set_enabled(&entry, enabled, false));
                 finish_startup_mutation(&runtime, &ctx, &events, result);
             }
-            GuiCommand::DeleteStartup { id } => {
-                let result = runtime
-                    .startup
-                    .find(&id)
-                    .ok_or_else(|| StartupError::new(0, "startup entry no longer exists"))
-                    .and_then(|entry| runtime.startup.delete(&entry, false));
-                finish_startup_mutation(&runtime, &ctx, &events, result);
+            GuiCommand::SetStartupBatch { ids, enabled } => {
+                let action = if enabled {
+                    BulkAction::Enable
+                } else {
+                    BulkAction::Disable
+                };
+                finish_startup_batch(&runtime.startup, &ctx, &events, &ids, action);
+            }
+            GuiCommand::DeleteStartupBatch { ids } => {
+                finish_startup_batch(&runtime.startup, &ctx, &events, &ids, BulkAction::Delete);
             }
             GuiCommand::Cleanup {
                 candidate_ids,
@@ -968,6 +994,84 @@ fn load_history_snapshot(ctx: &Context, events: &Sender<GuiEvent>, history_path:
     emit(ctx, events, GuiEvent::HistoryLoaded { history, backups });
 }
 
+/// Runs one bulk startup mutation against a single listing snapshot and a
+/// single post-batch listing. Ids are deduplicated case-insensitively
+/// (first-seen order wins) and resolved against the initial snapshot, so a
+/// batch of any size costs exactly two `list()` calls instead of one
+/// `find()` (which re-lists) per id. Failures are collected per item and
+/// never stop the remaining items.
+fn run_startup_batch(
+    manager: &StartupManager,
+    ids: &[String],
+    action: BulkAction,
+) -> (StartupListing, usize, Vec<StartupMutationFailure>) {
+    let mut unique: Vec<String> = Vec::new();
+    for id in ids {
+        if !unique.iter().any(|seen| seen.eq_ignore_ascii_case(id)) {
+            unique.push(id.clone());
+        }
+    }
+    let initial = manager.list();
+    let mut succeeded = 0;
+    let mut failures = Vec::new();
+    for id in &unique {
+        let Some(entry) = initial
+            .entries
+            .iter()
+            .find(|entry| entry.id.eq_ignore_ascii_case(id))
+        else {
+            failures.push(StartupMutationFailure {
+                id: id.clone(),
+                name: id.clone(),
+                message: StartupError::new(0, "startup entry no longer exists").to_string(),
+            });
+            continue;
+        };
+        let result = match action {
+            BulkAction::Enable => manager.set_enabled(entry, true, false),
+            BulkAction::Disable => manager.set_enabled(entry, false, false),
+            BulkAction::Delete => manager.delete(entry, false),
+        };
+        match result {
+            Ok(()) => succeeded += 1,
+            Err(mut error) => {
+                if error.is_access_denied() {
+                    error
+                        .message
+                        .push_str(" — run elevated for machine-wide entries");
+                }
+                failures.push(StartupMutationFailure {
+                    id: id.clone(),
+                    name: entry.name.clone(),
+                    message: error.to_string(),
+                });
+            }
+        }
+    }
+    let listing = manager.list();
+    (listing, succeeded, failures)
+}
+
+fn finish_startup_batch(
+    manager: &StartupManager,
+    ctx: &Context,
+    events: &Sender<GuiEvent>,
+    ids: &[String],
+    action: BulkAction,
+) {
+    let (listing, succeeded, failures) = run_startup_batch(manager, ids, action);
+    emit(
+        ctx,
+        events,
+        GuiEvent::StartupBatchFinished {
+            listing,
+            action,
+            succeeded,
+            failures,
+        },
+    );
+}
+
 fn finish_startup_mutation(
     runtime: &GuiRuntime,
     ctx: &Context,
@@ -1232,6 +1336,7 @@ fn open_services() -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rbu_core::{StartupManager, StartupStore};
 
     #[test]
     fn explorer_is_resolved_from_the_system_root_only() {
@@ -1378,6 +1483,214 @@ mod tests {
             GuiEvent::OperationFailed(message) => assert_eq!(message, "busy"),
             _ => panic!("any other refused command stays a generic failure"),
         }
+        for command in [
+            GuiCommand::SetStartupBatch {
+                ids: vec!["a".to_owned()],
+                enabled: true,
+            },
+            GuiCommand::DeleteStartupBatch {
+                ids: vec!["a".to_owned()],
+            },
+        ] {
+            match busy_rejection(command, "busy") {
+                GuiEvent::OperationFailed(message) => assert_eq!(message, "busy"),
+                _ => panic!("a refused startup batch stays a generic failure"),
+            }
+        }
+    }
+
+    #[derive(Default)]
+    struct FakeStartupStore {
+        entries: Mutex<Vec<StartupEntry>>,
+        list_calls: std::sync::atomic::AtomicUsize,
+        errors: Mutex<BTreeMap<String, StartupError>>,
+        toggles: Mutex<Vec<(String, bool)>>,
+        deletes: Mutex<Vec<String>>,
+    }
+
+    impl StartupStore for FakeStartupStore {
+        fn entries(&self) -> StartupListing {
+            self.list_calls
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            StartupListing {
+                entries: self.entries.lock().unwrap().clone(),
+                failures: Vec::new(),
+            }
+        }
+
+        fn set_enabled(&self, entry: &StartupEntry, enabled: bool) -> Result<(), StartupError> {
+            if let Some(error) = self.errors.lock().unwrap().get(&entry.id).cloned() {
+                return Err(error);
+            }
+            self.toggles
+                .lock()
+                .unwrap()
+                .push((entry.id.clone(), enabled));
+            for stored in self.entries.lock().unwrap().iter_mut() {
+                if stored.id == entry.id {
+                    stored.enabled = enabled;
+                }
+            }
+            Ok(())
+        }
+
+        fn delete(&self, entry: &StartupEntry) -> Result<(), StartupError> {
+            if let Some(error) = self.errors.lock().unwrap().get(&entry.id).cloned() {
+                return Err(error);
+            }
+            self.deletes.lock().unwrap().push(entry.id.clone());
+            self.entries
+                .lock()
+                .unwrap()
+                .retain(|stored| stored.id != entry.id);
+            Ok(())
+        }
+    }
+
+    fn fake_entry(name: &str, enabled: bool) -> StartupEntry {
+        StartupEntry::new(
+            name,
+            format!("{name}.exe"),
+            StartupSource::Run,
+            StartupScope::User,
+            enabled,
+            format!(r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run\{name}"),
+        )
+    }
+
+    fn fake_manager(entries: Vec<StartupEntry>) -> (Arc<FakeStartupStore>, StartupManager) {
+        let store = Arc::new(FakeStartupStore {
+            entries: Mutex::new(entries),
+            ..Default::default()
+        });
+        let manager = StartupManager::new(store.clone());
+        (store, manager)
+    }
+
+    fn list_calls(store: &FakeStartupStore) -> usize {
+        store.list_calls.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    #[test]
+    fn batch_lists_exactly_twice_for_a_multi_id_batch() {
+        let entries = vec![
+            fake_entry("Alpha", true),
+            fake_entry("Beta", true),
+            fake_entry("Gamma", true),
+        ];
+        let ids: Vec<String> = entries.iter().map(|entry| entry.id.clone()).collect();
+        let (store, manager) = fake_manager(entries);
+        let (listing, succeeded, failures) = run_startup_batch(&manager, &ids, BulkAction::Disable);
+        assert_eq!(list_calls(&store), 2);
+        assert_eq!(succeeded, 3);
+        assert!(failures.is_empty(), "{failures:?}");
+        assert!(listing.entries.iter().all(|entry| !entry.enabled));
+    }
+
+    #[test]
+    fn batch_continues_after_failures_and_aggregates_them() {
+        let entries = vec![
+            fake_entry("Alpha", true),
+            fake_entry("Beta", true),
+            fake_entry("Gamma", true),
+            fake_entry("Delta", true),
+        ];
+        let ids: Vec<String> = entries.iter().map(|entry| entry.id.clone()).collect();
+        let (store, manager) = fake_manager(entries);
+        store
+            .errors
+            .lock()
+            .unwrap()
+            .insert(ids[1].clone(), StartupError::new(5, "denied"));
+        store
+            .errors
+            .lock()
+            .unwrap()
+            .insert(ids[2].clone(), StartupError::new(42, "boom"));
+        let (_listing, succeeded, failures) =
+            run_startup_batch(&manager, &ids, BulkAction::Disable);
+        assert_eq!(list_calls(&store), 2);
+        assert_eq!(succeeded, 2);
+        assert_eq!(failures.len(), 2);
+        assert_eq!(failures[0].name, "Beta");
+        assert!(
+            failures[0]
+                .message
+                .contains("run elevated for machine-wide entries"),
+            "{}",
+            failures[0].message
+        );
+        assert_eq!(failures[1].name, "Gamma");
+        assert!(
+            failures[1].message.contains("startup error 42: boom"),
+            "{}",
+            failures[1].message
+        );
+        assert!(!failures[1].message.contains("run elevated"));
+        let toggles = store.toggles.lock().unwrap().clone();
+        assert_eq!(
+            toggles,
+            vec![(ids[0].clone(), false), (ids[3].clone(), false)]
+        );
+    }
+
+    #[test]
+    fn batch_missing_id_fails_without_extra_list_calls() {
+        let entries = vec![fake_entry("Alpha", true)];
+        let mut ids: Vec<String> = entries.iter().map(|entry| entry.id.clone()).collect();
+        ids.push("run:gone".to_owned());
+        let (store, manager) = fake_manager(entries);
+        let (_listing, succeeded, failures) =
+            run_startup_batch(&manager, &ids, BulkAction::Disable);
+        assert_eq!(list_calls(&store), 2);
+        assert_eq!(succeeded, 1);
+        assert_eq!(failures.len(), 1);
+        assert_eq!(failures[0].id, "run:gone");
+        assert_eq!(failures[0].name, "run:gone");
+        assert!(
+            failures[0]
+                .message
+                .contains("startup entry no longer exists"),
+            "{}",
+            failures[0].message
+        );
+    }
+
+    #[test]
+    fn batch_dedupes_ids_case_insensitively() {
+        let entries = vec![fake_entry("Alpha", true), fake_entry("Beta", true)];
+        let mut ids: Vec<String> = entries.iter().map(|entry| entry.id.clone()).collect();
+        ids.push(ids[0].to_uppercase());
+        ids.push(ids[1].to_uppercase());
+        // Reorder so the uppercase duplicates follow their lowercase first-seen ids.
+        let (store, manager) = fake_manager(entries);
+        let (_listing, succeeded, failures) =
+            run_startup_batch(&manager, &ids, BulkAction::Disable);
+        assert_eq!(succeeded, 2);
+        assert!(failures.is_empty(), "{failures:?}");
+        assert_eq!(store.toggles.lock().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn batch_delete_removes_every_target() {
+        let entries = vec![
+            fake_entry("Alpha", true),
+            fake_entry("Beta", true),
+            fake_entry("Gamma", true),
+        ];
+        let ids: Vec<String> = entries
+            .iter()
+            .take(2)
+            .map(|entry| entry.id.clone())
+            .collect();
+        let kept = entries[2].clone();
+        let (store, manager) = fake_manager(entries);
+        let (listing, succeeded, failures) = run_startup_batch(&manager, &ids, BulkAction::Delete);
+        assert_eq!(list_calls(&store), 2);
+        assert_eq!(succeeded, 2);
+        assert!(failures.is_empty(), "{failures:?}");
+        assert_eq!(listing.entries, vec![kept]);
+        assert_eq!(*store.deletes.lock().unwrap(), ids);
     }
 
     #[test]

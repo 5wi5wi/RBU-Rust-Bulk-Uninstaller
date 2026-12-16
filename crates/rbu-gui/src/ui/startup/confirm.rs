@@ -1,6 +1,7 @@
 //! Startup delete confirmation and its row-menu copy actions.
 
 use super::*;
+use crate::ui::modal;
 
 pub(super) fn copy_item(
     ui: &mut Ui,
@@ -60,26 +61,19 @@ pub fn show_delete_confirm(
                 .map(|entry| entry.name.clone())
         })
         .collect();
+    let title = if multiple {
+        format!("Delete {} startup entries?", targets.len())
+    } else {
+        "Delete startup entry?".to_owned()
+    };
     let mut confirm = false;
-    let modal = egui::Modal::new(egui::Id::new("rbu-startup-delete-modal"))
-        .backdrop_color(egui::Color32::from_black_alpha(120))
-        .frame(
-            egui::Frame::new()
-                .fill(tokens.surface)
-                .stroke(egui::Stroke::new(1.0, tokens.border))
-                .corner_radius(8)
-                .inner_margin(Margin::same(16)),
-        )
-        .show(ctx, |ui| {
-            ui.set_max_width(420.0);
-            if multiple {
-                ui.label(theme::semibold(
-                    format!("Delete {} startup entries?", targets.len()),
-                    16.0,
-                ));
-            } else {
-                ui.label(theme::semibold("Delete startup entry?", 16.0));
-            }
+    let should_close = modal::show(
+        ctx,
+        egui::Id::new("rbu-startup-delete-modal"),
+        &title,
+        420.0,
+        |_| {},
+        |ui| {
             ui.add_space(4.0);
             ui.label(
                 RichText::new("This removes the entry from the system.")
@@ -110,29 +104,39 @@ pub fn show_delete_confirm(
                     }
                 }
             }
-            ui.add_space(12.0);
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                let label = if multiple {
-                    format!("Delete {}", targets.len())
-                } else {
-                    "Delete".to_owned()
-                };
-                if danger_button(ui, label).clicked() {
-                    confirm = true;
-                }
-                if ghost_button(ui, "Cancel").clicked() {
-                    ui.close();
-                }
+            modal::footer(ui, |ui| {
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let label = if multiple {
+                        format!("Delete {}", targets.len())
+                    } else {
+                        "Delete".to_owned()
+                    };
+                    if danger_button(ui, label).clicked() {
+                        confirm = true;
+                    }
+                    if ghost_button(ui, "Cancel").clicked() {
+                        ui.close();
+                    }
+                });
             });
-        });
+        },
+    );
     if confirm {
         state.busy = true;
+        state.batch_pending = true;
         state.error = None;
-        for id in &targets {
-            let _ = commands.send(GuiCommand::DeleteStartup { id: id.clone() });
+        if commands
+            .send(GuiCommand::DeleteStartupBatch {
+                ids: targets.clone(),
+            })
+            .is_err()
+        {
+            state.busy = false;
+            state.batch_pending = false;
+            state.error = Some("The engine worker is not running.".to_owned());
         }
         state.delete_targets.clear();
-    } else if modal.should_close() {
+    } else if should_close {
         state.delete_targets.clear();
     }
 }

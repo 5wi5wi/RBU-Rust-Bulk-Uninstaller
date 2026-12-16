@@ -3,14 +3,14 @@
 use egui::{Align, Button, Checkbox, Id, Layout, RichText, Stroke, TextEdit, Vec2};
 use rbu_core::{ConfidenceLevel, ProgramFilesCandidate, ProgramFilesReport, RemoveOutcome};
 
-use crate::state::tools::{is_selectable, ToolsState};
+use crate::state::tools::{is_selectable, ProgramFilesState, RestorePointState, ToolsState};
 use crate::state::view_model::format_size;
 use crate::state::wizard::WizardPreferences;
 use crate::theme;
 use crate::ui::history::HistoryUiState;
 use crate::ui::{
-    self, badge, confidence_tone, danger_button, fluent_checkbox, ghost_button, notice,
-    secondary_button, section_title, Tone,
+    self, badge, confidence_tone, danger_button, fluent_checkbox, ghost_button, modal, notice,
+    secondary_button, Tone,
 };
 use crate::worker::{FolderDeletion, GuiCommand};
 
@@ -253,16 +253,21 @@ pub fn menu(
         // Reading the history log stays available while the wizard is open.
         Some(MenuAction::History) => {
             history.begin();
-            commands.send(GuiCommand::LoadHistory).ok();
+            if commands.send(GuiCommand::LoadHistory).is_err() {
+                history.error = Some(WORKER_NOT_RUNNING.into());
+            }
         }
         _ if wizard_open => {}
         Some(MenuAction::Cleanup) => {
-            tools.program_files.begin();
-            commands.send(GuiCommand::ScanProgramFilesCleanup).ok();
+            begin_program_files_scan(&mut tools.program_files, commands);
         }
         Some(MenuAction::DiskCleanup) => {
-            commands.send(GuiCommand::StartDiskCleanup).ok();
+            // Fire-and-forget launch of the OS tool: no dialog or optimistic
+            // state exists to reset if the worker is gone, so discard intent.
+            let _ = commands.send(GuiCommand::StartDiskCleanup);
         }
+        // Restore point only opens its modal here; the create command is sent
+        // from the modal footer via `create_restore_point`.
         Some(MenuAction::RestorePoint) => tools.restore.begin(),
         None => {}
     }
@@ -305,6 +310,76 @@ fn settings_toggle_row(ui: &mut egui::Ui, checked: &mut bool, label: &str, toolt
     }
 }
 
+const WORKER_NOT_RUNNING: &str = "The engine worker is not running.";
+
+fn send_program_files_scan(
+    state: &mut ProgramFilesState,
+    commands: &std::sync::mpsc::Sender<GuiCommand>,
+) {
+    if commands.send(GuiCommand::ScanProgramFilesCleanup).is_err() {
+        state.on_failed(WORKER_NOT_RUNNING.into());
+    }
+}
+
+/// Menu entry: open the modal optimistic-scanning, then ask the worker.
+fn begin_program_files_scan(
+    state: &mut ProgramFilesState,
+    commands: &std::sync::mpsc::Sender<GuiCommand>,
+) {
+    state.begin();
+    send_program_files_scan(state, commands);
+}
+
+/// Footer Rescan: same optimistic scan without reopening a closed modal.
+fn rescan_program_files(
+    state: &mut ProgramFilesState,
+    commands: &std::sync::mpsc::Sender<GuiCommand>,
+) {
+    state.begin_scan();
+    send_program_files_scan(state, commands);
+}
+
+fn delete_program_files(
+    state: &mut ProgramFilesState,
+    commands: &std::sync::mpsc::Sender<GuiCommand>,
+) {
+    let paths = state.selected_paths();
+    state.begin_delete();
+    if commands
+        .send(GuiCommand::DeleteProgramFilesFolders { paths })
+        .is_err()
+    {
+        state.on_failed(WORKER_NOT_RUNNING.into());
+        // `on_failed` does not clear the arm; a dead worker must re-enable the
+        // close guard and force a fresh two-step confirmation next time.
+        state.delete_armed = false;
+    }
+}
+
+fn create_restore_point(
+    state: &mut RestorePointState,
+    commands: &std::sync::mpsc::Sender<GuiCommand>,
+) {
+    if let Some(description) = state.begin_create() {
+        if commands
+            .send(GuiCommand::CreateRestorePoint { description })
+            .is_err()
+        {
+            state.on_finished(Err(WORKER_NOT_RUNNING.into()));
+        }
+    }
+}
+
+fn open_program_files_folder(
+    state: &mut ProgramFilesState,
+    path: std::path::PathBuf,
+    commands: &std::sync::mpsc::Sender<GuiCommand>,
+) {
+    if commands.send(GuiCommand::OpenFolder { path }).is_err() {
+        state.error = Some(WORKER_NOT_RUNNING.into());
+    }
+}
+
 /// Program Files cleanup and restore point dialogs. Returns `true` to restart elevated.
 pub fn show(
     ctx: &egui::Context,
@@ -317,25 +392,20 @@ pub fn show(
 
     if tools.program_files.open {
         let tokens = theme::tokens_for(ctx.style_of(ctx.theme()).visuals.dark_mode);
-        let frame = egui::Frame::new()
-            .fill(tokens.surface)
-            .stroke(Stroke::new(1.0, tokens.border))
-            .corner_radius(8)
-            .inner_margin(16.0);
+        let show_spinner = tools.program_files.deleting || tools.program_files.scanning;
         let state = &mut tools.program_files;
-        let modal = egui::Modal::new(Id::new("rbu-program-files-modal"))
-            .frame(frame)
-            .show(ctx, |ui| {
-                ui.set_width(640.0);
+        let should_close = modal::show(
+            ctx,
+            Id::new("rbu-program-files-modal"),
+            "Clean up \"Program Files\" folders",
+            640.0,
+            |ui| {
+                if show_spinner {
+                    ui.spinner();
+                }
+            },
+            |ui| {
                 ui.vertical(|ui| {
-                    ui.horizontal(|ui| {
-                        section_title(ui, "Clean up \"Program Files\" folders");
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            if state.deleting || state.scanning {
-                                ui.spinner();
-                            }
-                        });
-                    });
                     ui.label(
                         RichText::new(
                             "Finds direct child folders that no installed app claims. \
@@ -398,7 +468,7 @@ pub fn show(
                         notice(ui, Tone::Danger, error);
                     }
 
-                    ui.separator();
+                    modal::footer(ui, |ui| {
                     ui.horizontal(|ui| {
                         let can_delete =
                             elevated && can_scan && !state.deleting && !state.scanning
@@ -408,11 +478,7 @@ pub fn show(
                             if state.delete_armed {
                                 if danger_button(ui, format!("Confirm delete ({count})")).clicked()
                                 {
-                                    let paths = state.selected_paths();
-                                    state.begin_delete();
-                                    commands
-                                        .send(GuiCommand::DeleteProgramFilesFolders { paths })
-                                        .ok();
+                                    delete_program_files(state, commands);
                                 }
                                 if ghost_button(ui, "Keep").clicked() {
                                     state.delete_armed = false;
@@ -432,8 +498,7 @@ pub fn show(
                             })
                             .inner
                         {
-                            state.begin_scan();
-                            commands.send(GuiCommand::ScanProgramFilesCleanup).ok();
+                            rescan_program_files(state, commands);
                         }
 
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -442,27 +507,26 @@ pub fn show(
                             }
                         });
                     });
+                    });
                 });
-            });
+            },
+        );
 
-        if modal.should_close() && !tools.program_files.deleting {
+        if should_close && !tools.program_files.deleting {
             tools.program_files.open = false;
         }
     }
 
     if tools.restore.open {
         let tokens = theme::tokens_for(ctx.style_of(ctx.theme()).visuals.dark_mode);
-        let frame = egui::Frame::new()
-            .fill(tokens.surface)
-            .stroke(Stroke::new(1.0, tokens.border))
-            .corner_radius(8)
-            .inner_margin(16.0);
         let state = &mut tools.restore;
-        let modal = egui::Modal::new(Id::new("rbu-restore-point-modal"))
-            .frame(frame)
-            .show(ctx, |ui| {
-                ui.set_width(460.0);
-                section_title(ui, "Create a new restore point");
+        let should_close = modal::show(
+            ctx,
+            Id::new("rbu-restore-point-modal"),
+            "Create a new restore point",
+            460.0,
+            |_| {},
+            |ui| {
                 ui.label(
                     RichText::new(
                         "Windows may reject new restore points if System Protection is disabled \
@@ -511,30 +575,28 @@ pub fn show(
                     }
                 }
 
-                ui.separator();
-                ui.horizontal(|ui| {
-                    let can_create =
-                        elevated && !state.busy && !state.description.trim().is_empty();
-                    let mut create = false;
-                    ui.add_enabled_ui(can_create, |ui| {
-                        create = ui::primary_button(ui, "Create").clicked();
-                    });
-                    if create {
-                        if let Some(description) = state.begin_create() {
-                            commands
-                                .send(GuiCommand::CreateRestorePoint { description })
-                                .ok();
+                modal::footer(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        let can_create =
+                            elevated && !state.busy && !state.description.trim().is_empty();
+                        let mut create = false;
+                        ui.add_enabled_ui(can_create, |ui| {
+                            create = ui::primary_button(ui, "Create").clicked();
+                        });
+                        if create {
+                            create_restore_point(state, commands);
                         }
-                    }
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if ghost_button(ui, "Close").clicked() && !state.busy {
-                            state.open = false;
-                        }
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if ghost_button(ui, "Close").clicked() && !state.busy {
+                                state.open = false;
+                            }
+                        });
                     });
                 });
-            });
+            },
+        );
 
-        if modal.should_close() && !tools.restore.busy {
+        if should_close && !tools.restore.busy {
             tools.restore.open = false;
         }
     }
@@ -620,11 +682,7 @@ fn folder_row(
                         .color(tokens.text_muted),
                 );
                 if ghost_button(ui, "Open folder").clicked() {
-                    commands
-                        .send(GuiCommand::OpenFolder {
-                            path: candidate.path.clone(),
-                        })
-                        .ok();
+                    open_program_files_folder(state, candidate.path.clone(), commands);
                 }
             });
         });
@@ -865,6 +923,150 @@ mod tests {
             assert!(
                 egui::Popup::is_any_open(&ctx),
                 "{theme_setting:?}: flipping a setting should not dismiss the menu"
+            );
+        }
+    }
+
+    fn dead_commands() -> std::sync::mpsc::Sender<GuiCommand> {
+        let (commands, commands_rx) = std::sync::mpsc::channel::<GuiCommand>();
+        drop(commands_rx);
+        commands
+    }
+
+    #[test]
+    fn scan_with_dead_worker_clears_scanning_and_surfaces_error() {
+        let commands = dead_commands();
+        let mut state = ProgramFilesState::default();
+        begin_program_files_scan(&mut state, &commands);
+        assert!(state.open);
+        assert!(
+            !state.scanning,
+            "dead worker must not leave the modal spinning"
+        );
+        assert_eq!(state.error.as_deref(), Some(WORKER_NOT_RUNNING));
+    }
+
+    #[test]
+    fn rescan_with_dead_worker_clears_scanning() {
+        let commands = dead_commands();
+        let mut state = ProgramFilesState::default();
+        rescan_program_files(&mut state, &commands);
+        assert!(!state.scanning);
+        assert_eq!(state.error.as_deref(), Some(WORKER_NOT_RUNNING));
+    }
+
+    #[test]
+    fn delete_with_dead_worker_reenables_close_and_disarms() {
+        let commands = dead_commands();
+        let mut state = ProgramFilesState::default();
+        state
+            .selected
+            .insert(std::path::PathBuf::from(r"C:\Temp\orphan"));
+        state.delete_armed = true;
+        delete_program_files(&mut state, &commands);
+        assert!(
+            !state.deleting,
+            "close guard (should_close && !deleting) must re-enable"
+        );
+        assert!(!state.delete_armed);
+        assert_eq!(state.error.as_deref(), Some(WORKER_NOT_RUNNING));
+    }
+
+    #[test]
+    fn restore_create_with_dead_worker_clears_busy_and_reports_error() {
+        let commands = dead_commands();
+        let mut state = RestorePointState::default();
+        state.begin();
+        state.description = "Before cleanup".to_string();
+        create_restore_point(&mut state, &commands);
+        assert!(!state.busy);
+        assert_eq!(state.result, Some(Err(WORKER_NOT_RUNNING.to_string())));
+    }
+
+    #[test]
+    fn open_folder_with_dead_worker_surfaces_error() {
+        let commands = dead_commands();
+        let mut state = ProgramFilesState::default();
+        open_program_files_folder(
+            &mut state,
+            std::path::PathBuf::from(r"C:\Temp\orphan"),
+            &commands,
+        );
+        assert_eq!(state.error.as_deref(), Some(WORKER_NOT_RUNNING));
+    }
+
+    #[test]
+    fn live_worker_receives_scan_and_delete_commands() {
+        let (commands, rx) = std::sync::mpsc::channel::<GuiCommand>();
+        let mut state = ProgramFilesState::default();
+        begin_program_files_scan(&mut state, &commands);
+        assert!(state.scanning);
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(GuiCommand::ScanProgramFilesCleanup)
+        ));
+
+        state
+            .selected
+            .insert(std::path::PathBuf::from(r"C:\Temp\orphan"));
+        delete_program_files(&mut state, &commands);
+        assert!(state.deleting);
+        match rx.try_recv() {
+            Ok(GuiCommand::DeleteProgramFilesFolders { paths }) => {
+                assert_eq!(paths, vec![std::path::PathBuf::from(r"C:\Temp\orphan")]);
+            }
+            _other => panic!("expected delete command"),
+        }
+    }
+
+    #[test]
+    fn program_files_modal_paints_worker_error_in_both_themes() {
+        use crate::test_support::{
+            clipped_text, hairline_rects, is_opaque, paint, rects_with_radius, texts, THEMES,
+        };
+
+        for theme in THEMES {
+            let (commands, _events) = std::sync::mpsc::channel::<GuiCommand>();
+            let mut tools = ToolsState::default();
+            tools.program_files.open = true;
+            tools.program_files.error = Some(WORKER_NOT_RUNNING.to_string());
+            let shapes = paint(900.0, 700.0, theme, |ui| {
+                let _ = show(ui.ctx(), &mut tools, &commands, true, true);
+            });
+            let tokens =
+                crate::theme::tokens_for(theme == crate::state::settings::ThemeSetting::Dark);
+            let painted = texts(&shapes);
+            assert!(
+                painted
+                    .iter()
+                    .any(|(text, _)| text == "Clean up \"Program Files\" folders"),
+                "{theme:?}: modal title missing from {painted:?}"
+            );
+            assert!(
+                painted.iter().any(|(text, _)| text == WORKER_NOT_RUNNING),
+                "{theme:?}: worker error notice missing from {painted:?}"
+            );
+            assert!(
+                shapes.iter().any(|shape| matches!(
+                    &shape.shape,
+                    egui::Shape::Rect(rect) if rect.fill == egui::Color32::from_black_alpha(128)
+                )),
+                "{theme:?}: modal must paint the dim backdrop"
+            );
+            assert_eq!(
+                rects_with_radius(&shapes, 8).len(),
+                1,
+                "{theme:?}: expected one radius-8 card"
+            );
+            assert!(
+                hairline_rects(&shapes)
+                    .iter()
+                    .any(|(_, fill)| *fill == tokens.divider && is_opaque(*fill)),
+                "{theme:?}: footer must sit above an opaque divider hairline"
+            );
+            assert!(
+                clipped_text(&shapes).is_empty(),
+                "{theme:?}: modal text must not clip"
             );
         }
     }

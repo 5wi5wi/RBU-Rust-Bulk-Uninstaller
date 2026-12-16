@@ -117,6 +117,9 @@ pub struct StartupUiState {
     pub listing: Option<StartupListing>,
     pub loading: bool,
     pub busy: bool,
+    /// A bulk batch is in flight: `set_listing` must not unlock the table,
+    /// only the batch's own completion event does.
+    pub batch_pending: bool,
     pub error: Option<String>,
     /// Entries the delete confirmation covers: one from a row, many from the bar.
     pub delete_targets: Vec<String>,
@@ -146,8 +149,18 @@ impl StartupUiState {
         self.listing = Some(listing);
         self.revision += 1;
         self.loading = false;
-        self.busy = false;
+        if !self.batch_pending {
+            self.busy = false;
+        }
         self.error = None;
+    }
+
+    /// Applies a bulk batch's completion: clears the pending flag first so
+    /// `set_listing` unlocks. The caller applies any aggregated error after,
+    /// since `set_listing` clears it.
+    pub fn apply_batch_finished(&mut self, listing: StartupListing) {
+        self.batch_pending = false;
+        self.set_listing(listing);
     }
 
     /// Re-filters and re-sorts only when the listing, query, chips or sort
@@ -287,7 +300,7 @@ pub fn show(
 
     let plan = state.bulk_plan(elevated);
     let bar = chrome::toolbar(ui, state, &plan);
-    if bar.rescan {
+    if bar.rescan && !state.busy {
         state.loading = true;
         let _ = context.commands.send(GuiCommand::LoadStartup);
     }
@@ -297,15 +310,21 @@ pub fn show(
             BulkAction::Enable | BulkAction::Disable => {
                 if !plan.is_empty() {
                     state.busy = true;
+                    state.batch_pending = true;
                     state.error = None;
-                    for id in &plan.ids {
-                        let _ = context.commands.send(GuiCommand::SetStartup {
-                            id: id.clone(),
+                    if context
+                        .commands
+                        .send(GuiCommand::SetStartupBatch {
+                            ids: plan.ids.clone(),
                             enabled: action == BulkAction::Enable,
-                        });
+                        })
+                        .is_err()
+                    {
+                        state.busy = false;
+                        state.batch_pending = false;
+                        state.error = Some("The engine worker is not running.".to_owned());
                     }
                 }
-                actions.push(StartupAction::Status(plan.summary(action, elevated)));
             }
         }
     }
@@ -548,7 +567,7 @@ mod tests {
         requests: Sender<IconRequest>,
         _request_rx: Receiver<IconRequest>,
         commands: Sender<GuiCommand>,
-        sent: Receiver<GuiCommand>,
+        sent: Option<Receiver<GuiCommand>>,
         actions: Vec<StartupAction>,
         elevated: bool,
     }
@@ -570,7 +589,7 @@ mod tests {
                 requests,
                 _request_rx,
                 commands,
-                sent,
+                sent: Some(sent),
                 actions: Vec::new(),
                 elevated,
             }
@@ -681,7 +700,14 @@ mod tests {
         }
 
         fn commands(&self) -> Vec<GuiCommand> {
-            self.sent.try_iter().collect()
+            self.sent
+                .as_ref()
+                .map_or_else(Vec::new, |sent| sent.try_iter().collect())
+        }
+
+        /// Drops the receiving end, as a dead engine worker would.
+        fn disconnect_commands(&mut self) {
+            self.sent.take();
         }
     }
 
@@ -871,36 +897,65 @@ mod tests {
     }
 
     #[test]
-    fn enabling_the_selection_sends_one_command_per_permitted_row() {
+    fn enabling_the_selection_sends_one_batch_command() {
         let mut harness = Harness::new(state(), ThemeSetting::Light, false);
-        // Spotify is enabled, OneDrive is machine-wide: select Spotify + Teams so
+        // Spotify is enabled, OneDrive is machine-wide: select Spotify + OneDrive so
         // one enable is permitted and one machine-wide row is skipped.
         let entries = harness.state.listing.clone().expect("listing").entries;
         harness.state.selection.toggle(&entries[0].id);
         harness.state.selection.toggle(&entries[1].id);
         harness.click("Enable", 0);
         let commands = harness.commands();
-        assert_eq!(commands.len(), 1, "one command per permitted row");
-        match &commands[0] {
-            GuiCommand::SetStartup { id, enabled } => {
-                assert_eq!(id, &entries[0].id);
+        match commands.as_slice() {
+            [GuiCommand::SetStartupBatch { ids, enabled }] => {
+                assert_eq!(ids, &vec![entries[0].id.clone()]);
                 assert!(*enabled, "Enable must ask for enabled = true");
             }
-            _ => panic!("only SetStartup may be sent by a bulk enable"),
+            _ => panic!("a bulk enable sends exactly one batch command for the permitted rows"),
         }
         assert!(
-            harness.state.busy,
-            "the bar locks the rows while the worker runs"
+            harness.state.busy && harness.state.batch_pending,
+            "the bar locks the rows until the batch finishes"
         );
-        let summary = harness
-            .actions
-            .iter()
-            .find_map(|action| match action {
-                StartupAction::Status(text) => Some(text.clone()),
-                _ => None,
-            })
-            .expect("the click reports what it did");
-        assert!(summary.starts_with("Enabled 1"), "{summary}");
+        assert!(
+            !harness
+                .actions
+                .iter()
+                .any(|action| matches!(action, StartupAction::Status(_))),
+            "no optimistic status: the completion event reports the outcome: {:?}",
+            harness.actions
+        );
+    }
+
+    #[test]
+    fn bulk_enable_with_a_disconnected_worker_resets_busy_and_sets_error() {
+        let mut harness = Harness::new(state(), ThemeSetting::Light, false);
+        let entries = harness.state.listing.clone().expect("listing").entries;
+        harness.state.selection.toggle(&entries[0].id);
+        harness.disconnect_commands();
+        harness.click("Enable", 0);
+        assert!(!harness.state.busy);
+        assert!(!harness.state.batch_pending);
+        let error = harness.state.error.as_ref().expect("the failure is shown");
+        assert!(error.contains("engine worker"), "{error}");
+    }
+
+    #[test]
+    fn stray_listing_does_not_unlock_a_pending_batch_but_completion_does() {
+        let mut state = state();
+        state.busy = true;
+        state.batch_pending = true;
+        state.loading = true;
+        state.set_listing(listing());
+        assert!(
+            state.busy && state.batch_pending,
+            "the batch still owns the lock"
+        );
+        assert!(!state.loading);
+        state.apply_batch_finished(listing());
+        assert!(!state.busy);
+        assert!(!state.batch_pending);
+        assert!(!state.loading);
     }
 
     #[test]
@@ -1298,5 +1353,162 @@ mod tests {
             show_delete_confirm(&ctx, &mut state, &commands);
         });
         assert!(state.delete_targets.is_empty());
+    }
+
+    fn paint_confirm(
+        ctx: &egui::Context,
+        state: &mut StartupUiState,
+        commands: &Sender<GuiCommand>,
+        events: Vec<egui::Event>,
+    ) -> egui::FullOutput {
+        ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(960.0, 600.0),
+                )),
+                events,
+                ..Default::default()
+            },
+            |_ui| show_delete_confirm(ctx, state, commands),
+        )
+    }
+
+    fn click_delete_confirm(
+        ctx: &egui::Context,
+        state: &mut StartupUiState,
+        commands: &Sender<GuiCommand>,
+        label: &str,
+    ) {
+        // The modal area settles over the first frames; paint a few warm-up
+        // frames (as the table harness does) before looking for the button.
+        let mut output = paint_confirm(ctx, state, commands, Vec::new());
+        for _ in 0..3 {
+            output = paint_confirm(ctx, state, commands, Vec::new());
+        }
+        let painted = crate::test_support::texts(&output.shapes);
+        let position = painted
+            .iter()
+            .filter(|(text, _)| text == label)
+            .map(|(_, rect)| rect.center())
+            .next()
+            .unwrap_or_else(|| {
+                panic!(
+                    "the confirmation paints {label:?}; it paints: {:?}",
+                    painted
+                        .iter()
+                        .map(|(text, _)| text.as_str())
+                        .collect::<Vec<_>>()
+                )
+            });
+        paint_confirm(
+            ctx,
+            state,
+            commands,
+            vec![egui::Event::PointerMoved(position)],
+        );
+        for pressed in [true, false] {
+            paint_confirm(
+                ctx,
+                state,
+                commands,
+                vec![egui::Event::PointerButton {
+                    pos: position,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: egui::Modifiers::NONE,
+                }],
+            );
+        }
+    }
+
+    #[test]
+    fn confirming_delete_sends_one_batch_command_with_all_targets() {
+        let mut state = state();
+        let ids = select_first(&mut state, 2);
+        state.delete_targets = ids.clone();
+        let ctx = egui::Context::default();
+        theme::install_fonts(&ctx);
+        let (commands, sent) = mpsc::channel();
+        click_delete_confirm(&ctx, &mut state, &commands, "Delete 2");
+        let sent_commands: Vec<GuiCommand> = sent.try_iter().collect();
+        match sent_commands.as_slice() {
+            [GuiCommand::DeleteStartupBatch { ids: sent_ids }] => {
+                assert_eq!(
+                    sent_ids, &ids,
+                    "one batch command covers every confirmed target"
+                );
+            }
+            _ => panic!("confirming delete sends exactly one batch command"),
+        }
+        assert!(state.busy && state.batch_pending);
+        assert!(state.delete_targets.is_empty());
+        assert!(state.error.is_none());
+    }
+
+    #[test]
+    fn confirming_delete_with_a_disconnected_worker_resets_busy_and_sets_error() {
+        let mut state = state();
+        let ids = select_first(&mut state, 2);
+        state.delete_targets = ids;
+        let ctx = egui::Context::default();
+        theme::install_fonts(&ctx);
+        let (commands, sent) = mpsc::channel();
+        drop(sent);
+        click_delete_confirm(&ctx, &mut state, &commands, "Delete 2");
+        assert!(!state.busy);
+        assert!(!state.batch_pending);
+        assert!(state.delete_targets.is_empty());
+        let error = state.error.as_ref().expect("the failure is shown");
+        assert!(error.contains("engine worker"), "{error}");
+    }
+
+    #[test]
+    fn delete_confirmation_uses_the_shared_modal_chrome() {
+        let mut state = state();
+        let ids = select_first(&mut state, 2);
+        state.delete_targets = ids;
+        let ctx = egui::Context::default();
+        theme::install_fonts(&ctx);
+        // A modal fades in over `animation_time`; headless frames have no
+        // clock, so disable the animation or the scrim alpha is partial.
+        let active = ctx.theme();
+        let mut style = (*ctx.style_of(active)).clone();
+        style.animation_time = 0.0;
+        ctx.set_style_of(active, style);
+        let (commands, _sent) = mpsc::channel();
+        let mut output = paint_confirm(&ctx, &mut state, &commands, Vec::new());
+        for _ in 0..3 {
+            output = paint_confirm(&ctx, &mut state, &commands, Vec::new());
+        }
+        let shapes = output.shapes;
+        assert!(
+            shapes.iter().any(|clipped| matches!(
+                &clipped.shape,
+                egui::Shape::Rect(rect)
+                    if rect.fill == egui::Color32::from_black_alpha(128)
+            )),
+            "the confirmation modal uses the shared 128-alpha backdrop"
+        );
+        let hairlines = crate::test_support::hairline_rects(&shapes);
+        assert!(
+            !hairlines.is_empty(),
+            "the confirmation footer sits above an opaque hairline"
+        );
+        for (rect, color) in hairlines {
+            assert!(
+                crate::test_support::is_opaque(color),
+                "translucent confirmation hairline {color:?} at {rect:?}"
+            );
+        }
+        let title = crate::test_support::texts(&shapes)
+            .into_iter()
+            .find(|(text, _)| text == "Delete 2 startup entries?")
+            .expect("confirmation title painted");
+        assert!(
+            title.1.height() > 16.0,
+            "confirmation title is 16px, {:.1}px tall",
+            title.1.height()
+        );
     }
 }

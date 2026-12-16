@@ -337,16 +337,44 @@ fn mono(_ui: &Ui, text: &str, color: Color32) -> RichText {
         .color(color)
 }
 
+/// Gap before each inline pill after the name (and between pills).
+const PILL_GAP: f32 = 6.0;
+/// Radius of the note-indicator dot at the name cell's trailing edge.
+const NOTE_DOT_RADIUS: f32 = 2.0;
+/// Distance from the cell's right edge to the note dot's centre.
+const NOTE_DOT_INSET: f32 = 5.0;
+/// Horizontal space the note dot claims: its leftmost point sits this far
+/// from the cell's right edge, so name text and pills must end before it.
+const NOTE_DOT_RESERVE: f32 = NOTE_DOT_INSET + NOTE_DOT_RADIUS;
+
+/// Width trailing content claims in the name cell: every pill plus its gap,
+/// and the note dot's footprint when the app has a note.
+fn name_cell_reserved(pills: &[NamePill], has_note: bool) -> f32 {
+    let pills_width: f32 = pills.iter().map(|pill| pill.width + PILL_GAP).sum();
+    pills_width + if has_note { NOTE_DOT_RESERVE } else { 0.0 }
+}
+
+/// Width left for the name text once `reserved` is set aside. Never negative
+/// and never larger than the space actually left: the old 20px floor could
+/// push text into the pills/dot when the budget fell below it. That floor is
+/// unreachable in the table anyway — at `NAME_MIN` (160px) with both pills
+/// and a note reserved (139px) the budget is still 21px — so dropping it
+/// changes no reachable layout.
+fn name_text_max_width(available: f32, reserved: f32) -> f32 {
+    (available - reserved).max(0.0)
+}
+
 fn name_cell(ui: &mut Ui, app: &AppEntry, model: &AppListModel) {
     let tokens = *theme::tokens(ui);
     let pills: Vec<NamePill> = name_pills(app, model, &tokens);
-    let reserved: f32 = pills.iter().map(|pill| pill.width + 6.0).sum();
+    let has_note = model.note_for(app).is_some();
+    let reserved = name_cell_reserved(&pills, has_note);
     let available = ui.available_width();
     let font = FontId::new(12.5, theme::semibold_family());
     let measured = ui
         .painter()
         .layout_no_wrap(app.display_name.clone(), font, tokens.text);
-    let max_width = (available - reserved).max(20.0);
+    let max_width = name_text_max_width(available, reserved);
     let text_width = measured.size().x.min(max_width);
     let response = if measured.size().x <= max_width {
         // A name that fits is already shaped; paint that galley instead of
@@ -379,7 +407,7 @@ fn name_cell(ui: &mut Ui, app: &AppEntry, model: &AppListModel) {
     let mut left = response.rect.right();
     for pill in pills {
         let rect = Rect::from_min_size(
-            pos2(left + 6.0, response.rect.center().y - 8.5),
+            pos2(left + PILL_GAP, response.rect.center().y - 8.5),
             Vec2::new(pill.width, 17.0),
         );
         ui.painter()
@@ -399,11 +427,11 @@ fn name_cell(ui: &mut Ui, app: &AppEntry, model: &AppListModel) {
         );
         left = rect.right();
     }
-    if model.note_for(app).is_some() {
+    if has_note {
         let cell = ui.max_rect();
         ui.painter().circle_filled(
-            pos2(cell.right() - 5.0, cell.center().y),
-            2.0,
+            pos2(cell.right() - NOTE_DOT_INSET, cell.center().y),
+            NOTE_DOT_RADIUS,
             tokens.accent_text,
         );
     }
@@ -477,4 +505,165 @@ fn name_pills(app: &AppEntry, model: &AppListModel, tokens: &theme::Tokens) -> V
         });
     }
     pills
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_support::THEMES;
+
+    fn pill(width: f32) -> NamePill {
+        NamePill {
+            text: "Pill",
+            width,
+            fill: Color32::TRANSPARENT,
+            border: Color32::TRANSPARENT,
+            color: Color32::TRANSPARENT,
+        }
+    }
+
+    #[test]
+    fn reserved_width_counts_pills_and_note_dot() {
+        assert_eq!(NOTE_DOT_RADIUS, 2.0);
+        assert_eq!(NOTE_DOT_INSET, 5.0);
+        assert_eq!(NOTE_DOT_RESERVE, 7.0);
+        assert_eq!(name_cell_reserved(&[], false), 0.0);
+        assert_eq!(name_cell_reserved(&[], true), NOTE_DOT_RESERVE);
+        assert_eq!(name_cell_reserved(&[pill(58.0)], false), 64.0);
+        assert_eq!(name_cell_reserved(&[pill(58.0)], true), 71.0);
+        assert_eq!(name_cell_reserved(&[pill(62.0)], false), 68.0);
+        assert_eq!(name_cell_reserved(&[pill(62.0)], true), 75.0);
+        // Both pills: 58 + 6 + 62 + 6 = 132, plus the 7px note dot.
+        assert_eq!(name_cell_reserved(&[pill(58.0), pill(62.0)], false), 132.0);
+        assert_eq!(name_cell_reserved(&[pill(58.0), pill(62.0)], true), 139.0);
+    }
+
+    #[test]
+    fn real_pills_with_a_note_reserve_their_full_width() {
+        let mut app = AppEntry::new("alpha", "Alpha", AppSource::Registry);
+        app.is_orphaned = true;
+        app.custom_note = Some("remember".to_owned());
+        let mut model = AppListModel::default();
+        model.set_apps(vec![app.clone()]);
+        model.toggle_protected("alpha");
+
+        let pills = name_pills(&app, &model, theme::tokens_for(false));
+        let widths: Vec<f32> = pills.iter().map(|pill| pill.width).collect();
+        assert_eq!(widths, [58.0, 62.0]);
+        let has_note = model.note_for(&app).is_some();
+        assert!(has_note);
+        assert_eq!(name_cell_reserved(&pills, has_note), 139.0);
+        assert_eq!(name_cell_reserved(&pills, false), 132.0);
+    }
+
+    #[test]
+    fn text_budget_never_invades_the_reserve() {
+        // Worst case at the column minimum: 160 - 139 = 21px for the name.
+        assert_eq!(name_text_max_width(NAME_MIN, 139.0), 21.0);
+        assert_eq!(name_text_max_width(159.0, 139.0), 20.0);
+        // Extreme widths truncate the text rather than overlapping.
+        assert_eq!(name_text_max_width(100.0, 139.0), 0.0);
+        assert_eq!(name_text_max_width(0.0, 7.0), 0.0);
+
+        for (pills, has_note) in [
+            (vec![pill(58.0), pill(62.0)], true),
+            (vec![pill(58.0), pill(62.0)], false),
+            (vec![pill(58.0)], true),
+            (vec![], true),
+            (vec![], false),
+        ] {
+            let reserved = name_cell_reserved(&pills, has_note);
+            for step in 0..=44 {
+                let available = NAME_MIN + step as f32 * 10.0;
+                let budget = name_text_max_width(available, reserved);
+                assert!(
+                    budget + reserved <= available + 0.01,
+                    "available {available}: budget {budget} + reserved {reserved} overflows"
+                );
+                assert!(budget >= 20.0, "available {available}: budget {budget}");
+            }
+        }
+    }
+
+    /// Regression for the note dot painting over the trailing pill/name:
+    /// at the 160px column minimum with both pills and a note, the dot must
+    /// start at or after the last pill's right edge, and the (truncated)
+    /// name text must end before the dot.
+    #[test]
+    fn note_dot_clears_pills_and_name_at_name_min_in_both_themes() {
+        use crate::state::settings::ThemeSetting;
+        use crate::test_support::{paint, texts};
+
+        for theme_setting in THEMES {
+            let mut app = AppEntry::new(
+                "alpha",
+                "A very long application name that cannot fit",
+                AppSource::Registry,
+            );
+            app.is_orphaned = true;
+            app.custom_note = Some("remember the milk".to_owned());
+            let mut model = AppListModel::default();
+            model.set_apps(vec![app.clone()]);
+            model.toggle_protected("alpha");
+            let tokens = theme::tokens_for(theme_setting == ThemeSetting::Dark);
+
+            let shapes = paint(NAME_MIN, 48.0, theme_setting, |ui| {
+                name_cell(ui, &app, &model);
+            });
+
+            let dot = shapes
+                .iter()
+                .find_map(|clipped| match &clipped.shape {
+                    egui::Shape::Circle(circle)
+                        if circle.fill == tokens.accent_text
+                            && (circle.radius - NOTE_DOT_RADIUS).abs() < 0.01 =>
+                    {
+                        Some(Rect::from_center_size(
+                            circle.center,
+                            Vec2::new(2.0 * NOTE_DOT_RADIUS, 2.0 * NOTE_DOT_RADIUS),
+                        ))
+                    }
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("{theme_setting:?}: note dot missing"));
+
+            let mut pill_rights = Vec::new();
+            for clipped in &shapes {
+                let egui::Shape::Rect(rect) = &clipped.shape else {
+                    continue;
+                };
+                if rect.corner_radius.nw == 4
+                    && (rect.rect.height() - 17.0).abs() < 0.5
+                    && (rect.fill == tokens.accent_soft || rect.fill == tokens.warning_soft)
+                {
+                    pill_rights.push(rect.rect.right());
+                }
+            }
+            assert_eq!(
+                pill_rights.len(),
+                2,
+                "{theme_setting:?}: expected both pills, got rights {pill_rights:?}"
+            );
+            let pill_right = pill_rights.iter().copied().reduce(f32::max).unwrap_or(0.0);
+            assert!(
+                dot.left() + 0.5 >= pill_right,
+                "{theme_setting:?}: note dot starts at {:.1}, last pill ends at {:.1}",
+                dot.left(),
+                pill_right
+            );
+
+            for (text, rect) in texts(&shapes) {
+                if text == "Orphaned" || text == "Protected" {
+                    continue;
+                }
+                assert!(
+                    rect.right() <= dot.left() + 0.5,
+                    "{theme_setting:?}: name text {text:?} ends at {:.1}, \
+                     note dot starts at {:.1}",
+                    rect.right(),
+                    dot.left()
+                );
+            }
+        }
+    }
 }

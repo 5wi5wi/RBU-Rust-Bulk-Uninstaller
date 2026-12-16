@@ -21,7 +21,7 @@ use crate::error::Win32Error;
 
 /// Balances a successful `CoInitializeEx` on the thread that owns it, including
 /// on unwind, so a panic in COM work cannot leak an apartment for the process.
-struct ApartmentGuard;
+pub(crate) struct ApartmentGuard;
 
 impl Drop for ApartmentGuard {
     fn drop(&mut self) {
@@ -30,6 +30,23 @@ impl Drop for ApartmentGuard {
         // thread exactly once, so the call is balanced.
         unsafe { CoUninitialize() };
     }
+}
+
+/// Initializes an STA on the calling (fresh) thread; the guard uninitializes.
+pub(crate) fn init_apartment() -> Result<ApartmentGuard, Win32Error> {
+    // SAFETY: callers use this only on a fresh thread that has not yet joined
+    // an apartment, so `CoInitializeEx` cannot race a conflicting mode.
+    let result = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+    if result == S_OK || result == S_FALSE {
+        return Ok(ApartmentGuard);
+    }
+    Err(Win32Error::Windows {
+        code: result.0,
+        message: format!(
+            "CoInitializeEx failed with HRESULT 0x{:08X}",
+            result.0 as u32
+        ),
+    })
 }
 
 /// One unit of work executed on the STA thread. The closure captures its own

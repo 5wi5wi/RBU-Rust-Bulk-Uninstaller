@@ -3,6 +3,7 @@ pub mod dead_registry;
 pub mod export;
 pub mod history;
 pub mod inspector;
+pub mod modal;
 pub mod notes;
 pub mod startup;
 pub mod table;

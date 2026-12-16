@@ -1,5 +1,11 @@
 //! "Export selected apps" modal: the format toggle, the target path, and the
 //! result notice.
+//!
+//! Both slow operations run off the UI thread and are polled once per frame
+//! in [`show`]: the OneDrive-aware Desktop lookup that seeds the default
+//! path, and the native Browse… save dialog. Each background thread clones
+//! the `egui::Context` and requests a repaint when it finishes, so the poll
+//! lands on the very next frame without a busy loop.
 
 use std::sync::mpsc::Sender;
 
@@ -13,12 +19,22 @@ use crate::worker::GuiCommand;
 
 const MODAL_WIDTH: f32 = 520.0;
 
+/// Width reserved for the Browse… button so the path field cannot take the
+/// whole row and push the button out of the modal.
+const BROWSE_RESERVE: f32 = 96.0;
+
 /// Paints the modal when `state.open`. Returns nothing: the result arrives as a
 /// worker event, because writing the file must not block the frame.
 pub fn show(ctx: &egui::Context, state: &mut ExportState, commands: &Sender<GuiCommand>) {
     if !state.open {
         return;
     }
+    // Land any background result first, then (lazily, on first open) start
+    // the Desktop lookup exactly once.
+    state.poll_default_dir();
+    state.poll_browse_result();
+    ensure_default_dir_resolution(ctx, state);
+
     let tokens = theme::tokens_for(ctx.style_of(ctx.theme()).visuals.dark_mode);
     let frame = egui::Frame::new()
         .fill(tokens.surface)
@@ -61,12 +77,32 @@ pub fn show(ctx: &egui::Context, state: &mut ExportState, commands: &Sender<GuiC
             ui.add_space(12.0);
             ui.label(theme::semibold("Save to", 13.0));
             ui.add_space(4.0);
-            path_field(
-                ui,
-                Id::new("rbu-export-path"),
-                &mut state.path,
-                r"%USERPROFILE%\Desktop\rbu-selected.txt",
-            );
+            let mut browse_clicked = false;
+            ui.horizontal(|ui| {
+                let mut field_changed = false;
+                ui.scope(|ui| {
+                    ui.set_max_width((ui.available_width() - BROWSE_RESERVE).max(160.0));
+                    let response = path_field(
+                        ui,
+                        Id::new("rbu-export-path"),
+                        &mut state.path,
+                        r"%USERPROFILE%\Desktop\rbu-selected.txt",
+                    );
+                    field_changed = response.changed();
+                });
+                if field_changed {
+                    state.user_chosen = true;
+                }
+                let browse = ui
+                    .add_enabled_ui(!state.browse_pending(), |ui| {
+                        secondary_button(ui, "Browse…")
+                    })
+                    .inner;
+                browse_clicked = browse.clicked();
+            });
+            if browse_clicked {
+                start_browse(ui.ctx(), state);
+            }
 
             if let Some(error) = &state.error {
                 ui.add_space(8.0);
@@ -99,6 +135,72 @@ pub fn show(ctx: &egui::Context, state: &mut ExportState, commands: &Sender<GuiC
 
     if modal.should_close() {
         state.close();
+    }
+}
+
+/// Starts the OneDrive-aware Desktop lookup on a detached thread, once.
+///
+/// Skipped when a directory is already cached, a lookup is in flight, or a
+/// previous lookup already finished (successfully or by falling back), so a
+/// resolution failure cannot respawn a thread every frame.
+fn ensure_default_dir_resolution(ctx: &egui::Context, state: &mut ExportState) {
+    if state.default_dir.is_some() || state.default_dir_resolved || state.default_dir_rx.is_some() {
+        return;
+    }
+    let (tx, rx) = std::sync::mpsc::channel();
+    state.default_dir_rx = Some(rx);
+    let ctx = ctx.clone();
+    let spawned = std::thread::Builder::new()
+        .name("rbu-export-desktop".into())
+        .spawn(move || {
+            let resolved = rbu_win32::desktop_directory()
+                .ok()
+                .filter(|path| !path.as_os_str().is_empty());
+            let _ = tx.send(resolved);
+            ctx.request_repaint();
+        });
+    if spawned.is_err() {
+        // Fall back to the probe-free default; never retry per frame.
+        state.default_dir_rx = None;
+        state.default_dir_resolved = true;
+    }
+}
+
+/// Opens the native save dialog on a detached thread (one at a time).
+///
+/// The thread is never joined, so leaving the app while the dialog is open
+/// cannot block shutdown; its result arrives through
+/// [`ExportState::poll_browse_result`] on the next repaint it requests.
+fn start_browse(ctx: &egui::Context, state: &mut ExportState) {
+    if state.browse_pending() {
+        return;
+    }
+    let (tx, rx) = std::sync::mpsc::channel();
+    state.browse_rx = Some(rx);
+    let default_dir = state.default_dir.clone();
+    let default_name = state.browse_default_name();
+    let format = win32_format(state.format);
+    let ctx = ctx.clone();
+    let spawned = std::thread::Builder::new()
+        .name("rbu-export-browse".into())
+        .spawn(move || {
+            let result = rbu_win32::save_export_file(default_dir.as_deref(), &default_name, format)
+                .map_err(|error| error.to_string());
+            let _ = tx.send(result);
+            ctx.request_repaint();
+        });
+    if let Err(error) = spawned {
+        state.browse_rx = None;
+        state.error = Some(format!("Could not open the file dialog: {error}"));
+    }
+}
+
+/// Maps the GUI format onto the dialog crate's format (same extensions).
+fn win32_format(format: ExportFormat) -> rbu_win32::ExportFileFormat {
+    match format {
+        ExportFormat::AppIds => rbu_win32::ExportFileFormat::AppIds,
+        ExportFormat::Csv => rbu_win32::ExportFileFormat::Csv,
+        ExportFormat::Json => rbu_win32::ExportFileFormat::Json,
     }
 }
 
@@ -139,7 +241,7 @@ mod tests {
     use super::*;
     use crate::state::settings::ThemeSetting;
     use crate::test_support::{clipped_text, paint, texts, THEMES};
-    use std::path::Path;
+    use std::path::{Path, PathBuf};
 
     fn path_in(dir: &Path) -> String {
         dir.join("rbu-selected.txt").display().to_string()
@@ -179,6 +281,7 @@ mod tests {
                 "JSON",
                 state.format.tooltip(),
                 "Save to",
+                "Browse…",
                 "Cancel",
                 "Export",
             ] {
@@ -267,5 +370,119 @@ mod tests {
             state.error.as_deref(),
             Some("The engine worker is not running")
         );
+    }
+
+    /// A Browse… choice delivered through the stored receiver (as the
+    /// background thread + repaint would) replaces the typed path.
+    #[test]
+    fn a_browsed_path_replaces_the_typed_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut state = state_for(dir.path());
+        state.error = Some("stale".into());
+        let chosen: PathBuf = dir.path().join("picked.csv");
+        let (tx, rx) = std::sync::mpsc::channel();
+        state.browse_rx = Some(rx);
+        tx.send(Ok(Some(chosen.clone()))).unwrap();
+        let _shapes = paint_modal(ThemeSetting::Light, &mut state);
+        assert_eq!(state.path, chosen.display().to_string());
+        assert!(state.user_chosen);
+        assert!(state.error.is_none());
+        assert!(!state.browse_pending());
+    }
+
+    #[test]
+    fn cancelling_browse_leaves_the_path_untouched() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut state = state_for(dir.path());
+        let before = state.path.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        state.browse_rx = Some(rx);
+        tx.send(Ok(None)).unwrap();
+        let _shapes = paint_modal(ThemeSetting::Dark, &mut state);
+        assert_eq!(state.path, before);
+        assert!(!state.user_chosen);
+        assert!(!state.browse_pending());
+    }
+
+    #[test]
+    fn a_browse_failure_shows_the_inline_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut state = state_for(dir.path());
+        let (tx, rx) = std::sync::mpsc::channel();
+        state.browse_rx = Some(rx);
+        tx.send(Err("The save dialog failed: boom".to_owned()))
+            .unwrap();
+        let shapes = paint_modal(ThemeSetting::Light, &mut state);
+        assert_eq!(state.error.as_deref(), Some("The save dialog failed: boom"));
+        assert!(
+            texts(&shapes)
+                .iter()
+                .any(|(text, _)| text == "The save dialog failed: boom"),
+            "the browse error is not painted inline"
+        );
+    }
+
+    /// While a dialog is pending the Browse… action stays but is inert:
+    /// starting another one must not replace the pending receiver.
+    #[test]
+    fn a_pending_browse_is_not_restarted() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut state = state_for(dir.path());
+        let (tx, rx) = std::sync::mpsc::channel();
+        state.browse_rx = Some(rx);
+        let ctx = egui::Context::default();
+        start_browse(&ctx, &mut state);
+        assert!(state.browse_pending(), "the original receiver must survive");
+        drop(tx);
+    }
+
+    /// The resolved Desktop retargets an untouched auto-generated path…
+    #[test]
+    fn resolved_default_dir_updates_an_untouched_auto_path_when_painted() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut state = ExportState::default();
+        state.begin(vec!["app:1".into()]);
+        let auto_name = Path::new(&state.path)
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        let (tx, rx) = std::sync::mpsc::channel();
+        state.default_dir_rx = Some(rx);
+        tx.send(Some(dir.path().to_path_buf())).unwrap();
+        let _shapes = paint_modal(ThemeSetting::Light, &mut state);
+        assert_eq!(state.default_dir.as_deref(), Some(dir.path()));
+        assert_eq!(
+            state.path,
+            dir.path().join(&auto_name).display().to_string()
+        );
+    }
+
+    /// …but never a path the user has already chosen.
+    #[test]
+    fn resolved_default_dir_never_overwrites_a_user_path_when_painted() {
+        let dir = tempfile::tempdir().unwrap();
+        let resolved = tempfile::tempdir().unwrap();
+        let mut state = state_for(dir.path());
+        state.user_chosen = true;
+        let before = state.path.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        state.default_dir_rx = Some(rx);
+        tx.send(Some(resolved.path().to_path_buf())).unwrap();
+        let _shapes = paint_modal(ThemeSetting::Dark, &mut state);
+        assert_eq!(state.default_dir.as_deref(), Some(resolved.path()));
+        assert_eq!(state.path, before);
+    }
+
+    #[test]
+    fn gui_formats_map_to_the_dialog_formats() {
+        for (gui, win32) in [
+            (ExportFormat::AppIds, rbu_win32::ExportFileFormat::AppIds),
+            (ExportFormat::Csv, rbu_win32::ExportFileFormat::Csv),
+            (ExportFormat::Json, rbu_win32::ExportFileFormat::Json),
+        ] {
+            assert_eq!(win32_format(gui), win32);
+            assert_eq!(win32.extension(), gui.extension());
+        }
     }
 }
