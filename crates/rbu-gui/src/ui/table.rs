@@ -89,6 +89,22 @@ mod rows;
 
 pub(crate) use columns::SIZE_GUTTER;
 use columns::*;
+
+/// `(all_selected, some_selected)` for the header checkbox, counted against
+/// selectable (non-protected) visible rows: `select_all_filtered` skips
+/// protected apps, so they must not keep `all_selected` permanently false.
+fn header_selection_state(model: &AppListModel) -> (bool, bool) {
+    let selectable_visible = model
+        .filtered_indices
+        .iter()
+        .filter(|index| !model.is_protected(&model.apps[**index].id))
+        .count();
+    let selected_visible = model.selected_visible();
+    let all_selected = selectable_visible > 0 && selected_visible == selectable_visible;
+    let some_selected = selected_visible > 0 && selected_visible < selectable_visible;
+    (all_selected, some_selected)
+}
+
 pub fn show(
     ui: &mut Ui,
     model: &AppListModel,
@@ -135,10 +151,7 @@ pub fn show(
             tokens.surface_subtle,
         );
 
-        let total = model.filtered_indices.len();
-        let selected_visible = model.selected_visible();
-        let all_selected = total > 0 && selected_visible == total;
-        let some_selected = selected_visible > 0 && selected_visible < total;
+        let (all_selected, some_selected) = header_selection_state(model);
 
         let mut header_bottom = None;
         // Read the modifier once: `ui` is mutably borrowed by the builder below, so
@@ -274,6 +287,37 @@ mod tests {
         assert_eq!(ScrollRequest::centered("alpha").align, Some(Align::Center));
         assert_eq!(ScrollRequest::minimal("alpha").align, None);
         assert_eq!(ScrollRequest::minimal("alpha").id, "alpha");
+    }
+
+    #[test]
+    fn header_selection_state_excludes_protected_rows() {
+        let mut model = AppListModel::default();
+        model.set_apps(vec![
+            AppEntry::new("alpha", "Alpha", AppSource::Registry),
+            AppEntry::new("beta", "Beta", AppSource::Registry),
+            AppEntry::new("gamma", "Gamma", AppSource::Registry),
+        ]);
+        model.toggle_protected("beta");
+        assert_eq!(model.visible_count(), 3);
+
+        // Protected + visible, nothing selected.
+        assert_eq!(header_selection_state(&model), (false, false));
+
+        model.toggle_selection("alpha");
+        assert_eq!(header_selection_state(&model), (false, true));
+
+        model.select_all_filtered();
+        assert!(!model.selected.contains("beta"));
+        assert_eq!(
+            header_selection_state(&model),
+            (true, false),
+            "every selectable row is selected, so the header clears on the next click"
+        );
+
+        // No selectable rows at all: never vacuously all-selected.
+        model.toggle_protected("alpha");
+        model.toggle_protected("gamma");
+        assert_eq!(header_selection_state(&model), (false, false));
     }
 
     /// The Hidden tab reuses this table: a hidden-mode paint must show the hidden

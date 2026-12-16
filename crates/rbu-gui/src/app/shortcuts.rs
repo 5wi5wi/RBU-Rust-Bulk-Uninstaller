@@ -39,9 +39,21 @@ impl RbuApp {
             }
         }
 
-        if !self.scanning && ctx.input_mut(|input| input.consume_key(Modifiers::NONE, Key::F5)) {
-            self.scanning = true;
-            let _ = self.command_tx.send(GuiCommand::Rescan);
+        if ctx.input_mut(|input| input.consume_key(Modifiers::NONE, Key::F5)) {
+            match self.tab {
+                Tab::Startup => {
+                    if !self.startup.busy {
+                        self.startup.loading = true;
+                        let _ = self.command_tx.send(GuiCommand::LoadStartup);
+                    }
+                }
+                Tab::Applications | Tab::Hidden => {
+                    if !self.scanning {
+                        self.scanning = true;
+                        let _ = self.command_tx.send(GuiCommand::Rescan);
+                    }
+                }
+            }
         }
 
         if !self.table_keys_available(ctx) {
@@ -151,7 +163,6 @@ mod tests {
             treemap_scale: Default::default(),
             treemap_hide_games: false,
             wizard_prefs: Default::default(),
-            wizard_prefs_edited: false,
             treemap: Default::default(),
             scroll_to_focused: None,
             window: None,
@@ -223,6 +234,96 @@ mod tests {
             app.history.as_ref().unwrap().generation(),
             generation,
             "a second call is a no-op"
+        );
+    }
+
+    fn press_f5(app: &mut RbuApp, ctx: &egui::Context) {
+        let input = egui::RawInput {
+            events: vec![egui::Event::Key {
+                key: egui::Key::F5,
+                physical_key: Some(egui::Key::F5),
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+            ..Default::default()
+        };
+        let _ = ctx.run_ui(input, |_ui| app.handle_shortcuts(ctx));
+    }
+
+    #[test]
+    fn f5_on_applications_rescans_once_and_is_suppressed_while_scanning() {
+        let ctx = egui::Context::default();
+        let mut app = test_app(&ctx);
+        let (command_tx, command_rx) = std::sync::mpsc::channel::<GuiCommand>();
+        app.command_tx = command_tx;
+
+        press_f5(&mut app, &ctx);
+        assert!(app.scanning);
+        assert!(
+            matches!(command_rx.try_recv(), Ok(GuiCommand::Rescan)),
+            "F5 on Applications rescans"
+        );
+
+        press_f5(&mut app, &ctx);
+        assert!(
+            command_rx.try_recv().is_err(),
+            "F5 while scanning dispatches nothing"
+        );
+    }
+
+    #[test]
+    fn f5_on_hidden_rescans() {
+        let ctx = egui::Context::default();
+        let mut app = test_app(&ctx);
+        app.tab = Tab::Hidden;
+        let (command_tx, command_rx) = std::sync::mpsc::channel::<GuiCommand>();
+        app.command_tx = command_tx;
+
+        press_f5(&mut app, &ctx);
+        assert!(app.scanning);
+        assert!(
+            matches!(command_rx.try_recv(), Ok(GuiCommand::Rescan)),
+            "F5 on Hidden rescans"
+        );
+    }
+
+    #[test]
+    fn f5_on_startup_loads_startup_without_scanning() {
+        let ctx = egui::Context::default();
+        let mut app = test_app(&ctx);
+        app.tab = Tab::Startup;
+        let (command_tx, command_rx) = std::sync::mpsc::channel::<GuiCommand>();
+        app.command_tx = command_tx;
+
+        press_f5(&mut app, &ctx);
+        assert!(app.startup.loading);
+        assert!(!app.scanning);
+        assert!(
+            matches!(command_rx.try_recv(), Ok(GuiCommand::LoadStartup)),
+            "F5 on Startup reloads startup entries"
+        );
+        assert!(
+            command_rx.try_recv().is_err(),
+            "F5 on Startup sends exactly one command"
+        );
+    }
+
+    #[test]
+    fn f5_on_startup_is_suppressed_while_busy() {
+        let ctx = egui::Context::default();
+        let mut app = test_app(&ctx);
+        app.tab = Tab::Startup;
+        app.startup.busy = true;
+        let (command_tx, command_rx) = std::sync::mpsc::channel::<GuiCommand>();
+        app.command_tx = command_tx;
+
+        press_f5(&mut app, &ctx);
+        assert!(!app.startup.loading);
+        assert!(!app.scanning);
+        assert!(
+            command_rx.try_recv().is_err(),
+            "F5 on Startup dispatches nothing while busy"
         );
     }
 }

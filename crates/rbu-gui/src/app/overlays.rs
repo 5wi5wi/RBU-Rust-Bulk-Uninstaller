@@ -45,7 +45,13 @@ impl RbuApp {
         }
         ui::startup::show_delete_confirm(ctx, &mut self.startup, &self.command_tx);
         if let Some(history) = self.history.as_mut() {
-            ui::history::show(ctx, &mut self.history_ui, history, &self.command_tx);
+            ui::history::show(
+                ctx,
+                &mut self.history_ui,
+                history,
+                &self.command_tx,
+                self.wizard.open,
+            );
         }
         ui::export::show(ctx, &mut self.export, &self.command_tx);
         ui::update::show(ctx, &mut self.update_ui, &self.command_tx);

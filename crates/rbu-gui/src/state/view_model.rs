@@ -450,10 +450,15 @@ impl AppListModel {
     /// Apply one on-demand Authenticode result without rescanning the list.
     pub fn set_certificate_status(&mut self, id: &str, status: CertificateStatus) -> bool {
         self.verifying.remove(id);
-        let Some(app) = self.apps.iter_mut().find(|app| app.id == id) else {
-            return false;
-        };
-        app.certificate_status = status;
+        {
+            let Some(app) = self.apps.iter_mut().find(|app| app.id == id) else {
+                return false;
+            };
+            app.certificate_status = status;
+        }
+        if self.filters.unsigned_only || self.sort.key == SortKey::Certificate {
+            self.recompute();
+        }
         true
     }
 
@@ -1172,6 +1177,52 @@ mod tests {
             "an in-place update must not invalidate the ordered view"
         );
         assert!(!model.set_certificate_status("Gone", CertificateStatus::Valid));
+    }
+
+    #[test]
+    fn certificate_status_recompute_honors_unsigned_only_filter() {
+        let mut model = model();
+        model.filters.unsigned_only = true;
+        model.recompute();
+        // Both fixture apps start Unchecked, so the unsigned-only view is empty.
+        assert_eq!(model.visible_count(), 0);
+
+        assert!(model.set_certificate_status("Beta", CertificateStatus::Unsigned));
+        assert_eq!(model.visible_count(), 1);
+        assert_eq!(visible_ids(&model), vec!["Beta"]);
+
+        assert!(model.set_certificate_status("Alpha", CertificateStatus::Unsigned));
+        assert_eq!(visible_ids(&model), vec!["Alpha", "Beta"]);
+
+        // Leaving Unsigned drops the app back out of the view.
+        assert!(model.set_certificate_status("Beta", CertificateStatus::Valid));
+        assert_eq!(visible_ids(&model), vec!["Alpha"]);
+    }
+
+    #[test]
+    fn certificate_status_recompute_reorders_certificate_sort() {
+        let mut model = model();
+        model
+            .apps
+            .iter_mut()
+            .find(|app| app.id == "Alpha")
+            .expect("the fixture Alpha")
+            .certificate_status = CertificateStatus::Invalid;
+        // Beta stays Unchecked. Ascending ranks: Valid < Invalid < Unsigned
+        // < Unchecked, so Alpha (Invalid) precedes Beta (Unchecked).
+        model.sort = crate::state::sort::SortSpec {
+            key: SortKey::Certificate,
+            ascending: true,
+        };
+        model.recompute();
+        assert_eq!(visible_ids(&model), vec!["Alpha", "Beta"]);
+
+        assert!(model.set_certificate_status("Beta", CertificateStatus::Valid));
+        assert_eq!(
+            visible_ids(&model),
+            vec!["Beta", "Alpha"],
+            "Valid now ranks Beta ahead of Invalid Alpha"
+        );
     }
 
     #[test]

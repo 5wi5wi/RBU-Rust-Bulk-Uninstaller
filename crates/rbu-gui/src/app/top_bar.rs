@@ -134,7 +134,6 @@ impl RbuApp {
                             // Keep an open wizard's cards on the same values, then
                             // persist the new defaults for future runs.
                             self.wizard_prefs = preferences;
-                            self.wizard_prefs_edited = true;
                             preferences.apply_to(&mut self.wizard.options);
                             self.settings_dirty = true;
                         }
@@ -160,42 +159,50 @@ impl RbuApp {
                             if let Some(update) = &self.update {
                                 ui.add_space(if compact { 6.0 } else { 8.0 });
                                 let pill = ui
-                                    .scope(|ui| {
-                                        let widgets = &mut ui.style_mut().visuals.widgets;
-                                        widgets.noninteractive.weak_bg_fill = tokens.accent_soft;
-                                        widgets.inactive.weak_bg_fill = tokens.accent_soft;
-                                        widgets.hovered.weak_bg_fill = tokens.accent_tint;
-                                        widgets.active.weak_bg_fill = tokens.accent_tint;
-                                        for state in [
-                                            &mut widgets.noninteractive,
-                                            &mut widgets.inactive,
-                                            &mut widgets.hovered,
-                                            &mut widgets.active,
-                                        ] {
-                                            state.bg_stroke =
-                                                egui::Stroke::new(1.0, tokens.accent_border);
-                                            state.corner_radius = egui::CornerRadius::same(9);
-                                        }
-                                        let label = if compact {
-                                            "Update".to_owned()
-                                        } else {
-                                            format!("Update v{}", update.latest)
-                                        };
-                                        ui.add(
-                                            egui::Button::new(
-                                                theme::semibold(label, 11.5)
-                                                    .color(tokens.accent_text),
+                                    .add_enabled_ui(!self.wizard.open, |ui| {
+                                        ui.scope(|ui| {
+                                            let widgets = &mut ui.style_mut().visuals.widgets;
+                                            widgets.noninteractive.weak_bg_fill =
+                                                tokens.accent_soft;
+                                            widgets.inactive.weak_bg_fill = tokens.accent_soft;
+                                            widgets.hovered.weak_bg_fill = tokens.accent_tint;
+                                            widgets.active.weak_bg_fill = tokens.accent_tint;
+                                            for state in [
+                                                &mut widgets.noninteractive,
+                                                &mut widgets.inactive,
+                                                &mut widgets.hovered,
+                                                &mut widgets.active,
+                                            ] {
+                                                state.bg_stroke =
+                                                    egui::Stroke::new(1.0, tokens.accent_border);
+                                                state.corner_radius = egui::CornerRadius::same(9);
+                                            }
+                                            let label = if compact {
+                                                "Update".to_owned()
+                                            } else {
+                                                format!("Update v{}", update.latest)
+                                            };
+                                            ui.add(
+                                                egui::Button::new(
+                                                    theme::semibold(label, 11.5)
+                                                        .color(tokens.accent_text),
+                                                )
+                                                .corner_radius(egui::CornerRadius::same(9))
+                                                .min_size(egui::vec2(0.0, 22.0)),
                                             )
-                                            .corner_radius(egui::CornerRadius::same(9))
-                                            .min_size(egui::vec2(0.0, 22.0)),
-                                        )
+                                        })
+                                        .inner
                                     })
                                     .inner;
-                                let tip = format!(
-                                    "Update available: v{} → v{} (opens the update window)",
-                                    update::current_version(),
-                                    update.latest
-                                );
+                                let tip = if self.wizard.open {
+                                    "Wait for the current uninstall run to finish".to_owned()
+                                } else {
+                                    format!(
+                                        "Update available: v{} → v{} (opens the update window)",
+                                        update::current_version(),
+                                        update.latest
+                                    )
+                                };
                                 if pill.on_hover_text(tip).clicked() {
                                     let info = update.clone();
                                     self.update_ui.begin(info);

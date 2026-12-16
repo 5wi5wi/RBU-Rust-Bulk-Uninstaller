@@ -63,8 +63,24 @@ impl WindowPlacement {
     /// `None` when the saved rectangle cannot describe a reachable window:
     /// NaN/infinite values, the Windows minimized sentinel, out-of-range sizes,
     /// or a position that leaves almost nothing inside the virtual desktop.
+    /// A structurally valid rectangle that sits on no active monitor (its
+    /// monitor was disconnected) is recentered on the primary monitor.
     #[must_use]
     pub fn sanitized(self) -> Option<Self> {
+        self.sanitized_with(
+            rbu_win32::monitor::rect_is_on_any_monitor,
+            rbu_win32::monitor::primary_work_area,
+        )
+    }
+
+    /// `sanitized` with the monitor facts injected, so tests never depend on
+    /// the machine's actual monitor layout. The monitor queries only run
+    /// after the structural checks pass.
+    fn sanitized_with(
+        self,
+        on_any_monitor: impl FnOnce(rbu_win32::monitor::ScreenRect) -> bool,
+        primary_work_area: impl FnOnce() -> Option<rbu_win32::monitor::ScreenRect>,
+    ) -> Option<Self> {
         let finite = [self.x, self.y, self.width, self.height]
             .iter()
             .all(|value| value.is_finite());
@@ -80,7 +96,38 @@ impl WindowPlacement {
             (self.x + self.width).min(SAFE_WINDOW_COORD) - self.x.max(-SAFE_WINDOW_COORD);
         let visible_height =
             (self.y + self.height).min(SAFE_WINDOW_COORD) - self.y.max(-SAFE_WINDOW_COORD);
-        (visible_width >= MIN_VISIBLE_COORD && visible_height >= MIN_VISIBLE_COORD).then_some(self)
+        if visible_width < MIN_VISIBLE_COORD || visible_height < MIN_VISIBLE_COORD {
+            return None;
+        }
+        // Values are already within ±SAFE_WINDOW_COORD and capped sizes, so
+        // the i32 conversion cannot overflow; `from_xywh` saturates anyway.
+        let rect = rbu_win32::monitor::ScreenRect::from_xywh(
+            self.x as i32,
+            self.y as i32,
+            self.width as i32,
+            self.height as i32,
+        );
+        if on_any_monitor(rect) {
+            return Some(self);
+        }
+        let work = primary_work_area()?;
+        if work.width() <= 0 || work.height() <= 0 {
+            return None;
+        }
+        let width = self.width.min(work.width() as f32);
+        let height = self.height.min(work.height() as f32);
+        let (x, y) = rbu_win32::monitor::centered_position(work, width as i32, height as i32);
+        // Keep `maximized`: the viewport builder applies the position and
+        // size as the restore geometry alongside the maximized flag, so a
+        // maximized window lands on the primary monitor and unmaximizes
+        // back to this centered rectangle.
+        Some(Self {
+            x: x as f32,
+            y: y as f32,
+            width,
+            height,
+            maximized: self.maximized,
+        })
     }
 }
 
@@ -253,6 +300,7 @@ mod tests {
         load_state, save_state, PersistedState, ThemeSetting, TreemapScale, WindowPlacement,
     };
     use crate::state::filters::Filters;
+    use rbu_win32::monitor::ScreenRect;
     use std::collections::{BTreeMap, BTreeSet};
 
     fn placement() -> WindowPlacement {
@@ -263,6 +311,27 @@ mod tests {
             height: 800.0,
             maximized: false,
         }
+    }
+
+    fn on_any_monitor(_rect: ScreenRect) -> bool {
+        true
+    }
+
+    fn off_any_monitor(_rect: ScreenRect) -> bool {
+        false
+    }
+
+    fn no_primary_work_area() -> Option<ScreenRect> {
+        None
+    }
+
+    fn primary_work_1920x1040() -> Option<ScreenRect> {
+        Some(ScreenRect {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 1040,
+        })
     }
 
     #[test]
@@ -487,12 +556,18 @@ mod tests {
 
     #[test]
     fn window_placement_accepts_a_reachable_rect() {
-        assert_eq!(placement().sanitized(), Some(placement()));
+        assert_eq!(
+            placement().sanitized_with(on_any_monitor, no_primary_work_area),
+            Some(placement())
+        );
         let maximized = WindowPlacement {
             maximized: true,
             ..placement()
         };
-        assert_eq!(maximized.sanitized(), Some(maximized));
+        assert_eq!(
+            maximized.sanitized_with(on_any_monitor, no_primary_work_area),
+            Some(maximized)
+        );
     }
 
     #[test]
@@ -569,7 +644,152 @@ mod tests {
             y: 0.0,
             ..placement()
         };
-        assert_eq!(partly_off.sanitized(), Some(partly_off));
+        assert_eq!(
+            partly_off.sanitized_with(on_any_monitor, no_primary_work_area),
+            Some(partly_off)
+        );
+    }
+
+    #[test]
+    fn window_placement_on_a_disconnected_monitor_recenters_on_the_primary() {
+        let stale = WindowPlacement {
+            x: 2500.0,
+            y: 200.0,
+            width: 1280.0,
+            height: 800.0,
+            maximized: false,
+        };
+        let recentered = stale.sanitized_with(
+            |rect| {
+                assert_eq!(
+                    rect,
+                    ScreenRect {
+                        left: 2500,
+                        top: 200,
+                        right: 3780,
+                        bottom: 1000,
+                    }
+                );
+                false
+            },
+            primary_work_1920x1040,
+        );
+        assert_eq!(
+            recentered,
+            Some(WindowPlacement {
+                x: 320.0,
+                y: 120.0,
+                width: 1280.0,
+                height: 800.0,
+                maximized: false,
+            })
+        );
+        // The maximized preference survives the rescue: the centered rect
+        // becomes the restore geometry on the primary monitor.
+        let stale_maximized = WindowPlacement {
+            maximized: true,
+            ..stale
+        };
+        assert_eq!(
+            stale_maximized.sanitized_with(off_any_monitor, primary_work_1920x1040),
+            Some(WindowPlacement {
+                x: 320.0,
+                y: 120.0,
+                width: 1280.0,
+                height: 800.0,
+                maximized: true,
+            })
+        );
+    }
+
+    #[test]
+    fn window_placement_larger_than_the_primary_work_area_is_clamped() {
+        let oversized = WindowPlacement {
+            x: 2500.0,
+            y: 200.0,
+            width: 2560.0,
+            height: 1200.0,
+            maximized: false,
+        };
+        assert_eq!(
+            oversized.sanitized_with(off_any_monitor, primary_work_1920x1040),
+            Some(WindowPlacement {
+                x: 0.0,
+                y: 0.0,
+                width: 1920.0,
+                height: 1040.0,
+                maximized: false,
+            })
+        );
+        // Clamping centers on a work area with a nonzero origin, too.
+        assert_eq!(
+            oversized.sanitized_with(off_any_monitor, || {
+                Some(ScreenRect {
+                    left: 100,
+                    top: 50,
+                    right: 2020,
+                    bottom: 1090,
+                })
+            }),
+            Some(WindowPlacement {
+                x: 100.0,
+                y: 50.0,
+                width: 1920.0,
+                height: 1040.0,
+                maximized: false,
+            })
+        );
+    }
+
+    #[test]
+    fn window_placement_off_every_monitor_without_a_primary_is_rejected() {
+        let stale = WindowPlacement {
+            x: 2500.0,
+            y: 200.0,
+            ..placement()
+        };
+        assert_eq!(
+            stale.sanitized_with(off_any_monitor, no_primary_work_area),
+            None
+        );
+    }
+
+    #[test]
+    fn window_placement_structural_rejections_never_consult_the_monitors() {
+        // Even a predicate that would accept the rect must not rescue a
+        // structurally invalid placement, and the monitor facts must not
+        // even be queried (the panic closures fail the test if called).
+        let invalid = [
+            WindowPlacement {
+                x: -32000.0,
+                ..placement()
+            },
+            WindowPlacement {
+                x: f32::NAN,
+                ..placement()
+            },
+            WindowPlacement {
+                width: 959.0,
+                ..placement()
+            },
+            WindowPlacement {
+                width: 20_000.0,
+                ..placement()
+            },
+            WindowPlacement {
+                x: 20_000.0,
+                ..placement()
+            },
+        ];
+        for broken in invalid {
+            assert_eq!(
+                broken.sanitized_with(
+                    |_| panic!("monitor predicate must not run for invalid placements"),
+                    || panic!("primary work area must not be queried for invalid placements"),
+                ),
+                None
+            );
+        }
     }
 
     #[test]

@@ -298,11 +298,12 @@ impl UninstallHistory {
         // The batch arrives in completion order; reverse it so the last removal
         // lands at the top and pruning always drops the oldest entries.
         let mut entries: Vec<UninstallHistoryEntry> = batch.into_iter().rev().collect();
-        entries.append(&mut self.entries);
+        entries.extend(self.entries.iter().cloned());
         entries.truncate(HISTORY_LIMIT);
+        save_history(&self.path, &entries)?;
         self.entries = entries;
         self.generation = self.generation.wrapping_add(1);
-        save_history(&self.path, &self.entries)
+        Ok(())
     }
 
     /// Promotes entries recorded for one wizard run to `RebootScheduled`.
@@ -344,9 +345,10 @@ impl UninstallHistory {
     }
 
     pub fn clear(&mut self) -> Result<(), String> {
+        save_history(&self.path, &[])?;
         self.entries.clear();
         self.generation = self.generation.wrapping_add(1);
-        save_history(&self.path, &self.entries)
+        Ok(())
     }
 
     pub fn total_reclaimed(&self) -> u64 {
@@ -859,5 +861,69 @@ mod tests {
             load_history(&path).entries[0].outcome,
             RemovalOutcome::RebootScheduled
         );
+    }
+
+    #[test]
+    fn failed_record_save_keeps_entries_and_generation() {
+        let dir = tempfile::tempdir().unwrap();
+        let history_dir = dir.path().join("history");
+        let path = history_dir.join("uninstall-history.json");
+        let mut history = UninstallHistory::load(path.clone());
+        history.record(vec![entry("Existing", 100, 512)]).unwrap();
+        let entries_snapshot = history.entries().to_vec();
+        let generation = history.generation();
+        let new_entry = entry("New", 200, 256);
+
+        // Replace the history folder with a regular file so saving fails.
+        std::fs::remove_dir_all(&history_dir).unwrap();
+        std::fs::write(&history_dir, b"not a directory").unwrap();
+        let error = history
+            .record(vec![new_entry.clone()])
+            .expect_err("saving into a file path must fail");
+        assert!(!error.is_empty());
+        assert_eq!(
+            history.entries(),
+            entries_snapshot.as_slice(),
+            "a failed save must keep the existing entries untouched"
+        );
+        assert_eq!(history.generation(), generation);
+
+        // Removing the blocker lets a later retry persist the entry.
+        std::fs::remove_file(&history_dir).unwrap();
+        history.record(vec![new_entry.clone()]).unwrap();
+        assert_eq!(history.generation(), generation.wrapping_add(1));
+        assert_eq!(history.entries()[0], new_entry);
+        assert_eq!(history.entries()[1], entries_snapshot[0]);
+        assert_eq!(load_history(&path).entries, history.entries());
+    }
+
+    #[test]
+    fn failed_clear_save_keeps_entries_for_retry() {
+        let dir = tempfile::tempdir().unwrap();
+        let history_dir = dir.path().join("history");
+        let path = history_dir.join("uninstall-history.json");
+        let mut history = UninstallHistory::load(path.clone());
+        history
+            .record(vec![entry("First", 100, 512), entry("Second", 200, 256)])
+            .unwrap();
+        let entries_snapshot = history.entries().to_vec();
+        let generation = history.generation();
+
+        // Replace the history folder with a regular file so saving fails.
+        std::fs::remove_dir_all(&history_dir).unwrap();
+        std::fs::write(&history_dir, b"not a directory").unwrap();
+        let error = history
+            .clear()
+            .expect_err("saving into a file path must fail");
+        assert!(!error.is_empty());
+        assert_eq!(history.entries(), entries_snapshot.as_slice());
+        assert_eq!(history.generation(), generation);
+
+        // Removing the blocker lets a later retry clear and persist.
+        std::fs::remove_file(&history_dir).unwrap();
+        history.clear().unwrap();
+        assert!(history.entries().is_empty());
+        assert_eq!(history.generation(), generation.wrapping_add(1));
+        assert!(load_history(&path).entries.is_empty());
     }
 }

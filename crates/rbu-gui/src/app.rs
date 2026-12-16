@@ -75,9 +75,6 @@ pub struct RbuApp {
     treemap_hide_games: bool,
     /// The four saved wizard defaults the Tools ▾ Settings rows edit.
     wizard_prefs: WizardPreferences,
-    /// Set when a preference changed before the worker reported `Ready`, so the
-    /// late load cannot revert the user's newer choice.
-    wizard_prefs_edited: bool,
     treemap: ui::treemap::TreemapCache,
     /// One-shot request to scroll the table to this app id.
     scroll_to_focused: Option<ScrollRequest>,
@@ -88,13 +85,64 @@ pub struct RbuApp {
     window_dirty_at: Option<Instant>,
 }
 
+/// The persisted UI state, applied before the first frame so the worker's
+/// later `Ready` event never has to overwrite (and possibly revert) it.
+struct SavedUiState {
+    model: AppListModel,
+    theme: ThemeSetting,
+    tab: Tab,
+    show_treemap: bool,
+    treemap_scale: TreemapScale,
+    treemap_hide_games: bool,
+    wizard_prefs: WizardPreferences,
+}
+
+impl SavedUiState {
+    fn from_persisted(state: PersistedState) -> Self {
+        let wizard_prefs = WizardPreferences::from_persisted(&state);
+        let PersistedState {
+            theme,
+            last_tab,
+            show_treemap,
+            treemap_scale,
+            treemap_hide_games,
+            filters,
+            sort,
+            notes,
+            hidden_app_ids,
+            protected_ids,
+            quiet_overrides,
+            ..
+        } = state;
+        let mut model = AppListModel::default();
+        model.filters = filters;
+        model.sort = sort;
+        model.load_notes(notes);
+        model.show_hidden = last_tab == Tab::Hidden;
+        model.set_hidden(hidden_app_ids);
+        model.set_protected(protected_ids);
+        model.set_quiet_overrides(quiet_overrides);
+        model.recompute();
+        Self {
+            model,
+            theme,
+            tab: last_tab,
+            show_treemap,
+            treemap_scale,
+            treemap_hide_games,
+            wizard_prefs,
+        }
+    }
+}
+
 impl RbuApp {
     pub fn new(
         cc: &eframe::CreationContext<'_>,
         restore: Option<RestartState>,
         window: Option<WindowPlacement>,
-        wizard_prefs: WizardPreferences,
+        state: PersistedState,
     ) -> Self {
+        let saved = SavedUiState::from_persisted(state);
         theme::install_fonts(&cc.egui_ctx);
         let (command_tx, event_rx) = worker::spawn(cc.egui_ctx.clone());
         let icon_service = IconService::spawn(cc.egui_ctx.clone());
@@ -117,9 +165,9 @@ impl RbuApp {
             )
         };
         Self {
-            model: AppListModel::default(),
-            theme: ThemeSetting::System,
-            tab: Tab::Applications,
+            model: saved.model,
+            theme: saved.theme,
+            tab: saved.tab,
             pending_restore: restore,
             command_tx,
             event_rx,
@@ -151,11 +199,10 @@ impl RbuApp {
             quiet_edit: ui::inspector::QuietEdit::default(),
             search_id: egui::Id::new("rbu-app-search"),
             focus_search: false,
-            show_treemap: true,
-            treemap_scale: TreemapScale::default(),
-            treemap_hide_games: false,
-            wizard_prefs,
-            wizard_prefs_edited: false,
+            show_treemap: saved.show_treemap,
+            treemap_scale: saved.treemap_scale,
+            treemap_hide_games: saved.treemap_hide_games,
+            wizard_prefs: saved.wizard_prefs,
             treemap: ui::treemap::TreemapCache::default(),
             scroll_to_focused: None,
             window,
@@ -374,5 +421,65 @@ mod tests {
             "full bar needs {:.0}px",
             top_bar_budget(TopBarDensity::Full)
         );
+    }
+
+    #[test]
+    fn saved_ui_state_applies_persisted_state_on_frame_zero() {
+        use crate::state::filters::Filters;
+        use crate::state::sort::{SortKey, SortSpec};
+        use std::collections::{BTreeMap, BTreeSet};
+
+        let state = PersistedState {
+            theme: ThemeSetting::Dark,
+            last_tab: Tab::Startup,
+            filters: Filters {
+                unsigned_only: true,
+                ..Filters::default()
+            },
+            sort: SortSpec {
+                key: SortKey::Certificate,
+                ascending: true,
+            },
+            show_treemap: false,
+            treemap_scale: TreemapScale::Balanced,
+            treemap_hide_games: true,
+            create_restore_point: false,
+            kill_locking: true,
+            quiet: false,
+            backup_registry: false,
+            notes: BTreeMap::from([("app-1".to_owned(), "keep".to_owned())]),
+            hidden_app_ids: BTreeSet::from(["hidden-1".to_owned()]),
+            protected_ids: BTreeSet::from(["protected-1".to_owned()]),
+            quiet_overrides: BTreeMap::from([("app-2".to_owned(), "/quiet".to_owned())]),
+            ..PersistedState::default()
+        };
+
+        let saved = SavedUiState::from_persisted(state);
+
+        assert_eq!(saved.theme, ThemeSetting::Dark);
+        assert_eq!(saved.tab, Tab::Startup);
+        assert!(saved.model.filters.unsigned_only);
+        assert_eq!(saved.model.sort.key, SortKey::Certificate);
+        assert!(saved.model.sort.ascending);
+        assert!(!saved.show_treemap);
+        assert_eq!(saved.treemap_scale, TreemapScale::Balanced);
+        assert!(saved.treemap_hide_games);
+        assert_eq!(
+            saved.wizard_prefs,
+            WizardPreferences {
+                quiet: false,
+                kill_locking: true,
+                restore_point: false,
+                backup_registry: false,
+            }
+        );
+        assert_eq!(
+            saved.model.notes.get("app-1").map(String::as_str),
+            Some("keep")
+        );
+        assert!(saved.model.is_hidden("hidden-1"));
+        assert!(saved.model.is_protected("protected-1"));
+        assert_eq!(saved.model.quiet_override_for("app-2"), Some("/quiet"));
+        assert!(!saved.model.show_hidden);
     }
 }

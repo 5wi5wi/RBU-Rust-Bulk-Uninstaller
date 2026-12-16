@@ -50,7 +50,6 @@ impl RbuApp {
                 // The wizard already owns these per-run values; mirror them into
                 // the saved defaults and let the frame-end flush write them.
                 self.wizard_prefs = WizardPreferences::from_options(options);
-                self.wizard_prefs_edited = true;
                 self.settings_dirty = true;
             }
             return;

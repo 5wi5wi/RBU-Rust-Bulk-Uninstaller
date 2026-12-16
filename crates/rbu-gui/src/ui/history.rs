@@ -172,6 +172,7 @@ pub fn show(
     state: &mut HistoryUiState,
     history: &mut UninstallHistory,
     commands: &Sender<GuiCommand>,
+    restore_blocked: bool,
 ) {
     if !state.open {
         return;
@@ -228,7 +229,7 @@ pub fn show(
 
             if state.selected.is_some() {
                 ui.add_space(8.0);
-                backup_strip(ui, state, tokens, commands);
+                backup_strip(ui, state, tokens, commands, restore_blocked);
             }
 
             if let Some(error) = &state.error {
@@ -438,6 +439,7 @@ fn backup_strip(
     state: &mut HistoryUiState,
     tokens: &theme::Tokens,
     commands: &Sender<GuiCommand>,
+    restore_blocked: bool,
 ) {
     let Some((directory, files)) = state.selected_backup() else {
         return;
@@ -483,11 +485,30 @@ fn backup_strip(
                                 .color(tokens.text_muted),
                         );
                     } else if state.restore_armed {
-                        if danger_button(ui, "Confirm restore").clicked() {
+                        if restore_blocked {
+                            ui.add_enabled_ui(false, |ui| danger_button(ui, "Confirm restore"))
+                                .inner
+                                .on_hover_text("Wait for the current uninstall run to finish");
+                        } else if danger_button(ui, "Confirm restore").clicked() {
                             restore = true;
                         }
                         if ghost_button(ui, "Keep").clicked() {
                             state.restore_armed = false;
+                        }
+                    } else if restore_blocked {
+                        // Reading history and opening the backup folder stay
+                        // available mid-run; only the restore is gated, since
+                        // the worker rejects it while a queue is active.
+                        ui.add_enabled_ui(false, |ui| secondary_button(ui, "Restore .reg"))
+                            .inner
+                            .on_hover_text("Wait for the current uninstall run to finish");
+                        if secondary_button(ui, "Open backup")
+                            .on_hover_text("Open the backup folder in Explorer")
+                            .clicked()
+                        {
+                            let _ = commands.send(GuiCommand::OpenFolder {
+                                path: directory.clone(),
+                            });
                         }
                     } else {
                         if secondary_button(ui, "Restore .reg")
@@ -511,7 +532,7 @@ fn backup_strip(
                 });
             });
 
-            if restore {
+            if restore && !restore_blocked {
                 state.restoring = true;
                 state.restore_armed = false;
                 if commands
@@ -805,7 +826,7 @@ mod tests {
     ) -> Vec<egui::epaint::ClippedShape> {
         let (commands, _commands_rx) = std::sync::mpsc::channel();
         paint(900.0, 760.0, theme, |ui| {
-            super::show(ui.ctx(), state, history, &commands);
+            super::show(ui.ctx(), state, history, &commands, false);
         })
     }
 
@@ -1002,7 +1023,7 @@ mod tests {
         assert_eq!(history.total_removals(), 3);
         let (commands, _commands_rx) = std::sync::mpsc::channel();
         let shapes = paint(900.0, 760.0, ThemeSetting::Light, |ui| {
-            super::show(ui.ctx(), &mut state, &mut history, &commands);
+            super::show(ui.ctx(), &mut state, &mut history, &commands, false);
         });
         let painted = texts(&shapes);
         assert!(painted.iter().any(|(text, _)| text == "Confirm clear"));
@@ -1020,7 +1041,7 @@ mod tests {
         };
         let (commands, _commands_rx) = std::sync::mpsc::channel();
         let shapes = paint(560.0, 700.0, ThemeSetting::Light, |ui| {
-            super::show(ui.ctx(), &mut state, &mut history, &commands);
+            super::show(ui.ctx(), &mut state, &mut history, &commands, false);
         });
         let cards = rects_with_radius(&shapes, 10);
         assert!(
@@ -1096,6 +1117,32 @@ mod tests {
                 Some((backup.as_path(), 2))
             );
         }
+    }
+
+    /// While an uninstall run is active the restore controls stay visible
+    /// (disabled) and Open backup keeps working; nothing arms or dispatches.
+    #[test]
+    fn backup_strip_stays_visible_but_blocked_during_a_run() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut history, _backup) = with_backup(dir.path());
+        let mut state = HistoryUiState {
+            open: true,
+            ..HistoryUiState::default()
+        };
+        install_cache(&mut state, &history);
+        let (commands, _commands_rx) = std::sync::mpsc::channel();
+        let shapes = paint(900.0, 760.0, ThemeSetting::Light, |ui| {
+            super::show(ui.ctx(), &mut state, &mut history, &commands, true);
+        });
+        let painted = texts(&shapes);
+        for label in ["Registry backup", "Restore .reg", "Open backup"] {
+            assert!(
+                painted.iter().any(|(text, _)| text == label),
+                "{label:?} is not painted"
+            );
+        }
+        assert!(!state.restore_armed, "a blocked restore must not arm");
+        assert!(!state.restoring, "a blocked restore must not start");
     }
 
     /// A stale folder leaves no action on screen; a fresh result turns into a

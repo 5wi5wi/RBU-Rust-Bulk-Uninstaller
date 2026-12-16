@@ -23,7 +23,7 @@ use crate::state::history::{
     backup_reg_files, load_history, UninstallHistory, UninstallHistoryEntry, HISTORY_FILE,
 };
 use crate::state::restart::{self, RestartState};
-use crate::state::settings::{load_state, state_path, PersistedState};
+use crate::state::settings::{load_state, state_path};
 use crate::state::wizard::{is_selectable, leftover_scan_inputs, WizardOptions};
 use crate::update::{self, PrepareError, PreparedUpdate, UpdateInfo};
 use runtime::GuiRuntime;
@@ -119,7 +119,6 @@ pub enum GuiCommand {
 
 pub enum GuiEvent {
     Ready {
-        state: PersistedState,
         state_path: std::path::PathBuf,
         warnings: Vec<String>,
         elevated: bool,
@@ -175,6 +174,12 @@ pub enum GuiEvent {
     SignatureVerified {
         app_id: String,
         status: rbu_core::CertificateStatus,
+    },
+    /// A signature check failed before it could produce a status; carries the
+    /// app id so the GUI clears that row's verifying spinner.
+    SignatureVerificationFailed {
+        app_id: String,
+        message: String,
     },
     /// Lower-case SHA-256 of one app's uninstaller executable.
     UninstallerDigest {
@@ -234,16 +239,14 @@ fn run_worker(ctx: Context, commands: Receiver<GuiCommand>, events: Sender<GuiEv
     let runtime = GuiRuntime::new();
     let state_path = state_path();
     let history_path = state_path.with_file_name(HISTORY_FILE);
-    let loaded = load_state(&state_path);
     let mut warnings = runtime.warnings();
-    if let Some(warning) = loaded.warning {
+    if let Some(warning) = load_state(&state_path).warning {
         warnings.push(warning);
     }
     emit(
         &ctx,
         &events,
         GuiEvent::Ready {
-            state: loaded.state,
             state_path,
             warnings,
             elevated: runtime.elevated,
@@ -307,10 +310,10 @@ fn run_worker(ctx: Context, commands: Receiver<GuiCommand>, events: Sender<GuiEv
                     GuiCommand::LoadHistory => {
                         load_history_snapshot(&ctx, &events, &history_path);
                     }
-                    _ => emit(
+                    other => emit(
                         &ctx,
                         &events,
-                        GuiEvent::OperationFailed("Another operation is running".into()),
+                        busy_rejection(other, "Another operation is running"),
                     ),
                 }
             }
@@ -659,7 +662,7 @@ fn run_worker(ctx: Context, commands: Receiver<GuiCommand>, events: Sender<GuiEv
                     emit(
                         &ctx,
                         &events,
-                        GuiEvent::OperationFailed("App is no longer available".into()),
+                        signature_failure(app_id, "App is no longer available".into()),
                     );
                     continue;
                 };
@@ -669,10 +672,13 @@ fn run_worker(ctx: Context, commands: Receiver<GuiCommand>, events: Sender<GuiEv
                     emit(
                         &ctx,
                         &events,
-                        GuiEvent::OperationFailed(format!(
-                            "No local uninstaller executable was found for {}",
-                            app.display_name
-                        )),
+                        signature_failure(
+                            app_id,
+                            format!(
+                                "No local uninstaller executable was found for {}",
+                                app.display_name
+                            ),
+                        ),
                     );
                     continue;
                 };
@@ -978,6 +984,28 @@ fn finish_startup_mutation(
             }
             emit(ctx, events, GuiEvent::StartupFailed(error.to_string()));
         }
+    }
+}
+
+/// The typed failure for a signature check that never produced a status, so
+/// the GUI can clear the verifying spinner for exactly this app.
+fn signature_failure(app_id: String, message: String) -> GuiEvent {
+    GuiEvent::SignatureVerificationFailed { app_id, message }
+}
+
+/// The event for a command refused while an uninstall queue is active. Each
+/// command that optimistically set GUI busy state gets its typed failure back,
+/// so no spinner is stranded; everything else stays a generic failure.
+fn busy_rejection(command: GuiCommand, message: &str) -> GuiEvent {
+    match command {
+        GuiCommand::VerifySignature { app_id } => signature_failure(app_id, message.to_owned()),
+        GuiCommand::RestoreRegistryBackup { .. } => {
+            GuiEvent::RegistryBackupRestored(Err(message.to_owned()))
+        }
+        GuiCommand::DownloadAndPrepareUpdate(_)
+        | GuiCommand::CancelUpdateDownload
+        | GuiCommand::ApplyPreparedUpdate => GuiEvent::UpdateFailed(message.to_owned()),
+        _ => GuiEvent::OperationFailed(message.to_owned()),
     }
 }
 
@@ -1305,5 +1333,67 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec!["a.REG".to_string(), "b.reg".to_string()]
         );
+    }
+
+    #[test]
+    fn busy_rejection_maps_each_command_to_its_typed_failure() {
+        match busy_rejection(
+            GuiCommand::VerifySignature {
+                app_id: "app-1".to_owned(),
+            },
+            "busy",
+        ) {
+            GuiEvent::SignatureVerificationFailed { app_id, message } => {
+                assert_eq!(app_id, "app-1");
+                assert_eq!(message, "busy");
+            }
+            _ => panic!("a refused signature check must fail typed, with its app id"),
+        }
+        match busy_rejection(
+            GuiCommand::RestoreRegistryBackup {
+                directory: PathBuf::from("backup"),
+            },
+            "busy",
+        ) {
+            GuiEvent::RegistryBackupRestored(Err(message)) => assert_eq!(message, "busy"),
+            _ => panic!("a refused registry restore must report through the restore result"),
+        }
+        let update_commands = [
+            GuiCommand::DownloadAndPrepareUpdate(Box::new(UpdateInfo {
+                latest: crate::update::Version::parse("9.9.9").unwrap(),
+                html_url: String::new(),
+                notes: String::new(),
+                assets: Vec::new(),
+            })),
+            GuiCommand::CancelUpdateDownload,
+            GuiCommand::ApplyPreparedUpdate,
+        ];
+        for command in update_commands {
+            match busy_rejection(command, "busy") {
+                GuiEvent::UpdateFailed(message) => assert_eq!(message, "busy"),
+                _ => panic!("a refused update command must fail the update"),
+            }
+        }
+        match busy_rejection(GuiCommand::Rescan, "busy") {
+            GuiEvent::OperationFailed(message) => assert_eq!(message, "busy"),
+            _ => panic!("any other refused command stays a generic failure"),
+        }
+    }
+
+    #[test]
+    fn signature_failure_carries_the_app_id() {
+        // Both pre-check failures in the VerifySignature handler (app gone, no
+        // local uninstaller executable) report through this constructor, so the
+        // GUI clears the spinner for the app the user actually clicked.
+        match signature_failure(
+            "app-9".to_owned(),
+            "No local uninstaller executable was found for App".to_owned(),
+        ) {
+            GuiEvent::SignatureVerificationFailed { app_id, message } => {
+                assert_eq!(app_id, "app-9");
+                assert!(message.contains("No local uninstaller"), "{message}");
+            }
+            _ => panic!("expected a typed signature failure carrying the app id"),
+        }
     }
 }

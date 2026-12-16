@@ -11,30 +11,13 @@ impl RbuApp {
             };
             match event {
                 GuiEvent::Ready {
-                    state,
                     state_path,
                     warnings,
                     elevated,
                 } => {
-                    // The worker loads the same file the window already read, so a
-                    // preference the user changed before this event arrived is
-                    // newer than the file and must not be reverted. Read it before
-                    // the owned fields below are moved out.
-                    if !self.wizard_prefs_edited {
-                        self.wizard_prefs = WizardPreferences::from_persisted(&state);
-                    }
-                    self.model.filters = state.filters;
-                    self.model.sort = state.sort;
-                    self.model.load_notes(state.notes);
-                    self.theme = state.theme;
-                    self.tab = state.last_tab;
-                    self.show_treemap = state.show_treemap;
-                    self.treemap_scale = state.treemap_scale;
-                    self.treemap_hide_games = state.treemap_hide_games;
-                    self.model.show_hidden = self.tab == Tab::Hidden;
-                    self.model.set_hidden(state.hidden_app_ids);
-                    self.model.set_protected(state.protected_ids);
-                    self.model.set_quiet_overrides(state.quiet_overrides);
+                    // The persisted UI state was applied by the constructor, so
+                    // edits made before this event arrived survive untouched;
+                    // the worker no longer re-sends a copy of the file.
                     // History arrives separately via HistoryLoaded, loaded by
                     // the worker so this thread does no filesystem I/O.
                     self.persist = Some(PersistService::spawn(state_path));
@@ -121,6 +104,10 @@ impl RbuApp {
                             crate::state::view_model::certificate_label(status)
                         ));
                     }
+                }
+                GuiEvent::SignatureVerificationFailed { app_id, message } => {
+                    self.model.finish_verifying(&app_id);
+                    self.set_error(message);
                 }
                 GuiEvent::UninstallerDigest { digest, .. } => {
                     ctx.copy_text(digest);
@@ -225,6 +212,36 @@ impl RbuApp {
                     if self.dead_registry.busy {
                         self.dead_registry.on_failed(message.clone());
                     }
+                    // A rejection issued while another operation runs can strand
+                    // optimistic busy state set before the command was sent;
+                    // clear every transient flag such a rejection may have set.
+                    if matches!(
+                        self.update_ui.phase,
+                        crate::ui::update::UpdatePhase::Downloading { .. }
+                            | crate::ui::update::UpdatePhase::Verifying
+                    ) {
+                        self.update_ui.on_failed(message.clone());
+                    }
+                    if self.history_ui.restoring {
+                        self.history_ui.on_restored(Err(message.clone()));
+                    }
+                    self.model.verifying.clear();
+                    if self.wizard.cleanup_pending {
+                        self.wizard.on_cleanup_failure(message.clone());
+                    }
+                    if self.tools.program_files.scanning || self.tools.program_files.deleting {
+                        self.tools.program_files.on_failed(message.clone());
+                    }
+                    if self.tools.restore.busy {
+                        self.tools.restore.on_finished(Err(message.clone()));
+                    }
+                    if self.startup.loading || self.startup.busy {
+                        self.startup.loading = false;
+                        self.startup.busy = false;
+                        self.startup.error = Some(message.clone());
+                    }
+                    self.scanning = false;
+                    self.wizard.leftover_scanning = false;
                     self.set_error(message);
                 }
                 GuiEvent::ElevationStarted => {
@@ -267,5 +284,236 @@ impl RbuApp {
             };
             self.icons.handle_result(ctx, result);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::state::sort::SortKey;
+    use crate::ui::update::UpdatePhase;
+    use crate::worker::icons::{IconRequest, IconResult, IconService};
+
+    fn test_app(ctx: &egui::Context) -> (RbuApp, std::sync::mpsc::Sender<GuiEvent>) {
+        let (command_tx, _command_rx) = std::sync::mpsc::channel::<GuiCommand>();
+        let (event_tx, event_rx) = std::sync::mpsc::channel::<GuiEvent>();
+        let (requests, _request_rx) = std::sync::mpsc::channel::<IconRequest>();
+        let (_result_tx, results) = std::sync::mpsc::channel::<IconResult>();
+        let (_update_tx, update_rx) = std::sync::mpsc::channel::<UpdateInfo>();
+        let app = RbuApp {
+            model: Default::default(),
+            theme: ThemeSetting::System,
+            tab: Tab::Applications,
+            pending_restore: None,
+            command_tx,
+            event_rx,
+            icons: Default::default(),
+            icon_service: IconService { requests, results },
+            update_rx,
+            update: None,
+            update_ui: Default::default(),
+            app_icon: ctx.load_texture(
+                "test-app-icon",
+                egui::ColorImage::from_rgba_unmultiplied([1, 1], &[255, 255, 255, 255]),
+                egui::TextureOptions::LINEAR,
+            ),
+            persist: None,
+            history: None,
+            history_ui: Default::default(),
+            settings_dirty: false,
+            applied_theme: None,
+            applied_dark: None,
+            scanning: false,
+            engine_ready: false,
+            elevated: false,
+            warnings: Vec::new(),
+            provider_failures: Vec::new(),
+            status: None,
+            startup: Default::default(),
+            wizard: Default::default(),
+            tools: Default::default(),
+            export: Default::default(),
+            dead_registry: Default::default(),
+            apps_loaded: false,
+            note_editor: None,
+            quiet_edit: Default::default(),
+            search_id: egui::Id::new("rbu-app-search"),
+            focus_search: false,
+            show_treemap: true,
+            treemap_scale: Default::default(),
+            treemap_hide_games: false,
+            wizard_prefs: Default::default(),
+            treemap: Default::default(),
+            scroll_to_focused: None,
+            window: None,
+            window_dirty_at: None,
+        };
+        (app, event_tx)
+    }
+
+    #[test]
+    fn signature_verification_failed_clears_verifying_and_sets_error() {
+        let ctx = egui::Context::default();
+        let (mut app, event_tx) = test_app(&ctx);
+        app.model.mark_verifying("app-1");
+        event_tx
+            .send(GuiEvent::SignatureVerificationFailed {
+                app_id: "app-1".to_owned(),
+                message: "No local uninstaller executable was found for App".to_owned(),
+            })
+            .unwrap();
+        app.drain_events(&ctx);
+        assert!(!app.model.is_verifying("app-1"));
+        let status = app.status.as_ref().expect("the failure sets a status");
+        assert!(status.error);
+        assert_eq!(
+            status.text,
+            "No local uninstaller executable was found for App"
+        );
+    }
+
+    #[test]
+    fn operation_failed_clears_update_history_and_verifying_busy_state() {
+        for phase in [
+            UpdatePhase::Downloading {
+                downloaded: 1,
+                total: 2,
+            },
+            UpdatePhase::Verifying,
+        ] {
+            let ctx = egui::Context::default();
+            let (mut app, event_tx) = test_app(&ctx);
+            app.model.mark_verifying("app-1");
+            app.update_ui.phase = phase;
+            app.history_ui.restoring = true;
+            event_tx
+                .send(GuiEvent::OperationFailed(
+                    "Another operation is running".to_owned(),
+                ))
+                .unwrap();
+            app.drain_events(&ctx);
+            assert!(
+                matches!(&app.update_ui.phase, UpdatePhase::Failed(message) if message == "Another operation is running"),
+                "a busy update phase must fail, not spin forever"
+            );
+            assert!(!app.history_ui.restoring);
+            assert!(app.model.verifying.is_empty());
+            let status = app.status.as_ref().expect("the failure sets a status");
+            assert!(status.error);
+            assert_eq!(status.text, "Another operation is running");
+        }
+    }
+
+    #[test]
+    fn operation_failed_leaves_settled_update_phases_alone() {
+        for phase in [
+            UpdatePhase::Idle,
+            UpdatePhase::Failed("earlier failure".to_owned()),
+        ] {
+            let was_idle = matches!(phase, UpdatePhase::Idle);
+            let ctx = egui::Context::default();
+            let (mut app, event_tx) = test_app(&ctx);
+            app.update_ui.phase = phase;
+            event_tx
+                .send(GuiEvent::OperationFailed(
+                    "Another operation is running".to_owned(),
+                ))
+                .unwrap();
+            app.drain_events(&ctx);
+            assert_eq!(matches!(app.update_ui.phase, UpdatePhase::Idle), was_idle);
+            if let UpdatePhase::Failed(message) = &app.update_ui.phase {
+                assert_eq!(message, "earlier failure");
+            }
+            assert!(app.status.as_ref().expect("error status").error);
+        }
+    }
+
+    #[test]
+    fn operation_failed_clears_other_transient_busy_flags() {
+        let ctx = egui::Context::default();
+        let (mut app, event_tx) = test_app(&ctx);
+        app.wizard.cleanup_pending = true;
+        app.tools.program_files.scanning = true;
+        app.tools.restore.busy = true;
+        app.startup.loading = true;
+        app.startup.busy = true;
+        app.scanning = true;
+        app.wizard.leftover_scanning = true;
+        event_tx
+            .send(GuiEvent::OperationFailed(
+                "Another operation is running".to_owned(),
+            ))
+            .unwrap();
+        app.drain_events(&ctx);
+        assert!(!app.wizard.cleanup_pending);
+        assert!(app.wizard.error.is_some());
+        assert!(!app.tools.program_files.scanning);
+        assert!(app.tools.program_files.error.is_some());
+        assert!(!app.tools.restore.busy);
+        assert!(app.tools.restore.result.is_some());
+        assert!(!app.startup.loading);
+        assert!(!app.startup.busy);
+        assert!(app.startup.error.is_some());
+        assert!(!app.scanning);
+        assert!(!app.wizard.leftover_scanning);
+    }
+
+    #[test]
+    fn ready_event_preserves_early_user_edits() {
+        let ctx = egui::Context::default();
+        let (mut app, event_tx) = test_app(&ctx);
+        let dir = tempfile::tempdir().unwrap();
+        // Edits made on the first frames, before the worker reports Ready.
+        app.theme = ThemeSetting::Light;
+        app.tab = Tab::Hidden;
+        app.model.filters.unsigned_only = true;
+        app.model.sort.key = SortKey::Size;
+        app.show_treemap = false;
+        event_tx
+            .send(GuiEvent::Ready {
+                state_path: dir.path().join("gui-state.json"),
+                warnings: vec!["heads up".to_owned()],
+                elevated: true,
+            })
+            .unwrap();
+        app.drain_events(&ctx);
+        assert!(app.engine_ready);
+        assert!(app.persist.is_some());
+        assert!(app.elevated);
+        assert_eq!(app.warnings, vec!["heads up".to_owned()]);
+        assert_eq!(app.theme, ThemeSetting::Light);
+        assert_eq!(app.tab, Tab::Hidden);
+        assert!(app.model.filters.unsigned_only);
+        assert_eq!(app.model.sort.key, SortKey::Size);
+        assert!(!app.show_treemap);
+    }
+
+    #[test]
+    fn registry_backup_restored_error_clears_restoring() {
+        let ctx = egui::Context::default();
+        let (mut app, event_tx) = test_app(&ctx);
+        app.history_ui.restoring = true;
+        event_tx
+            .send(GuiEvent::RegistryBackupRestored(Err("boom".to_owned())))
+            .unwrap();
+        app.drain_events(&ctx);
+        assert!(!app.history_ui.restoring);
+        let status = app.status.as_ref().expect("the failure sets a status");
+        assert!(status.error);
+        assert_eq!(status.text, "boom");
+    }
+
+    #[test]
+    fn update_failed_moves_busy_phase_to_failed() {
+        let ctx = egui::Context::default();
+        let (mut app, event_tx) = test_app(&ctx);
+        app.update_ui.phase = UpdatePhase::Verifying;
+        event_tx
+            .send(GuiEvent::UpdateFailed("verification failed".to_owned()))
+            .unwrap();
+        app.drain_events(&ctx);
+        assert!(
+            matches!(&app.update_ui.phase, UpdatePhase::Failed(message) if message == "verification failed")
+        );
     }
 }
