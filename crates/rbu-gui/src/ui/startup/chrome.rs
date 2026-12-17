@@ -2,7 +2,7 @@
 //! cards, and empty states.
 //!
 //! The bar is the Applications bar with startup actions on the right: same
-//! search field, same chip groups and divider, same wrap thresholds, so both
+//! search field, same chip groups and divider, same fixed wrap threshold, so both
 //! tabs start at the same vertical offset.
 
 use super::*;
@@ -63,15 +63,9 @@ pub(super) fn warnings(ui: &mut Ui, listing: &StartupListing, tokens: &theme::To
 /// The shared command and filter bar plus the startup bulk actions.
 pub(super) fn toolbar(ui: &mut Ui, state: &mut StartupUiState, plan: &BulkPlan) -> BarOutput {
     let mut output = BarOutput::default();
-    let has_clear = !state.query.is_empty();
-    // `Rescan` and `Delete selected` are always on the right, so the bar carries
-    // an extra command at every width; the selection adds two more.
-    let stacked = stacks(
-        ui.available_width(),
-        has_clear,
-        state.filters.active_count(),
-        true,
-    );
+    // The shared fixed threshold reserves the worst-case command and filter
+    // labels; the decision depends only on viewport width.
+    let stacked = stacks(ui.available_width());
 
     if stacked {
         ui.horizontal(|ui| {

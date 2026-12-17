@@ -18,11 +18,13 @@ pub fn show(ctx: &Context, editor: &mut Option<NoteEditor>) -> Option<(String, S
 
     let mut save = None;
     let mut cancel = false;
-    let should_close = modal::show(
+    let keys = modal::show_with_keys(
         ctx,
         egui::Id::new("rbu-note-modal"),
         "Custom note",
         460.0,
+        true,
+        false,
         |_| {},
         |ui| {
             ui.label(
@@ -59,8 +61,11 @@ pub fn show(ctx: &Context, editor: &mut Option<NoteEditor>) -> Option<(String, S
         },
     );
 
-    if should_close {
+    if keys.close_requested {
         cancel = true;
+    }
+    if keys.confirm {
+        save = Some((edit.app_id.clone(), edit.text.clone()));
     }
     if save.is_some() || cancel {
         *editor = None;
@@ -123,5 +128,119 @@ mod tests {
                 "note modal text must not clip"
             );
         }
+    }
+
+    fn key_context() -> Context {
+        let ctx = Context::default();
+        theme::install_fonts(&ctx);
+        let mut applied_theme = None;
+        let mut applied_dark = None;
+        theme::apply(
+            &ctx,
+            ThemeSetting::Light,
+            &mut applied_theme,
+            &mut applied_dark,
+        );
+        ctx
+    }
+
+    fn key_frame(
+        ctx: &Context,
+        editor: &mut Option<NoteEditor>,
+        events: Vec<egui::Event>,
+    ) -> Option<(String, String)> {
+        let mut result = None;
+        let modifiers = events
+            .iter()
+            .find_map(|event| match event {
+                egui::Event::Key { modifiers, .. } => Some(*modifiers),
+                _ => None,
+            })
+            .unwrap_or_default();
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(700.0, 700.0),
+            )),
+            events,
+            modifiers,
+            ..Default::default()
+        };
+        let _ = ctx.run_ui(input, |ui| {
+            result = show(ui.ctx(), editor);
+        });
+        result
+    }
+
+    fn key_event(key: Key, modifiers: egui::Modifiers) -> Vec<egui::Event> {
+        vec![egui::Event::Key {
+            key,
+            physical_key: Some(key),
+            pressed: true,
+            repeat: false,
+            modifiers,
+        }]
+    }
+
+    fn editor(focus_pending: bool) -> Option<NoteEditor> {
+        Some(NoteEditor {
+            app_id: "app-1".to_string(),
+            app_name: "Example App".to_string(),
+            text: "hello".to_string(),
+            focus_pending,
+        })
+    }
+
+    #[test]
+    fn plain_enter_saves_only_when_the_editor_does_not_hold_the_keyboard() {
+        let ctx = key_context();
+        let mut idle = editor(false);
+        let _ = key_frame(&ctx, &mut idle, Vec::new());
+        let saved = key_frame(
+            &ctx,
+            &mut idle,
+            key_event(Key::Enter, egui::Modifiers::NONE),
+        );
+        assert_eq!(saved, Some(("app-1".to_string(), "hello".to_string())));
+        assert!(idle.is_none());
+
+        let ctx = key_context();
+        let mut editing = editor(true);
+        let _ = key_frame(&ctx, &mut editing, Vec::new());
+        let saved = key_frame(
+            &ctx,
+            &mut editing,
+            key_event(Key::Enter, egui::Modifiers::NONE),
+        );
+        assert!(saved.is_none(), "Enter must stay a newline while editing");
+        assert!(editing.is_some());
+    }
+
+    #[test]
+    fn ctrl_enter_still_saves_while_editing_and_escape_cancels() {
+        let ctx = key_context();
+        let mut editing = editor(true);
+        let _ = key_frame(&ctx, &mut editing, Vec::new());
+        let saved = key_frame(
+            &ctx,
+            &mut editing,
+            key_event(Key::Enter, egui::Modifiers::COMMAND),
+        );
+        assert!(saved.is_some());
+        assert!(editing.is_none());
+
+        let ctx = key_context();
+        let mut editing = editor(true);
+        let _ = key_frame(&ctx, &mut editing, Vec::new());
+        let saved = key_frame(
+            &ctx,
+            &mut editing,
+            key_event(Key::Escape, egui::Modifiers::NONE),
+        );
+        assert!(saved.is_none());
+        assert!(
+            editing.is_none(),
+            "Escape must cancel and discard the editor"
+        );
     }
 }

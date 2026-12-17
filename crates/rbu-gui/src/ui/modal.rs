@@ -1,7 +1,9 @@
 //! Shared modal chrome: surface frame, black scrim, viewport-clamped width,
 //! 16px semibold title row, and a pinned footer above an opaque hairline.
 
-use egui::{Align, Color32, Context, CornerRadius, Frame, Id, Layout, Margin, Stroke, Ui};
+use egui::{
+    Align, Color32, Context, CornerRadius, Frame, Id, Key, Layout, Margin, Modifiers, Stroke, Ui,
+};
 
 use crate::theme;
 use crate::ui::hairline;
@@ -32,6 +34,65 @@ pub fn show(
     header_extra: impl FnOnce(&mut Ui),
     body: impl FnOnce(&mut Ui),
 ) -> bool {
+    show_response(ctx, id, title, desired_width, header_extra, body).should_close()
+}
+
+/// Keyboard result from a modal frame. `confirm` is true for a plain Enter
+/// that should trigger the primary non-destructive action; `close_requested`
+/// carries egui's Esc/backdrop signal for the caller's busy guard.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ModalKeys {
+    pub confirm: bool,
+    pub close_requested: bool,
+}
+
+/// Like [`show`], but also applies the shared Enter policy. Callers own the
+/// busy guard for `close_requested` and any action-specific precondition for
+/// `confirm`.
+#[allow(clippy::too_many_arguments)]
+pub fn show_with_keys(
+    ctx: &Context,
+    id: Id,
+    title: &str,
+    desired_width: f32,
+    allow_enter: bool,
+    destructive: bool,
+    header_extra: impl FnOnce(&mut Ui),
+    body: impl FnOnce(&mut Ui),
+) -> ModalKeys {
+    let enter = primary_enter(ctx, id, allow_enter, destructive);
+    let modal = show_response(ctx, id, title, desired_width, header_extra, body);
+    ModalKeys {
+        confirm: enter && modal.is_top_modal,
+        close_requested: modal.should_close(),
+    }
+}
+
+/// Consume plain Enter before a modal body paints. For destructive modals
+/// this deliberately returns `false` even though it consumes the key, so a
+/// focused danger button cannot be activated by Enter.
+pub fn primary_enter(ctx: &Context, id: Id, allow_enter: bool, destructive: bool) -> bool {
+    let expected = egui::Modal::default_area(id).layer();
+    let top_candidate = ctx.memory(|memory| {
+        memory
+            .top_modal_layer()
+            .is_none_or(|layer| layer == expected)
+    });
+    if !top_candidate || ctx.text_edit_focused() || egui::Popup::is_any_open(ctx) {
+        return false;
+    }
+    let pressed = ctx.input_mut(|input| input.consume_key(Modifiers::NONE, Key::Enter));
+    pressed && allow_enter && !destructive
+}
+
+fn show_response(
+    ctx: &Context,
+    id: Id,
+    title: &str,
+    desired_width: f32,
+    header_extra: impl FnOnce(&mut Ui),
+    body: impl FnOnce(&mut Ui),
+) -> egui::ModalResponse<()> {
     let tokens = *theme::tokens_for(ctx.style_of(ctx.theme()).visuals.dark_mode);
     let frame = Frame::new()
         .fill(tokens.surface)
@@ -40,7 +101,7 @@ pub fn show(
         .inner_margin(Margin::same(16));
     let width = clamped_width(ctx, desired_width);
 
-    let modal = egui::Modal::new(id)
+    egui::Modal::new(id)
         .frame(frame)
         .backdrop_color(Color32::from_black_alpha(128))
         .show(ctx, |ui| {
@@ -52,9 +113,7 @@ pub fn show(
                 });
             });
             body(ui);
-        });
-
-    modal.should_close()
+        })
 }
 
 /// Pinned footer: opaque `tokens.divider` hairline, then `buttons`.
@@ -182,5 +241,115 @@ mod tests {
                 clipped_text(&shapes)
             );
         }
+    }
+
+    fn key_context() -> Context {
+        let ctx = Context::default();
+        theme::install_fonts(&ctx);
+        let mut applied_theme = None;
+        let mut applied_dark = None;
+        theme::apply(
+            &ctx,
+            ThemeSetting::Light,
+            &mut applied_theme,
+            &mut applied_dark,
+        );
+        ctx
+    }
+
+    fn key_frame(
+        ctx: &Context,
+        events: Vec<egui::Event>,
+        allow_enter: bool,
+        destructive: bool,
+        focus_button: bool,
+    ) -> (ModalKeys, bool) {
+        let mut keys = ModalKeys::default();
+        let mut clicked = false;
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(900.0, 700.0),
+            )),
+            events,
+            ..Default::default()
+        };
+        let _ = ctx.run_ui(input, |ui| {
+            keys = show_with_keys(
+                ui.ctx(),
+                Id::new("rbu-test-key-modal"),
+                "Keyboard modal",
+                400.0,
+                allow_enter,
+                destructive,
+                |_| {},
+                |ui| {
+                    let response = ui.add(egui::Button::new("Confirm"));
+                    if focus_button {
+                        response.request_focus();
+                    }
+                    clicked = response.clicked();
+                    footer(ui, |ui| {
+                        ui.label("Footer");
+                    });
+                },
+            );
+        });
+        (keys, clicked)
+    }
+
+    fn enter_event() -> Vec<egui::Event> {
+        vec![egui::Event::Key {
+            key: Key::Enter,
+            physical_key: Some(Key::Enter),
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        }]
+    }
+
+    #[test]
+    fn plain_enter_confirms_once_without_clicking_a_focused_button() {
+        let ctx = key_context();
+        let _ = key_frame(&ctx, Vec::new(), true, false, true);
+        let (keys, clicked) = key_frame(&ctx, enter_event(), true, false, true);
+        assert!(
+            keys.confirm,
+            "plain Enter must confirm a non-destructive modal"
+        );
+        assert!(!clicked, "the focused button must not fire a second time");
+    }
+
+    #[test]
+    fn destructive_modal_consumes_enter_before_a_focused_danger_button() {
+        let ctx = key_context();
+        let _ = key_frame(&ctx, Vec::new(), true, true, true);
+        let (keys, clicked) = key_frame(&ctx, enter_event(), true, true, true);
+        assert!(!keys.confirm, "destructive modals never confirm on Enter");
+        assert!(
+            !clicked,
+            "a focused danger button must not activate on Enter"
+        );
+    }
+
+    #[test]
+    fn escape_requests_close_through_the_shared_helper() {
+        let ctx = key_context();
+        let _ = key_frame(&ctx, Vec::new(), false, false, false);
+        let (keys, clicked) = key_frame(
+            &ctx,
+            vec![egui::Event::Key {
+                key: Key::Escape,
+                physical_key: Some(Key::Escape),
+                pressed: true,
+                repeat: false,
+                modifiers: Modifiers::NONE,
+            }],
+            false,
+            false,
+            false,
+        );
+        assert!(keys.close_requested, "Escape must request dismissal");
+        assert!(!clicked);
     }
 }

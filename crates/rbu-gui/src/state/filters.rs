@@ -1,6 +1,22 @@
 use rbu_core::{AppEntry, AppSource, CertificateStatus};
 use serde::{Deserialize, Serialize};
 
+/// Source-filter order and labels in the Applications toolbar dropdown.
+pub const SOURCE_FILTERS: [(AppSource, &str); 12] = [
+    (AppSource::Registry, "Registry"),
+    (AppSource::Msi, "MSI"),
+    (AppSource::AppX, "Store/AppX"),
+    (AppSource::Winget, "Winget"),
+    (AppSource::Scoop, "Scoop"),
+    (AppSource::Chocolatey, "Chocolatey"),
+    (AppSource::Steam, "Steam"),
+    (AppSource::Epic, "Epic"),
+    (AppSource::Gog, "GOG"),
+    (AppSource::Ea, "EA"),
+    (AppSource::Ubisoft, "Ubisoft"),
+    (AppSource::Orphaned, "Orphaned"),
+];
+
 /// Visibility toggles for the app table.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -14,6 +30,8 @@ pub struct Filters {
     pub unsigned_only: bool,
     /// Diagnostic filter: when true, show only apps the user protected.
     pub protected_only: bool,
+    /// Source-filter selection; empty means every provider source is shown.
+    pub sources: Vec<AppSource>,
 }
 
 impl Default for Filters {
@@ -25,6 +43,7 @@ impl Default for Filters {
             invalid_only: false,
             unsigned_only: false,
             protected_only: false,
+            sources: Vec::new(),
         }
     }
 }
@@ -38,6 +57,19 @@ impl Filters {
             + usize::from(self.invalid_only)
             + usize::from(self.unsigned_only)
             + usize::from(self.protected_only)
+            + usize::from(!self.sources.is_empty())
+    }
+
+    pub fn toggle_source(&mut self, source: AppSource) {
+        if let Some(position) = self.sources.iter().position(|selected| *selected == source) {
+            self.sources.remove(position);
+        } else {
+            self.sources.push(source);
+        }
+    }
+
+    pub fn clear_sources(&mut self) {
+        self.sources.clear();
     }
 
     pub fn matches(&self, app: &AppEntry) -> bool {
@@ -52,6 +84,9 @@ impl Filters {
             return false;
         }
         if !self.show_orphaned && app.is_orphaned {
+            return false;
+        }
+        if !self.sources.is_empty() && !self.sources.contains(&app.source) {
             return false;
         }
         if self.invalid_only && !(invalid_uninstaller(app) || is_dead) {
@@ -82,7 +117,7 @@ pub fn invalid_uninstaller(app: &AppEntry) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{invalid_uninstaller, Filters};
+    use super::{invalid_uninstaller, Filters, SOURCE_FILTERS};
     use rbu_core::{AppEntry, AppSource, CertificateStatus};
 
     fn app(name: &str) -> AppEntry {
@@ -154,5 +189,42 @@ mod tests {
             ..Default::default()
         };
         assert!(!filters.matches(&store));
+    }
+
+    #[test]
+    fn source_filter_empty_shows_every_provider() {
+        let filters = Filters::default();
+        assert!(filters.sources.is_empty());
+        assert_eq!(SOURCE_FILTERS.len(), 12);
+        for (source, label) in SOURCE_FILTERS {
+            let app = AppEntry::new("app", "App", source);
+            assert!(filters.matches(&app), "default filter hid {label}");
+        }
+        assert_eq!(filters.active_count(), 0);
+    }
+
+    #[test]
+    fn source_filter_narrows_and_clears() {
+        let mut filters = Filters::default();
+        filters.toggle_source(AppSource::Msi);
+        filters.toggle_source(AppSource::Steam);
+        assert_eq!(filters.active_count(), 1);
+        assert!(filters.matches(&AppEntry::new("msi", "MSI", AppSource::Msi)));
+        assert!(filters.matches(&AppEntry::new("steam", "Steam", AppSource::Steam)));
+        assert!(!filters.matches(&AppEntry::new("reg", "Registry", AppSource::Registry)));
+
+        filters.toggle_source(AppSource::Msi);
+        assert!(!filters.matches(&AppEntry::new("msi", "MSI", AppSource::Msi)));
+        assert!(filters.matches(&AppEntry::new("steam", "Steam", AppSource::Steam)));
+
+        filters.toggle_source(AppSource::Steam);
+        assert!(filters.sources.is_empty());
+        assert_eq!(filters.active_count(), 0);
+        assert!(filters.matches(&AppEntry::new("reg", "Registry", AppSource::Registry)));
+
+        filters.toggle_source(AppSource::Orphaned);
+        filters.clear_sources();
+        assert!(filters.sources.is_empty());
+        assert!(filters.matches(&AppEntry::new("reg", "Registry", AppSource::Registry)));
     }
 }

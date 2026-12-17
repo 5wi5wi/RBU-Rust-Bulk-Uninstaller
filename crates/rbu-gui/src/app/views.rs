@@ -109,17 +109,23 @@ impl RbuApp {
     pub(super) fn app_table(&mut self, ui: &mut egui::Ui) {
         let tokens = *theme::tokens(ui);
         let selected = self.model.selected_count();
-        let toolbar = ui::toolbar::show(
-            ui,
-            &mut self.model,
-            self.search_id,
-            &mut self.focus_search,
-            ui::toolbar::CommandBar {
-                scanning: self.scanning,
-                selected,
-                actions: self.tab == Tab::Applications,
-            },
-        );
+        // Own id scope: the toolbar keeps the same widget ids whatever the footprint
+        // panel above it is doing (its visibility depends on the filters).
+        let toolbar = ui
+            .push_id("applications-toolbar", |ui| {
+                ui::toolbar::show(
+                    ui,
+                    &mut self.model,
+                    self.search_id,
+                    &mut self.focus_search,
+                    ui::toolbar::CommandBar {
+                        scanning: self.scanning,
+                        selected,
+                        actions: self.tab == Tab::Applications,
+                    },
+                )
+            })
+            .inner;
         if toolbar.filters_changed {
             self.settings_dirty = true;
         }
@@ -321,14 +327,17 @@ impl RbuApp {
             .show_separator_line(false)
             .resizable(false)
             .show(root, |ui| {
-                output = ui::treemap::show(
-                    ui,
-                    &self.model,
-                    &mut self.treemap,
-                    self.show_treemap,
-                    self.treemap_scale,
-                    self.treemap_hide_games,
-                );
+                // Own id scope so the panel content never shares ids with the toolbar.
+                ui.push_id("disk-footprint-content", |ui| {
+                    output = ui::treemap::show(
+                        ui,
+                        &self.model,
+                        &mut self.treemap,
+                        self.show_treemap,
+                        self.treemap_scale,
+                        self.treemap_hide_games,
+                    );
+                });
             });
         if output.toggled {
             self.show_treemap = !self.show_treemap;

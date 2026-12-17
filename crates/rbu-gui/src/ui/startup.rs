@@ -475,7 +475,7 @@ struct TableView<'a> {
 mod tests {
     use super::{
         handle_keys, show, show_delete_confirm, StartupAction, StartupContext, StartupUiState,
-        MIN_TABLE_WIDTH,
+        COMMAND_MIN, MIN_TABLE_WIDTH,
     };
     use crate::state::settings::ThemeSetting;
     use crate::state::startup::{StartupFilters, StartupSort, StartupSortColumn};
@@ -703,6 +703,57 @@ mod tests {
             self.sent
                 .as_ref()
                 .map_or_else(Vec::new, |sent| sent.try_iter().collect())
+        }
+
+        /// Drags the separator immediately before `next_header` by `delta` px.
+        fn drag_header_boundary(&mut self, next_header: &str, delta: f32, width: f32, height: f32) {
+            let painted = self.paint(width, height);
+            let header = crate::test_support::texts(&painted.shapes)
+                .into_iter()
+                .find(|(text, _)| text == next_header)
+                .map(|(_, rect)| rect)
+                .unwrap_or_else(|| panic!("the table paints the {next_header:?} header"));
+            // Locate the resize handle by its hover cursor: the painted text
+            // origin includes cell padding, and sort-header padding differs
+            // between the plain and button headers.
+            let y = header.center().y;
+            let separator = (1..=24)
+                .map(|offset| header.left() - offset as f32)
+                .find(|&x| {
+                    let output = self.run(
+                        vec![egui::Event::PointerMoved(egui::pos2(x, y))],
+                        width,
+                        height,
+                    );
+                    output.platform_output.cursor_icon == egui::CursorIcon::ResizeColumn
+                })
+                .unwrap_or_else(|| panic!("no resize handle before {next_header:?}"));
+            let start = egui::pos2(separator, y);
+            let end = egui::pos2(start.x + delta, start.y);
+            let _ = self.run(vec![egui::Event::PointerMoved(start)], width, height);
+            let _ = self.run(
+                vec![egui::Event::PointerButton {
+                    pos: start,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                }],
+                width,
+                height,
+            );
+            let _ = self.run(vec![egui::Event::PointerMoved(end)], width, height);
+            let _ = self.run(vec![egui::Event::PointerMoved(end)], width, height);
+            let _ = self.run(
+                vec![egui::Event::PointerButton {
+                    pos: end,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                }],
+                width,
+                height,
+            );
+            let _ = self.paint(width, height);
         }
 
         /// Drops the receiving end, as a dead engine worker would.
@@ -1127,8 +1178,15 @@ mod tests {
         assert!(narrow.escaped.is_empty(), "{:?}", narrow.escaped);
         assert!(narrow.clipped.is_empty(), "{:?}", narrow.clipped);
 
-        // Wide enough for one row, the chips sit beside the field.
-        let wide = painted(1360.0, 600.0, ThemeSetting::Light, state());
+        // At the shared worst-case threshold, the chips sit beside the field.
+        // The harness applies a 24px horizontal frame margin, so add it back to
+        // give the toolbar exactly the shared single-row threshold.
+        let wide = painted(
+            crate::ui::toolbar::SINGLE_ROW_WIDTH + 24.0,
+            600.0,
+            ThemeSetting::Light,
+            state(),
+        );
         let search = text_tops(&wide.shapes, "Search startup entries…");
         let chips = text_tops(&wide.shapes, "Enabled");
         assert!(
@@ -1232,6 +1290,87 @@ mod tests {
         );
         assert!(narrow.escaped.is_empty(), "{:?}", narrow.escaped);
         assert!(wide.escaped.is_empty(), "{:?}", wide.escaped);
+    }
+
+    #[test]
+    fn user_resized_column_survives_a_window_width_change() {
+        let mut harness = Harness::new(state(), ThemeSetting::Light, false);
+        let initial = harness.paint(1400.0, 600.0);
+        let default_width =
+            header_left(&initial.shapes, "Source") - header_left(&initial.shapes, "App");
+
+        harness.drag_header_boundary("Source", 70.0, 1400.0, 600.0);
+        let dragged = harness.paint(1400.0, 600.0);
+        let dragged_width =
+            header_left(&dragged.shapes, "Source") - header_left(&dragged.shapes, "App");
+        assert!(
+            dragged_width > default_width + 40.0,
+            "the App column should follow the drag: {default_width:.1} -> {dragged_width:.1}"
+        );
+
+        // Shrinking the same table must keep the user's width instead of
+        // resetting it to the DESIGN.md defaults.
+        let narrow = harness.paint(960.0, 600.0);
+        let preserved_width =
+            header_left(&narrow.shapes, "Source") - header_left(&narrow.shapes, "App");
+        assert!(
+            preserved_width > default_width + 40.0,
+            "resizing reset the dragged App column: {default_width:.1} -> {preserved_width:.1}"
+        );
+        assert!(narrow.escaped.is_empty(), "{:?}", narrow.escaped);
+        assert!(narrow.clipped.is_empty(), "{:?}", narrow.clipped);
+        assert!(narrow.labels.iter().any(|label| label == "Command"));
+    }
+
+    #[test]
+    fn oversized_drag_clamps_at_the_narrow_table_edge() {
+        let mut harness = Harness::new(state(), ThemeSetting::Light, false);
+        let _ = harness.paint(1400.0, 600.0);
+        harness.drag_header_boundary("Source", 900.0, 1400.0, 600.0);
+        let narrow = harness.paint(960.0, 600.0);
+        assert!(narrow.escaped.is_empty(), "{:?}", narrow.escaped);
+        assert!(narrow.clipped.is_empty(), "{:?}", narrow.clipped);
+        assert!(
+            narrow.labels.iter().any(|label| label == "Command"),
+            "Command must stay visible after an oversized column drag: {:?}",
+            narrow.labels
+        );
+    }
+
+    #[test]
+    fn dragging_name_wide_cannot_starve_command() {
+        let mut harness = Harness::new(state(), ThemeSetting::Light, false);
+        let _ = harness.paint(1400.0, 600.0);
+        harness.drag_header_boundary("Command", 900.0, 1400.0, 600.0);
+        let painted = harness.paint(1400.0, 600.0);
+        assert!(painted.escaped.is_empty(), "{:?}", painted.escaped);
+        assert!(painted.clipped.is_empty(), "{:?}", painted.clipped);
+        assert!(
+            painted.labels.iter().any(|label| label == "Command"),
+            "Command must survive a wide Name drag: {:?}",
+            painted.labels
+        );
+        let command_width =
+            header_left(&painted.shapes, "App") - header_left(&painted.shapes, "Command");
+        assert!(
+            command_width >= COMMAND_MIN,
+            "Command fell below its 200px minimum: {command_width:.1}"
+        );
+    }
+
+    #[test]
+    fn keyboard_scroll_survives_resize_and_is_consumed_once() {
+        let mut harness = Harness::new(state(), ThemeSetting::Light, false);
+        let _ = harness.paint(960.0, 600.0);
+        let _ = harness.paint(1400.0, 600.0);
+        let id = harness.state.step_focus(1).expect("row");
+        assert_eq!(harness.state.scroll_to.as_deref(), Some(id.as_str()));
+
+        // Inspector-width repaint after the resize consumes the one-shot
+        // scroll request exactly once.
+        let _ = harness.paint(528.0, 600.0);
+        assert_eq!(harness.state.scroll_to, None);
+        assert_eq!(harness.state.focused.as_deref(), Some(id.as_str()));
     }
 
     fn press(
@@ -1353,6 +1492,54 @@ mod tests {
             show_delete_confirm(&ctx, &mut state, &commands);
         });
         assert!(state.delete_targets.is_empty());
+    }
+
+    #[test]
+    fn confirmation_enter_never_deletes_and_escape_waits_while_busy() {
+        let ctx = egui::Context::default();
+        theme::install_fonts(&ctx);
+        let mut state = state();
+        let ids = select_first(&mut state, 2);
+        state.delete_targets = ids.clone();
+        let (commands, sent) = mpsc::channel();
+        for _ in 0..3 {
+            let _ = paint_confirm(&ctx, &mut state, &commands, Vec::new());
+        }
+        let enter = vec![egui::Event::Key {
+            key: egui::Key::Enter,
+            physical_key: Some(egui::Key::Enter),
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        }];
+        let _ = paint_confirm(&ctx, &mut state, &commands, enter);
+        assert!(
+            sent.try_iter().collect::<Vec<_>>().is_empty(),
+            "Enter must never send DeleteStartupBatch"
+        );
+        assert_eq!(state.delete_targets, ids);
+
+        state.busy = true;
+        let escape = vec![egui::Event::Key {
+            key: egui::Key::Escape,
+            physical_key: Some(egui::Key::Escape),
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        }];
+        let _ = paint_confirm(&ctx, &mut state, &commands, escape.clone());
+        assert_eq!(
+            state.delete_targets, ids,
+            "Esc must not clear the targets while the batch is busy"
+        );
+
+        state.busy = false;
+        let _ = paint_confirm(&ctx, &mut state, &commands, escape);
+        assert!(
+            state.delete_targets.is_empty(),
+            "Esc dismisses the confirmation when idle"
+        );
+        assert!(sent.try_iter().collect::<Vec<_>>().is_empty());
     }
 
     fn paint_confirm(

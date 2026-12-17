@@ -77,6 +77,8 @@ pub struct ExportState {
     pub error: Option<String>,
     /// Path last written successfully; the dialog stays open to report it.
     pub done: Option<String>,
+    /// A write was handed to the worker and has not reported yet.
+    pub pending: bool,
     /// Cached OneDrive-aware Desktop directory, resolved off the UI thread.
     /// `None` until resolution lands (or forever, if it fell back).
     pub default_dir: Option<PathBuf>,
@@ -102,6 +104,7 @@ impl ExportState {
         self.open = true;
         self.error = None;
         self.done = None;
+        self.pending = false;
         self.user_chosen = false;
         self.browse_rx = None;
         self.app_ids = app_ids;
@@ -114,6 +117,7 @@ impl ExportState {
         self.open = false;
         self.error = None;
         self.done = None;
+        self.pending = false;
         self.browse_rx = None;
     }
 
@@ -241,6 +245,7 @@ impl ExportState {
     /// A success keeps the dialog open so the full path stays readable; a
     /// failure replaces any earlier success so the notice is never stale.
     pub fn on_finished(&mut self, result: Result<String, String>) {
+        self.pending = false;
         match result {
             Ok(message) => {
                 self.error = None;

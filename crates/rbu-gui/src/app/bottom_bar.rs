@@ -56,21 +56,19 @@ impl RbuApp {
                             .size(11.0)
                             .color(tokens.text_muted),
                     );
-                    let selected = if matches!(self.tab, Tab::Applications | Tab::Hidden) {
-                        self.model.selected_count()
-                    } else {
-                        0
+                    let (selected, selected_bytes) = match self.tab {
+                        Tab::Applications | Tab::Hidden => (
+                            self.model.selected_count(),
+                            Some(self.model.selected_size_bytes()),
+                        ),
+                        Tab::Startup => (self.startup.selection.count(), None),
                     };
                     if selected > 0 {
                         ui.label(egui::RichText::new("·").size(11.0).color(tokens.text_faint));
                         ui.label(
-                            egui::RichText::new(format!(
-                                "{} selected · {}",
-                                selected,
-                                format_size(Some(self.model.selected_size_bytes()))
-                            ))
-                            .size(11.0)
-                            .color(tokens.text_muted),
+                            egui::RichText::new(selection_summary(selected, selected_bytes))
+                                .size(11.0)
+                                .color(tokens.text_muted),
                         );
                     }
                     if self.scanning {
@@ -118,5 +116,25 @@ pub(super) fn startup_summary(
         format!("{shown} shown / {total} startup items · {enabled} enabled")
     } else {
         format!("{enabled} enabled · {total} startup items")
+    }
+}
+
+/// Applications and Hidden include the selected byte total; Startup entries
+/// have no size, so their summary stays count-only.
+fn selection_summary(count: usize, bytes: Option<u64>) -> String {
+    match bytes {
+        Some(bytes) => format!("{count} selected · {}", format_size(Some(bytes))),
+        None => format!("{count} selected"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::selection_summary;
+
+    #[test]
+    fn selection_summary_omits_size_only_for_startup() {
+        assert_eq!(selection_summary(3, Some(2_048)), "3 selected · 2.0 KB");
+        assert_eq!(selection_summary(3, None), "3 selected");
     }
 }

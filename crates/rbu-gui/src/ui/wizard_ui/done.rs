@@ -76,11 +76,21 @@ pub(super) fn show(
         });
         if let Some(directory) = &report.backup_directory {
             ui.add_space(6.0);
-            ui.label(
-                RichText::new(format!("Registry backup: {}", directory.display()))
-                    .size(11.0)
-                    .color(tokens.text_muted),
-            );
+            ui.horizontal_wrapped(|ui| {
+                ui.label(
+                    RichText::new(format!("Registry backup: {}", directory.display()))
+                        .size(11.0)
+                        .color(tokens.text_muted),
+                );
+                if secondary_button(ui, "Open backup folder")
+                    .on_hover_text("Open the backup folder in Explorer")
+                    .clicked()
+                {
+                    let _ = commands.send(GuiCommand::OpenFolder {
+                        path: directory.clone(),
+                    });
+                }
+            });
         }
         if report.aborted {
             ui.add_space(6.0);

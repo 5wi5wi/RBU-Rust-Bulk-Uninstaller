@@ -394,11 +394,13 @@ pub fn show(
         let tokens = theme::tokens_for(ctx.style_of(ctx.theme()).visuals.dark_mode);
         let show_spinner = tools.program_files.deleting || tools.program_files.scanning;
         let state = &mut tools.program_files;
-        let should_close = modal::show(
+        let keys = modal::show_with_keys(
             ctx,
             Id::new("rbu-program-files-modal"),
             "Clean up \"Program Files\" folders",
             640.0,
+            false,
+            true,
             |ui| {
                 if show_spinner {
                     ui.spinner();
@@ -512,7 +514,7 @@ pub fn show(
             },
         );
 
-        if should_close && !tools.program_files.deleting {
+        if keys.close_requested && !tools.program_files.deleting {
             tools.program_files.open = false;
         }
     }
@@ -520,11 +522,14 @@ pub fn show(
     if tools.restore.open {
         let tokens = theme::tokens_for(ctx.style_of(ctx.theme()).visuals.dark_mode);
         let state = &mut tools.restore;
-        let should_close = modal::show(
+        let can_enter = elevated && !state.busy && !state.description.trim().is_empty();
+        let keys = modal::show_with_keys(
             ctx,
             Id::new("rbu-restore-point-modal"),
             "Create a new restore point",
             460.0,
+            can_enter,
+            false,
             |_| {},
             |ui| {
                 ui.label(
@@ -596,7 +601,10 @@ pub fn show(
             },
         );
 
-        if should_close && !tools.restore.busy {
+        if keys.confirm && !tools.restore.busy {
+            create_restore_point(&mut tools.restore, commands);
+        }
+        if keys.close_requested && !tools.restore.busy {
             tools.restore.open = false;
         }
     }
@@ -1069,5 +1077,115 @@ mod tests {
                 "{theme:?}: modal text must not clip"
             );
         }
+    }
+
+    fn key_context() -> egui::Context {
+        use crate::state::settings::ThemeSetting;
+
+        let ctx = egui::Context::default();
+        crate::theme::install_fonts(&ctx);
+        let mut applied_theme = None;
+        let mut applied_dark = None;
+        crate::theme::apply(
+            &ctx,
+            ThemeSetting::Light,
+            &mut applied_theme,
+            &mut applied_dark,
+        );
+        ctx
+    }
+
+    fn key_frame(
+        ctx: &egui::Context,
+        tools: &mut ToolsState,
+        commands: &std::sync::mpsc::Sender<GuiCommand>,
+        events: Vec<egui::Event>,
+    ) -> egui::FullOutput {
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(900.0, 700.0),
+            )),
+            events,
+            ..Default::default()
+        };
+        ctx.run_ui(input, |ui| {
+            let _ = show(ui.ctx(), tools, commands, true, true);
+        })
+    }
+
+    fn enter_event() -> Vec<egui::Event> {
+        vec![egui::Event::Key {
+            key: egui::Key::Enter,
+            physical_key: Some(egui::Key::Enter),
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        }]
+    }
+
+    #[test]
+    fn enter_never_confirms_the_program_files_delete() {
+        let ctx = key_context();
+        let mut tools = ToolsState::default();
+        tools.program_files.open = true;
+        tools
+            .program_files
+            .selected
+            .insert(std::path::PathBuf::from(r"C:\Program Files\Orphan"));
+        tools.program_files.delete_armed = true;
+        let (commands, sent) = std::sync::mpsc::channel();
+        for _ in 0..3 {
+            let _ = key_frame(&ctx, &mut tools, &commands, Vec::new());
+        }
+        let _ = key_frame(&ctx, &mut tools, &commands, enter_event());
+        assert!(
+            sent.try_iter().collect::<Vec<_>>().is_empty(),
+            "Enter must not send DeleteProgramFilesFolders even while armed"
+        );
+        assert!(
+            tools.program_files.delete_armed,
+            "the explicit two-step confirmation must remain armed"
+        );
+    }
+
+    #[test]
+    fn enter_creates_a_restore_point_only_when_allowed() {
+        let ctx = key_context();
+        let mut tools = ToolsState::default();
+        tools.restore.open = true;
+        tools.restore.description = "Before cleanup".to_owned();
+        tools.restore.focus_pending = false;
+        let (commands, sent) = std::sync::mpsc::channel();
+        for _ in 0..3 {
+            let _ = key_frame(&ctx, &mut tools, &commands, Vec::new());
+        }
+        let _ = key_frame(&ctx, &mut tools, &commands, enter_event());
+        let sent = sent.try_iter().collect::<Vec<_>>();
+        assert!(
+            sent.iter().any(|command| matches!(
+                command,
+                GuiCommand::CreateRestorePoint { description }
+                    if description == "Before cleanup"
+            )),
+            "Enter should create the restore point when the field is not focused"
+        );
+        assert!(tools.restore.busy);
+
+        let ctx = key_context();
+        let mut tools = ToolsState::default();
+        tools.restore.open = true;
+        tools.restore.description = "Before cleanup".to_owned();
+        tools.restore.focus_pending = false;
+        tools.restore.busy = true;
+        let (commands, sent) = std::sync::mpsc::channel();
+        for _ in 0..3 {
+            let _ = key_frame(&ctx, &mut tools, &commands, Vec::new());
+        }
+        let _ = key_frame(&ctx, &mut tools, &commands, enter_event());
+        assert!(
+            sent.try_iter().collect::<Vec<_>>().is_empty(),
+            "Enter must not create a second restore point while busy"
+        );
     }
 }

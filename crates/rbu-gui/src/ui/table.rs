@@ -132,10 +132,39 @@ pub fn show(
         let available = ui.available_width();
         let columns = visible_columns(available);
         let widths = column_widths(available);
-        let width_id = egui::Id::new("apps-table-width");
-        let last: Option<f32> = ui.data(|data| data.get_temp(width_id));
-        let resized = last.is_some_and(|last| (last - available).abs() > 1.0);
-        ui.data_mut(|data| data.insert_temp(width_id, available));
+        let ctx = ui.ctx().clone();
+        let width_state_id = egui::Id::new(("apps-table-column-widths", columns.mask()));
+        let last_widths: Vec<f32> = ui
+            .data(|data| data.get_temp::<Vec<f32>>(width_state_id))
+            .unwrap_or_default();
+        let mut mins = vec![CHECKBOX_WIDTH, ICON_WIDTH, NAME_MIN];
+        if columns.publisher {
+            mins.push(PUBLISHER_MIN);
+        }
+        if columns.version {
+            mins.push(VERSION_MIN);
+        }
+        mins.push(SIZE_MIN);
+        if columns.install_date {
+            mins.push(INSTALL_DATE_MIN);
+        }
+        if columns.source {
+            mins.push(SOURCE_MIN);
+        }
+        if columns.certificate {
+            mins.push(CERTIFICATE_MIN);
+        }
+        if columns.quiet {
+            mins.push(QUIET_MIN);
+        }
+        let caps = column_caps(
+            available - ui.spacing().scroll.allocated_width(),
+            &last_widths,
+            &mins,
+            2,
+        );
+        let mut painted_widths = Vec::with_capacity(mins.len());
+        let mut column_index = 3;
 
         // Header band: inside the card stroke, so only the top corners round.
         let band =
@@ -166,54 +195,76 @@ pub fn show(
             .cell_layout(Layout::left_to_right(Align::Center))
             .column(Column::exact(CHECKBOX_WIDTH))
             .column(Column::exact(ICON_WIDTH))
-            .column(Column::remainder().at_least(NAME_MIN).clip(true));
+            // Name takes the leftover width, so it stays responsive instead of
+            // freezing its previous frame width when the window or Inspector
+            // changes. The user-resizable columns keep their own widths.
+            .column(
+                Column::remainder()
+                    .at_least(NAME_MIN)
+                    .clip(true)
+                    .resizable(false),
+            );
         if columns.publisher {
             builder = builder.column(
                 Column::initial(widths.publisher)
                     .at_least(PUBLISHER_MIN)
+                    .at_most(caps[column_index])
                     .clip(true),
             );
+            column_index += 1;
         }
         if columns.version {
             builder = builder.column(
                 Column::initial(widths.version)
                     .at_least(VERSION_MIN)
+                    .at_most(caps[column_index])
                     .clip(true),
             );
+            column_index += 1;
         }
-        builder = builder.column(Column::initial(SIZE_INITIAL).at_least(SIZE_MIN).clip(true));
+        builder = builder.column(
+            Column::initial(SIZE_INITIAL)
+                .at_least(SIZE_MIN)
+                .at_most(caps[column_index])
+                .clip(true),
+        );
+        column_index += 1;
         if columns.install_date {
             builder = builder.column(
                 Column::initial(INSTALL_DATE_INITIAL)
                     .at_least(INSTALL_DATE_MIN)
+                    .at_most(caps[column_index])
                     .clip(true),
             );
+            column_index += 1;
         }
         if columns.source {
             builder = builder.column(
                 Column::initial(widths.source)
                     .at_least(SOURCE_MIN)
+                    .at_most(caps[column_index])
                     .clip(true),
             );
+            column_index += 1;
         }
         if columns.certificate {
             builder = builder.column(
                 Column::initial(CERTIFICATE_INITIAL)
                     .at_least(CERTIFICATE_MIN)
+                    .at_most(caps[column_index])
                     .clip(true),
             );
+            column_index += 1;
         }
         if columns.quiet {
             builder = builder.column(
                 Column::initial(QUIET_INITIAL)
                     .at_least(QUIET_MIN)
+                    .at_most(caps[column_index])
                     .clip(true),
             );
         }
         let table = builder;
-        if resized {
-            table.reset();
-        }
         let scroll_row = scroll_to.and_then(|scroll| {
             model
                 .filtered_indices
@@ -238,7 +289,11 @@ pub fn show(
                     all_selected,
                     some_selected,
                     actions,
+                    &mut painted_widths,
                 ));
+                ctx.data_mut(|data| {
+                    data.insert_temp(width_state_id, std::mem::take(&mut painted_widths));
+                });
             })
             .body(|body| {
                 body.rows(ROW_HEIGHT, model.filtered_indices.len(), |mut row| {
@@ -276,6 +331,54 @@ pub fn show(
         }
     });
 }
+
+/// Per-column upper bounds that keep the adjustable columns inside the table
+/// while leaving Name its minimum. The most recent painted widths stand in for
+/// the widths the table owns internally.
+fn column_caps(available: f32, last: &[f32], mins: &[f32], remainder: usize) -> Vec<f32> {
+    let count = mins.len();
+    let mut caps = vec![f32::INFINITY; count];
+    if last.len() != count || count == 0 || remainder >= count {
+        return caps;
+    }
+    let gaps = COLUMN_GAP * count.saturating_sub(1) as f32;
+    let target_fixed = available - gaps - mins[remainder];
+    let fixed_sum: f32 = last
+        .iter()
+        .enumerate()
+        .filter(|(index, _)| *index != remainder)
+        .map(|(_, width)| *width)
+        .sum();
+    if fixed_sum <= target_fixed {
+        for (index, cap) in caps.iter_mut().enumerate() {
+            if index != remainder {
+                *cap = (target_fixed - (fixed_sum - last[index])).max(mins[index]);
+            }
+        }
+        return caps;
+    }
+
+    // The table shrank. Give back the overflow from the adjustable columns in
+    // proportion to the slack each one had, instead of resetting the layout.
+    let excess = fixed_sum - target_fixed;
+    let total_slack: f32 = (0..count)
+        .filter(|index| *index != remainder)
+        .map(|index| (last[index] - mins[index]).max(0.0))
+        .sum();
+    let ratio = if total_slack > 0.0 {
+        (excess / total_slack).min(1.0)
+    } else {
+        1.0
+    };
+    for (index, cap) in caps.iter_mut().enumerate() {
+        if index != remainder {
+            let slack = (last[index] - mins[index]).max(0.0);
+            *cap = (last[index] - slack * ratio).max(mins[index]);
+        }
+    }
+    caps
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -548,6 +651,246 @@ mod tests {
         assert_eq!(column_widths(4000.0).publisher, PUBLISHER_MAX);
         assert_eq!(column_widths(4000.0).version, VERSION_MAX);
         assert_eq!(column_widths(4000.0).source, SOURCE_MAX);
+    }
+
+    #[test]
+    fn dragged_application_column_survives_resize_without_reset() {
+        use crate::state::settings::ThemeSetting;
+        use crate::worker::icons::{IconCache, IconRequest};
+        use rbu_core::{AppEntry, AppSource};
+        use std::sync::mpsc;
+
+        fn run(
+            ctx: &egui::Context,
+            model: &AppListModel,
+            icons: &mut IconCache,
+            requests: &mpsc::Sender<IconRequest>,
+            actions: &mut Vec<RowAction>,
+            width: f32,
+            events: Vec<egui::Event>,
+        ) -> egui::FullOutput {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(width, 600.0),
+                )),
+                events,
+                ..Default::default()
+            };
+            ctx.run_ui(input, |ui| {
+                egui::Frame::new()
+                    .inner_margin(egui::Margin::symmetric(12, 10))
+                    .show(ui, |ui| {
+                        show(ui, model, icons, requests, None, false, actions);
+                    });
+            })
+        }
+
+        let ctx = egui::Context::default();
+        theme::install_fonts(&ctx);
+        let mut applied_theme = None;
+        let mut applied_dark = None;
+        theme::apply(
+            &ctx,
+            ThemeSetting::Light,
+            &mut applied_theme,
+            &mut applied_dark,
+        );
+        let mut model = AppListModel::default();
+        model.set_apps(vec![
+            AppEntry::new("a", "Alpha", AppSource::Registry),
+            AppEntry::new("b", "Beta", AppSource::Msi),
+        ]);
+        let mut icons = IconCache::default();
+        let (requests, _service) = mpsc::channel::<IconRequest>();
+        let mut actions = Vec::new();
+        let _ = run(
+            &ctx,
+            &model,
+            &mut icons,
+            &requests,
+            &mut actions,
+            1400.0,
+            vec![],
+        );
+        let output = run(
+            &ctx,
+            &model,
+            &mut icons,
+            &requests,
+            &mut actions,
+            1400.0,
+            vec![],
+        );
+
+        let header_left = |output: &egui::FullOutput, label: &str| {
+            crate::test_support::texts(&output.shapes)
+                .into_iter()
+                .find(|(text, _)| text == label)
+                .map(|(_, rect)| rect.left())
+                .unwrap_or_else(|| panic!("the table paints the {label:?} header"))
+        };
+        let default_width = header_left(&output, "Version") - header_left(&output, "Publisher");
+        let version = crate::test_support::texts(&output.shapes)
+            .into_iter()
+            .find(|(text, _)| text == "Version")
+            .map(|(_, rect)| rect)
+            .expect("Version header");
+        let y = version.center().y;
+        let separator = (1..=24)
+            .map(|offset| version.left() - offset as f32)
+            .find(|&x| {
+                let output = run(
+                    &ctx,
+                    &model,
+                    &mut icons,
+                    &requests,
+                    &mut actions,
+                    1400.0,
+                    vec![egui::Event::PointerMoved(egui::pos2(x, y))],
+                );
+                output.platform_output.cursor_icon == egui::CursorIcon::ResizeColumn
+            })
+            .expect("Publisher resize handle");
+        let start = egui::pos2(separator, y);
+        let end = egui::pos2(start.x + 70.0, y);
+        let _ = run(
+            &ctx,
+            &model,
+            &mut icons,
+            &requests,
+            &mut actions,
+            1400.0,
+            vec![egui::Event::PointerButton {
+                pos: start,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+        let _ = run(
+            &ctx,
+            &model,
+            &mut icons,
+            &requests,
+            &mut actions,
+            1400.0,
+            vec![egui::Event::PointerMoved(end)],
+        );
+        let _ = run(
+            &ctx,
+            &model,
+            &mut icons,
+            &requests,
+            &mut actions,
+            1400.0,
+            vec![egui::Event::PointerMoved(end)],
+        );
+        let _ = run(
+            &ctx,
+            &model,
+            &mut icons,
+            &requests,
+            &mut actions,
+            1400.0,
+            vec![egui::Event::PointerButton {
+                pos: end,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+        let _ = run(
+            &ctx,
+            &model,
+            &mut icons,
+            &requests,
+            &mut actions,
+            1400.0,
+            vec![],
+        );
+        let dragged = run(
+            &ctx,
+            &model,
+            &mut icons,
+            &requests,
+            &mut actions,
+            1400.0,
+            vec![],
+        );
+        let dragged_width = header_left(&dragged, "Version") - header_left(&dragged, "Publisher");
+        assert!(
+            dragged_width > default_width + 40.0,
+            "Publisher should follow the drag: {default_width:.1} -> {dragged_width:.1}"
+        );
+
+        let _ = run(
+            &ctx,
+            &model,
+            &mut icons,
+            &requests,
+            &mut actions,
+            1200.0,
+            vec![],
+        );
+        let narrower = run(
+            &ctx,
+            &model,
+            &mut icons,
+            &requests,
+            &mut actions,
+            1200.0,
+            vec![],
+        );
+        let preserved = header_left(&narrower, "Version") - header_left(&narrower, "Publisher");
+        let fresh_1200 = column_widths(1200.0).publisher + COLUMN_GAP;
+        assert!(
+            preserved > fresh_1200 + 40.0,
+            "window resize reset the dragged Publisher column: fresh@1200={fresh_1200:.1}, dragged={dragged_width:.1}, preserved={preserved:.1}"
+        );
+
+        let _ = run(
+            &ctx,
+            &model,
+            &mut icons,
+            &requests,
+            &mut actions,
+            960.0,
+            vec![],
+        );
+        let narrow = run(
+            &ctx,
+            &model,
+            &mut icons,
+            &requests,
+            &mut actions,
+            960.0,
+            vec![],
+        );
+        let panel_right = 960.0 - 12.0;
+        let mut escaped = Vec::new();
+        let mut clipped = Vec::new();
+        for shape in &narrow.shapes {
+            let egui::Shape::Text(text) = &shape.shape else {
+                continue;
+            };
+            let rect = egui::Rect::from_min_size(text.pos, text.galley.size());
+            let label = text.galley.text().to_owned();
+            if rect.right() > panel_right + 0.5 && shape.clip_rect.right() > panel_right + 0.5 {
+                escaped.push(label.clone());
+            }
+            if rect.right() > shape.clip_rect.right() + 0.5 {
+                clipped.push(label);
+            }
+        }
+        assert!(escaped.is_empty(), "{escaped:?}");
+        assert!(clipped.is_empty(), "{clipped:?}");
+        assert!(
+            crate::test_support::texts(&narrow.shapes)
+                .iter()
+                .any(|(label, _)| label == "Name"),
+            "Name must survive the narrowed table"
+        );
     }
 
     /// Painted-geometry guard for the table spacing polish: pills stay compact

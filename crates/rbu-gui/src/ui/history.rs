@@ -138,6 +138,16 @@ impl HistoryUiState {
         Some((directory.as_path(), files.as_slice()))
     }
 
+    /// Whether the worker's cache found a usable backup for this row.
+    pub fn has_backup(&self, index: usize) -> bool {
+        self.backups.contains_key(&index)
+    }
+
+    /// Esc and backdrop dismissal wait for an in-flight restore to report.
+    pub fn can_dismiss(&self) -> bool {
+        !self.restoring
+    }
+
     /// Newest entry that still has backups, so opening History lands on
     /// something actionable.
     pub fn newest_backup(&self) -> Option<usize> {
@@ -185,8 +195,13 @@ pub fn show(
         .inner_margin(16.0);
     let viewport_width = ctx.content_rect().width();
     let width = (viewport_width - 96.0).clamp(MODAL_MIN_WIDTH, MODAL_MAX_WIDTH);
+    let modal_id = Id::new("rbu-uninstall-history-modal");
+    // The footer carries two-step destructive actions (Clear history, Restore
+    // .reg). Consume plain Enter before the body so a focused danger button
+    // can never fire accidentally; text-field focus is exempt by the helper.
+    let _ = crate::ui::modal::primary_enter(ctx, modal_id, false, true);
 
-    let modal = egui::Modal::new(Id::new("rbu-uninstall-history-modal"))
+    let modal = egui::Modal::new(modal_id)
         .frame(frame)
         .backdrop_color(egui::Color32::from_black_alpha(128))
         .show(ctx, |ui| {
@@ -247,7 +262,7 @@ pub fn show(
             footer(ui, state, history, tokens, commands);
         });
 
-    if modal.should_close() {
+    if modal.should_close() && state.can_dismiss() {
         state.close();
     }
 }
@@ -370,15 +385,29 @@ fn table(
                         });
                         row.col(|ui| {
                             let details = details(entry);
-                            ui.add(
+                            let name = || {
                                 egui::Label::new(
                                     RichText::new(&entry.display_name)
                                         .size(12.5)
                                         .color(tokens.text),
                                 )
-                                .truncate(),
-                            )
-                            .on_hover_text(details);
+                                .truncate()
+                            };
+                            if state.has_backup(index) {
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    badge(
+                                        ui,
+                                        "Backup",
+                                        Tone::Success,
+                                        "A cached registry backup is available for this entry",
+                                    );
+                                    ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                                        ui.add(name()).on_hover_text(details);
+                                    });
+                                });
+                            } else {
+                                ui.add(name()).on_hover_text(details);
+                            }
                         });
                         row.col(|ui| {
                             ui.add(
@@ -1225,6 +1254,13 @@ mod tests {
         let painted = texts(&shapes);
         assert!(painted.iter().any(|(text, _)| text == "2 .reg files"));
         assert_eq!(
+            painted.iter().filter(|(text, _)| text == "Backup").count(),
+            1,
+            "only the cached row carries the backup badge"
+        );
+        assert!(state.has_backup(0));
+        assert!(!state.has_backup(1));
+        assert_eq!(
             state.selected_backup().map(|(_, files)| files.len()),
             Some(2)
         );
@@ -1235,6 +1271,39 @@ mod tests {
         assert_eq!(state.selected, None);
         assert!(!state.restore_armed);
         assert!(state.selected_backup().is_none());
+        assert!(!state.has_backup(0));
+    }
+
+    #[test]
+    fn backup_badge_stays_inside_the_narrow_modal() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut history, _backup) = with_backup(dir.path());
+        let mut state = HistoryUiState {
+            open: true,
+            ..HistoryUiState::default()
+        };
+        install_cache(&mut state, &history);
+        let (commands, _commands_rx) = std::sync::mpsc::channel();
+        let shapes = paint(560.0, 700.0, ThemeSetting::Light, |ui| {
+            super::show(ui.ctx(), &mut state, &mut history, &commands, false);
+        });
+        let painted = texts(&shapes);
+        assert!(painted.iter().any(|(text, _)| text == "Backup"));
+        assert!(
+            clipped_text(&shapes).is_empty(),
+            "the backup badge clips in a narrow modal: {:?}",
+            clipped_text(&shapes)
+        );
+    }
+
+    #[test]
+    fn esc_dismissal_waits_for_an_in_flight_restore() {
+        let mut state = HistoryUiState::default();
+        assert!(state.can_dismiss());
+        state.restoring = true;
+        assert!(!state.can_dismiss());
+        state.restoring = false;
+        assert!(state.can_dismiss());
     }
 
     /// Before any worker snapshot lands, painting selects nothing rather than

@@ -826,6 +826,32 @@ mod tests {
     }
 
     #[test]
+    fn source_filter_narrows_and_prunes_selection_and_focus() {
+        let mut model = AppListModel::default();
+        model.set_apps(vec![
+            AppEntry::new("reg", "Registry app", AppSource::Registry),
+            AppEntry::new("msi", "MSI app", AppSource::Msi),
+        ]);
+        model.toggle_selection("reg");
+        model.toggle_selection("msi");
+        model.focus("reg");
+
+        model.filters.sources.push(AppSource::Msi);
+        model.recompute();
+
+        assert_eq!(model.visible_count(), 1);
+        assert_eq!(model.row_app(0).unwrap().id, "msi");
+        assert!(model.selected.contains("msi"));
+        assert!(!model.selected.contains("reg"));
+        assert_eq!(model.focused, None);
+
+        model.filters.clear_sources();
+        model.recompute();
+        assert_eq!(model.visible_count(), 2);
+        assert!(model.selected.contains("msi"));
+    }
+
+    #[test]
     fn quiet_overrides_round_trip_and_ignore_blank_entries() {
         let mut model = model();
         model.set_quiet_override("Alpha", "  /S  ".into());

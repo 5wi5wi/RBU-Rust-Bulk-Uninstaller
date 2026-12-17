@@ -79,6 +79,53 @@ fn visible_columns(table_width: f32) -> Columns {
     columns
 }
 
+/// Per-column upper bounds that keep the adjustable columns inside the
+/// table while leaving the remainder column its minimum. The most recent
+/// painted widths stand in for the columns the table owns internally.
+fn column_caps(available: f32, last: &[f32], mins: &[f32], remainder: usize) -> Vec<f32> {
+    let count = mins.len();
+    let mut caps = vec![f32::INFINITY; count];
+    if last.len() != count || count == 0 || remainder >= count {
+        return caps;
+    }
+    let gaps = COLUMN_GAP * count.saturating_sub(1) as f32;
+    let target_fixed = available - gaps - mins[remainder];
+    let fixed_sum: f32 = last
+        .iter()
+        .enumerate()
+        .filter(|(index, _)| *index != remainder)
+        .map(|(_, width)| *width)
+        .sum();
+    if fixed_sum <= target_fixed {
+        for (index, cap) in caps.iter_mut().enumerate() {
+            if index != remainder {
+                *cap = (target_fixed - (fixed_sum - last[index])).max(mins[index]);
+            }
+        }
+        return caps;
+    }
+
+    // The table shrank. Give back the overflow from the adjustable columns in
+    // proportion to the slack each one had, instead of resetting the layout.
+    let excess = fixed_sum - target_fixed;
+    let total_slack: f32 = (0..count)
+        .filter(|index| *index != remainder)
+        .map(|index| (last[index] - mins[index]).max(0.0))
+        .sum();
+    let ratio = if total_slack > 0.0 {
+        (excess / total_slack).min(1.0)
+    } else {
+        1.0
+    };
+    for (index, cap) in caps.iter_mut().enumerate() {
+        if index != remainder {
+            let slack = (last[index] - mins[index]).max(0.0);
+            *cap = (last[index] - slack * ratio).max(mins[index]);
+        }
+    }
+    caps
+}
+
 pub(super) fn table(
     ui: &mut Ui,
     view: TableView<'_>,
@@ -130,10 +177,30 @@ pub(super) fn table(
         let table_rect = ui.max_rect();
         let available = ui.available_width();
         let columns = visible_columns(available);
-        let width_id = egui::Id::new("startup-table-width");
-        let last: Option<f32> = ui.data(|data| data.get_temp(width_id));
-        let resized = last.is_some_and(|last| (last - available).abs() > 1.0);
-        ui.data_mut(|data| data.insert_temp(width_id, available));
+        let ctx = ui.ctx().clone();
+        let width_state_id = egui::Id::new(("startup-table-column-widths", columns.mask()));
+        let last_widths: Vec<f32> = ui
+            .data(|data| data.get_temp::<Vec<f32>>(width_state_id))
+            .unwrap_or_default();
+        let mut mins = vec![SELECT_WIDTH, ICON_WIDTH, NAME_MIN, COMMAND_MIN];
+        for (visible, width) in [
+            (columns.app, APP_MIN),
+            (columns.source, SOURCE_MIN),
+            (columns.scope, SCOPE_MIN),
+            (columns.status, STATUS_MIN),
+        ] {
+            if visible {
+                mins.push(width);
+            }
+        }
+        let caps = column_caps(
+            available - ui.spacing().scroll.allocated_width(),
+            &last_widths,
+            &mins,
+            3,
+        );
+        let mut painted_widths = Vec::with_capacity(mins.len());
+        let mut column_index = 0;
         // Header band sits inside the card stroke; only its top corners round.
         ui.painter().rect_filled(
             Rect::from_min_size(table_rect.min, Vec2::new(table_rect.width(), HEADER_HEIGHT)),
@@ -159,22 +226,56 @@ pub(super) fn table(
             .column(Column::exact(ICON_WIDTH))
             // Name keeps its 150px minimum; Command takes the leftover
             // width and expands with the window.
-            .column(Column::initial(NAME_MIN).at_least(NAME_MIN).clip(true))
-            .column(Column::remainder().at_least(COMMAND_MIN).clip(true));
+            .column(
+                Column::initial(NAME_MIN)
+                    .at_least(NAME_MIN)
+                    .at_most(caps[2])
+                    .clip(true),
+            )
+            // Command takes the leftover width, so it stays responsive instead
+            // of freezing its previous frame width when the window or
+            // Inspector changes. The other columns remain user-resizable.
+            .column(
+                Column::remainder()
+                    .at_least(COMMAND_MIN)
+                    .clip(true)
+                    .resizable(false),
+            );
+        column_index += 4;
         if columns.app {
-            builder = builder.column(Column::initial(APP_MIN).at_least(APP_MIN).clip(true));
+            builder = builder.column(
+                Column::initial(APP_MIN)
+                    .at_least(APP_MIN)
+                    .at_most(caps[column_index])
+                    .clip(true),
+            );
+            column_index += 1;
         }
         if columns.source {
-            builder = builder.column(Column::initial(SOURCE_MIN).at_least(SOURCE_MIN).clip(true));
+            builder = builder.column(
+                Column::initial(SOURCE_MIN)
+                    .at_least(SOURCE_MIN)
+                    .at_most(caps[column_index])
+                    .clip(true),
+            );
+            column_index += 1;
         }
         if columns.scope {
-            builder = builder.column(Column::initial(SCOPE_MIN).at_least(SCOPE_MIN).clip(true));
+            builder = builder.column(
+                Column::initial(SCOPE_MIN)
+                    .at_least(SCOPE_MIN)
+                    .at_most(caps[column_index])
+                    .clip(true),
+            );
+            column_index += 1;
         }
         if columns.status {
-            builder = builder.column(Column::initial(STATUS_MIN).at_least(STATUS_MIN).clip(true));
-        }
-        if resized {
-            builder.reset();
+            builder = builder.column(
+                Column::initial(STATUS_MIN)
+                    .at_least(STATUS_MIN)
+                    .at_most(caps[column_index])
+                    .clip(true),
+            );
         }
         // `None` keeps a keyboard step from re-centering the view; only an
         // off-screen row scrolls.
@@ -184,6 +285,7 @@ pub(super) fn table(
         builder
             .header(HEADER_HEIGHT, |mut header| {
                 header.col(|ui| {
+                    painted_widths.push(ui.max_rect().width());
                     divider(ui, table_rect, &tokens);
                     pad_checkbox(ui);
                     let label = if all_selected {
@@ -199,9 +301,12 @@ pub(super) fn table(
                         }
                     }
                 });
-                header.col(|_| {});
+                header.col(|ui| {
+                    painted_widths.push(ui.max_rect().width());
+                });
                 for column in [StartupSortColumn::Name, StartupSortColumn::Command] {
                     header.col(|ui| {
+                        painted_widths.push(ui.max_rect().width());
                         if sortable_header(ui, column, sort) {
                             outcome.sort = Some(column);
                         }
@@ -209,6 +314,7 @@ pub(super) fn table(
                 }
                 if columns.app {
                     header.col(|ui| {
+                        painted_widths.push(ui.max_rect().width());
                         ui.label(
                             RichText::new("App")
                                 .font(egui::FontId::new(11.0, theme::semibold_family()))
@@ -224,6 +330,7 @@ pub(super) fn table(
                     };
                     if visible {
                         header.col(|ui| {
+                            painted_widths.push(ui.max_rect().width());
                             if sortable_header(ui, column, sort) {
                                 outcome.sort = Some(column);
                             }
@@ -232,12 +339,16 @@ pub(super) fn table(
                 }
                 if columns.status {
                     header.col(|ui| {
+                        painted_widths.push(ui.max_rect().width());
                         if sortable_header(ui, StartupSortColumn::Enabled, sort) {
                             outcome.sort = Some(StartupSortColumn::Enabled);
                         }
                     });
                 }
                 header_bottom = Some(header.response().rect.bottom());
+                ctx.data_mut(|data| {
+                    data.insert_temp(width_state_id, std::mem::take(&mut painted_widths));
+                });
             })
             .body(|body| {
                 body.rows(ROW_HEIGHT, indices.len(), |mut row| {

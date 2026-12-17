@@ -2,6 +2,8 @@
 
 use super::*;
 
+const LOG_COPY_CONFIRMATION: std::time::Duration = std::time::Duration::from_millis(1500);
+
 /// Detail line for one result: the installer message when present, otherwise
 /// the exit code. A launch that never produced a process has neither, and the
 /// cell stays empty instead of printing `None`.
@@ -128,11 +130,35 @@ pub(super) fn show(
         .inner_margin(Margin::same(10))
         .show(ui, |ui| {
             ui.set_min_width(ui.available_width());
-            ui.label(
-                RichText::new("Live log")
-                    .size(11.0)
-                    .color(tokens.text_muted),
-            );
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new("Live log")
+                        .size(11.0)
+                        .color(tokens.text_muted),
+                );
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let copy = ui
+                        .add_enabled_ui(!wizard.log.is_empty(), |ui| ghost_button(ui, "Copy log"))
+                        .inner;
+                    if copy
+                        .on_hover_text("Copy the full uninstall log to the clipboard")
+                        .clicked()
+                    {
+                        ui.ctx().copy_text(wizard.log.join("\n"));
+                        wizard.log_copied_at = Some(std::time::Instant::now());
+                    }
+                    if let Some(copied_at) = wizard.log_copied_at {
+                        let elapsed = copied_at.elapsed();
+                        if elapsed < LOG_COPY_CONFIRMATION {
+                            ui.label(RichText::new("Copied").size(11.0).color(tokens.success));
+                            ui.ctx()
+                                .request_repaint_after(LOG_COPY_CONFIRMATION - elapsed);
+                        } else {
+                            wizard.log_copied_at = None;
+                        }
+                    }
+                });
+            });
             ui.add_space(2.0);
             ScrollArea::vertical()
                 .stick_to_bottom(true)

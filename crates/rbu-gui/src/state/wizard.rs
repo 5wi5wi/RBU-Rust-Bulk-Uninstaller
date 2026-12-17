@@ -187,6 +187,8 @@ pub struct WizardState {
     pub protected_skipped: Vec<String>,
     pub options: WizardOptions,
     pub log: Vec<String>,
+    /// When the running log was last copied, for the brief confirmation label.
+    pub log_copied_at: Option<std::time::Instant>,
     pub results: Vec<QueueResult>,
     pub total: usize,
     pub finished: usize,
@@ -228,6 +230,7 @@ impl Default for WizardState {
             protected_skipped: Vec::new(),
             options: WizardOptions::default(),
             log: Vec::new(),
+            log_copied_at: None,
             results: Vec::new(),
             total: 0,
             finished: 0,
@@ -270,6 +273,7 @@ impl WizardState {
         self.protected_skipped.clear();
         self.options = options;
         self.log.clear();
+        self.log_copied_at = None;
         self.results.clear();
         self.total = 0;
         self.finished = 0;
@@ -392,6 +396,7 @@ impl WizardState {
         self.finished = 0;
         self.results.clear();
         self.log.clear();
+        self.log_copied_at = None;
         self.aborted = false;
         self.error = None;
         self.log

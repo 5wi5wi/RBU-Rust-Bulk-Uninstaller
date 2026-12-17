@@ -14,7 +14,7 @@ use egui::{Align, CornerRadius, Id, Layout, RichText, Stroke};
 use crate::state::export::{ExportFormat, ExportState};
 use crate::theme;
 use crate::ui::toolbar::path_field;
-use crate::ui::{notice, primary_button, secondary_button, segmented_toggle, Tone};
+use crate::ui::{modal, notice, primary_button, secondary_button, segmented_toggle, Tone};
 use crate::worker::GuiCommand;
 
 const MODAL_WIDTH: f32 = 520.0;
@@ -42,7 +42,10 @@ pub fn show(ctx: &egui::Context, state: &mut ExportState, commands: &Sender<GuiC
         .corner_radius(CornerRadius::same(10))
         .inner_margin(16.0);
 
-    let modal = egui::Modal::new(Id::new("rbu-export-modal"))
+    let finished = state.done.is_some();
+    let modal_id = Id::new("rbu-export-modal");
+    let enter = modal::primary_enter(ctx, modal_id, !state.pending, false);
+    let dialog = egui::Modal::new(modal_id)
         .frame(frame)
         .backdrop_color(egui::Color32::from_black_alpha(128))
         .show(ctx, |ui| {
@@ -113,27 +116,44 @@ pub fn show(ctx: &egui::Context, state: &mut ExportState, commands: &Sender<GuiC
             }
 
             ui.add_space(12.0);
-            let finished = state.done.is_some();
             ui.horizontal(|ui| {
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if finished {
                         if primary_button(ui, "Close").clicked() {
                             state.close();
                         }
-                    } else if primary_button(ui, "Export")
-                        .on_hover_text("Write the selection to this file")
-                        .clicked()
-                    {
-                        export(ui, state, commands);
+                    } else {
+                        let export_button = ui
+                            .add_enabled_ui(!state.pending, |ui| {
+                                primary_button(ui, "Export")
+                                    .on_hover_text("Write the selection to this file")
+                            })
+                            .inner;
+                        if export_button.clicked() {
+                            export(ui.ctx(), state, commands);
+                        }
                     }
-                    if !finished && secondary_button(ui, "Cancel").clicked() {
-                        state.close();
+                    if !finished {
+                        let cancel = ui
+                            .add_enabled_ui(!state.pending, |ui| secondary_button(ui, "Cancel"))
+                            .inner;
+                        if cancel.clicked() {
+                            state.close();
+                        }
                     }
                 });
             });
         });
 
-    if modal.should_close() {
+    let enter = enter && dialog.is_top_modal;
+    if finished {
+        if enter {
+            state.close();
+        }
+    } else if enter && !state.pending {
+        export(ctx, state, commands);
+    }
+    if dialog.should_close() && !state.pending {
         state.close();
     }
 }
@@ -206,7 +226,7 @@ fn win32_format(format: ExportFormat) -> rbu_win32::ExportFileFormat {
 
 /// Validates the path, clears the previous notice, and hands the write to the
 /// worker. Errors stay inline so the dialog never closes on a bad path.
-fn export(ui: &egui::Ui, state: &mut ExportState, commands: &Sender<GuiCommand>) {
+fn export(ctx: &egui::Context, state: &mut ExportState, commands: &Sender<GuiCommand>) {
     let path = match state.target_path() {
         Ok(path) => path,
         Err(message) => {
@@ -232,8 +252,9 @@ fn export(ui: &egui::Ui, state: &mut ExportState, commands: &Sender<GuiCommand>)
         state.error = Some("The engine worker is not running".to_owned());
         return;
     }
+    state.pending = true;
     // Focus leaves the text field so the modal's own keyboard handling applies.
-    ui.ctx().memory_mut(|memory| memory.stop_text_input());
+    ctx.memory_mut(|memory| memory.stop_text_input());
 }
 
 #[cfg(test)]
@@ -345,7 +366,7 @@ mod tests {
         state.path = "relative.txt".to_owned();
         let ui_ctx = egui::Context::default();
         let _ = ui_ctx.run_ui(egui::RawInput::default(), |ui| {
-            export(ui, &mut state, &commands);
+            export(ui.ctx(), &mut state, &commands);
         });
         assert_eq!(
             state.error.as_deref(),
@@ -364,7 +385,7 @@ mod tests {
         drop(commands_rx);
         let ui_ctx = egui::Context::default();
         let _ = ui_ctx.run_ui(egui::RawInput::default(), |ui| {
-            export(ui, &mut state, &commands);
+            export(ui.ctx(), &mut state, &commands);
         });
         assert_eq!(
             state.error.as_deref(),
@@ -484,5 +505,92 @@ mod tests {
             assert_eq!(win32_format(gui), win32);
             assert_eq!(win32.extension(), gui.extension());
         }
+    }
+
+    #[test]
+    fn enter_exports_once_and_closes_only_after_the_write_finishes() {
+        let ctx = egui::Context::default();
+        crate::theme::install_fonts(&ctx);
+        let mut applied_theme = None;
+        let mut applied_dark = None;
+        crate::theme::apply(
+            &ctx,
+            ThemeSetting::Light,
+            &mut applied_theme,
+            &mut applied_dark,
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let mut state = state_for(dir.path());
+        let (commands, sent) = std::sync::mpsc::channel();
+        let frame = |state: &mut ExportState, events: Vec<egui::Event>| -> egui::FullOutput {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(900.0, 700.0),
+                )),
+                events,
+                ..Default::default()
+            };
+            ctx.run_ui(input, |ui| {
+                super::show(ui.ctx(), state, &commands);
+            })
+        };
+        let enter = || {
+            vec![egui::Event::Key {
+                key: egui::Key::Enter,
+                physical_key: Some(egui::Key::Enter),
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }]
+        };
+        for _ in 0..3 {
+            let _ = frame(&mut state, Vec::new());
+        }
+
+        let _ = frame(&mut state, enter());
+        let first: Vec<GuiCommand> = sent.try_iter().collect();
+        assert_eq!(
+            first
+                .iter()
+                .filter(|command| matches!(command, GuiCommand::ExportSelection { .. }))
+                .count(),
+            1,
+            "Enter should enqueue exactly one export"
+        );
+        assert!(state.pending);
+        assert!(state.open);
+
+        let _ = frame(&mut state, enter());
+        assert!(
+            sent.try_iter().collect::<Vec<_>>().is_empty(),
+            "Enter while pending must not enqueue a second write"
+        );
+        assert!(state.open);
+
+        state.on_finished(Ok("Wrote the selection.".to_owned()));
+        let _ = frame(&mut state, enter());
+        assert!(!state.open, "Enter should close a finished export");
+        assert!(sent.try_iter().collect::<Vec<_>>().is_empty());
+
+        let escape = || {
+            vec![egui::Event::Key {
+                key: egui::Key::Escape,
+                physical_key: Some(egui::Key::Escape),
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }]
+        };
+        let mut state = state_for(dir.path());
+        state.pending = true;
+        for _ in 0..3 {
+            let _ = frame(&mut state, Vec::new());
+        }
+        let _ = frame(&mut state, escape());
+        assert!(state.open, "Esc must not dismiss a pending export");
+        state.pending = false;
+        let _ = frame(&mut state, escape());
+        assert!(!state.open, "Esc should dismiss an idle export");
     }
 }

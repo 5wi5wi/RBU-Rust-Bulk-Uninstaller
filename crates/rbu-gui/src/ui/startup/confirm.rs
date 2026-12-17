@@ -67,11 +67,13 @@ pub fn show_delete_confirm(
         "Delete startup entry?".to_owned()
     };
     let mut confirm = false;
-    let should_close = modal::show(
+    let keys = modal::show_with_keys(
         ctx,
         egui::Id::new("rbu-startup-delete-modal"),
         &title,
         420.0,
+        false,
+        true,
         |_| {},
         |ui| {
             ui.add_space(4.0);
@@ -136,7 +138,7 @@ pub fn show_delete_confirm(
             state.error = Some("The engine worker is not running.".to_owned());
         }
         state.delete_targets.clear();
-    } else if should_close {
+    } else if keys.close_requested && !state.busy {
         state.delete_targets.clear();
     }
 }

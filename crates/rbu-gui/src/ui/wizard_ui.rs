@@ -655,4 +655,143 @@ mod tests {
             refused[0]
         );
     }
+
+    #[test]
+    fn review_warns_about_launcher_protocol_apps() {
+        use crate::state::settings::ThemeSetting;
+        use crate::state::wizard::WizardState;
+        use crate::test_support::{paint, texts};
+        use std::collections::BTreeSet;
+        use std::sync::mpsc;
+
+        let mut launcher = AppEntry::new("launcher", "Launcher Game", AppSource::Registry);
+        launcher.uninstall_string = Some("steam://uninstall/123".into());
+        let mut normal = AppEntry::new("normal", "Normal App", AppSource::Registry);
+        normal.uninstall_string = Some(r#""C:\Program Files\Normal\unins000.exe" /S"#.into());
+
+        for (app, expected) in [(launcher, true), (normal, false)] {
+            let mut wizard = WizardState::default();
+            wizard.open(vec![app]);
+            let (commands, _rx) = mpsc::channel();
+            let dead = BTreeSet::new();
+            let shapes = paint(1100.0, 900.0, ThemeSetting::Light, |ui| {
+                let _ = super::show(ui, &mut wizard, &commands, true, &dead);
+            });
+            let labels = texts(&shapes);
+            let warned = labels
+                .iter()
+                .any(|(label, _)| label.contains("external launcher and cannot run unattended"));
+            assert_eq!(
+                warned, expected,
+                "launcher-protocol warning mismatch for the review row: {labels:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn done_offers_open_backup_folder_only_when_a_backup_exists() {
+        use crate::state::settings::ThemeSetting;
+        use crate::state::wizard::WizardState;
+        use crate::test_support::{paint, texts};
+        use rbu_core::CleanupReport;
+        use std::collections::BTreeSet;
+
+        let dir = tempfile::tempdir().unwrap();
+        for backup in [Some(dir.path().to_path_buf()), None] {
+            let mut wizard = WizardState::default();
+            wizard.cleanup = Some(CleanupReport {
+                results: Vec::new(),
+                backup_directory: backup.clone(),
+                aborted: false,
+                locked_paths: Vec::new(),
+            });
+            let dead = BTreeSet::new();
+            let (commands, _rx) = std::sync::mpsc::channel();
+            let shapes = paint(900.0, 700.0, ThemeSetting::Light, |ui| {
+                let _ = super::done::show(ui, &mut wizard, &commands, false, &dead);
+            });
+            let labels: Vec<String> = texts(&shapes).into_iter().map(|(label, _)| label).collect();
+            assert_eq!(
+                labels.iter().any(|label| label == "Open backup folder"),
+                backup.is_some(),
+                "backup button presence mismatch for {backup:?}: {labels:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn running_step_copies_the_live_log_to_the_clipboard() {
+        use crate::state::settings::ThemeSetting;
+        use crate::state::wizard::WizardState;
+        use crate::test_support::texts;
+        use std::collections::BTreeSet;
+        use std::sync::mpsc;
+
+        let ctx = egui::Context::default();
+        crate::theme::install_fonts(&ctx);
+        let mut applied_theme = None;
+        let mut applied_dark = None;
+        crate::theme::apply(
+            &ctx,
+            ThemeSetting::Light,
+            &mut applied_theme,
+            &mut applied_dark,
+        );
+        let mut wizard = WizardState::default();
+        wizard.open(sample_apps());
+        wizard.start();
+        let (commands, _rx) = mpsc::channel();
+        let dead = BTreeSet::new();
+        let frame = |wizard: &mut WizardState, events: Vec<egui::Event>| -> egui::FullOutput {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1100.0, 900.0),
+                )),
+                events,
+                ..Default::default()
+            };
+            ctx.run_ui(input, |ui| {
+                let _ = super::running::show(ui, wizard, &commands, &dead);
+            })
+        };
+
+        let _ = frame(&mut wizard, vec![]);
+        let output = frame(&mut wizard, vec![]);
+        let copy = texts(&output.shapes)
+            .into_iter()
+            .find(|(label, _)| label == "Copy log")
+            .map(|(_, rect)| rect.center())
+            .expect("Copy log button");
+        let mut commands_seen = Vec::new();
+        let output = frame(&mut wizard, vec![egui::Event::PointerMoved(copy)]);
+        commands_seen.extend(output.platform_output.commands);
+        for pressed in [true, false] {
+            let output = frame(
+                &mut wizard,
+                vec![egui::Event::PointerButton {
+                    pos: copy,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: egui::Modifiers::NONE,
+                }],
+            );
+            commands_seen.extend(output.platform_output.commands);
+        }
+        let output = frame(&mut wizard, vec![]);
+        let expected = wizard.log.join("\n");
+        assert!(
+            commands_seen.iter().any(|command| {
+                matches!(command, egui::OutputCommand::CopyText(text) if *text == expected)
+            }),
+            "Copy log did not copy the live log: {commands_seen:?}"
+        );
+        assert!(wizard.log_copied_at.is_some());
+        assert!(
+            texts(&output.shapes)
+                .iter()
+                .any(|(label, _)| label == "Copied"),
+            "the copied confirmation is missing"
+        );
+    }
 }

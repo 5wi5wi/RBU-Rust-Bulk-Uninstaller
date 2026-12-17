@@ -132,6 +132,15 @@ fn app_warnings(app: &AppEntry) -> Vec<String> {
     if app.quiet_support == rbu_core::QuietSupport::Unsupported {
         warnings.push("Installer is known to be interactive.".into());
     }
+    if app
+        .uninstaller_command()
+        .is_some_and(rbu_core::util::is_launcher_protocol)
+    {
+        warnings.push(
+            "Uninstall hands off to an external launcher and cannot run unattended; RBU will skip it."
+                .into(),
+        );
+    }
     warnings
 }
 
