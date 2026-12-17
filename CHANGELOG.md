@@ -1,3 +1,18 @@
+## [0.5.5] - 2026-12-17
+
+### 🚀 Features
+
+- *(gui,win32)* Batch startup mutations, add native export picker with KnownFolder Desktop, and unify modal chrome
+
+### 🐛 Bug Fixes
+
+- *(core,win32,cli)* Fix appdata matching, reboot error handling, process leak, CLI portable update, and shared byte formatting
+- *(gui,win32)* Prevent stuck worker states, eliminate startup double-load, validate monitors, and fix select-all/F5/history commits
+- *(gui)* Stabilize Source filter popup ID and keep filter pills on row 1
+
+### 🚜 Refactor
+
+- *(core,win32,gui)* Unify GUI updater on WinHTTP and share DiscoveryEngine default builder
 ## [0.5.2] - 2026-12-15
 
 ### 🐛 Bug Fixes
@@ -6,6 +21,10 @@
 - *(core,win32,cli)* Resolve UTF-8 path panic, HRESULT reboot fallback, regedit, startup scope, and CLI JSON errors
 - *(gui)* Decode UTF-16 task XML, harden updater, preserve wizard state, and block export modal shortcuts
 - *(gui)* Move history/dead-registry I/O off UI thread, make settings save atomic, and reconcile startup confirm
+
+### ⚙️ Miscellaneous Tasks
+
+- *(release)* Prepare v0.5.2
 ## [0.5.1] - 2026-12-13
 
 ### 🚀 Features
