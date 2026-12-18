@@ -140,12 +140,27 @@ pub(crate) fn text_color(shapes: &[egui::epaint::ClippedShape], label: &str) -> 
 ///
 /// A truncated table cell is expected; a modal footer cut mid-word is not.
 pub(crate) fn clipped_text(shapes: &[egui::epaint::ClippedShape]) -> Vec<String> {
+    clipped_text_except_editable(shapes, &[])
+}
+
+/// Like [`clipped_text`], but lets named single-line fields scroll horizontally.
+///
+/// egui paints an editable single-line field's full galley inside the field's
+/// own clip rect and scrolls it to the cursor on focus. That overflow is
+/// intentional; every other label, notice, and button must still fit.
+pub(crate) fn clipped_text_except_editable(
+    shapes: &[egui::epaint::ClippedShape],
+    editable: &[&str],
+) -> Vec<String> {
     shapes
         .iter()
         .filter_map(|clipped| {
             let Shape::Text(text) = &clipped.shape else {
                 return None;
             };
+            if is_scrolling_editable(text, editable) {
+                return None;
+            }
             let rect = egui::Rect::from_min_size(text.pos, text.galley.size());
             (rect.right() > clipped.clip_rect.right() + 0.5).then(|| {
                 format!(
@@ -160,17 +175,33 @@ pub(crate) fn clipped_text(shapes: &[egui::epaint::ClippedShape]) -> Vec<String>
 
 /// Text runs painted past `right` with no clip to stop them: a real overflow.
 pub(crate) fn text_past(shapes: &[egui::epaint::ClippedShape], right: f32) -> Vec<(String, f32)> {
+    text_past_except_editable(shapes, right, &[])
+}
+
+/// Like [`text_past`], but lets named single-line fields scroll horizontally.
+pub(crate) fn text_past_except_editable(
+    shapes: &[egui::epaint::ClippedShape],
+    right: f32,
+    editable: &[&str],
+) -> Vec<(String, f32)> {
     shapes
         .iter()
         .filter_map(|clipped| {
             let Shape::Text(text) = &clipped.shape else {
                 return None;
             };
+            if is_scrolling_editable(text, editable) {
+                return None;
+            }
             let rect = egui::Rect::from_min_size(text.pos, text.galley.size());
             (rect.right() > right + 0.5 && clipped.clip_rect.right() > right + 0.5)
                 .then(|| (text.galley.text().to_owned(), rect.right()))
         })
         .collect()
+}
+
+fn is_scrolling_editable(text: &egui::epaint::TextShape, editable: &[&str]) -> bool {
+    editable.contains(&text.galley.text()) && text.galley.job.wrap.max_width.is_infinite()
 }
 
 /// Both theme settings, so every audited view is checked twice.

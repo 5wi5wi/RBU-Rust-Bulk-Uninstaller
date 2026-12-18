@@ -872,7 +872,15 @@ pub fn notice(ui: &mut Ui, tone: Tone, text: &str) {
         .corner_radius(CornerRadius::same(6))
         .inner_margin(Margin::symmetric(10, 7))
         .show(ui, |ui| {
-            ui.label(RichText::new(text).size(12.0).color(color));
+            let mut job = egui::text::LayoutJob::simple(
+                text.to_owned(),
+                FontId::proportional(12.0),
+                color,
+                ui.available_width(),
+            );
+            // Paths and other clipboard values can be one long unbroken token.
+            job.wrap.break_anywhere = true;
+            ui.add(egui::Label::new(job));
         });
 }
 
