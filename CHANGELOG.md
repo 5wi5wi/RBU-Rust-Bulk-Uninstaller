@@ -1,3 +1,8 @@
+## [0.5.6] - 2026-12-18
+
+### ⚡ Performance
+
+- Optimize release size, core hot paths, and GUI idle/frame performance
 ## [0.5.5] - 2026-12-17
 
 ### 🚀 Features
@@ -13,6 +18,10 @@
 ### 🚜 Refactor
 
 - *(core,win32,gui)* Unify GUI updater on WinHTTP and share DiscoveryEngine default builder
+
+### ⚙️ Miscellaneous Tasks
+
+- *(release)* Prepare v0.5.5
 ## [0.5.2] - 2026-12-15
 
 ### 🐛 Bug Fixes
