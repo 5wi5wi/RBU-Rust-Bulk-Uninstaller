@@ -261,8 +261,15 @@ fn export(ctx: &egui::Context, state: &mut ExportState, commands: &Sender<GuiCom
 mod tests {
     use super::*;
     use crate::state::settings::ThemeSetting;
-    use crate::test_support::{clipped_text, paint, texts, THEMES};
+    use crate::test_support::{
+        clipped_text_except_editable, paint, text_past_except_editable, texts, THEMES,
+    };
     use std::path::{Path, PathBuf};
+
+    const WINDOWS_TEMP_PATH: &str =
+        r"C:\Users\RUNNER~1\AppData\Local\Temp\.tmpWWWWWW\rbu-selected.txt";
+    const ONEDRIVE_PATH: &str = r"C:\Users\runneradmin\OneDrive - Contoso Corporation\EnterpriseSoftwareInventoryArchiveForManagedWindowsWorkstationsAcrossAllRegionalOfficesAndSubsidiaries\2026\Q4\rbu-selected.txt";
+    const LONG_WINDOWS_PATHS: [&str; 2] = [WINDOWS_TEMP_PATH, ONEDRIVE_PATH];
 
     fn path_in(dir: &Path) -> String {
         dir.join("rbu-selected.txt").display().to_string()
@@ -285,44 +292,98 @@ mod tests {
         })
     }
 
+    fn content_right(painted: &[(String, egui::Rect)]) -> f32 {
+        painted
+            .iter()
+            .find_map(|(text, rect)| (text == "Export selected apps").then(|| rect.left()))
+            .expect("the modal title anchors the content box")
+            + MODAL_WIDTH
+    }
+
+    /// The long path must be present in a horizontally-scrollable single-line
+    /// field that clips it to the field's own rect, not to the window edge.
+    fn assert_path_field_scrolls(
+        shapes: &[egui::epaint::ClippedShape],
+        path: &str,
+        content_right: f32,
+    ) {
+        let (galley, rect, clip) = shapes
+            .iter()
+            .find_map(|clipped| match &clipped.shape {
+                egui::Shape::Text(text) if text.galley.text() == path => Some((
+                    &text.galley,
+                    egui::Rect::from_min_size(text.pos, text.galley.size()),
+                    clipped.clip_rect,
+                )),
+                _ => None,
+            })
+            .expect("the path field paints the full path");
+        assert!(
+            galley.job.wrap.max_width.is_infinite(),
+            "the path field must keep its single-line scrollable galley"
+        );
+        assert!(
+            rect.right() > clip.right() + 0.5,
+            "the test path must be wider than the field so scrolling is exercised"
+        );
+        assert!(
+            clip.right() <= content_right + 0.5,
+            "the path field must clip its content inside the modal"
+        );
+    }
+
     /// Both themes paint the whole dialog without clipping a label.
     #[test]
     fn export_modal_matches_the_spec_in_both_themes() {
         for theme_setting in THEMES {
-            let dir = tempfile::tempdir().unwrap();
-            let mut state = state_for(dir.path());
-            let shapes = paint_modal(theme_setting, &mut state);
-            let painted = texts(&shapes);
-            let has = |label: &str| painted.iter().any(|(text, _)| text == label);
-            for label in [
-                "Export selected apps",
-                "2 apps selected",
-                "App IDs",
-                "CSV",
-                "JSON",
-                state.format.tooltip(),
-                "Save to",
-                "Browse…",
-                "Cancel",
-                "Export",
-            ] {
-                assert!(has(label), "{theme_setting:?}: {label:?} is not painted");
+            for path in LONG_WINDOWS_PATHS {
+                let mut state = ExportState::default();
+                state.begin(vec!["app:1".into(), "app:2".into()]);
+                state.path = path.to_owned();
+                let shapes = paint_modal(theme_setting, &mut state);
+                let painted = texts(&shapes);
+                let has = |label: &str| painted.iter().any(|(text, _)| text == label);
+                for label in [
+                    "Export selected apps",
+                    "2 apps selected",
+                    "App IDs",
+                    "CSV",
+                    "JSON",
+                    state.format.tooltip(),
+                    "Save to",
+                    "Browse…",
+                    "Cancel",
+                    "Export",
+                ] {
+                    assert!(has(label), "{theme_setting:?}: {label:?} is not painted");
+                }
+                assert!(
+                    has(path),
+                    "{theme_setting:?}: the path field must paint the full path {path:?}"
+                );
+                let content_right = content_right(&painted);
+                assert_path_field_scrolls(&shapes, path, content_right);
+                assert!(
+                    clipped_text_except_editable(&shapes, &[path]).is_empty(),
+                    "{theme_setting:?}: export text is clipped for {path:?}: {:?}",
+                    clipped_text_except_editable(&shapes, &[path])
+                );
+                assert!(
+                    text_past_except_editable(&shapes, content_right, &[path]).is_empty(),
+                    "{theme_setting:?}: export text overflows its content box for {path:?}: {:?}",
+                    text_past_except_editable(&shapes, content_right, &[path])
+                );
+                // The primary is the accent fill the design system specifies, so a
+                // theme that lost the token would fail here.
+                let tokens = theme::tokens_for(theme_setting == ThemeSetting::Dark);
+                assert!(
+                    shapes.iter().any(|clipped| matches!(
+                        &clipped.shape,
+                        egui::Shape::Rect(rect) if rect.fill == tokens.accent
+                    )),
+                    "{theme_setting:?}: the Export primary has no accent fill"
+                );
             }
-            assert!(
-                clipped_text(&shapes).is_empty(),
-                "{theme_setting:?}: export text is clipped: {:?}",
-                clipped_text(&shapes)
-            );
-            // The primary is the accent fill the design system specifies, so a
-            // theme that lost the token would fail here.
-            let tokens = theme::tokens_for(theme_setting == ThemeSetting::Dark);
-            assert!(
-                shapes.iter().any(|clipped| matches!(
-                    &clipped.shape,
-                    egui::Shape::Rect(rect) if rect.fill == tokens.accent
-                )),
-                "{theme_setting:?}: the Export primary has no accent fill"
-            );
         }
     }
 
@@ -330,30 +391,39 @@ mod tests {
     #[test]
     fn a_finished_export_reports_the_path_in_both_themes() {
         for theme_setting in THEMES {
-            let dir = tempfile::tempdir().unwrap();
-            let mut state = state_for(dir.path());
-            state.on_finished(Ok("Exported 2 app(s) to C:\\out.txt".into()));
-            let shapes = paint_modal(theme_setting, &mut state);
-            let painted = texts(&shapes);
-            assert!(
-                painted
-                    .iter()
-                    .any(|(text, _)| text == "Exported 2 app(s) to C:\\out.txt"),
-                "{theme_setting:?}: the success notice is not painted"
-            );
-            assert!(
-                painted.iter().any(|(text, _)| text == "Close"),
-                "{theme_setting:?}: a finished export must offer Close"
-            );
-            assert!(
-                !painted.iter().any(|(text, _)| text == "Cancel"),
-                "{theme_setting:?}: a finished export has nothing to cancel"
-            );
-            assert!(
-                clipped_text(&shapes).is_empty(),
-                "{theme_setting:?}: the notice is clipped: {:?}",
-                clipped_text(&shapes)
-            );
+            for path in LONG_WINDOWS_PATHS {
+                let mut state = ExportState::default();
+                state.begin(vec!["app:1".into(), "app:2".into()]);
+                state.path = path.to_owned();
+                let message = format!("Exported 2 app(s) to {path}");
+                state.on_finished(Ok(message.clone()));
+                let shapes = paint_modal(theme_setting, &mut state);
+                let painted = texts(&shapes);
+                assert!(
+                    painted.iter().any(|(text, _)| text == &message),
+                    "{theme_setting:?}: the success notice is not painted for {path:?}"
+                );
+                assert!(
+                    painted.iter().any(|(text, _)| text == "Close"),
+                    "{theme_setting:?}: a finished export must offer Close"
+                );
+                assert!(
+                    !painted.iter().any(|(text, _)| text == "Cancel"),
+                    "{theme_setting:?}: a finished export has nothing to cancel"
+                );
+                let content_right = content_right(&painted);
+                assert_path_field_scrolls(&shapes, path, content_right);
+                assert!(
+                    clipped_text_except_editable(&shapes, &[path]).is_empty(),
+                    "{theme_setting:?}: the notice is clipped for {path:?}: {:?}",
+                    clipped_text_except_editable(&shapes, &[path])
+                );
+                assert!(
+                    text_past_except_editable(&shapes, content_right, &[path]).is_empty(),
+                    "{theme_setting:?}: the notice overflows the modal for {path:?}: {:?}",
+                    text_past_except_editable(&shapes, content_right, &[path])
+                );
+            }
         }
     }
 
