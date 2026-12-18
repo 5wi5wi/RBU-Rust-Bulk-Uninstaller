@@ -8,7 +8,7 @@ use super::*;
 pub(super) struct RowView<'a> {
     pub model: &'a AppListModel,
     pub app: &'a AppEntry,
-    pub app_id: String,
+    pub app_id: &'a str,
     /// Pre-formatted cells, cached by [`AppListModel`] between repaints.
     pub size_text: &'a str,
     pub date_text: &'a str,
@@ -43,7 +43,7 @@ pub(super) fn row(
                 .with_clip_rect(viewport)
                 .rect_filled(line, 0.0, view.tokens.divider);
         }
-        let selected = view.model.selected.contains(&view.app_id);
+        let selected = view.model.selected.contains(view.app_id);
         if selected {
             // Inset 1px so the accent rail never covers the card stroke.
             // `accent_text` clears 3:1 on the selected fill in both
@@ -61,7 +61,7 @@ pub(super) fn row(
         let response = fluent_checkbox(ui, selected, false, "Select application");
         if response.clicked() {
             view.actions.push(RowAction::ToggleSelection {
-                id: view.app_id.clone(),
+                id: view.app_id.to_owned(),
                 extend: view.shift_held,
             });
         }
@@ -213,7 +213,7 @@ pub(super) fn row(
             certificate_cell(
                 ui,
                 view.app.certificate_status,
-                view.model.is_verifying(&view.app_id),
+                view.model.is_verifying(view.app_id),
             );
         });
     }
@@ -229,11 +229,11 @@ pub(super) fn row(
         // the anchor; a plain click only moves the inspector.
         if view.shift_held {
             view.actions.push(RowAction::ToggleSelection {
-                id: view.app_id.clone(),
+                id: view.app_id.to_owned(),
                 extend: true,
             });
         } else {
-            view.actions.push(RowAction::Focus(view.app_id.clone()));
+            view.actions.push(RowAction::Focus(view.app_id.to_owned()));
         }
     }
     super::menu::show(response, view);

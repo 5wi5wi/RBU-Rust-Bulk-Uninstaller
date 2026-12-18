@@ -226,6 +226,25 @@ impl RbuApp {
         });
     }
 
+    /// Starts an application rescan, rolling the busy flag back if the worker
+    /// channel is gone so idle frames are not scheduled forever.
+    fn request_rescan(&mut self) {
+        self.scanning = true;
+        if self.command_tx.send(GuiCommand::Rescan).is_err() {
+            self.scanning = false;
+            self.set_error("The engine worker is not running.");
+        }
+    }
+
+    /// Starts a startup-list load with the same rollback as [`Self::request_rescan`].
+    fn request_startup_load(&mut self) {
+        self.startup.loading = true;
+        if self.command_tx.send(GuiCommand::LoadStartup).is_err() {
+            self.startup.loading = false;
+            self.set_error("The engine worker is not running.");
+        }
+    }
+
     /// Starting options for a new uninstall run: the four persisted preferences
     /// seed the Options and Safety cards.
     fn wizard_options(&self) -> WizardOptions {
@@ -333,8 +352,7 @@ impl eframe::App for RbuApp {
         if self.wizard.should_rescan() {
             self.wizard.did_modify_apps = false;
             if !self.scanning {
-                self.scanning = true;
-                let _ = self.command_tx.send(GuiCommand::Rescan);
+                self.request_rescan();
             }
         }
 

@@ -19,8 +19,9 @@ use windows::Win32::UI::Shell::{IShellLinkW, ShellLink};
 
 use crate::error::Win32Error;
 
-/// Balances a successful `CoInitializeEx` on the thread that owns it, including
-/// on unwind, so a panic in COM work cannot leak an apartment for the process.
+/// Balances a successful `CoInitializeEx` on the thread that owns it when the
+/// worker exits normally. Release builds abort on panic, so the OS reclaims the
+/// apartment instead of running this guard.
 pub(crate) struct ApartmentGuard;
 
 impl Drop for ApartmentGuard {
@@ -74,8 +75,9 @@ fn worker() -> Result<&'static Sender<Job>, Win32Error> {
                     }
                     let _guard = ApartmentGuard;
                     while let Ok(job) = receiver.recv() {
-                        // A panicking job must not take the whole worker down;
-                        // dropping its reply channel propagates the failure.
+                        // In unwinding builds (tests) a panicking job must not
+                        // take the whole worker down; dropping its reply channel
+                        // propagates the failure. Release builds abort on panic.
                         let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(job));
                     }
                 });

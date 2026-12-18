@@ -161,6 +161,19 @@ impl IconCache {
         }
     }
 
+    /// Whether `app_id`'s current spec is already cached, in flight, or known
+    /// to have no icon. Avoids rebuilding and normalizing its icon spec every
+    /// frame while the row paints its fallback tile, without suppressing a new
+    /// spec that `retain_live` mapped after a scan or startup reload.
+    pub fn is_known(&self, app_id: &str) -> bool {
+        if self.no_icon.contains(app_id) {
+            return true;
+        }
+        self.app_specs
+            .get(app_id)
+            .is_some_and(|key| self.slots.contains_key(key) || self.pending.contains(key))
+    }
+
     pub fn request(&mut self, app: &AppEntry, requests: &Sender<IconRequest>) {
         self.request_spec(&app.id, icon_spec_for(app), requests);
     }
@@ -470,6 +483,26 @@ mod tests {
             "a live texture must not be re-uploaded"
         );
         assert!(cache.texture("removed").is_none());
+    }
+
+    #[test]
+    fn rescan_with_changed_spec_requests_the_new_icon() {
+        let (requests, rx) = mpsc::channel();
+        let mut cache = IconCache::default();
+        let old = icon_app("one", "C:/Apps/old.exe");
+        cache.request(&old, &requests);
+        let _ = rx.try_recv().expect("first request");
+
+        let new = icon_app("one", "C:/Apps/new.exe");
+        cache.retain_live(std::slice::from_ref(&new), &[]);
+        assert!(!cache.is_known("one"));
+
+        cache.request(&new, &requests);
+        assert!(cache.is_known("one"));
+        let IconRequest::Load { key, .. } = rx.try_recv().expect("new request") else {
+            panic!("expected a load request");
+        };
+        assert_eq!(key, normalize_icon_spec("C:/Apps/new.exe"));
     }
 
     #[test]

@@ -196,12 +196,7 @@ pub(crate) fn show(
             state.clear_focus();
         }
         if let Some(enabled) = toggle {
-            state.busy = true;
-            state.error = None;
-            let _ = context.commands.send(GuiCommand::SetStartup {
-                id: entry.id.clone(),
-                enabled,
-            });
+            super::send_startup_toggle(state, context.commands, entry.id.clone(), enabled);
         }
         if open_location {
             actions.push(StartupAction::OpenLocation {

@@ -39,7 +39,39 @@ enum Pending {
     Inspect {
         commands: Vec<ParsedCommand>,
         keys: Vec<String>,
+        signals: CommandSignals,
     },
+}
+
+/// Lowercased text fields reused by both classification passes.
+struct CommandSignals {
+    command: String,
+    registry: String,
+    file_name: String,
+}
+
+impl CommandSignals {
+    fn build(app: &AppEntry, commands: &[ParsedCommand], command: String) -> Self {
+        Self {
+            command,
+            registry: app
+                .registry_key
+                .as_ref()
+                .map(|key| key.path.to_ascii_lowercase())
+                .unwrap_or_default(),
+            file_name: program_file_name(commands),
+        }
+    }
+
+    fn has_msi(&self) -> bool {
+        self.command.contains("msiexec")
+            || self.command.contains("windowsinstaller")
+            || contains_msi_guid(&self.command)
+    }
+
+    fn has_inno(&self) -> bool {
+        self.registry.ends_with("_is1") || is_inno_uninstaller(&self.file_name)
+    }
 }
 
 /// Adds installer classification and quiet uninstall commands to discovered apps.
@@ -69,7 +101,8 @@ impl InstallerHeuristics {
                 if let Some(installer_type) = source_installer_type(app.source) {
                     return Pending::Resolved(installer_type);
                 }
-                if has_msi_signal(app) {
+                let command = command_text(app);
+                if is_msi_text(&command) {
                     return Pending::Resolved(InstallerType::Msi);
                 }
                 let commands = self.commands(app);
@@ -77,17 +110,27 @@ impl InstallerHeuristics {
                     .iter()
                     .map(|command| normalize_path_key(&command.program))
                     .collect();
-                Pending::Inspect { commands, keys }
+                let signals = CommandSignals::build(app, &commands, command);
+                Pending::Inspect {
+                    commands,
+                    keys,
+                    signals,
+                }
             })
             .collect();
 
         let mut scan_paths: Vec<(String, PathBuf)> = Vec::new();
         let mut seen: HashSet<&str> = HashSet::new();
-        for (app, pending) in apps.iter().zip(&pending) {
-            let Pending::Inspect { commands, keys } = pending else {
+        for pending in &pending {
+            let Pending::Inspect {
+                commands,
+                keys,
+                signals,
+            } = pending
+            else {
                 continue;
             };
-            if has_inno_signal(app, commands) {
+            if signals.has_inno() {
                 continue;
             }
             for (command, key) in commands.iter().zip(keys) {
@@ -107,14 +150,18 @@ impl InstallerHeuristics {
             if app.installer_type == InstallerType::Unknown {
                 app.installer_type = match pending {
                     Pending::Resolved(installer_type) => installer_type,
-                    Pending::Inspect { commands, keys } => {
+                    Pending::Inspect {
+                        commands,
+                        keys,
+                        signals,
+                    } => {
                         let found = keys
                             .iter()
                             .filter_map(|key| markers.get(key))
                             .flatten()
                             .copied()
                             .collect::<Vec<_>>();
-                        let detected = classify(app, &commands, &found);
+                        let detected = classify(app, &signals, &commands, &found);
                         if app.quiet_uninstall_string.is_none() && commands.len() == 1 {
                             pre_parsed = commands.into_iter().next();
                         }
@@ -137,7 +184,8 @@ impl InstallerHeuristics {
         }
         let commands = self.commands(app);
         let markers = self.pe_markers(&commands);
-        classify(app, &commands, &markers)
+        let signals = CommandSignals::build(app, &commands, command_text(app));
+        classify(app, &signals, &commands, &markers)
     }
 
     fn update_quiet(&self, app: &mut AppEntry) {
@@ -304,9 +352,8 @@ fn command_text(app: &AppEntry) -> String {
         .join(" ")
 }
 
-fn has_msi_signal(app: &AppEntry) -> bool {
-    let text = command_text(app);
-    text.contains("msiexec") || text.contains("windowsinstaller") || contains_msi_guid(&text)
+fn is_msi_text(text: &str) -> bool {
+    text.contains("msiexec") || text.contains("windowsinstaller") || contains_msi_guid(text)
 }
 
 fn program_file_name(commands: &[ParsedCommand]) -> String {
@@ -318,34 +365,20 @@ fn program_file_name(commands: &[ParsedCommand]) -> String {
         .join(" ")
 }
 
-fn has_inno_signal(app: &AppEntry, commands: &[ParsedCommand]) -> bool {
-    let registry_text = app
-        .registry_key
-        .as_ref()
-        .map(|key| key.path.to_ascii_lowercase())
-        .unwrap_or_default();
-    registry_text.ends_with("_is1") || is_inno_uninstaller(&program_file_name(commands))
-}
-
-fn classify(app: &AppEntry, commands: &[ParsedCommand], markers: &[&'static str]) -> InstallerType {
-    let text = command_text(app);
-    if text.contains("msiexec") || text.contains("windowsinstaller") || contains_msi_guid(&text) {
+fn classify(
+    app: &AppEntry,
+    signals: &CommandSignals,
+    commands: &[ParsedCommand],
+    markers: &[&'static str],
+) -> InstallerType {
+    if signals.has_msi() {
         return InstallerType::Msi;
     }
-    let registry_text = app
-        .registry_key
-        .as_ref()
-        .map(|key| key.path.to_ascii_lowercase())
-        .unwrap_or_default();
-    let file_name = program_file_name(commands);
-    if registry_text.ends_with("_is1")
-        || is_inno_uninstaller(&file_name)
-        || markers.contains(&"Inno Setup")
-    {
+    if signals.has_inno() || markers.contains(&"Inno Setup") {
         return InstallerType::InnoSetup;
     }
-    if file_name == "uninstall.exe"
-        || file_name == "uninst.exe"
+    if signals.file_name == "uninstall.exe"
+        || signals.file_name == "uninst.exe"
         || markers.contains(&"NullsoftInst")
     {
         return InstallerType::Nsis;
@@ -355,7 +388,7 @@ fn classify(app: &AppEntry, commands: &[ParsedCommand], markers: &[&'static str]
         .map(|command| command.program.to_string_lossy().to_ascii_lowercase())
         .collect::<Vec<_>>()
         .join(" ");
-    if (file_name == "update.exe" && text.contains("--uninstall"))
+    if (signals.file_name == "update.exe" && signals.command.contains("--uninstall"))
         || program_text.contains("squirrel")
         || markers.contains(&"Squirrel")
         || markers.contains(&"Velopack")
@@ -393,7 +426,6 @@ fn contains_utf16le(haystack: &[u8], needle: &str) -> bool {
 }
 
 fn contains_msi_guid(text: &str) -> bool {
-    let bytes = text.as_bytes();
     let mut index = 0;
     while let Some(offset) = text[index..].find('{') {
         let start = index + offset;
@@ -411,7 +443,6 @@ fn contains_msi_guid(text: &str) -> bool {
             break;
         }
     }
-    let _ = bytes;
     false
 }
 

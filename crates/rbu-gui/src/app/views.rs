@@ -130,8 +130,7 @@ impl RbuApp {
             self.settings_dirty = true;
         }
         if toolbar.rescan {
-            self.scanning = true;
-            let _ = self.command_tx.send(GuiCommand::Rescan);
+            self.request_rescan();
         }
         if toolbar.uninstall {
             self.open_uninstall(None);
@@ -177,8 +176,7 @@ impl RbuApp {
                 "The scan did not return any installed applications.",
                 "Rescan",
             ) {
-                self.scanning = true;
-                let _ = self.command_tx.send(GuiCommand::Rescan);
+                self.request_rescan();
             }
             return;
         }

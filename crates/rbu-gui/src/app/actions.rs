@@ -251,8 +251,7 @@ impl RbuApp {
         self.settings_dirty = true;
         self.sync_hidden_view();
         if tab == Tab::Startup {
-            self.startup.loading = true;
-            let _ = self.command_tx.send(GuiCommand::LoadStartup);
+            self.request_startup_load();
         }
     }
 

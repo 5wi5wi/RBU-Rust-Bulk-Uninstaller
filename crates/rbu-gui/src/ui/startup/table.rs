@@ -353,17 +353,17 @@ pub(super) fn table(
             .body(|body| {
                 body.rows(ROW_HEIGHT, indices.len(), |mut row| {
                     let entry = &entries[indices[row.index()]];
-                    let id = entry.id.clone();
+                    let id = entry.id.as_str();
                     let dim = !entry.enabled;
                     let owner = owners.owner_of_command(&entry.command);
                     let owner_app = owner.and_then(|(app_id, _)| model.app(app_id));
                     // The focused row renders with the same selection fill the
                     // Applications table uses, so Up/Down has a visible target.
-                    row.set_selected(focused == Some(id.as_str()));
+                    row.set_selected(focused == Some(id));
 
                     row.col(|ui| {
                         divider(ui, table_rect, &tokens);
-                        let is_selected = selection.contains(&id);
+                        let is_selected = selection.contains(id);
                         if is_selected {
                             // Inset 1px so the accent rail never covers the card
                             // stroke; `accent_text` clears 3:1 in both themes.
@@ -381,7 +381,7 @@ pub(super) fn table(
                         let response =
                             fluent_checkbox(ui, is_selected, false, "Select startup entry");
                         if response.clicked() {
-                            outcome.select = Some((id.clone(), shift_held));
+                            outcome.select = Some((id.to_owned(), shift_held));
                         }
                     });
                     row.col(|ui| {
@@ -461,7 +461,7 @@ pub(super) fn table(
                     if columns.status {
                         row.col(|ui| {
                             if status_cell(ui, entry, busy, elevated).clicked() {
-                                outcome.toggle = Some((id.clone(), !entry.enabled));
+                                outcome.toggle = Some((id.to_owned(), !entry.enabled));
                             }
                         });
                     }
@@ -473,9 +473,9 @@ pub(super) fn table(
                         // click seats the keyboard focus there, so the arrows
                         // continue from what the user last touched.
                         if shift_held {
-                            outcome.select = Some((id.clone(), true));
+                            outcome.select = Some((id.to_owned(), true));
                         }
-                        outcome.focus = Some(id.clone());
+                        outcome.focus = Some(id.to_owned());
                     }
                     response.context_menu(|ui| {
                         let block = edit_block_reason(entry, elevated);
@@ -487,7 +487,7 @@ pub(super) fn table(
                             None => toggle,
                         };
                         if toggle.clicked() {
-                            outcome.toggle = Some((id.clone(), !entry.enabled));
+                            outcome.toggle = Some((id.to_owned(), !entry.enabled));
                             ui.close();
                         }
                         ui.menu_button("Copy", |ui| {
@@ -525,7 +525,7 @@ pub(super) fn table(
                             None => delete,
                         };
                         if delete.clicked() {
-                            outcome.delete.push(id.clone());
+                            outcome.delete.push(id.to_owned());
                             ui.close();
                         }
                     });
@@ -619,7 +619,9 @@ fn owner_cell(ui: &mut Ui, name: &str, dim: bool) -> bool {
     let response = quiet_text_button(ui, label);
     crate::ui::focus_ring(ui, &response, 4);
     response
-        .on_hover_text(format!("Go to {name} in Applications"))
+        .on_hover_ui(|ui| {
+            ui.label(format!("Go to {name} in Applications"));
+        })
         .clicked()
 }
 

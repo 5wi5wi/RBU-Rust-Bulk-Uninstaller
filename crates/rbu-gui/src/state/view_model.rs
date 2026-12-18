@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::PathBuf;
 
 use rbu_core::util::{format_bytes, InstallOwnerIndex};
@@ -247,16 +247,15 @@ impl AppListModel {
     }
 
     pub fn recompute(&mut self) {
-        self.hidden_installed = self
-            .apps
-            .iter()
-            .filter(|app| self.hidden.contains(&app.id))
-            .count();
-        let terms: Vec<String> = self
-            .search
-            .split_whitespace()
-            .map(str::to_lowercase)
-            .collect();
+        self.hidden_installed = if self.hidden.is_empty() {
+            0
+        } else {
+            self.apps
+                .iter()
+                .filter(|app| self.hidden.contains(&app.id))
+                .count()
+        };
+        let lowered_search = (!self.search.trim().is_empty()).then(|| self.search.to_lowercase());
         self.filtered_indices = (0..self.apps.len())
             .filter(|index| {
                 let app = &self.apps[*index];
@@ -265,10 +264,12 @@ impl AppListModel {
                     && self
                         .filters
                         .matches_with_dead(app, self.dead_registry.contains(&app.id))
-                    && terms.iter().all(|term| {
-                        self.haystacks
-                            .get(*index)
-                            .is_some_and(|hay| hay.contains(term))
+                    && lowered_search.as_deref().is_none_or(|search| {
+                        search.split_whitespace().all(|term| {
+                            self.haystacks
+                                .get(*index)
+                                .is_some_and(|hay| hay.contains(term))
+                        })
                     })
             })
             .collect();
@@ -283,22 +284,24 @@ impl AppListModel {
             &self.sort,
             &self.notes,
         );
-        let visible: BTreeSet<&str> = self
-            .filtered_indices
-            .iter()
-            .map(|index| self.apps[*index].id.as_str())
-            .collect();
-        self.selected.retain(|id| visible.contains(id.as_str()));
-        self.focused = self
-            .focused
-            .take()
-            .filter(|id| visible.contains(id.as_str()));
-        // A filtered-out anchor can no longer extend a range: Shift+Click then
-        // falls back to a plain toggle.
-        self.anchor = self
-            .anchor
-            .take()
-            .filter(|id| visible.contains(id.as_str()));
+        if !self.selected.is_empty() || self.focused.is_some() || self.anchor.is_some() {
+            let visible: HashSet<&str> = self
+                .filtered_indices
+                .iter()
+                .map(|index| self.apps[*index].id.as_str())
+                .collect();
+            self.selected.retain(|id| visible.contains(id.as_str()));
+            self.focused = self
+                .focused
+                .take()
+                .filter(|id| visible.contains(id.as_str()));
+            // A filtered-out anchor can no longer extend a range: Shift+Click then
+            // falls back to a plain toggle.
+            self.anchor = self
+                .anchor
+                .take()
+                .filter(|id| visible.contains(id.as_str()));
+        }
         self.revision = self.revision.wrapping_add(1);
     }
 

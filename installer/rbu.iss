@@ -41,6 +41,7 @@ UninstallDisplayIcon={app}\rbu-gui.exe
 WizardStyle=modern
 Compression=lzma2/ultra64
 SolidCompression=yes
+LZMAUseSeparateProcess=yes
 ChangesEnvironment=yes
 
 #if Arch == "arm64"

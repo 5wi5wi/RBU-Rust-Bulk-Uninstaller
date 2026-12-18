@@ -20,17 +20,17 @@ rbu-win32 = { path = "crates/rbu-win32" }
 clap = { version = "4.5", features = ["derive"] }
 eframe = { version = "=0.35.0", default-features = false, features = ["default_fonts", "glow", "accesskit"] }
 egui = "=0.35.0"
-egui_extras = "=0.35.0"
+egui_extras = { version = "=0.35.0", default-features = false }
 rayon = "1.12.0"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.11"
-zip = { version = "9", default-features = false, features = ["deflate"] }
+zip = { version = "9", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 tempfile = "3"
 thiserror = "2"
-time = { version = "0.3", features = ["parsing", "serde"] }
+time = { version = "0.3", features = ["serde"] }
 tracing = "0.1"
-tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "std"] }
 windows = "0.62.2"
 winresource = { version = "0.1", default-features = false }
 
@@ -41,9 +41,16 @@ codegen-units = 1
 strip = true
 panic = "abort"
 
+[profile.release.package.rbu-gui]
+opt-level = "s"
+
+[profile.release.package.rbu-cli]
+opt-level = "s"
+
 [profile.profiling]
 inherits = "release"
 debug = true
+strip = "none"
 
 [profile.dev.package."*"]
 debug = false

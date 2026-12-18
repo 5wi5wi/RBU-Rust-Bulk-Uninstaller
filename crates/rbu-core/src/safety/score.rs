@@ -23,25 +23,13 @@ pub fn score_path_with_key(
     key: &str,
     role: &PathRole,
 ) -> SafetyAssessment {
-    let install = app
-        .install_location
-        .as_deref()
-        .map(normalize_path_key)
-        .unwrap_or_default();
-    let leaf = path
-        .file_name()
-        .and_then(|name| name.to_str())
-        .map(normalize_name_key)
-        .unwrap_or_default();
-    let app_name = normalize_name_key(&app.display_name);
-    let publisher = app
-        .publisher
-        .as_deref()
-        .map(normalize_name_key)
-        .unwrap_or_default();
-
     let (level, reason) = match role {
         PathRole::InstallDirectory => {
+            let install = app
+                .install_location
+                .as_deref()
+                .map(normalize_path_key)
+                .unwrap_or_default();
             if !install.is_empty() && key == install.as_str() {
                 (
                     ConfidenceLevel::VeryGood,
@@ -59,6 +47,17 @@ pub fn score_path_with_key(
             "empty publisher folder after removing the app subfolder",
         ),
         PathRole::AppDataDirectory => {
+            let leaf = path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .map(normalize_name_key)
+                .unwrap_or_default();
+            let app_name = normalize_name_key(&app.display_name);
+            let publisher = app
+                .publisher
+                .as_deref()
+                .map(normalize_name_key)
+                .unwrap_or_default();
             if leaf == app_name || (!publisher.is_empty() && leaf == publisher) {
                 (
                     ConfidenceLevel::Good,
@@ -72,10 +71,15 @@ pub fn score_path_with_key(
             }
         }
         PathRole::Shortcut { target } => {
+            let install = app
+                .install_location
+                .as_deref()
+                .map(normalize_path_key)
+                .filter(|install| !install.is_empty());
             let inside_install = target
                 .as_deref()
                 .map(normalize_path_key)
-                .zip((!install.is_empty()).then_some(install.clone()))
+                .zip(install)
                 .is_some_and(|(target, install)| path_is_within(&target, &install));
             if inside_install {
                 (

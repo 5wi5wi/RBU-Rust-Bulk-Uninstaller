@@ -16,78 +16,98 @@ pub fn dedupe(apps: Vec<AppEntry>) -> Vec<AppEntry> {
         return apps;
     }
 
-    let mut groups = UnionFind::new(apps.len());
-    let mut product_codes: HashMap<String, usize> = HashMap::new();
-    let mut locations: HashMap<String, usize> = HashMap::new();
-    let mut identities: HashMap<(String, String, String), usize> = HashMap::new();
+    let has_game = apps.iter().any(|app| app.source.is_game());
+    let keys: Vec<(String, String, String)> = apps
+        .iter()
+        .map(|app| {
+            (
+                normalize_name_key(&app.display_name),
+                normalize_name_key(app.publisher.as_deref().unwrap_or_default()),
+                app.version
+                    .as_deref()
+                    .unwrap_or_default()
+                    .trim()
+                    .to_lowercase(),
+            )
+        })
+        .collect();
+    let mergeable_locations: Vec<Option<String>> = apps
+        .iter()
+        .map(|app| app.install_location.as_deref().and_then(mergeable_location))
+        .collect();
 
-    for (index, app) in apps.iter().enumerate() {
-        if let Some(code) = msi_product_code(app) {
-            match product_codes.entry(code) {
-                std::collections::hash_map::Entry::Occupied(entry) => {
-                    groups.union(index, *entry.get());
+    let mut groups = {
+        let mut groups = UnionFind::new(apps.len());
+        let mut product_codes: HashMap<String, usize> = HashMap::with_capacity(apps.len());
+        let mut locations: HashMap<&str, usize> = HashMap::with_capacity(apps.len());
+        let mut identities: HashMap<(&str, &str, &str), usize> = HashMap::with_capacity(apps.len());
+        let mut name_versions: HashMap<(&str, &str), Vec<usize>> = HashMap::new();
+
+        for (index, app) in apps.iter().enumerate() {
+            if let Some(code) = msi_product_code(app) {
+                match product_codes.entry(code) {
+                    std::collections::hash_map::Entry::Occupied(entry) => {
+                        groups.union(index, *entry.get());
+                    }
+                    std::collections::hash_map::Entry::Vacant(entry) => {
+                        entry.insert(index);
+                    }
                 }
-                std::collections::hash_map::Entry::Vacant(entry) => {
-                    entry.insert(index);
+            }
+
+            if let Some(location) = mergeable_locations[index].as_deref() {
+                match locations.entry(location) {
+                    std::collections::hash_map::Entry::Occupied(entry) => {
+                        groups.union(index, *entry.get());
+                    }
+                    std::collections::hash_map::Entry::Vacant(entry) => {
+                        entry.insert(index);
+                    }
                 }
+            }
+
+            let (name, publisher, version) = &keys[index];
+            if !name.is_empty() && !publisher.is_empty() && !version.is_empty() {
+                match identities.entry((name.as_str(), publisher.as_str(), version.as_str())) {
+                    std::collections::hash_map::Entry::Occupied(entry) => {
+                        groups.union(index, *entry.get());
+                    }
+                    std::collections::hash_map::Entry::Vacant(entry) => {
+                        entry.insert(index);
+                    }
+                }
+            }
+            if has_game && !name.is_empty() && !version.is_empty() {
+                name_versions
+                    .entry((name.as_str(), version.as_str()))
+                    .or_default()
+                    .push(index);
             }
         }
 
-        if let Some(location) = app.install_location.as_deref().and_then(mergeable_location) {
-            match locations.entry(location) {
-                std::collections::hash_map::Entry::Occupied(entry) => {
-                    groups.union(index, *entry.get());
-                }
-                std::collections::hash_map::Entry::Vacant(entry) => {
-                    entry.insert(index);
+        // Launcher metadata and the Uninstall registry sometimes describe the same
+        // installation while one side lacks a publisher. When a game provider is
+        // involved, match on normalized name and version, but never across two
+        // different concrete install locations.
+        for indexes in name_versions.values() {
+            if indexes.len() < 2 || !indexes.iter().any(|&index| apps[index].source.is_game()) {
+                continue;
+            }
+            for (position, &left) in indexes.iter().enumerate() {
+                for &right in &indexes[position + 1..] {
+                    if (apps[left].source.is_game() || apps[right].source.is_game())
+                        && locations_compatible(
+                            mergeable_locations[left].as_deref(),
+                            mergeable_locations[right].as_deref(),
+                        )
+                    {
+                        groups.union(left, right);
+                    }
                 }
             }
         }
-
-        let name = normalize_name_key(&app.display_name);
-        let publisher = normalize_name_key(app.publisher.as_deref().unwrap_or_default());
-        let version = app
-            .version
-            .as_deref()
-            .unwrap_or_default()
-            .trim()
-            .to_lowercase();
-        if !name.is_empty() && !publisher.is_empty() && !version.is_empty() {
-            match identities.entry((name, publisher, version)) {
-                std::collections::hash_map::Entry::Occupied(entry) => {
-                    groups.union(index, *entry.get());
-                }
-                std::collections::hash_map::Entry::Vacant(entry) => {
-                    entry.insert(index);
-                }
-            }
-        }
-    }
-
-    // Launcher metadata and the Uninstall registry sometimes describe the same
-    // installation while one side lacks a publisher. When a game provider is
-    // involved, match on normalized name and version, but never across two
-    // different concrete install locations.
-    let mut name_versions: HashMap<(String, String), Vec<usize>> = HashMap::new();
-    for (index, app) in apps.iter().enumerate() {
-        if let Some(key) = name_version_key(app) {
-            name_versions.entry(key).or_default().push(index);
-        }
-    }
-    for indexes in name_versions.values() {
-        if indexes.len() < 2 || !indexes.iter().any(|&index| apps[index].source.is_game()) {
-            continue;
-        }
-        for (position, &left) in indexes.iter().enumerate() {
-            for &right in &indexes[position + 1..] {
-                if (apps[left].source.is_game() || apps[right].source.is_game())
-                    && locations_compatible(&apps[left], &apps[right])
-                {
-                    groups.union(left, right);
-                }
-            }
-        }
-    }
+        groups
+    };
 
     let mut buckets: BTreeMap<usize, Vec<AppEntry>> = BTreeMap::new();
     for (index, app) in apps.into_iter().enumerate() {
@@ -203,24 +223,10 @@ fn fill<T: Clone>(target: &mut Option<T>, source: &Option<T>) {
     }
 }
 
-fn name_version_key(app: &AppEntry) -> Option<(String, String)> {
-    let name = normalize_name_key(&app.display_name);
-    let version = app.version.as_deref()?.trim().to_lowercase();
-    (!name.is_empty() && !version.is_empty()).then_some((name, version))
-}
-
 /// Two locations can describe one install when at least one side records none,
 /// but two different concrete locations always describe different installs.
-fn locations_compatible(left: &AppEntry, right: &AppEntry) -> bool {
-    match (
-        left.install_location
-            .as_deref()
-            .and_then(mergeable_location),
-        right
-            .install_location
-            .as_deref()
-            .and_then(mergeable_location),
-    ) {
+fn locations_compatible(left: Option<&str>, right: Option<&str>) -> bool {
+    match (left, right) {
         (Some(left), Some(right)) => left == right,
         _ => true,
     }
@@ -278,7 +284,7 @@ fn installer_priority(installer: InstallerType) -> u8 {
 
 fn mergeable_location(path: &Path) -> Option<String> {
     let key = normalize_path_key(path);
-    let generic = [
+    const GENERIC_LOCATIONS: [&str; 6] = [
         r"c:\windows",
         r"c:\programdata",
         r"c:\program files",
@@ -286,7 +292,7 @@ fn mergeable_location(path: &Path) -> Option<String> {
         r"c:\users",
         r"c:\users\public",
     ];
-    if generic.contains(&key.as_str()) {
+    if GENERIC_LOCATIONS.contains(&key.as_str()) {
         return None;
     }
     let named_components = path

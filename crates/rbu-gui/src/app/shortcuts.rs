@@ -43,14 +43,12 @@ impl RbuApp {
             match self.tab {
                 Tab::Startup => {
                     if !self.startup.busy {
-                        self.startup.loading = true;
-                        let _ = self.command_tx.send(GuiCommand::LoadStartup);
+                        self.request_startup_load();
                     }
                 }
                 Tab::Applications | Tab::Hidden => {
                     if !self.scanning {
-                        self.scanning = true;
-                        let _ = self.command_tx.send(GuiCommand::Rescan);
+                        self.request_rescan();
                     }
                 }
             }
@@ -325,5 +323,32 @@ mod tests {
             command_rx.try_recv().is_err(),
             "F5 on Startup dispatches nothing while busy"
         );
+    }
+
+    #[test]
+    fn dead_worker_channel_rolls_back_scanning_on_f5() {
+        let ctx = egui::Context::default();
+        let mut app = test_app(&ctx);
+        let (command_tx, command_rx) = std::sync::mpsc::channel::<GuiCommand>();
+        drop(command_rx);
+        app.command_tx = command_tx;
+
+        press_f5(&mut app, &ctx);
+        assert!(!app.scanning);
+        assert!(app.status.as_ref().is_some_and(|status| status.error));
+    }
+
+    #[test]
+    fn dead_worker_channel_rolls_back_startup_loading_on_f5() {
+        let ctx = egui::Context::default();
+        let mut app = test_app(&ctx);
+        app.tab = Tab::Startup;
+        let (command_tx, command_rx) = std::sync::mpsc::channel::<GuiCommand>();
+        drop(command_rx);
+        app.command_tx = command_tx;
+
+        press_f5(&mut app, &ctx);
+        assert!(!app.startup.loading);
+        assert!(app.status.as_ref().is_some_and(|status| status.error));
     }
 }

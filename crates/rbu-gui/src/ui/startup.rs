@@ -279,6 +279,31 @@ impl StartupUiState {
     }
 }
 
+fn send_startup_load(state: &mut StartupUiState, commands: &Sender<GuiCommand>) {
+    state.loading = true;
+    if commands.send(GuiCommand::LoadStartup).is_err() {
+        state.loading = false;
+        state.error = Some("The engine worker is not running.".to_owned());
+    }
+}
+
+fn send_startup_toggle(
+    state: &mut StartupUiState,
+    commands: &Sender<GuiCommand>,
+    id: String,
+    enabled: bool,
+) {
+    state.busy = true;
+    state.error = None;
+    if commands
+        .send(GuiCommand::SetStartup { id, enabled })
+        .is_err()
+    {
+        state.busy = false;
+        state.error = Some("The engine worker is not running.".to_owned());
+    }
+}
+
 /// The Startup tab: the unified command bar, the table card, and the docked
 /// Inspector's target.
 pub fn show(
@@ -301,8 +326,7 @@ pub fn show(
     let plan = state.bulk_plan(elevated);
     let bar = chrome::toolbar(ui, state, &plan);
     if bar.rescan && !state.busy {
-        state.loading = true;
-        let _ = context.commands.send(GuiCommand::LoadStartup);
+        send_startup_load(state, context.commands);
     }
     if let Some(action) = bar.action {
         match action {
@@ -395,8 +419,7 @@ pub fn show(
         state.sort.toggle(column);
     }
     if outcome.refresh {
-        state.loading = true;
-        let _ = context.commands.send(GuiCommand::LoadStartup);
+        send_startup_load(state, context.commands);
     }
     if let Some((id, extend)) = outcome.select {
         if extend {
@@ -417,11 +440,7 @@ pub fn show(
         actions.push(StartupAction::GoToApp { app_id });
     }
     if let Some((id, enabled)) = outcome.toggle {
-        state.busy = true;
-        state.error = None;
-        let _ = context
-            .commands
-            .send(GuiCommand::SetStartup { id, enabled });
+        send_startup_toggle(state, context.commands, id, enabled);
     }
     if !outcome.delete.is_empty() {
         state.delete_targets = outcome.delete;

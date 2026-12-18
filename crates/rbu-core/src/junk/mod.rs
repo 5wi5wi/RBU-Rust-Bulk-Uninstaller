@@ -83,12 +83,11 @@ impl JunkScanner {
         }
 
         report.candidates = candidates.into_values().collect();
-        report.candidates.sort_by(|left, right| {
-            right.confidence.cmp(&left.confidence).then_with(|| {
-                left.display
-                    .to_lowercase()
-                    .cmp(&right.display.to_lowercase())
-            })
+        report.candidates.sort_by_cached_key(|candidate| {
+            (
+                std::cmp::Reverse(candidate.confidence),
+                candidate.display.to_lowercase(),
+            )
         });
         report
     }

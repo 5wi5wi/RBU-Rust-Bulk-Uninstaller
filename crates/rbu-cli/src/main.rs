@@ -17,13 +17,31 @@ use crate::exit::ExitStatus;
 /// Opt-in tracing: silent unless `RUST_LOG` is set. Logs go to stderr so
 /// `--json` output on stdout stays clean.
 fn init_tracing() {
-    if std::env::var_os("RUST_LOG").is_none() {
+    let Some(raw) = std::env::var("RUST_LOG").ok() else {
         return;
+    };
+    use tracing_subscriber::filter::{LevelFilter, Targets};
+    use tracing_subscriber::prelude::*;
+
+    let mut filter = Targets::new().with_default(LevelFilter::ERROR);
+    for directive in raw
+        .split(',')
+        .map(str::trim)
+        .filter(|part| !part.is_empty())
+    {
+        if let Ok(level) = directive.parse::<LevelFilter>() {
+            filter = filter.with_default(level);
+        } else if let Ok(parsed) = directive.parse::<Targets>() {
+            filter.extend(parsed);
+        }
     }
-    let _ = tracing_subscriber::fmt()
-        .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
-        .with_writer(std::io::stderr)
-        .with_span_events(tracing_subscriber::fmt::format::FmtSpan::CLOSE)
+    let _ = tracing_subscriber::registry()
+        .with(
+            tracing_subscriber::fmt::layer()
+                .with_writer(std::io::stderr)
+                .with_span_events(tracing_subscriber::fmt::format::FmtSpan::CLOSE),
+        )
+        .with(filter)
         .try_init();
 }
 

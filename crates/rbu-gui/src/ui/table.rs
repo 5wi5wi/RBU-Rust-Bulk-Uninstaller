@@ -299,8 +299,8 @@ pub fn show(
                 body.rows(ROW_HEIGHT, model.filtered_indices.len(), |mut row| {
                     let index = model.filtered_indices[row.index()];
                     let app = &model.apps[index];
-                    let app_id = app.id.clone();
-                    row.set_selected(model.focused.as_deref() == Some(app_id.as_str()));
+                    let app_id = app.id.as_str();
+                    row.set_selected(model.focused.as_deref() == Some(app_id));
                     let mut view = rows::RowView {
                         model,
                         app,

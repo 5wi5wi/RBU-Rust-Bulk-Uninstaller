@@ -65,7 +65,10 @@ fn generic_tokens_only(name: &str) -> bool {
         .filter(|token| !token.is_empty())
     {
         saw_token = true;
-        if !GENERIC_TOKENS.contains(&token.to_lowercase().as_str()) {
+        if !GENERIC_TOKENS
+            .iter()
+            .any(|generic| generic.eq_ignore_ascii_case(token))
+        {
             return false;
         }
     }

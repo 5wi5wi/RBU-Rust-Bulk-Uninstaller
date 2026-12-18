@@ -67,6 +67,7 @@ pub struct ProgramFilesScanner {
     fs: Arc<dyn FileSystem>,
     paths: SystemPaths,
     roots: Vec<PathBuf>,
+    normalized_roots: Vec<String>,
 }
 
 impl ProgramFilesScanner {
@@ -80,14 +81,20 @@ impl ProgramFilesScanner {
 
     pub fn with_roots(fs: Arc<dyn FileSystem>, paths: &SystemPaths, roots: Vec<PathBuf>) -> Self {
         let mut seen = HashSet::new();
-        let roots = roots
-            .into_iter()
-            .filter(|root| seen.insert(normalize_path_key(root)))
-            .collect();
+        let mut unique_roots = Vec::new();
+        let mut normalized_roots = Vec::new();
+        for root in roots {
+            let key = normalize_path_key(&root);
+            if seen.insert(key.clone()) {
+                unique_roots.push(root);
+                normalized_roots.push(key);
+            }
+        }
         Self {
             fs,
             paths: paths.clone(),
-            roots,
+            roots: unique_roots,
+            normalized_roots,
         }
     }
 
@@ -263,9 +270,7 @@ impl ProgramFilesScanner {
             return false;
         };
         let parent = normalize_path_key(parent);
-        self.roots
-            .iter()
-            .any(|root| normalize_path_key(root) == parent)
+        self.normalized_roots.iter().any(|root| root == &parent)
     }
 }
 

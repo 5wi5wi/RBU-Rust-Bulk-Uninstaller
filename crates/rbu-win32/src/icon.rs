@@ -185,7 +185,7 @@ fn image_from_icon(icon: &OwnedIcon) -> Result<IconImage, Win32Error> {
     Ok(IconImage {
         width,
         height,
-        rgba: rgba_from_bgra(width, height, &color_pixels, mask_pixels.as_deref()),
+        rgba: rgba_from_bgra(width, height, color_pixels, mask_pixels.as_deref()),
     })
 }
 
@@ -224,34 +224,41 @@ fn read_pixels(dc: HDC, bitmap: HBITMAP, width: u32, height: u32) -> Result<Vec<
     Ok(pixels)
 }
 
-fn rgba_from_bgra(width: u32, height: u32, color: &[u8], mask: Option<&[u8]>) -> Vec<u8> {
+fn rgba_from_bgra(width: u32, height: u32, mut color: Vec<u8>, mask: Option<&[u8]>) -> Vec<u8> {
     let pixel_count = width as usize * height as usize;
-    let mut rgba = vec![0u8; pixel_count * 4];
+    color.truncate(pixel_count * 4);
     let has_alpha = color
         .as_chunks::<4>()
         .0
         .iter()
         .any(|&[_, _, _, alpha]| alpha != 0);
 
-    for index in 0..pixel_count {
-        let offset = index * 4;
-        let blue = color[offset];
-        let green = color[offset + 1];
-        let red = color[offset + 2];
+    for (index, pixel) in color
+        .as_chunks_mut::<4>()
+        .0
+        .iter_mut()
+        .enumerate()
+        .take(pixel_count)
+    {
+        let blue = pixel[0];
+        let green = pixel[1];
+        let red = pixel[2];
         let alpha = if has_alpha {
-            color[offset + 3]
+            pixel[3]
         } else {
-            mask.and_then(|pixels| pixels.get(offset))
+            mask.and_then(|pixels| pixels.get(index * 4))
                 .map_or(255, |value| if *value == 0 { 255 } else { 0 })
         };
         if alpha != 0 {
-            rgba[offset] = red;
-            rgba[offset + 1] = green;
-            rgba[offset + 2] = blue;
-            rgba[offset + 3] = alpha;
+            pixel[0] = red;
+            pixel[1] = green;
+            pixel[2] = blue;
+            pixel[3] = alpha;
+        } else {
+            pixel.fill(0);
         }
     }
-    rgba
+    color
 }
 
 fn wide(path: &Path) -> Vec<u16> {
@@ -315,7 +322,7 @@ mod tests {
     fn converts_bgra_and_mask_alpha() {
         let color = [10, 20, 30, 0, 40, 50, 60, 0];
         let mask = [0u8, 0, 0, 0, 255, 0, 0, 0];
-        let rgba = rgba_from_bgra(2, 1, &color, Some(&mask));
+        let rgba = rgba_from_bgra(2, 1, color.to_vec(), Some(&mask));
         assert_eq!(&rgba[0..4], &[30, 20, 10, 255]);
         assert_eq!(&rgba[4..8], &[0, 0, 0, 0]);
     }
@@ -323,7 +330,7 @@ mod tests {
     #[test]
     fn keeps_real_alpha() {
         let color = [1, 2, 3, 128];
-        let rgba = rgba_from_bgra(1, 1, &color, None);
+        let rgba = rgba_from_bgra(1, 1, color.to_vec(), None);
         assert_eq!(rgba, vec![3, 2, 1, 128]);
     }
 }

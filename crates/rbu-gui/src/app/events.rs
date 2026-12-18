@@ -7,7 +7,21 @@ impl RbuApp {
         for _ in 0..500 {
             let event = match self.event_rx.try_recv() {
                 Ok(event) => event,
-                Err(_) => break,
+                Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    if self.scanning
+                        || self.startup.loading
+                        || self.startup.busy
+                        || self.startup.batch_pending
+                    {
+                        self.scanning = false;
+                        self.startup.loading = false;
+                        self.startup.busy = false;
+                        self.startup.batch_pending = false;
+                        self.set_error("The engine worker is not running.");
+                    }
+                    break;
+                }
             };
             match event {
                 GuiEvent::Ready {
@@ -41,8 +55,7 @@ impl RbuApp {
                         );
                     }
                     if self.tab == Tab::Startup {
-                        self.startup.loading = true;
-                        let _ = self.command_tx.send(GuiCommand::LoadStartup);
+                        self.request_startup_load();
                     }
                 }
                 GuiEvent::ScanStarted => {

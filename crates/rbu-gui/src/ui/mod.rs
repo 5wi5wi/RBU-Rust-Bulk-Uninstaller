@@ -189,7 +189,9 @@ pub fn app_icon(
         return;
     }
     initial_tile(ui, &app.display_name, size, false).on_hover_text(&app.display_name);
-    icons.request(app, requests);
+    if !icons.is_known(&app.id) {
+        icons.request(app, requests);
+    }
 }
 
 /// Startup entry icon: the entry's own executable, else the linked app's icon,
@@ -212,9 +214,13 @@ pub fn startup_icon(
     }
     // Request both sources: a command whose own executable yields no icon still
     // picks up the owning app's icon once that texture arrives.
-    icons.request_spec(&entry.id, startup_icon_spec(entry), requests);
+    if !icons.is_known(&entry.id) {
+        icons.request_spec(&entry.id, startup_icon_spec(entry), requests);
+    }
     if let Some(app) = owner {
-        icons.request(app, requests);
+        if !icons.is_known(&app.id) {
+            icons.request(app, requests);
+        }
     }
 }
 

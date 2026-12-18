@@ -32,7 +32,7 @@ fn shows_uninstall(show_hidden: bool) -> bool {
 pub(super) fn show(response: egui::Response, view: &mut RowView<'_>) {
     response.context_menu(|ui| {
         if ui.button("Show details").clicked() {
-            view.actions.push(RowAction::Focus(view.app_id.clone()));
+            view.actions.push(RowAction::Focus(view.app_id.to_owned()));
             ui.close();
         }
         ui.separator();
@@ -42,7 +42,7 @@ pub(super) fn show(response: egui::Response, view: &mut RowView<'_>) {
             .clicked()
         {
             view.actions
-                .push(RowAction::OpenInstallDir(view.app_id.clone()));
+                .push(RowAction::OpenInstallDir(view.app_id.to_owned()));
             ui.close();
         }
         if ui
@@ -53,13 +53,13 @@ pub(super) fn show(response: egui::Response, view: &mut RowView<'_>) {
             .clicked()
         {
             view.actions
-                .push(RowAction::OpenRegedit(view.app_id.clone()));
+                .push(RowAction::OpenRegedit(view.app_id.to_owned()));
             ui.close();
         }
         // On-demand Authenticode check for this one row: enabled
         // whenever a local uninstaller resolved at scan time.
-        let has_uninstaller = view.model.has_uninstaller(&view.app_id);
-        let verifying = view.model.is_verifying(&view.app_id);
+        let has_uninstaller = view.model.has_uninstaller(view.app_id);
+        let verifying = view.model.is_verifying(view.app_id);
         let verify_label = if verifying {
             "Verifying signature…"
         } else {
@@ -78,11 +78,12 @@ pub(super) fn show(response: egui::Response, view: &mut RowView<'_>) {
             .clicked()
         {
             view.actions
-                .push(RowAction::VerifySignature(view.app_id.clone()));
+                .push(RowAction::VerifySignature(view.app_id.to_owned()));
             ui.close();
         }
         if ui.button("Search web").clicked() {
-            view.actions.push(RowAction::SearchWeb(view.app_id.clone()));
+            view.actions
+                .push(RowAction::SearchWeb(view.app_id.to_owned()));
             ui.close();
         }
         ui.menu_button("Copy", |ui| {
@@ -140,7 +141,7 @@ pub(super) fn show(response: egui::Response, view: &mut RowView<'_>) {
                 .clicked()
             {
                 view.actions
-                    .push(RowAction::CopyUninstallerDigest(view.app_id.clone()));
+                    .push(RowAction::CopyUninstallerDigest(view.app_id.to_owned()));
                 ui.close();
             }
             copy_item(
@@ -161,7 +162,8 @@ pub(super) fn show(response: egui::Response, view: &mut RowView<'_>) {
             );
         });
         if ui.button("Edit custom note").clicked() {
-            view.actions.push(RowAction::EditNote(view.app_id.clone()));
+            view.actions
+                .push(RowAction::EditNote(view.app_id.to_owned()));
             ui.close();
         }
         ui.separator();
@@ -182,11 +184,11 @@ pub(super) fn show(response: egui::Response, view: &mut RowView<'_>) {
 
         // Hiding is bulk-aware: right-clicking inside a multi-row
         // selection acts on the whole selection.
-        let bulk = view.model.selected.contains(&view.app_id) && view.model.selected.len() > 1;
+        let bulk = view.model.selected.contains(view.app_id) && view.model.selected.len() > 1;
         let targets: Vec<String> = if bulk {
             view.model.selected.iter().cloned().collect()
         } else {
-            vec![view.app_id.clone()]
+            vec![view.app_id.to_owned()]
         };
         let count = targets.len();
         let label = hide_label(view.model.show_hidden, count);
@@ -201,8 +203,8 @@ pub(super) fn show(response: egui::Response, view: &mut RowView<'_>) {
         }
 
         if ui
-            .button(protect_label(view.model.is_protected(&view.app_id)))
-            .on_hover_text(if view.model.is_protected(&view.app_id) {
+            .button(protect_label(view.model.is_protected(view.app_id)))
+            .on_hover_text(if view.model.is_protected(view.app_id) {
                 "Include the app in bulk uninstalls again"
             } else {
                 "Exclude the app from bulk uninstalls and uninstall queues"
@@ -210,12 +212,12 @@ pub(super) fn show(response: egui::Response, view: &mut RowView<'_>) {
             .clicked()
         {
             view.actions
-                .push(RowAction::ToggleProtect(view.app_id.clone()));
+                .push(RowAction::ToggleProtect(view.app_id.to_owned()));
             ui.close();
         }
 
-        if view.model.is_dead_registry(&view.app_id) {
-            let selected_dead = if view.model.selected.contains(&view.app_id) {
+        if view.model.is_dead_registry(view.app_id) {
+            let selected_dead = if view.model.selected.contains(view.app_id) {
                 view.model
                     .selected
                     .iter()
@@ -234,7 +236,7 @@ pub(super) fn show(response: egui::Response, view: &mut RowView<'_>) {
                 .clicked()
             {
                 view.actions
-                    .push(RowAction::RemoveDeadRegistry(view.app_id.clone()));
+                    .push(RowAction::RemoveDeadRegistry(view.app_id.to_owned()));
                 ui.close();
             }
         }
@@ -242,13 +244,14 @@ pub(super) fn show(response: egui::Response, view: &mut RowView<'_>) {
             ui.separator();
             // Protected apps are refused by the queue, so the item explains the
             // block instead of silently doing nothing.
-            let protected = view.model.is_protected(&view.app_id);
+            let protected = view.model.is_protected(view.app_id);
             if ui
                 .add_enabled(!protected, egui::Button::new("Uninstall"))
                 .on_disabled_hover_text("Unprotect the app to uninstall it")
                 .clicked()
             {
-                view.actions.push(RowAction::Uninstall(view.app_id.clone()));
+                view.actions
+                    .push(RowAction::Uninstall(view.app_id.to_owned()));
                 ui.close();
             }
         }
