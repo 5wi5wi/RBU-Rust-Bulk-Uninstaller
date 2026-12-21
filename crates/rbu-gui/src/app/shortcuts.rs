@@ -190,6 +190,7 @@ mod tests {
             collapsed_groups: BTreeSet::new(),
             column_visibility: ColumnVisibility::default(),
             hover_sync: HoverSync::default(),
+            flat_rows: crate::state::grouping::FlatRowsCache::default(),
             enrichment_active: false,
             enrichment_generation: 0,
             treemap: Default::default(),
@@ -540,6 +541,53 @@ mod tests {
         );
         assert_eq!(app.model.selected.len(), 3);
         assert!(app.model.selected.contains("beta"));
+    }
+
+    #[test]
+    fn grouped_arrow_keys_skip_a_collapsed_focused_group_and_scroll_to_the_visible_leaf() {
+        let ctx = egui::Context::default();
+        let mut app = test_app(&ctx);
+        app.model.set_apps(vec![
+            AppEntry::new("alpha", "Alpha", rbu_core::AppSource::Registry),
+            AppEntry::new("beta", "Beta", rbu_core::AppSource::Registry),
+            AppEntry::new("gamma", "Gamma", rbu_core::AppSource::Msi),
+        ]);
+        app.group_by = GroupBy::Source;
+        app.collapsed_groups = BTreeSet::from(["source:registry".to_owned()]);
+        app.model.focus("alpha");
+
+        let key = |key: egui::Key, app: &mut RbuApp| {
+            let input = egui::RawInput {
+                events: vec![egui::Event::Key {
+                    key,
+                    physical_key: Some(key),
+                    pressed: true,
+                    repeat: false,
+                    modifiers: egui::Modifiers::NONE,
+                }],
+                ..Default::default()
+            };
+            let _ = ctx.run_ui(input, |_ui| app.handle_shortcuts(&ctx));
+        };
+        key(egui::Key::ArrowDown, &mut app);
+        assert_eq!(app.model.focused.as_deref(), Some("gamma"));
+        assert_eq!(
+            app.scroll_to_focused
+                .as_ref()
+                .map(|scroll| { (scroll.id.as_str(), scroll.align) }),
+            Some(("gamma", None)),
+            "Down from a collapsed focused app lands on the visible leaf with minimal scroll"
+        );
+
+        app.scroll_to_focused = None;
+        key(egui::Key::ArrowUp, &mut app);
+        assert_eq!(app.model.focused.as_deref(), Some("gamma"));
+        assert_eq!(
+            app.scroll_to_focused
+                .as_ref()
+                .map(|scroll| scroll.id.as_str()),
+            Some("gamma")
+        );
     }
 
     #[test]

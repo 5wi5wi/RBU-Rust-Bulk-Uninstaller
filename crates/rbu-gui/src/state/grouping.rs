@@ -30,6 +30,46 @@ pub enum FlatRow {
     App(usize),
 }
 
+/// Cache for [`flatten`] keyed on the model revision, grouping mode and the
+/// collapsed-group set. The table runs every frame; an unchanged revision must
+/// reuse the already-flattened rows instead of allocating headers and a new Vec.
+#[derive(Default)]
+pub struct FlatRowsCache {
+    revision: u64,
+    group_by: GroupBy,
+    collapsed: BTreeSet<String>,
+    rows: Vec<FlatRow>,
+    valid: bool,
+}
+
+impl FlatRowsCache {
+    pub fn refresh(
+        &mut self,
+        revision: u64,
+        apps: &[AppEntry],
+        filtered_indices: &[usize],
+        group_by: GroupBy,
+        collapsed: &BTreeSet<String>,
+    ) {
+        if self.valid
+            && self.revision == revision
+            && self.group_by == group_by
+            && self.collapsed == *collapsed
+        {
+            return;
+        }
+        self.rows = flatten(apps, filtered_indices, group_by, collapsed);
+        self.revision = revision;
+        self.group_by = group_by;
+        self.collapsed.clone_from(collapsed);
+        self.valid = true;
+    }
+
+    pub fn rows(&self) -> &[FlatRow] {
+        &self.rows
+    }
+}
+
 struct GroupIdentity {
     key: String,
     label: String,
@@ -448,5 +488,37 @@ mod tests {
             groups(&rows),
             vec![("size:unknown", "Unknown size", 1, None, false)]
         );
+    }
+
+    #[test]
+    fn flat_rows_cache_reuses_rows_until_revision_grouping_or_collapse_changes() {
+        let apps = vec![
+            app("Alpha", AppSource::Registry),
+            app("Beta", AppSource::Msi),
+        ];
+        let filtered = [0, 1];
+        let empty = BTreeSet::new();
+        let mut cache = FlatRowsCache::default();
+        cache.refresh(7, &apps, &filtered, GroupBy::Source, &empty);
+        let initial_ptr = cache.rows().as_ptr();
+        assert_eq!(cache.rows().len(), 4);
+
+        // Same revision/grouping/collapsed set: the frame must not reallocate.
+        cache.refresh(7, &apps, &filtered, GroupBy::Source, &empty);
+        assert_eq!(cache.rows().as_ptr(), initial_ptr);
+
+        cache.refresh(8, &apps, &filtered, GroupBy::Source, &empty);
+        let new_revision_ptr = cache.rows().as_ptr();
+        assert_ne!(new_revision_ptr, initial_ptr);
+
+        let collapsed = BTreeSet::from(["source:registry".to_owned()]);
+        cache.refresh(8, &apps, &filtered, GroupBy::Source, &collapsed);
+        let collapsed_ptr = cache.rows().as_ptr();
+        assert_ne!(collapsed_ptr, new_revision_ptr);
+        assert_eq!(cache.rows().len(), 3);
+
+        cache.refresh(8, &apps, &filtered, GroupBy::None, &collapsed);
+        assert_ne!(cache.rows().as_ptr(), collapsed_ptr);
+        assert_eq!(cache.rows().len(), 2);
     }
 }

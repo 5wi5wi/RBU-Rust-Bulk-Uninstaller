@@ -119,11 +119,7 @@ pub(super) fn row(
         // against the layer directly instead of `Ui::rect_contains_pointer`.
         let pointer_hover = ui.ctx().rect_contains_pointer(ui.layer_id(), hover_rect);
         if pointer_hover {
-            let changed = view.hover_sync.table.as_deref() != Some(view.app_id);
             view.hover_sync.table = Some(view.app_id.to_owned());
-            if changed {
-                ui.ctx().request_repaint();
-            }
         }
         let synced_hover = view.hover_sync.treemap.as_deref() == Some(view.app_id);
         let hovered = pointer_hover || synced_hover;
@@ -362,11 +358,11 @@ fn boot_cell(
     tokens: &theme::Tokens,
 ) {
     use crate::state::startup::StartupPresence;
-    let (color, tooltip) = match presence {
-        StartupPresence::Enabled => (tokens.success, "Runs at startup (1 enabled)"),
-        StartupPresence::Disabled => (tokens.text_faint, "Startup entry disabled"),
-        StartupPresence::None => (tokens.text_faint, "No startup entry linked"),
+    let color = match presence {
+        StartupPresence::Enabled(_) => tokens.success,
+        StartupPresence::Disabled | StartupPresence::None => tokens.text_faint,
     };
+    let tooltip = boot_tooltip(presence);
     let (rect, response) =
         ui.allocate_exact_size(Vec2::new(ui.available_width(), 16.0), Sense::hover());
     match presence {
@@ -380,7 +376,7 @@ fn boot_cell(
                 color,
             );
         }
-        StartupPresence::Enabled | StartupPresence::Disabled => {
+        StartupPresence::Enabled(_) | StartupPresence::Disabled => {
             let cx = rect.left() + 12.0;
             let cy = rect.center().y;
             let upper = vec![
@@ -401,7 +397,21 @@ fn boot_cell(
                 .add(egui::Shape::convex_polygon(lower, color, Stroke::NONE));
         }
     }
-    response.on_hover_text(tooltip);
+    response.on_hover_text(tooltip.as_ref());
+}
+
+fn boot_tooltip(
+    presence: crate::state::startup::StartupPresence,
+) -> std::borrow::Cow<'static, str> {
+    use crate::state::startup::StartupPresence;
+    match presence {
+        StartupPresence::Enabled(1) => std::borrow::Cow::Borrowed("Runs at startup (1 enabled)"),
+        StartupPresence::Enabled(count) => {
+            std::borrow::Cow::Owned(format!("Runs at startup ({count} enabled)"))
+        }
+        StartupPresence::Disabled => std::borrow::Cow::Borrowed("Startup entry disabled"),
+        StartupPresence::None => std::borrow::Cow::Borrowed("No startup entry linked"),
+    }
 }
 
 /// Paint one collapsible group header row. The content spans every column, so
@@ -923,6 +933,7 @@ mod tests {
                                 inspector_open: false,
                                 hover_sync: &mut hover,
                                 classic_row_tint: false,
+                                flat_rows: None,
                             },
                             &mut actions,
                         );
@@ -965,7 +976,8 @@ mod tests {
         use crate::test_support::texts;
 
         for presence in [
-            StartupPresence::Enabled,
+            StartupPresence::Enabled(1),
+            StartupPresence::Enabled(3),
             StartupPresence::Disabled,
             StartupPresence::None,
         ] {
@@ -1000,12 +1012,28 @@ mod tests {
                     assert_eq!(bolt_paths, 0);
                     assert!(painted_text.iter().any(|(text, _)| text == "—"));
                 }
-                StartupPresence::Enabled | StartupPresence::Disabled => {
+                StartupPresence::Enabled(_) | StartupPresence::Disabled => {
                     assert_eq!(bolt_paths, 2, "lightning bolt is two painted quads");
                     assert!(!painted_text.iter().any(|(text, _)| text == "—"));
                 }
             }
         }
+        assert_eq!(
+            boot_tooltip(StartupPresence::Enabled(1)),
+            "Runs at startup (1 enabled)"
+        );
+        assert_eq!(
+            boot_tooltip(StartupPresence::Enabled(4)),
+            "Runs at startup (4 enabled)"
+        );
+        assert_eq!(
+            boot_tooltip(StartupPresence::Disabled),
+            "Startup entry disabled"
+        );
+        assert_eq!(
+            boot_tooltip(StartupPresence::None),
+            "No startup entry linked"
+        );
     }
 
     #[test]

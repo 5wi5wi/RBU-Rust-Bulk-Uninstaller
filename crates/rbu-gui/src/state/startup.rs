@@ -170,13 +170,14 @@ pub fn view_indices(
 }
 
 /// Whether an installed app is referenced by any effective startup entry.
-/// When several entries map to the same app, any enabled entry wins.
+/// `Enabled(n)` counts the enabled entries linked to the app when at least one
+/// is enabled; otherwise linked entries aggregate to `Disabled`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum StartupPresence {
     #[default]
     None,
     Disabled,
-    Enabled,
+    Enabled(usize),
 }
 
 /// App id -> aggregated startup presence, rendered by the table's Boot column.
@@ -202,7 +203,10 @@ pub fn presence_for_entries(
             .entry(app_id.to_owned())
             .or_insert(StartupPresence::None);
         match (*slot, entry.enabled) {
-            (_, true) => *slot = StartupPresence::Enabled,
+            (StartupPresence::Enabled(count), true) => {
+                *slot = StartupPresence::Enabled(count.saturating_add(1));
+            }
+            (_, true) => *slot = StartupPresence::Enabled(1),
             (StartupPresence::None, false) => *slot = StartupPresence::Disabled,
             _ => {}
         }
@@ -1031,11 +1035,40 @@ mod tests {
         let presence = presence_for_entries(&entries, &owners());
         assert_eq!(
             presence.get("app-acme"),
-            Some(&StartupPresence::Enabled),
-            "any enabled entry makes the owning app Enabled"
+            Some(&StartupPresence::Enabled(1)),
+            "one enabled entry is counted alongside the disabled sibling"
         );
         assert_eq!(presence.get("app-other"), Some(&StartupPresence::Disabled));
         assert_eq!(presence.len(), 2, "unlinked entries add no app presence");
+    }
+
+    #[test]
+    fn presence_counts_every_enabled_entry_for_one_owner() {
+        let entries = vec![
+            entry(
+                "Acme one",
+                r#"C:\Program Files\Acme\acme.exe"#,
+                StartupSource::Run,
+                StartupScope::User,
+                true,
+            ),
+            entry(
+                "Acme two",
+                r#"C:\Program Files\Acme\updater.exe"#,
+                StartupSource::StartupFolder,
+                StartupScope::User,
+                true,
+            ),
+            entry(
+                "Acme three",
+                r#"C:\Program Files\Acme\tray.exe"#,
+                StartupSource::Run,
+                StartupScope::Machine,
+                false,
+            ),
+        ];
+        let presence = presence_for_entries(&entries, &owners());
+        assert_eq!(presence.get("app-acme"), Some(&StartupPresence::Enabled(2)));
     }
 
     #[test]

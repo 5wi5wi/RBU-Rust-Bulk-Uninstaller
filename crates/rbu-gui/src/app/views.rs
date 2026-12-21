@@ -235,6 +235,7 @@ impl RbuApp {
         ui.add_space(4.0);
         let inspector_open = self.tab != Tab::Startup
             && (self.model.focused_app().is_some() || self.inspector_last_app.is_some());
+        self.refresh_flat_rows();
         ui::table::show(
             ui,
             &self.model,
@@ -249,6 +250,7 @@ impl RbuApp {
                 inspector_open,
                 hover_sync: &mut self.hover_sync,
                 classic_row_tint: self.classic_bcu_row_tint,
+                flat_rows: Some(self.flat_rows.rows()),
             },
             &mut actions,
         );

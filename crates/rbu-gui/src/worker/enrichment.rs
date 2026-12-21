@@ -719,4 +719,42 @@ mod tests {
             started.elapsed()
         );
     }
+
+    #[test]
+    fn dropping_a_pool_stuck_in_verification_detaches_within_the_budget() {
+        let (event_tx, _event_rx) = mpsc::channel::<GuiEvent>();
+        let gate = Gate::new();
+        let handle = EnrichmentHandle::spawn(
+            event_tx,
+            Context::default(),
+            Arc::new(SlowVerifier {
+                gate: gate.clone(),
+                status: CertificateStatus::Valid,
+            }),
+            Arc::new(MockFs::base(
+                r"C:\Apps\Stuck\uninstall.exe",
+                r"C:\Apps\Stuck",
+                10,
+                Duration::ZERO,
+            )),
+        );
+        handle.schedule_scan(
+            1,
+            &[pending_app(
+                "stuck",
+                r"C:\Apps\Stuck\uninstall.exe",
+                r"C:\Apps\Stuck",
+            )],
+        );
+        assert!(gate.wait_started(), "the verifier must be parked in-flight");
+        let started = Instant::now();
+        drop(handle);
+        let elapsed = started.elapsed();
+        // Release the detached thread so it can observe shutdown and exit.
+        gate.release();
+        assert!(
+            elapsed < SHUTDOWN_JOIN_BUDGET + Duration::from_millis(250),
+            "a stuck in-flight OS call must detach instead of blocking exit, took {elapsed:?}"
+        );
+    }
 }

@@ -8,6 +8,7 @@ use rbu_core::ProviderFailure;
 use crate::persist::PersistService;
 use crate::state::dead_registry::{DeadRegistryState, DeadRegistryTarget};
 use crate::state::export::ExportState;
+use crate::state::grouping::FlatRowsCache;
 use crate::state::history::{now_seconds, RemovalOutcome, UninstallHistory, UninstallHistoryEntry};
 use crate::state::restart::{self, RestartState, WizardResume};
 use crate::state::settings::{PersistedState, Tab, ThemeSetting, TreemapScale, WindowPlacement};
@@ -95,6 +96,8 @@ pub struct RbuApp {
     collapsed_groups: BTreeSet<String>,
     column_visibility: ColumnVisibility,
     hover_sync: HoverSync,
+    /// Revision-keyed flattened table rows shared by painting and navigation.
+    flat_rows: FlatRowsCache,
     /// Background enrichment is streaming certificate/size results for the
     /// current generation; drives the thin table progress indicator.
     enrichment_active: bool,
@@ -264,6 +267,7 @@ impl RbuApp {
             collapsed_groups: saved.collapsed_groups,
             column_visibility: saved.column_visibility,
             hover_sync: HoverSync::default(),
+            flat_rows: FlatRowsCache::default(),
             enrichment_active: false,
             enrichment_generation: 0,
             treemap: ui::treemap::TreemapCache::default(),
@@ -311,6 +315,19 @@ impl RbuApp {
             self.startup.loading = false;
             self.set_error("The engine worker is not running.");
         }
+    }
+
+    /// Rebuild the cached flattened table rows only when the model revision,
+    /// grouping mode or collapsed set changed since the last frame/action.
+    pub(super) fn refresh_flat_rows(&mut self) {
+        let model = &self.model;
+        self.flat_rows.refresh(
+            model.revision,
+            &model.apps,
+            &model.filtered_indices,
+            self.group_by,
+            &self.collapsed_groups,
+        );
     }
 
     /// Starting options for a new uninstall run: the four persisted preferences

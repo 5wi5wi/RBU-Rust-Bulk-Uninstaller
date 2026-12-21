@@ -618,10 +618,12 @@ pub fn show(
                     // Local tile hover drives the outgoing treemap -> table sync.
                     let local_app_id = hovered
                         .and_then(|index| tiles.get(index))
-                        .and_then(|tile| tile.app_id.clone());
-                    if hover_sync.treemap != local_app_id {
-                        hover_sync.treemap = local_app_id;
-                        ui.ctx().request_repaint();
+                        .and_then(|tile| tile.app_id.as_deref());
+                    if hover_sync.treemap.as_deref() != local_app_id {
+                        hover_sync.treemap = local_app_id.map(str::to_owned);
+                        if hover_sync.treemap != previous_treemap_hover {
+                            ui.ctx().request_repaint();
+                        }
                     }
 
                     for (index, tile) in tiles.iter().enumerate() {
@@ -723,8 +725,10 @@ pub fn show(
                         }
                     }
 
-                    if let (Some(index), Some(pointer)) = (hovered, pointer) {
-                        show_tooltip(ui, model, &tiles[index], total, scale, pointer);
+                    if let Some(index) = hovered {
+                        response.on_hover_ui_at_pointer(|ui| {
+                            show_tooltip(ui, model, &tiles[index], total, scale);
+                        });
                     }
                 });
             output
@@ -832,12 +836,11 @@ fn elide(ctx: &egui::Context, text: &str, font: &FontId, max_width: f32) -> Stri
 }
 
 fn show_tooltip(
-    ui: &Ui,
+    ui: &mut Ui,
     model: &AppListModel,
     tile: &TreemapTile,
     total: u64,
     scale: TreemapScale,
-    pointer: Pos2,
 ) {
     let tokens = *theme::tokens(ui);
     let percent = if total == 0 {
@@ -845,82 +848,67 @@ fn show_tooltip(
     } else {
         tile.bytes as f64 / total as f64 * 100.0
     };
-    egui::Area::new(egui::Id::new("treemap-tooltip"))
-        .order(egui::Order::Tooltip)
-        .fixed_pos(pointer + vec2(0.0, -12.0))
-        .pivot(Align2::LEFT_BOTTOM)
-        .constrain(true)
-        .interactable(false)
-        .show(ui.ctx(), |ui| {
-            egui::Frame::popup(ui.style()).show(ui, |ui| {
-                ui.set_max_width(320.0);
-                match &tile.other {
-                    Some(group) => {
-                        ui.label(theme::semibold("Other", 12.0).color(tokens.text));
-                        ui.label(
-                            egui::RichText::new(format!(
-                                "{} · {:.1}% of shown footprint",
-                                format_size(Some(group.bytes)),
-                                percent
-                            ))
-                            .size(11.0)
-                            .color(tokens.text_muted),
-                        );
-                        ui.label(
-                            egui::RichText::new(format!("{} apps", group.count))
-                                .size(10.5)
-                                .color(tokens.text_faint),
-                        );
-                        for (name, bytes) in &group.samples {
-                            ui.label(
-                                egui::RichText::new(format!(
-                                    "{name} — {}",
-                                    format_size(Some(*bytes))
-                                ))
-                                .size(10.5)
-                                .color(tokens.text_faint),
-                            );
-                        }
-                    }
-                    None => {
-                        let source = tile
-                            .app_id
-                            .as_deref()
-                            .and_then(|id| model.app(id))
-                            .map_or("Other", |app| source_name(app.source));
-                        ui.label(theme::semibold(&tile.label, 12.0).color(tokens.text));
-                        ui.label(
-                            egui::RichText::new(format!(
-                                "{} · {:.1}% of shown footprint",
-                                format_size(Some(tile.bytes)),
-                                percent
-                            ))
-                            .size(11.0)
-                            .color(tokens.text_muted),
-                        );
-                        ui.label(
-                            egui::RichText::new(source)
-                                .size(10.5)
-                                .color(tokens.text_faint),
-                        );
-                        ui.label(
-                            egui::RichText::new("Click to inspect · Ctrl+Click selects")
-                                .size(10.5)
-                                .color(tokens.text_faint),
-                        );
-                        if scale == TreemapScale::Balanced {
-                            ui.label(
-                                egui::RichText::new(
-                                    "Areas scaled for readability · sizes and % are exact",
-                                )
-                                .size(10.5)
-                                .color(tokens.text_faint),
-                            );
-                        }
-                    }
-                }
-            });
-        });
+    ui.set_max_width(320.0);
+    match &tile.other {
+        Some(group) => {
+            ui.label(theme::semibold("Other", 12.0).color(tokens.text));
+            ui.label(
+                egui::RichText::new(format!(
+                    "{} · {:.1}% of shown footprint",
+                    format_size(Some(group.bytes)),
+                    percent
+                ))
+                .size(11.0)
+                .color(tokens.text_muted),
+            );
+            ui.label(
+                egui::RichText::new(format!("{} apps", group.count))
+                    .size(10.5)
+                    .color(tokens.text_faint),
+            );
+            for (name, bytes) in &group.samples {
+                ui.label(
+                    egui::RichText::new(format!("{name} — {}", format_size(Some(*bytes))))
+                        .size(10.5)
+                        .color(tokens.text_faint),
+                );
+            }
+        }
+        None => {
+            let source = tile
+                .app_id
+                .as_deref()
+                .and_then(|id| model.app(id))
+                .map_or("Other", |app| source_name(app.source));
+            ui.label(theme::semibold(&tile.label, 12.0).color(tokens.text));
+            ui.label(
+                egui::RichText::new(format!(
+                    "{} · {:.1}% of shown footprint",
+                    format_size(Some(tile.bytes)),
+                    percent
+                ))
+                .size(11.0)
+                .color(tokens.text_muted),
+            );
+            ui.label(
+                egui::RichText::new(source)
+                    .size(10.5)
+                    .color(tokens.text_faint),
+            );
+            ui.label(
+                egui::RichText::new("Click to inspect · Ctrl+Click selects")
+                    .size(10.5)
+                    .color(tokens.text_faint),
+            );
+            if scale == TreemapScale::Balanced {
+                ui.label(
+                    egui::RichText::new("Areas scaled for readability · sizes and % are exact")
+                        .size(10.5)
+                        .color(tokens.text_faint),
+                );
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1398,7 +1386,14 @@ mod tests {
         expanded: bool,
         height: f32,
     ) -> egui::FullOutput {
+        let time = ctx.data_mut(|data| {
+            let time =
+                data.get_temp_mut_or_insert_with(egui::Id::new("treemap-sync-test-time"), || 0.0);
+            *time += 0.5;
+            *time
+        });
         let input = egui::RawInput {
+            time: Some(time),
             screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(800.0, 460.0))),
             events,
             ..Default::default()
@@ -1472,6 +1467,28 @@ mod tests {
             TREEMAP_DEFAULT_HEIGHT,
         );
         assert_eq!(hover.treemap.as_deref(), Some("app-0"));
+        // Stationary tile hover: with 0ms animations snapped, the hand-off is
+        // unchanged, so no immediate repaint is requested every frame.
+        let mut stationary = None;
+        for _ in 0..12 {
+            stationary = Some(sync_frame(
+                &ctx,
+                &model,
+                &mut cache,
+                &mut hover,
+                Vec::new(),
+                true,
+                TREEMAP_DEFAULT_HEIGHT,
+            ));
+        }
+        let stationary = stationary.expect("stationary frames ran");
+        assert_eq!(hover.treemap.as_deref(), Some("app-0"));
+        assert!(
+            !stationary.viewport_output[&egui::ViewportId::ROOT]
+                .repaint_delay
+                .is_zero(),
+            "stationary tile hover must settle instead of requesting a repaint every frame"
+        );
         let _ = sync_frame(
             &ctx,
             &model,

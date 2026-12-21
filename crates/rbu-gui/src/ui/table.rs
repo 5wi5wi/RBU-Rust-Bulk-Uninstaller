@@ -73,6 +73,9 @@ pub struct TableOptions<'a> {
     pub inspector_open: bool,
     pub hover_sync: &'a mut HoverSync,
     pub classic_row_tint: bool,
+    /// Pre-flattened rows (cached by the app across frames). `None` flattens on
+    /// the spot for standalone callers and tests.
+    pub flat_rows: Option<&'a [FlatRow]>,
 }
 
 /// One-shot request to bring a row into view.
@@ -144,6 +147,7 @@ pub fn show(
         inspector_open,
         hover_sync,
         classic_row_tint,
+        flat_rows,
     } = options;
     // The Treemap painted earlier this frame already read the previous table
     // hover. Rewriting it below (Some for the hovered row, None otherwise)
@@ -172,14 +176,22 @@ pub fn show(
         let last_widths: Vec<f32> = ui
             .data(|data| data.get_temp::<Vec<f32>>(width_state_id))
             .unwrap_or_default();
-        // Flatten grouping once per frame: group header rows and leaf app rows
-        // share the virtualized table index space.
-        let flat = grouping::flatten(
-            &model.apps,
-            &model.filtered_indices,
-            group_by,
-            collapsed_groups,
-        );
+        // Group header rows and leaf app rows share the virtualized table index
+        // space. Production passes the revision-keyed cache; standalone callers
+        // may fall back to flattening here.
+        let computed;
+        let flat: &[FlatRow] = match flat_rows {
+            Some(rows) => rows,
+            None => {
+                computed = grouping::flatten(
+                    &model.apps,
+                    &model.filtered_indices,
+                    group_by,
+                    collapsed_groups,
+                );
+                &computed
+            }
+        };
         let mut mins = vec![CHECKBOX_WIDTH, ICON_WIDTH, NAME_MIN];
         if columns.publisher {
             mins.push(PUBLISHER_MIN);
@@ -447,7 +459,7 @@ pub fn show(
                 tokens.border,
             );
         }
-        if hover_sync.table.is_none() && previous_table_hover.is_some() {
+        if hover_sync.table != previous_table_hover {
             ui.ctx().request_repaint();
         }
     });
@@ -514,6 +526,7 @@ mod tests {
             inspector_open: false,
             hover_sync: hover,
             classic_row_tint: false,
+            flat_rows: None,
         }
     }
 
@@ -1386,6 +1399,7 @@ mod tests {
                                 inspector_open: false,
                                 hover_sync: hover,
                                 classic_row_tint: false,
+                                flat_rows: None,
                             },
                             actions,
                         );
@@ -1460,6 +1474,165 @@ mod tests {
     }
 
     #[test]
+    fn grouped_scroll_requests_use_the_flattened_row_index_for_every_alignment() {
+        use crate::state::settings::ThemeSetting;
+        use crate::test_support::texts;
+        use crate::worker::icons::{IconCache, IconRequest};
+        use std::sync::mpsc;
+
+        // 40 distinct publishers: flat rows = 40 headers + 39 visible apps
+        // (Vendor 00 is collapsed). Leaf index 38 of "id-39" is far from its
+        // flattened index 78; using the wrong one would miss the target.
+        let mut model = AppListModel::default();
+        model.set_apps(
+            (0..40)
+                .map(|index| {
+                    let mut app = AppEntry::new(
+                        format!("id-{index:02}"),
+                        format!("Anchor {index:02}"),
+                        AppSource::Registry,
+                    );
+                    app.publisher = Some(format!("Vendor {index:02}"));
+                    app
+                })
+                .collect(),
+        );
+        let collapsed = BTreeSet::from(["publisher:vendor 00".to_owned()]);
+
+        for request in [
+            ScrollRequest::centered("id-39"),
+            ScrollRequest::minimal("id-39"),
+        ] {
+            let ctx = egui::Context::default();
+            theme::install_fonts(&ctx);
+            let mut applied_theme = None;
+            let mut applied_dark = None;
+            theme::apply(
+                &ctx,
+                ThemeSetting::Light,
+                &mut applied_theme,
+                &mut applied_dark,
+            );
+            let mut icons = IconCache::default();
+            let (requests, _service) = mpsc::channel::<IconRequest>();
+            let mut actions = Vec::new();
+            let mut hover = HoverSync::default();
+            let mut run = |time: f64, scroll: Option<&ScrollRequest>| -> egui::FullOutput {
+                let input = egui::RawInput {
+                    time: Some(time),
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(960.0, 600.0),
+                    )),
+                    ..Default::default()
+                };
+                ctx.run_ui(input, |ui| {
+                    egui::Frame::new()
+                        .inner_margin(egui::Margin::symmetric(12, 10))
+                        .show(ui, |ui| {
+                            show(
+                                ui,
+                                &model,
+                                &mut icons,
+                                &requests,
+                                scroll,
+                                false,
+                                TableOptions {
+                                    group_by: GroupBy::Publisher,
+                                    collapsed_groups: &collapsed,
+                                    column_visibility: ColumnVisibility::default(),
+                                    inspector_open: false,
+                                    hover_sync: &mut hover,
+                                    classic_row_tint: false,
+                                    flat_rows: None,
+                                },
+                                &mut actions,
+                            );
+                        });
+                })
+            };
+            let _ = run(1.0, Some(&request));
+            // The request is one-shot (views.rs clears it after the same frame);
+            // the second frame (past the smooth-scroll animation) verifies the
+            // resulting scroll position persists.
+            let mut after = run(1.1, None);
+            for t in [1.2, 1.4, 2.0] {
+                after = run(t, None);
+            }
+            let painted = texts(&after.shapes);
+            let target = painted
+                .iter()
+                .find(|(text, _)| text == "Anchor 39")
+                .unwrap_or_else(|| {
+                    panic!(
+                        "{:?} scroll missed the flattened target row: {:?}",
+                        request.align,
+                        painted.iter().map(|(text, _)| text).collect::<Vec<_>>()
+                    )
+                });
+            assert!(
+                target.1.top() >= 0.0 && target.1.bottom() <= 600.0,
+                "{:?} scrolled the target outside the viewport: {:?}",
+                request.align,
+                target.1
+            );
+            assert!(actions.is_empty());
+        }
+
+        // A request for an app inside a collapsed group is a no-op, never a
+        // stale header-index scroll or a panic.
+        let ctx = egui::Context::default();
+        theme::install_fonts(&ctx);
+        let mut applied_theme = None;
+        let mut applied_dark = None;
+        theme::apply(
+            &ctx,
+            ThemeSetting::Light,
+            &mut applied_theme,
+            &mut applied_dark,
+        );
+        let mut icons = IconCache::default();
+        let (requests, _service) = mpsc::channel::<IconRequest>();
+        let mut actions = Vec::new();
+        let mut hover = HoverSync::default();
+        let request = ScrollRequest::centered("id-00");
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(960.0, 600.0),
+            )),
+            ..Default::default()
+        };
+        let output = ctx.run_ui(input, |ui| {
+            egui::Frame::new()
+                .inner_margin(egui::Margin::symmetric(12, 10))
+                .show(ui, |ui| {
+                    show(
+                        ui,
+                        &model,
+                        &mut icons,
+                        &requests,
+                        Some(&request),
+                        false,
+                        TableOptions {
+                            group_by: GroupBy::Publisher,
+                            collapsed_groups: &collapsed,
+                            column_visibility: ColumnVisibility::default(),
+                            inspector_open: false,
+                            hover_sync: &mut hover,
+                            classic_row_tint: false,
+                            flat_rows: None,
+                        },
+                        &mut actions,
+                    );
+                });
+        });
+        let painted = texts(&output.shapes);
+        assert!(painted.iter().any(|(text, _)| text == "Vendor 00"));
+        assert!(!painted.iter().any(|(text, _)| text == "Anchor 00"));
+    }
+
+    #[test]
     fn hover_sync_reports_the_hovered_row_and_clears_on_leave() {
         use crate::state::settings::ThemeSetting;
         use crate::test_support::texts;
@@ -1485,48 +1658,77 @@ mod tests {
         let (requests, _service) = mpsc::channel::<IconRequest>();
         let mut actions = Vec::new();
         let mut hover = HoverSync::default();
-        let mut run = |events: Vec<egui::Event>, hover: &mut HoverSync| -> egui::FullOutput {
-            let input = egui::RawInput {
-                screen_rect: Some(egui::Rect::from_min_size(
-                    egui::Pos2::ZERO,
-                    egui::vec2(960.0, 600.0),
-                )),
-                events,
-                ..Default::default()
+        let mut run =
+            |time: f64, events: Vec<egui::Event>, hover: &mut HoverSync| -> egui::FullOutput {
+                let input = egui::RawInput {
+                    time: Some(time),
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(960.0, 600.0),
+                    )),
+                    events,
+                    ..Default::default()
+                };
+                ctx.run_ui(input, |ui| {
+                    egui::Frame::new()
+                        .inner_margin(egui::Margin::symmetric(12, 10))
+                        .show(ui, |ui| {
+                            show(
+                                ui,
+                                &model,
+                                &mut icons,
+                                &requests,
+                                None,
+                                false,
+                                default_options(hover),
+                                &mut actions,
+                            );
+                        });
+                })
             };
-            ctx.run_ui(input, |ui| {
-                egui::Frame::new()
-                    .inner_margin(egui::Margin::symmetric(12, 10))
-                    .show(ui, |ui| {
-                        show(
-                            ui,
-                            &model,
-                            &mut icons,
-                            &requests,
-                            None,
-                            false,
-                            default_options(hover),
-                            &mut actions,
-                        );
-                    });
-            })
-        };
+        let repaint_delay =
+            |out: &egui::FullOutput| out.viewport_output[&egui::ViewportId::ROOT].repaint_delay;
 
-        let first = run(Vec::new(), &mut hover);
+        let first = run(0.0, Vec::new(), &mut hover);
         assert_eq!(hover.table, None, "no pointer over a row yet");
         let alpha_center = texts(&first.shapes)
             .into_iter()
             .find(|(text, _)| text == "Alpha")
             .map(|(_, rect)| rect.center())
             .expect("Alpha row painted");
-        let _ = run(vec![egui::Event::PointerMoved(alpha_center)], &mut hover);
+        let _ = run(
+            0.1,
+            vec![egui::Event::PointerMoved(alpha_center)],
+            &mut hover,
+        );
         assert_eq!(hover.table.as_deref(), Some("alpha"));
+        // Stationary pointer: once the 80ms hover wash settles, no repaint is
+        // requested even though HoverSync keeps reporting the hovered row.
+        let _ = run(0.12, Vec::new(), &mut hover);
+        let settled = run(0.3, Vec::new(), &mut hover);
+        assert_eq!(hover.table.as_deref(), Some("alpha"));
+        assert!(
+            !repaint_delay(&settled).is_zero(),
+            "stationary row hover must not spin the repaint loop: {:?}",
+            repaint_delay(&settled)
+        );
         // Moving the pointer away (outside the table) clears the hand-off.
         let _ = run(
+            0.4,
             vec![egui::Event::PointerMoved(egui::pos2(2.0, 2.0))],
             &mut hover,
         );
         assert_eq!(hover.table, None);
+        let mut after_leave = run(0.42, Vec::new(), &mut hover);
+        for step in 1..=10 {
+            after_leave = run(0.42 + step as f64 * 0.017, Vec::new(), &mut hover);
+        }
+        assert_eq!(hover.table, None);
+        assert!(
+            !repaint_delay(&after_leave).is_zero(),
+            "clearing the hover hand-off must settle too: {:?}",
+            repaint_delay(&after_leave)
+        );
     }
 
     #[test]
@@ -1545,10 +1747,10 @@ mod tests {
             AppEntry::new("gamma", "Gamma", AppSource::Msi),
         ]);
         model.set_startup_presence(BTreeMap::from([
-            ("alpha".to_owned(), StartupPresence::Enabled),
+            ("alpha".to_owned(), StartupPresence::Enabled(1)),
             ("beta".to_owned(), StartupPresence::Disabled),
         ]));
-        assert_eq!(model.startup_presence("alpha"), StartupPresence::Enabled);
+        assert_eq!(model.startup_presence("alpha"), StartupPresence::Enabled(1));
         assert_eq!(model.startup_presence("gamma"), StartupPresence::None);
 
         let mut visible_texts = Vec::new();
@@ -1581,6 +1783,7 @@ mod tests {
                         inspector_open: false,
                         hover_sync: &mut hover,
                         classic_row_tint: false,
+                        flat_rows: None,
                     },
                     &mut actions,
                 );
@@ -1656,6 +1859,7 @@ mod tests {
                                     inspector_open: false,
                                     hover_sync: &mut hover,
                                     classic_row_tint: false,
+                                    flat_rows: None,
                                 },
                                 actions,
                             );

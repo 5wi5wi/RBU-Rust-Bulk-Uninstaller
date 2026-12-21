@@ -47,6 +47,7 @@ fn fixture() -> AppListModel {
 struct Frame {
     ctx: egui::Context,
     model: AppListModel,
+    flat_rows: Vec<rbu_gui::state::grouping::FlatRow>,
     icons: IconCache,
     cache: TreemapCache,
     requests: mpsc::Sender<IconRequest>,
@@ -59,9 +60,17 @@ impl Frame {
         let ctx = egui::Context::default();
         rbu_gui::theme::install_fonts(&ctx);
         let (requests, sink) = mpsc::channel();
+        let model = fixture();
+        let flat_rows = rbu_gui::state::grouping::flatten(
+            &model.apps,
+            &model.filtered_indices,
+            rbu_gui::state::table_prefs::GroupBy::None,
+            &std::collections::BTreeSet::new(),
+        );
         Self {
             ctx,
-            model: fixture(),
+            model,
+            flat_rows,
             icons: IconCache::default(),
             cache: TreemapCache::default(),
             requests,
@@ -76,6 +85,7 @@ impl Frame {
             ..Default::default()
         };
         let model = &self.model;
+        let flat_rows = &self.flat_rows;
         let icons = &mut self.icons;
         let cache = &mut self.cache;
         let requests = &self.requests;
@@ -101,6 +111,7 @@ impl Frame {
                             inspector_open: false,
                             hover_sync: &mut hover_sync,
                             classic_row_tint: false,
+                            flat_rows: Some(flat_rows),
                         },
                         actions,
                     );

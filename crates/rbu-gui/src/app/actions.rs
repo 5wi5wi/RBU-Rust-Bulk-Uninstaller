@@ -145,19 +145,16 @@ impl RbuApp {
     /// Visible app indices in flattened display order, skipping group headers
     /// and every app inside a collapsed group. Used by keyboard focus stepping
     /// and Shift+Click range selection.
-    pub(super) fn visible_leaf_indices(&self) -> Vec<usize> {
-        crate::state::grouping::flatten(
-            &self.model.apps,
-            &self.model.filtered_indices,
-            self.group_by,
-            &self.collapsed_groups,
-        )
-        .into_iter()
-        .filter_map(|row| match row {
-            crate::state::grouping::FlatRow::App(index) => Some(index),
-            crate::state::grouping::FlatRow::Group(_) => None,
-        })
-        .collect()
+    pub(super) fn visible_leaf_indices(&mut self) -> Vec<usize> {
+        self.refresh_flat_rows();
+        self.flat_rows
+            .rows()
+            .iter()
+            .filter_map(|row| match row {
+                crate::state::grouping::FlatRow::App(index) => Some(*index),
+                crate::state::grouping::FlatRow::Group(_) => None,
+            })
+            .collect()
     }
 
     /// Opens the export dialog for the current selection.

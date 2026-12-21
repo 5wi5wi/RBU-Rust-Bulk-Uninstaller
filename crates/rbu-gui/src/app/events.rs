@@ -19,6 +19,7 @@ impl RbuApp {
                 Ok(event) => event,
                 Err(std::sync::mpsc::TryRecvError::Empty) => break,
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.enrichment_active = false;
                     if self.scanning
                         || self.startup.loading
                         || self.startup.busy
@@ -471,6 +472,7 @@ mod tests {
             collapsed_groups: BTreeSet::new(),
             column_visibility: ColumnVisibility::default(),
             hover_sync: HoverSync::default(),
+            flat_rows: crate::state::grouping::FlatRowsCache::default(),
             enrichment_active: false,
             enrichment_generation: 0,
             treemap: Default::default(),
@@ -848,6 +850,36 @@ mod tests {
     }
 
     #[test]
+    fn enrichment_active_clears_on_rescan_start_and_worker_disconnect() {
+        let ctx = egui::Context::default();
+        let (mut app, event_tx) = test_app(&ctx);
+        event_tx
+            .send(GuiEvent::EnrichmentStarted { generation: 1 })
+            .unwrap();
+        app.drain_events(&ctx);
+        assert!(app.enrichment_active);
+
+        event_tx.send(GuiEvent::ScanStarted).unwrap();
+        app.drain_events(&ctx);
+        assert!(
+            !app.enrichment_active,
+            "a rescan cancels the previous generation's indicator immediately"
+        );
+
+        event_tx
+            .send(GuiEvent::EnrichmentStarted { generation: 2 })
+            .unwrap();
+        app.drain_events(&ctx);
+        assert!(app.enrichment_active);
+        drop(event_tx);
+        app.drain_events(&ctx);
+        assert!(
+            !app.enrichment_active,
+            "a dead worker must not leave the 100ms repaint loop running"
+        );
+    }
+
+    #[test]
     fn apps_loaded_prefetches_startup_once_and_tab_switch_does_not_double_load() {
         let ctx = egui::Context::default();
         let (mut app, event_tx, command_rx) = test_app_with_commands(&ctx);
@@ -883,7 +915,7 @@ mod tests {
         assert!(!app.startup.loading);
         assert_eq!(
             app.model.startup_presence("app-acme"),
-            crate::state::startup::StartupPresence::Enabled
+            crate::state::startup::StartupPresence::Enabled(1)
         );
 
         // Once the listing is loaded, switching tabs does not reload it either.
@@ -919,7 +951,7 @@ mod tests {
         app.drain_events(&ctx);
         assert_eq!(
             app.model.startup_presence("app-new"),
-            crate::state::startup::StartupPresence::Enabled,
+            crate::state::startup::StartupPresence::Enabled(1),
             "AppsLoaded rebuilds owners and re-links the already-loaded listing"
         );
     }
