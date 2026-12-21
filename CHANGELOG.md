@@ -1,3 +1,27 @@
+## [0.6.0] - 2026-12-22
+
+### Added
+
+- *(gui)* Add modern 4-zone Fluent BCU workstation: collapsible filter sidebar, grouped applications table, resizable Disk Footprint treemap with bidirectional hover sync, animated slide-over Inspector with pinned quick actions and split Uninstall CTA, and enriched status bar with live Quiet / Restore Point / Admin pills
+- *(gui,core)* Add background non-blocking digital signature verification and bounded folder-size estimation
+- *(gui)* Add collapsible grouping by Source, Publisher, Certificate, Install date, and Size, header right-click column chooser, Boot startup-presence column, 3px status rails, and opt-in Classic BCU row tinting
+- *(gui)* Add persistent cross-search selection and Fluent Selected Apps popover with Show selected only, per-app deselect, and Clear all
+- *(gui)* Add advanced search (Any / Name / Publisher / Path / Registry, Contains / Exact / Regex, Invert) plus local AppTag (Safe, Bloatware, Caution) notes and sidebar filters
+- *(gui,core)* Add Force / manual uninstall with explicit confirmation, hard safety blocks for Protected, system, Store/AppX, game-launcher, MSI, and shared/system-root targets, and mandatory `.reg` backups
+- *(gui)* Add Target Window crosshair picker and `.lnk` / folder drag-and-drop app matching without auto-uninstall
+- *(gui,core,win32)* Add custom portable app folders, loud-first queue ordering, opt-in parallel non-MSI execution with serialized MSI, manual Retry and Terminate Hung controls, pre/post-uninstall hooks, Chromium-aware exit handling and post-exit verification, auto-rescan on close, and taskbar flash / completion chime
+- *(core,cli,gui)* Add reusable `.rbul` v1 JSON presets in the GUI (Tools -> Save preset… / Load preset…) and CLI (`rbu uninstall --preset <path> [--dry-run] [--json]`)
+- *(gui,win32)* Add default-browser web search dispatch with configurable engine override, three-step first-run onboarding, and Startup Manager animated inline toggle switches with balanced columns
+
+### Changed
+
+- *(gui)* Rework the desktop shell into the modern Fluent 4-zone BCU workstation and refresh the Dark and Light captures for v0.6.0
+- *(release)* Bump workspace, Cargo.lock, and installer version to 0.6.0
+- *(docs)* Update README feature reference for v0.6.0
+
+### Fixed
+
+- *(gui,core)* Apply Phase 2 verification performance, treemap/table hover synchronization, and tooltip fixes
 ## [0.5.7] - 2026-12-18
 
 ### 🐛 Bug Fixes

@@ -6,7 +6,7 @@
 ; Build with scripts/build-installer.ps1, or pass the defines to ISCC directly.
 
 #ifndef AppVersion
-  #define AppVersion "0.5.7"
+  #define AppVersion "0.6.0"
 #endif
 #ifndef Arch
   #define Arch "x64"
