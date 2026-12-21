@@ -85,9 +85,36 @@ impl Frame {
                 .inner_margin(egui::Margin::symmetric(12, 10))
                 .show(ui, |ui| {
                     ui.set_width(1000.0);
-                    table::show(ui, model, icons, requests, None, false, actions);
+                    let mut hover_sync = rbu_gui::state::table_prefs::HoverSync::default();
+                    table::show(
+                        ui,
+                        model,
+                        icons,
+                        requests,
+                        None,
+                        false,
+                        table::TableOptions {
+                            group_by: rbu_gui::state::table_prefs::GroupBy::None,
+                            collapsed_groups: &std::collections::BTreeSet::new(),
+                            column_visibility:
+                                rbu_gui::state::table_prefs::ColumnVisibility::default(),
+                            inspector_open: false,
+                            hover_sync: &mut hover_sync,
+                            classic_row_tint: false,
+                        },
+                        actions,
+                    );
                     if let Some((expanded, hide_games)) = treemap_panel {
-                        treemap::show(ui, model, cache, expanded, TreemapScale::Linear, hide_games);
+                        treemap::show(
+                            ui,
+                            model,
+                            cache,
+                            expanded,
+                            TreemapScale::Linear,
+                            hide_games,
+                            treemap::TREEMAP_DEFAULT_HEIGHT,
+                            &mut hover_sync,
+                        );
                     }
                 });
         });

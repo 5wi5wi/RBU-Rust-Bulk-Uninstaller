@@ -8,8 +8,23 @@ use serde::{Deserialize, Serialize};
 
 use crate::state::filters::Filters;
 use crate::state::sort::SortSpec;
+use crate::state::table_prefs::{ColumnVisibility, GroupBy};
 
 pub const STATE_VERSION: u32 = 1;
+
+/// Default and clamp bounds for the Phase 1 collapsible sidebar. The UI modules
+/// import these so persistence and layout never disagree.
+pub const SIDEBAR_WIDTH_DEFAULT: f32 = 240.0;
+pub const SIDEBAR_WIDTH_MIN: f32 = 200.0;
+pub const SIDEBAR_WIDTH_MAX: f32 = 320.0;
+/// Default and clamp bounds for the docked right Inspector.
+pub const INSPECTOR_WIDTH_DEFAULT: f32 = 340.0;
+pub const INSPECTOR_WIDTH_MIN: f32 = 300.0;
+pub const INSPECTOR_WIDTH_MAX: f32 = 420.0;
+/// Default and clamp bounds for the resizable, collapsible Disk Footprint panel.
+pub const TREEMAP_HEIGHT_DEFAULT: f32 = 112.0;
+pub const TREEMAP_HEIGHT_MIN: f32 = 96.0;
+pub const TREEMAP_HEIGHT_MAX: f32 = 360.0;
 
 const MIN_WINDOW_WIDTH: f32 = 960.0;
 const MIN_WINDOW_HEIGHT: f32 = 600.0;
@@ -155,6 +170,18 @@ fn default_backup_registry() -> bool {
     true
 }
 
+fn default_sidebar_width() -> f32 {
+    SIDEBAR_WIDTH_DEFAULT
+}
+
+fn default_inspector_width() -> f32 {
+    INSPECTOR_WIDTH_DEFAULT
+}
+
+fn default_treemap_height() -> f32 {
+    TREEMAP_HEIGHT_DEFAULT
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct PersistedState {
@@ -194,8 +221,60 @@ pub struct PersistedState {
     /// uninstaller in quiet mode. Kept as text so validation stays in core.
     #[serde(default)]
     pub quiet_overrides: BTreeMap<String, String>,
+    /// Width of the collapsible Applications/Hidden sidebar while expanded.
+    #[serde(default = "default_sidebar_width")]
+    pub sidebar_width: f32,
+    /// Whether the user collapsed the sidebar. Layout-only auto-collapse while
+    /// the Inspector is open at narrow widths never mutates this preference.
+    #[serde(default)]
+    pub sidebar_collapsed: bool,
+    /// Persisted docked Inspector width (clamped to the supported range on load).
+    #[serde(default = "default_inspector_width")]
+    pub inspector_width: f32,
+    /// Opt-in "Classic BCU" full-row status wash for the Applications table.
+    #[serde(default)]
+    pub classic_bcu_row_tint: bool,
+    /// Persisted expanded height of the Disk Footprint Treemap panel.
+    #[serde(default = "default_treemap_height")]
+    pub treemap_height: f32,
+    /// Collapsible Applications table grouping mode.
+    #[serde(default)]
+    pub group_by: GroupBy,
+    /// Keys of collapsed groups for the current grouping mode. Unknown keys from
+    /// other modes are harmless and ignored by the grouping parser.
+    #[serde(default)]
+    pub collapsed_groups: BTreeSet<String>,
+    /// Per-column visibility toggles for the Applications table.
+    #[serde(default)]
+    pub column_visibility: ColumnVisibility,
     #[serde(default)]
     pub window: Option<WindowPlacement>,
+}
+
+impl PersistedState {
+    /// Clamp persisted layout dimensions and recover from non-finite values.
+    /// Old settings files that predate these fields already get their defaults
+    /// from serde; this also protects hand-edited or corrupted values.
+    pub fn sanitize_layout(&mut self) {
+        if !self.sidebar_width.is_finite() {
+            self.sidebar_width = SIDEBAR_WIDTH_DEFAULT;
+        }
+        self.sidebar_width = self
+            .sidebar_width
+            .clamp(SIDEBAR_WIDTH_MIN, SIDEBAR_WIDTH_MAX);
+        if !self.inspector_width.is_finite() {
+            self.inspector_width = INSPECTOR_WIDTH_DEFAULT;
+        }
+        self.inspector_width = self
+            .inspector_width
+            .clamp(INSPECTOR_WIDTH_MIN, INSPECTOR_WIDTH_MAX);
+        if !self.treemap_height.is_finite() {
+            self.treemap_height = TREEMAP_HEIGHT_DEFAULT;
+        }
+        self.treemap_height = self
+            .treemap_height
+            .clamp(TREEMAP_HEIGHT_MIN, TREEMAP_HEIGHT_MAX);
+    }
 }
 
 impl Default for PersistedState {
@@ -217,6 +296,14 @@ impl Default for PersistedState {
             hidden_app_ids: BTreeSet::new(),
             protected_ids: BTreeSet::new(),
             quiet_overrides: BTreeMap::new(),
+            sidebar_width: SIDEBAR_WIDTH_DEFAULT,
+            sidebar_collapsed: false,
+            inspector_width: INSPECTOR_WIDTH_DEFAULT,
+            classic_bcu_row_tint: false,
+            treemap_height: TREEMAP_HEIGHT_DEFAULT,
+            group_by: GroupBy::default(),
+            collapsed_groups: BTreeSet::new(),
+            column_visibility: ColumnVisibility::default(),
             window: None,
         }
     }
@@ -247,10 +334,13 @@ pub fn state_path() -> PathBuf {
 pub fn load_state(path: &Path) -> LoadOutcome {
     match fs::read_to_string(path) {
         Ok(text) => match serde_json::from_str::<PersistedState>(&text) {
-            Ok(state) if state.version <= STATE_VERSION => LoadOutcome {
-                state,
-                warning: None,
-            },
+            Ok(mut state) if state.version <= STATE_VERSION => {
+                state.sanitize_layout();
+                LoadOutcome {
+                    state,
+                    warning: None,
+                }
+            }
             Ok(state) => LoadOutcome {
                 state: PersistedState::default(),
                 warning: Some(format!(
@@ -300,6 +390,7 @@ mod tests {
         load_state, save_state, PersistedState, ThemeSetting, TreemapScale, WindowPlacement,
     };
     use crate::state::filters::Filters;
+    use crate::state::table_prefs::{ColumnVisibility, GroupBy};
     use rbu_win32::monitor::ScreenRect;
     use std::collections::{BTreeMap, BTreeSet};
 
@@ -418,6 +509,54 @@ mod tests {
         assert!(loaded.warning.is_none());
         assert!(loaded.state.protected_ids.is_empty());
         assert!(loaded.state.quiet_overrides.is_empty());
+    }
+
+    #[test]
+    fn legacy_state_defaults_phase1_layout_fields() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("gui-state.json");
+        std::fs::write(&path, r#"{"version":1,"theme":"dark"}"#).unwrap();
+        let loaded = load_state(&path);
+        assert!(loaded.warning.is_none());
+        assert_eq!(loaded.state.sidebar_width, super::SIDEBAR_WIDTH_DEFAULT);
+        assert!(!loaded.state.sidebar_collapsed);
+        assert_eq!(loaded.state.inspector_width, super::INSPECTOR_WIDTH_DEFAULT);
+        assert!(!loaded.state.classic_bcu_row_tint);
+    }
+
+    #[test]
+    fn phase1_layout_fields_round_trip_and_sanitize() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("gui-state.json");
+        let state = PersistedState {
+            sidebar_width: 288.0,
+            sidebar_collapsed: true,
+            inspector_width: 392.0,
+            classic_bcu_row_tint: true,
+            ..PersistedState::default()
+        };
+        save_state(&path, &state).unwrap();
+        let loaded = load_state(&path);
+        assert!(loaded.warning.is_none());
+        assert_eq!(loaded.state, state);
+
+        std::fs::write(
+            &path,
+            r#"{"version":1,"sidebar_width":9999.0,"inspector_width":-12.0}"#,
+        )
+        .unwrap();
+        let clamped = load_state(&path);
+        assert_eq!(clamped.state.sidebar_width, super::SIDEBAR_WIDTH_MAX);
+        assert_eq!(clamped.state.inspector_width, super::INSPECTOR_WIDTH_MIN);
+
+        let mut bad = PersistedState {
+            sidebar_width: f32::NAN,
+            inspector_width: f32::INFINITY,
+            ..PersistedState::default()
+        };
+        bad.sanitize_layout();
+        assert_eq!(bad.sidebar_width, super::SIDEBAR_WIDTH_DEFAULT);
+        assert_eq!(bad.inspector_width, super::INSPECTOR_WIDTH_DEFAULT);
     }
 
     #[test]
@@ -824,5 +963,102 @@ mod tests {
         let loaded = load_state(&path);
         assert!(loaded.warning.is_some());
         assert!(loaded.state.notes.is_empty());
+    }
+
+    #[test]
+    fn legacy_phase1_json_defaults_phase2_view_preferences() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("gui-state.json");
+        // A pre-Phase-2 file: none of the new view prefs exist.
+        std::fs::write(
+            &path,
+            r#"{"version":1,"theme":"dark","sidebar_width":288.0,"show_treemap":true}"#,
+        )
+        .unwrap();
+        let loaded = load_state(&path);
+        assert!(loaded.warning.is_none());
+        assert_eq!(loaded.state.version, super::STATE_VERSION);
+        assert_eq!(loaded.state.treemap_height, super::TREEMAP_HEIGHT_DEFAULT);
+        assert_eq!(loaded.state.group_by, GroupBy::None);
+        assert!(loaded.state.collapsed_groups.is_empty());
+        assert_eq!(loaded.state.column_visibility, ColumnVisibility::default());
+        assert!(loaded.state.column_visibility.boot);
+        assert_eq!(loaded.state.sidebar_width, 288.0);
+    }
+
+    #[test]
+    fn phase2_view_preferences_round_trip_and_sanitize_treemap_height() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("gui-state.json");
+        let state = PersistedState {
+            treemap_height: 248.0,
+            group_by: GroupBy::Publisher,
+            collapsed_groups: BTreeSet::from(["publisher:adobe".to_owned()]),
+            column_visibility: ColumnVisibility {
+                boot: false,
+                quiet: false,
+                ..ColumnVisibility::default()
+            },
+            ..PersistedState::default()
+        };
+        save_state(&path, &state).unwrap();
+        let loaded = load_state(&path);
+        assert!(loaded.warning.is_none());
+        assert_eq!(loaded.state.version, super::STATE_VERSION);
+        assert_eq!(loaded.state, state);
+
+        // Hand-edited / corrupted heights clamp or recover.
+        std::fs::write(
+            &path,
+            r#"{"version":1,"treemap_height":9999.0,"group_by":"install_date","column_visibility":{"boot":false}}"#,
+        )
+        .unwrap();
+        let clamped = load_state(&path);
+        assert_eq!(clamped.state.treemap_height, super::TREEMAP_HEIGHT_MAX);
+        assert_eq!(clamped.state.group_by, GroupBy::InstallDate);
+        assert!(!clamped.state.column_visibility.boot);
+        assert!(
+            clamped.state.column_visibility.publisher,
+            "omitted column fields use the all-visible default"
+        );
+
+        std::fs::write(&path, r#"{"version":1,"treemap_height":12.0}"#).unwrap();
+        assert_eq!(
+            load_state(&path).state.treemap_height,
+            super::TREEMAP_HEIGHT_MIN
+        );
+
+        let mut bad = PersistedState {
+            treemap_height: f32::NAN,
+            ..PersistedState::default()
+        };
+        bad.sanitize_layout();
+        assert_eq!(bad.treemap_height, super::TREEMAP_HEIGHT_DEFAULT);
+    }
+
+    #[test]
+    fn group_by_and_column_visibility_use_snake_case_wire_names() {
+        let json = serde_json::to_value(PersistedState {
+            group_by: GroupBy::InstallDate,
+            ..PersistedState::default()
+        })
+        .unwrap();
+        assert_eq!(json["group_by"], "install_date");
+        for (variant, name) in [
+            (GroupBy::None, "none"),
+            (GroupBy::Source, "source"),
+            (GroupBy::Publisher, "publisher"),
+            (GroupBy::Certificate, "certificate"),
+            (GroupBy::Size, "size"),
+        ] {
+            assert_eq!(
+                serde_json::to_value(PersistedState {
+                    group_by: variant,
+                    ..PersistedState::default()
+                })
+                .unwrap()["group_by"],
+                name
+            );
+        }
     }
 }

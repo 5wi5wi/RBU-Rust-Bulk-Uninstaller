@@ -5,6 +5,8 @@ pub mod history;
 pub mod inspector;
 pub mod modal;
 pub mod notes;
+pub mod settings_modal;
+pub mod sidebar;
 pub mod startup;
 pub mod table;
 pub mod toolbar;
@@ -305,6 +307,7 @@ struct ChipVisual {
     fill: Color32,
     hover_fill: Color32,
     border: Color32,
+    hover_border: Color32,
     text: Color32,
     check: Option<Color32>,
 }
@@ -328,7 +331,6 @@ fn paint_check(ui: &Ui, center: egui::Pos2, color: Color32, width: f32) {
 }
 
 fn painted_chip(ui: &mut Ui, text: &str, tooltip: &str, visual: ChipVisual) -> Response {
-    let tokens = *theme::tokens(ui);
     let font = if visual.active {
         FontId::new(12.0, theme::semibold_family())
     } else {
@@ -341,26 +343,20 @@ fn painted_chip(ui: &mut Ui, text: &str, tooltip: &str, visual: ChipVisual) -> R
     let width = (10.0 + check_width + galley.size().x + 10.0).ceil();
     let (rect, response) = ui.allocate_exact_size(Vec2::new(width, 26.0), Sense::click());
     let hovered = response.hovered();
-    let fill = if hovered && !visual.active {
+    let fill = if hovered {
         visual.hover_fill
     } else {
         visual.fill
     };
+    let border = if hovered {
+        visual.hover_border
+    } else {
+        visual.border
+    };
     let radius = CornerRadius::same(13);
     ui.painter().rect_filled(rect, radius, fill);
-    ui.painter().rect_stroke(
-        rect,
-        radius,
-        Stroke::new(
-            1.0,
-            if hovered {
-                tokens.control_border_hover
-            } else {
-                visual.border
-            },
-        ),
-        StrokeKind::Inside,
-    );
+    ui.painter()
+        .rect_stroke(rect, radius, Stroke::new(1.0, border), StrokeKind::Inside);
     let mut text_left = rect.left() + 10.0;
     if let Some(check_color) = visual.check {
         paint_check(ui, pos2(text_left + 4.0, rect.center().y), check_color, 1.4);
@@ -390,12 +386,17 @@ pub fn neutral_toggle_chip(ui: &mut Ui, active: bool, text: &str, tooltip: &str)
             } else {
                 Color32::TRANSPARENT
             },
-            hover_fill: tokens.overlay_hover,
+            hover_fill: if active {
+                tokens.chip_on_bg
+            } else {
+                tokens.overlay_hover
+            },
             border: if active {
                 tokens.chip_on_border
             } else {
                 tokens.border
             },
+            hover_border: tokens.control_border_hover,
             text: if active {
                 tokens.text
             } else {
@@ -409,6 +410,17 @@ pub fn neutral_toggle_chip(ui: &mut Ui, active: bool, text: &str, tooltip: &str)
 /// Toned capsule chip; `chip` keeps the accent tone for legacy callers.
 pub fn chip_toned(ui: &mut Ui, active: bool, tone: Tone, text: &str, tooltip: &str) -> Response {
     let tokens = *theme::tokens(ui);
+    let tone_color = tone_color(ui, tone);
+    let dark = ui.visuals().dark_mode;
+    let active_fill = match tone {
+        Tone::Neutral => tokens.sunken,
+        _ => tint(tone_color, if dark { 42 } else { 24 }),
+    };
+    let active_hover_fill = match tone {
+        Tone::Neutral => tokens.sunken,
+        _ => tint(tone_color, if dark { 56 } else { 34 }),
+    };
+    let active_border = tokens.hairline;
     painted_chip(
         ui,
         text,
@@ -416,18 +428,23 @@ pub fn chip_toned(ui: &mut Ui, active: bool, tone: Tone, text: &str, tooltip: &s
         ChipVisual {
             active,
             fill: if active {
-                tone_soft(ui, tone)
+                active_fill
             } else {
                 Color32::TRANSPARENT
             },
-            hover_fill: tokens.overlay_hover,
-            border: if active {
-                tone_border(ui, tone)
+            hover_fill: if active {
+                active_hover_fill
             } else {
-                tokens.border
+                tokens.overlay_hover
+            },
+            border: if active { active_border } else { tokens.border },
+            hover_border: if active {
+                active_border
+            } else {
+                tokens.control_border_hover
             },
             text: if active {
-                tone_color(ui, tone)
+                tone_color
             } else {
                 tokens.text_muted
             },
@@ -1032,6 +1049,61 @@ mod tests {
                         && (*width - 1.0).abs() < f32::EPSILON),
                 "{theme:?}: the secondary button has no opaque control_border hairline"
             );
+        }
+    }
+
+    #[test]
+    fn active_toned_chips_use_translucent_fills_and_hairline_borders() {
+        for theme in THEMES {
+            let dark = theme == crate::state::settings::ThemeSetting::Dark;
+            let tokens = theme::tokens_for(dark);
+            let shapes = paint(600.0, 200.0, theme, |ui| {
+                for (tone, label) in [
+                    (Tone::Danger, "Invalid uninstallers"),
+                    (Tone::Warning, "Unsigned"),
+                    (Tone::Accent, "Protected"),
+                ] {
+                    chip_toned(ui, true, tone, label, "tip");
+                }
+            });
+            let chips: Vec<Color32> = shapes
+                .iter()
+                .filter_map(|clipped| match &clipped.shape {
+                    egui::Shape::Rect(rect)
+                        if rect.corner_radius.nw == 13
+                            && (rect.rect.height() - 26.0).abs() < 0.1
+                            && rect.fill.a() > 0 =>
+                    {
+                        Some(rect.fill)
+                    }
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(chips.len(), 3, "{theme:?}: expected three active chips");
+            for fill in chips {
+                assert!(
+                    fill.a() < 255,
+                    "{theme:?}: active chip fill must be a soft translucent tint, got {fill:?}"
+                );
+            }
+            let strokes: Vec<(Color32, f32)> = shapes
+                .iter()
+                .filter_map(|clipped| match &clipped.shape {
+                    egui::Shape::Rect(rect)
+                        if rect.corner_radius.nw == 13
+                            && (rect.rect.height() - 26.0).abs() < 0.1
+                            && rect.stroke.width > 0.0 =>
+                    {
+                        Some((rect.stroke.color, rect.stroke.width))
+                    }
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(strokes.len(), 3, "{theme:?}: expected three chip outlines");
+            for (stroke, width) in strokes {
+                assert_eq!(stroke, tokens.hairline);
+                assert!((width - 1.0).abs() < f32::EPSILON);
+            }
         }
     }
 }

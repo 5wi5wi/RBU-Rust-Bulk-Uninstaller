@@ -3,6 +3,25 @@
 use super::columns::*;
 use super::*;
 
+/// Compact row pitch for a collapsible group header.
+pub(super) const GROUP_HEADER_HEIGHT: f32 = 30.0;
+/// Mirrors the master animation table's 80ms hover pairing.
+const HOVER_ANIM_SECONDS: f32 = 0.08;
+
+/// One painted group header's visible rectangle, registered for click/hover
+/// after the virtualized body finishes.
+pub(super) struct GroupHit {
+    pub key: String,
+    pub label: String,
+    pub collapsed: bool,
+    pub rect: Rect,
+}
+
+fn fade(color: Color32, alpha: f32) -> Color32 {
+    let [r, g, b, a] = color.to_srgba_unmultiplied();
+    Color32::from_rgba_unmultiplied(r, g, b, (a as f32 * alpha.clamp(0.0, 1.0)).round() as u8)
+}
+
 /// A row plus the table state it reads. Bundled because the row needs eleven
 /// values, and a positional argument list that long stops being readable.
 pub(super) struct RowView<'a> {
@@ -17,7 +36,33 @@ pub(super) struct RowView<'a> {
     pub tokens: theme::Tokens,
     pub shift_held: bool,
     pub can_remove: bool,
+    pub classic_row_tint: bool,
+    pub hover_sync: &'a mut HoverSync,
     pub actions: &'a mut Vec<RowAction>,
+}
+
+/// Muted 3px status rail tone for one row. Precedence keeps an unusable
+/// uninstaller/signature and a dead registry entry in the danger tone, then
+/// surfaces protection ahead of the certificate/orphan warnings.
+fn status_rail_color(
+    tokens: &theme::Tokens,
+    app: &AppEntry,
+    model: &AppListModel,
+) -> Option<Color32> {
+    if crate::state::filters::invalid_uninstaller(app)
+        || model.is_dead_registry(&app.id)
+        || app.certificate_status == CertificateStatus::Invalid
+    {
+        Some(tokens.danger)
+    } else if model.is_protected(&app.id) {
+        Some(tokens.accent)
+    } else if app.is_orphaned || app.certificate_status == CertificateStatus::Unsigned {
+        Some(tokens.warning)
+    } else if app.certificate_status == CertificateStatus::Valid {
+        Some(tokens.success)
+    } else {
+        None
+    }
 }
 
 pub(super) fn row(
@@ -38,19 +83,86 @@ pub(super) fn row(
             pos2(view.table_rect.left(), clip.top()),
             pos2(view.table_rect.right(), clip.bottom()),
         );
+        if view.classic_row_tint {
+            let wash = if crate::state::filters::invalid_uninstaller(view.app)
+                || view.model.is_dead_registry(view.app_id)
+            {
+                Some(view.tokens.danger_soft)
+            } else if view.app.is_orphaned
+                || view.app.certificate_status == CertificateStatus::Unsigned
+            {
+                Some(view.tokens.warning_soft)
+            } else if view.app.certificate_status == CertificateStatus::Valid {
+                Some(view.tokens.success_soft)
+            } else {
+                None
+            };
+            if let Some(color) = wash {
+                let row_rect = Rect::from_min_max(
+                    pos2(view.table_rect.left(), rect.top()),
+                    pos2(view.table_rect.right(), rect.bottom()),
+                );
+                ui.painter()
+                    .with_clip_rect(viewport)
+                    .rect_filled(row_rect, 0.0, color);
+            }
+        }
+        // Hover highlight: pointer hover over this row or the synced Treemap
+        // tile. `hover_sync.table` feeds the Treemap next frame; clearing it
+        // when no row is hovered lets the tile highlight fade out.
+        let row_rect = Rect::from_min_max(
+            pos2(view.table_rect.left(), rect.top()),
+            pos2(view.table_rect.right(), rect.bottom()),
+        );
+        let hover_rect = row_rect.intersect(viewport);
+        // The first cell's clip is only 42px wide, so test the full row rect
+        // against the layer directly instead of `Ui::rect_contains_pointer`.
+        let pointer_hover = ui.ctx().rect_contains_pointer(ui.layer_id(), hover_rect);
+        if pointer_hover {
+            let changed = view.hover_sync.table.as_deref() != Some(view.app_id);
+            view.hover_sync.table = Some(view.app_id.to_owned());
+            if changed {
+                ui.ctx().request_repaint();
+            }
+        }
+        let synced_hover = view.hover_sync.treemap.as_deref() == Some(view.app_id);
+        let hovered = pointer_hover || synced_hover;
+        let hover_progress = ui.ctx().animate_bool_with_time(
+            egui::Id::new(("rbu.table.hover", view.app_id)),
+            hovered,
+            HOVER_ANIM_SECONDS,
+        );
+        if hover_progress > 0.0 {
+            ui.painter().with_clip_rect(viewport).rect_filled(
+                row_rect,
+                0.0,
+                fade(view.tokens.overlay_hover, hover_progress),
+            );
+        }
         if line.intersects(viewport) {
             ui.painter()
                 .with_clip_rect(viewport)
                 .rect_filled(line, 0.0, view.tokens.divider);
         }
+        if let Some(color) = status_rail_color(&view.tokens, view.app, view.model) {
+            ui.painter().with_clip_rect(viewport).rect_filled(
+                Rect::from_min_size(
+                    pos2(view.table_rect.left(), rect.top()),
+                    Vec2::new(3.0, rect.height()),
+                ),
+                0.0,
+                color,
+            );
+        }
         let selected = view.model.selected.contains(view.app_id);
         if selected {
-            // Inset 1px so the accent rail never covers the card stroke.
+            // Inset 5px so the selection rail sits beside the 3px status rail
+            // with a 2px gap and still clears the centered checkbox.
             // `accent_text` clears 3:1 on the selected fill in both
             // themes; `accent` only reaches 2.31:1 on the dark one.
-            ui.painter().rect_filled(
+            ui.painter().with_clip_rect(viewport).rect_filled(
                 Rect::from_min_size(
-                    pos2(view.table_rect.left() + 1.0, rect.top()),
+                    pos2(view.table_rect.left() + 5.0, rect.top()),
                     Vec2::new(3.0, rect.height()),
                 ),
                 0.0,
@@ -222,6 +334,11 @@ pub(super) fn row(
             quiet_cell(ui, view.app.quiet_support);
         });
     }
+    if view.columns.boot {
+        row.col(|ui| {
+            boot_cell(ui, view.model.startup_presence(view.app_id), &view.tokens);
+        });
+    }
 
     let response = row.response();
     if response.clicked() || response.secondary_clicked() {
@@ -237,6 +354,148 @@ pub(super) fn row(
         }
     }
     super::menu::show(response, view);
+}
+
+fn boot_cell(
+    ui: &mut Ui,
+    presence: crate::state::startup::StartupPresence,
+    tokens: &theme::Tokens,
+) {
+    use crate::state::startup::StartupPresence;
+    let (color, tooltip) = match presence {
+        StartupPresence::Enabled => (tokens.success, "Runs at startup (1 enabled)"),
+        StartupPresence::Disabled => (tokens.text_faint, "Startup entry disabled"),
+        StartupPresence::None => (tokens.text_faint, "No startup entry linked"),
+    };
+    let (rect, response) =
+        ui.allocate_exact_size(Vec2::new(ui.available_width(), 16.0), Sense::hover());
+    match presence {
+        StartupPresence::None => {
+            let galley =
+                ui.painter()
+                    .layout_no_wrap("—".to_owned(), FontId::proportional(11.5), color);
+            ui.painter().galley(
+                pos2(rect.left(), rect.center().y - galley.size().y / 2.0),
+                galley,
+                color,
+            );
+        }
+        StartupPresence::Enabled | StartupPresence::Disabled => {
+            let cx = rect.left() + 12.0;
+            let cy = rect.center().y;
+            let upper = vec![
+                pos2(cx - 1.5, cy - 6.0),
+                pos2(cx + 4.5, cy - 6.0),
+                pos2(cx + 0.5, cy - 0.5),
+                pos2(cx - 3.5, cy - 0.5),
+            ];
+            let lower = vec![
+                pos2(cx + 3.5, cy + 0.5),
+                pos2(cx + 0.5, cy + 6.5),
+                pos2(cx - 4.5, cy + 6.5),
+                pos2(cx - 0.5, cy + 0.5),
+            ];
+            ui.painter()
+                .add(egui::Shape::convex_polygon(upper, color, Stroke::NONE));
+            ui.painter()
+                .add(egui::Shape::convex_polygon(lower, color, Stroke::NONE));
+        }
+    }
+    response.on_hover_text(tooltip);
+}
+
+/// Paint one collapsible group header row. The content spans every column, so
+/// it is drawn with the layer painter clipped to the table's scroll viewport.
+pub(super) fn group_header(
+    row: &mut egui_extras::TableRow<'_, '_>,
+    header: &crate::state::grouping::GroupHeader,
+    table_rect: Rect,
+    tokens: &theme::Tokens,
+    hits: &mut Vec<GroupHit>,
+) {
+    row.col(|ui| {
+        let cell = ui.max_rect();
+        let clip = ui.clip_rect();
+        let row_rect = Rect::from_min_max(
+            pos2(table_rect.left(), cell.top()),
+            pos2(table_rect.right(), cell.bottom()),
+        );
+        let viewport = Rect::from_min_max(
+            pos2(table_rect.left(), clip.top()),
+            pos2(table_rect.right(), clip.bottom()),
+        );
+        let visible = row_rect.intersect(viewport);
+        if !visible.is_positive() {
+            return;
+        }
+        let painter = ui
+            .ctx()
+            .layer_painter(ui.layer_id())
+            .with_clip_rect(viewport);
+        painter.rect_filled(row_rect, 0.0, tokens.surface_subtle);
+        let y = (row_rect.bottom() - 0.5).round();
+        painter.rect_filled(
+            Rect::from_min_max(
+                pos2(table_rect.left(), y),
+                pos2(table_rect.right(), y + 1.0),
+            ),
+            0.0,
+            tokens.divider,
+        );
+        let center_y = row_rect.center().y;
+        let chevron_x = table_rect.left() + 15.0;
+        let chevron = if header.collapsed {
+            vec![
+                pos2(chevron_x - 2.5, center_y - 4.0),
+                pos2(chevron_x + 3.5, center_y),
+                pos2(chevron_x - 2.5, center_y + 4.0),
+            ]
+        } else {
+            vec![
+                pos2(chevron_x - 4.0, center_y - 2.0),
+                pos2(chevron_x + 4.0, center_y - 2.0),
+                pos2(chevron_x, center_y + 3.0),
+            ]
+        };
+        painter.add(egui::Shape::convex_polygon(
+            chevron,
+            tokens.text_muted,
+            Stroke::NONE,
+        ));
+        let label_x = table_rect.left() + 30.0;
+        let label_galley = painter.layout_no_wrap(
+            header.label.clone(),
+            FontId::new(12.5, theme::semibold_family()),
+            tokens.text,
+        );
+        let label_width = label_galley.size().x;
+        painter.galley(
+            pos2(label_x, center_y - label_galley.size().y / 2.0),
+            label_galley,
+            tokens.text,
+        );
+        let summary_text = format!(
+            "{} apps · {}",
+            header.count,
+            crate::state::view_model::format_size(header.total_bytes)
+        );
+        let summary_galley =
+            painter.layout_no_wrap(summary_text, FontId::monospace(10.5), tokens.text_muted);
+        painter.galley(
+            pos2(
+                label_x + label_width + 10.0,
+                center_y - summary_galley.size().y / 2.0,
+            ),
+            summary_galley,
+            tokens.text_muted,
+        );
+        hits.push(GroupHit {
+            key: header.key.clone(),
+            label: header.label.clone(),
+            collapsed: header.collapsed,
+            rect: visible,
+        });
+    });
 }
 
 fn certificate_cell(ui: &mut Ui, status: CertificateStatus, verifying: bool) {
@@ -554,6 +813,199 @@ mod tests {
         assert!(has_note);
         assert_eq!(name_cell_reserved(&pills, has_note), 139.0);
         assert_eq!(name_cell_reserved(&pills, false), 132.0);
+    }
+
+    #[test]
+    fn status_rails_use_muted_semantic_tones_with_expected_precedence() {
+        use crate::state::settings::ThemeSetting;
+        use rbu_core::CertificateStatus;
+        use std::collections::BTreeMap;
+
+        for theme_setting in THEMES {
+            let tokens = theme::tokens_for(theme_setting == ThemeSetting::Dark);
+            let mut usable = AppEntry::new("usable", "Usable", AppSource::Registry);
+            usable.uninstall_string = Some("unins000.exe".to_owned());
+            let empty = AppListModel::default();
+
+            assert_eq!(status_rail_color(tokens, &usable, &empty), None);
+
+            let mut valid = usable.clone();
+            valid.certificate_status = CertificateStatus::Valid;
+            assert_eq!(
+                status_rail_color(tokens, &valid, &empty),
+                Some(tokens.success)
+            );
+
+            let mut unsigned = usable.clone();
+            unsigned.certificate_status = CertificateStatus::Unsigned;
+            assert_eq!(
+                status_rail_color(tokens, &unsigned, &empty),
+                Some(tokens.warning)
+            );
+
+            let mut orphaned = usable.clone();
+            orphaned.is_orphaned = true;
+            assert_eq!(
+                status_rail_color(tokens, &orphaned, &empty),
+                Some(tokens.warning)
+            );
+
+            let missing = AppEntry::new("missing", "Missing", AppSource::Registry);
+            assert_eq!(
+                status_rail_color(tokens, &missing, &empty),
+                Some(tokens.danger)
+            );
+
+            let mut invalid_cert = usable.clone();
+            invalid_cert.certificate_status = CertificateStatus::Invalid;
+            assert_eq!(
+                status_rail_color(tokens, &invalid_cert, &empty),
+                Some(tokens.danger)
+            );
+
+            let mut dead = usable.clone();
+            dead.id = "dead".to_owned();
+            let mut dead_model = AppListModel::default();
+            dead_model.set_apps(vec![dead.clone()]);
+            dead_model.set_dead_registry(BTreeMap::from([("dead".to_owned(), true)]));
+            assert_eq!(
+                status_rail_color(tokens, &dead, &dead_model),
+                Some(tokens.danger)
+            );
+
+            let mut protected = usable.clone();
+            protected.id = "protected".to_owned();
+            protected.certificate_status = CertificateStatus::Valid;
+            let mut protected_model = AppListModel::default();
+            protected_model.set_apps(vec![protected.clone()]);
+            protected_model.toggle_protected("protected");
+            assert_eq!(
+                status_rail_color(tokens, &protected, &protected_model),
+                Some(tokens.accent),
+                "{theme_setting:?}: protection accent must be visible on a valid row"
+            );
+        }
+    }
+
+    #[test]
+    fn painted_rows_show_status_rail_and_inset_selection_rail() {
+        use crate::state::settings::ThemeSetting;
+        use crate::test_support::{paint, THEMES};
+        use rbu_core::CertificateStatus;
+
+        for theme_setting in THEMES {
+            let tokens = theme::tokens_for(theme_setting == ThemeSetting::Dark);
+            let mut app = AppEntry::new("alpha", "Alpha", AppSource::Registry);
+            app.uninstall_string = Some("unins000.exe".to_owned());
+            app.certificate_status = CertificateStatus::Unsigned;
+            let mut model = AppListModel::default();
+            model.set_apps(vec![app]);
+            model.toggle_selection("alpha");
+            let mut icons = IconCache::default();
+            let (requests, _service) = std::sync::mpsc::channel::<IconRequest>();
+            let mut actions = Vec::new();
+            let mut hover = HoverSync::default();
+            let shapes = paint(960.0, 600.0, theme_setting, |ui| {
+                egui::Frame::new()
+                    .inner_margin(egui::Margin::symmetric(12, 10))
+                    .show(ui, |ui| {
+                        crate::ui::table::show(
+                            ui,
+                            &model,
+                            &mut icons,
+                            &requests,
+                            None,
+                            false,
+                            crate::ui::table::TableOptions {
+                                group_by: GroupBy::None,
+                                collapsed_groups: &BTreeSet::new(),
+                                column_visibility: ColumnVisibility::default(),
+                                inspector_open: false,
+                                hover_sync: &mut hover,
+                                classic_row_tint: false,
+                            },
+                            &mut actions,
+                        );
+                    });
+            });
+            let rails: Vec<(Rect, Color32)> = shapes
+                .iter()
+                .filter_map(|clipped| match &clipped.shape {
+                    egui::Shape::Rect(rect)
+                        if (rect.rect.width() - 3.0).abs() < 0.1 && rect.rect.height() >= 30.0 =>
+                    {
+                        Some((rect.rect, rect.fill))
+                    }
+                    _ => None,
+                })
+                .collect();
+            let status = rails
+                .iter()
+                .find(|(_, fill)| *fill == tokens.warning)
+                .unwrap_or_else(|| panic!("{theme_setting:?}: warning status rail missing"));
+            let selection = rails
+                .iter()
+                .find(|(_, fill)| *fill == tokens.accent_text)
+                .unwrap_or_else(|| panic!("{theme_setting:?}: selection rail missing"));
+            assert!((status.0.width() - 3.0).abs() < 0.1);
+            assert!(
+                (selection.0.left() - status.0.left() - 5.0).abs() < 0.1,
+                "{theme_setting:?}: selection rail not inset beside status rail: {selection:?} vs {status:?}"
+            );
+            assert!(
+                selection.0.left() > status.0.right(),
+                "{theme_setting:?}: selection and status rails overlap"
+            );
+        }
+    }
+
+    #[test]
+    fn boot_cell_paints_the_bolt_for_linked_states_and_a_dash_when_unlinked() {
+        use crate::state::startup::StartupPresence;
+        use crate::test_support::texts;
+
+        for presence in [
+            StartupPresence::Enabled,
+            StartupPresence::Disabled,
+            StartupPresence::None,
+        ] {
+            let ctx = egui::Context::default();
+            theme::install_fonts(&ctx);
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(300.0, 80.0),
+                )),
+                ..Default::default()
+            };
+            let output = ctx.run_ui(input, |ui| {
+                let tokens = *theme::tokens(ui);
+                ui.allocate_ui(Vec2::new(60.0, 24.0), |ui| {
+                    boot_cell(ui, presence, &tokens);
+                });
+            });
+            let shapes = output.shapes;
+            let bolt_paths = shapes
+                .iter()
+                .filter(|clipped| {
+                    matches!(
+                        &clipped.shape,
+                        egui::Shape::Path(path) if path.closed && path.points.len() == 4
+                    )
+                })
+                .count();
+            let painted_text = texts(&shapes);
+            match presence {
+                StartupPresence::None => {
+                    assert_eq!(bolt_paths, 0);
+                    assert!(painted_text.iter().any(|(text, _)| text == "—"));
+                }
+                StartupPresence::Enabled | StartupPresence::Disabled => {
+                    assert_eq!(bolt_paths, 2, "lightning bolt is two painted quads");
+                    assert!(!painted_text.iter().any(|(text, _)| text == "—"));
+                }
+            }
+        }
     }
 
     #[test]

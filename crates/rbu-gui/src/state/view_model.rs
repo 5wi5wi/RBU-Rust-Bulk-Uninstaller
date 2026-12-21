@@ -8,8 +8,9 @@ use rbu_core::{
 };
 use time::Date;
 
-use crate::state::filters::Filters;
+use crate::state::filters::{Filters, SOURCE_FILTERS};
 use crate::state::sort::{sort_indices, source_label, SortKey, SortSpec};
+use crate::state::startup::StartupPresenceIndex;
 use crate::state::table_nav::{range_bounds, step_row};
 
 /// Which rule a `Shift+Click` used, so the caller can report or log it.
@@ -55,6 +56,12 @@ pub struct AppListModel {
     hidden_installed: usize,
     /// Visible apps that report a size, so the footprint panel needs no scan.
     sized_visible: usize,
+    /// Sum of known estimated sizes across the current visible rows.
+    visible_total_bytes: u64,
+    /// Live per-source counts under the current search/visibility filters,
+    /// ignoring the source whitelist itself so the sidebar can offer every
+    /// source with a meaningful count.
+    source_counts: [usize; SOURCE_FILTERS.len()],
     haystacks: Vec<String>,
     /// Pre-formatted size and date per app. Both are pure functions of the
     /// scan data, and the table repaints far more often than a scan lands, so
@@ -64,11 +71,18 @@ pub struct AppListModel {
     /// Install locations of the last scan, for linking startup entries to the app
     /// that owns their executable.
     install_owners: InstallOwnerIndex,
+    /// Startup entries linked to installed apps, shown by the Boot column. Built
+    /// from the Startup listing plus `install_owners`, so it stays in sync after
+    /// rescans even when the Startup tab was never opened.
+    pub startup_presence: StartupPresenceIndex,
 }
 
 impl AppListModel {
     pub fn set_apps(&mut self, apps: Vec<AppEntry>) {
         self.apps = apps;
+        // Install owners may change with a new scan; the app refreshes the
+        // Boot-column map right after this call from the current listing.
+        self.startup_presence.clear();
         self.apply_persisted_notes();
         self.rebuild_haystacks();
         self.install_owners = InstallOwnerIndex::build(self.apps.iter().map(|app| {
@@ -278,6 +292,40 @@ impl AppListModel {
             .iter()
             .filter(|index| self.apps[**index].estimated_size_bytes.unwrap_or(0) > 0)
             .count();
+        self.visible_total_bytes = self
+            .filtered_indices
+            .iter()
+            .filter_map(|index| self.apps[*index].estimated_size_bytes)
+            .sum();
+        self.source_counts = [0; SOURCE_FILTERS.len()];
+        let base_filters = Filters {
+            sources: Vec::new(),
+            ..self.filters.clone()
+        };
+        for (index, app) in self.apps.iter().enumerate() {
+            if self.hidden.contains(&app.id) != self.show_hidden
+                || (self.filters.protected_only && !self.protected.contains(&app.id))
+                || !base_filters.matches_with_dead(app, self.dead_registry.contains(&app.id))
+            {
+                continue;
+            }
+            if let Some(search) = lowered_search.as_deref() {
+                let matches_search = search.split_whitespace().all(|term| {
+                    self.haystacks
+                        .get(index)
+                        .is_some_and(|hay| hay.contains(term))
+                });
+                if !matches_search {
+                    continue;
+                }
+            }
+            if let Some(position) = SOURCE_FILTERS
+                .iter()
+                .position(|(source, _)| *source == app.source)
+            {
+                self.source_counts[position] += 1;
+            }
+        }
         sort_indices(
             &self.apps,
             &mut self.filtered_indices,
@@ -312,6 +360,74 @@ impl AppListModel {
     /// Install locations of the last scan, for "Go to app" matching.
     pub fn install_owners(&self) -> &InstallOwnerIndex {
         &self.install_owners
+    }
+
+    /// Replace the Boot-column presence map (after a startup load, batch, or
+    /// rescan). Unknown app ids are harmless and never surface in the table.
+    pub fn set_startup_presence(&mut self, presence: StartupPresenceIndex) {
+        self.startup_presence = presence;
+    }
+
+    /// Boot-column state for one app; apps without a linked entry are `None`.
+    pub fn startup_presence(&self, app_id: &str) -> crate::state::startup::StartupPresence {
+        self.startup_presence
+            .get(app_id)
+            .copied()
+            .unwrap_or(crate::state::startup::StartupPresence::None)
+    }
+
+    /// Apply one background Authenticode result without touching the manual
+    /// `verifying` spinner. Returns `true` when the visible state changed.
+    pub fn apply_background_signature(&mut self, app_id: &str, status: CertificateStatus) -> bool {
+        let Some(index) = self.apps.iter().position(|app| app.id == app_id) else {
+            return false;
+        };
+        if self.apps[index].certificate_status == status {
+            return false;
+        }
+        self.apps[index].certificate_status = status;
+        if self.filters.unsigned_only || self.sort.key == SortKey::Certificate {
+            self.recompute();
+        } else {
+            self.revision = self.revision.wrapping_add(1);
+        }
+        true
+    }
+
+    /// Apply one background directory-size estimate in place, keeping the
+    /// pre-formatted size text, visible totals and sort order coherent without
+    /// losing selection, focus or the range anchor.
+    pub fn apply_estimated_size(&mut self, app_id: &str, bytes: u64) -> bool {
+        let Some(index) = self.apps.iter().position(|app| app.id == app_id) else {
+            return false;
+        };
+        let previous = self.apps[index].estimated_size_bytes;
+        if previous == Some(bytes) {
+            return false;
+        }
+        self.apps[index].estimated_size_bytes = Some(bytes);
+        if let Some(size_text) = self.size_texts.get_mut(index) {
+            *size_text = format_size(Some(bytes));
+        }
+        if self.filtered_indices.contains(&index) {
+            let was_sized = previous.unwrap_or(0) > 0;
+            let is_sized = bytes > 0;
+            match (was_sized, is_sized) {
+                (false, true) => self.sized_visible += 1,
+                (true, false) => self.sized_visible = self.sized_visible.saturating_sub(1),
+                _ => {}
+            }
+            self.visible_total_bytes = self
+                .visible_total_bytes
+                .saturating_sub(previous.unwrap_or(0))
+                .saturating_add(bytes);
+        }
+        if self.sort.key == SortKey::Size {
+            self.recompute();
+        } else {
+            self.revision = self.revision.wrapping_add(1);
+        }
+        true
     }
 
     /// Brings `id` back on screen for "Go to app".
@@ -364,9 +480,24 @@ impl AppListModel {
     /// Returns the new target, or `None` when the table is empty. The caller
     /// decides whether to scroll, so mouse scrolling is never fought.
     pub fn step_focus(&mut self, delta: i32) -> Option<String> {
-        let len = self.filtered_indices.len();
-        let row = step_row(self.focused_index(), len, delta)?;
-        let id = self.row_app(row)?.id.clone();
+        let order = self.filtered_indices.clone();
+        self.step_focus_in(&order, delta)
+    }
+
+    /// Move focus by `delta` rows through an explicit visible app-index order.
+    ///
+    /// Grouped tables pass the flattened leaf rows (group headers and apps in a
+    /// collapsed group are absent), while ungrouped callers keep the plain
+    /// filtered order via [`Self::step_focus`].
+    pub fn step_focus_in(&mut self, order: &[usize], delta: i32) -> Option<String> {
+        let current = self.focused.as_deref().and_then(|id| {
+            order
+                .iter()
+                .position(|index| self.apps.get(*index).is_some_and(|app| app.id == id))
+        });
+        let row = step_row(current, order.len(), delta)?;
+        let app = self.apps.get(*order.get(row)?)?;
+        let id = app.id.clone();
         self.focused = Some(id.clone());
         Some(id)
     }
@@ -387,17 +518,31 @@ impl AppListModel {
     /// When the anchor is missing or filtered out the click degrades to the normal
     /// single-row toggle; the return value reports which rule ran.
     pub fn extend_selection_to(&mut self, id: &str) -> RangeSelection {
-        let Some(target) = self.row_index(id) else {
+        let order = self.filtered_indices.clone();
+        self.extend_selection_in(&order, id)
+    }
+
+    /// `Shift+Click` selection over an explicit visible app-index order.
+    ///
+    /// Grouped tables pass the flattened leaf rows so the range spans visible
+    /// rows across groups and never includes collapsed apps or group headers.
+    pub fn extend_selection_in(&mut self, order: &[usize], id: &str) -> RangeSelection {
+        let id_of = |index: &usize| self.apps.get(*index).map(|app| app.id.as_str());
+        let Some(target) = order.iter().position(|index| id_of(index) == Some(id)) else {
             return RangeSelection::Ignored;
         };
-        let anchor = self.anchor.as_deref().and_then(|id| self.row_index(id));
-        let len = self.filtered_indices.len();
+        let anchor = self.anchor.as_deref().and_then(|anchor_id| {
+            order
+                .iter()
+                .position(|index| id_of(index) == Some(anchor_id))
+        });
+        let len = order.len();
         let Some(bounds) = range_bounds(anchor, target, len) else {
             self.toggle_selection(id);
             return RangeSelection::Single;
         };
         for row in bounds {
-            if let Some(app) = self.row_app(row) {
+            if let Some(app) = order.get(row).and_then(|index| self.apps.get(*index)) {
                 if !self.protected.contains(&app.id) {
                     self.selected.insert(app.id.clone());
                 }
@@ -467,6 +612,18 @@ impl AppListModel {
 
     pub fn visible_count(&self) -> usize {
         self.filtered_indices.len()
+    }
+
+    pub fn visible_total_bytes(&self) -> u64 {
+        self.visible_total_bytes
+    }
+
+    pub fn sized_visible(&self) -> usize {
+        self.sized_visible
+    }
+
+    pub fn source_counts(&self) -> [usize; SOURCE_FILTERS.len()] {
+        self.source_counts
     }
 
     pub fn selected_count(&self) -> usize {
@@ -738,7 +895,7 @@ mod tests {
     use std::path::PathBuf;
 
     use super::{format_size, AppListModel, RangeSelection};
-    use crate::state::sort::SortKey;
+    use crate::state::sort::{SortKey, SortSpec};
     use rbu_core::{AppEntry, AppSource, CertificateStatus};
 
     fn app(name: &str) -> AppEntry {
@@ -773,6 +930,42 @@ mod tests {
         model.set_search("alp".into());
         assert_eq!(model.visible_count(), 1);
         assert_eq!(model.apps[model.filtered_indices[0]].display_name, "Alpha");
+    }
+
+    #[test]
+    fn visible_total_bytes_and_source_counts_follow_filters() {
+        let mut model = AppListModel::default();
+        let mut alpha = app("Alpha");
+        alpha.estimated_size_bytes = Some(1_500);
+        let mut beta = app("Beta");
+        beta.estimated_size_bytes = Some(2_500);
+        let mut msi = AppEntry::new("Delta", "Delta", AppSource::Msi);
+        msi.estimated_size_bytes = Some(4_000);
+        model.set_apps(vec![alpha, beta, msi]);
+        model.filters.sources = vec![AppSource::Msi];
+        model.recompute();
+        assert_eq!(model.visible_count(), 1);
+        assert_eq!(model.visible_total_bytes(), 4_000);
+        let counts = model.source_counts();
+        let registry = crate::state::filters::SOURCE_FILTERS
+            .iter()
+            .position(|(source, _)| *source == AppSource::Registry)
+            .unwrap();
+        let msi_index = crate::state::filters::SOURCE_FILTERS
+            .iter()
+            .position(|(source, _)| *source == AppSource::Msi)
+            .unwrap();
+        // Counts ignore the active source whitelist itself.
+        assert_eq!(counts[registry], 2);
+        assert_eq!(counts[msi_index], 1);
+
+        model.filters.sources.clear();
+        model.set_search("alp".into());
+        assert_eq!(model.visible_count(), 1);
+        assert_eq!(model.visible_total_bytes(), 1_500);
+        let counts = model.source_counts();
+        assert_eq!(counts[registry], 1);
+        assert_eq!(counts[msi_index], 0);
     }
 
     #[test]
@@ -1385,5 +1578,160 @@ mod tests {
             .install_owners()
             .owner_of_command(r"C:\Games\Other\other.exe");
         assert_eq!(sibling.map(|(_, name)| name), Some("Launcher"));
+    }
+
+    #[test]
+    fn background_signature_updates_in_place_respects_filters_and_keeps_anchor() {
+        let mut model = AppListModel::default();
+        model.set_apps(vec![app("Alpha"), app("Beta")]);
+        model.focus("Alpha");
+        model.toggle_selection("Beta");
+        model.mark_verifying("Alpha");
+        let before = model.revision;
+
+        assert!(!model.apply_background_signature("missing", CertificateStatus::Valid));
+        assert!(
+            !model.apply_background_signature("Alpha", CertificateStatus::Unchecked),
+            "unchanged status is a no-op"
+        );
+        assert_eq!(model.revision, before);
+
+        assert!(model.apply_background_signature("Alpha", CertificateStatus::Valid));
+        let alpha = model.app("Alpha").unwrap();
+        assert_eq!(alpha.certificate_status, CertificateStatus::Valid);
+        assert_eq!(model.revision, before + 1);
+        // Manual verifying spinner is owned by the on-demand flow only.
+        assert!(model.is_verifying("Alpha"));
+        assert_eq!(model.selected, BTreeSet::from(["Beta".to_owned()]));
+        assert_eq!(model.focused.as_deref(), Some("Alpha"));
+        assert_eq!(model.anchor.as_deref(), Some("Beta"));
+
+        // With the Unsigned filter active, a background Unsigned result makes the
+        // app visible and prunes selection/focus that the new view excludes.
+        model.filters.unsigned_only = true;
+        model.recompute();
+        assert_eq!(model.visible_count(), 0);
+        model.focus("Alpha");
+        assert!(model.apply_background_signature("Beta", CertificateStatus::Unsigned));
+        assert_eq!(
+            model
+                .filtered_indices
+                .iter()
+                .map(|index| model.apps[*index].id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["Beta"]
+        );
+        assert!(!model.selected.contains("Alpha"));
+        assert_eq!(model.focused, None);
+    }
+
+    #[test]
+    fn background_size_updates_texts_totals_sort_and_preserves_selection() {
+        let mut model = AppListModel::default();
+        model.set_apps(vec![app("Alpha"), app("Beta")]);
+        model.toggle_selection("Alpha");
+        model.focus("Beta");
+        model.anchor = Some("Alpha".to_owned());
+        assert!(!model.has_sized());
+        assert_eq!(model.size_text(0), "—");
+        let before = model.revision;
+
+        assert!(model.apply_estimated_size("Alpha", 2048));
+        assert_eq!(model.size_text(0), format_size(Some(2048)));
+        assert!(model.has_sized());
+        assert_eq!(model.sized_visible(), 1);
+        assert_eq!(model.visible_total_bytes(), 2048);
+        assert_eq!(model.revision, before + 1);
+        assert!(model.selected.contains("Alpha"));
+        assert_eq!(model.focused.as_deref(), Some("Beta"));
+        assert_eq!(model.anchor.as_deref(), Some("Alpha"));
+        assert!(!model.apply_estimated_size("Alpha", 2048));
+        assert!(!model.apply_estimated_size("missing", 10));
+
+        // Sorting by Size re-runs recompute (reorder) without losing selection.
+        model.sort = SortSpec {
+            key: SortKey::Size,
+            ascending: true,
+        };
+        model.recompute();
+        assert!(model.apply_estimated_size("Beta", 4096));
+        assert_eq!(
+            model
+                .filtered_indices
+                .iter()
+                .map(|index| model.apps[*index].id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["Alpha", "Beta"]
+        );
+        assert_eq!(model.size_text(1), format_size(Some(4096)));
+        assert_eq!(model.visible_total_bytes(), 6144);
+        assert_eq!(model.sized_visible(), 2);
+        assert!(model.selected.contains("Alpha"));
+        assert_eq!(model.focused.as_deref(), Some("Beta"));
+        assert_eq!(model.anchor.as_deref(), Some("Alpha"));
+    }
+
+    #[test]
+    fn focus_and_shift_range_follow_flattened_leaf_rows_across_groups() {
+        use crate::state::grouping::{flatten, FlatRow};
+        use crate::state::table_prefs::GroupBy;
+
+        let mut model = AppListModel::default();
+        model.set_apps(vec![
+            app("Alpha"),
+            app("Beta"),
+            AppEntry::new("Gamma", "Gamma", AppSource::Msi),
+        ]);
+        let leaves = |model: &AppListModel, collapsed: &BTreeSet<String>| -> Vec<usize> {
+            flatten(
+                &model.apps,
+                &model.filtered_indices,
+                GroupBy::Source,
+                collapsed,
+            )
+            .into_iter()
+            .filter_map(|row| match row {
+                FlatRow::App(index) => Some(index),
+                FlatRow::Group(_) => None,
+            })
+            .collect()
+        };
+
+        let none = BTreeSet::new();
+        let expanded = leaves(&model, &none);
+        assert_eq!(expanded, vec![0, 1, 2]);
+        model.focus("Alpha");
+        assert_eq!(model.step_focus_in(&expanded, 1).as_deref(), Some("Beta"));
+        assert_eq!(model.step_focus_in(&expanded, 1).as_deref(), Some("Gamma"));
+        assert_eq!(model.step_focus_in(&expanded, 1).as_deref(), Some("Gamma"));
+
+        // Anchor on the first leaf; Shift range spans the two visible leaves
+        // between Registry and MSI (group headers contribute no selectable row).
+        model.focus("Alpha");
+        model.anchor = Some("Alpha".to_owned());
+        model.selected.clear();
+        assert_eq!(
+            model.extend_selection_in(&expanded, "Gamma"),
+            RangeSelection::Range
+        );
+        assert_eq!(
+            model.selected,
+            BTreeSet::from(["Alpha".to_owned(), "Beta".to_owned(), "Gamma".to_owned()])
+        );
+
+        // Collapsing Registry removes its two apps from keyboard/Space/shift
+        // navigation, and focus stepping restarts at the first visible leaf.
+        let mut collapsed = BTreeSet::new();
+        collapsed.insert("source:registry".to_owned());
+        let hidden = leaves(&model, &collapsed);
+        assert_eq!(hidden, vec![2]);
+        model.focus("Beta");
+        assert_eq!(model.step_focus_in(&hidden, 1).as_deref(), Some("Gamma"));
+        assert_eq!(model.step_focus_in(&hidden, -1).as_deref(), Some("Gamma"));
+
+        // Ctrl+A still selects every filtered app, including collapsed ones.
+        model.selected.clear();
+        model.select_all_filtered();
+        assert_eq!(model.selected.len(), 3);
     }
 }

@@ -16,7 +16,7 @@ pub(super) fn header(
     some_selected: bool,
     actions: &mut Vec<RowAction>,
     widths: &mut Vec<f32>,
-) -> f32 {
+) -> (f32, egui::Response) {
     header.col(|ui| {
         widths.push(ui.max_rect().width());
         pad_checkbox(ui);
@@ -133,7 +133,20 @@ pub(super) fn header(
             actions,
         );
     }
-    header.response().rect.bottom()
+    if columns.boot {
+        header.col(|ui| {
+            widths.push(ui.max_rect().width());
+            let tokens = theme::tokens(ui);
+            ui.label(
+                RichText::new("Boot")
+                    .font(FontId::new(11.0, theme::semibold_family()))
+                    .color(tokens.text_muted),
+            )
+            .on_hover_text("Runs at startup");
+        });
+    }
+    let response = header.response();
+    (response.rect.bottom(), response)
 }
 
 #[allow(clippy::too_many_arguments)]

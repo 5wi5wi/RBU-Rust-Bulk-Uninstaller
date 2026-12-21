@@ -4,9 +4,10 @@
 //! without a window; [`StartupView`] memoizes the result for the repaint loop.
 
 use std::cmp::Ordering;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
-use rbu_core::{StartupEntry, StartupScope, StartupSource};
+use rbu_core::util::InstallOwnerIndex;
+use rbu_core::{StartupEntry, StartupListing, StartupScope, StartupSource};
 
 use crate::state::sort::SortDirection;
 use crate::state::table_nav::{range_bounds, RangeSelection};
@@ -166,6 +167,55 @@ pub fn view_indices(
         .collect();
     sort_indices(entries, &mut indices, sort);
     indices
+}
+
+/// Whether an installed app is referenced by any effective startup entry.
+/// When several entries map to the same app, any enabled entry wins.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum StartupPresence {
+    #[default]
+    None,
+    Disabled,
+    Enabled,
+}
+
+/// App id -> aggregated startup presence, rendered by the table's Boot column.
+pub type StartupPresenceIndex = BTreeMap<String, StartupPresence>;
+
+/// Resolve the installed app that owns the executable a startup command runs.
+/// Thin wrapper so the table and the presence index share one linking rule.
+pub fn owner_app_id<'a>(owners: &'a InstallOwnerIndex, command: &str) -> Option<&'a str> {
+    owners.owner_of_command(command).map(|(app_id, _)| app_id)
+}
+
+/// Aggregate startup entries into one presence value per owning app.
+pub fn presence_for_entries(
+    entries: &[StartupEntry],
+    owners: &InstallOwnerIndex,
+) -> StartupPresenceIndex {
+    let mut presence = StartupPresenceIndex::new();
+    for entry in entries {
+        let Some(app_id) = owner_app_id(owners, &entry.command) else {
+            continue;
+        };
+        let slot = presence
+            .entry(app_id.to_owned())
+            .or_insert(StartupPresence::None);
+        match (*slot, entry.enabled) {
+            (_, true) => *slot = StartupPresence::Enabled,
+            (StartupPresence::None, false) => *slot = StartupPresence::Disabled,
+            _ => {}
+        }
+    }
+    presence
+}
+
+/// [`presence_for_entries`] over a full startup listing.
+pub fn presence_by_app(
+    listing: &StartupListing,
+    owners: &InstallOwnerIndex,
+) -> StartupPresenceIndex {
+    presence_for_entries(&listing.entries, owners)
 }
 
 /// Multi-select over the Startup table's visible rows.
@@ -398,12 +448,14 @@ impl StartupView {
 #[cfg(test)]
 mod tests {
     use super::{
-        plan_bulk, retain_present_delete_targets, sort_indices, source_label, view_indices,
-        BulkAction, StartupFilters, StartupSelection, StartupSort, StartupSortColumn, StartupView,
+        plan_bulk, presence_by_app, presence_for_entries, retain_present_delete_targets,
+        sort_indices, source_label, view_indices, BulkAction, StartupFilters, StartupPresence,
+        StartupSelection, StartupSort, StartupSortColumn, StartupView,
     };
     use crate::state::sort::SortDirection;
     use crate::state::table_nav::RangeSelection;
-    use rbu_core::{StartupEntry, StartupScope, StartupSource};
+    use rbu_core::util::InstallOwnerIndex;
+    use rbu_core::{StartupEntry, StartupListing, StartupScope, StartupSource};
 
     fn entry(
         name: &str,
@@ -927,5 +979,83 @@ mod tests {
 
         // An empty target list is already reconciled.
         assert!(!retain_present_delete_targets(&mut targets, &entries));
+    }
+
+    fn owners() -> InstallOwnerIndex {
+        InstallOwnerIndex::build(vec![
+            (
+                "app-acme".to_owned(),
+                "Acme".to_owned(),
+                Some(std::path::PathBuf::from(r"C:\Program Files\Acme")),
+            ),
+            (
+                "app-other".to_owned(),
+                "Other".to_owned(),
+                Some(std::path::PathBuf::from(r"C:\Program Files\Other")),
+            ),
+        ])
+    }
+
+    #[test]
+    fn presence_aggregates_enabled_and_disabled_entries_per_owner() {
+        let entries = vec![
+            entry(
+                "Acme disabled",
+                r#""C:\Program Files\Acme\acme.exe" --tray"#,
+                StartupSource::Run,
+                StartupScope::User,
+                false,
+            ),
+            entry(
+                "Acme enabled",
+                r"C:\Program Files\Acme\updater.exe /background",
+                StartupSource::StartupFolder,
+                StartupScope::User,
+                true,
+            ),
+            entry(
+                "Other disabled",
+                r"C:\Program Files\Other\other.exe",
+                StartupSource::Run,
+                StartupScope::User,
+                false,
+            ),
+            entry(
+                "Unlinked",
+                r"C:\Tools\unlinked.exe",
+                StartupSource::Run,
+                StartupScope::User,
+                true,
+            ),
+        ];
+        let presence = presence_for_entries(&entries, &owners());
+        assert_eq!(
+            presence.get("app-acme"),
+            Some(&StartupPresence::Enabled),
+            "any enabled entry makes the owning app Enabled"
+        );
+        assert_eq!(presence.get("app-other"), Some(&StartupPresence::Disabled));
+        assert_eq!(presence.len(), 2, "unlinked entries add no app presence");
+    }
+
+    #[test]
+    fn presence_by_app_reads_listings_and_missing_owners_report_none() {
+        let listing = StartupListing {
+            entries: vec![entry(
+                "Acme",
+                r"C:\Program Files\Acme\acme.exe",
+                StartupSource::Run,
+                StartupScope::Machine,
+                false,
+            )],
+            failures: Vec::new(),
+        };
+        let owners = owners();
+        assert_eq!(
+            presence_by_app(&listing, &owners).get("app-acme"),
+            Some(&StartupPresence::Disabled)
+        );
+        assert_eq!(StartupPresence::default(), StartupPresence::None);
+        assert_eq!(super::owner_app_id(&owners, "not a command"), None);
     }
 }

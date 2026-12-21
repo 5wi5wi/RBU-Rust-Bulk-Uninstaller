@@ -8,11 +8,20 @@ use egui::{
 use rbu_core::{AppEntry, AppSource};
 
 use crate::state::settings::TreemapScale;
+use crate::state::table_prefs::HoverSync;
 use crate::state::view_model::{format_size, source_name, AppListModel};
 use crate::theme;
 
 pub const MAX_TILES: usize = 24;
+/// Minimum strip height and default layout unit used by tile math and tests.
 pub const STRIP_HEIGHT: f32 = 64.0;
+/// Stable animation id for expand/collapse height (drag bypasses animation).
+pub const HEIGHT_ANIM_ID: &str = "rbu.treemap.height";
+pub const TREEMAP_HEADER_HEIGHT: f32 = 44.0;
+pub const TREEMAP_MIN_HEIGHT: f32 = crate::state::settings::TREEMAP_HEIGHT_MIN;
+pub const TREEMAP_DEFAULT_HEIGHT: f32 = crate::state::settings::TREEMAP_HEIGHT_DEFAULT;
+pub const TREEMAP_MAX_HEIGHT: f32 = crate::state::settings::TREEMAP_HEIGHT_MAX;
+const HOVER_ANIM_SECONDS: f32 = 0.08;
 const HEADER_HINT_WIDTH: f32 = 1180.0;
 const INSET: f32 = 1.5;
 const RADIUS: f32 = 4.0;
@@ -452,6 +461,15 @@ fn worst(row: &[f64], side: f64) -> f64 {
     (side2 * max / (sum * sum)).max(sum * sum / (side2 * min))
 }
 
+fn mix_color(from: Color32, to: Color32, t: f32) -> Color32 {
+    let t = t.clamp(0.0, 1.0);
+    let [fr, fg, fb, fa] = from.to_srgba_unmultiplied();
+    let [tr, tg, tb, ta] = to.to_srgba_unmultiplied();
+    let lerp = |a: u8, b: u8| (a as f32 + (b as f32 - a as f32) * t).round() as u8;
+    Color32::from_rgba_unmultiplied(lerp(fr, tr), lerp(fg, tg), lerp(fb, tb), lerp(fa, ta))
+}
+
+#[allow(clippy::too_many_arguments)]
 pub fn show(
     ui: &mut Ui,
     model: &AppListModel,
@@ -459,10 +477,18 @@ pub fn show(
     expanded: bool,
     scale: TreemapScale,
     hide_games: bool,
+    height: f32,
+    hover_sync: &mut HoverSync,
 ) -> TreemapOutput {
     let mut output = TreemapOutput::default();
+    // The table painted the previous frame is the source of truth for this
+    // frame's outgoing highlight; start fresh so leaving all tiles clears it.
+    let previous_treemap_hover = hover_sync.treemap.take();
     let summary = cache.summary(model, hide_games);
     if summary.sized == 0 {
+        if previous_treemap_hover.is_some() {
+            ui.ctx().request_repaint();
+        }
         return output;
     }
 
@@ -472,9 +498,10 @@ pub fn show(
         .fill(tokens.surface)
         .stroke(Stroke::new(1.0, tokens.border))
         .corner_radius(egui::CornerRadius::same(8))
-        .inner_margin(egui::Margin::symmetric(12, 8));
+        .inner_margin(egui::Margin::symmetric(12, 4));
     let output = card
         .show(ui, |ui| {
+            let card_top = ui.cursor().top();
             // The hint threshold is a window breakpoint, so it must not be
             // measured against the card, which is already inset twice.
             let window_width = ui.ctx().content_rect().width();
@@ -550,6 +577,19 @@ pub fn show(
             }
 
             ui.add_space(4.0);
+            // Collapsed panels show only the header; expanded panels derive the
+            // strip from the panel height handed in by `views.rs`. Measuring the
+            // header row leaves the strip within the panel's outer height at
+            // every drag size, so a resizable Panel never inflates to fit
+            // content (which would corrupt the persisted splitter height).
+            // Chrome kept outside the strip: bottom panel margin 4 + card
+            // margins/stroke 10 + well frame (margin 2 + border 1 each side) 6
+            // + 1px rounding slack = 21.
+            const STRIP_CHROME: f32 = 21.0;
+            const STRIP_FLOOR: f32 = 24.0;
+            let used_above = ui.cursor().top() - card_top;
+            let strip_height = (height - STRIP_CHROME - used_above)
+                .clamp(STRIP_FLOOR, TREEMAP_MAX_HEIGHT - TREEMAP_HEADER_HEIGHT);
             egui::Frame::new()
                 .fill(tokens.well)
                 .stroke(Stroke::new(1.0, tokens.border))
@@ -558,7 +598,7 @@ pub fn show(
                 .show(ui, |ui| {
                     let strip_width = ui.available_width();
                     let (strip, response) =
-                        ui.allocate_exact_size(vec2(strip_width, STRIP_HEIGHT), Sense::click());
+                        ui.allocate_exact_size(vec2(strip_width, strip_height), Sense::click());
                     let offset = strip.min.to_vec2();
                     let tiles = cache.tiles(ui.ctx(), model, strip.size(), scale, hide_games);
                     let painter = ui.painter().with_clip_rect(strip);
@@ -575,6 +615,14 @@ pub fn show(
                                     .position(|tile| tile.rect.translate(offset).contains(pointer))
                             });
                     let dark = ui.visuals().dark_mode;
+                    // Local tile hover drives the outgoing treemap -> table sync.
+                    let local_app_id = hovered
+                        .and_then(|index| tiles.get(index))
+                        .and_then(|tile| tile.app_id.clone());
+                    if hover_sync.treemap != local_app_id {
+                        hover_sync.treemap = local_app_id;
+                        ui.ctx().request_repaint();
+                    }
 
                     for (index, tile) in tiles.iter().enumerate() {
                         let rect = tile.rect.translate(offset);
@@ -582,8 +630,26 @@ pub fn show(
                             continue;
                         }
                         let tint = tint(dark, tile.tone);
-                        let fill = if hovered == Some(index) {
-                            theme::treemap_hover(dark, tint.background)
+                        let table_hovered = tile
+                            .app_id
+                            .as_deref()
+                            .is_some_and(|id| hover_sync.table.as_deref() == Some(id));
+                        let hovered_now = hovered == Some(index) || table_hovered;
+                        let hover_progress = match tile.app_id.as_deref() {
+                            Some(id) => ui.ctx().animate_bool_with_time(
+                                egui::Id::new(("rbu.treemap.hover", id)),
+                                hovered_now,
+                                HOVER_ANIM_SECONDS,
+                            ),
+                            None if hovered_now => 1.0,
+                            None => 0.0,
+                        };
+                        let fill = if hover_progress > 0.0 {
+                            mix_color(
+                                tint.background,
+                                theme::treemap_hover(dark, tint.background),
+                                hover_progress,
+                            )
                         } else {
                             tint.background
                         };
@@ -619,11 +685,14 @@ pub fn show(
                                 Stroke::new(1.5, tokens.accent_text),
                                 StrokeKind::Inside,
                             );
-                        } else if hovered == Some(index) {
+                        } else if hover_progress > 0.0 {
                             painter.rect_stroke(
                                 inset.shrink(0.5),
                                 RADIUS,
-                                Stroke::new(1.0, tokens.border_strong),
+                                Stroke::new(
+                                    1.0,
+                                    mix_color(tint.border, tokens.border_strong, hover_progress),
+                                ),
                                 StrokeKind::Inside,
                             );
                         }
@@ -661,6 +730,9 @@ pub fn show(
             output
         })
         .inner;
+    if hover_sync.treemap.is_none() && previous_treemap_hover.is_some() {
+        ui.ctx().request_repaint();
+    }
     output
 }
 
@@ -1278,8 +1350,18 @@ mod tests {
             "A very long application name that cannot fit a narrow tile".to_owned();
         model.recompute();
         let mut cache = TreemapCache::default();
+        let mut hover_sync = HoverSync::default();
         let shapes = paint(240.0, 180.0, ThemeSetting::Light, |ui| {
-            show(ui, &model, &mut cache, true, TreemapScale::Linear, false);
+            show(
+                ui,
+                &model,
+                &mut cache,
+                true,
+                TreemapScale::Linear,
+                false,
+                TREEMAP_DEFAULT_HEIGHT,
+                &mut hover_sync,
+            );
         });
         let painted = texts(&shapes);
         assert!(
@@ -1289,5 +1371,225 @@ mod tests {
         assert!(!painted
             .iter()
             .any(|(text, _)| text == "A very long application name that cannot fit a narrow tile"));
+    }
+
+    fn sync_ctx() -> egui::Context {
+        let ctx = egui::Context::default();
+        theme::install_fonts(&ctx);
+        let mut applied_theme = None;
+        let mut applied_dark = None;
+        theme::apply(
+            &ctx,
+            crate::state::settings::ThemeSetting::Light,
+            &mut applied_theme,
+            &mut applied_dark,
+        );
+        // Snap 80ms hover animations so one headless frame reaches the target.
+        ctx.all_styles_mut(|style| style.animation_time = 0.0);
+        ctx
+    }
+
+    fn sync_frame(
+        ctx: &egui::Context,
+        model: &AppListModel,
+        cache: &mut TreemapCache,
+        hover: &mut HoverSync,
+        events: Vec<egui::Event>,
+        expanded: bool,
+        height: f32,
+    ) -> egui::FullOutput {
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(800.0, 460.0))),
+            events,
+            ..Default::default()
+        };
+        ctx.run_ui(input, |ui| {
+            let _ = show(
+                ui,
+                model,
+                cache,
+                expanded,
+                TreemapScale::Linear,
+                false,
+                height,
+                hover,
+            );
+        })
+    }
+
+    /// Tile fills use the 4px corner radius and live below the card header.
+    fn tile_rects(shapes: &[egui::epaint::ClippedShape]) -> Vec<(Rect, Color32)> {
+        let mut rects: Vec<(Rect, Color32)> = shapes
+            .iter()
+            .filter_map(|clipped| match &clipped.shape {
+                egui::Shape::Rect(rect)
+                    if (rect.corner_radius.nw as f32 - RADIUS).abs() < 0.01
+                        && rect.rect.top() > TREEMAP_HEADER_HEIGHT
+                        && rect.rect.width() > 20.0
+                        && rect.rect.height() > 20.0 =>
+                {
+                    Some((rect.rect, rect.fill))
+                }
+                _ => None,
+            })
+            .collect();
+        rects.sort_by(|a, b| {
+            (b.0.width() * b.0.height())
+                .partial_cmp(&(a.0.width() * a.0.height()))
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
+        rects
+    }
+
+    #[test]
+    fn treemap_hover_sync_is_bidirectional_and_clears_on_leave() {
+        let ctx = sync_ctx();
+        let model = model_with(&[60_000_000, 40_000_000]);
+        let mut cache = TreemapCache::default();
+        let mut hover = HoverSync::default();
+
+        let first = sync_frame(
+            &ctx,
+            &model,
+            &mut cache,
+            &mut hover,
+            Vec::new(),
+            true,
+            TREEMAP_DEFAULT_HEIGHT,
+        );
+        let tiles = tile_rects(&first.shapes);
+        assert!(tiles.len() >= 2, "both tiles painted: {tiles:?}");
+        let (largest, baseline_fill) = tiles[0];
+
+        // Local pointer hover sets the outgoing treemap -> table hand-off.
+        let _ = sync_frame(
+            &ctx,
+            &model,
+            &mut cache,
+            &mut hover,
+            vec![egui::Event::PointerMoved(largest.center())],
+            true,
+            TREEMAP_DEFAULT_HEIGHT,
+        );
+        assert_eq!(hover.treemap.as_deref(), Some("app-0"));
+        let _ = sync_frame(
+            &ctx,
+            &model,
+            &mut cache,
+            &mut hover,
+            vec![egui::Event::PointerMoved(pos2(2.0, 2.0))],
+            true,
+            TREEMAP_DEFAULT_HEIGHT,
+        );
+        assert_eq!(hover.treemap, None, "leaving the strip clears the hand-off");
+
+        // Incoming table hover highlights the matching tile even with no local
+        // pointer and without writing anything back into `hover.treemap`.
+        hover.table = Some("app-0".to_owned());
+        let synced = sync_frame(
+            &ctx,
+            &model,
+            &mut cache,
+            &mut hover,
+            Vec::new(),
+            true,
+            TREEMAP_DEFAULT_HEIGHT,
+        );
+        assert_eq!(hover.treemap, None);
+        let synced_fill = tile_rects(&synced.shapes)[0].1;
+        assert_ne!(
+            synced_fill, baseline_fill,
+            "hover-synced tile must paint the hover fill"
+        );
+
+        // A filtered-out / unknown table hover id paints no highlight.
+        hover.table = Some("not-in-the-filtered-set".to_owned());
+        let unknown = sync_frame(
+            &ctx,
+            &model,
+            &mut cache,
+            &mut hover,
+            Vec::new(),
+            true,
+            TREEMAP_DEFAULT_HEIGHT,
+        );
+        assert_eq!(tile_rects(&unknown.shapes)[0].1, baseline_fill);
+    }
+
+    #[test]
+    fn treemap_strip_height_follows_the_panel_height_and_collapses_to_header() {
+        let ctx = sync_ctx();
+        let model = model_with(&[50_000_000]);
+        let mut cache = TreemapCache::default();
+        let mut hover = HoverSync::default();
+
+        let short = sync_frame(
+            &ctx,
+            &model,
+            &mut cache,
+            &mut hover,
+            Vec::new(),
+            true,
+            TREEMAP_DEFAULT_HEIGHT,
+        );
+        let tall = sync_frame(
+            &ctx,
+            &model,
+            &mut cache,
+            &mut hover,
+            Vec::new(),
+            true,
+            280.0,
+        );
+        let short_height = tile_rects(&short.shapes)[0].0.height();
+        let tall_height = tile_rects(&tall.shapes)[0].0.height();
+        assert!(
+            tall_height > short_height + 100.0,
+            "strip must grow with the panel: {short_height:.1} vs {tall_height:.1}"
+        );
+
+        let collapsed = sync_frame(
+            &ctx,
+            &model,
+            &mut cache,
+            &mut hover,
+            Vec::new(),
+            false,
+            280.0,
+        );
+        assert!(
+            tile_rects(&collapsed.shapes).is_empty(),
+            "collapsed treemap paints header only"
+        );
+        let painted = crate::test_support::texts(&collapsed.shapes);
+        assert!(painted.iter().any(|(text, _)| text == "Disk Footprint"));
+        assert_eq!(HEIGHT_ANIM_ID, "rbu.treemap.height");
+        assert_eq!(TREEMAP_MIN_HEIGHT, 96.0);
+        assert_eq!(TREEMAP_DEFAULT_HEIGHT, 112.0);
+        assert_eq!(TREEMAP_MAX_HEIGHT, 360.0);
+    }
+
+    #[test]
+    fn size_enrichment_revision_invalidates_cached_tiles() {
+        let ctx = test_ctx();
+        let mut model = model_with(&[50_000_000, 0]);
+        model.apps[1].estimated_size_bytes = None;
+        model.recompute();
+        let mut cache = TreemapCache::default();
+        let size = vec2(800.0, STRIP_HEIGHT);
+        assert_eq!(
+            cache
+                .tiles(ctx, &model, size, TreemapScale::Linear, false)
+                .len(),
+            1
+        );
+        assert!(model.apply_estimated_size("app-1", 50_000_000));
+        assert_eq!(
+            cache
+                .tiles(ctx, &model, size, TreemapScale::Linear, false)
+                .len(),
+            2,
+            "a background size result bumps the revision and rebuilds tiles"
+        );
     }
 }

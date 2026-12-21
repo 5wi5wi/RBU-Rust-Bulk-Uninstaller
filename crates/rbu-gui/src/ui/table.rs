@@ -1,3 +1,4 @@
+use std::collections::BTreeSet;
 use std::sync::mpsc::Sender;
 
 use egui::{
@@ -7,7 +8,9 @@ use egui::{
 use egui_extras::{Column, TableBuilder};
 use rbu_core::{AppEntry, AppSource, CertificateStatus, QuietSupport};
 
+use crate::state::grouping::{self, FlatRow};
 use crate::state::sort::{source_label, SortKey};
+use crate::state::table_prefs::{ColumnVisibility, GroupBy, HoverSync};
 use crate::state::view_model::{
     architecture_label, installer_label, quiet_label, registry_path, AppListModel,
 };
@@ -30,6 +33,8 @@ pub enum RowAction {
     Sort(SortKey),
     EditNote(String),
     Uninstall(String),
+    /// Open the uninstall wizard with Quiet mode enabled for this run only.
+    UninstallQuietly(String),
     OpenInstallDir(String),
     OpenRegedit(String),
     VerifySignature(String),
@@ -52,6 +57,22 @@ pub enum RowAction {
     RemoveDeadRegistry(String),
     /// Open the export dialog for the current selection.
     ExportSelected,
+    /// Column chooser checkbox/reset: persist the new optional-column set.
+    SetColumnVisibility(ColumnVisibility),
+    /// Change the collapsible grouping mode.
+    SetGroupBy(GroupBy),
+    /// Click on a group header chevron/row: toggle that group's collapsed state.
+    ToggleGroupCollapsed(String),
+}
+
+/// View wiring for the Applications table that lives outside `AppListModel`.
+pub struct TableOptions<'a> {
+    pub group_by: GroupBy,
+    pub collapsed_groups: &'a BTreeSet<String>,
+    pub column_visibility: ColumnVisibility,
+    pub inspector_open: bool,
+    pub hover_sync: &'a mut HoverSync,
+    pub classic_row_tint: bool,
 }
 
 /// One-shot request to bring a row into view.
@@ -105,6 +126,7 @@ fn header_selection_state(model: &AppListModel) -> (bool, bool) {
     (all_selected, some_selected)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn show(
     ui: &mut Ui,
     model: &AppListModel,
@@ -112,8 +134,21 @@ pub fn show(
     icon_requests: &Sender<IconRequest>,
     scroll_to: Option<&ScrollRequest>,
     can_remove: bool,
+    options: TableOptions<'_>,
     actions: &mut Vec<RowAction>,
 ) {
+    let TableOptions {
+        group_by,
+        collapsed_groups,
+        column_visibility,
+        inspector_open,
+        hover_sync,
+        classic_row_tint,
+    } = options;
+    // The Treemap painted earlier this frame already read the previous table
+    // hover. Rewriting it below (Some for the hovered row, None otherwise)
+    // keeps the hand-off one frame fresh in both directions.
+    let previous_table_hover = hover_sync.table.take();
     let tokens = *theme::tokens(ui);
     let card = egui::Frame::new()
         .fill(tokens.surface)
@@ -130,13 +165,21 @@ pub fn show(
 
         let table_rect = ui.max_rect();
         let available = ui.available_width();
-        let columns = visible_columns(available);
+        let columns = visible_columns(available, column_visibility, inspector_open);
         let widths = column_widths(available);
         let ctx = ui.ctx().clone();
         let width_state_id = egui::Id::new(("apps-table-column-widths", columns.mask()));
         let last_widths: Vec<f32> = ui
             .data(|data| data.get_temp::<Vec<f32>>(width_state_id))
             .unwrap_or_default();
+        // Flatten grouping once per frame: group header rows and leaf app rows
+        // share the virtualized table index space.
+        let flat = grouping::flatten(
+            &model.apps,
+            &model.filtered_indices,
+            group_by,
+            collapsed_groups,
+        );
         let mut mins = vec![CHECKBOX_WIDTH, ICON_WIDTH, NAME_MIN];
         if columns.publisher {
             mins.push(PUBLISHER_MIN);
@@ -156,6 +199,9 @@ pub fn show(
         }
         if columns.quiet {
             mins.push(QUIET_MIN);
+        }
+        if columns.boot {
+            mins.push(BOOT_WIDTH);
         }
         let caps = column_caps(
             available - ui.spacing().scroll.allocated_width(),
@@ -183,6 +229,7 @@ pub fn show(
         let (all_selected, some_selected) = header_selection_state(model);
 
         let mut header_bottom = None;
+        let mut header_response: Option<egui::Response> = None;
         // Read the modifier once: `ui` is mutably borrowed by the builder below, so
         // the row closures cannot query input themselves.
         let shift_held = ui.input(|input| input.modifiers.shift);
@@ -263,13 +310,27 @@ pub fn show(
                     .at_most(caps[column_index])
                     .clip(true),
             );
+            column_index += 1;
+        }
+        if columns.boot {
+            builder = builder.column(
+                Column::initial(BOOT_WIDTH)
+                    .at_least(BOOT_WIDTH)
+                    .at_most(caps[column_index])
+                    .clip(true)
+                    .resizable(false),
+            );
         }
         let table = builder;
         let scroll_row = scroll_to.and_then(|scroll| {
-            model
-                .filtered_indices
-                .iter()
-                .position(|index| model.apps[*index].id == scroll.id)
+            flat.iter()
+                .position(|row| match row {
+                    FlatRow::App(index) => model
+                        .apps
+                        .get(*index)
+                        .is_some_and(|app| app.id == scroll.id),
+                    FlatRow::Group(_) => false,
+                })
                 .map(|row| (row, scroll.align))
         });
         let table = match scroll_row {
@@ -279,9 +340,10 @@ pub fn show(
 
         let sorted = model.sort.key;
         let ascending = model.sort.ascending;
+        let mut group_hits: Vec<rows::GroupHit> = Vec::new();
         table
             .header(HEADER_HEIGHT, |mut header| {
-                header_bottom = Some(header::header(
+                let (bottom, response) = header::header(
                     &mut header,
                     columns,
                     sorted,
@@ -290,33 +352,89 @@ pub fn show(
                     some_selected,
                     actions,
                     &mut painted_widths,
-                ));
+                );
+                header_bottom = Some(bottom);
+                header_response = Some(response);
                 ctx.data_mut(|data| {
                     data.insert_temp(width_state_id, std::mem::take(&mut painted_widths));
                 });
             })
             .body(|body| {
-                body.rows(ROW_HEIGHT, model.filtered_indices.len(), |mut row| {
-                    let index = model.filtered_indices[row.index()];
-                    let app = &model.apps[index];
-                    let app_id = app.id.as_str();
-                    row.set_selected(model.focused.as_deref() == Some(app_id));
-                    let mut view = rows::RowView {
-                        model,
-                        app,
-                        app_id,
-                        size_text: model.size_text(index),
-                        date_text: model.date_text(index),
-                        columns,
-                        table_rect,
-                        tokens,
-                        shift_held,
-                        can_remove,
-                        actions,
-                    };
-                    rows::row(&mut row, &mut view, icons, icon_requests);
+                let heights = flat.iter().map(|row| match row {
+                    FlatRow::Group(_) => rows::GROUP_HEADER_HEIGHT,
+                    FlatRow::App(_) => ROW_HEIGHT,
+                });
+                body.heterogeneous_rows(heights, |mut row| match &flat[row.index()] {
+                    FlatRow::Group(header) => {
+                        rows::group_header(&mut row, header, table_rect, &tokens, &mut group_hits);
+                    }
+                    FlatRow::App(index) => {
+                        let index = *index;
+                        let app = &model.apps[index];
+                        let app_id = app.id.as_str();
+                        row.set_selected(model.focused.as_deref() == Some(app_id));
+                        let mut view = rows::RowView {
+                            model,
+                            app,
+                            app_id,
+                            size_text: model.size_text(index),
+                            date_text: model.date_text(index),
+                            columns,
+                            table_rect,
+                            tokens,
+                            shift_held,
+                            can_remove,
+                            classic_row_tint,
+                            hover_sync: &mut *hover_sync,
+                            actions: &mut *actions,
+                        };
+                        rows::row(&mut row, &mut view, &mut *icons, icon_requests);
+                    }
                 });
             });
+
+        // Group headers span every column, so their click targets are registered
+        // once the virtualized body has painted their visible rectangles.
+        for hit in group_hits {
+            let id = egui::Id::new(("apps-group-header", hit.key.as_str()));
+            let response = ui.interact(hit.rect, id, Sense::click());
+            if response.hovered() {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                ui.painter()
+                    .rect_filled(hit.rect, 0.0, tokens.overlay_hover);
+            }
+            crate::ui::focus_ring(ui, &response, 4);
+            response.widget_info(|| {
+                egui::WidgetInfo::selected(
+                    egui::WidgetType::Button,
+                    true,
+                    !hit.collapsed,
+                    format!("{} group", hit.label),
+                )
+            });
+            if response.clicked() {
+                actions.push(RowAction::ToggleGroupCollapsed(hit.key.clone()));
+            }
+        }
+        let chooser_id = egui::Id::new("apps-column-chooser");
+        // Raw pointer hit-test against the header band: right-clicking any
+        // header label (a sort button child) must open the chooser too, which
+        // the cell-union response cannot observe once a child claims the click.
+        let header_band =
+            Rect::from_min_size(table_rect.min, Vec2::new(table_rect.width(), HEADER_HEIGHT));
+        let chooser_requested = ctx.input(|input| {
+            input.pointer.secondary_clicked()
+                && input
+                    .pointer
+                    .interact_pos()
+                    .is_some_and(|position| header_band.contains(position))
+        });
+        if chooser_requested {
+            egui::Popup::open_id(&ctx, chooser_id);
+        }
+        if let Some(band) = header_response {
+            menu::column_chooser(ui, &band, column_visibility, actions);
+        }
 
         if let Some(bottom) = header_bottom {
             let y = (bottom - 0.5).round();
@@ -328,6 +446,9 @@ pub fn show(
                 0.0,
                 tokens.border,
             );
+        }
+        if hover_sync.table.is_none() && previous_table_hover.is_some() {
+            ui.ctx().request_repaint();
         }
     });
 }
@@ -382,6 +503,19 @@ fn column_caps(available: f32, last: &[f32], mins: &[f32], remainder: usize) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    static NO_GROUPS: BTreeSet<String> = BTreeSet::new();
+
+    fn default_options(hover: &mut HoverSync) -> TableOptions<'_> {
+        TableOptions {
+            group_by: GroupBy::None,
+            collapsed_groups: &NO_GROUPS,
+            column_visibility: ColumnVisibility::default(),
+            inspector_open: false,
+            hover_sync: hover,
+            classic_row_tint: false,
+        }
+    }
 
     #[test]
     fn scroll_requests_choose_centered_or_minimal() {
@@ -445,11 +579,21 @@ mod tests {
             let mut icons = IconCache::default();
             let (requests, _service) = mpsc::channel::<IconRequest>();
             let mut actions = Vec::new();
+            let mut hover = HoverSync::default();
             let shapes = paint(960.0, 600.0, theme_setting, |ui| {
                 egui::Frame::new()
                     .inner_margin(egui::Margin::symmetric(12, 10))
                     .show(ui, |ui| {
-                        show(ui, &model, &mut icons, &requests, None, false, &mut actions);
+                        show(
+                            ui,
+                            &model,
+                            &mut icons,
+                            &requests,
+                            None,
+                            false,
+                            default_options(&mut hover),
+                            &mut actions,
+                        );
                     });
             });
 
@@ -490,11 +634,21 @@ mod tests {
             let mut icons = IconCache::default();
             let (requests, _service) = mpsc::channel::<IconRequest>();
             let mut actions = Vec::new();
+            let mut hover = HoverSync::default();
             let shapes = paint(960.0, 600.0, theme_setting, |ui| {
                 egui::Frame::new()
                     .inner_margin(egui::Margin::symmetric(12, 10))
                     .show(ui, |ui| {
-                        show(ui, &model, &mut icons, &requests, None, false, &mut actions);
+                        show(
+                            ui,
+                            &model,
+                            &mut icons,
+                            &requests,
+                            None,
+                            false,
+                            default_options(&mut hover),
+                            &mut actions,
+                        );
                     });
             });
 
@@ -523,9 +677,9 @@ mod tests {
 
     #[test]
     fn visible_columns_is_strictly_nested() {
-        let mut previous = visible_columns(400.0);
+        let mut previous = visible_columns(400.0, ColumnVisibility::default(), false);
         for width in 401..=1600 {
-            let current = visible_columns(width as f32);
+            let current = visible_columns(width as f32, ColumnVisibility::default(), false);
             assert!(
                 current.contains(previous),
                 "width {width} lost a column that was visible at {}",
@@ -533,13 +687,16 @@ mod tests {
             );
             previous = current;
         }
-        assert_eq!(visible_columns(1600.0), TableColumns::all());
+        assert_eq!(
+            visible_columns(1600.0, ColumnVisibility::default(), false),
+            TableColumns::all()
+        );
     }
 
     #[test]
     fn minimum_widths_never_exceed_the_table() {
         for width in 400..=1600 {
-            let columns = visible_columns(width as f32);
+            let columns = visible_columns(width as f32, ColumnVisibility::default(), false);
             assert!(
                 columns.min_width() <= width as f32 + 0.01,
                 "width {width}: set needs {:.1}",
@@ -549,14 +706,71 @@ mod tests {
     }
 
     #[test]
-    fn version_size_and_date_survive_inspector_widths() {
+    fn narrow_widths_keep_install_date_and_mandatory_columns() {
         for width in [800.0, 850.0, 900.0, 950.0] {
-            let columns = visible_columns(width);
-            assert!(columns.version, "Version hidden at {width}");
+            let columns = visible_columns(width, ColumnVisibility::default(), false);
             assert!(columns.install_date, "Install date hidden at {width}");
             assert!(width >= columns.min_width());
         }
-        assert!(visible_columns(950.0).publisher);
+        // Drop order: Version -> Quiet -> Source -> Install date -> Publisher
+        // -> Certificate -> Boot. At 850 only Version goes; at 800 Quiet joins it.
+        let at_850 = visible_columns(850.0, ColumnVisibility::default(), false);
+        assert!(!at_850.version);
+        assert!(
+            at_850.quiet
+                && at_850.source
+                && at_850.install_date
+                && at_850.publisher
+                && at_850.certificate
+                && at_850.boot
+        );
+        let at_800 = visible_columns(800.0, ColumnVisibility::default(), false);
+        assert!(!at_800.version && !at_800.quiet);
+        assert!(at_800.source && at_800.install_date && at_800.publisher && at_800.boot);
+        // User visibility is applied before auto-hide: hidden columns never
+        // reappear and do not consume width.
+        let user = ColumnVisibility {
+            version: false,
+            quiet: false,
+            boot: false,
+            ..ColumnVisibility::default()
+        };
+        let at_800_user = visible_columns(800.0, user, false);
+        assert!(!at_800_user.boot && at_800_user.source && at_800_user.install_date);
+        // An inspector-docked budget hides the lowest-priority column earlier.
+        let plain = visible_columns(1000.0, ColumnVisibility::default(), false);
+        let with_inspector = visible_columns(1000.0, ColumnVisibility::default(), true);
+        assert!(plain.version, "1000px plain table fits every column");
+        assert!(
+            !with_inspector.version && with_inspector.quiet,
+            "inspector reserve drops Version at 1000px while the plain table keeps it"
+        );
+        // Boot is last to go when all other optional columns are already hidden.
+        let only_boot = ColumnVisibility {
+            publisher: false,
+            version: false,
+            install_date: false,
+            source: false,
+            certificate: false,
+            quiet: false,
+            boot: true,
+        };
+        let mut previous = visible_columns(380.0, only_boot, false);
+        assert!(
+            !previous.boot,
+            "Boot auto-hides last once width is too tight"
+        );
+        for width in 381..=1200 {
+            let current = visible_columns(width as f32, only_boot, false);
+            assert!(
+                current.contains(previous),
+                "nested at width {width}: boot={} previous={}",
+                current.boot,
+                previous.boot
+            );
+            previous = current;
+        }
+        assert!(visible_columns(600.0, only_boot, false).boot);
     }
 
     /// Paints the real table headlessly: the painted sort chevron must appear
@@ -595,6 +809,7 @@ mod tests {
                 let mut icons = IconCache::default();
                 let (requests, _service) = mpsc::channel::<IconRequest>();
                 let mut actions = Vec::new();
+                let mut hover = HoverSync::default();
                 let mut chevrons = 0;
                 let mut clipped = Vec::new();
                 for _ in 0..2 {
@@ -609,7 +824,16 @@ mod tests {
                         egui::Frame::new()
                             .inner_margin(egui::Margin::symmetric(12, 10))
                             .show(ui, |ui| {
-                                show(ui, &model, &mut icons, &requests, None, false, &mut actions);
+                                show(
+                                    ui,
+                                    &model,
+                                    &mut icons,
+                                    &requests,
+                                    None,
+                                    false,
+                                    default_options(&mut hover),
+                                    &mut actions,
+                                );
                             });
                     });
                     chevrons = output
@@ -681,7 +905,17 @@ mod tests {
                 egui::Frame::new()
                     .inner_margin(egui::Margin::symmetric(12, 10))
                     .show(ui, |ui| {
-                        show(ui, model, icons, requests, None, false, actions);
+                        let mut hover = HoverSync::default();
+                        show(
+                            ui,
+                            model,
+                            icons,
+                            requests,
+                            None,
+                            false,
+                            default_options(&mut hover),
+                            actions,
+                        );
                     });
             })
         }
@@ -937,7 +1171,17 @@ mod tests {
             egui::Frame::new()
                 .inner_margin(egui::Margin::symmetric(12, 10))
                 .show(ui, |ui| {
-                    show(ui, &model, &mut icons, &requests, None, false, &mut actions);
+                    let mut hover = HoverSync::default();
+                    show(
+                        ui,
+                        &model,
+                        &mut icons,
+                        &requests,
+                        None,
+                        false,
+                        default_options(&mut hover),
+                        &mut actions,
+                    );
                 });
         });
 
@@ -1018,6 +1262,463 @@ mod tests {
             "Size header and body right edges disagree: {} vs {}",
             size_header.right(),
             size_text.right()
+        );
+    }
+
+    #[test]
+    fn classic_row_tint_paints_status_wash_only_when_enabled() {
+        use crate::state::settings::ThemeSetting;
+        use crate::test_support::{paint, rects_with_radius, THEMES};
+        use crate::worker::icons::{IconCache, IconRequest};
+        use rbu_core::CertificateStatus;
+        use std::sync::mpsc;
+
+        for theme_setting in THEMES {
+            let mut unsigned = AppEntry::new("alpha", "Alpha", AppSource::Registry);
+            unsigned.certificate_status = CertificateStatus::Unsigned;
+            unsigned.uninstall_string = Some("unins000.exe".to_owned());
+            let mut model = AppListModel::default();
+            model.set_apps(vec![unsigned]);
+            let tokens = theme::tokens_for(theme_setting == ThemeSetting::Dark);
+            let mut icons = IconCache::default();
+            let (requests, _service) = mpsc::channel::<IconRequest>();
+            let mut render = |tint: bool| {
+                let mut actions = Vec::new();
+                paint(960.0, 600.0, theme_setting, |ui| {
+                    let mut hover = HoverSync::default();
+                    let mut options = default_options(&mut hover);
+                    options.classic_row_tint = tint;
+                    egui::Frame::new()
+                        .inner_margin(egui::Margin::symmetric(12, 10))
+                        .show(ui, |ui| {
+                            show(
+                                ui,
+                                &model,
+                                &mut icons,
+                                &requests,
+                                None,
+                                false,
+                                options,
+                                &mut actions,
+                            );
+                        });
+                })
+            };
+            let wash = |shapes: &[egui::epaint::ClippedShape]| {
+                shapes.iter().any(|clipped| match &clipped.shape {
+                    egui::epaint::Shape::Rect(rect) => {
+                        rect.fill == tokens.warning_soft && rect.rect.height() >= 30.0
+                    }
+                    _ => false,
+                })
+            };
+            let plain = render(false);
+            let tinted = render(true);
+            assert!(
+                !wash(&plain),
+                "{theme_setting:?}: default must stay untinted"
+            );
+            assert!(
+                wash(&tinted),
+                "{theme_setting:?}: classic tint wash missing"
+            );
+            assert!(!rects_with_radius(&tinted, 8).is_empty());
+        }
+    }
+
+    #[test]
+    fn grouped_table_paints_headers_and_click_toggles_collapse() {
+        use crate::state::settings::ThemeSetting;
+        use crate::test_support::texts;
+        use crate::worker::icons::{IconCache, IconRequest};
+        use std::sync::mpsc;
+
+        let ctx = egui::Context::default();
+        theme::install_fonts(&ctx);
+        let mut applied_theme = None;
+        let mut applied_dark = None;
+        theme::apply(
+            &ctx,
+            ThemeSetting::Light,
+            &mut applied_theme,
+            &mut applied_dark,
+        );
+        let mut model = AppListModel::default();
+        let mut alpha = AppEntry::new("alpha", "Alpha", AppSource::Registry);
+        alpha.estimated_size_bytes = Some(1024);
+        let mut beta = AppEntry::new("beta", "Beta", AppSource::Registry);
+        beta.estimated_size_bytes = Some(2048);
+        let gamma = AppEntry::new("gamma", "Gamma", AppSource::Msi);
+        model.set_apps(vec![alpha, beta, gamma]);
+        let mut icons = IconCache::default();
+        let (requests, _service) = mpsc::channel::<IconRequest>();
+        let mut actions = Vec::new();
+        let mut hover = HoverSync::default();
+        let no_groups = BTreeSet::new();
+        let mut run = |events: Vec<egui::Event>,
+                       actions: &mut Vec<RowAction>,
+                       hover: &mut HoverSync,
+                       collapsed: &BTreeSet<String>|
+         -> egui::FullOutput {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(960.0, 600.0),
+                )),
+                events,
+                ..Default::default()
+            };
+            ctx.run_ui(input, |ui| {
+                egui::Frame::new()
+                    .inner_margin(egui::Margin::symmetric(12, 10))
+                    .show(ui, |ui| {
+                        show(
+                            ui,
+                            &model,
+                            &mut icons,
+                            &requests,
+                            None,
+                            false,
+                            TableOptions {
+                                group_by: GroupBy::Source,
+                                collapsed_groups: collapsed,
+                                column_visibility: ColumnVisibility::default(),
+                                inspector_open: false,
+                                hover_sync: hover,
+                                classic_row_tint: false,
+                            },
+                            actions,
+                        );
+                    });
+            })
+        };
+
+        let first = run(Vec::new(), &mut actions, &mut hover, &no_groups);
+        let painted = texts(&first.shapes);
+        for expected in [
+            "Registry",
+            "2 apps · 3.0 KB",
+            "MSI",
+            "1 apps · —",
+            "Alpha",
+            "Beta",
+            "Gamma",
+        ] {
+            assert!(
+                painted.iter().any(|(text, _)| text == expected),
+                "grouped table did not paint {expected:?}: {:?}",
+                painted.iter().map(|(text, _)| text).collect::<Vec<_>>()
+            );
+        }
+
+        // Right now the group header is a non-selectable row: its label spans the
+        // first column area, and clicking it reports only the collapse action.
+        let header_center = painted
+            .iter()
+            .find(|(text, _)| text == "Registry")
+            .map(|(_, rect)| rect.center())
+            .expect("Registry group header painted");
+        let click_frames = vec![
+            (vec![egui::Event::PointerMoved(header_center)]),
+            vec![egui::Event::PointerButton {
+                pos: header_center,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            }],
+            vec![egui::Event::PointerButton {
+                pos: header_center,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        ];
+        for events in click_frames {
+            let _ = run(events, &mut actions, &mut hover, &no_groups);
+        }
+        assert_eq!(
+            actions.len(),
+            1,
+            "group header click emitted unexpected actions"
+        );
+        assert!(matches!(
+            &actions[0],
+            RowAction::ToggleGroupCollapsed(key) if key == "source:registry"
+        ));
+        actions.clear();
+
+        // Collapsed rendering keeps the header and hides only that group's apps.
+        let mut collapsed = BTreeSet::new();
+        collapsed.insert("source:registry".to_owned());
+        let after = run(Vec::new(), &mut actions, &mut hover, &collapsed);
+        let painted = texts(&after.shapes);
+        let labels: Vec<&str> = painted.iter().map(|(text, _)| text.as_str()).collect();
+        assert!(labels.contains(&"Registry"));
+        assert!(labels.contains(&"Gamma"));
+        assert!(!labels.contains(&"Alpha") && !labels.contains(&"Beta"));
+        assert!(actions.is_empty());
+    }
+
+    #[test]
+    fn hover_sync_reports_the_hovered_row_and_clears_on_leave() {
+        use crate::state::settings::ThemeSetting;
+        use crate::test_support::texts;
+        use crate::worker::icons::{IconCache, IconRequest};
+        use std::sync::mpsc;
+
+        let ctx = egui::Context::default();
+        theme::install_fonts(&ctx);
+        let mut applied_theme = None;
+        let mut applied_dark = None;
+        theme::apply(
+            &ctx,
+            ThemeSetting::Light,
+            &mut applied_theme,
+            &mut applied_dark,
+        );
+        let mut model = AppListModel::default();
+        model.set_apps(vec![
+            AppEntry::new("alpha", "Alpha", AppSource::Registry),
+            AppEntry::new("beta", "Beta", AppSource::Msi),
+        ]);
+        let mut icons = IconCache::default();
+        let (requests, _service) = mpsc::channel::<IconRequest>();
+        let mut actions = Vec::new();
+        let mut hover = HoverSync::default();
+        let mut run = |events: Vec<egui::Event>, hover: &mut HoverSync| -> egui::FullOutput {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(960.0, 600.0),
+                )),
+                events,
+                ..Default::default()
+            };
+            ctx.run_ui(input, |ui| {
+                egui::Frame::new()
+                    .inner_margin(egui::Margin::symmetric(12, 10))
+                    .show(ui, |ui| {
+                        show(
+                            ui,
+                            &model,
+                            &mut icons,
+                            &requests,
+                            None,
+                            false,
+                            default_options(hover),
+                            &mut actions,
+                        );
+                    });
+            })
+        };
+
+        let first = run(Vec::new(), &mut hover);
+        assert_eq!(hover.table, None, "no pointer over a row yet");
+        let alpha_center = texts(&first.shapes)
+            .into_iter()
+            .find(|(text, _)| text == "Alpha")
+            .map(|(_, rect)| rect.center())
+            .expect("Alpha row painted");
+        let _ = run(vec![egui::Event::PointerMoved(alpha_center)], &mut hover);
+        assert_eq!(hover.table.as_deref(), Some("alpha"));
+        // Moving the pointer away (outside the table) clears the hand-off.
+        let _ = run(
+            vec![egui::Event::PointerMoved(egui::pos2(2.0, 2.0))],
+            &mut hover,
+        );
+        assert_eq!(hover.table, None);
+    }
+
+    #[test]
+    fn boot_column_is_present_by_default_and_obeys_the_visibility_toggle() {
+        use crate::state::settings::ThemeSetting;
+        use crate::state::startup::StartupPresence;
+        use crate::test_support::{paint, texts};
+        use crate::worker::icons::{IconCache, IconRequest};
+        use std::collections::BTreeMap;
+        use std::sync::mpsc;
+
+        let mut model = AppListModel::default();
+        model.set_apps(vec![
+            AppEntry::new("alpha", "Alpha", AppSource::Registry),
+            AppEntry::new("beta", "Beta", AppSource::Msi),
+            AppEntry::new("gamma", "Gamma", AppSource::Msi),
+        ]);
+        model.set_startup_presence(BTreeMap::from([
+            ("alpha".to_owned(), StartupPresence::Enabled),
+            ("beta".to_owned(), StartupPresence::Disabled),
+        ]));
+        assert_eq!(model.startup_presence("alpha"), StartupPresence::Enabled);
+        assert_eq!(model.startup_presence("gamma"), StartupPresence::None);
+
+        let mut visible_texts = Vec::new();
+        for (visibility, expect_boot) in [
+            (ColumnVisibility::default(), true),
+            (
+                ColumnVisibility {
+                    boot: false,
+                    ..ColumnVisibility::default()
+                },
+                false,
+            ),
+        ] {
+            let shapes = paint(1280.0, 600.0, ThemeSetting::Light, |ui| {
+                let mut icons = IconCache::default();
+                let (requests, _service) = mpsc::channel::<IconRequest>();
+                let mut actions = Vec::new();
+                let mut hover = HoverSync::default();
+                show(
+                    ui,
+                    &model,
+                    &mut icons,
+                    &requests,
+                    None,
+                    false,
+                    TableOptions {
+                        group_by: GroupBy::None,
+                        collapsed_groups: &NO_GROUPS,
+                        column_visibility: visibility,
+                        inspector_open: false,
+                        hover_sync: &mut hover,
+                        classic_row_tint: false,
+                    },
+                    &mut actions,
+                );
+                assert!(actions.is_empty());
+            });
+            let painted = texts(&shapes);
+            let has_boot = painted.iter().any(|(text, _)| text == "Boot");
+            assert_eq!(
+                has_boot, expect_boot,
+                "Boot header visibility mismatch for {visibility:?}"
+            );
+            visible_texts.push(
+                painted
+                    .iter()
+                    .map(|(text, _)| text.clone())
+                    .collect::<Vec<_>>(),
+            );
+        }
+        assert!(visible_texts[0].iter().any(|text| text == "Boot"));
+    }
+
+    #[test]
+    fn header_right_click_opens_column_chooser_and_toggling_boot_emits_visibility() {
+        use crate::state::settings::ThemeSetting;
+        use crate::test_support::texts;
+        use crate::worker::icons::{IconCache, IconRequest};
+        use std::sync::mpsc;
+
+        let ctx = egui::Context::default();
+        theme::install_fonts(&ctx);
+        let mut applied_theme = None;
+        let mut applied_dark = None;
+        theme::apply(
+            &ctx,
+            ThemeSetting::Light,
+            &mut applied_theme,
+            &mut applied_dark,
+        );
+        let mut model = AppListModel::default();
+        model.set_apps(vec![
+            AppEntry::new("alpha", "Alpha", AppSource::Registry),
+            AppEntry::new("beta", "Beta", AppSource::Msi),
+        ]);
+        let mut icons = IconCache::default();
+        let (requests, _service) = mpsc::channel::<IconRequest>();
+        let mut actions = Vec::new();
+        let mut hover = HoverSync::default();
+        let mut run =
+            |events: Vec<egui::Event>, actions: &mut Vec<RowAction>| -> egui::FullOutput {
+                let input = egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(1280.0, 600.0),
+                    )),
+                    events,
+                    ..Default::default()
+                };
+                ctx.run_ui(input, |ui| {
+                    egui::Frame::new()
+                        .inner_margin(egui::Margin::symmetric(12, 10))
+                        .show(ui, |ui| {
+                            show(
+                                ui,
+                                &model,
+                                &mut icons,
+                                &requests,
+                                None,
+                                false,
+                                TableOptions {
+                                    group_by: GroupBy::None,
+                                    collapsed_groups: &NO_GROUPS,
+                                    column_visibility: ColumnVisibility::default(),
+                                    inspector_open: false,
+                                    hover_sync: &mut hover,
+                                    classic_row_tint: false,
+                                },
+                                actions,
+                            );
+                        });
+                })
+            };
+
+        let first = run(Vec::new(), &mut actions);
+        let name_header = texts(&first.shapes)
+            .into_iter()
+            .find(|(text, _)| text == "Name")
+            .map(|(_, rect)| rect)
+            .expect("Name header painted");
+        let name_center = name_header.center();
+        // Right-click directly on the "Name" sort label: the raw band
+        // hit-test must still open the chooser when a child button claims it.
+        let band_point = name_center;
+        let _ = run(vec![egui::Event::PointerMoved(band_point)], &mut actions);
+        for pressed in [true, false] {
+            let _ = run(
+                vec![egui::Event::PointerButton {
+                    pos: band_point,
+                    button: egui::PointerButton::Secondary,
+                    pressed,
+                    modifiers: egui::Modifiers::NONE,
+                }],
+                &mut actions,
+            );
+        }
+        let opened = run(Vec::new(), &mut actions);
+        let popup_texts = texts(&opened.shapes);
+        assert!(
+            popup_texts.iter().any(|(text, _)| text == "Columns"),
+            "column chooser popup did not open: {:?}",
+            popup_texts.iter().map(|(text, _)| text).collect::<Vec<_>>()
+        );
+        assert!(popup_texts.iter().any(|(text, _)| text == "Reset columns"));
+        let boot_center = popup_texts
+            .iter()
+            .filter(|(text, rect)| text == "Boot" && rect.center().y > name_center.y + 16.0)
+            .map(|(_, rect)| rect.center())
+            .next()
+            .expect("Boot checkbox label inside the chooser");
+        let _ = run(vec![egui::Event::PointerMoved(boot_center)], &mut actions);
+        for pressed in [true, false] {
+            let _ = run(
+                vec![egui::Event::PointerButton {
+                    pos: boot_center,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: egui::Modifiers::NONE,
+                }],
+                &mut actions,
+            );
+        }
+        let _ = run(Vec::new(), &mut actions);
+        assert!(
+            actions.iter().any(|action| matches!(
+                action,
+                RowAction::SetColumnVisibility(visibility)
+                    if !visibility.boot && visibility.publisher && visibility.certificate
+            )),
+            "toggling Boot should emit the updated ColumnVisibility"
         );
     }
 }

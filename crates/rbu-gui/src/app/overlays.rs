@@ -55,5 +55,16 @@ impl RbuApp {
         }
         ui::export::show(ctx, &mut self.export, &self.command_tx);
         ui::update::show(ctx, &mut self.update_ui, &self.command_tx);
+        let settings = ui::settings_modal::show(
+            ctx,
+            &mut self.settings_modal_open,
+            &mut self.wizard_prefs,
+            &mut self.classic_bcu_row_tint,
+        );
+        if settings.dirty {
+            self.wizard_prefs = settings.preferences;
+            self.classic_bcu_row_tint = settings.classic_bcu_row_tint;
+            self.settings_dirty = true;
+        }
     }
 }

@@ -2,8 +2,8 @@ use std::ops::RangeInclusive;
 use std::sync::mpsc::Sender;
 
 use egui::{
-    pos2, Align, Color32, CornerRadius, FontId, Layout, Margin, Response, RichText, Sense, Stroke,
-    Ui, Vec2,
+    pos2, Align, Color32, CornerRadius, FontId, Layout, Margin, Rect, Response, RichText, Sense,
+    Stroke, StrokeKind, Ui, Vec2, WidgetInfo, WidgetType,
 };
 use rbu_core::{AppEntry, QuietSupport};
 
@@ -15,7 +15,7 @@ use crate::state::view_model::{
 use crate::theme;
 use crate::ui::table::RowAction;
 use crate::ui::{
-    app_icon, badge, certificate_tone, danger_ghost_button, ghost_button, quiet_tone,
+    app_icon, badge, certificate_tone, danger_ghost_button, focus_ring, ghost_button, quiet_tone,
     row_action_button, row_ghost_button, section_title, Tone,
 };
 use crate::worker::icons::{IconCache, IconRequest};
@@ -27,6 +27,22 @@ const TABLE_FLOOR: f32 = 480.0;
 const PAGE_GUTTER: f32 = 24.0;
 const CTA_HEIGHT: f32 = 30.0;
 const FOOTER_HEIGHT: f32 = CTA_HEIGHT + 25.0;
+pub const REVEAL_ANIM_ID: &str = "rbu.inspector.reveal";
+pub const REVEAL_DURATION: f32 = 0.16;
+
+/// Slide/reveal progress in 0..=1 for the docked Inspector.
+pub fn reveal_progress(ctx: &egui::Context, open: bool) -> f32 {
+    let animation_time = ctx.global_style().animation_time.min(REVEAL_DURATION);
+    if animation_time <= 0.0 {
+        return if open { 1.0 } else { 0.0 };
+    }
+    ctx.animate_value_with_time(
+        egui::Id::new(REVEAL_ANIM_ID),
+        if open { 1.0 } else { 0.0 },
+        animation_time,
+    )
+    .clamp(0.0, 1.0)
+}
 
 /// Text buffer behind the Inspector's custom quiet-flags editor.
 ///
@@ -97,27 +113,220 @@ pub fn show(
                 body(ui, app, model, context, actions);
             });
 
-        // The primary CTA is pinned below the scroll region, not scrolled with it.
+        // The split primary CTA is pinned below the scroll region, not scrolled
+        // with it. Uninstall stays the sole accent-primary action; Quietly is
+        // one click away in the attached dropdown and never changes persisted
+        // preferences.
         ui.add_space(8.0);
         let width = ui.available_width();
         let (rule, _) = ui.allocate_exact_size(Vec2::new(width, 1.0), Sense::hover());
         ui.painter().rect_filled(rule, 0.0, tokens.divider);
         ui.add_space(8.0);
         let protected = model.is_protected(&app.id);
-        let uninstall = ui
-            .add_enabled_ui(!model.show_hidden && !protected, |ui| {
-                primary_cta(ui, "Uninstall")
-            })
-            .inner;
+        let enabled = !model.show_hidden && !protected;
         let tip = if model.show_hidden {
             "Unhide the app to uninstall it"
         } else {
             "Unprotect the app to uninstall it"
         };
-        if uninstall.on_disabled_hover_text(tip).clicked() {
-            actions.push(RowAction::Uninstall(app.id.clone()));
-        }
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 2.0;
+            let uninstall = ui
+                .add_enabled_ui(enabled, |ui| primary_cta(ui, "Uninstall"))
+                .inner;
+            if uninstall.on_disabled_hover_text(tip).clicked() {
+                actions.push(RowAction::Uninstall(app.id.clone()));
+            }
+            let (rect, response) =
+                ui.allocate_exact_size(Vec2::new(26.0, CTA_HEIGHT), Sense::click());
+            let hovered = response.hovered();
+            let pressed = response.is_pointer_button_down_on();
+            let (fill, color) = if !enabled {
+                (tokens.sunken, tokens.text_faint)
+            } else if pressed {
+                (tokens.accent_pressed, Color32::WHITE)
+            } else if hovered {
+                (tokens.accent_hover, Color32::WHITE)
+            } else {
+                (tokens.accent, Color32::WHITE)
+            };
+            ui.painter().rect(
+                rect,
+                CornerRadius::same(6),
+                fill,
+                Stroke::NONE,
+                StrokeKind::Inside,
+            );
+            let center = rect.center();
+            ui.painter().line_segment(
+                [
+                    pos2(center.x - 4.0, center.y - 2.0),
+                    pos2(center.x, center.y + 2.0),
+                ],
+                Stroke::new(1.5, color),
+            );
+            ui.painter().line_segment(
+                [
+                    pos2(center.x, center.y + 2.0),
+                    pos2(center.x + 4.0, center.y - 2.0),
+                ],
+                Stroke::new(1.5, color),
+            );
+            focus_ring(ui, &response, 6);
+            response.widget_info(|| {
+                WidgetInfo::labeled(WidgetType::Button, enabled, "More uninstall options")
+            });
+            let response = response.on_hover_text(if enabled {
+                "More uninstall options"
+            } else {
+                tip
+            });
+            if enabled {
+                egui::Popup::menu(&response).show(|ui| {
+                    ui.set_min_width(176.0);
+                    let quietly = ui.add(
+                        egui::Button::new(RichText::new("Uninstall Quietly").size(12.5))
+                            .min_size(Vec2::new(168.0, 28.0))
+                            .corner_radius(6),
+                    );
+                    if quietly.clicked() {
+                        actions.push(RowAction::UninstallQuietly(app.id.clone()));
+                        ui.close();
+                    }
+                });
+            }
+        });
     });
+}
+
+#[derive(Clone, Copy)]
+enum ActionIcon {
+    Folder,
+    Registry,
+    Verify,
+    Web,
+    Protect,
+    Hide,
+}
+
+/// Compact 26×26 painted icon action used by the pinned Inspector action bar.
+/// Disabled buttons keep their tooltip/disabled tooltip and AccessKit label.
+fn icon_action_button(
+    ui: &mut Ui,
+    icon: ActionIcon,
+    enabled: bool,
+    active: bool,
+    label: &str,
+    tooltip: &str,
+) -> Response {
+    let tokens = *theme::tokens(ui);
+    let sense = if enabled {
+        Sense::click()
+    } else {
+        Sense::hover()
+    };
+    let (rect, response) = ui.allocate_exact_size(Vec2::splat(26.0), sense);
+    let hovered = enabled && response.hovered();
+    let pressed = enabled && response.is_pointer_button_down_on();
+    let (fill, stroke) = if !enabled {
+        (Color32::TRANSPARENT, Stroke::NONE)
+    } else if pressed {
+        (tokens.pressed, Stroke::new(1.0, tokens.border_strong))
+    } else if hovered || active {
+        (tokens.hover, Stroke::new(1.0, tokens.border_strong))
+    } else {
+        (tokens.surface, Stroke::new(1.0, tokens.border))
+    };
+    ui.painter().rect(
+        rect,
+        CornerRadius::same(5),
+        fill,
+        stroke,
+        StrokeKind::Inside,
+    );
+    let color = if !enabled {
+        tokens.text_faint
+    } else if active {
+        tokens.accent_text
+    } else {
+        tokens.text_muted
+    };
+    let c = rect.center();
+    let stroke = Stroke::new(1.3, color);
+    match icon {
+        ActionIcon::Folder => {
+            let folder = Rect::from_center_size(c, Vec2::new(14.0, 10.0));
+            ui.painter()
+                .rect_stroke(folder, CornerRadius::same(2), stroke, StrokeKind::Inside);
+            ui.painter().line_segment(
+                [
+                    pos2(folder.left() + 1.0, folder.top()),
+                    pos2(folder.left() + 6.0, folder.top()),
+                ],
+                stroke,
+            );
+        }
+        ActionIcon::Registry => {
+            for (dx, dy) in [(-4.0, -4.0), (1.0, -4.0), (-4.0, 1.0), (1.0, 1.0)] {
+                let cell = Rect::from_min_size(pos2(c.x + dx, c.y + dy), Vec2::new(4.0, 4.0));
+                ui.painter()
+                    .rect_stroke(cell, CornerRadius::same(1), stroke, StrokeKind::Inside);
+            }
+        }
+        ActionIcon::Verify => {
+            ui.painter().circle_stroke(c, 6.0, stroke);
+            ui.painter()
+                .line_segment([pos2(c.x - 2.8, c.y), pos2(c.x - 0.6, c.y + 2.4)], stroke);
+            ui.painter().line_segment(
+                [pos2(c.x - 0.6, c.y + 2.4), pos2(c.x + 3.4, c.y - 2.4)],
+                stroke,
+            );
+        }
+        ActionIcon::Web => {
+            ui.painter().circle_stroke(c, 6.0, stroke);
+            ui.painter()
+                .line_segment([pos2(c.x - 6.0, c.y), pos2(c.x + 6.0, c.y)], stroke);
+            ui.painter()
+                .line_segment([pos2(c.x, c.y - 6.0), pos2(c.x - 3.0, c.y)], stroke);
+            ui.painter()
+                .line_segment([pos2(c.x - 3.0, c.y), pos2(c.x, c.y + 6.0)], stroke);
+            ui.painter()
+                .line_segment([pos2(c.x, c.y + 6.0), pos2(c.x + 3.0, c.y)], stroke);
+            ui.painter()
+                .line_segment([pos2(c.x + 3.0, c.y), pos2(c.x, c.y - 6.0)], stroke);
+        }
+        ActionIcon::Protect => {
+            let points = vec![
+                pos2(c.x - 5.5, c.y - 5.0),
+                pos2(c.x + 5.5, c.y - 5.0),
+                pos2(c.x + 5.5, c.y + 1.0),
+                pos2(c.x, c.y + 6.0),
+                pos2(c.x - 5.5, c.y + 1.0),
+                pos2(c.x - 5.5, c.y - 5.0),
+            ];
+            ui.painter().add(egui::Shape::line(points, stroke));
+            ui.painter()
+                .line_segment([pos2(c.x - 2.2, c.y), pos2(c.x - 0.4, c.y + 1.8)], stroke);
+            ui.painter().line_segment(
+                [pos2(c.x - 0.4, c.y + 1.8), pos2(c.x + 2.8, c.y - 1.6)],
+                stroke,
+            );
+        }
+        ActionIcon::Hide => {
+            ui.painter().circle_stroke(c, 4.6, stroke);
+            ui.painter().line_segment(
+                [pos2(c.x - 6.0, c.y + 6.0), pos2(c.x + 6.0, c.y - 6.0)],
+                stroke,
+            );
+        }
+    }
+    focus_ring(ui, &response, 5);
+    response.widget_info(|| WidgetInfo::labeled(WidgetType::Button, enabled, label));
+    if enabled {
+        response.on_hover_text(tooltip)
+    } else {
+        response.on_disabled_hover_text(tooltip)
+    }
 }
 
 fn body(
@@ -128,6 +337,9 @@ fn body(
     actions: &mut Vec<RowAction>,
 ) {
     let tokens = *theme::tokens(ui);
+    let command = app.uninstaller_command();
+    let verifying = model.is_verifying(&app.id);
+    let has_uninstaller = model.has_uninstaller(&app.id);
     ui.horizontal(|ui| {
         app_icon(ui, app, 36.0, context.icons, context.requests);
         ui.add_space(2.0);
@@ -157,6 +369,125 @@ fn body(
                 });
             });
         });
+    });
+    ui.add_space(8.0);
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = Vec2::new(4.0, 4.0);
+        let open = app.install_location.is_some();
+        if icon_action_button(
+            ui,
+            ActionIcon::Folder,
+            open,
+            false,
+            "Open folder",
+            if open {
+                "Open install folder"
+            } else {
+                "No registered install location"
+            },
+        )
+        .clicked()
+        {
+            actions.push(RowAction::OpenInstallDir(app.id.clone()));
+        }
+        let regedit = app.registry_key.is_some();
+        if icon_action_button(
+            ui,
+            ActionIcon::Registry,
+            regedit,
+            false,
+            "Regedit",
+            if regedit {
+                "Open the uninstall registry key"
+            } else {
+                "No registry key recorded for this app"
+            },
+        )
+        .clicked()
+        {
+            actions.push(RowAction::OpenRegedit(app.id.clone()));
+        }
+        let can_verify = has_uninstaller && !verifying;
+        let verify_tip = if verifying {
+            "Checking the uninstaller signature…"
+        } else if has_uninstaller {
+            "Check the Authenticode signature of the uninstaller"
+        } else {
+            "No local uninstaller executable was found"
+        };
+        if icon_action_button(
+            ui,
+            ActionIcon::Verify,
+            can_verify,
+            verifying,
+            "Verify signature",
+            verify_tip,
+        )
+        .clicked()
+        {
+            actions.push(RowAction::VerifySignature(app.id.clone()));
+        }
+        if icon_action_button(
+            ui,
+            ActionIcon::Web,
+            true,
+            false,
+            "Search web",
+            "Search the web for this app",
+        )
+        .clicked()
+        {
+            actions.push(RowAction::SearchWeb(app.id.clone()));
+        }
+        let protected = model.is_protected(&app.id);
+        let protect_label = if protected {
+            "Unprotect app"
+        } else {
+            "Protect app"
+        };
+        let protect_tip = if protected {
+            "Include this app in bulk uninstalls again"
+        } else {
+            "Exclude this app from bulk uninstalls and queues"
+        };
+        if icon_action_button(
+            ui,
+            ActionIcon::Protect,
+            true,
+            protected,
+            protect_label,
+            protect_tip,
+        )
+        .clicked()
+        {
+            actions.push(RowAction::ToggleProtect(app.id.clone()));
+        }
+        let hide_label = if model.show_hidden {
+            "Unhide app"
+        } else {
+            "Hide app"
+        };
+        let hide_tip = if model.show_hidden {
+            "Return this app to the Applications list"
+        } else {
+            "Keep this app out of the Applications list"
+        };
+        if icon_action_button(
+            ui,
+            ActionIcon::Hide,
+            true,
+            model.show_hidden,
+            hide_label,
+            hide_tip,
+        )
+        .clicked()
+        {
+            actions.push(if model.show_hidden {
+                RowAction::UnhideApps(vec![app.id.clone()])
+            } else {
+                RowAction::HideApps(vec![app.id.clone()])
+            });
+        }
     });
     ui.add_space(10.0);
     ui.horizontal_wrapped(|ui| {
@@ -214,7 +545,6 @@ fn body(
     mono_block(ui, location.as_deref().unwrap_or("Not recorded"), false);
 
     section(ui, "Uninstall");
-    let command = app.uninstaller_command();
     ui.label(
         RichText::new(if app.quiet_uninstall_string.is_some() {
             "Silent command"
@@ -239,8 +569,6 @@ fn body(
     mono_block(ui, registry.as_deref().unwrap_or("Not recorded"), false);
 
     ui.add_space(8.0);
-    let verifying = model.is_verifying(&app.id);
-    let has_uninstaller = model.has_uninstaller(&app.id);
     if verifying {
         // Inline indicator while WinVerifyTrust runs on the worker thread.
         ui.horizontal(|ui| {
@@ -257,14 +585,6 @@ fn body(
         // The row must wrap at MIN_WIDTH, so it uses in-place visuals plus plain
         // buttons: a scoped helper would claim the rest of the row and never wrap.
         super::secondary_visuals(ui);
-        let open = app.install_location.is_some();
-        if row_button(ui, open, row_action_button(ui, "Open folder", open)).clicked() {
-            actions.push(RowAction::OpenInstallDir(app.id.clone()));
-        }
-        let regedit = app.registry_key.is_some();
-        if row_button(ui, regedit, row_action_button(ui, "Regedit", regedit)).clicked() {
-            actions.push(RowAction::OpenRegedit(app.id.clone()));
-        }
         let has_command = command.is_some();
         let copy = row_button(
             ui,
@@ -280,24 +600,6 @@ fn body(
                 });
             }
         }
-        // On-demand Authenticode check: only needs a local executable, so it also
-        // works for entries the scan left `Unchecked`.
-        let verify_label = if verifying {
-            "Verifying…"
-        } else {
-            "Verify signature"
-        };
-        let can_verify = has_uninstaller && !verifying;
-        let verify = row_button(
-            ui,
-            can_verify,
-            row_action_button(ui, verify_label, can_verify),
-        )
-        .on_hover_text("Check the Authenticode signature of the uninstaller")
-        .on_disabled_hover_text("No local uninstaller executable was found");
-        if verify.clicked() {
-            actions.push(RowAction::VerifySignature(app.id.clone()));
-        }
         let digest = row_button(
             ui,
             has_uninstaller,
@@ -307,52 +609,6 @@ fn body(
         .on_disabled_hover_text("No local uninstaller executable was found");
         if digest.clicked() {
             actions.push(RowAction::CopyUninstallerDigest(app.id.clone()));
-        }
-        if row_button(ui, true, row_action_button(ui, "Search web", true))
-            .on_hover_text("Search the web for this app")
-            .clicked()
-        {
-            actions.push(RowAction::SearchWeb(app.id.clone()));
-        }
-        let protected = model.is_protected(&app.id);
-        let protect_label = if protected {
-            "Unprotect app"
-        } else {
-            "Protect app"
-        };
-        let protect_tip = if protected {
-            "Include this app in bulk uninstalls again"
-        } else {
-            "Exclude this app from bulk uninstalls and queues"
-        };
-        if row_button(ui, true, row_ghost_button(ui, protect_label, true))
-            .on_hover_text(protect_tip)
-            .clicked()
-        {
-            actions.push(RowAction::ToggleProtect(app.id.clone()));
-        }
-        // `ghost_button` pins TextWrapMode::Extend, so the label never wraps mid-word
-        // at MIN_WIDTH; it wraps to the next line instead.
-        let hide_label = if model.show_hidden {
-            "Unhide app"
-        } else {
-            "Hide app"
-        };
-        let hide_tip = if model.show_hidden {
-            "Return this app to the Applications list"
-        } else {
-            "Keep this app out of the Applications list"
-        };
-        super::ghost_visuals(ui);
-        if row_button(ui, true, row_ghost_button(ui, hide_label, true))
-            .on_hover_text(hide_tip)
-            .clicked()
-        {
-            actions.push(if model.show_hidden {
-                RowAction::UnhideApps(vec![app.id.clone()])
-            } else {
-                RowAction::HideApps(vec![app.id.clone()])
-            });
         }
     });
 
@@ -756,20 +1012,17 @@ mod tests {
             );
 
             // The pinned CTA and the new row actions are all painted.
-            for label in [
-                "Uninstall",
-                "Open folder",
-                "Regedit",
-                "Copy cmd",
-                "Verify signature",
-                "SHA-256",
-                "Search web",
-            ] {
+            for label in ["Uninstall", "Copy cmd", "SHA-256"] {
                 assert!(
                     texts(&shapes).iter().any(|(text, _)| text == label),
                     "{theme_setting:?}: {label} is missing"
                 );
             }
+            // The pinned icon action bar paints compact 26x26 radius-5 buttons.
+            assert!(
+                rects_with_radius(&shapes, 5).len() >= 6,
+                "{theme_setting:?}: the icon action bar is missing"
+            );
             assert!(actions.is_empty(), "a static paint requests no action");
         }
     }
@@ -861,10 +1114,6 @@ mod tests {
             assert!(
                 painted.iter().any(|(text, _)| text == "Protected"),
                 "{theme_setting:?}: the protected badge is missing"
-            );
-            assert!(
-                painted.iter().any(|(text, _)| text == "Unprotect app"),
-                "{theme_setting:?}: the unprotect action is missing"
             );
             assert!(
                 text_runs(&shapes, "Uninstall")
@@ -1103,5 +1352,15 @@ mod tests {
                     || text == "Unhide the app to uninstall it"),
             "enabled CTA must never show a disabled-state tip: {painted:?}"
         );
+    }
+
+    #[test]
+    fn reveal_progress_uses_the_stable_id_and_snaps_without_animation_time() {
+        assert_eq!(super::REVEAL_ANIM_ID, "rbu.inspector.reveal");
+        assert_eq!(super::REVEAL_DURATION, 0.16);
+        let ctx = egui::Context::default();
+        ctx.all_styles_mut(|style| style.animation_time = 0.0);
+        assert_eq!(super::reveal_progress(&ctx, true), 1.0);
+        assert_eq!(super::reveal_progress(&ctx, false), 0.0);
     }
 }

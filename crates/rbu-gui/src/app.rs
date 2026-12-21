@@ -1,3 +1,4 @@
+use std::collections::BTreeSet;
 use std::sync::mpsc::{Receiver, Sender};
 use std::time::{Duration, Instant};
 
@@ -11,6 +12,7 @@ use crate::state::history::{now_seconds, RemovalOutcome, UninstallHistory, Unins
 use crate::state::restart::{self, RestartState, WizardResume};
 use crate::state::settings::{PersistedState, Tab, ThemeSetting, TreemapScale, WindowPlacement};
 use crate::state::sort::source_label;
+use crate::state::table_prefs::{ColumnVisibility, GroupBy, HoverSync};
 use crate::state::tools::ToolsState;
 use crate::state::view_model::{format_size, AppListModel};
 use crate::state::wizard::{WizardOptions, WizardPreferences, WizardState};
@@ -75,6 +77,28 @@ pub struct RbuApp {
     treemap_hide_games: bool,
     /// The four saved wizard defaults the Tools ▾ Settings rows edit.
     wizard_prefs: WizardPreferences,
+    /// Phase 1 shell state: sidebar width/collapse, persisted Inspector width,
+    /// classic row tint, Settings modal visibility, and the closing Inspector's
+    /// cached app id so its slide-out animation can finish.
+    sidebar_width: f32,
+    sidebar_collapsed: bool,
+    inspector_width: f32,
+    classic_bcu_row_tint: bool,
+    settings_modal_open: bool,
+    inspector_last_app: Option<String>,
+    treemap_height: f32,
+    /// Last rendered footprint panel height (layout-only, never persisted).
+    /// Lets the panel hand egui the exact target height for one frame after a
+    /// collapsed/expanded snap before re-enabling its resize handle.
+    treemap_panel_height: f32,
+    group_by: GroupBy,
+    collapsed_groups: BTreeSet<String>,
+    column_visibility: ColumnVisibility,
+    hover_sync: HoverSync,
+    /// Background enrichment is streaming certificate/size results for the
+    /// current generation; drives the thin table progress indicator.
+    enrichment_active: bool,
+    enrichment_generation: u64,
     treemap: ui::treemap::TreemapCache,
     /// One-shot request to scroll the table to this app id.
     scroll_to_focused: Option<ScrollRequest>,
@@ -95,10 +119,19 @@ struct SavedUiState {
     treemap_scale: TreemapScale,
     treemap_hide_games: bool,
     wizard_prefs: WizardPreferences,
+    sidebar_width: f32,
+    sidebar_collapsed: bool,
+    inspector_width: f32,
+    classic_bcu_row_tint: bool,
+    treemap_height: f32,
+    group_by: GroupBy,
+    collapsed_groups: BTreeSet<String>,
+    column_visibility: ColumnVisibility,
 }
 
 impl SavedUiState {
-    fn from_persisted(state: PersistedState) -> Self {
+    fn from_persisted(mut state: PersistedState) -> Self {
+        state.sanitize_layout();
         let wizard_prefs = WizardPreferences::from_persisted(&state);
         let PersistedState {
             theme,
@@ -112,6 +145,14 @@ impl SavedUiState {
             hidden_app_ids,
             protected_ids,
             quiet_overrides,
+            sidebar_width,
+            sidebar_collapsed,
+            inspector_width,
+            classic_bcu_row_tint,
+            treemap_height,
+            group_by,
+            collapsed_groups,
+            column_visibility,
             ..
         } = state;
         let mut model = AppListModel::default();
@@ -131,6 +172,14 @@ impl SavedUiState {
             treemap_scale,
             treemap_hide_games,
             wizard_prefs,
+            sidebar_width,
+            sidebar_collapsed,
+            inspector_width,
+            classic_bcu_row_tint,
+            treemap_height,
+            group_by,
+            collapsed_groups,
+            column_visibility,
         }
     }
 }
@@ -203,6 +252,20 @@ impl RbuApp {
             treemap_scale: saved.treemap_scale,
             treemap_hide_games: saved.treemap_hide_games,
             wizard_prefs: saved.wizard_prefs,
+            sidebar_width: saved.sidebar_width,
+            sidebar_collapsed: saved.sidebar_collapsed,
+            inspector_width: saved.inspector_width,
+            classic_bcu_row_tint: saved.classic_bcu_row_tint,
+            settings_modal_open: false,
+            inspector_last_app: None,
+            treemap_height: saved.treemap_height,
+            treemap_panel_height: 0.0,
+            group_by: saved.group_by,
+            collapsed_groups: saved.collapsed_groups,
+            column_visibility: saved.column_visibility,
+            hover_sync: HoverSync::default(),
+            enrichment_active: false,
+            enrichment_generation: 0,
             treemap: ui::treemap::TreemapCache::default(),
             scroll_to_focused: None,
             window,
@@ -238,6 +301,11 @@ impl RbuApp {
 
     /// Starts a startup-list load with the same rollback as [`Self::request_rescan`].
     fn request_startup_load(&mut self) {
+        // A prefetch after AppsLoaded and the Startup-tab switch must not queue
+        // a second LoadStartup while the first is still in flight.
+        if self.startup.loading {
+            return;
+        }
         self.startup.loading = true;
         if self.command_tx.send(GuiCommand::LoadStartup).is_err() {
             self.startup.loading = false;
@@ -331,10 +399,13 @@ impl eframe::App for RbuApp {
         if has_sized && !self.wizard.open {
             self.footprint(ui);
         }
-        if matches!(self.tab, Tab::Applications | Tab::Hidden)
-            && !self.wizard.open
-            && self.model.focused_app().is_some()
+        if !self.wizard.open
+            && (self.tab == Tab::Applications
+                || (self.tab == Tab::Hidden && self.model.hidden_count() > 0))
         {
+            self.sidebar(ui);
+        }
+        if matches!(self.tab, Tab::Applications | Tab::Hidden) && !self.wizard.open {
             self.inspector_panel(ui);
         }
         if self.tab == Tab::Startup && !self.wizard.open {
@@ -371,6 +442,7 @@ impl eframe::App for RbuApp {
             || (self.wizard.is_active() && self.wizard.is_busy())
             || self.startup.loading
             || self.startup.busy
+            || self.enrichment_active
         {
             ctx.request_repaint_after(Duration::from_millis(100));
         }
@@ -469,6 +541,14 @@ mod tests {
             hidden_app_ids: BTreeSet::from(["hidden-1".to_owned()]),
             protected_ids: BTreeSet::from(["protected-1".to_owned()]),
             quiet_overrides: BTreeMap::from([("app-2".to_owned(), "/quiet".to_owned())]),
+            treemap_height: 240.0,
+            group_by: GroupBy::Source,
+            collapsed_groups: BTreeSet::from(["source:registry".to_owned()]),
+            column_visibility: ColumnVisibility {
+                boot: false,
+                quiet: false,
+                ..ColumnVisibility::default()
+            },
             ..PersistedState::default()
         };
 
@@ -499,5 +579,13 @@ mod tests {
         assert!(saved.model.is_protected("protected-1"));
         assert_eq!(saved.model.quiet_override_for("app-2"), Some("/quiet"));
         assert!(!saved.model.show_hidden);
+        assert_eq!(saved.treemap_height, 240.0);
+        assert_eq!(saved.group_by, GroupBy::Source);
+        assert_eq!(
+            saved.collapsed_groups,
+            BTreeSet::from(["source:registry".to_owned()])
+        );
+        assert!(!saved.column_visibility.boot);
+        assert!(saved.column_visibility.publisher);
     }
 }

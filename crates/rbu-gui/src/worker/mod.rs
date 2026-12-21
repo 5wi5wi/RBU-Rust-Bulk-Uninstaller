@@ -1,5 +1,8 @@
+pub mod enrichment;
 pub mod icons;
 pub mod runtime;
+
+use enrichment::EnrichmentHandle;
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -195,6 +198,34 @@ pub enum GuiEvent {
         app_id: String,
         message: String,
     },
+    /// A background enrichment generation started after a scan.
+    EnrichmentStarted {
+        generation: u64,
+    },
+    /// One background Authenticode result. Stale generations are ignored by the
+    /// GUI; the manual `SignatureVerified` flow stays separate.
+    EnrichmentSignature {
+        app_id: String,
+        generation: u64,
+        status: rbu_core::CertificateStatus,
+    },
+    /// A background signature job could not run (diagnostic only; the GUI
+    /// leaves the row unchecked without a toast).
+    EnrichmentSignatureFailed {
+        app_id: String,
+        generation: u64,
+        message: String,
+    },
+    /// One background directory-size estimate.
+    EnrichmentSize {
+        app_id: String,
+        generation: u64,
+        bytes: u64,
+    },
+    /// Every job of this generation finished (or none was needed).
+    EnrichmentFinished {
+        generation: u64,
+    },
     /// Lower-case SHA-256 of one app's uninstaller executable.
     UninstallerDigest {
         app_id: String,
@@ -260,6 +291,13 @@ pub fn spawn(ctx: Context) -> (Sender<GuiCommand>, Receiver<GuiEvent>) {
 
 fn run_worker(ctx: Context, commands: Receiver<GuiCommand>, events: Sender<GuiEvent>) {
     let runtime = GuiRuntime::new();
+    let enrichment = EnrichmentHandle::spawn(
+        events.clone(),
+        ctx.clone(),
+        runtime.signature_verifier.clone(),
+        runtime.fs.clone(),
+    );
+    let mut enrichment_generation: u64 = 0;
     let state_path = state_path();
     let history_path = state_path.with_file_name(HISTORY_FILE);
     let mut warnings = runtime.warnings();
@@ -296,6 +334,8 @@ fn run_worker(ctx: Context, commands: Receiver<GuiCommand>, events: Sender<GuiEv
         &events,
         &mut last_apps,
         &mut cleanup_context,
+        &enrichment,
+        &mut enrichment_generation,
     );
     let _ = discovery_loaded;
 
@@ -477,6 +517,8 @@ fn run_worker(ctx: Context, commands: Receiver<GuiCommand>, events: Sender<GuiEv
                     &events,
                     &mut last_apps,
                     &mut cleanup_context,
+                    &enrichment,
+                    &mut enrichment_generation,
                 );
             }
             GuiCommand::StartUninstall { app_ids, options } => {
@@ -791,6 +833,8 @@ fn run_worker(ctx: Context, commands: Receiver<GuiCommand>, events: Sender<GuiEv
                         &events,
                         &mut last_apps,
                         &mut cleanup_context,
+                        &enrichment,
+                        &mut enrichment_generation,
                     );
                 }
             }
@@ -932,12 +976,15 @@ fn delete_program_files(
         .collect()
 }
 
+#[allow(clippy::too_many_arguments)]
 fn scan(
     runtime: &GuiRuntime,
     ctx: &Context,
     events: &Sender<GuiEvent>,
     last_apps: &mut Vec<AppEntry>,
     cleanup_context: &mut Option<CleanupContext>,
+    enrichment: &EnrichmentHandle,
+    enrichment_generation: &mut u64,
 ) {
     emit(ctx, events, GuiEvent::ScanStarted);
     let report = runtime.discovery.discover();
@@ -968,6 +1015,30 @@ fn scan(
     emit(ctx, events, GuiEvent::AppsLoaded(report));
     emit(ctx, events, GuiEvent::UninstallerPaths(paths));
     emit(ctx, events, GuiEvent::DeadRegistryReady(dead));
+    begin_enrichment(ctx, events, enrichment, enrichment_generation, last_apps);
+}
+
+/// Start one background enrichment generation for the scanned apps. Runs on the
+/// engine worker but only snapshots/sends jobs, so the command loop resumes
+/// immediately while the bounded OS-thread pool does the blocking work.
+fn begin_enrichment(
+    ctx: &Context,
+    events: &Sender<GuiEvent>,
+    enrichment: &EnrichmentHandle,
+    generation: &mut u64,
+    apps: &[AppEntry],
+) {
+    enrichment.cancel();
+    *generation = generation.wrapping_add(1).max(1);
+    let current = *generation;
+    emit(
+        ctx,
+        events,
+        GuiEvent::EnrichmentStarted {
+            generation: current,
+        },
+    );
+    enrichment.schedule_scan(current, apps);
 }
 
 /// Backup folders enumeration for the History modal, done on this thread so

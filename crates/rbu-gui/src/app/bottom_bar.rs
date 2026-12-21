@@ -1,6 +1,89 @@
-//! Status bar: the tab-aware summary and the transient message.
+//! Status bar: tab-aware counts, shown footprint, reclaimable selection
+//! wording, clickable mode pills, and the transient status message.
 
 use super::*;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ModePillTone {
+    Accent,
+    Success,
+    Neutral,
+    Disabled,
+}
+
+fn mode_pill(
+    ui: &mut egui::Ui,
+    label: &str,
+    tone: ModePillTone,
+    clickable: bool,
+    tooltip: &str,
+) -> egui::Response {
+    let tokens = *theme::tokens(ui);
+    let font = egui::FontId::proportional(11.0);
+    let galley = ui
+        .painter()
+        .layout_no_wrap(label.to_owned(), font, tokens.text);
+    let width = (galley.size().x + 16.0).max(36.0).ceil();
+    let sense = if clickable {
+        egui::Sense::click()
+    } else {
+        egui::Sense::hover()
+    };
+    let (rect, response) = ui.allocate_exact_size(egui::Vec2::new(width, 24.0), sense);
+    let pill = egui::Rect::from_center_size(rect.center(), egui::Vec2::new(width, 20.0));
+    let (fill, stroke, color) = match tone {
+        ModePillTone::Accent => (
+            tokens.accent_soft,
+            egui::Stroke::new(1.0, tokens.accent_border),
+            tokens.accent_text,
+        ),
+        ModePillTone::Success => (
+            tokens.success_soft,
+            egui::Stroke::new(1.0, tokens.success_border),
+            tokens.success,
+        ),
+        ModePillTone::Neutral => (
+            tokens.sunken,
+            egui::Stroke::new(1.0, tokens.border),
+            tokens.text_muted,
+        ),
+        ModePillTone::Disabled => (
+            tokens.sunken,
+            egui::Stroke::new(1.0, tokens.border),
+            tokens.text_faint,
+        ),
+    };
+    let (fill, stroke) = if clickable && response.hovered() {
+        (
+            if tone == ModePillTone::Accent {
+                tokens.accent_tint
+            } else {
+                tokens.hover
+            },
+            egui::Stroke::new(1.0, tokens.control_border_hover),
+        )
+    } else {
+        (fill, stroke)
+    };
+    ui.painter().rect(
+        pill,
+        egui::CornerRadius::same(9),
+        fill,
+        stroke,
+        egui::StrokeKind::Inside,
+    );
+    let text_color = color;
+    ui.painter()
+        .galley(pill.center() - galley.size() / 2.0, galley, text_color);
+    if clickable {
+        ui::focus_ring(ui, &response, 9);
+        response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, label));
+        response.on_hover_text(tooltip)
+    } else {
+        response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Label, true, label));
+        response.on_hover_text(tooltip)
+    }
+}
 
 impl RbuApp {
     pub(super) fn bottom_bar(&mut self, root: &mut egui::Ui) {
@@ -25,13 +108,15 @@ impl RbuApp {
                     egui::Stroke::new(1.0, tokens.border),
                 );
                 ui.add_space(4.0);
-                ui.set_min_height(18.0);
+                // 4px inset + 22px content keeps the DESIGN 26px status bar.
+                ui.set_min_height(22.0);
                 ui.horizontal(|ui| {
                     let summary = match self.tab {
-                        Tab::Applications => format!(
-                            "{} shown / {} total",
+                        Tab::Applications => format_shown_summary(
                             self.model.visible_count(),
-                            self.model.apps.len()
+                            self.model.apps.len(),
+                            self.model.sized_visible(),
+                            self.model.visible_total_bytes(),
                         ),
                         Tab::Startup => match self.startup.listing.as_ref() {
                             None => "Loading startup entries…".to_owned(),
@@ -80,11 +165,14 @@ impl RbuApp {
                         );
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.label(
-                            egui::RichText::new("F5 rescan  ·  Ctrl+F search")
-                                .size(11.0)
-                                .color(tokens.text_faint),
-                        );
+                        let show_hint = ui.ctx().content_rect().width() >= 900.0;
+                        if show_hint {
+                            ui.label(
+                                egui::RichText::new("F5 rescan  ·  Ctrl+F search")
+                                    .size(11.0)
+                                    .color(tokens.text_faint),
+                            );
+                        }
                         if let Some(status) = &self.status {
                             if status.at.elapsed() < Duration::from_secs(10) {
                                 let color = if status.error {
@@ -99,6 +187,80 @@ impl RbuApp {
                                 .truncate();
                                 ui.add(label).on_hover_text(&status.text);
                             }
+                        }
+
+                        ui.add_space(4.0);
+                        // Right-to-left: add Admin first so the visual order is
+                        // Quiet | Restore Point | Admin.
+                        let can_elevate = !self.wizard.open && !self.scanning;
+                        if self.elevated {
+                            mode_pill(
+                                ui,
+                                "Admin",
+                                ModePillTone::Success,
+                                false,
+                                "Running with administrator rights",
+                            );
+                        } else if can_elevate {
+                            if mode_pill(
+                                ui,
+                                "Admin",
+                                ModePillTone::Accent,
+                                true,
+                                "Restart with administrator rights for machine-wide apps",
+                            )
+                            .clicked()
+                            {
+                                self.restart_elevated();
+                            }
+                        } else {
+                            mode_pill(
+                                ui,
+                                "Admin",
+                                ModePillTone::Disabled,
+                                false,
+                                "Wait for the current operation to finish",
+                            );
+                        }
+                        let restore_on = self.wizard_prefs.restore_point;
+                        let restore = mode_pill(
+                            ui,
+                            "Restore Point",
+                            if restore_on {
+                                ModePillTone::Accent
+                            } else {
+                                ModePillTone::Neutral
+                            },
+                            true,
+                            if restore_on {
+                                "Create restore point is on for new uninstall runs · click to toggle"
+                            } else {
+                                "Create restore point is off for new uninstall runs · click to toggle"
+                            },
+                        );
+                        if restore.clicked() {
+                            self.wizard_prefs.restore_point = !self.wizard_prefs.restore_point;
+                            self.settings_dirty = true;
+                        }
+                        let quiet_on = self.wizard_prefs.quiet;
+                        let quiet = mode_pill(
+                            ui,
+                            "Quiet",
+                            if quiet_on {
+                                ModePillTone::Accent
+                            } else {
+                                ModePillTone::Neutral
+                            },
+                            true,
+                            if quiet_on {
+                                "Quiet mode is on for new uninstall runs · click to toggle"
+                            } else {
+                                "Quiet mode is off for new uninstall runs · click to toggle"
+                            },
+                        );
+                        if quiet.clicked() {
+                            self.wizard_prefs.quiet = !self.wizard_prefs.quiet;
+                            self.settings_dirty = true;
                         }
                     });
                 });
@@ -119,22 +281,58 @@ pub(super) fn startup_summary(
     }
 }
 
-/// Applications and Hidden include the selected byte total; Startup entries
-/// have no size, so their summary stays count-only.
+/// Applications summary: shown count with known footprint when at least one
+/// visible row reports a size, followed by the total row count.
+pub(super) fn format_shown_summary(
+    shown: usize,
+    total: usize,
+    sized_visible: usize,
+    total_bytes: u64,
+) -> String {
+    if sized_visible > 0 {
+        format!(
+            "{shown} shown ({}) · {total} total",
+            format_size(Some(total_bytes))
+        )
+    } else {
+        format!("{shown} shown · {total} total")
+    }
+}
+
+/// Applications and Hidden include the selected byte total with explicit
+/// reclaimable wording; Startup entries have no size, so they stay count-only.
 fn selection_summary(count: usize, bytes: Option<u64>) -> String {
     match bytes {
-        Some(bytes) => format!("{count} selected · {}", format_size(Some(bytes))),
+        Some(bytes) => format!(
+            "{count} selected ({} reclaimable)",
+            format_size(Some(bytes))
+        ),
         None => format!("{count} selected"),
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::selection_summary;
+    use super::{format_shown_summary, selection_summary};
 
     #[test]
     fn selection_summary_omits_size_only_for_startup() {
-        assert_eq!(selection_summary(3, Some(2_048)), "3 selected · 2.0 KB");
+        assert_eq!(
+            selection_summary(3, Some(2_048)),
+            "3 selected (2.0 KB reclaimable)"
+        );
         assert_eq!(selection_summary(3, None), "3 selected");
+    }
+
+    #[test]
+    fn shown_summary_includes_footprint_only_when_rows_are_sized() {
+        assert_eq!(
+            format_shown_summary(247, 518, 118, 24_600_000_000),
+            "247 shown (22.9 GB) · 518 total"
+        );
+        assert_eq!(
+            format_shown_summary(247, 518, 0, 0),
+            "247 shown · 518 total"
+        );
     }
 }

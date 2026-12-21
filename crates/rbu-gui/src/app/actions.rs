@@ -11,9 +11,11 @@ impl RbuApp {
                 RowAction::ToggleSelection { id, extend } => {
                     if extend {
                         // A Shift+Click on the row is still a row click: it takes the
-                        // keyboard back from the search field.
+                        // keyboard back from the search field. Grouped tables extend
+                        // across the flattened visible leaf rows only.
                         ctx.memory_mut(|memory| memory.stop_text_input());
-                        self.model.extend_selection_to(&id);
+                        let leaves = self.visible_leaf_indices();
+                        self.model.extend_selection_in(&leaves, &id);
                     } else {
                         self.model.toggle_selection(&id);
                     }
@@ -80,6 +82,9 @@ impl RbuApp {
                 RowAction::Uninstall(id) => {
                     self.open_uninstall(Some(&id));
                 }
+                RowAction::UninstallQuietly(id) => {
+                    self.open_uninstall_quietly(Some(&id));
+                }
                 RowAction::OpenInstallDir(id) => {
                     let _ = self
                         .command_tx
@@ -115,8 +120,44 @@ impl RbuApp {
                     self.open_dead_registry_for(ids);
                 }
                 RowAction::ExportSelected => self.open_export(),
+                RowAction::SetColumnVisibility(visibility) => {
+                    if self.column_visibility != visibility {
+                        self.column_visibility = visibility;
+                        self.settings_dirty = true;
+                    }
+                }
+                RowAction::SetGroupBy(group_by) => {
+                    if self.group_by != group_by {
+                        self.group_by = group_by;
+                        self.settings_dirty = true;
+                    }
+                }
+                RowAction::ToggleGroupCollapsed(key) => {
+                    if !self.collapsed_groups.remove(&key) {
+                        self.collapsed_groups.insert(key);
+                    }
+                    self.settings_dirty = true;
+                }
             }
         }
+    }
+
+    /// Visible app indices in flattened display order, skipping group headers
+    /// and every app inside a collapsed group. Used by keyboard focus stepping
+    /// and Shift+Click range selection.
+    pub(super) fn visible_leaf_indices(&self) -> Vec<usize> {
+        crate::state::grouping::flatten(
+            &self.model.apps,
+            &self.model.filtered_indices,
+            self.group_by,
+            &self.collapsed_groups,
+        )
+        .into_iter()
+        .filter_map(|row| match row {
+            crate::state::grouping::FlatRow::App(index) => Some(index),
+            crate::state::grouping::FlatRow::Group(_) => None,
+        })
+        .collect()
     }
 
     /// Opens the export dialog for the current selection.
@@ -216,6 +257,20 @@ impl RbuApp {
     }
 
     pub(super) fn open_uninstall(&mut self, app_id: Option<&str>) {
+        self.open_uninstall_with_quiet_override(app_id, None);
+    }
+
+    /// Opens the uninstall wizard with Quiet mode enabled for this run only;
+    /// the saved preference is never mutated by this entry point.
+    pub(super) fn open_uninstall_quietly(&mut self, app_id: Option<&str>) {
+        self.open_uninstall_with_quiet_override(app_id, Some(true));
+    }
+
+    fn open_uninstall_with_quiet_override(
+        &mut self,
+        app_id: Option<&str>,
+        quiet_override: Option<bool>,
+    ) {
         if self.scanning || self.wizard.open {
             return;
         }
@@ -239,7 +294,11 @@ impl RbuApp {
             }
             return;
         }
-        self.wizard.open_with_options(apps, self.wizard_options());
+        let mut options = self.wizard_options();
+        if let Some(quiet) = quiet_override {
+            options.quiet = quiet;
+        }
+        self.wizard.open_with_options(apps, options);
         self.wizard.protected_skipped = skipped;
     }
 
@@ -249,8 +308,13 @@ impl RbuApp {
         }
         self.tab = tab;
         self.settings_dirty = true;
+        // Drop any Treemap/table hover hand-off from the previous view so the
+        // first frame of the new tab cannot highlight a stale tile or row.
+        self.hover_sync = HoverSync::default();
         self.sync_hidden_view();
-        if tab == Tab::Startup {
+        if tab == Tab::Startup && self.startup.listing.is_none() && !self.startup.loading {
+            // Boot-column prefetch after AppsLoaded usually already loaded or
+            // started loading the listing; only ask when it has not happened.
             self.request_startup_load();
         }
     }

@@ -1,0 +1,1099 @@
+//! Collapsible, resizable left sidebar for the Applications and non-empty
+//! Hidden views. Search, visibility, quick filters, grouped sources with live
+//! counts, and the status legend live here; the centre toolbar is actions only.
+
+use egui::{
+    Align, CornerRadius, Id, Label, Layout, Pos2, Rect, RichText, ScrollArea, Sense, Stroke, Ui,
+    Vec2, WidgetInfo, WidgetType,
+};
+use rbu_core::AppSource;
+
+use crate::state::filters::{Filters, SOURCE_FILTERS};
+use crate::state::settings::{SIDEBAR_WIDTH_DEFAULT, SIDEBAR_WIDTH_MAX, SIDEBAR_WIDTH_MIN};
+use crate::state::table_prefs::GroupBy;
+use crate::state::view_model::AppListModel;
+use crate::theme;
+use crate::ui::{chip_toned, fluent_checkbox, ghost_button, Tone};
+
+pub const SIDEBAR_ANIM_ID: &str = "rbu.sidebar.width";
+pub const SIDEBAR_COLLAPSE_ANIM_ID: &str = "rbu.sidebar.collapse";
+pub const SIDEBAR_WIDTH: f32 = SIDEBAR_WIDTH_DEFAULT;
+pub const SIDEBAR_ANIMATION_SECONDS: f32 = 0.16;
+const SIDEBAR_PAD_X: i8 = 12;
+const SIDEBAR_PAD_Y: i8 = 10;
+/// Space kept clear of the floating scrollbar inside the scroll viewport.
+const SIDEBAR_SCROLL_GUTTER: f32 = 14.0;
+
+/// What the sidebar asked the app to persist after this frame.
+#[derive(Default, Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SidebarOutput {
+    /// Visibility, quick-filter, source, or search state changed.
+    pub filters_changed: bool,
+    /// The user resized the sidebar splitter; persist the new width.
+    pub layout_changed: bool,
+    /// The user picked a different Applications table grouping mode.
+    pub group_by_changed: bool,
+}
+
+const SOURCE_GROUPS: [(&str, &[AppSource]); 3] = [
+    (
+        "Desktop & Package Managers",
+        &[
+            AppSource::Registry,
+            AppSource::Msi,
+            AppSource::Winget,
+            AppSource::Scoop,
+            AppSource::Chocolatey,
+        ],
+    ),
+    (
+        "Store & Game Launchers",
+        &[
+            AppSource::AppX,
+            AppSource::Steam,
+            AppSource::Epic,
+            AppSource::Gog,
+            AppSource::Ea,
+            AppSource::Ubisoft,
+        ],
+    ),
+    ("Orphaned", &[AppSource::Orphaned]),
+];
+
+fn section_title(ui: &mut Ui, text: &str) {
+    let tokens = *theme::tokens(ui);
+    ui.add_space(8.0);
+    ui.label(
+        RichText::new(text)
+            .size(11.0)
+            .color(tokens.text_faint)
+            .strong(),
+    );
+    ui.add_space(2.0);
+}
+
+fn checkbox_row(ui: &mut Ui, checked: bool, label: &str, tooltip: &str) -> bool {
+    let tokens = *theme::tokens(ui);
+    let mut clicked = false;
+    ui.horizontal(|ui| {
+        let cb = fluent_checkbox(ui, checked, false, label);
+        let label_response = ui.add(
+            Label::new(RichText::new(label).size(12.5).color(tokens.text)).sense(Sense::click()),
+        );
+        clicked = cb.clicked() || label_response.clicked();
+        cb.union(label_response).on_hover_text(tooltip);
+    });
+    clicked
+}
+
+fn source_row(
+    ui: &mut Ui,
+    _source: AppSource,
+    label: &str,
+    count: usize,
+    active: bool,
+) -> (bool, bool) {
+    let tokens = *theme::tokens(ui);
+    let mut toggled = false;
+    let mut only = false;
+    ui.horizontal(|ui| {
+        let label_response = ui.add(
+            Label::new(RichText::new(label).size(12.0).color(if active {
+                tokens.accent_text
+            } else {
+                tokens.text
+            }))
+            .sense(Sense::click()),
+        );
+        if label_response
+            .on_hover_ui(|ui| {
+                ui.label(format!("Toggle the {label} source filter"));
+            })
+            .clicked()
+        {
+            toggled = true;
+        }
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            let only_response =
+                ghost_button(ui, "Only").on_hover_text(format!("Show only {label}"));
+            only_response.widget_info(|| {
+                WidgetInfo::labeled(WidgetType::Button, true, format!("Show only {label}"))
+            });
+            if only_response.clicked() {
+                only = true;
+            }
+            ui.label(
+                RichText::new(count.to_string())
+                    .size(11.5)
+                    .monospace()
+                    .color(tokens.text_muted),
+            )
+            .on_hover_ui(|ui| {
+                ui.label(format!(
+                    "{count} {label} apps match the current search and filters"
+                ));
+            });
+        });
+    });
+    (toggled, only)
+}
+
+fn legend_row(ui: &mut Ui, label: &str, swatch: egui::Color32, tooltip: &str) {
+    let tokens = *theme::tokens(ui);
+    ui.horizontal(|ui| {
+        let (rect, _) = ui.allocate_exact_size(Vec2::new(10.0, 14.0), Sense::hover());
+        let bar = Rect::from_min_size(
+            Pos2::new(rect.center().x - 1.5, rect.top() + 1.0),
+            Vec2::new(3.0, rect.height() - 2.0),
+        );
+        ui.painter().rect_filled(bar, CornerRadius::same(1), swatch);
+        ui.label(RichText::new(label).size(11.5).color(tokens.text_muted))
+            .on_hover_text(tooltip);
+    });
+}
+
+/// Renders the left sidebar panel and returns whether filters/layout changed.
+///
+/// While the width animates (`progress < 0.99`) the panel is non-resizable
+/// with `min_size(0.0)` and `exact_size(animated_width)`: egui 0.35 clamps a
+/// resizable panel to its `min_size`, so passing the expanded minimum during
+/// the animation would break the collapse/reveal. The normal resizable bounds
+/// return only once fully open. Dragging the splitter bypasses animation.
+#[allow(clippy::too_many_arguments)]
+pub fn show_panel(
+    root: &mut egui::Ui,
+    model: &mut AppListModel,
+    search_id: Id,
+    focus_search: &mut bool,
+    width: &mut f32,
+    collapsed: &mut bool,
+    force_collapsed: bool,
+    group_by: &mut GroupBy,
+) -> SidebarOutput {
+    let ctx = root.ctx().clone();
+    let tokens = *theme::tokens(root);
+    let mut output = SidebarOutput::default();
+    let expanded = !*collapsed && !force_collapsed;
+    let clamped_width = if width.is_finite() {
+        width.clamp(SIDEBAR_WIDTH_MIN, SIDEBAR_WIDTH_MAX)
+    } else {
+        SIDEBAR_WIDTH_DEFAULT
+    };
+    if expanded && (!width.is_finite() || (*width - clamped_width).abs() > 0.5) {
+        *width = clamped_width;
+        output.layout_changed = true;
+    }
+    let target_width = if expanded { clamped_width } else { 0.0 };
+    let animation_time = ctx.global_style().animation_time;
+    let resize_id = Id::new("applications-sidebar").with("__resize");
+    let resizing = ctx
+        .read_response(resize_id)
+        .is_some_and(|response| response.dragged() || response.drag_stopped());
+    let animated_width = if animation_time <= 0.0 || resizing {
+        ctx.animate_value_with_time(Id::new(SIDEBAR_ANIM_ID), target_width, 0.0)
+    } else {
+        ctx.animate_value_with_time(
+            Id::new(SIDEBAR_ANIM_ID),
+            target_width,
+            SIDEBAR_ANIMATION_SECONDS,
+        )
+    };
+    // Keep the collapse animation ID alive for the chevron/content reveal.
+    let reveal = ctx.animate_bool_with_time(
+        Id::new(SIDEBAR_COLLAPSE_ANIM_ID),
+        expanded,
+        animation_time.min(0.12),
+    );
+    if animated_width <= 0.5 {
+        return output;
+    }
+    let fully_open = expanded
+        && (animated_width - target_width).abs() <= 0.5
+        && animated_width >= SIDEBAR_WIDTH_MIN - 0.5
+        && reveal >= 0.99;
+    let animating = !fully_open;
+
+    let frame = egui::Frame::new()
+        .fill(tokens.bg_panel)
+        .inner_margin(egui::Margin::symmetric(SIDEBAR_PAD_X, SIDEBAR_PAD_Y));
+    let panel = egui::Panel::left("applications-sidebar")
+        .frame(frame)
+        .show_separator_line(false);
+    let panel = if animating {
+        panel
+            .resizable(false)
+            .min_size(0.0)
+            .exact_size(animated_width)
+    } else {
+        panel
+            .resizable(true)
+            .min_size(SIDEBAR_WIDTH_MIN)
+            .max_size(SIDEBAR_WIDTH_MAX)
+            .default_size(target_width)
+    };
+
+    let response = panel.show(root, |ui| {
+        let content_width = ui.available_width().max(0.0);
+        ui.set_min_width(content_width);
+        ui.set_max_width(content_width);
+        // The panel's scrollbar floats over its viewport; reserve a trailing
+        // gutter so the fixed search and scrolled rows clear it.
+        let row_width = (content_width - SIDEBAR_SCROLL_GUTTER).max(0.0);
+        let mut search_changed = false;
+        let _ = ui.scope(|ui| {
+            ui.set_width(row_width);
+            let search_response = crate::ui::toolbar::sidebar_search_field(
+                ui,
+                search_id,
+                &mut model.search,
+                "Search apps, publishers, paths…",
+                focus_search,
+            );
+            search_changed = search_response.changed();
+            if !model.search.is_empty() && ghost_button(ui, "Clear").clicked() {
+                model.search.clear();
+                search_changed = true;
+            }
+        });
+        if search_changed {
+            model.recompute();
+            output.filters_changed = true;
+        }
+        ui.add_space(6.0);
+        ScrollArea::vertical()
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                ui.set_min_width(row_width);
+                ui.set_max_width(row_width);
+
+                section_title(ui, "VISIBILITY");
+                if checkbox_row(
+                    ui,
+                    model.filters.hide_system,
+                    "Hide system",
+                    "Exclude entries flagged as system components",
+                ) {
+                    model.filters.hide_system = !model.filters.hide_system;
+                    output.filters_changed = true;
+                }
+                if checkbox_row(
+                    ui,
+                    model.filters.show_store,
+                    "Store apps",
+                    "Include Microsoft Store / AppX packages",
+                ) {
+                    model.filters.show_store = !model.filters.show_store;
+                    output.filters_changed = true;
+                }
+                if checkbox_row(
+                    ui,
+                    model.filters.show_orphaned,
+                    "Orphaned",
+                    "Include orphaned apps",
+                ) {
+                    model.filters.show_orphaned = !model.filters.show_orphaned;
+                    output.filters_changed = true;
+                }
+
+                let _ = ui.push_id("sidebar-group-by", |ui| {
+                    section_title(ui, "GROUP BY");
+                    let before = *group_by;
+                    egui::ComboBox::from_id_salt("group-by-selector")
+                        .selected_text(group_by.label())
+                        .width((row_width - 8.0).max(80.0))
+                        .show_ui(ui, |ui| {
+                            for option in GroupBy::ALL {
+                                if ui
+                                    .selectable_label(*group_by == option, option.label())
+                                    .clicked()
+                                {
+                                    *group_by = option;
+                                    ui.close();
+                                }
+                            }
+                        });
+                    if *group_by != before {
+                        output.group_by_changed = true;
+                    }
+                });
+
+                section_title(ui, "QUICK FILTERS");
+                ui.horizontal_wrapped(|ui| {
+                    if chip_toned(
+                        ui,
+                        model.filters.invalid_only,
+                        Tone::Danger,
+                        "Invalid uninstallers",
+                        "Show only apps with no usable uninstall command",
+                    )
+                    .clicked()
+                    {
+                        model.filters.invalid_only = !model.filters.invalid_only;
+                        output.filters_changed = true;
+                    }
+                    if chip_toned(
+                        ui,
+                        model.filters.unsigned_only,
+                        Tone::Warning,
+                        "Unsigned",
+                        "Show only apps whose uninstaller is unsigned",
+                    )
+                    .clicked()
+                    {
+                        model.filters.unsigned_only = !model.filters.unsigned_only;
+                        output.filters_changed = true;
+                    }
+                    if chip_toned(
+                        ui,
+                        model.filters.protected_only,
+                        Tone::Accent,
+                        "Protected",
+                        "Show only protected apps",
+                    )
+                    .clicked()
+                    {
+                        model.filters.protected_only = !model.filters.protected_only;
+                        output.filters_changed = true;
+                    }
+                });
+
+                if model.filters.active_count() > 0 {
+                    ui.add_space(4.0);
+                    if ghost_button(
+                        ui,
+                        format!("Clear filters ({})", model.filters.active_count()),
+                    )
+                    .on_hover_text("Reset visibility, quick filters, and source filters")
+                    .clicked()
+                    {
+                        model.filters = Filters::default();
+                        output.filters_changed = true;
+                    }
+                }
+
+                let _ = ui.push_id("sidebar-sources", |ui| {
+                    section_title(ui, "SOURCES");
+                    let counts = model.source_counts();
+                    for (group_label, sources) in SOURCE_GROUPS {
+                        ui.label(
+                            RichText::new(group_label)
+                                .size(10.5)
+                                .color(tokens.text_faint),
+                        );
+                        for source in sources {
+                            let Some(index) = SOURCE_FILTERS
+                                .iter()
+                                .position(|(candidate, _)| *candidate == *source)
+                            else {
+                                continue;
+                            };
+                            let label = SOURCE_FILTERS[index].1;
+                            let active = model.filters.sources.contains(source);
+                            let (toggled, only) =
+                                source_row(ui, *source, label, counts[index], active);
+                            if toggled {
+                                model.filters.toggle_source(*source);
+                                output.filters_changed = true;
+                            }
+                            if only {
+                                if model.filters.sources == vec![*source] {
+                                    model.filters.clear_sources();
+                                } else {
+                                    model.filters.sources = vec![*source];
+                                }
+                                output.filters_changed = true;
+                            }
+                        }
+                    }
+                });
+
+                let _ = ui.push_id("sidebar-legend", |ui| {
+                    section_title(ui, "COLOR LEGEND");
+                    legend_row(
+                        ui,
+                        "Signed",
+                        tokens.success,
+                        "Valid digital signature (success)",
+                    );
+                    legend_row(
+                        ui,
+                        "Unsigned",
+                        tokens.warning,
+                        "No valid signature (warning)",
+                    );
+                    legend_row(
+                        ui,
+                        "Orphaned",
+                        tokens.warning,
+                        "Installed files or registry entries without a live app (warning)",
+                    );
+                    legend_row(
+                        ui,
+                        "Invalid",
+                        tokens.danger,
+                        "Missing or unusable uninstaller (danger)",
+                    );
+                    legend_row(
+                        ui,
+                        "Protected",
+                        tokens.accent,
+                        "Protected apps are never bulk-selected or queued (accent)",
+                    );
+                });
+            });
+    });
+
+    // Opaque 1px right hairline; the panel itself paints no frame stroke.
+    let panel_rect = response.response.rect;
+    root.painter().line_segment(
+        [
+            Pos2::new(panel_rect.right() - 0.5, panel_rect.top()),
+            Pos2::new(panel_rect.right() - 0.5, panel_rect.bottom()),
+        ],
+        Stroke::new(1.0, tokens.hairline),
+    );
+
+    if fully_open && resizing {
+        let actual = panel_rect.width();
+        if actual.is_finite() && (actual - *width).abs() > 0.5 {
+            *width = actual.clamp(SIDEBAR_WIDTH_MIN, SIDEBAR_WIDTH_MAX);
+            output.layout_changed = true;
+            // Keep the animation value on the live splitter width so the
+            // release frame never springs back toward the previous frame.
+            ctx.animate_value_with_time(Id::new(SIDEBAR_ANIM_ID), *width, 0.0);
+        }
+    } else {
+        if !fully_open {
+            ctx.request_repaint();
+        }
+    }
+    if output.filters_changed {
+        model.recompute();
+    }
+    output
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::state::settings::ThemeSetting;
+    use egui::{Context, Pos2, RawInput, Rect, Vec2};
+
+    #[test]
+    fn sidebar_animation_constants_and_bounds_match_plan() {
+        assert_eq!(SIDEBAR_ANIM_ID, "rbu.sidebar.width");
+        assert_eq!(SIDEBAR_COLLAPSE_ANIM_ID, "rbu.sidebar.collapse");
+        assert_eq!(SIDEBAR_WIDTH_DEFAULT, 240.0);
+        assert_eq!(SIDEBAR_WIDTH_MIN, 200.0);
+        assert_eq!(SIDEBAR_WIDTH_MAX, 320.0);
+        assert_eq!(SIDEBAR_ANIMATION_SECONDS, 0.16);
+    }
+
+    #[test]
+    fn source_groups_cover_every_source_filter_exactly_once() {
+        let mut grouped = Vec::new();
+        for (_, sources) in SOURCE_GROUPS {
+            grouped.extend_from_slice(sources);
+        }
+        assert_eq!(grouped.len(), SOURCE_FILTERS.len());
+        for (source, _) in SOURCE_FILTERS {
+            assert_eq!(
+                grouped
+                    .iter()
+                    .filter(|candidate| **candidate == source)
+                    .count(),
+                1,
+                "source {source:?} must appear in exactly one sidebar group"
+            );
+        }
+    }
+
+    #[test]
+    fn collapsed_panel_is_omitted_and_leaves_model_untouched() {
+        let ctx = Context::default();
+        let mut model = AppListModel::default();
+        let mut width = SIDEBAR_WIDTH_DEFAULT;
+        let mut collapsed = true;
+        let mut focus = false;
+        let input = RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(960.0, 600.0))),
+            ..Default::default()
+        };
+        let mut output = SidebarOutput::default();
+        let full = ctx.run_ui(input, |ui| {
+            output = show_panel(
+                ui,
+                &mut model,
+                Id::new("sidebar-test-search"),
+                &mut focus,
+                &mut width,
+                &mut collapsed,
+                false,
+                &mut GroupBy::default(),
+            );
+        });
+        assert!(!output.filters_changed);
+        assert!(!output.layout_changed);
+        assert!(width > 0.0);
+        assert!(
+            full.shapes.is_empty()
+                || full
+                    .shapes
+                    .iter()
+                    .all(|s| s.shape.visual_bounding_rect().width() < 1.0)
+        );
+    }
+
+    #[test]
+    fn expanded_panel_renders_and_clamps_out_of_range_width() {
+        let ctx = Context::default();
+        let mut model = AppListModel::default();
+        let mut width = 9999.0;
+        let mut collapsed = false;
+        let mut focus = false;
+        let input = RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 800.0))),
+            ..Default::default()
+        };
+        let mut output = SidebarOutput::default();
+        let _ = ctx.run_ui(input, |ui| {
+            output = show_panel(
+                ui,
+                &mut model,
+                Id::new("sidebar-test-search-2"),
+                &mut focus,
+                &mut width,
+                &mut collapsed,
+                false,
+                &mut GroupBy::default(),
+            );
+        });
+        assert!(!output.filters_changed);
+        assert!(width <= SIDEBAR_WIDTH_MAX + 0.5);
+    }
+
+    fn paint_sidebar(width: f32, theme_setting: ThemeSetting) -> Vec<egui::epaint::ClippedShape> {
+        use crate::test_support::paint;
+        let mut model = AppListModel::default();
+        let mut width = width;
+        let mut collapsed = false;
+        let mut focus = false;
+        paint(1280.0, 600.0, theme_setting, |ui| {
+            let _ = show_panel(
+                ui,
+                &mut model,
+                Id::new("sidebar-paint-test"),
+                &mut focus,
+                &mut width,
+                &mut collapsed,
+                false,
+                &mut GroupBy::default(),
+            );
+        })
+    }
+
+    fn search_rect(shapes: &[egui::epaint::ClippedShape]) -> Rect {
+        shapes
+            .iter()
+            .find_map(|clipped| match &clipped.shape {
+                egui::Shape::Rect(rect)
+                    if rect.corner_radius.nw == 6
+                        && rect.rect.top() < 50.0
+                        && rect.rect.height() > 24.0
+                        && rect.rect.height() < 40.0
+                        && rect.rect.width() > 100.0 =>
+                {
+                    Some(rect.rect)
+                }
+                _ => None,
+            })
+            .expect("sidebar search field rect")
+    }
+
+    fn hint_shape<'a>(
+        shapes: &'a [egui::epaint::ClippedShape],
+        label: &str,
+    ) -> &'a egui::epaint::TextShape {
+        shapes
+            .iter()
+            .find_map(|clipped| match &clipped.shape {
+                egui::Shape::Text(text) if text.galley.text() == label => Some(text),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("missing painted text {label:?}"))
+    }
+
+    #[test]
+    fn sidebar_pads_content_keeps_search_clear_and_matches_legend_rails() {
+        use crate::test_support::{texts, THEMES};
+
+        for theme_setting in THEMES {
+            let shapes = paint_sidebar(SIDEBAR_WIDTH_DEFAULT, theme_setting);
+            let tokens = theme::tokens_for(theme_setting == ThemeSetting::Dark);
+            let texts = texts(&shapes);
+            let row_right =
+                SIDEBAR_WIDTH_DEFAULT - f32::from(SIDEBAR_PAD_X) - SIDEBAR_SCROLL_GUTTER;
+
+            for (text, rect) in &texts {
+                assert!(
+                    rect.left() >= f32::from(SIDEBAR_PAD_X) - 0.5,
+                    "{theme_setting:?}: {text:?} touches the panel edge at {:.1}",
+                    rect.left()
+                );
+            }
+            let only_rects: Vec<Rect> = texts
+                .iter()
+                .filter(|(text, _)| text == "Only")
+                .map(|(_, rect)| *rect)
+                .collect();
+            assert!(!only_rects.is_empty(), "source Only buttons were painted");
+            for rect in only_rects {
+                assert!(
+                    rect.right() <= row_right + 0.5,
+                    "{theme_setting:?}: Only button enters the scrollbar gutter: {:.1} > {row_right:.1}",
+                    rect.right()
+                );
+            }
+
+            let search = search_rect(&shapes);
+            assert!(
+                (search.left() - f32::from(SIDEBAR_PAD_X)).abs() <= 0.6,
+                "{theme_setting:?}: search field lost its left padding: {search:?}"
+            );
+            assert!(
+                (search.right() - row_right).abs() <= 0.6,
+                "{theme_setting:?}: search field does not fill the row: {search:?} vs {row_right:.1}"
+            );
+            let hint = hint_shape(&shapes, "Search apps, publishers, paths…");
+            assert!(
+                !hint.galley.elided,
+                "{theme_setting:?}: sidebar search placeholder was elided"
+            );
+            let hint_rect = Rect::from_min_size(hint.pos, hint.galley.size());
+            let icon = shapes
+                .iter()
+                .find_map(|clipped| match &clipped.shape {
+                    egui::Shape::Circle(circle)
+                        if (circle.radius - 3.4).abs() < 0.1
+                            && circle.center.x < search.left() + 20.0 =>
+                    {
+                        Some(circle)
+                    }
+                    _ => None,
+                })
+                .expect("painted magnifier glyph");
+            assert!(
+                hint_rect.left() >= icon.center.x + 10.0,
+                "{theme_setting:?}: search placeholder collides with the magnifier"
+            );
+            assert!(
+                hint_rect.right() <= search.right() - 8.0 + 0.5,
+                "{theme_setting:?}: search placeholder lacks right padding: {hint_rect:?} vs {search:?}"
+            );
+            assert!(
+                !texts.iter().any(|(text, _)| text == "Ctrl+F"),
+                "{theme_setting:?}: keycap must stay hidden at the default sidebar width"
+            );
+
+            let mut legend: Vec<egui::Color32> = shapes
+                .iter()
+                .filter_map(|clipped| match &clipped.shape {
+                    egui::Shape::Rect(rect)
+                        if (rect.rect.width() - 3.0).abs() < 0.1
+                            && (rect.rect.height() - 12.0).abs() <= 1.0
+                            && rect.corner_radius.nw == 1 =>
+                    {
+                        Some(rect.fill)
+                    }
+                    _ => None,
+                })
+                .collect();
+            legend.sort_by_key(|color| (color.r(), color.g(), color.b()));
+            let mut expected = vec![
+                tokens.success,
+                tokens.warning,
+                tokens.warning,
+                tokens.danger,
+                tokens.accent,
+            ];
+            expected.sort_by_key(|color| (color.r(), color.g(), color.b()));
+            assert_eq!(
+                legend, expected,
+                "{theme_setting:?}: color legend must match the row status rail tones"
+            );
+        }
+    }
+
+    #[test]
+    fn sidebar_search_fills_wide_panel_and_adapts_to_min_width() {
+        use crate::test_support::texts;
+
+        let wide = paint_sidebar(SIDEBAR_WIDTH_MAX, ThemeSetting::Light);
+        let wide_search = search_rect(&wide);
+        let wide_right = SIDEBAR_WIDTH_MAX - f32::from(SIDEBAR_PAD_X) - SIDEBAR_SCROLL_GUTTER;
+        assert!(
+            (wide_search.right() - wide_right).abs() <= 0.6,
+            "wide search should fill the row, not cap at 240px: {wide_search:?}"
+        );
+        assert!(wide_search.width() > 240.0);
+        let wide_texts = texts(&wide);
+        let wide_hint = hint_shape(&wide, "Search apps, publishers, paths…");
+        assert!(!wide_hint.galley.elided);
+        let wide_hint_right = wide_hint.pos.x + wide_hint.galley.size().x;
+        let keycap = wide_texts
+            .iter()
+            .find_map(|(text, rect)| (text == "Ctrl+F").then_some(*rect))
+            .expect("wide sidebar has room for the Ctrl+F keycap");
+        assert!(
+            keycap.left() >= wide_hint_right + 8.0,
+            "Ctrl+F keycap overlaps the placeholder: {keycap:?} vs {wide_hint_right:.1}"
+        );
+
+        let narrow = paint_sidebar(SIDEBAR_WIDTH_MIN, ThemeSetting::Light);
+        let narrow_search = search_rect(&narrow);
+        let narrow_right = SIDEBAR_WIDTH_MIN - f32::from(SIDEBAR_PAD_X) - SIDEBAR_SCROLL_GUTTER;
+        assert!(
+            (narrow_search.right() - narrow_right).abs() <= 0.6,
+            "narrow search should stay inside the padded row: {narrow_search:?}"
+        );
+        let narrow_hint = hint_shape(&narrow, "Search apps…");
+        assert!(
+            !narrow_hint.galley.elided,
+            "minimum-width placeholder was elided"
+        );
+        assert!(!texts(&narrow).iter().any(|(text, _)| text == "Ctrl+F"));
+    }
+
+    #[test]
+    fn sidebar_search_stays_pinned_while_scroll_content_moves() {
+        let ctx = Context::default();
+        crate::theme::install_fonts(&ctx);
+        let mut applied_theme = None;
+        let mut applied_dark = None;
+        crate::theme::apply(
+            &ctx,
+            ThemeSetting::Light,
+            &mut applied_theme,
+            &mut applied_dark,
+        );
+        let active = ctx.theme();
+        let mut style = (*ctx.style_of(active)).clone();
+        style.animation_time = 0.0;
+        ctx.set_style_of(active, style);
+
+        let mut model = AppListModel::default();
+        let mut width = SIDEBAR_WIDTH_DEFAULT;
+        let mut collapsed = false;
+        let mut focus = false;
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 600.0));
+        let mut run = |events: Vec<egui::Event>| {
+            let input = RawInput {
+                screen_rect: Some(screen),
+                events,
+                ..Default::default()
+            };
+            ctx.run_ui(input, |ui| {
+                let _ = show_panel(
+                    ui,
+                    &mut model,
+                    Id::new("sidebar-scroll-test"),
+                    &mut focus,
+                    &mut width,
+                    &mut collapsed,
+                    false,
+                    &mut GroupBy::default(),
+                );
+            })
+            .shapes
+        };
+        let text_top = |shapes: &[egui::epaint::ClippedShape], label: &str| {
+            shapes
+                .iter()
+                .find_map(|clipped| match &clipped.shape {
+                    egui::Shape::Text(text) if text.galley.text() == label => Some(text.pos.y),
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("missing painted text {label:?}"))
+        };
+
+        let pointer = Pos2::new(100.0, 400.0);
+        let _ = run(vec![egui::Event::PointerMoved(pointer)]);
+        let before = run(vec![egui::Event::PointerMoved(pointer)]);
+        let scroll = egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta: egui::vec2(0.0, -120.0),
+            phase: egui::TouchPhase::Move,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let _ = run(vec![egui::Event::PointerMoved(pointer), scroll.clone()]);
+        let after = run(vec![egui::Event::PointerMoved(pointer), scroll]);
+        let search_before = text_top(&before, "Search apps, publishers, paths…");
+        let search_after = text_top(&after, "Search apps, publishers, paths…");
+        let content_before = text_top(&before, "Registry");
+        let content_after = text_top(&after, "Registry");
+        assert!(
+            (search_after - search_before).abs() <= 0.5,
+            "search moved while scrolling: {search_before} -> {search_after}"
+        );
+        assert!(
+            content_after < content_before - 20.0,
+            "sidebar content did not scroll: {content_before} -> {content_after}"
+        );
+    }
+
+    #[test]
+    fn forced_collapse_does_not_overwrite_the_persisted_preference() {
+        let ctx = Context::default();
+        let mut model = AppListModel::default();
+        let mut width = 288.0;
+        let mut collapsed = false;
+        let mut focus = false;
+        let input = RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(960.0, 600.0))),
+            ..Default::default()
+        };
+        let mut output = SidebarOutput::default();
+        let _ = ctx.run_ui(input, |ui| {
+            output = show_panel(
+                ui,
+                &mut model,
+                Id::new("sidebar-force-collapse-test"),
+                &mut focus,
+                &mut width,
+                &mut collapsed,
+                true,
+                &mut GroupBy::default(),
+            );
+        });
+        assert!(
+            !collapsed,
+            "auto-collapse must not flip the persisted toggle"
+        );
+        assert!((width - 288.0).abs() < 0.5, "auto-collapse must keep width");
+        assert!(!output.layout_changed);
+    }
+
+    fn run_drag_frame(
+        ctx: &Context,
+        model: &mut AppListModel,
+        width: &mut f32,
+        collapsed: &mut bool,
+        focus: &mut bool,
+        events: Vec<egui::Event>,
+    ) -> (SidebarOutput, Vec<egui::epaint::ClippedShape>) {
+        let input = RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 800.0))),
+            events,
+            ..Default::default()
+        };
+        let mut output = SidebarOutput::default();
+        let full = ctx.run_ui(input, |ui| {
+            output = show_panel(
+                ui,
+                model,
+                Id::new("sidebar-drag-test"),
+                focus,
+                width,
+                collapsed,
+                false,
+                &mut GroupBy::default(),
+            );
+        });
+        (output, full.shapes)
+    }
+
+    #[test]
+    fn sidebar_splitter_drag_keeps_its_width_on_the_release_frame() {
+        let ctx = Context::default();
+        let mut model = AppListModel::default();
+        let mut width = SIDEBAR_WIDTH_DEFAULT;
+        let mut collapsed = false;
+        let mut focus = false;
+        let pos = |x: f32| Pos2::new(x, 300.0);
+        let _ = run_drag_frame(
+            &ctx,
+            &mut model,
+            &mut width,
+            &mut collapsed,
+            &mut focus,
+            Vec::new(),
+        );
+        let press = egui::Event::PointerButton {
+            pos: pos(SIDEBAR_WIDTH_DEFAULT),
+            button: egui::PointerButton::Primary,
+            pressed: true,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let _ = run_drag_frame(
+            &ctx,
+            &mut model,
+            &mut width,
+            &mut collapsed,
+            &mut focus,
+            vec![press],
+        );
+        let _ = run_drag_frame(
+            &ctx,
+            &mut model,
+            &mut width,
+            &mut collapsed,
+            &mut focus,
+            vec![egui::Event::PointerMoved(pos(262.0))],
+        );
+        let (_, released_shapes) = run_drag_frame(
+            &ctx,
+            &mut model,
+            &mut width,
+            &mut collapsed,
+            &mut focus,
+            vec![egui::Event::PointerButton {
+                pos: pos(262.0),
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+        let (_, settled_shapes) = run_drag_frame(
+            &ctx,
+            &mut model,
+            &mut width,
+            &mut collapsed,
+            &mut focus,
+            Vec::new(),
+        );
+        assert!(
+            (width - 262.0).abs() < 2.5,
+            "drag should persist the live splitter width, got {width}"
+        );
+        let dark = ctx.style_of(ctx.theme()).visuals.dark_mode;
+        let tokens = theme::tokens_for(dark);
+        for (frame, shapes) in [("release", &released_shapes), ("settled", &settled_shapes)] {
+            let panel = shapes
+                .iter()
+                .find_map(|clipped| match &clipped.shape {
+                    egui::Shape::Rect(rect)
+                        if rect.fill == tokens.bg_panel
+                            && rect.rect.height() > 400.0
+                            && rect.rect.width() > 150.0 =>
+                    {
+                        Some(rect.rect)
+                    }
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("sidebar background missing on {frame} frame"));
+            assert!(
+                (panel.width() - width).abs() < 1.0,
+                "{frame} frame sprang back to {:.1} instead of {width:.1}",
+                panel.width()
+            );
+        }
+    }
+
+    #[test]
+    fn group_by_selector_changes_mode_and_marks_output() {
+        use crate::test_support::texts;
+        use egui::{Event, PointerButton};
+
+        let ctx = Context::default();
+        theme::install_fonts(&ctx);
+        let mut applied_theme = None;
+        let mut applied_dark = None;
+        theme::apply(
+            &ctx,
+            ThemeSetting::Light,
+            &mut applied_theme,
+            &mut applied_dark,
+        );
+        let mut model = AppListModel::default();
+        let mut width = SIDEBAR_WIDTH_DEFAULT;
+        let mut collapsed = false;
+        let mut focus = false;
+        let mut group_by = GroupBy::None;
+        type SidebarFrame = (SidebarOutput, Vec<egui::epaint::ClippedShape>);
+        let mut run = |events: Vec<Event>, group_by: &mut GroupBy| -> SidebarFrame {
+            let input = RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 800.0))),
+                events,
+                ..Default::default()
+            };
+            let mut output = SidebarOutput::default();
+            let full = ctx.run_ui(input, |ui| {
+                output = show_panel(
+                    ui,
+                    &mut model,
+                    Id::new("sidebar-group-by-test"),
+                    &mut focus,
+                    &mut width,
+                    &mut collapsed,
+                    false,
+                    group_by,
+                );
+            });
+            (output, full.shapes)
+        };
+        let click = |run: &mut dyn FnMut(Vec<Event>, &mut GroupBy) -> SidebarFrame,
+                     position: Pos2,
+                     group_by: &mut GroupBy|
+         -> SidebarOutput {
+            let _ = run(vec![Event::PointerMoved(position)], group_by);
+            let mut output = SidebarOutput::default();
+            for pressed in [true, false] {
+                output = run(
+                    vec![Event::PointerButton {
+                        pos: position,
+                        button: PointerButton::Primary,
+                        pressed,
+                        modifiers: egui::Modifiers::NONE,
+                    }],
+                    group_by,
+                )
+                .0;
+            }
+            output
+        };
+
+        let (first_output, first) = run(Vec::new(), &mut group_by);
+        assert!(!first_output.group_by_changed);
+        let painted = texts(&first);
+        assert!(painted.iter().any(|(text, _)| text == "GROUP BY"));
+        let combo_center = painted
+            .iter()
+            .find(|(text, _)| text == "None")
+            .map(|(_, rect)| rect.center())
+            .expect("the group-by combo paints its current mode");
+
+        // Opening the combo shows every grouping mode.
+        let _ = click(&mut run, combo_center, &mut group_by);
+        let (_, opened) = run(Vec::new(), &mut group_by);
+        let opened_texts = texts(&opened);
+        for label in [
+            "None",
+            "Source",
+            "Publisher",
+            "Certificate",
+            "Install date",
+            "Size",
+        ] {
+            assert!(
+                opened_texts.iter().any(|(text, _)| text == label),
+                "combo options missing {label:?}"
+            );
+        }
+        let publisher_center = opened_texts
+            .iter()
+            .filter(|(text, _)| text == "Publisher")
+            .map(|(_, rect)| rect.center())
+            .next()
+            .expect("Publisher option painted");
+
+        let picked = click(&mut run, publisher_center, &mut group_by);
+        assert_eq!(group_by, GroupBy::Publisher);
+        assert!(
+            picked.group_by_changed,
+            "selecting a new mode marks the sidebar output dirty"
+        );
+        let (settled, _) = run(Vec::new(), &mut group_by);
+        assert!(!settled.group_by_changed);
+        assert!(!settled.filters_changed);
+    }
+}

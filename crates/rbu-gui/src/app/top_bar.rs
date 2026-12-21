@@ -123,20 +123,12 @@ impl RbuApp {
                             &mut self.history_ui,
                             ui::tools::MenuContext {
                                 commands: &self.command_tx,
-                                preferences: self.wizard_prefs,
                                 wizard_open: self.wizard.open,
                                 can_scan: self.apps_loaded && !self.scanning,
                                 history_ready: self.history.is_some(),
                                 selected: self.model.selected_count(),
                             },
                         );
-                        if let Some(preferences) = menu.preferences {
-                            // Keep an open wizard's cards on the same values, then
-                            // persist the new defaults for future runs.
-                            self.wizard_prefs = preferences;
-                            preferences.apply_to(&mut self.wizard.options);
-                            self.settings_dirty = true;
-                        }
                         if menu.export {
                             self.open_export();
                         }
@@ -210,6 +202,8 @@ impl RbuApp {
                             }
 
                             ui.add_space(if compact { 6.0 } else { 8.0 });
+                            self.settings_button(ui);
+                            ui.add_space(if compact { 6.0 } else { 8.0 });
                             self.theme_menu(ui);
                             ui.add_space(if compact { 6.0 } else { 8.0 });
                             if self.elevated {
@@ -247,6 +241,61 @@ impl RbuApp {
     }
 
     /// Compact ghost theme trigger: painted glyph + name + chevron, no combo box.
+    /// 28×28 ghost gear that opens the dedicated Settings modal.
+    pub(super) fn settings_button(&mut self, ui: &mut egui::Ui) {
+        let tokens = *theme::tokens(ui);
+        let enabled = !self.wizard.open;
+        let (rect, response) =
+            ui.allocate_exact_size(egui::Vec2::splat(28.0), egui::Sense::click());
+        let hovered = enabled && response.hovered();
+        let pressed = enabled && response.is_pointer_button_down_on();
+        let (fill, stroke) = if !enabled {
+            (egui::Color32::TRANSPARENT, egui::Stroke::NONE)
+        } else if pressed {
+            (tokens.pressed, egui::Stroke::new(1.0, tokens.border_strong))
+        } else if hovered {
+            (tokens.hover, egui::Stroke::new(1.0, tokens.border_strong))
+        } else {
+            (egui::Color32::TRANSPARENT, egui::Stroke::NONE)
+        };
+        ui.painter().rect(
+            rect,
+            egui::CornerRadius::same(6),
+            fill,
+            stroke,
+            egui::StrokeKind::Inside,
+        );
+        let color = if enabled {
+            tokens.text_muted
+        } else {
+            tokens.text_faint
+        };
+        let center = rect.center();
+        let gear_stroke = egui::Stroke::new(1.3, color);
+        ui.painter().circle_stroke(center, 5.2, gear_stroke);
+        ui.painter().circle_stroke(center, 2.0, gear_stroke);
+        for step in 0..8 {
+            let angle = std::f32::consts::TAU * step as f32 / 8.0;
+            let direction = egui::vec2(angle.cos(), angle.sin());
+            ui.painter().line_segment(
+                [center + direction * 5.0, center + direction * 6.8],
+                gear_stroke,
+            );
+        }
+        ui::focus_ring(ui, &response, 6);
+        response.widget_info(|| {
+            egui::WidgetInfo::labeled(egui::WidgetType::Button, enabled, "Settings")
+        });
+        let response = if enabled {
+            response.on_hover_text("Settings")
+        } else {
+            response.on_disabled_hover_text("Finish the current uninstall first")
+        };
+        if enabled && response.clicked() {
+            self.settings_modal_open = true;
+        }
+    }
+
     pub(super) fn theme_menu(&mut self, ui: &mut egui::Ui) {
         let tokens = *theme::tokens(ui);
         let name = match self.theme {
@@ -514,7 +563,7 @@ pub(super) fn top_bar_budget(density: TopBarDensity) -> f32 {
     let chrome = 10.0 + 1.0 + 10.0;
     let tabs = 74.0 + 56.0 + 74.0;
     let tools = 58.0;
-    // Window controls, theme trigger, admin control, plus their gaps.
-    let right_group = 138.0 + 8.0 + 100.0 + 8.0 + 140.0 + 8.0;
+    // Window controls, update/theme/settings triggers, admin control, plus gaps.
+    let right_group = 138.0 + 8.0 + 100.0 + 8.0 + 28.0 + 8.0 + 140.0 + 8.0;
     brand + version + chrome + tabs + tools + right_group + update_pill
 }

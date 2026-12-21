@@ -109,34 +109,40 @@ impl RbuApp {
     pub(super) fn app_table(&mut self, ui: &mut egui::Ui) {
         let tokens = *theme::tokens(ui);
         let selected = self.model.selected_count();
-        // Own id scope: the toolbar keeps the same widget ids whatever the footprint
-        // panel above it is doing (its visibility depends on the filters).
-        let toolbar = ui
-            .push_id("applications-toolbar", |ui| {
-                ui::toolbar::show(
-                    ui,
-                    &mut self.model,
-                    self.search_id,
-                    &mut self.focus_search,
-                    ui::toolbar::CommandBar {
-                        scanning: self.scanning,
-                        selected,
-                        actions: self.tab == Tab::Applications,
-                    },
-                )
-            })
-            .inner;
-        if toolbar.filters_changed {
-            self.settings_dirty = true;
-        }
-        if toolbar.rescan {
-            self.request_rescan();
-        }
-        if toolbar.uninstall {
-            self.open_uninstall(None);
-        }
-        if toolbar.export {
-            self.open_export();
+        let hidden_empty = self.tab == Tab::Hidden && self.model.hidden_count() == 0;
+        if !hidden_empty {
+            // Own id scope: the action bar keeps the same widget ids whatever
+            // the footprint panel above it is doing (its visibility depends on
+            // the filters).
+            let toolbar = ui
+                .push_id("applications-toolbar", |ui| {
+                    ui::toolbar::show(
+                        ui,
+                        ui::toolbar::CommandBar {
+                            scanning: self.scanning,
+                            selected,
+                            actions: self.tab == Tab::Applications,
+                            sidebar_collapsed: self.sidebar_collapsed,
+                        },
+                    )
+                })
+                .inner;
+            if toolbar.toggle_sidebar {
+                self.sidebar_collapsed = !self.sidebar_collapsed;
+                self.settings_dirty = true;
+            }
+            if toolbar.rescan {
+                self.request_rescan();
+            }
+            if toolbar.uninstall {
+                self.open_uninstall(None);
+            }
+            if toolbar.uninstall_quietly {
+                self.open_uninstall_quietly(None);
+            }
+            if toolbar.export {
+                self.open_export();
+            }
         }
         ui.add_space(6.0);
         if self.tab == Tab::Applications {
@@ -206,6 +212,29 @@ impl RbuApp {
         }
 
         let mut actions = Vec::new();
+        // Thin enrichment indicator: reserves a 2px slot so the table below does
+        // not shift when background signature/size results start or finish.
+        let (bar_rect, bar_response) =
+            ui.allocate_exact_size(egui::vec2(ui.available_width(), 2.0), egui::Sense::hover());
+        ui.painter()
+            .rect_filled(bar_rect, 1.0, tokens.surface_subtle);
+        if self.enrichment_active && !self.scanning && bar_rect.width() > 1.0 {
+            let phase = (ui.input(|input| input.time) * 0.9).fract() as f32;
+            let width = (bar_rect.width() * 0.22).clamp(48.0, bar_rect.width());
+            let x = bar_rect.left() - width + (bar_rect.width() + width) * phase;
+            let segment = egui::Rect::from_min_max(
+                egui::pos2(x.max(bar_rect.left()), bar_rect.top()),
+                egui::pos2((x + width).min(bar_rect.right()), bar_rect.bottom()),
+            );
+            if segment.is_positive() {
+                ui.painter().rect_filled(segment, 1.0, tokens.accent);
+            }
+        }
+        let _ =
+            bar_response.on_hover_text("Checking signatures and folder sizes in the background");
+        ui.add_space(4.0);
+        let inspector_open = self.tab != Tab::Startup
+            && (self.model.focused_app().is_some() || self.inspector_last_app.is_some());
         ui::table::show(
             ui,
             &self.model,
@@ -213,6 +242,14 @@ impl RbuApp {
             &self.icon_service.requests,
             self.scroll_to_focused.as_ref(),
             self.apps_loaded && !self.scanning,
+            ui::table::TableOptions {
+                group_by: self.group_by,
+                collapsed_groups: &self.collapsed_groups,
+                column_visibility: self.column_visibility,
+                inspector_open,
+                hover_sync: &mut self.hover_sync,
+                classic_row_tint: self.classic_bcu_row_tint,
+            },
             &mut actions,
         );
         let ctx = ui.ctx().clone();
@@ -309,34 +346,143 @@ impl RbuApp {
         ui.add_space(8.0);
     }
 
+    /// Collapsible left sidebar for the Applications and non-empty Hidden views.
+    /// At narrow widths the Inspector keeps the table floor by forcing the
+    /// sidebar closed for layout only; the persisted collapse preference is not
+    /// overwritten by that automatic collapse.
+    pub(super) fn sidebar(&mut self, root: &mut egui::Ui) {
+        const TABLE_FLOOR_AND_GUTTERS: f32 = 480.0 + 24.0 + 24.0;
+        let inspector_active = matches!(self.tab, Tab::Applications | Tab::Hidden)
+            && (self.model.focused_app().is_some() || self.inspector_last_app.is_some());
+        let viewport_width = root.ctx().content_rect().width();
+        let force_collapsed = inspector_active
+            && viewport_width
+                < crate::state::settings::SIDEBAR_WIDTH_DEFAULT
+                    + crate::state::settings::INSPECTOR_WIDTH_MIN
+                    + TABLE_FLOOR_AND_GUTTERS;
+        let output = ui::sidebar::show_panel(
+            root,
+            &mut self.model,
+            self.search_id,
+            &mut self.focus_search,
+            &mut self.sidebar_width,
+            &mut self.sidebar_collapsed,
+            force_collapsed,
+            &mut self.group_by,
+        );
+        if output.filters_changed || output.layout_changed || output.group_by_changed {
+            self.settings_dirty = true;
+        }
+    }
+
     pub(super) fn footprint(&mut self, root: &mut egui::Ui) {
         let tokens = *theme::tokens(root);
+        let ctx = root.ctx().clone();
         let frame = egui::Frame::new()
             .fill(tokens.canvas)
             .inner_margin(egui::Margin {
                 left: 12,
                 right: 12,
                 top: 0,
-                bottom: 8,
+                bottom: 4,
             });
-        let mut output = ui::treemap::TreemapOutput::default();
-        egui::Panel::bottom("disk-footprint")
+        let expanded = self.show_treemap;
+        let min_height = ui::treemap::TREEMAP_MIN_HEIGHT;
+        let max_height = ui::treemap::TREEMAP_MAX_HEIGHT;
+        let header_height = ui::treemap::TREEMAP_HEADER_HEIGHT;
+        let target_height = if expanded {
+            self.treemap_height.clamp(min_height, max_height)
+        } else {
+            header_height
+        };
+        let animation_id = egui::Id::new(ui::treemap::HEIGHT_ANIM_ID);
+        let resize_id = egui::Id::new("disk-footprint").with("__resize");
+        let resizing = ctx
+            .read_response(resize_id)
+            .is_some_and(|response| response.dragged() || response.drag_stopped());
+        let animation_time = ctx.global_style().animation_time;
+        // Mirror the sidebar/inspector splitter guardrail: a live drag bypasses
+        // the height animation so the release frame never springs back.
+        let animated_height = if resizing {
+            ctx.animate_value_with_time(animation_id, target_height, 0.0)
+        } else if animation_time <= 0.0 {
+            // egui returns the pre-toggle value on the frame a zero-duration
+            // animation is toggled; a second same-frame call snaps it now so
+            // reduced-motion preferences never wait an extra frame.
+            let _ = ctx.animate_value_with_time(animation_id, target_height, 0.0);
+            ctx.animate_value_with_time(animation_id, target_height, 0.0)
+        } else {
+            ctx.animate_value_with_time(animation_id, target_height, 0.16)
+        };
+        let settled = (animated_height - target_height).abs() <= 0.5;
+        let animating = !settled;
+        // A resizable egui Panel restores its size from PanelState rather than
+        // `default_size`. After a collapsed->expanded snap (or first launch)
+        // that stored state can still be the header/zero height, which would
+        // clamp the restored Treemap to its 96px minimum. Render one exact
+        // layout frame to refresh PanelState before re-enabling the handle.
+        let syncing_panel_state = expanded
+            && !animating
+            && !resizing
+            && (self.treemap_panel_height - target_height).abs() > 0.5;
+        let panel = egui::Panel::bottom("disk-footprint")
             .frame(frame)
-            .show_separator_line(false)
-            .resizable(false)
-            .show(root, |ui| {
-                // Own id scope so the panel content never shares ids with the toolbar.
-                ui.push_id("disk-footprint-content", |ui| {
-                    output = ui::treemap::show(
-                        ui,
-                        &self.model,
-                        &mut self.treemap,
-                        self.show_treemap,
-                        self.treemap_scale,
-                        self.treemap_hide_games,
-                    );
-                });
+            .show_separator_line(false);
+        let panel = if animating || syncing_panel_state {
+            panel
+                .resizable(false)
+                .min_size(0.0)
+                .exact_size(animated_height.max(0.0))
+        } else if expanded {
+            panel
+                .resizable(true)
+                .min_size(min_height)
+                .max_size(max_height)
+                .default_size(target_height)
+        } else {
+            panel
+                .resizable(false)
+                .min_size(header_height)
+                .max_size(header_height)
+                .default_size(header_height)
+        };
+        let mut output = ui::treemap::TreemapOutput::default();
+        let response = panel.show(root, |ui| {
+            // egui's resizable panels size to their content: fill the available
+            // height so the panel honours the exact height persisted/dragged
+            // instead of shrinking to the Treemap card's natural height.
+            ui.set_min_height(ui.available_height());
+            // Own id scope so the panel content never shares ids with the toolbar.
+            ui.push_id("disk-footprint-content", |ui| {
+                output = ui::treemap::show(
+                    ui,
+                    &self.model,
+                    &mut self.treemap,
+                    self.show_treemap,
+                    self.treemap_scale,
+                    self.treemap_hide_games,
+                    animated_height,
+                    &mut self.hover_sync,
+                );
             });
+        });
+        let panel_height = response.response.rect.height();
+        if panel_height.is_finite() && panel_height > 0.0 {
+            self.treemap_panel_height = panel_height;
+        }
+        if expanded && settled && resizing && panel_height.is_finite() && panel_height > 0.0 {
+            let next = panel_height.clamp(min_height, max_height);
+            if (next - self.treemap_height).abs() > 0.5 {
+                self.treemap_height = next;
+                self.settings_dirty = true;
+            }
+            // Keep the animation value on the live splitter height so the
+            // release frame starts from where the drag actually ended.
+            ctx.animate_value_with_time(animation_id, next, 0.0);
+        }
+        if animating || syncing_panel_state {
+            ctx.request_repaint();
+        }
         if output.toggled {
             self.show_treemap = !self.show_treemap;
             self.settings_dirty = true;
@@ -362,16 +508,41 @@ impl RbuApp {
     }
     pub(super) fn inspector_panel(&mut self, root: &mut egui::Ui) {
         let ctx = root.ctx().clone();
-        let Some(app) = self.model.focused_app() else {
+        if let Some(app) = self.model.focused_app() {
+            if self.inspector_last_app.as_deref() != Some(app.id.as_str()) {
+                self.inspector_last_app = Some(app.id.clone());
+            }
+        }
+        let open = self.model.focused_app().is_some();
+        let reveal = ui::inspector::reveal_progress(&ctx, open).clamp(0.0, 1.0);
+        if !open && reveal <= 0.001 {
+            self.inspector_last_app = None;
+            return;
+        }
+        let Some(app_id) = self.inspector_last_app.as_deref() else {
+            return;
+        };
+        let Some(app) = self.model.app(app_id) else {
+            self.inspector_last_app = None;
             return;
         };
         // Re-seed the flags editor whenever focus moves; a stale draft must not
         // follow the selection into another app.
         self.quiet_edit.seed(app, &self.model);
+        // Use the viewport, not the width left over after the sidebar: the
+        // sidebar force-collapses during this same transition on narrow
+        // windows, and a moving range would retarget the reveal mid-animation.
         let range = ui::inspector::width_range(ctx.content_rect().width());
         let min = *range.start();
         let max = *range.end();
-        let default = ui::inspector::DEFAULT_WIDTH.clamp(min, max);
+        let target = self.inspector_width.clamp(min, max);
+        let eased = 1.0 - (1.0 - reveal).powi(3);
+        let animated_width = target * eased;
+        let animating = reveal < 0.99;
+        if animated_width <= 0.5 {
+            ctx.request_repaint();
+            return;
+        }
         let dark = ctx.style_of(ctx.theme()).visuals.dark_mode;
         let tokens = theme::tokens_for(dark);
         let frame = egui::Frame::new()
@@ -383,11 +554,27 @@ impl RbuApp {
                 bottom: 8,
             });
         let mut actions = Vec::new();
-        egui::Panel::right("inspector-panel")
-            .resizable(true)
-            .min_size(min)
-            .max_size(max)
-            .default_size(default)
+        let panel = egui::Panel::right("inspector-panel");
+        // egui 0.35 Panel clamps to min_size even when not resizable: during the
+        // reveal/slide we must keep min_size at 0 and pin exact_size, then
+        // restore the normal resizable bounds once the animation settles.
+        let panel = if animating {
+            panel
+                .resizable(false)
+                .min_size(0.0)
+                .exact_size(animated_width)
+        } else {
+            panel
+                .resizable(true)
+                .min_size(min)
+                .max_size(max)
+                .default_size(target)
+        };
+        let resize_id = egui::Id::new("inspector-panel").with("__resize");
+        let resizing = ctx
+            .read_response(resize_id)
+            .is_some_and(|response| response.dragged() || response.drag_stopped());
+        let response = panel
             .frame(frame)
             .show_separator_line(false)
             .show(root, |ui| {
@@ -399,6 +586,22 @@ impl RbuApp {
                 };
                 ui::inspector::show(ui, app, &self.model, &mut context, &mut actions);
             });
+        if !animating && open && resizing {
+            let actual = response.response.rect.width();
+            if actual.is_finite() {
+                let next = actual.clamp(min, max);
+                if (next - self.inspector_width).abs() > 0.5 {
+                    self.inspector_width = next;
+                    self.settings_dirty = true;
+                }
+            }
+        }
+        if animating {
+            ctx.request_repaint();
+        }
+        if !open && reveal <= 0.001 {
+            self.inspector_last_app = None;
+        }
         self.apply_actions(&ctx, actions);
     }
 
@@ -420,7 +623,7 @@ impl RbuApp {
         let range = ui::inspector::width_range(ctx.content_rect().width());
         let min = *range.start();
         let max = *range.end();
-        let default = ui::inspector::DEFAULT_WIDTH.clamp(min, max);
+        let target = self.inspector_width.clamp(min, max);
         let dark = ctx.style_of(ctx.theme()).visuals.dark_mode;
         let tokens = theme::tokens_for(dark);
         let frame = egui::Frame::new()
@@ -432,11 +635,15 @@ impl RbuApp {
                 bottom: 8,
             });
         let mut actions = Vec::new();
-        egui::Panel::right("startup-inspector-panel")
+        let resize_id = egui::Id::new("startup-inspector-panel").with("__resize");
+        let resizing = ctx
+            .read_response(resize_id)
+            .is_some_and(|response| response.dragged() || response.drag_stopped());
+        let response = egui::Panel::right("startup-inspector-panel")
             .resizable(true)
             .min_size(min)
             .max_size(max)
-            .default_size(default)
+            .default_size(target)
             .frame(frame)
             .show_separator_line(false)
             .show(root, |ui| {
@@ -458,6 +665,14 @@ impl RbuApp {
                     &mut actions,
                 );
             });
+        let actual = response.response.rect.width();
+        if resizing && actual.is_finite() {
+            let next = actual.clamp(min, max);
+            if (next - self.inspector_width).abs() > 0.5 {
+                self.inspector_width = next;
+                self.settings_dirty = true;
+            }
+        }
         self.apply_startup_actions(&ctx, actions);
     }
 }

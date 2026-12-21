@@ -299,6 +299,66 @@ fn copy_summary(app: &AppEntry, location: Option<&str>) -> String {
     )
 }
 
+fn column_toggle(ui: &mut Ui, label: &str, value: &mut bool, changed: &mut bool) {
+    let tokens = *theme::tokens(ui);
+    ui.horizontal(|ui| {
+        let mut clicked = crate::ui::fluent_checkbox(ui, *value, false, label).clicked();
+        let response = ui.add(
+            egui::Button::new(RichText::new(label).size(12.0).color(tokens.text)).frame(false),
+        );
+        if response.clicked() {
+            clicked = true;
+        }
+        if clicked {
+            *value = !*value;
+            *changed = true;
+        }
+    });
+}
+
+/// Header right-click popover: per-column visibility checkboxes plus a reset.
+/// The popup stays open across toggles so several columns can be flipped in one
+/// visit; clicks outside or Escape dismiss it. The caller has already opened
+/// the popup id when the secondary click landed anywhere on the header band.
+pub(super) fn column_chooser(
+    _ui: &mut Ui,
+    header: &egui::Response,
+    current: ColumnVisibility,
+    actions: &mut Vec<RowAction>,
+) {
+    let popup_id = egui::Id::new("apps-column-chooser");
+    egui::Popup::from_response(header)
+        .id(popup_id)
+        .open_memory(None)
+        .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+        .gap(4.0)
+        .show(|ui| {
+            ui.set_min_width(190.0);
+            let tokens = *theme::tokens(ui);
+            ui.label(theme::semibold("Columns", 12.0).color(tokens.text));
+            ui.add_space(4.0);
+            let mut next = current;
+            let mut changed = false;
+            column_toggle(ui, "Publisher", &mut next.publisher, &mut changed);
+            column_toggle(ui, "Version", &mut next.version, &mut changed);
+            column_toggle(ui, "Install date", &mut next.install_date, &mut changed);
+            column_toggle(ui, "Source", &mut next.source, &mut changed);
+            column_toggle(ui, "Certificate", &mut next.certificate, &mut changed);
+            column_toggle(ui, "Quiet", &mut next.quiet, &mut changed);
+            column_toggle(ui, "Boot", &mut next.boot, &mut changed);
+            if changed {
+                actions.push(RowAction::SetColumnVisibility(next));
+            }
+            ui.add_space(4.0);
+            ui.separator();
+            if crate::ui::ghost_button(ui, "Reset columns").clicked()
+                && next != ColumnVisibility::default()
+            {
+                actions.push(RowAction::SetColumnVisibility(ColumnVisibility::default()));
+            }
+        });
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

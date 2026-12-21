@@ -52,6 +52,26 @@ pub struct Tokens {
     pub overlay_hover: Color32,
     pub overlay_pressed: Color32,
     pub accent_tint: Color32,
+    // Phase 1 additive semantic tokens (4-zone shell / status badges).
+    pub bg_canvas: Color32,
+    pub bg_panel: Color32,
+    pub bg_elevated: Color32,
+    pub hairline: Color32,
+    pub badge_signed_fg: Color32,
+    pub badge_signed_bg: Color32,
+    pub badge_signed_border: Color32,
+    pub badge_unsigned_fg: Color32,
+    pub badge_unsigned_bg: Color32,
+    pub badge_unsigned_border: Color32,
+    pub badge_orphan_fg: Color32,
+    pub badge_orphan_bg: Color32,
+    pub badge_orphan_border: Color32,
+    pub badge_invalid_fg: Color32,
+    pub badge_invalid_bg: Color32,
+    pub badge_invalid_border: Color32,
+    pub badge_protected_fg: Color32,
+    pub badge_protected_bg: Color32,
+    pub badge_protected_border: Color32,
 }
 
 pub const LIGHT: Tokens = Tokens {
@@ -95,6 +115,25 @@ pub const LIGHT: Tokens = Tokens {
     overlay_hover: Color32::from_rgba_unmultiplied_const(24, 33, 45, 14),
     overlay_pressed: Color32::from_rgba_unmultiplied_const(24, 33, 45, 26),
     accent_tint: Color32::from_rgba_unmultiplied_const(15, 108, 189, 28),
+    bg_canvas: Color32::from_rgb(243, 245, 248),
+    bg_panel: Color32::from_rgb(248, 250, 252),
+    bg_elevated: Color32::from_rgb(255, 255, 255),
+    hairline: Color32::from_rgb(221, 227, 236),
+    badge_signed_fg: Color32::from_rgb(26, 118, 58),
+    badge_signed_bg: Color32::from_rgb(232, 245, 236),
+    badge_signed_border: Color32::from_rgb(175, 220, 190),
+    badge_unsigned_fg: Color32::from_rgb(138, 86, 0),
+    badge_unsigned_bg: Color32::from_rgb(254, 243, 218),
+    badge_unsigned_border: Color32::from_rgb(237, 203, 134),
+    badge_orphan_fg: Color32::from_rgb(138, 86, 0),
+    badge_orphan_bg: Color32::from_rgb(254, 243, 218),
+    badge_orphan_border: Color32::from_rgb(237, 203, 134),
+    badge_invalid_fg: Color32::from_rgb(180, 35, 24),
+    badge_invalid_bg: Color32::from_rgb(253, 233, 231),
+    badge_invalid_border: Color32::from_rgb(242, 184, 179),
+    badge_protected_fg: Color32::from_rgb(11, 92, 171),
+    badge_protected_bg: Color32::from_rgb(232, 242, 252),
+    badge_protected_border: Color32::from_rgb(173, 207, 240),
 };
 
 pub const DARK: Tokens = Tokens {
@@ -138,6 +177,25 @@ pub const DARK: Tokens = Tokens {
     overlay_hover: Color32::from_rgba_unmultiplied_const(255, 255, 255, 16),
     overlay_pressed: Color32::from_rgba_unmultiplied_const(255, 255, 255, 28),
     accent_tint: Color32::from_rgba_unmultiplied_const(34, 102, 198, 56),
+    bg_canvas: Color32::from_rgb(17, 21, 27),
+    bg_panel: Color32::from_rgb(21, 26, 34),
+    bg_elevated: Color32::from_rgb(24, 30, 39),
+    hairline: Color32::from_rgb(41, 50, 65),
+    badge_signed_fg: Color32::from_rgb(110, 204, 144),
+    badge_signed_bg: Color32::from_rgb(21, 47, 34),
+    badge_signed_border: Color32::from_rgb(40, 92, 65),
+    badge_unsigned_fg: Color32::from_rgb(235, 185, 92),
+    badge_unsigned_bg: Color32::from_rgb(53, 41, 17),
+    badge_unsigned_border: Color32::from_rgb(104, 78, 30),
+    badge_orphan_fg: Color32::from_rgb(235, 185, 92),
+    badge_orphan_bg: Color32::from_rgb(53, 41, 17),
+    badge_orphan_border: Color32::from_rgb(104, 78, 30),
+    badge_invalid_fg: Color32::from_rgb(244, 135, 135),
+    badge_invalid_bg: Color32::from_rgb(61, 28, 31),
+    badge_invalid_border: Color32::from_rgb(118, 51, 56),
+    badge_protected_fg: Color32::from_rgb(128, 183, 255),
+    badge_protected_bg: Color32::from_rgb(25, 45, 71),
+    badge_protected_border: Color32::from_rgb(54, 96, 150),
 };
 
 #[derive(Clone, Copy)]
@@ -436,6 +494,13 @@ pub fn apply(
             TextStyle::Monospace,
             FontId::new(11.5, FontFamily::Monospace),
         );
+        // egui 0.35 debug rect-change warnings false-positive on virtualized
+        // rows and shifted conditional layouts (emilk/egui#8092). Re-apply on
+        // every theme rebuild so a Light/Dark switch cannot restore it.
+        #[cfg(debug_assertions)]
+        {
+            style.debug.warn_if_rect_changes_id = false;
+        }
         ctx.set_style_of(active_theme, style);
         *last_dark = Some(dark);
     }
@@ -964,6 +1029,12 @@ mod tests {
         assert_eq!(applied_dark, Some(true));
         assert_eq!(ctx.theme(), egui::Theme::Dark);
         assert!(ctx.style_of(egui::Theme::Dark).visuals.dark_mode);
+        #[cfg(debug_assertions)]
+        assert!(
+            !ctx.style_of(egui::Theme::Dark)
+                .debug
+                .warn_if_rect_changes_id
+        );
 
         apply(
             &ctx,
@@ -974,5 +1045,79 @@ mod tests {
         assert_eq!(applied_dark, Some(false));
         assert_eq!(ctx.theme(), egui::Theme::Light);
         assert!(!ctx.style_of(egui::Theme::Light).visuals.dark_mode);
+        #[cfg(debug_assertions)]
+        assert!(
+            !ctx.style_of(egui::Theme::Light)
+                .debug
+                .warn_if_rect_changes_id
+        );
+    }
+
+    #[test]
+    fn phase1_surface_aliases_and_panel_tier() {
+        for (dark, palette) in [(false, &LIGHT), (true, &DARK)] {
+            let label = if dark { "dark" } else { "light" };
+            assert_eq!(palette.bg_canvas, palette.canvas, "{label} bg_canvas");
+            assert_eq!(palette.bg_elevated, palette.surface, "{label} bg_elevated");
+            assert_eq!(palette.hairline, palette.border, "{label} hairline");
+            assert_ne!(palette.bg_panel, palette.bg_canvas, "{label} panel tier");
+            assert_ne!(palette.bg_panel, palette.bg_elevated, "{label} panel tier");
+            assert_contrast(
+                palette.text_muted,
+                palette.bg_panel,
+                4.5,
+                &format!("{label} muted on panel"),
+            );
+            assert_contrast(
+                palette.text_faint,
+                palette.bg_panel,
+                4.5,
+                &format!("{label} faint on panel"),
+            );
+        }
+        assert_eq!(LIGHT.bg_panel, Color32::from_rgb(248, 250, 252));
+        assert_eq!(DARK.bg_panel, Color32::from_rgb(21, 26, 34));
+    }
+
+    #[test]
+    fn phase1_status_badges_meet_contrast() {
+        for (dark, palette) in [(false, &LIGHT), (true, &DARK)] {
+            let label = if dark { "dark" } else { "light" };
+            for (name, fg, bg, border) in [
+                (
+                    "signed",
+                    palette.badge_signed_fg,
+                    palette.badge_signed_bg,
+                    palette.badge_signed_border,
+                ),
+                (
+                    "unsigned",
+                    palette.badge_unsigned_fg,
+                    palette.badge_unsigned_bg,
+                    palette.badge_unsigned_border,
+                ),
+                (
+                    "orphan",
+                    palette.badge_orphan_fg,
+                    palette.badge_orphan_bg,
+                    palette.badge_orphan_border,
+                ),
+                (
+                    "invalid",
+                    palette.badge_invalid_fg,
+                    palette.badge_invalid_bg,
+                    palette.badge_invalid_border,
+                ),
+                (
+                    "protected",
+                    palette.badge_protected_fg,
+                    palette.badge_protected_bg,
+                    palette.badge_protected_border,
+                ),
+            ] {
+                assert_contrast(fg, bg, 4.5, &format!("{label} {name} fg/bg"));
+                assert_ne!(border, bg, "{label} {name} border");
+            }
+        }
     }
 }

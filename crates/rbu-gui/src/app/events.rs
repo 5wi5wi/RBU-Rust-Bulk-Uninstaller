@@ -3,6 +3,16 @@
 use super::*;
 
 impl RbuApp {
+    /// Rebuild the Boot-column presence map from the current Startup entries
+    /// and the model's latest install-owner index.
+    pub(super) fn refresh_startup_presence(&mut self) {
+        let presence = crate::state::startup::presence_for_entries(
+            self.startup.entries(),
+            self.model.install_owners(),
+        );
+        self.model.set_startup_presence(presence);
+    }
+
     pub(super) fn drain_events(&mut self, ctx: &egui::Context) {
         for _ in 0..500 {
             let event = match self.event_rx.try_recv() {
@@ -60,6 +70,7 @@ impl RbuApp {
                 }
                 GuiEvent::ScanStarted => {
                     self.scanning = true;
+                    self.enrichment_active = false;
                 }
                 GuiEvent::AppsLoaded(report) => {
                     let count = report.apps.len();
@@ -71,6 +82,9 @@ impl RbuApp {
                         &mut self.wizard,
                         &mut self.pending_restore,
                     );
+                    // A rescan may have changed install owners: relink the
+                    // already-loaded startup entries before the prefetch below.
+                    self.refresh_startup_presence();
                     // Keep still-referenced textures across the rescan; only
                     // specs that no live app or startup entry names anymore are
                     // dropped.
@@ -82,6 +96,12 @@ impl RbuApp {
                         error: false,
                         at: Instant::now(),
                     });
+                    // Prefetch startup data so the Boot column populates even
+                    // when the Startup tab is never opened. Skipped when a load
+                    // already started (e.g. Ready while already on Startup).
+                    if self.engine_ready && !self.startup.loading {
+                        self.request_startup_load();
+                    }
                 }
                 GuiEvent::DeadRegistryReady(entries) => {
                     self.model.set_dead_registry(entries);
@@ -122,6 +142,43 @@ impl RbuApp {
                     self.model.finish_verifying(&app_id);
                     self.set_error(message);
                 }
+                GuiEvent::EnrichmentStarted { generation } => {
+                    self.enrichment_active = true;
+                    self.enrichment_generation = generation;
+                    ctx.request_repaint();
+                }
+                GuiEvent::EnrichmentSignature {
+                    app_id,
+                    generation,
+                    status,
+                } => {
+                    if self.enrichment_active
+                        && generation == self.enrichment_generation
+                        && self.model.apply_background_signature(&app_id, status)
+                    {
+                        ctx.request_repaint();
+                    }
+                }
+                // Diagnostic only: no toast spam, and stale generations are ignored.
+                GuiEvent::EnrichmentSignatureFailed { .. } => {}
+                GuiEvent::EnrichmentSize {
+                    app_id,
+                    generation,
+                    bytes,
+                } => {
+                    if self.enrichment_active
+                        && generation == self.enrichment_generation
+                        && self.model.apply_estimated_size(&app_id, bytes)
+                    {
+                        ctx.request_repaint();
+                    }
+                }
+                GuiEvent::EnrichmentFinished { generation } => {
+                    if generation == self.enrichment_generation {
+                        self.enrichment_active = false;
+                        ctx.request_repaint();
+                    }
+                }
                 GuiEvent::UninstallerDigest { digest, .. } => {
                     ctx.copy_text(digest);
                     self.set_status("Copied the uninstaller SHA-256 to the clipboard");
@@ -145,6 +202,11 @@ impl RbuApp {
                     self.startup.loading = true;
                 }
                 GuiEvent::StartupLoaded(listing) => {
+                    let presence = crate::state::startup::presence_by_app(
+                        &listing,
+                        self.model.install_owners(),
+                    );
+                    self.model.set_startup_presence(presence);
                     self.startup.set_listing(listing);
                     // A reload can name new executables; keep the textures both
                     // tables still reference and drop the rest.
@@ -164,6 +226,7 @@ impl RbuApp {
                     failures,
                 } => {
                     self.startup.apply_batch_finished(listing);
+                    self.refresh_startup_presence();
                     self.icons
                         .retain_live(&self.model.apps, self.startup.entries());
                     if failures.is_empty() {
@@ -334,10 +397,21 @@ mod tests {
     use crate::ui::update::UpdatePhase;
     use crate::worker::icons::{IconRequest, IconResult, IconService};
     use crate::worker::StartupMutationFailure;
-    use rbu_core::StartupListing;
+    use rbu_core::{AppEntry, AppSource, StartupEntry, StartupListing};
 
     fn test_app(ctx: &egui::Context) -> (RbuApp, std::sync::mpsc::Sender<GuiEvent>) {
-        let (command_tx, _command_rx) = std::sync::mpsc::channel::<GuiCommand>();
+        let (app, event_tx, _command_rx) = test_app_with_commands(ctx);
+        (app, event_tx)
+    }
+
+    fn test_app_with_commands(
+        ctx: &egui::Context,
+    ) -> (
+        RbuApp,
+        std::sync::mpsc::Sender<GuiEvent>,
+        std::sync::mpsc::Receiver<GuiCommand>,
+    ) {
+        let (command_tx, command_rx) = std::sync::mpsc::channel::<GuiCommand>();
         let (event_tx, event_rx) = std::sync::mpsc::channel::<GuiEvent>();
         let (requests, _request_rx) = std::sync::mpsc::channel::<IconRequest>();
         let (_result_tx, results) = std::sync::mpsc::channel::<IconResult>();
@@ -385,12 +459,26 @@ mod tests {
             treemap_scale: Default::default(),
             treemap_hide_games: false,
             wizard_prefs: Default::default(),
+            sidebar_width: crate::state::settings::SIDEBAR_WIDTH_DEFAULT,
+            sidebar_collapsed: false,
+            inspector_width: crate::state::settings::INSPECTOR_WIDTH_DEFAULT,
+            classic_bcu_row_tint: false,
+            settings_modal_open: false,
+            inspector_last_app: None,
+            treemap_height: crate::state::settings::TREEMAP_HEIGHT_DEFAULT,
+            treemap_panel_height: 0.0,
+            group_by: GroupBy::default(),
+            collapsed_groups: BTreeSet::new(),
+            column_visibility: ColumnVisibility::default(),
+            hover_sync: HoverSync::default(),
+            enrichment_active: false,
+            enrichment_generation: 0,
             treemap: Default::default(),
             scroll_to_focused: None,
             window: None,
             window_dirty_at: None,
         };
-        (app, event_tx)
+        (app, event_tx, command_rx)
     }
 
     #[test]
@@ -653,6 +741,186 @@ mod tests {
         app.drain_events(&ctx);
         assert!(
             matches!(&app.update_ui.phase, UpdatePhase::Failed(message) if message == "verification failed")
+        );
+    }
+
+    fn startup_entry(name: &str, command: &str, enabled: bool) -> StartupEntry {
+        StartupEntry::new(
+            name,
+            command,
+            rbu_core::StartupSource::Run,
+            rbu_core::StartupScope::User,
+            enabled,
+            format!(r"run:user:{name}"),
+        )
+    }
+
+    #[test]
+    fn stale_enrichment_events_are_ignored_and_current_generation_applies() {
+        let ctx = egui::Context::default();
+        let (mut app, event_tx) = test_app(&ctx);
+        let mut alpha = AppEntry::new("alpha", "Alpha", AppSource::Registry);
+        alpha.certificate_status = rbu_core::CertificateStatus::Unchecked;
+        let mut beta = AppEntry::new("beta", "Beta", AppSource::Registry);
+        beta.certificate_status = rbu_core::CertificateStatus::Unchecked;
+        app.model.set_apps(vec![alpha, beta]);
+        app.model.mark_verifying("beta");
+
+        event_tx
+            .send(GuiEvent::EnrichmentStarted { generation: 4 })
+            .unwrap();
+        app.drain_events(&ctx);
+        assert!(app.enrichment_active);
+        assert_eq!(app.enrichment_generation, 4);
+
+        // Stale-generation results leave the model untouched.
+        event_tx
+            .send(GuiEvent::EnrichmentSignature {
+                app_id: "alpha".to_owned(),
+                generation: 3,
+                status: rbu_core::CertificateStatus::Valid,
+            })
+            .unwrap();
+        event_tx
+            .send(GuiEvent::EnrichmentSize {
+                app_id: "alpha".to_owned(),
+                generation: 3,
+                bytes: 9_999,
+            })
+            .unwrap();
+        app.drain_events(&ctx);
+        assert_eq!(
+            app.model.app("alpha").unwrap().certificate_status,
+            rbu_core::CertificateStatus::Unchecked
+        );
+        assert_eq!(app.model.app("alpha").unwrap().estimated_size_bytes, None);
+        assert_eq!(app.model.visible_total_bytes(), 0);
+
+        // Matching-generation results apply incrementally.
+        event_tx
+            .send(GuiEvent::EnrichmentSignature {
+                app_id: "alpha".to_owned(),
+                generation: 4,
+                status: rbu_core::CertificateStatus::Valid,
+            })
+            .unwrap();
+        event_tx
+            .send(GuiEvent::EnrichmentSize {
+                app_id: "alpha".to_owned(),
+                generation: 4,
+                bytes: 4_096,
+            })
+            .unwrap();
+        event_tx
+            .send(GuiEvent::EnrichmentSignatureFailed {
+                app_id: "beta".to_owned(),
+                generation: 4,
+                message: "No local uninstaller executable".to_owned(),
+            })
+            .unwrap();
+        app.drain_events(&ctx);
+        assert_eq!(
+            app.model.app("alpha").unwrap().certificate_status,
+            rbu_core::CertificateStatus::Valid
+        );
+        assert_eq!(
+            app.model.app("alpha").unwrap().estimated_size_bytes,
+            Some(4_096)
+        );
+        assert_eq!(app.model.visible_total_bytes(), 4_096);
+        assert!(
+            app.model.is_verifying("beta"),
+            "diagnostic background failure must not clear the manual spinner"
+        );
+        assert!(app.status.is_none(), "background diagnostics never toast");
+
+        // Stale completion does not end the active generation; the matching one does.
+        event_tx
+            .send(GuiEvent::EnrichmentFinished { generation: 3 })
+            .unwrap();
+        app.drain_events(&ctx);
+        assert!(app.enrichment_active);
+        event_tx
+            .send(GuiEvent::EnrichmentFinished { generation: 4 })
+            .unwrap();
+        app.drain_events(&ctx);
+        assert!(!app.enrichment_active);
+    }
+
+    #[test]
+    fn apps_loaded_prefetches_startup_once_and_tab_switch_does_not_double_load() {
+        let ctx = egui::Context::default();
+        let (mut app, event_tx, command_rx) = test_app_with_commands(&ctx);
+        app.engine_ready = true;
+        app.scanning = true;
+        let mut acme = AppEntry::new("app-acme", "Acme", AppSource::Registry);
+        acme.install_location = Some(std::path::PathBuf::from(r"C:\Apps\Acme"));
+        event_tx
+            .send(GuiEvent::AppsLoaded(rbu_core::DiscoveryReport {
+                apps: vec![acme],
+                failures: Vec::new(),
+            }))
+            .unwrap();
+        app.drain_events(&ctx);
+        assert!(app.startup.loading, "AppsLoaded starts the Boot prefetch");
+        assert!(matches!(command_rx.try_recv(), Ok(GuiCommand::LoadStartup)));
+
+        // Switching to Startup while the prefetch is in flight must not send a
+        // second LoadStartup command.
+        app.change_tab(Tab::Startup);
+        app.drain_events(&ctx);
+        assert!(command_rx.try_recv().is_err());
+
+        let listing = StartupListing {
+            entries: vec![
+                startup_entry("Acme", r"C:\Apps\Acme\acme.exe", false),
+                startup_entry("Acme Tray", r"C:\Apps\Acme\tray.exe", true),
+            ],
+            failures: Vec::new(),
+        };
+        event_tx.send(GuiEvent::StartupLoaded(listing)).unwrap();
+        app.drain_events(&ctx);
+        assert!(!app.startup.loading);
+        assert_eq!(
+            app.model.startup_presence("app-acme"),
+            crate::state::startup::StartupPresence::Enabled
+        );
+
+        // Once the listing is loaded, switching tabs does not reload it either.
+        app.change_tab(Tab::Applications);
+        app.change_tab(Tab::Startup);
+        assert!(command_rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn rescan_relinks_startup_presence_with_the_new_install_owner_index() {
+        let ctx = egui::Context::default();
+        let (mut app, event_tx) = test_app(&ctx);
+        app.engine_ready = true;
+        let listing = StartupListing {
+            entries: vec![startup_entry("NewApp", r"C:\Apps\NewApp\newapp.exe", true)],
+            failures: Vec::new(),
+        };
+        event_tx.send(GuiEvent::StartupLoaded(listing)).unwrap();
+        app.drain_events(&ctx);
+        assert_eq!(
+            app.model.startup_presence("app-new"),
+            crate::state::startup::StartupPresence::None
+        );
+
+        let mut new_app = AppEntry::new("app-new", "NewApp", AppSource::Registry);
+        new_app.install_location = Some(std::path::PathBuf::from(r"C:\Apps\NewApp"));
+        event_tx
+            .send(GuiEvent::AppsLoaded(rbu_core::DiscoveryReport {
+                apps: vec![new_app],
+                failures: Vec::new(),
+            }))
+            .unwrap();
+        app.drain_events(&ctx);
+        assert_eq!(
+            app.model.startup_presence("app-new"),
+            crate::state::startup::StartupPresence::Enabled,
+            "AppsLoaded rebuilds owners and re-links the already-loaded listing"
         );
     }
 }

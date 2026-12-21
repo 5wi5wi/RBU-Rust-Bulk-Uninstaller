@@ -197,7 +197,7 @@ pub(super) fn table(
             available - ui.spacing().scroll.allocated_width(),
             &last_widths,
             &mins,
-            3,
+            2,
         );
         let mut painted_widths = Vec::with_capacity(mins.len());
         let mut column_index = 0;
@@ -224,22 +224,20 @@ pub(super) fn table(
             .cell_layout(Layout::left_to_right(Align::Center))
             .column(Column::exact(SELECT_WIDTH))
             .column(Column::exact(ICON_WIDTH))
-            // Name keeps its 150px minimum; Command takes the leftover
-            // width and expands with the window.
-            .column(
-                Column::initial(NAME_MIN)
-                    .at_least(NAME_MIN)
-                    .at_most(caps[2])
-                    .clip(true),
-            )
-            // Command takes the leftover width, so it stays responsive instead
-            // of freezing its previous frame width when the window or
-            // Inspector changes. The other columns remain user-resizable.
+            // Name takes the leftover width so App names keep priority; Command
+            // is user-resizable but capped at COMMAND_MAX so a long command line
+            // can never crush the linked app/name columns.
             .column(
                 Column::remainder()
-                    .at_least(COMMAND_MIN)
+                    .at_least(NAME_MIN)
                     .clip(true)
                     .resizable(false),
+            )
+            .column(
+                Column::initial(COMMAND_MIN)
+                    .at_least(COMMAND_MIN)
+                    .at_most(caps[3].min(COMMAND_MAX))
+                    .clip(true),
             );
         column_index += 4;
         if columns.app {
@@ -355,7 +353,12 @@ pub(super) fn table(
                     let entry = &entries[indices[row.index()]];
                     let id = entry.id.as_str();
                     let dim = !entry.enabled;
-                    let owner = owners.owner_of_command(&entry.command);
+                    let owner = crate::state::startup::owner_app_id(owners, &entry.command)
+                        .and_then(|app_id| {
+                            model
+                                .app(app_id)
+                                .map(|app| (app_id, app.display_name.as_str()))
+                        });
                     let owner_app = owner.and_then(|(app_id, _)| model.app(app_id));
                     // The focused row renders with the same selection fill the
                     // Applications table uses, so Up/Down has a visible target.
@@ -659,9 +662,10 @@ fn status_cell(ui: &mut Ui, entry: &StartupEntry, busy: bool, elevated: bool) ->
             let galley =
                 ui.painter()
                     .layout_no_wrap(label.to_owned(), FontId::proportional(11.5), color);
-            let dot = if enabled { 6.0 } else { 0.0 };
-            let gap = if enabled { 6.0 } else { 0.0 };
-            let width = dot + gap + galley.size().x;
+            let track_width = 26.0;
+            let track_height = 14.0;
+            let gap = 6.0;
+            let width = track_width + gap + galley.size().x;
             let (rect, response) = ui.allocate_exact_size(Vec2::new(width, 18.0), Sense::click());
             if response.hovered() && ui.is_enabled() {
                 ui.painter().rect_filled(
@@ -670,16 +674,40 @@ fn status_cell(ui: &mut Ui, entry: &StartupEntry, busy: bool, elevated: bool) ->
                     tokens.overlay_hover,
                 );
             }
-            if enabled {
-                ui.painter().circle_filled(
-                    egui::pos2(rect.left() + 3.0, rect.center().y),
-                    3.0,
-                    tokens.success,
-                );
-            }
+            // Painted inline toggle switch: the knob slides between off and on
+            // over 120ms with the stable per-entry animation id.
+            let progress = ui.ctx().animate_bool_with_time(
+                egui::Id::new(("rbu.startup.toggle", entry.id.as_str())),
+                enabled,
+                0.12,
+            );
+            let eased = 1.0 - (1.0 - progress).powi(3);
+            let track = Rect::from_min_size(
+                egui::pos2(rect.left(), rect.center().y - track_height / 2.0),
+                Vec2::new(track_width, track_height),
+            );
+            let track_fill = if !enabled {
+                tokens.control_border
+            } else if ui.is_enabled() {
+                tokens.success
+            } else {
+                tokens.control_border_hover
+            };
+            ui.painter()
+                .rect_filled(track, CornerRadius::same(7), track_fill);
+            let knob_radius = 5.0;
+            let knob_x = track.left()
+                + knob_radius
+                + 2.0
+                + eased * (track_width - 2.0 * (knob_radius + 2.0));
+            ui.painter().circle_filled(
+                egui::pos2(knob_x, track.center().y),
+                knob_radius,
+                egui::Color32::WHITE,
+            );
             ui.painter().galley(
                 egui::pos2(
-                    rect.left() + dot + gap,
+                    rect.left() + track_width + gap,
                     rect.center().y - galley.size().y / 2.0,
                 ),
                 galley,
@@ -699,7 +727,7 @@ fn status_cell(ui: &mut Ui, entry: &StartupEntry, busy: bool, elevated: bool) ->
     };
     crate::ui::focus_ring(ui, &response, 4);
     response.widget_info(|| {
-        egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), label)
+        egui::WidgetInfo::selected(egui::WidgetType::Button, ui.is_enabled(), enabled, label)
     });
     response
 }
@@ -894,17 +922,22 @@ mod tests {
         assert_eq!(visible_columns(936.0), Columns::all());
         assert_eq!(visible_columns(Columns::all().min_width()), Columns::all());
         // Narrower widths drop App, Scope, Source, then Status; Name and Command
-        // are always visible.
-        assert!(!visible_columns(700.0).app);
-        assert!(!visible_columns(600.0).scope);
-        assert!(!visible_columns(500.0).source);
-        assert!(!visible_columns(400.0).status);
-        for width in [936.0, 820.0, 716.0, 626.0, 546.0, 442.0] {
+        // are always visible. Larger Name/Command minimums move the thresholds up.
+        let at_820 = visible_columns(820.0);
+        assert!(!at_820.app && at_820.scope && at_820.source && at_820.status);
+        let at_716 = visible_columns(716.0);
+        assert!(!at_716.app && !at_716.scope && at_716.source && at_716.status);
+        let at_626 = visible_columns(626.0);
+        assert!(!at_626.app && !at_626.scope && !at_626.source && at_626.status);
+        let at_546 = visible_columns(546.0);
+        assert!(!at_546.app && !at_546.scope && !at_546.source && !at_546.status);
+        for width in [936.0, 820.0, 716.0, 626.0, 546.0, 492.0] {
             assert!(
                 visible_columns(width).min_width() <= width,
                 "columns do not fit {width}"
             );
         }
+        assert_eq!(visible_columns(492.0).min_width(), 492.0);
     }
 
     #[test]
@@ -980,5 +1013,85 @@ mod tests {
                 "the table does not paint {expected:?}: {labels:?}"
             );
         }
+    }
+
+    #[test]
+    fn status_toggle_switch_paints_track_knob_and_animates_between_states() {
+        let ctx = egui::Context::default();
+        theme::install_fonts(&ctx);
+        let mut applied_theme = None;
+        let mut applied_dark = None;
+        theme::apply(
+            &ctx,
+            crate::state::settings::ThemeSetting::Light,
+            &mut applied_theme,
+            &mut applied_dark,
+        );
+        let mut state = entry();
+        let mut run = |enabled: bool, time: f64| -> (Rect, Pos2, Vec<String>) {
+            state.enabled = enabled;
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(300.0, 80.0))),
+                time: Some(time),
+                ..Default::default()
+            };
+            let output = ctx.run_ui(input, |ui| {
+                theme::apply(
+                    ui.ctx(),
+                    crate::state::settings::ThemeSetting::Light,
+                    &mut None,
+                    &mut None,
+                );
+                let tokens = *theme::tokens(ui);
+                let _ = ui.allocate_ui(Vec2::new(200.0, 24.0), |ui| {
+                    let _ = status_cell(ui, &state, false, true);
+                });
+                let _ = tokens;
+            });
+            let mut track = None;
+            let mut knob = None;
+            let mut labels = Vec::new();
+            for clipped in &output.shapes {
+                match &clipped.shape {
+                    egui::Shape::Rect(rect)
+                        if (rect.rect.width() - 26.0).abs() < 0.5
+                            && (rect.rect.height() - 14.0).abs() < 0.5 =>
+                    {
+                        track = Some(rect.rect);
+                    }
+                    egui::Shape::Circle(circle) if (circle.radius - 5.0).abs() < 0.01 => {
+                        knob = Some(circle.center);
+                    }
+                    egui::Shape::Text(text) => labels.push(text.galley.text().to_owned()),
+                    _ => {}
+                }
+            }
+            (
+                track.expect("toggle paints a 26x14 track"),
+                knob.expect("toggle paints a 10px knob"),
+                labels,
+            )
+        };
+
+        let (track_left, off_knob, labels) = run(false, 0.0);
+        assert!(labels.iter().any(|label| label == "Disabled"));
+        let (_, on_knob_init, _) = run(true, 0.016);
+        // Halfway through the 120ms slide the knob has started moving but has
+        // not reached the enabled end yet.
+        let (_, mid_knob, labels) = run(true, 0.076);
+        assert!(labels.iter().any(|label| label == "Enabled"));
+        let (_, on_knob, _) = run(true, 0.3);
+        assert!(
+            (off_knob.x - (track_left.left() + 7.0)).abs() < 0.6,
+            "disabled knob sits at the left end: {off_knob:?} in {track_left:?}"
+        );
+        assert!(
+            (on_knob.x - (track_left.right() - 7.0)).abs() < 0.6,
+            "enabled knob sits at the right end: {on_knob:?} in {track_left:?}"
+        );
+        assert!(
+            mid_knob.x > off_knob.x && mid_knob.x < on_knob.x,
+            "knob must slide between the ends: off={off_knob:?} mid={mid_knob:?} on={on_knob:?} init={on_knob_init:?}"
+        );
     }
 }

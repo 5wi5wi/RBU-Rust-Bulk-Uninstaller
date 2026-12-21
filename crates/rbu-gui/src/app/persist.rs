@@ -22,6 +22,14 @@ impl RbuApp {
             hidden_app_ids: self.model.hidden.clone(),
             protected_ids: self.model.protected.clone(),
             quiet_overrides: self.model.quiet_overrides.clone(),
+            sidebar_width: self.sidebar_width,
+            sidebar_collapsed: self.sidebar_collapsed,
+            inspector_width: self.inspector_width,
+            classic_bcu_row_tint: self.classic_bcu_row_tint,
+            treemap_height: self.treemap_height,
+            group_by: self.group_by,
+            collapsed_groups: self.collapsed_groups.clone(),
+            column_visibility: self.column_visibility,
             window: self.window,
         }
     }

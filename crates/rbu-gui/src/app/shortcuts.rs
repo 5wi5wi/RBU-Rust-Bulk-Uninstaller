@@ -12,6 +12,7 @@ impl RbuApp {
             || self.update_ui.open
             || self.history_ui.open
             || self.export.open
+            || self.settings_modal_open
             || self.tools.modal_open()
     }
 
@@ -35,6 +36,12 @@ impl RbuApp {
             if self.tab == Tab::Startup {
                 self.startup.focus_search = true;
             } else {
+                // The Applications/Hidden search lives in the collapsible
+                // sidebar: Ctrl+F brings it back before focusing the field.
+                if self.sidebar_collapsed {
+                    self.sidebar_collapsed = false;
+                    self.settings_dirty = true;
+                }
                 self.focus_search = true;
             }
         }
@@ -72,20 +79,29 @@ impl RbuApp {
             Tab::Startup => crate::ui::startup::handle_keys(&mut self.startup, ctx, self.elevated),
             Tab::Applications | Tab::Hidden => {
                 if ctx.input_mut(|input| input.consume_key(Modifiers::NONE, Key::ArrowDown)) {
-                    if let Some(id) = self.model.step_focus(1) {
+                    let leaves = self.visible_leaf_indices();
+                    if let Some(id) = self.model.step_focus_in(&leaves, 1) {
                         // `None` alignment: only scroll a row that is off screen, so
                         // a keyboard walk never re-centers the table.
                         self.scroll_to_focused = Some(ScrollRequest::minimal(id));
                     }
                 }
                 if ctx.input_mut(|input| input.consume_key(Modifiers::NONE, Key::ArrowUp)) {
-                    if let Some(id) = self.model.step_focus(-1) {
+                    let leaves = self.visible_leaf_indices();
+                    if let Some(id) = self.model.step_focus_in(&leaves, -1) {
                         self.scroll_to_focused = Some(ScrollRequest::minimal(id));
                     }
                 }
                 if let Some(id) = self.model.focused.clone() {
                     if ctx.input_mut(|input| input.consume_key(Modifiers::NONE, Key::Space)) {
-                        self.model.toggle_selection(&id);
+                        // Only leaf rows currently visible (not inside a collapsed
+                        // group) can be toggled from the keyboard.
+                        let visible = self.visible_leaf_indices().iter().any(|index| {
+                            self.model.apps.get(*index).is_some_and(|app| app.id == id)
+                        });
+                        if visible {
+                            self.model.toggle_selection(&id);
+                        }
                     }
                 }
                 // Select-all covers both list tabs; the Hidden view has its own
@@ -111,6 +127,7 @@ impl RbuApp {
 mod tests {
     use super::*;
     use crate::worker::icons::{IconRequest, IconResult, IconService};
+    use rbu_core::AppEntry;
 
     fn test_app(ctx: &egui::Context) -> RbuApp {
         let (command_tx, _command_rx) = std::sync::mpsc::channel::<GuiCommand>();
@@ -161,6 +178,20 @@ mod tests {
             treemap_scale: Default::default(),
             treemap_hide_games: false,
             wizard_prefs: Default::default(),
+            sidebar_width: crate::state::settings::SIDEBAR_WIDTH_DEFAULT,
+            sidebar_collapsed: false,
+            inspector_width: crate::state::settings::INSPECTOR_WIDTH_DEFAULT,
+            classic_bcu_row_tint: false,
+            settings_modal_open: false,
+            inspector_last_app: None,
+            treemap_height: crate::state::settings::TREEMAP_HEIGHT_DEFAULT,
+            treemap_panel_height: 0.0,
+            group_by: GroupBy::default(),
+            collapsed_groups: BTreeSet::new(),
+            column_visibility: ColumnVisibility::default(),
+            hover_sync: HoverSync::default(),
+            enrichment_active: false,
+            enrichment_generation: 0,
             treemap: Default::default(),
             scroll_to_focused: None,
             window: None,
@@ -176,6 +207,99 @@ mod tests {
         app.export.begin(vec!["alpha".to_owned()]);
         assert!(app.modal_open());
         assert!(!app.table_keys_available(&ctx));
+    }
+
+    #[test]
+    fn settings_modal_blocks_shortcuts() {
+        let ctx = egui::Context::default();
+        let mut app = test_app(&ctx);
+        assert!(!app.modal_open());
+        app.settings_modal_open = true;
+        assert!(app.modal_open());
+        assert!(!app.table_keys_available(&ctx));
+    }
+
+    #[test]
+    fn settings_modal_suppresses_global_shortcut_events() {
+        let ctx = egui::Context::default();
+        let mut app = test_app(&ctx);
+        app.settings_modal_open = true;
+        app.sidebar_collapsed = true;
+        let (command_tx, command_rx) = std::sync::mpsc::channel::<GuiCommand>();
+        app.command_tx = command_tx;
+        let input = egui::RawInput {
+            events: vec![
+                egui::Event::Key {
+                    key: egui::Key::F,
+                    physical_key: Some(egui::Key::F),
+                    pressed: true,
+                    repeat: false,
+                    modifiers: egui::Modifiers::CTRL,
+                },
+                egui::Event::Key {
+                    key: egui::Key::F5,
+                    physical_key: Some(egui::Key::F5),
+                    pressed: true,
+                    repeat: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+            ..Default::default()
+        };
+        let _ = ctx.run_ui(input, |_ui| app.handle_shortcuts(&ctx));
+        assert!(!app.focus_search, "Ctrl+F must not focus behind Settings");
+        assert!(
+            app.sidebar_collapsed,
+            "Ctrl+F must not expand the sidebar behind Settings"
+        );
+        assert!(!app.scanning, "F5 must not start a rescan behind Settings");
+        assert!(command_rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn ctrl_f_expands_collapsed_sidebar_and_focuses_search() {
+        let ctx = egui::Context::default();
+        let mut app = test_app(&ctx);
+        app.sidebar_collapsed = true;
+        let input = egui::RawInput {
+            events: vec![egui::Event::Key {
+                key: egui::Key::F,
+                physical_key: Some(egui::Key::F),
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::CTRL,
+            }],
+            ..Default::default()
+        };
+        let _ = ctx.run_ui(input, |_ui| app.handle_shortcuts(&ctx));
+        assert!(!app.sidebar_collapsed);
+        assert!(app.focus_search);
+        assert!(app.settings_dirty);
+    }
+
+    #[test]
+    fn inspector_last_app_clears_when_the_focused_app_disappears_on_rescan() {
+        let ctx = egui::Context::default();
+        crate::theme::install_fonts(&ctx);
+        let mut app = test_app(&ctx);
+        let mut alpha = rbu_core::AppEntry::new("alpha", "Alpha", rbu_core::AppSource::Registry);
+        alpha.uninstall_string = Some("unins000.exe".to_owned());
+        app.model.set_apps(vec![alpha]);
+        app.model.focus("alpha");
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1280.0, 800.0),
+            )),
+            ..Default::default()
+        };
+        let _ = ctx.run_ui(input.clone(), |ui| app.inspector_panel(ui));
+        assert_eq!(app.inspector_last_app.as_deref(), Some("alpha"));
+
+        // The next scan no longer contains the focused app.
+        app.model.set_apps(Vec::new());
+        let _ = ctx.run_ui(input, |ui| app.inspector_panel(ui));
+        assert_eq!(app.inspector_last_app, None);
     }
 
     #[test]
@@ -350,5 +474,243 @@ mod tests {
         press_f5(&mut app, &ctx);
         assert!(!app.startup.loading);
         assert!(app.status.as_ref().is_some_and(|status| status.error));
+    }
+
+    #[test]
+    fn phase2_row_actions_update_view_state_and_use_flattened_leaf_ranges() {
+        let ctx = egui::Context::default();
+        let mut app = test_app(&ctx);
+        app.model.set_apps(vec![
+            AppEntry::new("alpha", "Alpha", rbu_core::AppSource::Registry),
+            AppEntry::new("beta", "Beta", rbu_core::AppSource::Registry),
+            AppEntry::new("gamma", "Gamma", rbu_core::AppSource::Msi),
+        ]);
+        app.settings_dirty = false;
+        let visibility = ColumnVisibility {
+            boot: false,
+            quiet: false,
+            ..ColumnVisibility::default()
+        };
+        app.apply_actions(
+            &ctx,
+            vec![
+                RowAction::SetColumnVisibility(visibility),
+                RowAction::SetGroupBy(GroupBy::Source),
+                RowAction::ToggleGroupCollapsed("source:registry".to_owned()),
+            ],
+        );
+        assert_eq!(app.column_visibility, visibility);
+        assert_eq!(app.group_by, GroupBy::Source);
+        assert!(app.collapsed_groups.contains("source:registry"));
+        assert!(app.settings_dirty);
+
+        // No visible leaf named Alpha (it is collapsed): Shift+Click degrades
+        // to the plain toggle of the clicked visible leaf.
+        app.model.anchor = Some("alpha".to_owned());
+        app.model.selected.clear();
+        app.apply_actions(
+            &ctx,
+            vec![RowAction::ToggleSelection {
+                id: "gamma".to_owned(),
+                extend: true,
+            }],
+        );
+        assert_eq!(
+            app.model.selected,
+            BTreeSet::from(["gamma".to_owned()]),
+            "collapsed apps are outside the flattened range"
+        );
+
+        // Expanding puts all three leaves back; the range spans Registry + MSI.
+        app.apply_actions(
+            &ctx,
+            vec![RowAction::ToggleGroupCollapsed(
+                "source:registry".to_owned(),
+            )],
+        );
+        assert!(app.collapsed_groups.is_empty());
+        app.model.selected.clear();
+        app.model.anchor = Some("alpha".to_owned());
+        app.apply_actions(
+            &ctx,
+            vec![RowAction::ToggleSelection {
+                id: "gamma".to_owned(),
+                extend: true,
+            }],
+        );
+        assert_eq!(app.model.selected.len(), 3);
+        assert!(app.model.selected.contains("beta"));
+    }
+
+    #[test]
+    fn snapshot_carries_phase2_view_preferences() {
+        let ctx = egui::Context::default();
+        let mut app = test_app(&ctx);
+        app.treemap_height = 224.0;
+        app.group_by = GroupBy::Publisher;
+        app.collapsed_groups = BTreeSet::from(["publisher:adobe".to_owned()]);
+        app.column_visibility = ColumnVisibility {
+            boot: false,
+            version: false,
+            ..ColumnVisibility::default()
+        };
+        let snapshot = app.snapshot();
+        assert_eq!(snapshot.version, crate::state::settings::STATE_VERSION);
+        assert_eq!(snapshot.treemap_height, 224.0);
+        assert_eq!(snapshot.group_by, GroupBy::Publisher);
+        assert_eq!(
+            snapshot.collapsed_groups,
+            BTreeSet::from(["publisher:adobe".to_owned()])
+        );
+        assert!(!snapshot.column_visibility.boot);
+        assert!(!snapshot.column_visibility.version);
+        assert!(snapshot.column_visibility.quiet);
+    }
+
+    #[test]
+    fn footprint_collapse_restores_persisted_height_and_only_drag_persists() {
+        use crate::test_support::texts;
+
+        let ctx = egui::Context::default();
+        theme::install_fonts(&ctx);
+        let mut applied_theme = None;
+        let mut applied_dark = None;
+        theme::apply(
+            &ctx,
+            ThemeSetting::Light,
+            &mut applied_theme,
+            &mut applied_dark,
+        );
+        ctx.all_styles_mut(|style| style.animation_time = 0.0);
+        let mut app = test_app(&ctx);
+        let mut alpha = AppEntry::new("alpha", "Alpha", rbu_core::AppSource::Registry);
+        alpha.estimated_size_bytes = Some(100_000_000);
+        app.model.set_apps(vec![alpha]);
+        app.show_treemap = true;
+        app.treemap_height = 160.0;
+        app.settings_dirty = false;
+        let run = |ctx: &egui::Context,
+                   app: &mut RbuApp,
+                   events: Vec<egui::Event>,
+                   size: egui::Vec2|
+         -> egui::FullOutput {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
+                events,
+                ..Default::default()
+            };
+            ctx.run_ui(input, |ui| app.footprint(ui))
+        };
+        let screen = egui::vec2(1280.0, 800.0);
+        let _ = run(&ctx, &mut app, Vec::new(), screen);
+        let expanded = run(&ctx, &mut app, Vec::new(), screen);
+        assert!(texts(&expanded.shapes)
+            .iter()
+            .any(|(text, _)| text == "Alpha"));
+        assert_eq!(app.treemap_height, 160.0);
+        assert!(
+            !app.settings_dirty,
+            "layout paint must never persist height"
+        );
+
+        // Collapsing shows the header only but keeps the expanded height for
+        // the next expand — clamping to the header is layout, not preference.
+        app.show_treemap = false;
+        app.settings_dirty = false;
+        let collapsed = run(&ctx, &mut app, Vec::new(), screen);
+        assert!(!texts(&collapsed.shapes)
+            .iter()
+            .any(|(text, _)| text == "Alpha"));
+        assert_eq!(app.treemap_height, 160.0);
+        assert!(!app.settings_dirty);
+
+        app.show_treemap = true;
+        let restored = run(&ctx, &mut app, Vec::new(), screen);
+        assert!(texts(&restored.shapes)
+            .iter()
+            .any(|(text, _)| text == "Alpha"));
+        assert_eq!(app.treemap_height, 160.0);
+
+        // Probe around the painted title for the splitter's hover cursor.
+        let title_top = texts(&restored.shapes)
+            .into_iter()
+            .find(|(text, _)| text == "Disk Footprint")
+            .map(|(_, rect)| rect.top())
+            .expect("footprint title painted");
+        let mut handle_y = None;
+        let mut seen_cursor = egui::CursorIcon::Default;
+        for step in 0..=70 {
+            let y = title_top - 60.0 + step as f32;
+            let out = run(
+                &ctx,
+                &mut app,
+                vec![egui::Event::PointerMoved(egui::pos2(640.0, y))],
+                screen,
+            );
+            if out.platform_output.cursor_icon != egui::CursorIcon::Default {
+                seen_cursor = out.platform_output.cursor_icon;
+            }
+            if out.platform_output.cursor_icon == egui::CursorIcon::ResizeVertical {
+                handle_y = Some(y);
+                break;
+            }
+        }
+        let handle = egui::pos2(
+            640.0,
+            handle_y.unwrap_or_else(|| {
+                panic!(
+                    "no footprint splitter handle (title_top={title_top}, seen={seen_cursor:?}, panel_height={})",
+                    app.treemap_panel_height
+                )
+            }),
+        );
+        let _ = run(
+            &ctx,
+            &mut app,
+            vec![egui::Event::PointerMoved(handle)],
+            screen,
+        );
+        let _ = run(
+            &ctx,
+            &mut app,
+            vec![egui::Event::PointerButton {
+                pos: handle,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            }],
+            screen,
+        );
+        let end = egui::pos2(640.0, handle.y - 40.0);
+        let _ = run(&ctx, &mut app, vec![egui::Event::PointerMoved(end)], screen);
+        let _ = run(&ctx, &mut app, vec![egui::Event::PointerMoved(end)], screen);
+        let _ = run(
+            &ctx,
+            &mut app,
+            vec![egui::Event::PointerButton {
+                pos: end,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+            screen,
+        );
+        let _ = run(&ctx, &mut app, Vec::new(), screen);
+        let dragged = app.treemap_height;
+        assert!(
+            (176.0..=240.0).contains(&dragged),
+            "dragging the splitter should persist the live height, got {dragged}"
+        );
+
+        // A viewport clamp (short window) must not overwrite the persisted
+        // preference: the height only changes on actual drag frames.
+        app.settings_dirty = false;
+        let _ = run(&ctx, &mut app, Vec::new(), egui::vec2(1280.0, 300.0));
+        let _ = run(&ctx, &mut app, Vec::new(), screen);
+        assert_eq!(app.treemap_height, dragged);
+        assert_eq!(
+            app.treemap_height, dragged,
+            "returning to the tall window keeps the persisted height"
+        );
     }
 }

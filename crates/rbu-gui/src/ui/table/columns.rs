@@ -3,6 +3,8 @@
 
 use egui::Ui;
 
+use crate::state::table_prefs::ColumnVisibility;
+
 pub(super) const HEADER_HEIGHT: f32 = 32.0;
 pub(super) const ROW_HEIGHT: f32 = 34.0;
 /// Wide enough to center the 16px checkbox with even space between it and
@@ -27,6 +29,11 @@ pub(super) const CERTIFICATE_MIN: f32 = 82.0;
 pub(super) const CERTIFICATE_INITIAL: f32 = 86.0;
 pub(super) const QUIET_MIN: f32 = 70.0;
 pub(super) const QUIET_INITIAL: f32 = 76.0;
+/// Icon-only Boot column: lightning glyph for the app's startup presence.
+pub(super) const BOOT_WIDTH: f32 = 44.0;
+/// Extra breathing room required while the docked Inspector is open, so the
+/// lowest-priority columns auto-hide a little earlier on narrow windows.
+pub(super) const INSPECTOR_COMPACT_RESERVE: f32 = 96.0;
 /// Matches `ui.spacing().item_spacing.x` from `theme::apply`.
 pub(super) const COLUMN_GAP: f32 = 8.0;
 /// Width below which no weighted slack is distributed to secondary columns.
@@ -42,9 +49,11 @@ pub(super) struct TableColumns {
     pub(super) source: bool,
     pub(super) certificate: bool,
     pub(super) quiet: bool,
+    pub(super) boot: bool,
 }
 
 impl TableColumns {
+    #[cfg(test)]
     pub(super) fn all() -> Self {
         Self {
             publisher: true,
@@ -53,6 +62,7 @@ impl TableColumns {
             source: true,
             certificate: true,
             quiet: true,
+            boot: true,
         }
     }
 
@@ -66,6 +76,7 @@ impl TableColumns {
             (self.source, SOURCE_MIN),
             (self.certificate, CERTIFICATE_MIN),
             (self.quiet, QUIET_MIN),
+            (self.boot, BOOT_WIDTH),
         ] {
             if visible {
                 sum += width;
@@ -88,26 +99,46 @@ impl TableColumns {
             | u32::from(self.source) << 5
             | u32::from(self.certificate) << 6
             | u32::from(self.quiet) << 7
+            | u32::from(self.boot) << 8
     }
 }
 
-/// Drop order is fixed: Publisher, Certificate, Source, Quiet, Install date,
-/// Version. Name and Size never drop. Widths include inter-column gaps.
-pub(super) fn visible_columns(table_width: f32) -> TableColumns {
-    let mut columns = TableColumns::all();
-    if table_width >= columns.min_width() {
+/// Drop order is fixed: Version -> Quiet -> Source -> Install date -> Publisher
+/// -> Certificate -> Boot. Name, Size, checkbox and icon never drop. Widths
+/// include inter-column gaps.
+pub(super) fn visible_columns(
+    table_width: f32,
+    user: ColumnVisibility,
+    inspector_open: bool,
+) -> TableColumns {
+    let mut columns = TableColumns {
+        publisher: user.publisher,
+        version: user.version,
+        install_date: user.install_date,
+        source: user.source,
+        certificate: user.certificate,
+        quiet: user.quiet,
+        boot: user.boot,
+    };
+    let budget = if inspector_open {
+        table_width - INSPECTOR_COMPACT_RESERVE
+    } else {
+        table_width
+    };
+    if budget >= columns.min_width() {
         return columns;
     }
     for next in [
+        |c: &mut TableColumns| c.version = false,
+        |c: &mut TableColumns| c.quiet = false,
+        |c: &mut TableColumns| c.source = false,
+        |c: &mut TableColumns| c.install_date = false,
         |c: &mut TableColumns| c.publisher = false,
         |c: &mut TableColumns| c.certificate = false,
-        |c: &mut TableColumns| c.source = false,
-        |c: &mut TableColumns| c.quiet = false,
-        |c: &mut TableColumns| c.install_date = false,
-        |c: &mut TableColumns| c.version = false,
+        |c: &mut TableColumns| c.boot = false,
     ] {
         next(&mut columns);
-        if table_width >= columns.min_width() {
+        if budget >= columns.min_width() {
             break;
         }
     }

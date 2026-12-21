@@ -40,8 +40,10 @@ const SELECT_WIDTH: f32 = 42.0;
 const ICON_WIDTH: f32 = 26.0;
 const ICON_SIZE: f32 = 20.0;
 const COLUMN_GAP: f32 = 8.0;
-const NAME_MIN: f32 = 150.0;
-const COMMAND_MIN: f32 = 200.0;
+const NAME_MIN: f32 = 180.0;
+const COMMAND_MIN: f32 = 220.0;
+/// Command is user-resizable but capped so it never crushes App names.
+const COMMAND_MAX: f32 = 320.0;
 /// Owning application, shown when a startup command resolves into an install.
 const APP_MIN: f32 = 96.0;
 const SOURCE_MIN: f32 = 72.0;
@@ -494,7 +496,7 @@ struct TableView<'a> {
 mod tests {
     use super::{
         handle_keys, show, show_delete_confirm, StartupAction, StartupContext, StartupUiState,
-        COMMAND_MIN, MIN_TABLE_WIDTH,
+        COMMAND_MAX, COMMAND_MIN, MIN_TABLE_WIDTH, NAME_MIN,
     };
     use crate::state::settings::ThemeSetting;
     use crate::state::startup::{StartupFilters, StartupSort, StartupSortColumn};
@@ -1294,18 +1296,29 @@ mod tests {
     }
 
     #[test]
-    fn command_column_grows_with_the_window_on_the_same_context() {
+    fn name_column_grows_with_the_window_while_command_stays_capped() {
         // One harness, so the resize reflow sees the width change the way a
         // live window resize does instead of building a fresh table.
         let mut harness = Harness::new(state(), ThemeSetting::Light, false);
         let narrow = harness.paint(960.0, 600.0);
         let wide = harness.paint(1400.0, 600.0);
-        let narrow_width =
-            header_left(&narrow.shapes, "App") - header_left(&narrow.shapes, "Command");
-        let wide_width = header_left(&wide.shapes, "App") - header_left(&wide.shapes, "Command");
+        let narrow_name =
+            header_left(&narrow.shapes, "Command") - header_left(&narrow.shapes, "Name");
+        let wide_name = header_left(&wide.shapes, "Command") - header_left(&wide.shapes, "Name");
         assert!(
-            wide_width > narrow_width + 100.0,
-            "Command must grow with the window: {narrow_width:.1} vs {wide_width:.1}"
+            wide_name > narrow_name + 100.0,
+            "Name must take the leftover width: {narrow_name:.1} vs {wide_name:.1}"
+        );
+        let narrow_command =
+            header_left(&narrow.shapes, "App") - header_left(&narrow.shapes, "Command");
+        let wide_command = header_left(&wide.shapes, "App") - header_left(&wide.shapes, "Command");
+        assert!(
+            wide_command <= COMMAND_MAX + 2.0,
+            "Command must stay capped at {COMMAND_MAX}px: {wide_command:.1}"
+        );
+        assert!(
+            wide_command >= COMMAND_MIN - 2.0 && narrow_command >= COMMAND_MIN - 2.0,
+            "Command keeps its {COMMAND_MIN}px minimum: {narrow_command:.1} / {wide_command:.1}"
         );
         assert!(narrow.escaped.is_empty(), "{:?}", narrow.escaped);
         assert!(wide.escaped.is_empty(), "{:?}", wide.escaped);
@@ -1357,23 +1370,33 @@ mod tests {
     }
 
     #[test]
-    fn dragging_name_wide_cannot_starve_command() {
+    fn dragging_command_wide_stays_capped_and_cannot_starve_name() {
         let mut harness = Harness::new(state(), ThemeSetting::Light, false);
         let _ = harness.paint(1400.0, 600.0);
-        harness.drag_header_boundary("Command", 900.0, 1400.0, 600.0);
+        // Dragging the Command/App boundary widens Command; the column cap
+        // must stop it before it can crush the Name remainder.
+        harness.drag_header_boundary("App", 900.0, 1400.0, 600.0);
         let painted = harness.paint(1400.0, 600.0);
         assert!(painted.escaped.is_empty(), "{:?}", painted.escaped);
         assert!(painted.clipped.is_empty(), "{:?}", painted.clipped);
         assert!(
             painted.labels.iter().any(|label| label == "Command"),
-            "Command must survive a wide Name drag: {:?}",
+            "Command must survive a wide drag: {:?}",
             painted.labels
         );
         let command_width =
             header_left(&painted.shapes, "App") - header_left(&painted.shapes, "Command");
+        // Header text origins include cell padding, so allow a few px on the
+        // measured boundary differences.
         assert!(
-            command_width >= COMMAND_MIN,
-            "Command fell below its 200px minimum: {command_width:.1}"
+            (COMMAND_MIN - 8.0..=COMMAND_MAX + 8.0).contains(&command_width),
+            "Command must stay inside its {COMMAND_MIN}-{COMMAND_MAX}px band: {command_width:.1}"
+        );
+        let name_width =
+            header_left(&painted.shapes, "Command") - header_left(&painted.shapes, "Name");
+        assert!(
+            name_width >= NAME_MIN - 30.0,
+            "Name fell below its minimum after a wide Command drag: {name_width:.1}"
         );
     }
 

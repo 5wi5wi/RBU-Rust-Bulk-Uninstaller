@@ -24,6 +24,7 @@ pub mod restore;
 pub mod runner;
 pub mod safety;
 pub mod signature;
+pub mod size;
 pub mod staging;
 pub mod startup;
 pub mod update;
@@ -79,6 +80,7 @@ pub use runner::{
 pub use safety::{
     CandidateRef, ConfidenceLevel, PathRole, RegistryRole, SafetyAssessment, SafetyEngine,
 };
+pub use size::{estimate_directory_size, SizeLimits};
 pub use startup::{
     StartupEntry, StartupError, StartupFailure, StartupListing, StartupManager, StartupScope,
     StartupSource, StartupStore,
