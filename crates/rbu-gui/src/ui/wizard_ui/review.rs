@@ -11,6 +11,16 @@ pub(super) fn show(
 ) -> bool {
     let tokens = *theme::tokens(ui);
     let restart = elevation_notice(ui, wizard, elevated);
+    if wizard.is_force() {
+        notice(
+            ui,
+            Tone::Danger,
+            "Force Uninstall skips the vendor uninstaller and removes only detected leftover files, registry keys, and shortcuts. Registry backups are mandatory. This cannot be undone.",
+        );
+        ui.add_space(4.0);
+        force_confirmation_checkbox(ui, &mut wizard.force_confirmed);
+        ui.add_space(6.0);
+    }
     let mut remove = None;
     card(ui, |ui| {
         section_title(ui, "Selected apps");
@@ -30,10 +40,26 @@ pub(super) fn show(
                             .size(11.0)
                             .color(tokens.text_muted),
                         );
-                        for warning in app_warnings(app) {
-                            ui.label(RichText::new(warning).size(11.0).color(tokens.warning));
+                        if !wizard.is_force() {
+                            for warning in app_warnings(app) {
+                                ui.label(RichText::new(warning).size(11.0).color(tokens.warning));
+                            }
                         }
-                        if wizard.options.quiet_overrides.contains_key(&app.id) {
+                        if wizard.is_force() {
+                            if let Some(location) = &app.install_location {
+                                ui.label(
+                                    RichText::new(format!(
+                                        "Leftover scan root: {}",
+                                        location.display()
+                                    ))
+                                    .size(11.0)
+                                    .color(tokens.text_muted),
+                                );
+                            }
+                        }
+                        if !wizard.is_force()
+                            && wizard.options.quiet_overrides.contains_key(&app.id)
+                        {
                             ui.label(
                                 RichText::new("Custom quiet flags")
                                     .size(11.0)
@@ -93,13 +119,43 @@ pub(super) fn show(
             ),
         );
     }
+    if !wizard.force_skipped.is_empty() {
+        ui.add_space(6.0);
+        let names = wizard
+            .force_skipped
+            .iter()
+            .take(3)
+            .cloned()
+            .collect::<Vec<_>>()
+            .join(", ");
+        let more = wizard.force_skipped.len().saturating_sub(3);
+        let suffix = if more > 0 {
+            format!(" and {more} more")
+        } else {
+            String::new()
+        };
+        notice(
+            ui,
+            Tone::Warning,
+            &format!(
+                "Skipped {} app(s) that Force Uninstall cannot safely remove: {names}{suffix}.",
+                wizard.force_skipped.len()
+            ),
+        );
+    }
     ui.add_space(8.0);
     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-        if ui
-            .add_enabled_ui(!wizard.apps.is_empty(), |ui| primary_button(ui, "Next"))
-            .inner
-            .clicked()
-        {
+        let next = ui
+            .add_enabled_ui(wizard.can_start(), |ui| primary_button(ui, "Next"))
+            .inner;
+        let next = if wizard.is_force() && !wizard.force_confirmed {
+            next.on_disabled_hover_text(
+                "Confirm that you understand Force Uninstall skips the native uninstaller",
+            )
+        } else {
+            next
+        };
+        if next.clicked() {
             wizard.begin_options();
         }
         if ghost_button(ui, "Cancel").clicked() {
@@ -107,6 +163,23 @@ pub(super) fn show(
         }
     });
     restart
+}
+
+fn force_confirmation_checkbox(ui: &mut Ui, confirmed: &mut bool) -> egui::Response {
+    let before = *confirmed;
+    let response = ui.checkbox(
+        confirmed,
+        "I understand Force Uninstall skips the native uninstaller",
+    );
+    // egui treats Enter as a primary click for focused widgets. Force Review
+    // reserves its checkbox for an explicit pointer click or Space, so undo
+    // any Enter-driven toggle before it can satisfy `can_start`.
+    if response.has_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter)) {
+        *confirmed = before;
+    }
+    response.on_hover_text(
+        "Required before a Force Uninstall run can start. Click or press Space with the checkbox focused; Enter never confirms it.",
+    )
 }
 
 fn app_warnings(app: &AppEntry) -> Vec<String> {
@@ -151,5 +224,54 @@ trait AppSourceLabel {
 impl AppSourceLabel for AppEntry {
     fn source_label(&self) -> &'static str {
         crate::state::sort::source_label(self.source)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::force_confirmation_checkbox;
+    use egui::{Context, Event, Key, Modifiers, RawInput};
+
+    fn key_event(key: Key) -> Event {
+        Event::Key {
+            key,
+            physical_key: Some(key),
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        }
+    }
+
+    #[test]
+    fn enter_never_confirms_force_checkbox_while_space_does() {
+        let ctx = Context::default();
+        let mut confirmed = false;
+        let _ = ctx.run_ui(RawInput::default(), |ui| {
+            let response = force_confirmation_checkbox(ui, &mut confirmed);
+            response.request_focus();
+        });
+        let _ = ctx.run_ui(
+            RawInput {
+                events: vec![key_event(Key::Enter)],
+                ..Default::default()
+            },
+            |ui| {
+                let _ = force_confirmation_checkbox(ui, &mut confirmed);
+            },
+        );
+        assert!(
+            !confirmed,
+            "Enter must not confirm the Force Review checkbox"
+        );
+        let _ = ctx.run_ui(
+            RawInput {
+                events: vec![key_event(Key::Space)],
+                ..Default::default()
+            },
+            |ui| {
+                let _ = force_confirmation_checkbox(ui, &mut confirmed);
+            },
+        );
+        assert!(confirmed, "Space toggles the focused Force Review checkbox");
     }
 }

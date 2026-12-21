@@ -16,7 +16,7 @@ use crate::state::sort::source_label;
 use crate::state::table_prefs::{ColumnVisibility, GroupBy, HoverSync};
 use crate::state::tools::ToolsState;
 use crate::state::view_model::{format_size, AppListModel};
-use crate::state::wizard::{WizardOptions, WizardPreferences, WizardState};
+use crate::state::wizard::{UninstallMode, WizardOptions, WizardPreferences, WizardState};
 use crate::theme;
 use crate::ui;
 use crate::ui::chrome::WindowAction;
@@ -85,6 +85,7 @@ pub struct RbuApp {
     sidebar_collapsed: bool,
     inspector_width: f32,
     classic_bcu_row_tint: bool,
+    custom_portable_folders: Vec<std::path::PathBuf>,
     settings_modal_open: bool,
     inspector_last_app: Option<String>,
     treemap_height: f32,
@@ -110,6 +111,10 @@ pub struct RbuApp {
     window: Option<WindowPlacement>,
     /// When the live rectangle last changed, so saves stay debounced.
     window_dirty_at: Option<Instant>,
+    /// Target Window crosshair armed (click-to-arm or an unfinished drag).
+    target_drag_active: bool,
+    /// A native folder picker is open on the worker for portable folders.
+    portable_folder_dialog_open: bool,
 }
 
 /// The persisted UI state, applied before the first frame so the worker's
@@ -126,6 +131,7 @@ struct SavedUiState {
     sidebar_collapsed: bool,
     inspector_width: f32,
     classic_bcu_row_tint: bool,
+    custom_portable_folders: Vec<std::path::PathBuf>,
     treemap_height: f32,
     group_by: GroupBy,
     collapsed_groups: BTreeSet<String>,
@@ -152,6 +158,7 @@ impl SavedUiState {
             sidebar_collapsed,
             inspector_width,
             classic_bcu_row_tint,
+            custom_portable_folders,
             treemap_height,
             group_by,
             collapsed_groups,
@@ -179,6 +186,7 @@ impl SavedUiState {
             sidebar_collapsed,
             inspector_width,
             classic_bcu_row_tint,
+            custom_portable_folders,
             treemap_height,
             group_by,
             collapsed_groups,
@@ -259,6 +267,7 @@ impl RbuApp {
             sidebar_collapsed: saved.sidebar_collapsed,
             inspector_width: saved.inspector_width,
             classic_bcu_row_tint: saved.classic_bcu_row_tint,
+            custom_portable_folders: saved.custom_portable_folders,
             settings_modal_open: false,
             inspector_last_app: None,
             treemap_height: saved.treemap_height,
@@ -274,6 +283,8 @@ impl RbuApp {
             scroll_to_focused: None,
             window,
             window_dirty_at: None,
+            target_drag_active: false,
+            portable_folder_dialog_open: false,
         }
     }
 
@@ -394,6 +405,7 @@ impl eframe::App for RbuApp {
         let ctx = ui.ctx().clone();
         let closing = ctx.input(|input| input.viewport().close_requested());
         self.drain_events(&ctx);
+        self.handle_dropped_files(&ctx);
         self.record_wizard_history();
         self.apply_pending_reboot_history_update();
         self.sync_hidden_view();

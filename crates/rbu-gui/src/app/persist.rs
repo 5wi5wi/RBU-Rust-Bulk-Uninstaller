@@ -26,6 +26,7 @@ impl RbuApp {
             sidebar_collapsed: self.sidebar_collapsed,
             inspector_width: self.inspector_width,
             classic_bcu_row_tint: self.classic_bcu_row_tint,
+            custom_portable_folders: self.custom_portable_folders.clone(),
             treemap_height: self.treemap_height,
             group_by: self.group_by,
             collapsed_groups: self.collapsed_groups.clone(),

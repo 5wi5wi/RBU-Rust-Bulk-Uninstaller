@@ -10,10 +10,16 @@ use rbu_core::ports::{
     RealFileSystem, RealFileWriter, RebootDeleter, RegistryReader, RegistryWriter,
     RestorePointService, ShortcutResolver, SignatureVerifier,
 };
+use rbu_core::providers::{
+    AppxAppProvider, ChocolateyAppProvider, EaAppProvider, EpicAppProvider, GogAppProvider,
+    MsiAppProvider, OrphanScanner, RegistryAppProvider, ScoopAppProvider, SteamAppProvider,
+    UbisoftAppProvider, WingetAppProvider,
+};
 use rbu_core::runner::{ProcessControl, ProcessLauncher, Sleeper, SystemSleeper};
+use rbu_core::signature::SignatureVerification;
 use rbu_core::{
-    CleanupEngine, CleanupOptions, DiscoveryEngine, DiscoveryOptions, DiscoverySources,
-    StartupManager, StartupStore, SystemPaths,
+    AppProvider, CleanupEngine, CleanupOptions, DiscoveryEngine, DiscoveryOptions,
+    InstallerHeuristics, StartupManager, StartupStore, SystemPaths,
 };
 use rbu_win32::{
     Win32AppxPackages, Win32AppxRemover, Win32Elevation, Win32KnownFolders, Win32MsiProducts,
@@ -58,17 +64,7 @@ impl GuiRuntime {
         let writer: Arc<dyn FileWriter> = Arc::new(RealFileWriter);
 
         let verifier: Arc<dyn SignatureVerifier> = Arc::new(Win32SignatureVerifier::new());
-        let discovery = DiscoveryEngine::default_windows(
-            DiscoverySources {
-                fs: fs.clone(),
-                registry: registry.clone(),
-                msi_products: Arc::new(Win32MsiProducts::new()),
-                appx_packages: Arc::new(Win32AppxPackages::new()),
-                signature_verifier: verifier.clone(),
-            },
-            &paths,
-            DiscoveryOptions::default(),
-        );
+        let discovery = build_discovery_engine(&fs, &registry, &verifier, &paths, &[]);
 
         let store: Arc<dyn StartupStore> = Arc::new(Win32StartupStore::new(&paths));
         let startup = StartupManager::new(store);
@@ -108,6 +104,18 @@ impl GuiRuntime {
             sleeper: self.sleeper.clone(),
             elevated: self.elevated,
         }
+    }
+
+    /// Rebuild discovery with a new set of custom portable folders. The next
+    /// scan (driven by the worker) then includes them in the orphan pass.
+    pub fn set_portable_folders(&mut self, folders: &[PathBuf]) {
+        self.discovery = build_discovery_engine(
+            &self.fs,
+            &self.registry,
+            &self.signature_verifier,
+            &self.paths,
+            folders,
+        );
     }
 
     pub fn junk_scanner(&self) -> JunkScanner {
@@ -168,4 +176,45 @@ fn now_seconds() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |duration| duration.as_secs())
+}
+
+fn build_discovery_engine(
+    fs: &Arc<dyn FileSystem>,
+    registry: &Arc<dyn RegistryReader>,
+    signature_verifier: &Arc<dyn SignatureVerifier>,
+    paths: &SystemPaths,
+    custom_folders: &[PathBuf],
+) -> DiscoveryEngine {
+    let providers: Vec<Box<dyn AppProvider>> = vec![
+        Box::new(RegistryAppProvider::new(registry.clone())),
+        Box::new(MsiAppProvider::new(Arc::new(Win32MsiProducts::new()))),
+        Box::new(AppxAppProvider::new(Arc::new(Win32AppxPackages::new()))),
+        Box::new(WingetAppProvider::new(
+            fs.clone(),
+            paths.winget_packages.clone(),
+        )),
+        Box::new(ScoopAppProvider::new(fs.clone(), paths.scoop_root.clone())),
+        Box::new(ChocolateyAppProvider::new(
+            fs.clone(),
+            paths.chocolatey_lib.clone(),
+        )),
+        Box::new(SteamAppProvider::new(fs.clone(), paths.steam_root.clone())),
+        Box::new(EpicAppProvider::new(
+            fs.clone(),
+            paths.epic_manifests.clone(),
+        )),
+        Box::new(GogAppProvider::new(registry.clone())),
+        Box::new(EaAppProvider::new(registry.clone())),
+        Box::new(UbisoftAppProvider::new(registry.clone())),
+    ];
+    let orphan = OrphanScanner::new_with_custom_dirs(fs.clone(), paths, custom_folders.to_vec());
+    let signatures = SignatureVerification::new(fs.clone(), signature_verifier.clone());
+    let heuristics = InstallerHeuristics::new(fs.clone());
+    DiscoveryEngine::new(
+        providers,
+        Some(orphan),
+        Some(signatures),
+        DiscoveryOptions::default(),
+    )
+    .with_heuristics(heuristics)
 }

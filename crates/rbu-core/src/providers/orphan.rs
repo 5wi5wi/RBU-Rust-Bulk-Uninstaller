@@ -43,15 +43,20 @@ const GENERIC_DIRECTORIES: &[&str] = &[
     "xboxservice",
 ];
 
+/// Deterministic cap on directory entries inspected per custom portable root.
+const MAX_CUSTOM_ROOT_ENTRIES: usize = 2000;
+
 /// Finds install directories that no provider claimed as installed software.
 pub struct OrphanScanner {
     fs: Arc<dyn FileSystem>,
     roots: Vec<PathBuf>,
+    /// Extra user-configured portable application folders (already validated).
+    custom_roots: Vec<PathBuf>,
 }
 
 impl OrphanScanner {
     pub fn new(fs: Arc<dyn FileSystem>, paths: &SystemPaths) -> Self {
-        let roots = [
+        let default_roots: Vec<PathBuf> = [
             paths.program_files.clone(),
             paths.program_files_x86.clone(),
             paths
@@ -62,11 +67,64 @@ impl OrphanScanner {
         .into_iter()
         .flatten()
         .collect();
-        Self { fs, roots }
+        Self {
+            fs,
+            roots: default_roots,
+            custom_roots: Vec::new(),
+        }
     }
 
     pub fn with_roots(fs: Arc<dyn FileSystem>, roots: Vec<PathBuf>) -> Self {
-        Self { fs, roots }
+        Self {
+            fs,
+            roots,
+            custom_roots: Vec::new(),
+        }
+    }
+
+    /// Build a scanner that also scans user-configured portable folders.
+    ///
+    /// Invalid entries (missing, not a directory, or reparse points) and
+    /// folders already among the default roots are ignored. Custom roots are
+    /// scanned with a bounded entry count so a huge folder cannot block
+    /// discovery.
+    pub fn new_with_custom_dirs(
+        fs: Arc<dyn FileSystem>,
+        paths: &SystemPaths,
+        custom_dirs: Vec<PathBuf>,
+    ) -> Self {
+        let mut scanner = Self::new(fs.clone(), paths);
+        scanner.custom_roots = scanner.validated_custom_roots(&custom_dirs);
+        scanner
+    }
+
+    /// Builder form of [`Self::new_with_custom_dirs`] for callers that already
+    /// have a scanner (e.g. built with [`Self::with_roots`]).
+    pub fn with_custom_dirs(mut self, custom_dirs: Vec<PathBuf>) -> Self {
+        self.custom_roots = self.validated_custom_roots(&custom_dirs);
+        self
+    }
+
+    fn validated_custom_roots(&self, custom_dirs: &[PathBuf]) -> Vec<PathBuf> {
+        let default_keys: std::collections::HashSet<String> = self
+            .roots
+            .iter()
+            .map(|root| normalize_path_key(root))
+            .collect();
+        let mut seen = default_keys;
+        let mut validated = Vec::new();
+        for dir in custom_dirs {
+            let key = normalize_path_key(dir);
+            if key.is_empty() || !seen.insert(key) {
+                continue;
+            }
+            if !self.fs.is_dir(dir) || self.fs.is_reparse_point(dir) {
+                tracing::warn!(path = %dir.display(), "ignoring invalid custom portable folder");
+                continue;
+            }
+            validated.push(dir.clone());
+        }
+        validated
     }
 
     /// Scan after the provider pass so claimed install locations can be excluded.
@@ -95,38 +153,31 @@ impl OrphanScanner {
             .filter_map(|app| KnownName::new(&app.display_name))
             .collect();
 
-        let candidates: Vec<(PathBuf, String, String)> = self
+        let mut candidates: Vec<(PathBuf, String, String)> = self
             .roots
             .iter()
             .filter(|root| self.fs.is_dir(root))
-            .flat_map(|root| match self.fs.read_dir(root) {
-                Ok(entries) => entries,
-                Err(error) => {
-                    tracing::warn!(path = %root.display(), error = %error, "failed to scan orphan root");
-                    Vec::new()
-                }
-            })
-            .filter_map(|entry| {
-                if !entry.is_dir {
-                    return None;
-                }
-                let name = entry.path.file_name().and_then(|name| name.to_str())?.to_string();
-                if name.starts_with('.') || is_generic_directory(&name) {
-                    return None;
-                }
-                if matches_known_name(&name, &known_names) {
-                    return None;
-                }
-                let candidate = normalize_path_key(&entry.path);
-                if claimed
-                    .iter()
-                    .any(|claimed_path| paths_overlap(claimed_path, &candidate))
-                {
-                    return None;
-                }
-                Some((entry.path, name, candidate))
-            })
+            .flat_map(|root| self.read_candidate_entries(root, None))
             .collect();
+
+        for root in &self.custom_roots {
+            candidates.extend(self.read_candidate_entries(root, Some(MAX_CUSTOM_ROOT_ENTRIES)));
+        }
+
+        candidates.retain(|(path, name, candidate)| {
+            if !self.fs.is_dir(path) || self.fs.is_reparse_point(path) {
+                return false;
+            }
+            if name.starts_with('.') || is_generic_directory(name) {
+                return false;
+            }
+            if matches_known_name(name, &known_names) {
+                return false;
+            }
+            !claimed
+                .iter()
+                .any(|claimed_path| paths_overlap(claimed_path, candidate))
+        });
 
         let orphans = candidates
             .into_par_iter()
@@ -173,15 +224,64 @@ impl OrphanScanner {
         }
     }
 
+    /// List immediate child directories of a root as candidate entries.
+    ///
+    /// `cap` bounds custom roots (default roots keep their historical unbounded
+    /// behavior). Entries that are reparse points are skipped so a junction or
+    /// symlink cannot escape the root or form a traversal loop.
+    fn read_candidate_entries(
+        &self,
+        root: &Path,
+        cap: Option<usize>,
+    ) -> Vec<(PathBuf, String, String)> {
+        let entries = match self.fs.read_dir_meta(root) {
+            Ok(entries) => entries,
+            Err(error) => {
+                tracing::warn!(path = %root.display(), error = %error, "failed to scan orphan root");
+                return Vec::new();
+            }
+        };
+        let mut candidates = Vec::new();
+        let mut scanned = 0usize;
+        for entry in entries {
+            if !entry.is_dir || entry.is_reparse_point {
+                continue;
+            }
+            if let Some(cap) = cap {
+                if scanned >= cap {
+                    tracing::warn!(
+                        path = %root.display(),
+                        cap,
+                        "custom portable root entry cap reached; truncating scan"
+                    );
+                    break;
+                }
+                scanned += 1;
+            }
+            let key = normalize_path_key(&entry.path);
+            let name = entry
+                .path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .map(str::to_string);
+            let Some(name) = name else {
+                continue;
+            };
+            candidates.push((entry.path, name, key));
+        }
+        candidates
+    }
+
     fn contains_executable(&self, directory: &Path, depth: u8) -> bool {
-        if depth == 0 {
+        if depth == 0 || self.fs.is_reparse_point(directory) {
             return false;
         }
-        let Ok(entries) = self.fs.read_dir(directory) else {
+        let Ok(entries) = self.fs.read_dir_meta(directory) else {
             return false;
         };
         if entries.iter().any(|entry| {
             entry.is_file
+                && !entry.is_reparse_point
                 && entry
                     .path
                     .extension()
@@ -192,7 +292,7 @@ impl OrphanScanner {
         }
         entries
             .iter()
-            .filter(|entry| entry.is_dir)
+            .filter(|entry| entry.is_dir && !entry.is_reparse_point)
             .any(|entry| self.contains_executable(&entry.path, depth - 1))
     }
 }
@@ -389,5 +489,115 @@ mod tests {
         );
         let orphans = scanner(root).discover(&[]).unwrap();
         assert!(orphans.is_empty());
+    }
+
+    fn paths(root: &Path) -> SystemPaths {
+        SystemPaths {
+            program_files: Some(root.join("Program Files")),
+            program_files_x86: Some(root.join("Program Files (x86)")),
+            local_appdata: Some(root.join(r"AppData\Local")),
+            ..SystemPaths::default()
+        }
+    }
+
+    fn custom_scanner(root: &Path, custom_dirs: Vec<PathBuf>) -> OrphanScanner {
+        OrphanScanner::new_with_custom_dirs(Arc::new(RealFileSystem), &paths(root), custom_dirs)
+    }
+
+    #[test]
+    fn custom_portable_folder_is_discovered() {
+        let temp = TempDir::new().unwrap();
+        let root = temp.path();
+        let custom = root.join("PortableApps");
+        touch_exe(&custom, r"PortableTool\PortableTool.exe");
+
+        let orphans = custom_scanner(root, vec![custom]).discover(&[]).unwrap();
+        assert_eq!(orphans.len(), 1);
+        assert_eq!(orphans[0].display_name, "PortableTool");
+    }
+
+    #[test]
+    fn missing_and_file_custom_dirs_are_ignored() {
+        let temp = TempDir::new().unwrap();
+        let root = temp.path();
+        let missing = root.join("DoesNotExist");
+        let file = root.join("afile.txt");
+        std::fs::write(&file, b"not a dir").unwrap();
+
+        let orphans = custom_scanner(root, vec![missing, file])
+            .discover(&[])
+            .unwrap();
+        assert!(orphans.is_empty());
+    }
+
+    #[test]
+    fn custom_dir_equal_to_default_root_is_deduped() {
+        let temp = TempDir::new().unwrap();
+        let root = temp.path();
+        let program_files = root.join("Program Files");
+        touch_exe(&program_files, r"UniquePortable\tool.exe");
+
+        let orphans = custom_scanner(root, vec![program_files.clone()])
+            .discover(&[])
+            .unwrap();
+        // Without dedupe this would be discovered twice.
+        assert_eq!(orphans.len(), 1);
+        assert_eq!(orphans[0].display_name, "UniquePortable");
+    }
+
+    #[test]
+    fn claimed_install_location_in_custom_dir_is_excluded() {
+        let temp = TempDir::new().unwrap();
+        let root = temp.path();
+        let custom = root.join("PortableApps");
+        let install = custom.join("ClaimedPortable");
+        touch_exe(&custom, r"ClaimedPortable\tool.exe");
+
+        let mut known = AppEntry::new("reg:custom", "Claimed Portable", AppSource::Registry);
+        known.install_location = Some(install);
+        let orphans = custom_scanner(root, vec![custom])
+            .discover(&[known])
+            .unwrap();
+        assert!(orphans.is_empty());
+    }
+
+    #[test]
+    fn custom_root_entry_cap_bounds_scan() {
+        use crate::test_support::InMemoryFileSystem;
+
+        let root = PathBuf::from(r"C:\Root");
+        let custom = root.join("Portable");
+        let mut fs = InMemoryFileSystem::new().with_dir(&custom);
+        for index in 0..(MAX_CUSTOM_ROOT_ENTRIES + 5) {
+            let name = format!("App{index:04}");
+            let dir = custom.join(&name);
+            fs = fs.with_file(dir.join(format!("{name}.exe")), b"exe");
+        }
+
+        let scanner =
+            OrphanScanner::new_with_custom_dirs(Arc::new(fs), &paths(&root), vec![custom]);
+        let orphans = scanner.discover(&[]).unwrap();
+        assert_eq!(orphans.len(), MAX_CUSTOM_ROOT_ENTRIES);
+    }
+
+    #[test]
+    fn reparse_points_are_not_scanned() {
+        use crate::test_support::InMemoryFileSystem;
+
+        let root = PathBuf::from(r"C:\Root");
+        let custom = root.join("Portable");
+        let junction = custom.join("JunctionApp");
+        let normal = custom.join("NormalApp");
+        let fs = InMemoryFileSystem::new()
+            .with_dir(&custom)
+            .with_reparse_point(&junction)
+            .with_file(junction.join("junction.exe"), b"exe")
+            .with_file(normal.join("normal.exe"), b"exe");
+
+        let scanner =
+            OrphanScanner::new_with_custom_dirs(Arc::new(fs), &paths(&root), vec![custom]);
+        let orphans = scanner.discover(&[]).unwrap();
+        assert_eq!(orphans.len(), 1);
+        assert_eq!(orphans[0].display_name, "NormalApp");
     }
 }

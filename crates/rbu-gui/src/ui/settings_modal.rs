@@ -1,22 +1,29 @@
 //! Dedicated Settings modal (Phase 1): the four persisted uninstall defaults
 //! moved out of the Tools popup, plus the opt-in classic BCU row tint.
 
+use std::path::PathBuf;
+
 use egui::{Align, Context, Id, Label, Layout, RichText, Sense, Ui};
 
 use crate::state::wizard::WizardPreferences;
 use crate::theme;
-use crate::ui::{fluent_checkbox, modal, primary_button, section_title};
+use crate::ui::{fluent_checkbox, modal, primary_button, secondary_button, section_title};
 
 pub const SETTINGS_MODAL_ID: &str = "rbu.settings.modal";
 pub const SETTINGS_MODAL_WIDTH: f32 = 440.0;
 
 /// Values produced by one Settings modal frame. `dirty` is true when any
 /// preference or the classic tint changed; the caller persists it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct SettingsModalOutput {
     pub dirty: bool,
     pub preferences: WizardPreferences,
     pub classic_bcu_row_tint: bool,
+    /// "Add folder…" was clicked; the app asks the worker to open the native
+    /// folder picker.
+    pub add_folder: bool,
+    /// A folder row's Remove button was clicked; `portable_folders` was updated.
+    pub folders_changed: bool,
 }
 
 fn toggle_row(ui: &mut Ui, checked: &mut bool, label: &str, tooltip: &str) -> bool {
@@ -47,17 +54,23 @@ pub fn show(
     open: &mut bool,
     preferences: &mut WizardPreferences,
     classic_bcu_row_tint: &mut bool,
+    portable_folders: &mut Vec<PathBuf>,
+    add_folder_pending: bool,
 ) -> SettingsModalOutput {
     if !*open {
         return SettingsModalOutput {
             dirty: false,
             preferences: *preferences,
             classic_bcu_row_tint: *classic_bcu_row_tint,
+            add_folder: false,
+            folders_changed: false,
         };
     }
     let mut prefs = *preferences;
     let mut tint = *classic_bcu_row_tint;
     let mut dirty = false;
+    let mut add_folder = false;
+    let mut folders_changed = false;
     let mut close_clicked = false;
     let close_requested = modal::show(
         ctx,
@@ -124,6 +137,69 @@ pub fn show(
                 .color(tokens.text_faint),
             );
 
+            ui.add_space(12.0);
+            section_title(ui, "Portable app folders");
+            ui.add_space(4.0);
+            ui.label(
+                RichText::new(
+                    "Extra folders scanned for portable apps. Removing a folder never deletes its files.",
+                )
+                .size(11.0)
+                .color(tokens.text_faint),
+            );
+            ui.add_space(4.0);
+            if portable_folders.is_empty() {
+                ui.label(
+                    RichText::new("No custom portable folders yet.")
+                        .size(11.5)
+                        .color(tokens.text_muted),
+                );
+            } else {
+                let mut remove_index = None;
+                for (index, folder) in portable_folders.iter().enumerate() {
+                    ui.horizontal(|ui| {
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if crate::ui::ghost_button(ui, "Remove").clicked() {
+                                remove_index = Some(index);
+                            }
+                            let path = folder.display().to_string();
+                            ui.add(
+                                Label::new(RichText::new(&path).size(11.5).color(tokens.text))
+                                    .truncate(),
+                            )
+                            .on_hover_text(path);
+                        });
+                    });
+                }
+                if let Some(index) = remove_index {
+                    if index < portable_folders.len() {
+                        portable_folders.remove(index);
+                        folders_changed = true;
+                    }
+                }
+            }
+            ui.add_space(4.0);
+            let add = ui
+                .add_enabled_ui(!add_folder_pending, |ui| {
+                    secondary_button(ui, "Add folder…")
+                })
+                .inner;
+            let add = if add_folder_pending {
+                add.on_disabled_hover_text("Choose a folder in the Windows dialog…")
+            } else {
+                add.on_hover_text("Choose a folder to scan for portable apps")
+            };
+            if add.clicked() {
+                add_folder = true;
+            }
+            if add_folder_pending {
+                ui.label(
+                    RichText::new("Folder picker is open…")
+                        .size(11.0)
+                        .color(tokens.text_muted),
+                );
+            }
+
             modal::footer(ui, |ui| {
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if primary_button(ui, "Done").clicked() {
@@ -145,6 +221,8 @@ pub fn show(
         dirty,
         preferences: *preferences,
         classic_bcu_row_tint: *classic_bcu_row_tint,
+        add_folder,
+        folders_changed,
     }
 }
 
@@ -160,10 +238,13 @@ mod tests {
         let mut open = false;
         let mut prefs = WizardPreferences::default();
         let mut tint = false;
-        let out = show(&ctx, &mut open, &mut prefs, &mut tint);
+        let mut folders = Vec::new();
+        let out = show(&ctx, &mut open, &mut prefs, &mut tint, &mut folders, false);
         assert!(!out.dirty);
         assert_eq!(out.preferences, prefs);
         assert!(!out.classic_bcu_row_tint);
+        assert!(!out.add_folder);
+        assert!(!out.folders_changed);
     }
 
     #[test]
@@ -173,7 +254,15 @@ mod tests {
                 let mut open = true;
                 let mut prefs = WizardPreferences::default();
                 let mut tint = false;
-                let _ = show(ui.ctx(), &mut open, &mut prefs, &mut tint);
+                let mut folders = Vec::new();
+                let _ = show(
+                    ui.ctx(),
+                    &mut open,
+                    &mut prefs,
+                    &mut tint,
+                    &mut folders,
+                    false,
+                );
             });
             let labels: Vec<String> = texts(&shapes).into_iter().map(|(text, _)| text).collect();
             for expected in [
@@ -185,6 +274,9 @@ mod tests {
                 "Back up registry leftovers before cleanup",
                 "Appearance",
                 "Classic BCU row tinting",
+                "Portable app folders",
+                "No custom portable folders yet.",
+                "Add folder…",
                 "Done",
             ] {
                 assert!(
@@ -197,12 +289,51 @@ mod tests {
     }
 
     #[test]
+    fn portable_folders_render_with_remove_and_picker_state() {
+        let shapes = paint(960.0, 720.0, ThemeSetting::Light, |ui| {
+            let mut open = true;
+            let mut prefs = WizardPreferences::default();
+            let mut tint = false;
+            let mut folders = vec![PathBuf::from(r"D:\Portable")];
+            let _ = show(
+                ui.ctx(),
+                &mut open,
+                &mut prefs,
+                &mut tint,
+                &mut folders,
+                true,
+            );
+        });
+        let labels: Vec<String> = texts(&shapes).into_iter().map(|(text, _)| text).collect();
+        for expected in [
+            "Portable app folders",
+            r"D:\Portable",
+            "Remove",
+            "Add folder…",
+            "Folder picker is open…",
+        ] {
+            assert!(
+                labels.iter().any(|label| label == expected),
+                "missing portable folder UI {expected:?}"
+            );
+        }
+    }
+
+    #[test]
     fn settings_modal_card_fits_narrow_viewport() {
         let shapes = paint(480.0, 640.0, ThemeSetting::Light, |ui| {
             let mut open = true;
             let mut prefs = WizardPreferences::default();
             let mut tint = false;
-            let _ = show(ui.ctx(), &mut open, &mut prefs, &mut tint);
+            let mut folders = Vec::new();
+            let _ = show(
+                ui.ctx(),
+                &mut open,
+                &mut prefs,
+                &mut tint,
+                &mut folders,
+                false,
+            );
         });
         let cards = rects_with_radius(&shapes, 8);
         assert!(!cards.is_empty());
@@ -226,6 +357,7 @@ mod tests {
         let mut open = true;
         let mut prefs = WizardPreferences::default();
         let mut tint = false;
+        let mut folders = Vec::new();
         let mut output = SettingsModalOutput::default();
         let mut full = None;
         for _ in 0..4 {
@@ -235,7 +367,14 @@ mod tests {
                     ..Default::default()
                 },
                 |ui| {
-                    output = show(ui.ctx(), &mut open, &mut prefs, &mut tint);
+                    output = show(
+                        ui.ctx(),
+                        &mut open,
+                        &mut prefs,
+                        &mut tint,
+                        &mut folders,
+                        false,
+                    );
                 },
             ));
         }
@@ -270,7 +409,14 @@ mod tests {
                     ..Default::default()
                 },
                 |ui| {
-                    output = show(ui.ctx(), &mut open, &mut prefs, &mut tint);
+                    output = show(
+                        ui.ctx(),
+                        &mut open,
+                        &mut prefs,
+                        &mut tint,
+                        &mut folders,
+                        false,
+                    );
                 },
             );
             dirty_any |= output.dirty;
@@ -298,13 +444,21 @@ mod tests {
         let mut open = true;
         let mut prefs = WizardPreferences::default();
         let mut tint = false;
+        let mut folders = Vec::new();
         let _ = ctx.run_ui(
             egui::RawInput {
                 screen_rect: Some(rect),
                 ..Default::default()
             },
             |ui| {
-                let _ = show(ui.ctx(), &mut open, &mut prefs, &mut tint);
+                let _ = show(
+                    ui.ctx(),
+                    &mut open,
+                    &mut prefs,
+                    &mut tint,
+                    &mut folders,
+                    false,
+                );
             },
         );
         let _ = ctx.run_ui(
@@ -320,7 +474,14 @@ mod tests {
                 ..Default::default()
             },
             |ui| {
-                let _ = show(ui.ctx(), &mut open, &mut prefs, &mut tint);
+                let _ = show(
+                    ui.ctx(),
+                    &mut open,
+                    &mut prefs,
+                    &mut tint,
+                    &mut folders,
+                    false,
+                );
             },
         );
         assert!(!open);

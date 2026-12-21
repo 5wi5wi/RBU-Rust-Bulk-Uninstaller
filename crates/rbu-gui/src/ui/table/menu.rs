@@ -254,6 +254,24 @@ pub(super) fn show(response: egui::Response, view: &mut RowView<'_>) {
                     .push(RowAction::Uninstall(view.app_id.to_owned()));
                 ui.close();
             }
+            let force_block = crate::state::view_model::force_block_reason(view.app, protected);
+            let force = ui.add_enabled(
+                !protected && force_block.is_none(),
+                egui::Button::new("Force Uninstall"),
+            );
+            let force = if protected {
+                force.on_disabled_hover_text("Unprotect the app to uninstall it")
+            } else if let Some(reason) = force_block.as_deref() {
+                force.on_disabled_hover_text(reason)
+            } else {
+                force
+                    .on_hover_text("Skip the vendor uninstaller and remove only detected leftovers")
+            };
+            if force.clicked() {
+                view.actions
+                    .push(RowAction::ForceUninstall(view.app_id.to_owned()));
+                ui.close();
+            }
         }
     });
 }

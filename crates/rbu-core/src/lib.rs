@@ -12,6 +12,7 @@ pub mod dedupe;
 pub mod engine;
 pub mod error;
 pub mod export;
+pub mod force;
 pub mod heuristics;
 pub mod junk;
 pub mod model;
@@ -46,6 +47,7 @@ pub use error::ProviderError;
 pub use export::{
     app_id_list, csv_bytes, installer_name, json_bytes, parse_app_id_list, source_name,
 };
+pub use force::{force_eligibility, ForceIneligibility};
 pub use heuristics::InstallerHeuristics;
 pub use junk::{
     CleanupEngine, CleanupOptions, CleanupReport, CleanupResult, CleanupStatus, JunkCandidate,

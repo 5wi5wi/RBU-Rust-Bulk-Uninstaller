@@ -14,7 +14,8 @@ use windows::core::{Error as CoreError, PCWSTR, PWSTR};
 use windows::Win32::System::Com::{CoCreateInstance, CoTaskMemFree, CLSCTX_ALL};
 use windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
 use windows::Win32::UI::Shell::{
-    FileSaveDialog, IFileSaveDialog, IShellItem, FOS_OVERWRITEPROMPT, FOS_PATHMUSTEXIST,
+    FileOpenDialog, FileSaveDialog, IFileOpenDialog, IFileSaveDialog, IShellItem,
+    FOS_FORCEFILESYSTEM, FOS_OVERWRITEPROMPT, FOS_PATHMUSTEXIST, FOS_PICKFOLDERS,
     SIGDN_FILESYSPATH,
 };
 use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
@@ -150,6 +151,54 @@ pub fn save_export_file(
     handle
         .join()
         .map_err(|_| Win32Error::Message("the file dialog thread panicked".into()))?
+}
+
+/// Shows the native folder picker on a dedicated background STA thread and
+/// blocks the caller until it closes. `Ok(None)` means the user cancelled.
+pub fn pick_folder() -> Result<Option<PathBuf>, Win32Error> {
+    let handle = std::thread::Builder::new()
+        .name("rbu-folder-dialog".into())
+        .spawn(run_folder_dialog)
+        .map_err(|error| {
+            Win32Error::Message(format!("failed to start the folder picker thread: {error}"))
+        })?;
+    handle
+        .join()
+        .map_err(|_| Win32Error::Message("the folder picker thread panicked".into()))?
+}
+
+fn run_folder_dialog() -> Result<Option<PathBuf>, Win32Error> {
+    let _apartment = init_apartment()?;
+    // SAFETY: standard COM activation of the documented FileOpenDialog CLSID
+    // on this thread's STA; the interface never leaves this thread.
+    let dialog: IFileOpenDialog = unsafe { CoCreateInstance(&FileOpenDialog, None, CLSCTX_ALL) }
+        .map_err(|error| dialog_error("could not create the folder picker", error))?;
+    // SAFETY: `dialog` is a live interface and the flags are documented.
+    unsafe {
+        dialog
+            .SetOptions(FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST)
+            .map_err(|error| dialog_error("could not configure the folder picker", error))?;
+    }
+    // SAFETY: the foreground window is only read as the owner handle; `None`
+    // falls back to an unowned dialog.
+    let owner = unsafe { GetForegroundWindow() };
+    let owner = (!owner.0.is_null()).then_some(owner);
+    // SAFETY: `dialog` is live; `owner` is a snapshot of the foreground HWND.
+    if let Err(error) = unsafe { dialog.Show(owner) } {
+        if is_cancel_hresult(error.code().0) {
+            return Ok(None);
+        }
+        return Err(dialog_error("the folder picker failed", error));
+    }
+    // SAFETY: `dialog` is live and closed successfully, so a result item exists.
+    let item: IShellItem = unsafe { dialog.GetResult() }
+        .map_err(|error| dialog_error("could not read the folder picker result", error))?;
+    // SAFETY: `item` is live; the returned string is shell-allocated and owned
+    // by the RAII guard below.
+    let raw = unsafe { item.GetDisplayName(SIGDN_FILESYSPATH) }
+        .map_err(|error| dialog_error("could not read the chosen folder", error))?;
+    let guard = TaskMemPwstr(raw);
+    Ok(Some(guard.as_path()?))
 }
 
 fn dialog_error(context: &str, error: CoreError) -> Win32Error {

@@ -85,6 +85,9 @@ impl RbuApp {
                 RowAction::UninstallQuietly(id) => {
                     self.open_uninstall_quietly(Some(&id));
                 }
+                RowAction::ForceUninstall(id) => {
+                    self.open_force_uninstall(Some(&id));
+                }
                 RowAction::OpenInstallDir(id) => {
                     let _ = self
                         .command_tx
@@ -201,6 +204,9 @@ impl RbuApp {
     fn apply_protect(&mut self, id: &str) {
         let protected = self.model.toggle_protected(id);
         self.settings_dirty = true;
+        let _ = self.command_tx.send(GuiCommand::SetProtectedIds {
+            ids: self.model.protected.iter().cloned().collect(),
+        });
         self.set_status(if protected {
             "App protected from bulk uninstall"
         } else {
@@ -255,6 +261,66 @@ impl RbuApp {
 
     pub(super) fn open_uninstall(&mut self, app_id: Option<&str>) {
         self.open_uninstall_with_quiet_override(app_id, None);
+    }
+
+    /// Opens the wizard in Force mode for the selection (or one app). Eligible
+    /// apps run; ineligible/protected apps are listed on Review as skipped.
+    pub(super) fn open_force_uninstall(&mut self, app_id: Option<&str>) {
+        if self.scanning || self.wizard.open {
+            return;
+        }
+        if let Some(app_id) = app_id {
+            if !self.model.selected.contains(app_id) {
+                self.model.select_only(app_id);
+            }
+        }
+        let (apps, protected_skipped) = self.model.uninstall_candidates();
+        if apps.is_empty() {
+            if !protected_skipped.is_empty() {
+                let names = protected_skipped
+                    .iter()
+                    .take(3)
+                    .cloned()
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                self.set_error(format!(
+                    "Protected apps cannot be force-uninstalled: {names}"
+                ));
+            } else {
+                self.set_error("Select one or more apps for Force Uninstall");
+            }
+            return;
+        }
+        let mut eligible = Vec::new();
+        let mut force_skipped = Vec::new();
+        for app in apps {
+            match rbu_core::force_eligibility(&app, false) {
+                Ok(()) => eligible.push(app),
+                Err(reason) => force_skipped.push(format!(
+                    "{} ({})",
+                    app.display_name,
+                    crate::state::view_model::force_ineligibility_label(reason)
+                )),
+            }
+        }
+        if eligible.is_empty() {
+            let mut reasons: Vec<String> = protected_skipped
+                .iter()
+                .map(|name| format!("{name} (protected)"))
+                .collect();
+            reasons.extend(force_skipped);
+            self.set_error(format!(
+                "Force Uninstall is unavailable for the selected app(s): {}",
+                reasons.join(", ")
+            ));
+            return;
+        }
+        let mut options = self.wizard_options();
+        options.mode = UninstallMode::Force;
+        self.wizard.open_with_options(eligible, options);
+        self.wizard.protected_skipped = protected_skipped;
+        self.wizard.force_skipped = force_skipped;
+        self.wizard.force_confirmed = false;
     }
 
     /// Opens the uninstall wizard with Quiet mode enabled for this run only;
@@ -339,6 +405,91 @@ impl RbuApp {
             .unwrap_or_else(|| app_id.to_owned());
         self.scroll_to_focused = Some(ScrollRequest::centered(app_id.to_owned()));
         self.set_status(format!("Showing {name}"));
+    }
+
+    /// Worker-reported drops and window targets become selection + focus only;
+    /// RBU never auto-uninstalls from targeting or drag-and-drop.
+    pub(super) fn handle_dropped_files(&mut self, ctx: &egui::Context) {
+        let dropped: Vec<std::path::PathBuf> = ctx.input(|input| {
+            input
+                .raw
+                .dropped_files
+                .iter()
+                .filter_map(|file| file.path.clone())
+                .collect()
+        });
+        if dropped.is_empty() {
+            return;
+        }
+        if self
+            .command_tx
+            .send(GuiCommand::ResolveDroppedPaths { paths: dropped })
+            .is_err()
+        {
+            self.set_error("The engine worker is not running.");
+        } else {
+            self.set_status("Finding the dropped .lnk or folder's app…");
+        }
+    }
+
+    /// Capture the window under the OS cursor on the worker thread.
+    pub(super) fn capture_window_target(&mut self) {
+        self.target_drag_active = false;
+        if self
+            .command_tx
+            .send(GuiCommand::ResolveWindowTarget)
+            .is_err()
+        {
+            self.set_error("The engine worker is not running.");
+        } else {
+            self.set_status("Reading the window under the cursor…");
+        }
+    }
+
+    /// Select/focus/reveal one or more matched apps, clear view filters that
+    /// hide them, scroll to the first, and open the Inspector.
+    pub(super) fn focus_matched_apps(&mut self, ids: &[String]) {
+        let mut unique: Vec<String> = Vec::new();
+        for id in ids {
+            if self.model.app(id).is_some() && !unique.contains(id) {
+                unique.push(id.clone());
+            }
+        }
+        let Some(first) = unique.first().cloned() else {
+            return;
+        };
+        if self.tab != Tab::Applications {
+            self.change_tab(Tab::Applications);
+        }
+        if !self.model.reveal(&first) {
+            self.set_error("That application is no longer in the list. Rescan to refresh it.");
+            return;
+        }
+        let hidden: Vec<String> = unique
+            .iter()
+            .filter(|id| self.model.is_hidden(id))
+            .cloned()
+            .collect();
+        if !hidden.is_empty() {
+            self.model.unhide_apps(&hidden);
+        }
+        self.model.show_hidden = false;
+        self.model.selected = unique.iter().cloned().collect();
+        self.model.focused = Some(first.clone());
+        self.model.recompute();
+        self.settings_dirty = true;
+        self.scroll_to_focused = Some(ScrollRequest::centered(first.clone()));
+        let count = unique.len();
+        if count > 1 {
+            self.set_status(format!("{count} matching apps"));
+        } else {
+            let name = self
+                .model
+                .app(&first)
+                .map(|app| app.display_name.clone())
+                .unwrap_or(first);
+            self.set_status(format!("Showing {name}"));
+        }
     }
 
     pub(super) fn restart_elevated(&mut self) {

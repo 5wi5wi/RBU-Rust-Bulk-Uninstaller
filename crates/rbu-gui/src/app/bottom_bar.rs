@@ -85,6 +85,55 @@ fn mode_pill(
     }
 }
 
+/// Paints the summary on the left and gives the remaining row to the
+/// right-to-left controls. The right group gets its own clipped allocation so
+/// an oversized status message or pill cluster can never intrude over the
+/// summary or shift the panel's left clip edge into the first characters.
+fn status_bar_row(
+    ui: &mut egui::Ui,
+    summary: &str,
+    selection: Option<&str>,
+    scanning: bool,
+    add_right: impl FnOnce(&mut egui::Ui),
+) {
+    let tokens = *theme::tokens(ui);
+    let row_width = ui.available_width();
+    ui.horizontal(|ui| {
+        ui.set_min_width(row_width);
+        ui.set_max_width(row_width);
+        ui.label(
+            egui::RichText::new(summary)
+                .size(11.0)
+                .color(tokens.text_muted),
+        );
+        if let Some(selection) = selection {
+            ui.label(egui::RichText::new("·").size(11.0).color(tokens.text_faint));
+            ui.label(
+                egui::RichText::new(selection)
+                    .size(11.0)
+                    .color(tokens.text_muted),
+            );
+        }
+        if scanning {
+            ui.add(egui::Spinner::new().size(12.0));
+            ui.label(
+                egui::RichText::new("Scanning installed apps…")
+                    .size(11.0)
+                    .color(tokens.accent_text),
+            );
+        }
+        let remaining = ui.available_width().max(0.0);
+        ui.allocate_ui_with_layout(
+            egui::Vec2::new(remaining, 24.0),
+            egui::Layout::right_to_left(egui::Align::Center),
+            |ui| {
+                ui.set_clip_rect(ui.clip_rect().intersect(ui.max_rect()));
+                add_right(ui);
+            },
+        );
+    });
+}
+
 impl RbuApp {
     pub(super) fn bottom_bar(&mut self, root: &mut egui::Ui) {
         let tokens = *theme::tokens(root);
@@ -110,159 +159,137 @@ impl RbuApp {
                 ui.add_space(4.0);
                 // 4px inset + 22px content keeps the DESIGN 26px status bar.
                 ui.set_min_height(22.0);
-                ui.horizontal(|ui| {
-                    let summary = match self.tab {
-                        Tab::Applications => format_shown_summary(
-                            self.model.visible_count(),
-                            self.model.apps.len(),
-                            self.model.sized_visible(),
-                            self.model.visible_total_bytes(),
-                        ),
-                        Tab::Startup => match self.startup.listing.as_ref() {
-                            None => "Loading startup entries…".to_owned(),
-                            Some(listing) => {
-                                let enabled =
-                                    listing.entries.iter().filter(|entry| entry.enabled).count();
-                                let total = listing.entries.len();
-                                let filtered = !self.startup.query.is_empty()
-                                    || self.startup.filters.active_count() > 0;
-                                let shown = self.startup.row_count();
-                                startup_summary(shown, total, enabled, filtered)
-                            }
-                        },
-                        Tab::Hidden => format!(
-                            "{} hidden · {} shown",
-                            self.model.hidden_count(),
-                            self.model.visible_count()
-                        ),
-                    };
-                    ui.label(
-                        egui::RichText::new(summary)
-                            .size(11.0)
-                            .color(tokens.text_muted),
-                    );
-                    let (selected, selected_bytes) = match self.tab {
-                        Tab::Applications | Tab::Hidden => (
-                            self.model.selected_count(),
-                            Some(self.model.selected_size_bytes()),
-                        ),
-                        Tab::Startup => (self.startup.selection.count(), None),
-                    };
-                    if selected > 0 {
-                        ui.label(egui::RichText::new("·").size(11.0).color(tokens.text_faint));
+                let summary = match self.tab {
+                    Tab::Applications => format_shown_summary(
+                        self.model.visible_count(),
+                        self.model.apps.len(),
+                        self.model.sized_visible(),
+                        self.model.visible_total_bytes(),
+                    ),
+                    Tab::Startup => match self.startup.listing.as_ref() {
+                        None => "Loading startup entries…".to_owned(),
+                        Some(listing) => {
+                            let enabled =
+                                listing.entries.iter().filter(|entry| entry.enabled).count();
+                            let total = listing.entries.len();
+                            let filtered = !self.startup.query.is_empty()
+                                || self.startup.filters.active_count() > 0;
+                            let shown = self.startup.row_count();
+                            startup_summary(shown, total, enabled, filtered)
+                        }
+                    },
+                    Tab::Hidden => format!(
+                        "{} hidden · {} shown",
+                        self.model.hidden_count(),
+                        self.model.visible_count()
+                    ),
+                };
+                let (selected, selected_bytes) = match self.tab {
+                    Tab::Applications | Tab::Hidden => (
+                        self.model.selected_count(),
+                        Some(self.model.selected_size_bytes()),
+                    ),
+                    Tab::Startup => (self.startup.selection.count(), None),
+                };
+                let selection = (selected > 0).then(|| selection_summary(selected, selected_bytes));
+                status_bar_row(ui, &summary, selection.as_deref(), self.scanning, |ui| {
+                    let show_hint = ui.ctx().content_rect().width() >= 900.0;
+                    if show_hint {
                         ui.label(
-                            egui::RichText::new(selection_summary(selected, selected_bytes))
+                            egui::RichText::new("F5 rescan  ·  Ctrl+F search")
                                 .size(11.0)
-                                .color(tokens.text_muted),
+                                .color(tokens.text_faint),
                         );
                     }
-                    if self.scanning {
-                        ui.add(egui::Spinner::new().size(12.0));
-                        ui.label(
-                            egui::RichText::new("Scanning installed apps…")
-                                .size(11.0)
-                                .color(tokens.accent_text),
-                        );
-                    }
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let show_hint = ui.ctx().content_rect().width() >= 900.0;
-                        if show_hint {
-                            ui.label(
-                                egui::RichText::new("F5 rescan  ·  Ctrl+F search")
-                                    .size(11.0)
-                                    .color(tokens.text_faint),
-                            );
-                        }
-                        if let Some(status) = &self.status {
-                            if status.at.elapsed() < Duration::from_secs(10) {
-                                let color = if status.error {
-                                    tokens.danger
-                                } else {
-                                    tokens.success
-                                };
-                                ui.label(egui::RichText::new("●").size(8.0).color(color));
-                                let label = egui::Label::new(
-                                    egui::RichText::new(&status.text).size(11.0).color(color),
-                                )
-                                .truncate();
-                                ui.add(label).on_hover_text(&status.text);
-                            }
-                        }
-
-                        ui.add_space(4.0);
-                        // Right-to-left: add Admin first so the visual order is
-                        // Quiet | Restore Point | Admin.
-                        let can_elevate = !self.wizard.open && !self.scanning;
-                        if self.elevated {
-                            mode_pill(
-                                ui,
-                                "Admin",
-                                ModePillTone::Success,
-                                false,
-                                "Running with administrator rights",
-                            );
-                        } else if can_elevate {
-                            if mode_pill(
-                                ui,
-                                "Admin",
-                                ModePillTone::Accent,
-                                true,
-                                "Restart with administrator rights for machine-wide apps",
+                    if let Some(status) = &self.status {
+                        if status.at.elapsed() < Duration::from_secs(10) {
+                            let color = if status.error {
+                                tokens.danger
+                            } else {
+                                tokens.success
+                            };
+                            ui.label(egui::RichText::new("●").size(8.0).color(color));
+                            let label = egui::Label::new(
+                                egui::RichText::new(&status.text).size(11.0).color(color),
                             )
-                            .clicked()
-                            {
-                                self.restart_elevated();
-                            }
+                            .truncate();
+                            ui.add(label).on_hover_text(&status.text);
+                        }
+                    }
+
+                    ui.add_space(4.0);
+                    // Right-to-left: add Admin first so the visual order is
+                    // Quiet | Restore Point | Admin.
+                    let can_elevate = !self.wizard.open && !self.scanning;
+                    if self.elevated {
+                        mode_pill(
+                            ui,
+                            "Admin",
+                            ModePillTone::Success,
+                            false,
+                            "Running with administrator rights",
+                        );
+                    } else if can_elevate {
+                        if mode_pill(
+                            ui,
+                            "Admin",
+                            ModePillTone::Accent,
+                            true,
+                            "Restart with administrator rights for machine-wide apps",
+                        )
+                        .clicked()
+                        {
+                            self.restart_elevated();
+                        }
+                    } else {
+                        mode_pill(
+                            ui,
+                            "Admin",
+                            ModePillTone::Disabled,
+                            false,
+                            "Wait for the current operation to finish",
+                        );
+                    }
+                    let restore_on = self.wizard_prefs.restore_point;
+                    let restore = mode_pill(
+                        ui,
+                        "Restore Point",
+                        if restore_on {
+                            ModePillTone::Accent
                         } else {
-                            mode_pill(
-                                ui,
-                                "Admin",
-                                ModePillTone::Disabled,
-                                false,
-                                "Wait for the current operation to finish",
-                            );
-                        }
-                        let restore_on = self.wizard_prefs.restore_point;
-                        let restore = mode_pill(
-                            ui,
-                            "Restore Point",
-                            if restore_on {
-                                ModePillTone::Accent
-                            } else {
-                                ModePillTone::Neutral
-                            },
-                            true,
-                            if restore_on {
-                                "Create restore point is on for new uninstall runs · click to toggle"
-                            } else {
-                                "Create restore point is off for new uninstall runs · click to toggle"
-                            },
-                        );
-                        if restore.clicked() {
-                            self.wizard_prefs.restore_point = !self.wizard_prefs.restore_point;
-                            self.settings_dirty = true;
-                        }
-                        let quiet_on = self.wizard_prefs.quiet;
-                        let quiet = mode_pill(
-                            ui,
-                            "Quiet",
-                            if quiet_on {
-                                ModePillTone::Accent
-                            } else {
-                                ModePillTone::Neutral
-                            },
-                            true,
-                            if quiet_on {
-                                "Quiet mode is on for new uninstall runs · click to toggle"
-                            } else {
-                                "Quiet mode is off for new uninstall runs · click to toggle"
-                            },
-                        );
-                        if quiet.clicked() {
-                            self.wizard_prefs.quiet = !self.wizard_prefs.quiet;
-                            self.settings_dirty = true;
-                        }
-                    });
+                            ModePillTone::Neutral
+                        },
+                        true,
+                        if restore_on {
+                            "Create restore point is on for new uninstall runs · click to toggle"
+                        } else {
+                            "Create restore point is off for new uninstall runs · click to toggle"
+                        },
+                    );
+                    if restore.clicked() {
+                        self.wizard_prefs.restore_point = !self.wizard_prefs.restore_point;
+                        self.settings_dirty = true;
+                    }
+                    let quiet_on = self.wizard_prefs.quiet;
+                    let quiet = mode_pill(
+                        ui,
+                        "Quiet",
+                        if quiet_on {
+                            ModePillTone::Accent
+                        } else {
+                            ModePillTone::Neutral
+                        },
+                        true,
+                        if quiet_on {
+                            "Quiet mode is on for new uninstall runs · click to toggle"
+                        } else {
+                            "Quiet mode is off for new uninstall runs · click to toggle"
+                        },
+                    );
+                    if quiet.clicked() {
+                        self.wizard_prefs.quiet = !self.wizard_prefs.quiet;
+                        self.settings_dirty = true;
+                    }
                 });
             });
     }
@@ -334,5 +361,111 @@ mod tests {
             format_shown_summary(247, 518, 0, 0),
             "247 shown · 518 total"
         );
+    }
+
+    #[test]
+    fn summary_text_starts_inside_the_visible_left_margin() {
+        use super::{startup_summary, status_bar_row};
+        use crate::test_support::{paint, THEMES};
+
+        let summaries = [
+            format_shown_summary(284, 518, 118, 24_600_000_000),
+            startup_summary(30, 50, 30, false),
+            "0 hidden · 284 shown".to_owned(),
+        ];
+        for width in [1280.0_f32, 960.0] {
+            for theme_setting in THEMES {
+                for summary in &summaries {
+                    let shapes = paint(width, 720.0, theme_setting, |ui| {
+                        let tokens = *crate::theme::tokens(ui);
+                        egui::Panel::top("top-bar")
+                            .frame(egui::Frame::new().inner_margin(egui::Margin {
+                                left: 12,
+                                right: 0,
+                                top: 0,
+                                bottom: 0,
+                            }))
+                            .show_separator_line(false)
+                            .show(ui, |ui| {
+                                ui.label("RBU");
+                            });
+                        let frame =
+                            egui::Frame::new()
+                                .fill(tokens.sunken)
+                                .inner_margin(egui::Margin {
+                                    left: 12,
+                                    right: 12,
+                                    top: 0,
+                                    bottom: 4,
+                                });
+                        egui::Panel::bottom("status-bar")
+                            .frame(frame)
+                            .show_separator_line(false)
+                            .show(ui, |ui| {
+                                ui.add_space(4.0);
+                                ui.set_min_height(22.0);
+                                status_bar_row(ui, summary, None, false, |ui| {
+                                    // Deliberately oversized right side: it must be
+                                    // clipped to its own region, never overpaint or
+                                    // shift the left summary.
+                                    ui.label("Target Window armed — move over a window and press Space, or drag and release");
+                                    ui.label("F5 rescan  ·  Ctrl+F search");
+                                    ui.add_space(4.0);
+                                    for label in ["Admin", "Restore Point", "Quiet"] {
+                                        let galley = ui.painter().layout_no_wrap(
+                                            label.to_owned(),
+                                            egui::FontId::proportional(11.0),
+                                            tokens.text,
+                                        );
+                                        let pill_width = (galley.size().x + 16.0).max(36.0).ceil();
+                                        let _ = ui.allocate_exact_size(
+                                            egui::Vec2::new(pill_width, 24.0),
+                                            egui::Sense::click(),
+                                        );
+                                    }
+                                });
+                            });
+                    });
+
+                    let (summary_shape, summary_clip) = shapes
+                        .iter()
+                        .find_map(|clipped| match &clipped.shape {
+                            egui::Shape::Text(text) if text.galley.text() == summary => {
+                                Some((text, clipped.clip_rect))
+                            }
+                            _ => None,
+                        })
+                        .unwrap_or_else(|| panic!("missing summary {summary:?}"));
+                    let summary_rect =
+                        egui::Rect::from_min_size(summary_shape.pos, summary_shape.galley.size());
+                    assert!(
+                        summary_rect.left() >= 12.0 - 0.5,
+                        "width {width}, {theme_setting:?}: summary starts left of the 12px inset: {summary_rect:?}"
+                    );
+                    assert!(
+                        summary_rect.left() >= summary_clip.left() - 0.5
+                            && summary_rect.right() <= summary_clip.right() + 0.5,
+                        "width {width}, {theme_setting:?}: summary {summary:?} is clipped: {summary_rect:?} / {summary_clip:?}"
+                    );
+                    for clipped in &shapes {
+                        let egui::Shape::Text(text) = &clipped.shape else {
+                            continue;
+                        };
+                        if text.galley.text() == summary
+                            || clipped.clip_rect.bottom() <= summary_rect.top()
+                        {
+                            continue;
+                        }
+                        assert!(
+                            clipped.clip_rect.left() >= summary_rect.right() - 0.5,
+                            "width {width}, {theme_setting:?}: right-side text {:?} can overpaint summary: clip {:?} vs summary {:?}",
+                            text.galley.text(),
+                            clipped.clip_rect,
+                            summary_rect
+                        );
+                    }
+                }
+            }
+        }
     }
 }

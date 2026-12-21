@@ -4,7 +4,7 @@ pub mod runtime;
 
 use enrichment::EnrichmentHandle;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -13,13 +13,14 @@ use std::thread;
 use std::time::Duration;
 
 use egui::Context;
+use rbu_core::util::{normalize_path_key, paths_overlap, InstallOwnerIndex};
 use rbu_core::{
     is_dead_registry_entry, remove_dead_registry_entries, AppEntry, CleanupOptions, CleanupReport,
     ConfidenceLevel, DeadRegistryRemovalResult, DeleteMode, DiscoveryReport, ElevationError,
-    FileSystem, JunkCandidate, JunkFailure, ProgramFilesReport, ProgramFilesScanner, QueueControl,
-    QueueEvent, QueueEvents, QueueSummary, RealFileSystem, RegistryKey, RemoveOutcome,
-    StartupEntry, StartupError, StartupListing, StartupManager, StartupScope, StartupSource,
-    UninstallQueue,
+    FileSystem, ForceIneligibility, JunkCandidate, JunkFailure, ProgramFilesReport,
+    ProgramFilesScanner, QueueControl, QueueEvent, QueueEvents, QueueSummary, RealFileSystem,
+    RegistryKey, RemoveOutcome, StartupEntry, StartupError, StartupListing, StartupManager,
+    StartupScope, StartupSource, UninstallQueue,
 };
 
 use crate::state::export::ExportFormat;
@@ -29,7 +30,7 @@ use crate::state::history::{
 use crate::state::restart::{self, RestartState};
 use crate::state::settings::{load_state, state_path};
 use crate::state::startup::BulkAction;
-use crate::state::wizard::{is_selectable, leftover_scan_inputs, WizardOptions};
+use crate::state::wizard::{is_selectable, leftover_scan_inputs, UninstallMode, WizardOptions};
 use crate::update::{self, PrepareError, PreparedUpdate, UpdateInfo};
 use runtime::GuiRuntime;
 
@@ -38,6 +39,22 @@ pub enum GuiCommand {
     StartUninstall {
         app_ids: Vec<String>,
         options: WizardOptions,
+    },
+    /// Resolve the window under the OS cursor on this worker thread.
+    ResolveWindowTarget,
+    /// Resolve dropped `.lnk` shortcuts / folders to installed app ids.
+    ResolveDroppedPaths {
+        paths: Vec<PathBuf>,
+    },
+    /// Replace the orphan scanner's custom portable folders and rescan.
+    UpdatePortableFolders {
+        folders: Vec<PathBuf>,
+    },
+    /// Open the native folder picker on this worker thread.
+    PickPortableFolder,
+    /// Keep the worker's Force eligibility guard in sync with live protection.
+    SetProtectedIds {
+        ids: Vec<String>,
     },
     QueueControl(QueueControl),
     /// Reload the history log and its backup folders off the UI thread.
@@ -170,6 +187,14 @@ pub enum GuiEvent {
     CleanupStarted,
     CleanupFinished(CleanupReport),
     CleanupFailed(String),
+    WindowTargetResolved {
+        result: Result<ResolvedTarget, String>,
+    },
+    DroppedTargetsResolved {
+        app_ids: Vec<String>,
+        unresolved: Vec<String>,
+    },
+    PortableFolderPicked(Option<PathBuf>),
     /// One manual-review leftover action (disable task, open Regedit/Services).
     ManualActionFinished {
         candidate_id: String,
@@ -253,6 +278,15 @@ pub struct StartupMutationFailure {
     pub message: String,
 }
 
+/// Outcome of resolving the window under the cursor. `app_id` is `None` when
+/// the executable is valid but no installed app owns its path.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedTarget {
+    pub app_id: Option<String>,
+    pub exe_path: PathBuf,
+    pub title: String,
+}
+
 pub struct FolderDeletion {
     pub path: PathBuf,
     pub outcome: Option<RemoveOutcome>,
@@ -280,6 +314,9 @@ struct CleanupContext {
     candidates: Vec<JunkCandidate>,
     uninstalled: Vec<AppEntry>,
     remaining: Vec<AppEntry>,
+    /// Force runs always require a registry backup, regardless of the per-run
+    /// toggle or what a caller sends in `GuiCommand::Cleanup`.
+    force_backup: bool,
 }
 
 pub fn spawn(ctx: Context) -> (Sender<GuiCommand>, Receiver<GuiEvent>) {
@@ -290,7 +327,7 @@ pub fn spawn(ctx: Context) -> (Sender<GuiCommand>, Receiver<GuiEvent>) {
 }
 
 fn run_worker(ctx: Context, commands: Receiver<GuiCommand>, events: Sender<GuiEvent>) {
-    let runtime = GuiRuntime::new();
+    let mut runtime = GuiRuntime::new();
     let enrichment = EnrichmentHandle::spawn(
         events.clone(),
         ctx.clone(),
@@ -301,9 +338,19 @@ fn run_worker(ctx: Context, commands: Receiver<GuiCommand>, events: Sender<GuiEv
     let state_path = state_path();
     let history_path = state_path.with_file_name(HISTORY_FILE);
     let mut warnings = runtime.warnings();
-    if let Some(warning) = load_state(&state_path).warning {
+    let loaded_state = load_state(&state_path);
+    let mut protected_ids = loaded_state.state.protected_ids.clone();
+    let portable_folders = loaded_state.state.custom_portable_folders.clone();
+    if let Some(warning) = loaded_state.warning {
         warnings.push(warning);
     }
+    // Worker-side defense in depth for Force Uninstall: protected ids known at
+    // startup are refused here even if a caller bypasses the GUI selection
+    // filter. Live protection edits are already filtered by the GUI before
+    // app ids reach the worker.
+    // Apply persisted portable folders before the initial scan so custom roots
+    // are present from the first AppsLoaded frame.
+    runtime.set_portable_folders(&portable_folders);
     emit(
         &ctx,
         &events,
@@ -404,6 +451,7 @@ fn run_worker(ctx: Context, commands: Receiver<GuiCommand>, events: Sender<GuiEv
                             candidates: report.candidates.clone(),
                             uninstalled,
                             remaining,
+                            force_backup: false,
                         });
                         emit(
                             &ctx,
@@ -534,6 +582,65 @@ fn run_worker(ctx: Context, commands: Receiver<GuiCommand>, events: Sender<GuiEv
                     );
                     continue;
                 }
+                if options.mode == UninstallMode::Force {
+                    // Force Uninstall never creates an UninstallQueue and never
+                    // launches a native uninstaller: go straight to the
+                    // leftover scanner with every other installed app kept in
+                    // the safety remaining index.
+                    let (eligible, skipped) = force_preflight(&apps, &protected_ids);
+                    if eligible.is_empty() {
+                        let details = skipped
+                            .iter()
+                            .take(5)
+                            .map(|(name, reason)| {
+                                format!(
+                                    "{name} ({})",
+                                    crate::state::view_model::force_ineligibility_label(*reason)
+                                )
+                            })
+                            .collect::<Vec<_>>()
+                            .join(", ");
+                        emit(
+                            &ctx,
+                            &events,
+                            GuiEvent::UninstallFailed(format!(
+                                "No selected apps are eligible for Force Uninstall: {details}"
+                            )),
+                        );
+                        continue;
+                    }
+                    if !skipped.is_empty() {
+                        tracing::warn!(
+                            skipped = skipped.len(),
+                            "Force Uninstall skipped ineligible apps on the worker"
+                        );
+                    }
+                    let remaining = force_remaining_apps(&last_apps, &eligible);
+                    tracing::info!(
+                        apps = eligible.len(),
+                        remaining = remaining.len(),
+                        "starting Force Uninstall leftover scan (native uninstallers skipped)"
+                    );
+                    emit(&ctx, &events, GuiEvent::LeftoverScanning);
+                    let report = runtime.junk_scanner().scan(&eligible, &remaining);
+                    let task_scopes = scheduled_task_scopes(&runtime, &report.candidates);
+                    cleanup_context = Some(CleanupContext {
+                        candidates: report.candidates.clone(),
+                        uninstalled: eligible,
+                        remaining,
+                        force_backup: true,
+                    });
+                    emit(
+                        &ctx,
+                        &events,
+                        GuiEvent::LeftoversReady {
+                            candidates: report.candidates,
+                            failures: report.failures,
+                            task_scopes,
+                        },
+                    );
+                    continue;
+                }
                 let (queue, queue_events) = UninstallQueue::new(
                     apps.clone(),
                     options.uninstall_options(),
@@ -544,6 +651,57 @@ fn run_worker(ctx: Context, commands: Receiver<GuiCommand>, events: Sender<GuiEv
                     events: queue_events,
                     handle,
                 });
+            }
+            GuiCommand::ResolveWindowTarget => {
+                let result = match rbu_win32::window_target_under_cursor() {
+                    Ok(target) => Ok(ResolvedTarget {
+                        app_id: match_window_app(&last_apps, &target.exe_path),
+                        exe_path: target.exe_path,
+                        title: target.title,
+                    }),
+                    Err(error) => Err(window_target_error_message(&error)),
+                };
+                emit(&ctx, &events, GuiEvent::WindowTargetResolved { result });
+            }
+            GuiCommand::ResolveDroppedPaths { paths } => {
+                let resolve = |shortcut: &Path| {
+                    runtime
+                        .shortcuts
+                        .resolve(shortcut)
+                        .map_err(|error| error.to_string())
+                };
+                let (app_ids, unresolved) = resolve_dropped_paths_with(&last_apps, &paths, resolve);
+                emit(
+                    &ctx,
+                    &events,
+                    GuiEvent::DroppedTargetsResolved {
+                        app_ids,
+                        unresolved,
+                    },
+                );
+            }
+            GuiCommand::UpdatePortableFolders { folders } => {
+                runtime.set_portable_folders(&folders);
+                scan(
+                    &runtime,
+                    &ctx,
+                    &events,
+                    &mut last_apps,
+                    &mut cleanup_context,
+                    &enrichment,
+                    &mut enrichment_generation,
+                );
+            }
+            GuiCommand::PickPortableFolder => match rbu_win32::file_dialog::pick_folder() {
+                Ok(path) => emit(&ctx, &events, GuiEvent::PortableFolderPicked(path)),
+                Err(error) => emit(
+                    &ctx,
+                    &events,
+                    GuiEvent::OperationFailed(format!("Could not open the folder picker: {error}")),
+                ),
+            },
+            GuiCommand::SetProtectedIds { ids } => {
+                protected_ids = ids.into_iter().collect();
             }
             GuiCommand::QueueControl(_) => emit(
                 &ctx,
@@ -593,6 +751,7 @@ fn run_worker(ctx: Context, commands: Receiver<GuiCommand>, events: Sender<GuiEv
                     );
                     continue;
                 };
+                let backup_registry = effective_backup(backup_registry, context.force_backup);
                 let selected: Vec<JunkCandidate> = context
                     .candidates
                     .iter()
@@ -1174,6 +1333,16 @@ fn signature_failure(app_id: String, message: String) -> GuiEvent {
 fn busy_rejection(command: GuiCommand, message: &str) -> GuiEvent {
     match command {
         GuiCommand::VerifySignature { app_id } => signature_failure(app_id, message.to_owned()),
+        GuiCommand::ResolveWindowTarget => GuiEvent::WindowTargetResolved {
+            result: Err(message.to_owned()),
+        },
+        GuiCommand::ResolveDroppedPaths { paths } => GuiEvent::DroppedTargetsResolved {
+            app_ids: Vec::new(),
+            unresolved: paths
+                .iter()
+                .map(|path| format!("{} ({message})", path.display()))
+                .collect(),
+        },
         GuiCommand::RestoreRegistryBackup { .. } => {
             GuiEvent::RegistryBackupRestored(Err(message.to_owned()))
         }
@@ -1188,6 +1357,136 @@ fn emit(ctx: &Context, events: &Sender<GuiEvent>, event: GuiEvent) {
     if events.send(event).is_ok() {
         ctx.request_repaint();
     }
+}
+
+/// Worker-side Force eligibility filter. Pure and shared with unit tests.
+fn force_preflight(
+    apps: &[AppEntry],
+    protected_ids: &BTreeSet<String>,
+) -> (Vec<AppEntry>, Vec<(String, ForceIneligibility)>) {
+    let mut eligible = Vec::new();
+    let mut skipped = Vec::new();
+    for app in apps {
+        match rbu_core::force_eligibility(app, protected_ids.contains(&app.id)) {
+            Ok(()) => eligible.push(app.clone()),
+            Err(reason) => skipped.push((app.display_name.clone(), reason)),
+        }
+    }
+    (eligible, skipped)
+}
+
+/// Every installed app that was not force-uninstalled stays in the junk
+/// scanner's safety index, including ineligible apps from the same selection.
+fn force_remaining_apps(all_apps: &[AppEntry], eligible: &[AppEntry]) -> Vec<AppEntry> {
+    let eligible_ids: BTreeSet<&str> = eligible.iter().map(|app| app.id.as_str()).collect();
+    all_apps
+        .iter()
+        .filter(|app| !eligible_ids.contains(app.id.as_str()))
+        .cloned()
+        .collect()
+}
+
+fn effective_backup(requested: bool, force_mode: bool) -> bool {
+    requested || force_mode
+}
+
+/// Most specific installed app that owns `exe_path`, if any.
+fn match_window_app(apps: &[AppEntry], exe_path: &Path) -> Option<String> {
+    let owners = InstallOwnerIndex::build(apps.iter().map(|app| {
+        (
+            app.id.clone(),
+            app.display_name.clone(),
+            app.install_location.clone(),
+        )
+    }));
+    owners.owner_of(exe_path).map(|(id, _)| id.to_owned())
+}
+
+fn window_target_error_message(error: &rbu_win32::WindowTargetError) -> String {
+    use rbu_win32::WindowTargetError::*;
+    match error {
+        NoWindow => "No window is under the cursor".into(),
+        OwnProcess => "That window belongs to RBU".into(),
+        AccessDenied => "Cannot inspect that window (elevated or protected process)".into(),
+        QueryPathFailed(code) => {
+            format!("Could not read the target window's executable path (error {code})")
+        }
+        Win32(code) => format!("Could not inspect the target window (error {code})"),
+    }
+}
+
+/// Resolve dropped paths purely (no execution): `.lnk` files go through the
+/// injected resolver, then every resulting path is matched against install
+/// locations with `paths_overlap` so folders, executables, and multi-app roots
+/// all resolve. Unresolved entries keep the original path for the status line.
+fn resolve_dropped_paths_with<F>(
+    apps: &[AppEntry],
+    paths: &[PathBuf],
+    mut resolve_lnk: F,
+) -> (Vec<String>, Vec<String>)
+where
+    F: FnMut(&Path) -> Result<PathBuf, String>,
+{
+    let app_keys: Vec<(String, String)> = apps
+        .iter()
+        .filter_map(|app| {
+            app.install_location
+                .as_deref()
+                .map(|location| (app.id.clone(), normalize_path_key(location)))
+        })
+        .collect();
+    let mut app_ids: Vec<String> = Vec::new();
+    let mut unresolved: Vec<String> = Vec::new();
+    for original in paths {
+        let target = if original
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("lnk"))
+        {
+            match resolve_lnk(original) {
+                Ok(path) => path,
+                Err(error) => {
+                    unresolved.push(format!("{} ({error})", original.display()));
+                    continue;
+                }
+            }
+        } else {
+            original.clone()
+        };
+        let target_key = normalize_path_key(&target);
+        if is_broad_drop_root(&target_key) {
+            unresolved.push(format!(
+                "{} (broad system or drive root refused)",
+                original.display()
+            ));
+            continue;
+        }
+        let mut matched = false;
+        for (id, key) in &app_keys {
+            if paths_overlap(key, &target_key) {
+                matched = true;
+                if !app_ids.iter().any(|existing| existing == id) {
+                    app_ids.push(id.clone());
+                }
+            }
+        }
+        if !matched {
+            unresolved.push(original.display().to_string());
+        }
+    }
+    (app_ids, unresolved)
+}
+
+/// A dropped drive root or shared Windows folder is a container, not an app:
+/// matching its children would silently select unrelated applications.
+fn is_broad_drop_root(normalized_key: &str) -> bool {
+    let bytes = normalized_key.as_bytes();
+    let drive_root =
+        bytes.len() == 3 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' && bytes[2] == b'\\';
+    drive_root
+        || matches!(
+            normalized_key,
+            r"c:\program files" | r"c:\program files (x86)" | r"c:\windows" | r"c:\programdata"
+        )
 }
 
 /// Resolve `explorer.exe` from `%SystemRoot%` rather than `PATH`.
@@ -1779,5 +2078,229 @@ mod tests {
             }
             _ => panic!("expected a typed signature failure carrying the app id"),
         }
+    }
+
+    fn force_test_app(
+        id: &str,
+        source: rbu_core::AppSource,
+        installer_type: rbu_core::InstallerType,
+        location: Option<&str>,
+    ) -> AppEntry {
+        let mut app = AppEntry::new(id, id, source);
+        app.installer_type = installer_type;
+        app.install_location = location.map(PathBuf::from);
+        app
+    }
+
+    #[test]
+    fn force_preflight_keeps_the_safety_floor() {
+        let apps = vec![
+            force_test_app(
+                "eligible",
+                rbu_core::AppSource::Registry,
+                rbu_core::InstallerType::Unknown,
+                Some(r"C:\Apps\Eligible"),
+            ),
+            force_test_app(
+                "protected",
+                rbu_core::AppSource::Registry,
+                rbu_core::InstallerType::Unknown,
+                Some(r"C:\Apps\Protected"),
+            ),
+            force_test_app(
+                "store",
+                rbu_core::AppSource::AppX,
+                rbu_core::InstallerType::AppX,
+                Some(r"C:\Apps\Store"),
+            ),
+            force_test_app(
+                "game",
+                rbu_core::AppSource::Steam,
+                rbu_core::InstallerType::Steam,
+                Some(r"C:\Games\Game"),
+            ),
+            force_test_app(
+                "msi",
+                rbu_core::AppSource::Msi,
+                rbu_core::InstallerType::Msi,
+                Some(r"C:\Apps\Msi"),
+            ),
+            force_test_app(
+                "noloc",
+                rbu_core::AppSource::Registry,
+                rbu_core::InstallerType::Unknown,
+                None,
+            ),
+        ];
+        let mut protected = BTreeSet::new();
+        protected.insert("protected".to_owned());
+        let (eligible, skipped) = force_preflight(&apps, &protected);
+        assert_eq!(eligible.len(), 1);
+        assert_eq!(eligible[0].id, "eligible");
+        let reasons: BTreeMap<&str, ForceIneligibility> = skipped
+            .iter()
+            .map(|(name, reason)| (name.as_str(), *reason))
+            .collect();
+        assert_eq!(reasons["protected"], ForceIneligibility::Protected);
+        assert_eq!(reasons["store"], ForceIneligibility::StoreAppX);
+        assert_eq!(reasons["game"], ForceIneligibility::LauncherGame);
+        assert_eq!(reasons["msi"], ForceIneligibility::MsiRegistration);
+        assert_eq!(reasons["noloc"], ForceIneligibility::NoInstallLocation);
+    }
+
+    #[test]
+    fn window_target_matches_longest_install_owner() {
+        let apps = vec![
+            force_test_app(
+                "host",
+                rbu_core::AppSource::Registry,
+                rbu_core::InstallerType::Unknown,
+                Some(r"C:\Apps"),
+            ),
+            force_test_app(
+                "nested",
+                rbu_core::AppSource::Registry,
+                rbu_core::InstallerType::Unknown,
+                Some(r"C:\Apps\Nested"),
+            ),
+        ];
+        assert_eq!(
+            match_window_app(&apps, Path::new(r"c:\apps\nested\bin\app.exe")),
+            Some("nested".to_owned())
+        );
+        assert_eq!(
+            match_window_app(&apps, Path::new(r"C:\Apps\Other\app.exe")),
+            Some("host".to_owned())
+        );
+        assert_eq!(
+            match_window_app(&apps, Path::new(r"D:\Elsewhere\app.exe")),
+            None
+        );
+    }
+
+    #[test]
+    fn dropped_lnk_and_folder_never_execute_and_report_unresolved() {
+        let apps = vec![
+            force_test_app(
+                "alpha",
+                rbu_core::AppSource::Registry,
+                rbu_core::InstallerType::Unknown,
+                Some(r"C:\Portable\Alpha"),
+            ),
+            force_test_app(
+                "beta",
+                rbu_core::AppSource::Registry,
+                rbu_core::InstallerType::Unknown,
+                Some(r"C:\Portable\Beta"),
+            ),
+        ];
+        let paths = vec![
+            PathBuf::from(r"C:\Users\me\Desktop\Alpha.lnk"),
+            PathBuf::from(r"C:\Portable"),
+            PathBuf::from(r"C:\Users\me\Desktop\Broken.lnk"),
+            PathBuf::from(r"C:\Unrelated"),
+        ];
+        let (ids, unresolved) = resolve_dropped_paths_with(&apps, &paths, |shortcut| {
+            if shortcut.file_name().is_some_and(|name| name == "Alpha.lnk") {
+                Ok(PathBuf::from(r"C:\Portable\Alpha\Alpha.exe"))
+            } else {
+                Err("shortcut has no target".into())
+            }
+        });
+        assert_eq!(ids, vec!["alpha".to_owned(), "beta".to_owned()]);
+        assert_eq!(unresolved.len(), 2);
+        assert!(unresolved
+            .iter()
+            .any(|entry| entry.contains("Broken.lnk") && entry.contains("no target")));
+        assert!(unresolved
+            .iter()
+            .any(|entry| entry.contains(r"C:\Unrelated")));
+    }
+
+    #[test]
+    fn access_denied_maps_to_the_uipi_status_message() {
+        assert_eq!(
+            window_target_error_message(&rbu_win32::WindowTargetError::AccessDenied),
+            "Cannot inspect that window (elevated or protected process)"
+        );
+    }
+
+    #[test]
+    fn force_remaining_index_keeps_every_other_installed_app() {
+        let eligible = force_test_app(
+            "eligible",
+            rbu_core::AppSource::Registry,
+            rbu_core::InstallerType::Unknown,
+            Some(r"C:\Apps\Eligible"),
+        );
+        let unrelated = force_test_app(
+            "unrelated",
+            rbu_core::AppSource::Registry,
+            rbu_core::InstallerType::Unknown,
+            Some(r"C:\Apps\Unrelated"),
+        );
+        let skipped_msi = force_test_app(
+            "skipped-msi",
+            rbu_core::AppSource::Msi,
+            rbu_core::InstallerType::Msi,
+            Some(r"C:\Apps\Msi"),
+        );
+        let remaining = force_remaining_apps(
+            &[eligible.clone(), unrelated.clone(), skipped_msi.clone()],
+            &[eligible],
+        );
+        let ids: Vec<&str> = remaining.iter().map(|app| app.id.as_str()).collect();
+        assert_eq!(ids, vec!["unrelated", "skipped-msi"]);
+    }
+
+    #[test]
+    fn force_cleanup_always_enables_registry_backup() {
+        assert!(!effective_backup(false, false));
+        assert!(effective_backup(true, false));
+        assert!(effective_backup(false, true));
+        assert!(effective_backup(true, true));
+    }
+
+    #[test]
+    fn dropped_broad_roots_are_refused_and_sibling_names_do_not_match() {
+        let apps = vec![
+            force_test_app(
+                "app",
+                rbu_core::AppSource::Registry,
+                rbu_core::InstallerType::Unknown,
+                Some(r"C:\App"),
+            ),
+            force_test_app(
+                "programfiles-app",
+                rbu_core::AppSource::Registry,
+                rbu_core::InstallerType::Unknown,
+                Some(r"C:\Program Files\Demo"),
+            ),
+        ];
+        let broad = [
+            r"C:\",
+            r"C:\Program Files",
+            r"C:\Program Files (x86)",
+            r"C:\Windows",
+        ]
+        .map(PathBuf::from);
+        let (ids, unresolved) = resolve_dropped_paths_with(&apps, &broad, |_| {
+            Err("no shortcut resolution expected".into())
+        });
+        assert!(ids.is_empty(), "broad roots must select nothing: {ids:?}");
+        assert_eq!(unresolved.len(), broad.len());
+        assert!(unresolved
+            .iter()
+            .all(|entry| entry.contains("broad system or drive root refused")));
+
+        let (ids, _) = resolve_dropped_paths_with(&apps, &[PathBuf::from(r"C:\App2")], |_| {
+            Err("unexpected".into())
+        });
+        assert!(ids.is_empty(), "C:\\App2 must not overlap C:\\App: {ids:?}");
+        let (ids, _) =
+            resolve_dropped_paths_with(&apps, &[PathBuf::from(r"C:\App\bin\app.exe")], |_| {
+                Err("unexpected".into())
+            });
+        assert_eq!(ids, vec!["app".to_owned()]);
     }
 }

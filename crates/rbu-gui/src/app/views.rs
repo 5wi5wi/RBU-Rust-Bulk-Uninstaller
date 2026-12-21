@@ -109,6 +109,15 @@ impl RbuApp {
     pub(super) fn app_table(&mut self, ui: &mut egui::Ui) {
         let tokens = *theme::tokens(ui);
         let selected = self.model.selected_count();
+        let force_eligible = self
+            .model
+            .selected
+            .iter()
+            .filter_map(|id| self.model.app(id))
+            .filter(|app| {
+                rbu_core::force_eligibility(app, self.model.is_protected(&app.id)).is_ok()
+            })
+            .count();
         let hidden_empty = self.tab == Tab::Hidden && self.model.hidden_count() == 0;
         if !hidden_empty {
             // Own id scope: the action bar keeps the same widget ids whatever
@@ -123,6 +132,8 @@ impl RbuApp {
                             selected,
                             actions: self.tab == Tab::Applications,
                             sidebar_collapsed: self.sidebar_collapsed,
+                            force_eligible,
+                            target_armed: self.target_drag_active,
                         },
                     )
                 })
@@ -139,6 +150,26 @@ impl RbuApp {
             }
             if toolbar.uninstall_quietly {
                 self.open_uninstall_quietly(None);
+            }
+            if toolbar.force_uninstall {
+                self.open_force_uninstall(None);
+            }
+            if toolbar.target_window {
+                if self.target_drag_active {
+                    self.target_drag_active = false;
+                    self.set_status("Target Window cancelled");
+                } else {
+                    self.target_drag_active = true;
+                    self.set_status(
+                        "Target Window armed — move over a window and press Space, or drag and release",
+                    );
+                }
+            }
+            if toolbar.target_drag_started {
+                self.target_drag_active = true;
+            }
+            if toolbar.target_release && self.target_drag_active {
+                self.capture_window_target();
             }
             if toolbar.export {
                 self.open_export();
@@ -263,6 +294,11 @@ impl RbuApp {
     pub(super) fn hidden_header(&mut self, ui: &mut egui::Ui) {
         let tokens = *theme::tokens(ui);
         let hidden_count = self.model.hidden_count();
+        // Empty Hidden owns no header actions; the empty-state card already
+        // explains how to hide an app, so never paint disabled Unhide buttons.
+        if hidden_count == 0 {
+            return;
+        }
         let all_hidden: Vec<String> = self
             .model
             .apps
@@ -272,17 +308,15 @@ impl RbuApp {
             .collect();
         ui.horizontal(|ui| {
             ui.label(theme::semibold("Hidden apps", 13.0));
-            if hidden_count > 0 {
-                ui.label(
-                    egui::RichText::new(if hidden_count == 1 {
-                        "1 app".to_owned()
-                    } else {
-                        format!("{hidden_count} apps")
-                    })
-                    .size(11.0)
-                    .color(tokens.text_faint),
-                );
-            }
+            ui.label(
+                egui::RichText::new(if hidden_count == 1 {
+                    "1 app".to_owned()
+                } else {
+                    format!("{hidden_count} apps")
+                })
+                .size(11.0)
+                .color(tokens.text_faint),
+            );
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let selected = self.model.selected_count();
                 let label = if selected > 1 {

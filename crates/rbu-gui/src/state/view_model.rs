@@ -9,6 +9,7 @@ use rbu_core::{
 use time::Date;
 
 use crate::state::filters::{Filters, SOURCE_FILTERS};
+use crate::state::search_query::{SearchOptions, SearchQuery};
 use crate::state::sort::{sort_indices, source_label, SortKey, SortSpec};
 use crate::state::startup::StartupPresenceIndex;
 use crate::state::table_nav::{range_bounds, step_row};
@@ -23,6 +24,12 @@ pub use crate::state::table_nav::RangeSelection;
 pub struct AppListModel {
     pub apps: Vec<AppEntry>,
     pub search: String,
+    /// Session-scoped advanced search controls (never persisted).
+    pub search_options: SearchOptions,
+    /// Last parse error; the previous valid query stays active while set.
+    pub search_error: Option<String>,
+    /// Compiled form of the last valid search; `None` before the first parse.
+    compiled_search: Option<SearchQuery>,
     pub filters: Filters,
     pub sort: SortSpec,
     pub filtered_indices: Vec<usize>,
@@ -62,7 +69,6 @@ pub struct AppListModel {
     /// ignoring the source whitelist itself so the sidebar can offer every
     /// source with a meaningful count.
     source_counts: [usize; SOURCE_FILTERS.len()],
-    haystacks: Vec<String>,
     /// Pre-formatted size and date per app. Both are pure functions of the
     /// scan data, and the table repaints far more often than a scan lands, so
     /// the strings are built once with the haystacks instead of per row/frame.
@@ -255,12 +261,46 @@ impl AppListModel {
         self.recompute();
     }
 
+    pub fn set_search_options(&mut self, options: SearchOptions) {
+        if self.search_options != options {
+            self.search_options = options;
+            self.recompute();
+        }
+    }
+
+    fn recompile_search(&mut self) {
+        match SearchQuery::parse(&self.search, self.search_options.clone()) {
+            Ok(query) => {
+                self.compiled_search = Some(query);
+                self.search_error = None;
+            }
+            Err(error) => {
+                // Keep the previous compiled query so a half-typed regex does
+                // not blank the table or drop the user's selection.
+                self.search_error = Some(error.0);
+            }
+        }
+    }
+
+    fn search_matches(&self, app: &AppEntry) -> bool {
+        self.compiled_search.as_ref().is_none_or(|query| {
+            let registry = registry_path(app);
+            query.matches(
+                app,
+                registry.as_deref(),
+                self.note_for(app),
+                source_label(app.source),
+            )
+        })
+    }
+
     pub fn sort_by(&mut self, key: SortKey) {
         self.sort.toggle(key);
         self.recompute();
     }
 
     pub fn recompute(&mut self) {
+        self.recompile_search();
         self.hidden_installed = if self.hidden.is_empty() {
             0
         } else {
@@ -269,7 +309,6 @@ impl AppListModel {
                 .filter(|app| self.hidden.contains(&app.id))
                 .count()
         };
-        let lowered_search = (!self.search.trim().is_empty()).then(|| self.search.to_lowercase());
         self.filtered_indices = (0..self.apps.len())
             .filter(|index| {
                 let app = &self.apps[*index];
@@ -278,13 +317,7 @@ impl AppListModel {
                     && self
                         .filters
                         .matches_with_dead(app, self.dead_registry.contains(&app.id))
-                    && lowered_search.as_deref().is_none_or(|search| {
-                        search.split_whitespace().all(|term| {
-                            self.haystacks
-                                .get(*index)
-                                .is_some_and(|hay| hay.contains(term))
-                        })
-                    })
+                    && self.search_matches(app)
             })
             .collect();
         self.sized_visible = self
@@ -302,22 +335,15 @@ impl AppListModel {
             sources: Vec::new(),
             ..self.filters.clone()
         };
-        for (index, app) in self.apps.iter().enumerate() {
+        for app in &self.apps {
             if self.hidden.contains(&app.id) != self.show_hidden
                 || (self.filters.protected_only && !self.protected.contains(&app.id))
                 || !base_filters.matches_with_dead(app, self.dead_registry.contains(&app.id))
             {
                 continue;
             }
-            if let Some(search) = lowered_search.as_deref() {
-                let matches_search = search.split_whitespace().all(|term| {
-                    self.haystacks
-                        .get(index)
-                        .is_some_and(|hay| hay.contains(term))
-                });
-                if !matches_search {
-                    continue;
-                }
+            if !self.search_matches(app) {
+                continue;
             }
             if let Some(position) = SOURCE_FILTERS
                 .iter()
@@ -717,31 +743,8 @@ impl AppListModel {
     }
 
     fn rebuild_haystacks(&mut self) {
-        self.haystacks = self
-            .apps
-            .iter()
-            .map(|app| {
-                let mut haystack = String::new();
-                haystack.push_str(&app.display_name);
-                haystack.push('\n');
-                if let Some(publisher) = &app.publisher {
-                    haystack.push_str(publisher);
-                    haystack.push('\n');
-                }
-                if let Some(location) = &app.install_location {
-                    haystack.push_str(&location.to_string_lossy());
-                    haystack.push('\n');
-                }
-                haystack.push_str(source_label(app.source));
-                haystack.push('\n');
-                haystack.push_str(&app.id);
-                haystack.push('\n');
-                if let Some(note) = self.notes.get(&app.id).or(app.custom_note.as_ref()) {
-                    haystack.push_str(note);
-                }
-                haystack.to_lowercase()
-            })
-            .collect();
+        // Search now compiles its own matcher; keep only the preformatted
+        // display strings that used to share this rebuild point.
         self.size_texts = self
             .apps
             .iter()
@@ -889,12 +892,39 @@ pub fn registry_path(app: &AppEntry) -> Option<String> {
     Some(format!("{hive}{view}\\{}", key.path))
 }
 
+/// Human-readable reason a Force Uninstall is refused for an app.
+pub fn force_ineligibility_label(reason: rbu_core::ForceIneligibility) -> &'static str {
+    use rbu_core::ForceIneligibility::*;
+    match reason {
+        Protected => "protected apps cannot be force-uninstalled",
+        SystemComponent => "system components are blocked",
+        StoreAppX => "Store/AppX apps need the native uninstaller",
+        LauncherGame => "game launcher-managed apps need their launcher",
+        MsiRegistration => "MSI installs need the native Windows Installer uninstaller",
+        NoInstallLocation => "no install location is known",
+        SharedSystemLocation => "shared or system install roots cannot be removed",
+    }
+}
+
+/// `Some(reason)` when Force Uninstall is not allowed for this app.
+pub fn force_block_reason(app: &AppEntry, is_protected: bool) -> Option<String> {
+    rbu_core::force_eligibility(app, is_protected)
+        .err()
+        .map(|reason| {
+            format!(
+                "Force Uninstall is unavailable: {}",
+                force_ineligibility_label(reason)
+            )
+        })
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::{BTreeMap, BTreeSet};
     use std::path::PathBuf;
 
     use super::{format_size, AppListModel, RangeSelection};
+    use crate::state::search_query::{SearchField, SearchMode, SearchOptions};
     use crate::state::sort::{SortKey, SortSpec};
     use rbu_core::{AppEntry, AppSource, CertificateStatus};
 
@@ -1733,5 +1763,96 @@ mod tests {
         model.selected.clear();
         model.select_all_filtered();
         assert_eq!(model.selected.len(), 3);
+    }
+
+    #[test]
+    fn invalid_regex_preserves_last_valid_query_selection_and_rows() {
+        let mut model = AppListModel::default();
+        let mut alpha = app("Alpha");
+        alpha.publisher = Some("Acme".into());
+        alpha.install_location = Some(PathBuf::from(r"C:\Tools\Alpha"));
+        let mut beta = app("Beta");
+        beta.publisher = Some("Bravo".into());
+        model.set_apps(vec![alpha, beta]);
+        model.select_only("Alpha");
+        model.focus("Alpha");
+
+        model.set_search_options(SearchOptions {
+            field: SearchField::Name,
+            mode: SearchMode::Regex,
+            invert: false,
+        });
+        model.set_search("^alp".into());
+        assert!(model.search_error.is_none());
+        assert_eq!(model.visible_count(), 1);
+        assert_eq!(model.row_app(0).unwrap().id, "Alpha");
+
+        model.set_search("(".into());
+        assert!(
+            model
+                .search_error
+                .as_deref()
+                .is_some_and(|error| !error.is_empty()),
+            "invalid regex exposes a human-readable error"
+        );
+        // Last valid compiled query (^alp) still filters the table, and the
+        // selection/focus survive the half-typed pattern.
+        assert_eq!(model.visible_count(), 1);
+        assert_eq!(model.row_app(0).unwrap().id, "Alpha");
+        assert!(model.selected.contains("Alpha"));
+        assert_eq!(model.focused.as_deref(), Some("Alpha"));
+
+        model.set_search(String::new());
+        assert!(model.search_error.is_none(), "clearing resets the error");
+        assert_eq!(model.visible_count(), 2);
+    }
+
+    #[test]
+    fn invalid_regex_without_a_prior_valid_query_keeps_every_row() {
+        let mut model = model();
+        let baseline = model.visible_count();
+        model.select_only("Alpha");
+        model.set_search_options(SearchOptions {
+            field: SearchField::Name,
+            mode: SearchMode::Regex,
+            invert: false,
+        });
+        model.set_search("(".into());
+        assert!(model.search_error.is_some());
+        assert_eq!(model.visible_count(), baseline);
+        assert!(model.selected.contains("Alpha"));
+    }
+
+    #[test]
+    fn search_option_changes_recompile_and_bump_revision_for_flat_rows_cache() {
+        let mut model = model();
+        model.set_search("Alpha".into());
+        assert_eq!(model.visible_count(), 1);
+        let before = model.revision;
+        model.set_search_options(SearchOptions {
+            field: SearchField::Any,
+            mode: SearchMode::Contains,
+            invert: true,
+        });
+        assert!(
+            model.revision > before,
+            "options must invalidate derived caches"
+        );
+        assert_eq!(model.visible_count(), 1);
+        assert_eq!(model.row_app(0).unwrap().id, "Beta");
+        assert!(model.search_error.is_none());
+    }
+
+    #[test]
+    fn force_block_reason_names_the_refusal_category() {
+        let mut store = AppEntry::new("store", "Store App", AppSource::AppX);
+        store.install_location = Some(PathBuf::from(r"C:\Apps\Store"));
+        let reason = super::force_block_reason(&store, false).expect("Store apps are blocked");
+        assert!(reason.contains("Store/AppX"), "{reason}");
+        let mut registry = app("Plain");
+        registry.install_location = Some(PathBuf::from(r"C:\Apps\Plain"));
+        assert!(super::force_block_reason(&registry, false).is_none());
+        let protected = super::force_block_reason(&registry, true).expect("protected is blocked");
+        assert!(protected.contains("protected"), "{protected}");
     }
 }

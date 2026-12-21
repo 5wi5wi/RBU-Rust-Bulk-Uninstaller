@@ -131,8 +131,12 @@ pub fn show(
         };
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 2.0;
+            // The primary CTA and the 26px dropdown share this row. Reserving
+            // the dropdown before sizing the CTA keeps the footer inside the
+            // card instead of widening the whole right panel past its bounds.
+            let cta_width = (ui.available_width() - 28.0).max(0.0);
             let uninstall = ui
-                .add_enabled_ui(enabled, |ui| primary_cta(ui, "Uninstall"))
+                .add_enabled_ui(enabled, |ui| primary_cta(ui, "Uninstall", cta_width))
                 .inner;
             if uninstall.on_disabled_hover_text(tip).clicked() {
                 actions.push(RowAction::Uninstall(app.id.clone()));
@@ -191,6 +195,24 @@ pub fn show(
                     );
                     if quietly.clicked() {
                         actions.push(RowAction::UninstallQuietly(app.id.clone()));
+                        ui.close();
+                    }
+                    let force_block = crate::state::view_model::force_block_reason(app, protected);
+                    let force = ui.add_enabled(
+                        force_block.is_none(),
+                        egui::Button::new(RichText::new("Force Uninstall").size(12.5))
+                            .min_size(Vec2::new(168.0, 28.0))
+                            .corner_radius(6),
+                    );
+                    let force = if let Some(reason) = force_block.as_deref() {
+                        force.on_disabled_hover_text(reason)
+                    } else {
+                        force.on_hover_text(
+                            "Skip the vendor uninstaller and remove only detected leftovers",
+                        )
+                    };
+                    if force.clicked() {
+                        actions.push(RowAction::ForceUninstall(app.id.clone()));
                         ui.close();
                     }
                 });
@@ -774,16 +796,17 @@ pub(crate) fn close_button(ui: &mut Ui) -> bool {
 }
 
 /// Full-width 30px primary CTA used for the inspector footer.
-fn primary_cta(ui: &mut Ui, text: &str) -> Response {
-    cta(ui, text, false)
+fn primary_cta(ui: &mut Ui, text: &str, width: f32) -> Response {
+    cta(ui, text, false, width)
 }
 
 /// Full-width 30px danger CTA used by the Startup Inspector footer.
 pub(crate) fn danger_cta(ui: &mut Ui, text: &str) -> Response {
-    cta(ui, text, true)
+    let width = ui.available_width();
+    cta(ui, text, true, width)
 }
 
-fn cta(ui: &mut Ui, text: &str, danger: bool) -> Response {
+fn cta(ui: &mut Ui, text: &str, danger: bool, width: f32) -> Response {
     let tokens = *theme::tokens(ui);
     let enabled = ui.is_enabled();
     // The danger CTA keeps the readable 28/36/44 alpha range the danger buttons
@@ -811,7 +834,6 @@ fn cta(ui: &mut Ui, text: &str, danger: bool) -> Response {
             },
         )
     };
-    let width = ui.available_width();
     let response = ui
         .scope(|ui| {
             let widgets = &mut ui.style_mut().visuals.widgets;
@@ -953,6 +975,101 @@ mod tests {
             can_remove: true,
         };
         super::show(ui, app, model, &mut context, actions);
+    }
+
+    #[test]
+    fn inspector_content_stays_inside_the_right_panel() {
+        let app = sample_app();
+        let mut model = AppListModel::default();
+        model.set_apps(vec![app.clone()]);
+        let mut icons = IconCache::default();
+        let (requests, _service) = mpsc::channel::<IconRequest>();
+
+        for theme_setting in THEMES {
+            let tokens = theme::tokens_for(theme_setting == ThemeSetting::Dark);
+            let frame = egui::Frame::new()
+                .fill(tokens.canvas)
+                .inner_margin(egui::Margin {
+                    left: 0,
+                    right: 12,
+                    top: 8,
+                    bottom: 8,
+                });
+            let mut panel_rect = None;
+            let shapes = paint(1280.0, 720.0, theme_setting, |ui| {
+                let response = egui::Panel::right("inspector-panel")
+                    .resizable(false)
+                    .min_size(0.0)
+                    .exact_size(DEFAULT_WIDTH)
+                    .frame(frame)
+                    .show_separator_line(false)
+                    .show(ui, |ui| {
+                        show_inspector(
+                            ui,
+                            &app,
+                            &model,
+                            &mut super::QuietEdit::default(),
+                            &mut icons,
+                            &requests,
+                            &mut Vec::new(),
+                        );
+                    });
+                panel_rect = Some(response.response.rect);
+            });
+            let panel = panel_rect.expect("right panel painted");
+            assert!(
+                (panel.left() - (1280.0 - DEFAULT_WIDTH)).abs() <= 0.6
+                    && (panel.right() - 1280.0).abs() <= 0.6,
+                "{theme_setting:?}: inspector panel escaped its dock: {panel:?}"
+            );
+
+            let mut labels = Vec::new();
+            for clipped in &shapes {
+                match &clipped.shape {
+                    egui::Shape::Text(text) => {
+                        labels.push(text.galley.text().to_owned());
+                        let size = text.galley.size();
+                        let rect = match text.galley.job.halign {
+                            egui::Align::Min => egui::Rect::from_min_size(text.pos, size),
+                            egui::Align::Center => egui::Rect::from_center_size(text.pos, size),
+                            egui::Align::Max => egui::Rect::from_min_size(
+                                egui::pos2(text.pos.x - size.x, text.pos.y),
+                                size,
+                            ),
+                        };
+                        assert!(
+                            rect.left() >= panel.left() - 0.5
+                                && rect.right() <= panel.right() + 0.5,
+                            "{theme_setting:?}: inspector text {:?} at {rect:?} crosses panel {panel:?}",
+                            text.galley.text()
+                        );
+                        assert!(
+                            rect.left() >= clipped.clip_rect.left() - 0.5
+                                && rect.right() <= clipped.clip_rect.right() + 0.5,
+                            "{theme_setting:?}: inspector text {:?} is clipped at {rect:?} / {:?}",
+                            text.galley.text(),
+                            clipped.clip_rect
+                        );
+                    }
+                    _ => {
+                        let bounds = clipped.shape.visual_bounding_rect();
+                        if bounds.is_finite() && !bounds.is_negative() {
+                            assert!(
+                                bounds.left() >= panel.left() - 0.6
+                                    && bounds.right() <= panel.right() + 0.6,
+                                "{theme_setting:?}: inspector chrome at {bounds:?} crosses panel {panel:?}"
+                            );
+                        }
+                    }
+                }
+            }
+            for required in ["Alpha Suite", "Package", "Location", "Uninstall"] {
+                assert!(
+                    labels.iter().any(|label| label == required),
+                    "{theme_setting:?}: missing inspector label {required:?}"
+                );
+            }
+        }
     }
 
     /// Paints the real inspector card and audits it against DESIGN.md: an

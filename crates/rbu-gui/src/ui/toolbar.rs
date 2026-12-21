@@ -4,7 +4,7 @@ use egui::{
 };
 
 use crate::theme;
-use crate::ui::{focus_ring, primary_button, secondary_button};
+use crate::ui::{danger_button, focus_ring, primary_button, secondary_button};
 
 /// Available width at or above which the Startup command bar stays on one row.
 ///
@@ -25,6 +25,10 @@ pub struct CommandBar {
     /// Whether the sidebar is currently collapsed, used for the toggle tooltip
     /// and AccessKit label.
     pub sidebar_collapsed: bool,
+    /// Selected apps that pass the Force eligibility guard.
+    pub force_eligible: usize,
+    /// True while the Target Window crosshair is armed/awaiting capture.
+    pub target_armed: bool,
 }
 
 /// What the action bar asked the app to do this frame.
@@ -32,6 +36,10 @@ pub struct CommandBar {
 pub struct ToolbarOutput {
     pub uninstall: bool,
     pub uninstall_quietly: bool,
+    pub force_uninstall: bool,
+    pub target_window: bool,
+    pub target_drag_started: bool,
+    pub target_release: bool,
     pub rescan: bool,
     pub export: bool,
     pub toggle_sidebar: bool,
@@ -296,6 +304,76 @@ fn paint_refresh(ui: &Ui, center: Pos2, color: Color32) {
     ));
 }
 
+/// Painted crosshair button used for Target Window. Supports both a drag
+/// gesture (drag onto a window, release) and click-to-arm (then Space captures
+/// the window under the OS cursor; Esc cancels).
+fn target_window_button(ui: &mut Ui, armed: bool, compact: bool) -> Response {
+    let tokens = *theme::tokens(ui);
+    let text = if armed {
+        if compact {
+            "Target · armed"
+        } else {
+            "Target Window · armed"
+        }
+    } else if compact {
+        "Target"
+    } else {
+        "Target Window"
+    };
+    let color = if armed {
+        tokens.accent_text
+    } else {
+        tokens.text
+    };
+    let font = FontId::proportional(13.0);
+    let galley = ui.painter().layout_no_wrap(text.to_owned(), font, color);
+    let glyph = 14.0;
+    let gap = 6.0;
+    let width = (10.0 + glyph + gap + galley.size().x + 10.0).ceil();
+    let (rect, response) = ui.allocate_exact_size(Vec2::new(width, 28.0), Sense::click_and_drag());
+    let hovered = response.hovered();
+    let pressed = response.is_pointer_button_down_on();
+    let (fill, stroke) = if armed {
+        (tokens.pressed, Stroke::new(1.0, tokens.accent))
+    } else if pressed {
+        (tokens.pressed, Stroke::new(1.0, tokens.border_strong))
+    } else if hovered {
+        (tokens.hover, Stroke::new(1.0, tokens.border_strong))
+    } else {
+        (tokens.surface, Stroke::new(1.0, tokens.border_strong))
+    };
+    ui.painter().rect(
+        rect,
+        CornerRadius::same(6),
+        fill,
+        stroke,
+        StrokeKind::Inside,
+    );
+    let center = pos2(rect.left() + 10.0 + glyph / 2.0, rect.center().y);
+    let ring = Stroke::new(1.4, color);
+    ui.painter().circle_stroke(center, 4.6, ring);
+    for delta in [(-7.0, 0.0), (7.0, 0.0), (0.0, -7.0), (0.0, 7.0)] {
+        ui.painter().line_segment(
+            [
+                center + vec2(delta.0 * 0.55, delta.1 * 0.55),
+                center + vec2(delta.0, delta.1),
+            ],
+            ring,
+        );
+    }
+    ui.painter().galley(
+        pos2(
+            rect.left() + 10.0 + glyph + gap,
+            rect.center().y - galley.size().y / 2.0,
+        ),
+        galley,
+        color,
+    );
+    focus_ring(ui, &response, 6);
+    response.widget_info(|| WidgetInfo::labeled(WidgetType::Button, true, "Target Window"));
+    response
+}
+
 fn sidebar_toggle_button(ui: &mut Ui, collapsed: bool) -> Response {
     let tokens = *theme::tokens(ui);
     let (rect, response) = ui.allocate_exact_size(Vec2::new(28.0, 28.0), Sense::click());
@@ -358,6 +436,10 @@ fn sidebar_toggle_button(ui: &mut Ui, collapsed: bool) -> Response {
 /// dead or uninstall-capable control.
 pub fn show(ui: &mut Ui, bar: CommandBar) -> ToolbarOutput {
     let mut output = ToolbarOutput::default();
+    // Below this width (for example 1280px with both 240px sidebar and 340px
+    // inspector open), full action labels no longer fit in the right-aligned
+    // strip. Short labels preserve every control and its tooltip.
+    let compact = ui.available_width() < 800.0;
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 6.0;
         if sidebar_toggle_button(ui, bar.sidebar_collapsed).clicked() {
@@ -388,9 +470,32 @@ pub fn show(ui: &mut Ui, bar: CommandBar) -> ToolbarOutput {
                 output.uninstall = true;
             }
 
+            let can_force = bar.force_eligible > 0 && !bar.scanning;
+            let force_label = if compact { "Force" } else { "Force Uninstall" };
+            let force = ui
+                .add_enabled_ui(can_force, |ui| danger_button(ui, force_label))
+                .inner;
+            let force = if bar.scanning {
+                force.on_disabled_hover_text("Wait for the scan to finish")
+            } else if bar.selected == 0 {
+                force.on_disabled_hover_text("Select one or more apps first")
+            } else if bar.force_eligible == 0 {
+                force.on_disabled_hover_text(
+                    "Force Uninstall is unavailable for Store, game launcher, MSI, protected, or system apps, or apps with no install location",
+                )
+            } else {
+                force.on_hover_text(
+                    "Skip the vendor uninstaller and remove only detected leftovers (confirmation required)",
+                )
+            };
+            if force.clicked() {
+                output.force_uninstall = true;
+            }
+
+            let quiet_label = if compact { "Quiet" } else { "Uninstall Quietly" };
             let quietly = ui
                 .add_enabled_ui(can_uninstall, |ui| {
-                    secondary_button(ui, "Uninstall Quietly")
+                    secondary_button(ui, quiet_label)
                 })
                 .inner;
             let quietly = if bar.scanning {
@@ -420,6 +525,26 @@ pub fn show(ui: &mut Ui, bar: CommandBar) -> ToolbarOutput {
                 output.rescan = true;
             }
 
+            let target = target_window_button(ui, bar.target_armed, compact);
+            let target = if bar.target_armed {
+                target.on_hover_text(
+                    "Move over a window and press Space to capture it · Esc to cancel",
+                )
+            } else {
+                target.on_hover_text(
+                    "Drag onto any open window to find its installed app. Or click to arm, move over the window, and press Space · Esc cancels.",
+                )
+            };
+            if target.clicked() {
+                output.target_window = true;
+            }
+            if target.drag_started() {
+                output.target_drag_started = true;
+            }
+            if target.drag_stopped() {
+                output.target_release = true;
+            }
+
             if bar.selected > 0 {
                 let export = ui
                     .add_enabled_ui(!bar.scanning, |ui| {
@@ -442,6 +567,38 @@ pub fn show(ui: &mut Ui, bar: CommandBar) -> ToolbarOutput {
 mod tests {
     use super::{rescan_button, show, stacks, CommandBar, ToolbarOutput, SINGLE_ROW_WIDTH};
     use egui::{Context, Pos2, RawInput, Rect, Vec2};
+
+    fn painted_text_rect(text: &egui::epaint::TextShape) -> Rect {
+        let size = text.galley.size();
+        match text.galley.job.halign {
+            egui::Align::Min => Rect::from_min_size(text.pos, size),
+            egui::Align::Center => Rect::from_center_size(text.pos, size),
+            egui::Align::Max => {
+                Rect::from_min_size(egui::pos2(text.pos.x - size.x, text.pos.y), size)
+            }
+        }
+    }
+
+    fn bounds_of(shapes: &[egui::epaint::ClippedShape]) -> Rect {
+        shapes
+            .iter()
+            .map(|clipped| match &clipped.shape {
+                egui::epaint::Shape::Text(text) => painted_text_rect(text),
+                _ => clipped.shape.visual_bounding_rect(),
+            })
+            .filter(|rect| rect.is_finite() && !rect.is_negative())
+            .fold(Rect::NOTHING, |acc, rect| acc.union(rect))
+    }
+
+    fn painted_labels(shapes: &[egui::epaint::ClippedShape]) -> Vec<String> {
+        shapes
+            .iter()
+            .filter_map(|clipped| match &clipped.shape {
+                egui::epaint::Shape::Text(text) => Some(text.galley.text().to_owned()),
+                _ => None,
+            })
+            .collect()
+    }
 
     fn run_action_bar(
         width: f32,
@@ -477,6 +634,8 @@ mod tests {
                 selected: 0,
                 actions: true,
                 sidebar_collapsed: false,
+                force_eligible: 0,
+                target_armed: false,
             },
         );
         assert!(!output.uninstall);
@@ -501,6 +660,8 @@ mod tests {
                 selected: 3,
                 actions: false,
                 sidebar_collapsed: true,
+                force_eligible: 0,
+                target_armed: false,
             },
         );
         let text: Vec<String> = shapes
@@ -584,10 +745,152 @@ mod tests {
             selected: 2,
             actions: true,
             sidebar_collapsed: false,
+            force_eligible: 1,
+            target_armed: false,
         };
         assert!(click_label(960.0, bar, "Uninstall (2)").uninstall);
+        assert!(click_label(960.0, bar, "Force Uninstall").force_uninstall);
         assert!(click_label(960.0, bar, "Uninstall Quietly").uninstall_quietly);
         assert!(click_label(960.0, bar, "Rescan").rescan);
+        assert!(click_label(960.0, bar, "Target Window").target_window);
         assert!(click_label(960.0, bar, "Export (2)").export);
+    }
+
+    #[test]
+    fn compact_action_bar_fits_640_and_keeps_every_control() {
+        let bar = CommandBar {
+            scanning: false,
+            selected: 2,
+            actions: true,
+            sidebar_collapsed: false,
+            force_eligible: 2,
+            target_armed: false,
+        };
+        let (_output, shapes) = run_action_bar(640.0, bar);
+        let labels = painted_labels(&shapes);
+        for required in [
+            "Uninstall (2)",
+            "Force",
+            "Quiet",
+            "Rescan",
+            "Target",
+            "Export (2)",
+        ] {
+            assert!(
+                labels.iter().any(|label| label == required),
+                "compact toolbar is missing {required:?}: {labels:?}"
+            );
+        }
+        let bounds = bounds_of(&shapes);
+        assert!(
+            bounds.left() >= -0.5 && bounds.right() <= 640.5,
+            "compact toolbar overflowed 640px: {bounds:?}"
+        );
+        for clipped in &shapes {
+            if let egui::epaint::Shape::Text(text) = &clipped.shape {
+                let rect = painted_text_rect(text);
+                assert!(
+                    rect.left() >= clipped.clip_rect.left() - 0.5
+                        && rect.right() <= clipped.clip_rect.right() + 0.5,
+                    "compact toolbar clipped {:?}: {rect:?} / {:?}",
+                    text.galley.text(),
+                    clipped.clip_rect
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn compact_action_bar_clicks_emit_the_expected_outputs() {
+        let bar = CommandBar {
+            scanning: false,
+            selected: 2,
+            actions: true,
+            sidebar_collapsed: false,
+            force_eligible: 1,
+            target_armed: false,
+        };
+        assert!(click_label(640.0, bar, "Uninstall (2)").uninstall);
+        assert!(click_label(640.0, bar, "Force").force_uninstall);
+        assert!(click_label(640.0, bar, "Quiet").uninstall_quietly);
+        assert!(click_label(640.0, bar, "Rescan").rescan);
+        assert!(click_label(640.0, bar, "Target").target_window);
+        assert!(click_label(640.0, bar, "Export (2)").export);
+    }
+
+    #[test]
+    fn action_bar_fits_between_open_sidebar_and_inspector_at_1280() {
+        use crate::state::settings::ThemeSetting;
+        use crate::test_support::paint;
+
+        let mut central_rect = None;
+        let mut output = ToolbarOutput::default();
+        let shapes = paint(1280.0, 720.0, ThemeSetting::Light, |ui| {
+            egui::Panel::left("test-sidebar")
+                .resizable(false)
+                .exact_size(240.0)
+                .frame(egui::Frame::new())
+                .show_separator_line(false)
+                .show(ui, |_| {});
+            egui::Panel::right("test-inspector")
+                .resizable(false)
+                .exact_size(340.0)
+                .frame(egui::Frame::new())
+                .show_separator_line(false)
+                .show(ui, |_| {});
+            egui::CentralPanel::default()
+                .frame(egui::Frame::new().inner_margin(egui::Margin::symmetric(12, 10)))
+                .show(ui, |ui| {
+                    central_rect = Some(ui.max_rect());
+                    output = show(
+                        ui,
+                        CommandBar {
+                            scanning: false,
+                            selected: 2,
+                            actions: true,
+                            sidebar_collapsed: false,
+                            force_eligible: 2,
+                            target_armed: false,
+                        },
+                    );
+                });
+        });
+        let central = central_rect.expect("central panel painted");
+        assert!(
+            (central.width() - 676.0).abs() <= 1.0,
+            "expected 676px central toolbar width: {central:?}"
+        );
+        let _ = output;
+        let labels = painted_labels(&shapes);
+        for required in [
+            "Uninstall (2)",
+            "Force",
+            "Quiet",
+            "Rescan",
+            "Target",
+            "Export (2)",
+        ] {
+            assert!(
+                labels.iter().any(|label| label == required),
+                "1280px dual-panel toolbar is missing {required:?}: {labels:?}"
+            );
+        }
+        let bounds = bounds_of(&shapes);
+        assert!(
+            bounds.left() >= central.left() - 0.5 && bounds.right() <= central.right() + 0.5,
+            "toolbar escaped the central area {central:?}: {bounds:?}"
+        );
+        for clipped in &shapes {
+            if let egui::epaint::Shape::Text(text) = &clipped.shape {
+                let rect = painted_text_rect(text);
+                assert!(
+                    rect.left() >= clipped.clip_rect.left() - 0.5
+                        && rect.right() <= clipped.clip_rect.right() + 0.5,
+                    "dual-panel toolbar clipped {:?}: {rect:?} / {:?}",
+                    text.galley.text(),
+                    clipped.clip_rect
+                );
+            }
+        }
     }
 }

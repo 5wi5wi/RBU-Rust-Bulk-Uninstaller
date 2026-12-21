@@ -27,7 +27,22 @@ impl RbuApp {
 
     pub(super) fn handle_shortcuts(&mut self, ctx: &egui::Context) {
         if self.modal_open() {
+            self.target_drag_active = false;
             return;
+        }
+
+        // Target Window owns Esc/Space while armed, before any global shortcut
+        // or table navigation runs. Esc cancels immediately without a command.
+        if self.target_drag_active {
+            if ctx.input_mut(|input| input.consume_key(Modifiers::NONE, Key::Escape)) {
+                self.target_drag_active = false;
+                self.set_status("Target Window cancelled");
+                return;
+            }
+            if ctx.input_mut(|input| input.consume_key(Modifiers::NONE, Key::Space)) {
+                self.capture_window_target();
+                return;
+            }
         }
 
         if ctx.input_mut(|input| input.consume_key(Modifiers::CTRL, Key::F)) {
@@ -182,6 +197,7 @@ mod tests {
             sidebar_collapsed: false,
             inspector_width: crate::state::settings::INSPECTOR_WIDTH_DEFAULT,
             classic_bcu_row_tint: false,
+            custom_portable_folders: Vec::new(),
             settings_modal_open: false,
             inspector_last_app: None,
             treemap_height: crate::state::settings::TREEMAP_HEIGHT_DEFAULT,
@@ -197,6 +213,8 @@ mod tests {
             scroll_to_focused: None,
             window: None,
             window_dirty_at: None,
+            target_drag_active: false,
+            portable_folder_dialog_open: false,
         }
     }
 
@@ -760,5 +778,147 @@ mod tests {
             app.treemap_height, dragged,
             "returning to the tall window keeps the persisted height"
         );
+    }
+
+    fn key_event(key: egui::Key) -> egui::Event {
+        egui::Event::Key {
+            key,
+            physical_key: Some(key),
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        }
+    }
+
+    #[test]
+    fn escape_cancels_armed_target_without_sending_a_command() {
+        let ctx = egui::Context::default();
+        let mut app = test_app(&ctx);
+        let (command_tx, command_rx) = std::sync::mpsc::channel::<GuiCommand>();
+        app.command_tx = command_tx;
+        app.target_drag_active = true;
+        let input = egui::RawInput {
+            events: vec![key_event(egui::Key::Escape)],
+            ..Default::default()
+        };
+        let _ = ctx.run_ui(input, |_ui| app.handle_shortcuts(&ctx));
+        assert!(!app.target_drag_active);
+        assert!(command_rx.try_recv().is_err());
+        assert!(app
+            .status
+            .as_ref()
+            .is_some_and(|status| status.text.contains("cancelled")));
+    }
+
+    #[test]
+    fn space_captures_the_window_target_on_the_worker_command_channel() {
+        let ctx = egui::Context::default();
+        let mut app = test_app(&ctx);
+        let (command_tx, command_rx) = std::sync::mpsc::channel::<GuiCommand>();
+        app.command_tx = command_tx;
+        app.target_drag_active = true;
+        let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
+            ui.add(egui::Button::new("Target Window")).request_focus();
+        });
+        let mut target_button_reclicked = false;
+        let input = egui::RawInput {
+            events: vec![key_event(egui::Key::Space)],
+            ..Default::default()
+        };
+        let _ = ctx.run_ui(input, |ui| {
+            app.handle_shortcuts(&ctx);
+            let button = ui.add(egui::Button::new("Target Window"));
+            if button.clicked() {
+                target_button_reclicked = true;
+            }
+        });
+        assert!(!app.target_drag_active);
+        assert!(matches!(
+            command_rx.try_recv(),
+            Ok(GuiCommand::ResolveWindowTarget)
+        ));
+        assert!(
+            !target_button_reclicked,
+            "Space must be consumed before egui can click the focused Target Window button"
+        );
+    }
+
+    #[test]
+    fn force_action_skips_ineligible_and_protected_apps_and_starts_unconfirmed() {
+        let ctx = egui::Context::default();
+        let mut app = test_app(&ctx);
+        let mut eligible =
+            AppEntry::new("eligible", "Eligible Tool", rbu_core::AppSource::Registry);
+        eligible.install_location = Some(std::path::PathBuf::from(r"C:\Apps\Eligible"));
+        let mut protected =
+            AppEntry::new("protected", "Protected Tool", rbu_core::AppSource::Registry);
+        protected.install_location = Some(std::path::PathBuf::from(r"C:\Apps\Protected"));
+        let mut msi = AppEntry::new("msi", "Msi Tool", rbu_core::AppSource::Msi);
+        msi.installer_type = rbu_core::InstallerType::Msi;
+        msi.install_location = Some(std::path::PathBuf::from(r"C:\Apps\Msi"));
+        let mut store = AppEntry::new("store", "Store Tool", rbu_core::AppSource::AppX);
+        store.install_location = Some(std::path::PathBuf::from(r"C:\Apps\Store"));
+        app.model.set_apps(vec![eligible, protected, msi, store]);
+        app.model
+            .set_protected(["protected".to_owned()].into_iter().collect());
+        app.model.selected = ["eligible", "protected", "msi", "store"]
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+
+        app.open_force_uninstall(None);
+        assert!(app.wizard.open);
+        assert_eq!(
+            app.wizard.options.mode,
+            crate::state::wizard::UninstallMode::Force
+        );
+        assert_eq!(
+            app.wizard
+                .apps
+                .iter()
+                .map(|app| app.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["eligible"]
+        );
+        assert!(!app.wizard.force_confirmed);
+        assert!(!app.wizard.can_start());
+        assert_eq!(app.wizard.protected_skipped, vec!["Protected Tool"]);
+        assert_eq!(app.wizard.force_skipped.len(), 2);
+        assert!(app
+            .wizard
+            .force_skipped
+            .iter()
+            .any(|entry| entry.contains("Msi Tool")));
+
+        app.wizard.close();
+        app.model.selected = ["store".to_owned()].into_iter().collect();
+        app.open_force_uninstall(None);
+        assert!(
+            !app.wizard.open,
+            "no eligible apps must not open the wizard"
+        );
+        let status = app.status.as_ref().expect("refusal sets an error");
+        assert!(status.error);
+        assert!(status.text.contains("unavailable"), "{}", status.text);
+    }
+
+    #[test]
+    fn protecting_an_app_syncs_the_worker_force_guard() {
+        let ctx = egui::Context::default();
+        let mut app = test_app(&ctx);
+        let (command_tx, command_rx) = std::sync::mpsc::channel::<GuiCommand>();
+        app.command_tx = command_tx;
+        app.model.set_apps(vec![AppEntry::new(
+            "alpha",
+            "Alpha",
+            rbu_core::AppSource::Registry,
+        )]);
+        app.apply_actions(&ctx, vec![RowAction::ToggleProtect("alpha".to_owned())]);
+        match command_rx.try_recv() {
+            Ok(GuiCommand::SetProtectedIds { ids }) => {
+                assert_eq!(ids, vec!["alpha".to_owned()]);
+            }
+            _ => panic!("protection change must reach the worker's Force guard"),
+        }
     }
 }

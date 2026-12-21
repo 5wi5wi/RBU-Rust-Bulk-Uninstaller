@@ -24,9 +24,21 @@ pub enum WizardStep {
     Done,
 }
 
+/// How a run removes the selected applications.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UninstallMode {
+    /// Run the vendor/MSI/Store uninstaller normally.
+    #[default]
+    Native,
+    /// Skip the vendor uninstaller and go straight to leftover scanning/cleanup.
+    Force,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct WizardOptions {
+    pub mode: UninstallMode,
     pub quiet: bool,
     pub restore_point: bool,
     pub kill_locking: bool,
@@ -39,6 +51,7 @@ pub struct WizardOptions {
 impl Default for WizardOptions {
     fn default() -> Self {
         Self {
+            mode: UninstallMode::Native,
             quiet: true,
             restore_point: true,
             kill_locking: false,
@@ -104,6 +117,7 @@ impl WizardPreferences {
     /// The options a new uninstall session starts with.
     pub fn options(self) -> WizardOptions {
         WizardOptions {
+            mode: UninstallMode::Native,
             quiet: self.quiet,
             kill_locking: self.kill_locking,
             restore_point: self.restore_point,
@@ -185,7 +199,13 @@ pub struct WizardState {
     /// Display names of protected apps the queue refused to take. The Review
     /// step shows them so the skip is never silent.
     pub protected_skipped: Vec<String>,
+    /// Selected apps the Force pipeline refused (name plus reason), shown on
+    /// the Review step so a mixed selection never silently drops entries.
+    pub force_skipped: Vec<String>,
     pub options: WizardOptions,
+    /// Explicit opt-in recorded on the Force Review step. Never persisted and
+    /// never defaulted to true; reset whenever a run opens or changes mode.
+    pub force_confirmed: bool,
     pub log: Vec<String>,
     /// When the running log was last copied, for the brief confirmation label.
     pub log_copied_at: Option<std::time::Instant>,
@@ -228,7 +248,9 @@ impl Default for WizardState {
             step: WizardStep::Review,
             apps: Vec::new(),
             protected_skipped: Vec::new(),
+            force_skipped: Vec::new(),
             options: WizardOptions::default(),
+            force_confirmed: false,
             log: Vec::new(),
             log_copied_at: None,
             results: Vec::new(),
@@ -271,7 +293,9 @@ impl WizardState {
         self.step = WizardStep::Review;
         self.apps = apps;
         self.protected_skipped.clear();
+        self.force_skipped.clear();
         self.options = options;
+        self.force_confirmed = false;
         self.log.clear();
         self.log_copied_at = None;
         self.results.clear();
@@ -380,8 +404,26 @@ impl WizardState {
         }
     }
 
+    /// Change the run mode, clearing any confirmation given for the other mode.
+    pub fn set_mode(&mut self, mode: UninstallMode) {
+        if self.options.mode != mode {
+            self.options.mode = mode;
+            self.force_confirmed = false;
+        }
+    }
+
+    pub fn is_force(&self) -> bool {
+        self.options.mode == UninstallMode::Force
+    }
+
+    /// Start is allowed for native runs, or for Force once the Review checkbox
+    /// was explicitly checked.
+    pub fn can_start(&self) -> bool {
+        !self.apps.is_empty() && (!self.is_force() || self.force_confirmed)
+    }
+
     pub fn begin_options(&mut self) {
-        if !self.apps.is_empty() {
+        if self.can_start() {
             self.step = WizardStep::Options;
         }
     }
@@ -391,6 +433,9 @@ impl WizardState {
     }
 
     pub fn start(&mut self) -> Vec<String> {
+        if !self.can_start() {
+            return Vec::new();
+        }
         self.step = WizardStep::Running;
         self.total = self.apps.len();
         self.finished = 0;
@@ -399,8 +444,15 @@ impl WizardState {
         self.log_copied_at = None;
         self.aborted = false;
         self.error = None;
-        self.log
-            .push(format!("Starting {} uninstall(s)", self.apps.len()));
+        if self.is_force() {
+            self.log.push(format!(
+                "Starting {} Force Uninstall run(s) — native uninstaller skipped; registry backups mandatory",
+                self.apps.len()
+            ));
+        } else {
+            self.log
+                .push(format!("Starting {} uninstall(s)", self.apps.len()));
+        }
         self.apps.iter().map(|app| app.id.clone()).collect()
     }
 
@@ -513,7 +565,32 @@ impl WizardState {
     }
 
     pub fn on_leftover_scanning(&mut self) {
-        if !self.has_failures() {
+        if self.is_force() {
+            self.step = WizardStep::Running;
+            self.total = self.apps.len();
+            self.finished = self.total;
+            // Force runs never execute the vendor uninstaller. Synthesizing
+            // the per-app success results here keeps the history/cleanup
+            // accounting honest: each app goes straight to leftover scanning.
+            self.results = self
+                .apps
+                .iter()
+                .map(|app| {
+                    let mut result = QueueResult::new(
+                        app.id.clone(),
+                        app.display_name.clone(),
+                        app.installer_type,
+                        QueueItemStatus::Succeeded,
+                    );
+                    result.message = Some("Force Uninstall: native uninstaller skipped".into());
+                    result
+                })
+                .collect();
+            self.log.push(format!(
+                "Force scanning leftovers for {} app(s)…",
+                self.apps.len()
+            ));
+        } else if !self.has_failures() {
             self.step = WizardStep::Leftovers;
         }
         self.leftover_scanning = true;
@@ -908,6 +985,9 @@ impl WizardState {
     }
 
     pub fn cleanup_candidates(&self, backup_registry: bool) -> Vec<JunkCandidate> {
+        // Force runs always require registry backups; the worker enforces the
+        // same rule independently of this UI-side choice.
+        let backup_registry = backup_registry || self.is_force();
         self.leftovers
             .iter()
             .filter(|candidate| self.leftover_selected.contains(&candidate.id))
@@ -999,7 +1079,8 @@ mod tests {
 
     use super::{
         is_machine_wide, is_selectable, leftover_scan_inputs, sample_candidate, ConsentPrompt,
-        ManualAction, PersistedState, WizardOptions, WizardPreferences, WizardState, WizardStep,
+        ManualAction, PersistedState, UninstallMode, WizardOptions, WizardPreferences, WizardState,
+        WizardStep,
     };
     use crate::state::history::{RemovalOutcome, UninstallHistory};
     use rbu_core::{
@@ -1786,6 +1867,7 @@ mod tests {
     #[test]
     fn options_map_to_core_options() {
         let options = WizardOptions {
+            mode: UninstallMode::Native,
             quiet: false,
             restore_point: false,
             kill_locking: true,
@@ -2268,6 +2350,7 @@ mod tests {
             backup_registry: false,
         };
         let mut options = WizardOptions {
+            mode: UninstallMode::Native,
             quiet: true,
             kill_locking: false,
             restore_point: true,
@@ -2286,5 +2369,92 @@ mod tests {
             Some("/S"),
             "in-flight per-app overrides survive applying preferences"
         );
+    }
+
+    #[test]
+    fn force_mode_starts_unchecked_and_requires_explicit_confirmation() {
+        let mut wizard = WizardState::default();
+        let options = WizardOptions {
+            mode: UninstallMode::Force,
+            ..WizardOptions::default()
+        };
+        wizard.open_with_options(vec![app("a")], options);
+        assert_eq!(wizard.step, WizardStep::Review);
+        assert!(!wizard.force_confirmed);
+        assert!(!wizard.can_start());
+        assert!(wizard.start().is_empty());
+        assert_eq!(wizard.step, WizardStep::Review);
+        wizard.begin_options();
+        assert_eq!(wizard.step, WizardStep::Review);
+
+        wizard.force_confirmed = true;
+        wizard.begin_options();
+        assert_eq!(wizard.step, WizardStep::Options);
+        assert_eq!(wizard.start(), vec!["a".to_string()]);
+        assert!(wizard
+            .log
+            .iter()
+            .any(|line| line.contains("Force Uninstall")));
+    }
+
+    #[test]
+    fn force_confirmation_resets_on_open_and_mode_change() {
+        let mut wizard = WizardState::default();
+        let force = WizardOptions {
+            mode: UninstallMode::Force,
+            ..WizardOptions::default()
+        };
+        wizard.open_with_options(vec![app("a")], force.clone());
+        wizard.force_confirmed = true;
+        wizard.close();
+        wizard.open_with_options(vec![app("b")], force);
+        assert!(!wizard.force_confirmed, "a fresh run starts unchecked");
+
+        wizard.force_confirmed = true;
+        wizard.set_mode(UninstallMode::Native);
+        assert!(!wizard.force_confirmed);
+        assert!(!wizard.is_force());
+        wizard.set_mode(UninstallMode::Force);
+        assert!(!wizard.force_confirmed);
+        assert!(!wizard.can_start());
+    }
+
+    #[test]
+    fn force_scan_records_successful_apps_and_forces_backup() {
+        let mut wizard = WizardState::default();
+        wizard.open_with_options(
+            vec![app("a"), app("b")],
+            WizardOptions {
+                mode: UninstallMode::Force,
+                backup_registry: false,
+                ..WizardOptions::default()
+            },
+        );
+        wizard.force_confirmed = true;
+        wizard.start();
+        wizard.on_leftover_scanning();
+        assert_eq!(wizard.step, WizardStep::Running);
+        assert!(wizard.leftover_scanning);
+        assert_eq!(wizard.results.len(), 2);
+        assert!(wizard.results.iter().all(|result| {
+            result.status == QueueItemStatus::Succeeded
+                && result.message.as_deref() == Some("Force Uninstall: native uninstaller skipped")
+        }));
+        assert!(wizard
+            .log
+            .iter()
+            .any(|line| line.contains("Force scanning leftovers")));
+
+        let registry = sample_candidate(
+            "reg",
+            JunkKind::UninstallRegistryKey,
+            ConfidenceLevel::Good,
+            false,
+        );
+        wizard.on_leftovers(vec![registry], Vec::new());
+        assert_eq!(wizard.step, WizardStep::Leftovers);
+        assert!(!wizard.leftover_scanning);
+        // Even if the run option was off, Force treats backup as mandatory.
+        assert_eq!(wizard.cleanup_candidates(false).len(), 1);
     }
 }

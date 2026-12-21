@@ -9,6 +9,7 @@ use egui::{
 use rbu_core::AppSource;
 
 use crate::state::filters::{Filters, SOURCE_FILTERS};
+use crate::state::search_query::{SearchField, SearchMode};
 use crate::state::settings::{SIDEBAR_WIDTH_DEFAULT, SIDEBAR_WIDTH_MAX, SIDEBAR_WIDTH_MIN};
 use crate::state::table_prefs::GroupBy;
 use crate::state::view_model::AppListModel;
@@ -58,6 +59,20 @@ const SOURCE_GROUPS: [(&str, &[AppSource]); 3] = [
         ],
     ),
     ("Orphaned", &[AppSource::Orphaned]),
+];
+
+const SEARCH_FIELDS: [(SearchField, &str); 5] = [
+    (SearchField::Any, "Any field"),
+    (SearchField::Name, "Name"),
+    (SearchField::Publisher, "Publisher"),
+    (SearchField::Path, "Path"),
+    (SearchField::Registry, "Registry"),
+];
+
+const SEARCH_MODES: [(SearchMode, &str); 3] = [
+    (SearchMode::Contains, "Contains"),
+    (SearchMode::Exact, "Exact"),
+    (SearchMode::Regex, "Regex"),
 ];
 
 fn section_title(ui: &mut Ui, text: &str) {
@@ -240,6 +255,7 @@ pub fn show_panel(
         // gutter so the fixed search and scrolled rows clear it.
         let row_width = (content_width - SIDEBAR_SCROLL_GUTTER).max(0.0);
         let mut search_changed = false;
+        let mut options_changed = false;
         let _ = ui.scope(|ui| {
             ui.set_width(row_width);
             let search_response = crate::ui::toolbar::sidebar_search_field(
@@ -250,12 +266,100 @@ pub fn show_panel(
                 focus_search,
             );
             search_changed = search_response.changed();
-            if !model.search.is_empty() && ghost_button(ui, "Clear").clicked() {
-                model.search.clear();
-                search_changed = true;
+            // At 200–240px the picker labels plus their icon/padding chrome
+            // (Publisher/Contains is the widest common pair) leave no reliable
+            // budget for a side-by-side row. Stack until the padded row exceeds
+            // that measured worst-case width instead of letting a ComboBox grow
+            // the panel past its clip edge.
+            let stacked = row_width < 208.0;
+            let combo_width = if stacked {
+                (row_width - 16.0).max(60.0)
+            } else {
+                ((row_width - 12.0) / 2.0).clamp(70.0, 122.0)
+            };
+            let field_combo =
+                |ui: &mut Ui, model: &mut AppListModel, options_changed: &mut bool| {
+                    egui::ComboBox::from_id_salt("search-field-selector")
+                        .selected_text(model.search_options.field.label())
+                        .width(combo_width)
+                        .show_ui(ui, |ui| {
+                            for (field, label) in SEARCH_FIELDS {
+                                if ui
+                                    .selectable_label(model.search_options.field == field, label)
+                                    .clicked()
+                                {
+                                    model.search_options.field = field;
+                                    *options_changed = true;
+                                    ui.close();
+                                }
+                            }
+                        });
+                };
+            let mode_combo = |ui: &mut Ui, model: &mut AppListModel, options_changed: &mut bool| {
+                egui::ComboBox::from_id_salt("search-mode-selector")
+                    .selected_text(model.search_options.mode.label())
+                    .width(combo_width)
+                    .show_ui(ui, |ui| {
+                        for (mode, label) in SEARCH_MODES {
+                            if ui
+                                .selectable_label(model.search_options.mode == mode, label)
+                                .clicked()
+                            {
+                                model.search_options.mode = mode;
+                                *options_changed = true;
+                                ui.close();
+                            }
+                        }
+                    });
+            };
+            if stacked {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 4.0;
+                    field_combo(ui, model, &mut options_changed);
+                });
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 4.0;
+                    mode_combo(ui, model, &mut options_changed);
+                });
+            } else {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 4.0;
+                    field_combo(ui, model, &mut options_changed);
+                    mode_combo(ui, model, &mut options_changed);
+                });
+            }
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
+                if chip_toned(
+                    ui,
+                    model.search_options.invert,
+                    Tone::Accent,
+                    "Invert",
+                    "Show only apps that do not match the search",
+                )
+                .clicked()
+                {
+                    model.search_options.invert = !model.search_options.invert;
+                    options_changed = true;
+                }
+                if !model.search.is_empty() && ghost_button(ui, "Clear").clicked() {
+                    model.search.clear();
+                    search_changed = true;
+                }
+            });
+            if let Some(error) = &model.search_error {
+                let error_response = ui.add(
+                    Label::new(
+                        RichText::new(format!("Invalid search: {error}"))
+                            .size(11.0)
+                            .color(tokens.danger),
+                    )
+                    .wrap(),
+                );
+                error_response.on_hover_text(format!("Search error: {error}"));
             }
         });
-        if search_changed {
+        if search_changed || options_changed {
             model.recompute();
             output.filters_changed = true;
         }
@@ -1095,5 +1199,122 @@ mod tests {
         let (settled, _) = run(Vec::new(), &mut group_by);
         assert!(!settled.group_by_changed);
         assert!(!settled.filters_changed);
+    }
+
+    #[test]
+    fn advanced_search_controls_and_inline_regex_error_paint() {
+        use crate::state::search_query::{SearchField, SearchMode, SearchOptions};
+        use crate::test_support::{paint, texts};
+
+        let shapes = paint(1280.0, 600.0, ThemeSetting::Light, |ui| {
+            let mut model = AppListModel::default();
+            model.set_search_options(SearchOptions {
+                field: SearchField::Name,
+                mode: SearchMode::Regex,
+                invert: true,
+            });
+            model.set_search("([".into());
+            assert!(model.search_error.is_some());
+            let mut width = SIDEBAR_WIDTH_DEFAULT;
+            let mut collapsed = false;
+            let mut focus = false;
+            let _ = show_panel(
+                ui,
+                &mut model,
+                Id::new("sidebar-advanced-search-test"),
+                &mut focus,
+                &mut width,
+                &mut collapsed,
+                false,
+                &mut GroupBy::default(),
+            );
+        });
+        let labels: Vec<String> = texts(&shapes).into_iter().map(|(text, _)| text).collect();
+        for expected in ["Name", "Regex", "Invert"] {
+            assert!(
+                labels.iter().any(|label| label == expected),
+                "missing advanced search control label {expected:?}"
+            );
+        }
+        assert!(
+            labels
+                .iter()
+                .any(|label| label.starts_with("Invalid search:")),
+            "inline search error must paint: {labels:?}"
+        );
+    }
+
+    #[test]
+    fn publisher_search_controls_stay_inside_200_and_240_sidebars() {
+        use crate::state::search_query::{SearchField, SearchMode, SearchOptions};
+        use crate::test_support::paint;
+
+        for width in [200.0_f32, 240.0] {
+            let shapes = paint(1280.0, 600.0, ThemeSetting::Light, |ui| {
+                let mut model = AppListModel::default();
+                model.set_search_options(SearchOptions {
+                    field: SearchField::Publisher,
+                    mode: SearchMode::Contains,
+                    invert: true,
+                });
+                let mut w = width;
+                let mut collapsed = false;
+                let mut focus = false;
+                let _ = show_panel(
+                    ui,
+                    &mut model,
+                    Id::new(("sidebar-advanced-geometry", width as u32)),
+                    &mut focus,
+                    &mut w,
+                    &mut collapsed,
+                    false,
+                    &mut GroupBy::default(),
+                );
+            });
+            let row_right = width - f32::from(SIDEBAR_PAD_X) - SIDEBAR_SCROLL_GUTTER;
+            let mut found = Vec::new();
+            for clipped in &shapes {
+                if let egui::Shape::Text(text) = &clipped.shape {
+                    if matches!(text.galley.text(), "Publisher" | "Contains" | "Invert") {
+                        let size = text.galley.size();
+                        let rect = match text.galley.job.halign {
+                            egui::Align::Min => egui::Rect::from_min_size(text.pos, size),
+                            egui::Align::Center => egui::Rect::from_center_size(text.pos, size),
+                            egui::Align::Max => egui::Rect::from_min_size(
+                                egui::pos2(text.pos.x - size.x, text.pos.y),
+                                size,
+                            ),
+                        };
+                        assert!(
+                            rect.left() >= f32::from(SIDEBAR_PAD_X) - 0.5
+                                && rect.right() <= row_right + 0.5,
+                            "width {width}: {:?} at {rect:?} crosses padded row 12..{row_right}",
+                            text.galley.text()
+                        );
+                        found.push(text.galley.text().to_owned());
+                    }
+                }
+                if let egui::Shape::Rect(rect) = &clipped.shape {
+                    let combo_or_chip = (rect.corner_radius.nw == 4
+                        && rect.rect.height() >= 20.0
+                        && rect.rect.height() <= 35.0)
+                        || rect.corner_radius.nw == 13;
+                    if combo_or_chip {
+                        assert!(
+                            rect.rect.left() >= f32::from(SIDEBAR_PAD_X) - 0.5
+                                && rect.rect.right() <= row_right + 0.5,
+                            "width {width}: search control at {:?} crosses padded row 12..{row_right}",
+                            rect.rect
+                        );
+                    }
+                }
+            }
+            for required in ["Publisher", "Contains", "Invert"] {
+                assert!(
+                    found.iter().any(|label| label == required),
+                    "width {width}: missing search control {required:?}"
+                );
+            }
+        }
     }
 }

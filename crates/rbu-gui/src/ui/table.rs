@@ -35,6 +35,8 @@ pub enum RowAction {
     Uninstall(String),
     /// Open the uninstall wizard with Quiet mode enabled for this run only.
     UninstallQuietly(String),
+    /// Open the wizard in Force mode (skip the vendor uninstaller).
+    ForceUninstall(String),
     OpenInstallDir(String),
     OpenRegedit(String),
     VerifySignature(String),

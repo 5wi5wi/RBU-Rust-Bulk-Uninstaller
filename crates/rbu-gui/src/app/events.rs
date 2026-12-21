@@ -298,6 +298,82 @@ impl RbuApp {
                         Err(message) => self.set_error(message),
                     }
                 }
+                GuiEvent::WindowTargetResolved { result } => {
+                    self.target_drag_active = false;
+                    match result {
+                        Ok(target) => {
+                            if let Some(app_id) = target.app_id.as_deref() {
+                                let ids = [app_id.to_owned()];
+                                self.focus_matched_apps(&ids);
+                            } else {
+                                let title = target.title.trim();
+                                let label = if title.is_empty() {
+                                    target.exe_path.display().to_string()
+                                } else {
+                                    format!("{} ({})", title, target.exe_path.display())
+                                };
+                                self.set_error(format!("No installed app matches {label}"));
+                            }
+                        }
+                        Err(message) => self.set_error(message),
+                    }
+                }
+                GuiEvent::DroppedTargetsResolved {
+                    app_ids,
+                    unresolved,
+                } => {
+                    if app_ids.is_empty() {
+                        if unresolved.is_empty() {
+                            self.set_error("No installed app matches the dropped item(s)");
+                        } else {
+                            self.set_error(format!(
+                                "No installed app matches: {}",
+                                unresolved.join(", ")
+                            ));
+                        }
+                    } else {
+                        self.focus_matched_apps(&app_ids);
+                        if !unresolved.is_empty() {
+                            self.set_status(format!(
+                                "{} matching app(s); unresolved: {}",
+                                app_ids.len(),
+                                unresolved.join(", ")
+                            ));
+                        }
+                    }
+                }
+                GuiEvent::PortableFolderPicked(folder) => {
+                    self.portable_folder_dialog_open = false;
+                    match folder {
+                        Some(path) => {
+                            let key = rbu_core::util::normalize_path_key(&path);
+                            let already = self.custom_portable_folders.iter().any(|existing| {
+                                rbu_core::util::normalize_path_key(existing) == key
+                            });
+                            if already {
+                                self.set_status("That portable folder is already registered");
+                            } else {
+                                self.custom_portable_folders.push(path.clone());
+                                self.settings_dirty = true;
+                                if self
+                                    .command_tx
+                                    .send(GuiCommand::UpdatePortableFolders {
+                                        folders: self.custom_portable_folders.clone(),
+                                    })
+                                    .is_err()
+                                {
+                                    self.set_error("The engine worker is not running.");
+                                } else {
+                                    self.set_status(format!(
+                                        "Added portable folder: {}",
+                                        path.display()
+                                    ));
+                                }
+                            }
+                        }
+                        None => self.set_status("Folder selection cancelled"),
+                    }
+                }
                 GuiEvent::ProgramFilesReady(report) => {
                     self.tools.program_files.on_ready(report);
                 }
@@ -311,6 +387,8 @@ impl RbuApp {
                     self.tools.restore.on_finished(result);
                 }
                 GuiEvent::OperationFailed(message) => {
+                    self.portable_folder_dialog_open = false;
+                    self.target_drag_active = false;
                     if self.dead_registry.busy {
                         self.dead_registry.on_failed(message.clone());
                     }
@@ -464,6 +542,7 @@ mod tests {
             sidebar_collapsed: false,
             inspector_width: crate::state::settings::INSPECTOR_WIDTH_DEFAULT,
             classic_bcu_row_tint: false,
+            custom_portable_folders: Vec::new(),
             settings_modal_open: false,
             inspector_last_app: None,
             treemap_height: crate::state::settings::TREEMAP_HEIGHT_DEFAULT,
@@ -479,6 +558,8 @@ mod tests {
             scroll_to_focused: None,
             window: None,
             window_dirty_at: None,
+            target_drag_active: false,
+            portable_folder_dialog_open: false,
         };
         (app, event_tx, command_rx)
     }
@@ -954,5 +1035,122 @@ mod tests {
             crate::state::startup::StartupPresence::Enabled(1),
             "AppsLoaded rebuilds owners and re-links the already-loaded listing"
         );
+    }
+
+    #[test]
+    fn window_target_selects_focuses_and_never_uninstalls() {
+        let ctx = egui::Context::default();
+        let (mut app, event_tx, command_rx) = test_app_with_commands(&ctx);
+        let mut acme = AppEntry::new("app-acme", "Acme", AppSource::Registry);
+        acme.install_location = Some(std::path::PathBuf::from(r"C:\Apps\Acme"));
+        app.model.set_apps(vec![acme]);
+        app.target_drag_active = true;
+        event_tx
+            .send(GuiEvent::WindowTargetResolved {
+                result: Ok(crate::worker::ResolvedTarget {
+                    app_id: Some("app-acme".to_owned()),
+                    exe_path: std::path::PathBuf::from(r"C:\Apps\Acme\acme.exe"),
+                    title: "Acme".to_owned(),
+                }),
+            })
+            .unwrap();
+        app.drain_events(&ctx);
+        assert!(!app.target_drag_active);
+        assert_eq!(app.tab, Tab::Applications);
+        assert_eq!(app.model.focused.as_deref(), Some("app-acme"));
+        assert!(app.model.selected.contains("app-acme"));
+        assert!(app.scroll_to_focused.is_some());
+        assert!(
+            command_rx.try_recv().is_err(),
+            "a matched window must never auto-uninstall or send a worker command"
+        );
+    }
+
+    #[test]
+    fn window_target_without_match_sets_a_status_error() {
+        let ctx = egui::Context::default();
+        let (mut app, event_tx) = test_app(&ctx);
+        event_tx
+            .send(GuiEvent::WindowTargetResolved {
+                result: Ok(crate::worker::ResolvedTarget {
+                    app_id: None,
+                    exe_path: std::path::PathBuf::from(r"C:\Unknown\app.exe"),
+                    title: "Unknown".to_owned(),
+                }),
+            })
+            .unwrap();
+        app.drain_events(&ctx);
+        let status = app.status.as_ref().expect("no match sets a status");
+        assert!(status.error);
+        assert!(status.text.contains("No installed app matches"));
+        assert!(status.text.contains("Unknown"));
+    }
+
+    #[test]
+    fn dropped_targets_select_all_matches_and_report_unresolved() {
+        let ctx = egui::Context::default();
+        let (mut app, event_tx, command_rx) = test_app_with_commands(&ctx);
+        let mut alpha = AppEntry::new("alpha", "Alpha", AppSource::Registry);
+        alpha.install_location = Some(std::path::PathBuf::from(r"C:\Portable\Alpha"));
+        let mut beta = AppEntry::new("beta", "Beta", AppSource::Registry);
+        beta.install_location = Some(std::path::PathBuf::from(r"C:\Portable\Beta"));
+        app.model.set_apps(vec![alpha, beta]);
+        event_tx
+            .send(GuiEvent::DroppedTargetsResolved {
+                app_ids: vec!["alpha".to_owned(), "beta".to_owned()],
+                unresolved: vec![r"C:\Missing\broken.lnk (shortcut has no target)".to_owned()],
+            })
+            .unwrap();
+        app.drain_events(&ctx);
+        assert_eq!(app.model.focused.as_deref(), Some("alpha"));
+        assert!(app.model.selected.contains("alpha"));
+        assert!(app.model.selected.contains("beta"));
+        let status = app.status.as_ref().expect("multi-match status");
+        assert!(
+            status.text.contains("2 matching apps") || status.text.contains("2 matching app(s)")
+        );
+        assert!(status.text.contains("broken.lnk"));
+        assert!(
+            command_rx.try_recv().is_err(),
+            "dropping paths never auto-uninstalls"
+        );
+    }
+
+    #[test]
+    fn portable_folder_event_dedupes_and_updates_the_worker() {
+        let ctx = egui::Context::default();
+        let (mut app, event_tx, command_rx) = test_app_with_commands(&ctx);
+        app.portable_folder_dialog_open = true;
+        let folder = std::path::PathBuf::from(r"D:\Portable");
+        event_tx
+            .send(GuiEvent::PortableFolderPicked(Some(folder.clone())))
+            .unwrap();
+        app.drain_events(&ctx);
+        assert!(!app.portable_folder_dialog_open);
+        assert_eq!(app.custom_portable_folders, vec![folder.clone()]);
+        assert!(app.settings_dirty);
+        match command_rx.try_recv() {
+            Ok(GuiCommand::UpdatePortableFolders { folders }) => {
+                assert_eq!(folders, vec![folder.clone()]);
+            }
+            _ => panic!("picking a folder must trigger an orphan rescan update"),
+        }
+
+        app.portable_folder_dialog_open = true;
+        event_tx
+            .send(GuiEvent::PortableFolderPicked(Some(folder)))
+            .unwrap();
+        app.drain_events(&ctx);
+        assert_eq!(app.custom_portable_folders.len(), 1);
+        assert!(command_rx.try_recv().is_err());
+
+        app.portable_folder_dialog_open = true;
+        app.target_drag_active = true;
+        event_tx
+            .send(GuiEvent::OperationFailed("busy".to_owned()))
+            .unwrap();
+        app.drain_events(&ctx);
+        assert!(!app.portable_folder_dialog_open);
+        assert!(!app.target_drag_active);
     }
 }

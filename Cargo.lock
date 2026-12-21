@@ -2714,6 +2714,7 @@ dependencies = [
  "egui_extras",
  "rbu-core",
  "rbu-win32",
+ "regex",
  "serde",
  "serde_json",
  "tempfile",

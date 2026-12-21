@@ -6,10 +6,15 @@ use std::time::Duration;
 use rbu_core::command::CommandSpec;
 use rbu_core::runner::{ProcessLauncher, ProcessOutcome, RunnerError, RunningProcess};
 use windows::core::{PCWSTR, PWSTR};
-use windows::Win32::Foundation::{CloseHandle, HANDLE};
+use windows::Win32::Foundation::{CloseHandle, ERROR_ACCESS_DENIED, HANDLE, HWND, POINT};
 use windows::Win32::System::Threading::{
-    CreateProcessW, GetExitCodeProcess, ResumeThread, TerminateProcess, CREATE_SUSPENDED,
-    CREATE_UNICODE_ENVIRONMENT, PROCESS_INFORMATION, STARTUPINFOW,
+    CreateProcessW, GetCurrentProcessId, GetExitCodeProcess, OpenProcess,
+    QueryFullProcessImageNameW, ResumeThread, TerminateProcess, CREATE_SUSPENDED,
+    CREATE_UNICODE_ENVIRONMENT, PROCESS_INFORMATION, PROCESS_NAME_FORMAT,
+    PROCESS_QUERY_LIMITED_INFORMATION, STARTUPINFOW,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    GetAncestor, GetCursorPos, GetWindowTextW, GetWindowThreadProcessId, WindowFromPoint, GA_ROOT,
 };
 
 use crate::error::Win32Error;
@@ -321,6 +326,61 @@ mod tests {
     use rbu_core::command::CommandArgument;
 
     #[test]
+    fn maps_access_denied_to_access_denied_error() {
+        assert_eq!(
+            map_open_process_error(0x8007_0005_u32 as i32),
+            WindowTargetError::AccessDenied
+        );
+        assert_eq!(map_open_process_error(5), WindowTargetError::AccessDenied);
+    }
+
+    #[test]
+    fn maps_other_open_errors_to_win32_code() {
+        assert_eq!(
+            map_open_process_error(0x8007_0002_u32 as i32),
+            WindowTargetError::Win32(2)
+        );
+        assert_eq!(map_open_process_error(87), WindowTargetError::Win32(87));
+    }
+
+    #[test]
+    fn normalizes_facility_win32_hresult_codes() {
+        assert_eq!(normalize_win32_code(0x8007_0005_u32 as i32), 5);
+        assert_eq!(normalize_win32_code(2), 2);
+    }
+
+    #[test]
+    fn truncates_utf16_at_nul_and_len() {
+        let buf = [b'H' as u16, b'i' as u16, 0, b'!' as u16];
+        assert_eq!(utf16_to_string_lossy(&buf, 8), "Hi");
+        assert_eq!(utf16_to_string_lossy(&buf, 2), "Hi");
+        assert_eq!(utf16_to_string_lossy(&buf, 1), "H");
+        assert_eq!(utf16_to_string_lossy(&buf, 0), "");
+    }
+
+    #[test]
+    fn window_target_types_are_debug_clone_eq() {
+        let target = WindowTarget {
+            pid: 42,
+            exe_path: std::path::PathBuf::from(r"C:\Windows\System32\notepad.exe"),
+            title: "Untitled".to_owned(),
+        };
+        let cloned = target.clone();
+        assert_eq!(target, cloned);
+        assert!(format!("{target:?}").contains("notepad.exe"));
+        assert_eq!(WindowTargetError::NoWindow, WindowTargetError::NoWindow);
+        assert_eq!(
+            WindowTargetError::QueryPathFailed(5),
+            WindowTargetError::QueryPathFailed(5)
+        );
+    }
+
+    #[test]
+    fn null_window_has_no_top_level_root() {
+        assert!(top_level_window(HWND::default()).0.is_null());
+    }
+
+    #[test]
     fn resolves_bare_executable_from_system32() {
         let resolved = resolve_program(Path::new("cmd.exe")).expect("cmd.exe should resolve");
         assert!(resolved.is_file());
@@ -447,5 +507,177 @@ mod tests {
             .wait(Duration::from_secs(10))
             .expect("process should be waitable");
         assert_eq!(outcome, ProcessOutcome::Exited(7));
+    }
+}
+
+/// A visible top-level-ish window resolved from a screen point.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WindowTarget {
+    pub pid: u32,
+    pub exe_path: PathBuf,
+    pub title: String,
+}
+
+/// Failure resolving the window under a screen point.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WindowTargetError {
+    NoWindow,
+    OwnProcess,
+    AccessDenied,
+    QueryPathFailed(u32),
+    Win32(u32),
+}
+
+struct ProcessHandle(HANDLE);
+
+impl Drop for ProcessHandle {
+    fn drop(&mut self) {
+        // SAFETY: `ProcessHandle` owns a live process handle returned by
+        // `OpenProcess`; dropping it closes the handle exactly once.
+        unsafe {
+            let _ = CloseHandle(self.0);
+        }
+    }
+}
+
+/// Worker-thread only. Resolves the top-level window under the current cursor.
+///
+/// Uses `GetCursorPos -> WindowFromPoint -> GetAncestor(GA_ROOT) ->
+/// GetWindowThreadProcessId -> QueryFullProcessImageNameW`.
+pub fn window_target_under_cursor() -> Result<WindowTarget, WindowTargetError> {
+    let mut point = POINT::default();
+    // SAFETY: `point` is a valid writable POINT for the duration of the call.
+    unsafe { GetCursorPos(&mut point) }.map_err(win32_last_error)?;
+    window_target_at((point.x, point.y))
+}
+
+/// Resolve the window at explicit physical screen coordinates (physical pixels).
+pub fn window_target_at(point: (i32, i32)) -> Result<WindowTarget, WindowTargetError> {
+    let hwnd = top_level_window(window_from_physical_point(point));
+    if hwnd.0.is_null() {
+        return Err(WindowTargetError::NoWindow);
+    }
+    let mut pid = 0u32;
+    // SAFETY: `hwnd` is a non-null top-level handle derived from
+    // `WindowFromPoint` (possibly invalid by the time we use it; Windows
+    // validates the handle and we check the returned thread/PID), and `pid`
+    // points to a writable u32 for the call.
+    let thread_id = unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
+    if thread_id == 0 || pid == 0 {
+        return Err(win32_last_error(windows::core::Error::from_thread()));
+    }
+    if pid == current_process_id() {
+        return Err(WindowTargetError::OwnProcess);
+    }
+
+    let handle = open_process_query_limited(pid)?;
+    let exe_path = query_process_image_path(handle.0)?;
+    let title = window_text(hwnd);
+    Ok(WindowTarget {
+        pid,
+        exe_path,
+        title,
+    })
+}
+
+fn window_from_physical_point(point: (i32, i32)) -> HWND {
+    let (x, y) = point;
+    // SAFETY: `WindowFromPoint` reads the POINT value and returns an HWND (or
+    // null) without retaining pointers.
+    unsafe { WindowFromPoint(POINT { x, y }) }
+}
+
+/// Resolve a child window hit by `WindowFromPoint` to its top-level root so the
+/// title and process come from the app window, not an inner control.
+fn top_level_window(hwnd: HWND) -> HWND {
+    if hwnd.0.is_null() {
+        return hwnd;
+    }
+    // SAFETY: `hwnd` is a window handle returned by `WindowFromPoint`;
+    // `GetAncestor` only reads it and returns null when the root is unavailable.
+    let root = unsafe { GetAncestor(hwnd, GA_ROOT) };
+    if root.0.is_null() {
+        hwnd
+    } else {
+        root
+    }
+}
+
+fn current_process_id() -> u32 {
+    // SAFETY: `GetCurrentProcessId` has no preconditions.
+    unsafe { GetCurrentProcessId() }
+}
+
+fn open_process_query_limited(pid: u32) -> Result<ProcessHandle, WindowTargetError> {
+    // SAFETY: requesting limited query access for another process is valid for
+    // any PID; on failure Windows returns an error and no handle is leaked.
+    let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }
+        .map_err(|error| map_open_process_error(error.code().0))?;
+    Ok(ProcessHandle(handle))
+}
+
+fn query_process_image_path(handle: HANDLE) -> Result<PathBuf, WindowTargetError> {
+    let mut buffer = vec![0u16; 32_768];
+    let mut len = buffer.len() as u32;
+    // SAFETY: `handle` is a valid process handle owned by `ProcessHandle`;
+    // `buffer` is writable for `len` UTF-16 code units and `len` points to a
+    // writable u32 initialized with that capacity.
+    unsafe {
+        QueryFullProcessImageNameW(
+            handle,
+            PROCESS_NAME_FORMAT(0),
+            PWSTR(buffer.as_mut_ptr()),
+            &mut len,
+        )
+    }
+    .map_err(|error| {
+        WindowTargetError::QueryPathFailed(normalize_win32_code(error.code().0) as u32)
+    })?;
+    let text = utf16_to_string_lossy(&buffer, len as usize);
+    Ok(PathBuf::from(text))
+}
+
+fn window_text(hwnd: HWND) -> String {
+    let mut buffer = vec![0u16; 512];
+    // SAFETY: `hwnd` is an HWND value; `buffer` is writable for its length and
+    // the call writes at most `buffer.len()` UTF-16 code units including NUL.
+    let copied = unsafe { GetWindowTextW(hwnd, &mut buffer) };
+    if copied <= 0 {
+        return String::new();
+    }
+    utf16_to_string_lossy(&buffer, copied as usize)
+}
+
+fn utf16_to_string_lossy(buffer: &[u16], len: usize) -> String {
+    let bounded = len.min(buffer.len());
+    let slice = &buffer[..bounded];
+    let end = slice.iter().position(|ch| *ch == 0).unwrap_or(slice.len());
+    String::from_utf16_lossy(&slice[..end])
+}
+
+fn map_open_process_error(code: i32) -> WindowTargetError {
+    let code = normalize_win32_code(code);
+    if code == ERROR_ACCESS_DENIED.0 as i32 {
+        WindowTargetError::AccessDenied
+    } else {
+        WindowTargetError::Win32(code as u32)
+    }
+}
+
+fn win32_last_error(error: windows::core::Error) -> WindowTargetError {
+    let code = normalize_win32_code(error.code().0);
+    if code == 0 {
+        WindowTargetError::NoWindow
+    } else {
+        WindowTargetError::Win32(code as u32)
+    }
+}
+
+fn normalize_win32_code(raw: i32) -> i32 {
+    let unsigned = raw as u32;
+    if (unsigned & 0xFFFF_0000) == 0x8007_0000 {
+        (unsigned & 0xFFFF) as i32
+    } else {
+        raw
     }
 }

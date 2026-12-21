@@ -22,6 +22,18 @@ pub(super) fn show(
     elevated: bool,
 ) {
     let tokens = *theme::tokens(ui);
+    let force = wizard.is_force();
+    // Force runs always back up registry leftovers, regardless of the native
+    // per-run toggle (which is hidden in Force mode).
+    let backup_registry = force || wizard.options.backup_registry;
+    if force {
+        notice(
+            ui,
+            Tone::Danger,
+            "Force Uninstall run: the vendor uninstaller was skipped. Only detected leftover files, registry keys, and shortcuts are shown. Registry backups are mandatory.",
+        );
+        ui.add_space(8.0);
+    }
     if wizard.leftover_scanning {
         card(ui, |ui| {
             ui.horizontal(|ui| {
@@ -90,7 +102,7 @@ pub(super) fn show(
         return;
     }
 
-    if !wizard.options.backup_registry {
+    if !backup_registry {
         notice(
             ui,
             Tone::Warning,
@@ -234,7 +246,7 @@ pub(super) fn show(
     ui.add_space(8.0);
     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
         let candidate_ids: Vec<String> = wizard
-            .cleanup_candidates(wizard.options.backup_registry)
+            .cleanup_candidates(backup_registry)
             .into_iter()
             .map(|candidate| candidate.id.clone())
             .collect();
@@ -249,7 +261,7 @@ pub(super) fn show(
             wizard.cleanup_pending = true;
             let _ = commands.send(GuiCommand::Cleanup {
                 candidate_ids,
-                backup_registry: wizard.options.backup_registry,
+                backup_registry,
                 schedule_reboot_delete: false,
             });
         }

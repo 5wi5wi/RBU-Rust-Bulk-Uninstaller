@@ -9,6 +9,7 @@ pub mod settings_modal;
 pub mod sidebar;
 pub mod startup;
 pub mod table;
+pub mod target_picker;
 pub mod toolbar;
 pub mod tools;
 pub mod treemap;

@@ -41,7 +41,10 @@ pub use icon::{IconImage, Win32IconExtractor};
 pub use known_folders::{desktop_directory, Win32KnownFolders};
 pub use monitor::{centered_position, primary_work_area, rect_is_on_any_monitor, ScreenRect};
 pub use msi::Win32MsiProducts;
-pub use process::{launch_disk_cleanup, spawn_detached, system32_executable, Win32ProcessLauncher};
+pub use process::{
+    launch_disk_cleanup, spawn_detached, system32_executable, window_target_at,
+    window_target_under_cursor, Win32ProcessLauncher, WindowTarget, WindowTargetError,
+};
 pub use reboot::Win32RebootDeleter;
 pub use recycle::Win32FileRemover;
 pub use regedit::{

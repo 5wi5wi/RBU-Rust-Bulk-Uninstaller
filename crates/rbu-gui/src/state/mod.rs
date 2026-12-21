@@ -4,6 +4,7 @@ pub mod filters;
 pub mod grouping;
 pub mod history;
 pub mod restart;
+pub mod search_query;
 pub mod settings;
 pub mod sort;
 pub mod startup;

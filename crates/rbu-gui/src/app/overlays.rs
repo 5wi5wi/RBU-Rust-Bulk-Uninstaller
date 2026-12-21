@@ -60,11 +60,38 @@ impl RbuApp {
             &mut self.settings_modal_open,
             &mut self.wizard_prefs,
             &mut self.classic_bcu_row_tint,
+            &mut self.custom_portable_folders,
+            self.portable_folder_dialog_open,
         );
         if settings.dirty {
             self.wizard_prefs = settings.preferences;
             self.classic_bcu_row_tint = settings.classic_bcu_row_tint;
             self.settings_dirty = true;
         }
+        if settings.folders_changed {
+            self.settings_dirty = true;
+            if self
+                .command_tx
+                .send(GuiCommand::UpdatePortableFolders {
+                    folders: self.custom_portable_folders.clone(),
+                })
+                .is_err()
+            {
+                self.set_error("The engine worker is not running.");
+            }
+        }
+        if settings.add_folder && !self.portable_folder_dialog_open {
+            if self
+                .command_tx
+                .send(GuiCommand::PickPortableFolder)
+                .is_err()
+            {
+                self.set_error("The engine worker is not running.");
+            } else {
+                self.portable_folder_dialog_open = true;
+            }
+        }
+        let drop_hover = ctx.input(|input| !input.raw.hovered_files.is_empty());
+        ui::target_picker::show(ctx, self.target_drag_active, drop_hover);
     }
 }

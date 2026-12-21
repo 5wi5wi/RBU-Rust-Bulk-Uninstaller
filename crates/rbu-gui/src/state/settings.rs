@@ -234,6 +234,9 @@ pub struct PersistedState {
     /// Opt-in "Classic BCU" full-row status wash for the Applications table.
     #[serde(default)]
     pub classic_bcu_row_tint: bool,
+    /// Extra directories the orphan scanner treats as portable-app roots.
+    #[serde(default)]
+    pub custom_portable_folders: Vec<PathBuf>,
     /// Persisted expanded height of the Disk Footprint Treemap panel.
     #[serde(default = "default_treemap_height")]
     pub treemap_height: f32,
@@ -300,6 +303,7 @@ impl Default for PersistedState {
             sidebar_collapsed: false,
             inspector_width: INSPECTOR_WIDTH_DEFAULT,
             classic_bcu_row_tint: false,
+            custom_portable_folders: Vec::new(),
             treemap_height: TREEMAP_HEIGHT_DEFAULT,
             group_by: GroupBy::default(),
             collapsed_groups: BTreeSet::new(),
@@ -1060,5 +1064,32 @@ mod tests {
                 name
             );
         }
+    }
+
+    #[test]
+    fn custom_portable_folders_roundtrip_and_default_empty() {
+        assert!(PersistedState::default().custom_portable_folders.is_empty());
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("gui-state.json");
+        let state = PersistedState {
+            custom_portable_folders: vec![
+                std::path::PathBuf::from(r"D:\Portable"),
+                std::path::PathBuf::from(r"E:\Tools\Portable Apps"),
+            ],
+            ..PersistedState::default()
+        };
+        save_state(&path, &state).unwrap();
+        let loaded = load_state(&path);
+        assert!(loaded.warning.is_none());
+        assert_eq!(
+            loaded.state.custom_portable_folders,
+            state.custom_portable_folders
+        );
+        let json = std::fs::read_to_string(&path).unwrap();
+        assert!(json.contains("custom_portable_folders"), "{json}");
+
+        // A pre-phase-3 state file has no such key and loads with an empty list.
+        std::fs::write(&path, r#"{"version":1}"#).unwrap();
+        assert!(load_state(&path).state.custom_portable_folders.is_empty());
     }
 }
