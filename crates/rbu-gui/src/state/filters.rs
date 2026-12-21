@@ -1,6 +1,27 @@
 use rbu_core::{AppEntry, AppSource, CertificateStatus};
 use serde::{Deserialize, Serialize};
 
+/// Local, user-assigned safety/bloatware label for an installed app.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AppTag {
+    Safe,
+    Bloatware,
+    Caution,
+}
+
+impl AppTag {
+    pub const ALL: [Self; 3] = [Self::Safe, Self::Bloatware, Self::Caution];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Safe => "Safe",
+            Self::Bloatware => "Bloatware",
+            Self::Caution => "Caution",
+        }
+    }
+}
+
 /// Source-filter order and labels in the Applications toolbar dropdown.
 pub const SOURCE_FILTERS: [(AppSource, &str); 12] = [
     (AppSource::Registry, "Registry"),
@@ -32,6 +53,9 @@ pub struct Filters {
     pub protected_only: bool,
     /// Source-filter selection; empty means every provider source is shown.
     pub sources: Vec<AppSource>,
+    /// Optional local tag filter; `None` shows every app regardless of tags.
+    #[serde(default)]
+    pub tag_filter: Option<AppTag>,
 }
 
 impl Default for Filters {
@@ -44,6 +68,7 @@ impl Default for Filters {
             unsigned_only: false,
             protected_only: false,
             sources: Vec::new(),
+            tag_filter: None,
         }
     }
 }
@@ -58,6 +83,7 @@ impl Filters {
             + usize::from(self.unsigned_only)
             + usize::from(self.protected_only)
             + usize::from(!self.sources.is_empty())
+            + usize::from(self.tag_filter.is_some())
     }
 
     pub fn toggle_source(&mut self, source: AppSource) {

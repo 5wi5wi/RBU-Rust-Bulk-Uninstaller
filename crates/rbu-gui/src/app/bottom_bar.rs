@@ -93,11 +93,14 @@ fn status_bar_row(
     ui: &mut egui::Ui,
     summary: &str,
     selection: Option<&str>,
+    selection_clickable: bool,
+    selection_active: bool,
     scanning: bool,
     add_right: impl FnOnce(&mut egui::Ui),
-) {
+) -> Option<egui::Rect> {
     let tokens = *theme::tokens(ui);
     let row_width = ui.available_width();
+    let mut clicked = None;
     ui.horizontal(|ui| {
         ui.set_min_width(row_width);
         ui.set_max_width(row_width);
@@ -108,11 +111,46 @@ fn status_bar_row(
         );
         if let Some(selection) = selection {
             ui.label(egui::RichText::new("·").size(11.0).color(tokens.text_faint));
-            ui.label(
-                egui::RichText::new(selection)
-                    .size(11.0)
-                    .color(tokens.text_muted),
-            );
+            if selection_clickable {
+                let galley = ui.painter().layout_no_wrap(
+                    selection.to_owned(),
+                    egui::FontId::proportional(11.0),
+                    tokens.text_muted,
+                );
+                let width = (galley.size().x + 8.0).ceil();
+                let (rect, response) =
+                    ui.allocate_exact_size(egui::Vec2::new(width, 20.0), egui::Sense::click());
+                let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
+                let radius = egui::CornerRadius::same(4);
+                if selection_active {
+                    ui.painter().rect_filled(rect, radius, tokens.accent_soft);
+                } else if response.hovered() {
+                    ui.painter().rect_filled(rect, radius, tokens.overlay_hover);
+                }
+                ui.painter().galley(
+                    egui::pos2(rect.left() + 4.0, rect.center().y - galley.size().y / 2.0),
+                    galley,
+                    tokens.text_muted,
+                );
+                ui::focus_ring(ui, &response, 4);
+                response.widget_info(|| {
+                    egui::WidgetInfo::labeled(
+                        egui::WidgetType::Button,
+                        true,
+                        format!("{selection}. View selected apps."),
+                    )
+                });
+                let response = response.on_hover_text("View selected apps");
+                if response.clicked() {
+                    clicked = Some(rect);
+                }
+            } else {
+                ui.label(
+                    egui::RichText::new(selection)
+                        .size(11.0)
+                        .color(tokens.text_muted),
+                );
+            }
         }
         if scanning {
             ui.add(egui::Spinner::new().size(12.0));
@@ -132,6 +170,7 @@ fn status_bar_row(
             },
         );
     });
+    clicked
 }
 
 impl RbuApp {
@@ -192,7 +231,17 @@ impl RbuApp {
                     Tab::Startup => (self.startup.selection.count(), None),
                 };
                 let selection = (selected > 0).then(|| selection_summary(selected, selected_bytes));
-                status_bar_row(ui, &summary, selection.as_deref(), self.scanning, |ui| {
+                let selection_clickable =
+                    matches!(self.tab, Tab::Applications | Tab::Hidden) && selected > 0;
+                let selection_open = self.selected_popover.is_open();
+                let anchor = status_bar_row(
+                    ui,
+                    &summary,
+                    selection.as_deref(),
+                    selection_clickable,
+                    selection_open,
+                    self.scanning,
+                    |ui| {
                     let show_hint = ui.ctx().content_rect().width() >= 900.0;
                     if show_hint {
                         ui.label(
@@ -290,7 +339,11 @@ impl RbuApp {
                         self.wizard_prefs.quiet = !self.wizard_prefs.quiet;
                         self.settings_dirty = true;
                     }
-                });
+                    },
+                );
+                if let Some(anchor) = anchor {
+                    self.selected_popover.toggle(anchor);
+                }
             });
     }
 }
@@ -404,7 +457,7 @@ mod tests {
                             .show(ui, |ui| {
                                 ui.add_space(4.0);
                                 ui.set_min_height(22.0);
-                                status_bar_row(ui, summary, None, false, |ui| {
+                                status_bar_row(ui, summary, None, false, false, false, |ui| {
                                     // Deliberately oversized right side: it must be
                                     // clipped to its own region, never overpaint or
                                     // shift the left summary.
@@ -467,5 +520,167 @@ mod tests {
                 }
             }
         }
+    }
+
+    fn painted_text_center(shapes: &[egui::epaint::ClippedShape], label: &str) -> egui::Pos2 {
+        shapes
+            .iter()
+            .find_map(|clipped| match &clipped.shape {
+                egui::epaint::Shape::Text(text) if text.galley.text() == label => {
+                    Some(egui::Rect::from_min_size(text.pos, text.galley.size()).center())
+                }
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("missing status text {label:?}"))
+    }
+
+    #[test]
+    fn clickable_selection_segment_returns_anchor_and_preserves_summary_guard() {
+        use super::status_bar_row;
+        use crate::state::settings::ThemeSetting;
+        use crate::test_support::{paint, THEMES};
+        use egui::{Context, Event, Modifiers, PointerButton, Pos2, RawInput, Rect, Vec2};
+
+        let summary = format_shown_summary(284, 518, 118, 24_600_000_000);
+        let selection = "2 selected (4.0 KB reclaimable)";
+        for theme_setting in THEMES {
+            for width in [1280.0_f32, 960.0, 640.0] {
+                let shapes = paint(width, 720.0, theme_setting, |ui| {
+                    egui::Frame::new()
+                        .inner_margin(egui::Margin {
+                            left: 12,
+                            right: 12,
+                            top: 0,
+                            bottom: 0,
+                        })
+                        .show(ui, |ui| {
+                            status_bar_row(
+                                ui,
+                                &summary,
+                                Some(selection),
+                                true,
+                                false,
+                                false,
+                                |ui| {
+                                    ui.label("F5 rescan  ·  Ctrl+F search");
+                                    ui.label(
+                                        "Target Window armed — move over a window and press Space, or drag and release",
+                                    );
+                                },
+                            );
+                        });
+                });
+                let (summary_shape, summary_clip) = shapes
+                    .iter()
+                    .find_map(|clipped| match &clipped.shape {
+                        egui::Shape::Text(text) if text.galley.text() == summary => {
+                            Some((text, clipped.clip_rect))
+                        }
+                        _ => None,
+                    })
+                    .unwrap_or_else(|| panic!("missing summary {summary:?}"));
+                let summary_rect =
+                    Rect::from_min_size(summary_shape.pos, summary_shape.galley.size());
+                assert!(summary_rect.left() >= 12.0 - 0.5);
+                assert!(
+                    summary_rect.left() >= summary_clip.left() - 0.5
+                        && summary_rect.right() <= summary_clip.right() + 0.5,
+                    "{theme_setting:?}/{width}: summary clipped: {summary_rect:?} / {summary_clip:?}"
+                );
+                let (selection_shape, selection_clip) = shapes
+                    .iter()
+                    .find_map(|clipped| match &clipped.shape {
+                        egui::Shape::Text(text) if text.galley.text() == selection => {
+                            Some((text, clipped.clip_rect))
+                        }
+                        _ => None,
+                    })
+                    .unwrap_or_else(|| panic!("missing selection {selection:?}"));
+                let selection_rect =
+                    Rect::from_min_size(selection_shape.pos, selection_shape.galley.size());
+                assert!(
+                    selection_rect.left() >= selection_clip.left() - 0.5
+                        && selection_rect.right() <= selection_clip.right() + 0.5,
+                    "{theme_setting:?}/{width}: selection clipped: {selection_rect:?} / {selection_clip:?}"
+                );
+                for clipped in &shapes {
+                    let egui::Shape::Text(text) = &clipped.shape else {
+                        continue;
+                    };
+                    if text.galley.text() == summary
+                        || text.galley.text() == selection
+                        || text.galley.text() == "·"
+                        || clipped.clip_rect.bottom() <= summary_rect.top()
+                    {
+                        continue;
+                    }
+                    assert!(
+                        clipped.clip_rect.left() >= summary_rect.right() - 0.5,
+                        "{theme_setting:?}/{width}: right text {:?} can overpaint summary",
+                        text.galley.text()
+                    );
+                }
+            }
+        }
+
+        // Click the selection segment and prove it returns its painted anchor.
+        let ctx = Context::default();
+        crate::theme::install_fonts(&ctx);
+        let mut applied_theme = None;
+        let mut applied_dark = None;
+        crate::theme::apply(
+            &ctx,
+            ThemeSetting::Light,
+            &mut applied_theme,
+            &mut applied_dark,
+        );
+        let active = ctx.theme();
+        let mut style = (*ctx.style_of(active)).clone();
+        style.animation_time = 0.0;
+        ctx.set_style_of(active, style);
+        let rect = Rect::from_min_size(Pos2::ZERO, Vec2::new(960.0, 480.0));
+        let frame = |events: Vec<Event>| {
+            let mut anchor = None;
+            let full = ctx.run_ui(
+                RawInput {
+                    screen_rect: Some(rect),
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    egui::Panel::bottom("status-bar-test")
+                        .frame(egui::Frame::new().inner_margin(egui::Margin::symmetric(12, 0)))
+                        .show(ui, |ui| {
+                            anchor = status_bar_row(
+                                ui,
+                                &summary,
+                                Some(selection),
+                                true,
+                                false,
+                                false,
+                                |_ui| {},
+                            );
+                        });
+                },
+            );
+            (full.shapes, anchor)
+        };
+        let _ = frame(Vec::new());
+        let (shapes, _) = frame(Vec::new());
+        let pos = painted_text_center(&shapes, selection);
+        let button = |pressed| Event::PointerButton {
+            pos,
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        let _ = frame(vec![Event::PointerMoved(pos)]);
+        let _ = frame(vec![button(true)]);
+        let (_, anchor) = frame(vec![button(false)]);
+        let anchor = anchor.expect("clicking the selection segment must return its anchor rect");
+        assert!(
+            anchor.contains(pos),
+            "anchor must cover the clicked text: {anchor:?}"
+        );
     }
 }

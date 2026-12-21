@@ -1,5 +1,6 @@
 //! Robust parsing and rebuilding of Windows command lines.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -47,6 +48,9 @@ pub struct CommandSpec {
     pub program: PathBuf,
     pub arguments: Vec<CommandArgument>,
     pub working_directory: Option<PathBuf>,
+    /// Additional environment variables for the launched process only.
+    #[serde(default)]
+    pub env: BTreeMap<String, String>,
 }
 
 impl CommandSpec {
@@ -55,6 +59,7 @@ impl CommandSpec {
             program: parsed.program.clone(),
             arguments: Vec::new(),
             working_directory: None,
+            env: BTreeMap::new(),
         };
         spec.push_arguments(parsed.arguments.clone());
         spec
@@ -269,6 +274,7 @@ pub fn preview_with_override(
         program: program.to_path_buf(),
         arguments: Vec::new(),
         working_directory: None,
+        env: BTreeMap::new(),
     };
     spec.push_arguments(base_arguments(base_command, program));
     spec.push_arguments(overrides.iter().cloned());
@@ -681,6 +687,7 @@ mod tests {
             program: PathBuf::from(r"C:\Demo\unins000.exe"),
             arguments: Vec::new(),
             working_directory: None,
+            env: BTreeMap::new(),
         };
         spec.push_arguments(vec!["/S".into(), "_?=C:\\Program Files\\Demo".into()]);
         assert_eq!(

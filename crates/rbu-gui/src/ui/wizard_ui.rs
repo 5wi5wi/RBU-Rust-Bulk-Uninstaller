@@ -1,7 +1,7 @@
 use std::collections::BTreeSet;
 use std::sync::mpsc::Sender;
 
-use egui::{Align, Layout, Margin, RichText, ScrollArea, Ui};
+use egui::{Align, Key, Layout, Margin, Modifiers, RichText, ScrollArea, Ui};
 use rbu_core::{AppEntry, AppSource, CleanupStatus, QueueControl, QueueItemStatus, QueueResult};
 
 use crate::state::view_model::{format_size, installer_label, quiet_label};
@@ -71,6 +71,11 @@ pub fn show(
     dead: &BTreeSet<String>,
 ) -> WizardOutput {
     let tokens = *theme::tokens(ui);
+    if wizard.step == WizardStep::Done
+        && ui.input_mut(|input| input.consume_key(Modifiers::NONE, Key::Escape))
+    {
+        wizard.close();
+    }
     ui.set_max_width(980.0);
     ui.horizontal(|ui| {
         ui.label(theme::semibold("Bulk Uninstall", 16.0));
@@ -793,5 +798,40 @@ mod tests {
                 .any(|(label, _)| label == "Copied"),
             "the copied confirmation is missing"
         );
+    }
+
+    #[test]
+    fn escape_on_done_closes_an_executed_wizard_and_requests_rescan() {
+        use crate::state::wizard::{WizardState, WizardStep};
+        use std::collections::BTreeSet;
+        use std::sync::mpsc;
+
+        let ctx = egui::Context::default();
+        crate::theme::install_fonts(&ctx);
+        let mut wizard = WizardState::default();
+        wizard.open(sample_apps());
+        wizard.start();
+        wizard.step = WizardStep::Done;
+        let (commands, _rx) = mpsc::channel();
+        let dead = BTreeSet::new();
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1100.0, 900.0),
+            )),
+            events: vec![egui::Event::Key {
+                key: egui::Key::Escape,
+                physical_key: Some(egui::Key::Escape),
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+            ..Default::default()
+        };
+        let _ = ctx.run_ui(input, |ui| {
+            let _ = super::show(ui, &mut wizard, &commands, false, &dead);
+        });
+        assert!(!wizard.open, "Escape on Done must close the wizard");
+        assert!(wizard.should_rescan());
     }
 }

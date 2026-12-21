@@ -386,7 +386,8 @@ mod tests {
                 .iter()
                 .map(String::as_str)
                 .collect::<Vec<_>>(),
-            ["a"]
+            ["a", "b"],
+            "off-filter selection restored from the restart snapshot stays selected"
         );
         assert_eq!(model.focused.as_deref(), Some("a"));
         assert!(wizard.open);

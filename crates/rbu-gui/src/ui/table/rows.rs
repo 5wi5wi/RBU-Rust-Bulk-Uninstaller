@@ -83,6 +83,12 @@ pub(super) fn row(
             pos2(view.table_rect.left(), clip.top()),
             pos2(view.table_rect.right(), clip.bottom()),
         );
+        // Table cells clip their own painter to the cell. Full-row surfaces
+        // must use the layer painter with the table viewport instead.
+        let row_painter = ui
+            .ctx()
+            .layer_painter(ui.layer_id())
+            .with_clip_rect(viewport);
         if view.classic_row_tint {
             let wash = if crate::state::filters::invalid_uninstaller(view.app)
                 || view.model.is_dead_registry(view.app_id)
@@ -102,9 +108,7 @@ pub(super) fn row(
                     pos2(view.table_rect.left(), rect.top()),
                     pos2(view.table_rect.right(), rect.bottom()),
                 );
-                ui.painter()
-                    .with_clip_rect(viewport)
-                    .rect_filled(row_rect, 0.0, color);
+                row_painter.rect_filled(row_rect, 0.0, color);
             }
         }
         // Hover highlight: pointer hover over this row or the synced Treemap
@@ -129,19 +133,17 @@ pub(super) fn row(
             HOVER_ANIM_SECONDS,
         );
         if hover_progress > 0.0 {
-            ui.painter().with_clip_rect(viewport).rect_filled(
+            row_painter.rect_filled(
                 row_rect,
                 0.0,
                 fade(view.tokens.overlay_hover, hover_progress),
             );
         }
         if line.intersects(viewport) {
-            ui.painter()
-                .with_clip_rect(viewport)
-                .rect_filled(line, 0.0, view.tokens.divider);
+            row_painter.rect_filled(line, 0.0, view.tokens.divider);
         }
         if let Some(color) = status_rail_color(&view.tokens, view.app, view.model) {
-            ui.painter().with_clip_rect(viewport).rect_filled(
+            row_painter.rect_filled(
                 Rect::from_min_size(
                     pos2(view.table_rect.left(), rect.top()),
                     Vec2::new(3.0, rect.height()),
@@ -156,7 +158,7 @@ pub(super) fn row(
             // with a 2px gap and still clears the centered checkbox.
             // `accent_text` clears 3:1 on the selected fill in both
             // themes; `accent` only reaches 2.31:1 on the dark one.
-            ui.painter().with_clip_rect(viewport).rect_filled(
+            row_painter.rect_filled(
                 Rect::from_min_size(
                     pos2(view.table_rect.left() + 5.0, rect.top()),
                     Vec2::new(3.0, rect.height()),

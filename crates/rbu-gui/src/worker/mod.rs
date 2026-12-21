@@ -17,10 +17,10 @@ use rbu_core::util::{normalize_path_key, paths_overlap, InstallOwnerIndex};
 use rbu_core::{
     is_dead_registry_entry, remove_dead_registry_entries, AppEntry, CleanupOptions, CleanupReport,
     ConfidenceLevel, DeadRegistryRemovalResult, DeleteMode, DiscoveryReport, ElevationError,
-    FileSystem, ForceIneligibility, JunkCandidate, JunkFailure, ProgramFilesReport,
-    ProgramFilesScanner, QueueControl, QueueEvent, QueueEvents, QueueSummary, RealFileSystem,
-    RegistryKey, RemoveOutcome, StartupEntry, StartupError, StartupListing, StartupManager,
-    StartupScope, StartupSource, UninstallQueue,
+    FileSystem, ForceIneligibility, JunkCandidate, JunkFailure, PresetResolution,
+    ProgramFilesReport, ProgramFilesScanner, QueueControl, QueueEvent, QueueEvents, QueueSummary,
+    RbulPreset, RealFileSystem, RegistryKey, RemoveOutcome, StartupEntry, StartupError,
+    StartupListing, StartupManager, StartupScope, StartupSource, UninstallQueue,
 };
 
 use crate::state::export::ExportFormat;
@@ -28,7 +28,7 @@ use crate::state::history::{
     backup_reg_files, load_history, UninstallHistory, UninstallHistoryEntry, HISTORY_FILE,
 };
 use crate::state::restart::{self, RestartState};
-use crate::state::settings::{load_state, state_path};
+use crate::state::settings::{load_state, state_path, SearchEngine};
 use crate::state::startup::BulkAction;
 use crate::state::wizard::{is_selectable, leftover_scan_inputs, UninstallMode, WizardOptions};
 use crate::update::{self, PrepareError, PreparedUpdate, UpdateInfo};
@@ -56,6 +56,12 @@ pub enum GuiCommand {
     SetProtectedIds {
         ids: Vec<String>,
     },
+    /// Show the native save dialog and write a JSON `.rbul` preset.
+    SavePreset {
+        preset: RbulPreset,
+    },
+    /// Show the native open dialog, parse/validate, and resolve a `.rbul` preset.
+    LoadPreset,
     QueueControl(QueueControl),
     /// Reload the history log and its backup folders off the UI thread.
     LoadHistory,
@@ -131,6 +137,11 @@ pub enum GuiCommand {
     OpenStartupLocation {
         command: String,
     },
+    /// Run the app's web search off the UI thread using the chosen engine.
+    SearchWeb {
+        query: String,
+        engine: SearchEngine,
+    },
     RestartElevated {
         state: RestartState,
     },
@@ -175,6 +186,16 @@ pub enum GuiEvent {
     },
     Queue(QueueEvent),
     UninstallFailed(String),
+    /// A Force-mode app was skipped because its pre-uninstall hook failed.
+    HookAppFailed {
+        app_id: String,
+        display_name: String,
+        message: String,
+    },
+    /// Worker hook warning/status to append to the wizard log.
+    HookMessage {
+        message: String,
+    },
     LeftoverScanning,
     LeftoversReady {
         candidates: Vec<JunkCandidate>,
@@ -204,6 +225,10 @@ pub enum GuiEvent {
     RegistryBackupRestored(Result<String, String>),
     /// Result of writing the selected apps to a file.
     ExportFinished(Result<String, String>),
+    /// Native save dialog result: `Ok(Some(path))` saved, `Ok(None)` cancelled.
+    PresetSaveFinished(Result<Option<String>, String>),
+    /// Native open dialog + parse/resolve result: `Ok(None)` cancelled.
+    PresetLoadFinished(Result<Option<(RbulPreset, PresetResolution)>, String>),
     ProgramFilesReady(ProgramFilesReport),
     ProgramFilesFailed(String),
     ProgramFilesDeleted {
@@ -317,6 +342,9 @@ struct CleanupContext {
     /// Force runs always require a registry backup, regardless of the per-run
     /// toggle or what a caller sends in `GuiCommand::Cleanup`.
     force_backup: bool,
+    /// Force-mode post hooks run once after leftover cleanup.
+    hooks: Option<rbu_core::HookConfig>,
+    hook_timeout: Duration,
 }
 
 pub fn spawn(ctx: Context) -> (Sender<GuiCommand>, Receiver<GuiEvent>) {
@@ -452,6 +480,8 @@ fn run_worker(ctx: Context, commands: Receiver<GuiCommand>, events: Sender<GuiEv
                             uninstalled,
                             remaining,
                             force_backup: false,
+                            hooks: None,
+                            hook_timeout: Duration::ZERO,
                         });
                         emit(
                             &ctx,
@@ -558,6 +588,20 @@ fn run_worker(ctx: Context, commands: Receiver<GuiCommand>, events: Sender<GuiEv
                     emit(&ctx, &events, GuiEvent::OperationFailed(error));
                 }
             }
+            GuiCommand::SearchWeb { query, engine } => match web_search_request(engine, &query) {
+                Ok(request) => {
+                    if let Err(error) = request.execute() {
+                        emit(
+                            &ctx,
+                            &events,
+                            GuiEvent::OperationFailed(format!(
+                                "Could not open web search: {error}"
+                            )),
+                        );
+                    }
+                }
+                Err(message) => emit(&ctx, &events, GuiEvent::OperationFailed(message.to_owned())),
+            },
             GuiCommand::Rescan => {
                 scan(
                     &runtime,
@@ -587,7 +631,7 @@ fn run_worker(ctx: Context, commands: Receiver<GuiCommand>, events: Sender<GuiEv
                     // launches a native uninstaller: go straight to the
                     // leftover scanner with every other installed app kept in
                     // the safety remaining index.
-                    let (eligible, skipped) = force_preflight(&apps, &protected_ids);
+                    let (mut eligible, skipped) = force_preflight(&apps, &protected_ids);
                     if eligible.is_empty() {
                         let details = skipped
                             .iter()
@@ -615,6 +659,45 @@ fn run_worker(ctx: Context, commands: Receiver<GuiCommand>, events: Sender<GuiEv
                             "Force Uninstall skipped ineligible apps on the worker"
                         );
                     }
+                    let run_options = options.uninstall_options();
+                    let dry_run = run_options.dry_run;
+                    let hooks = hook_config_from(&options);
+                    let hook_timeout = run_options.timeout;
+                    if !dry_run {
+                        if let Some(raw) = hooks.command_for(rbu_core::HookPhase::Pre) {
+                            let mut approved = Vec::new();
+                            for app in eligible {
+                                match run_worker_hook(
+                                    &runtime,
+                                    raw,
+                                    &app,
+                                    rbu_core::HookPhase::Pre,
+                                    hook_timeout,
+                                ) {
+                                    Ok(()) => approved.push(app),
+                                    Err(message) => {
+                                        let message =
+                                            format!("pre-uninstall hook failed: {message}");
+                                        tracing::warn!(
+                                            app_id = %app.id,
+                                            message = %message,
+                                            "Force Uninstall skipped app after pre-hook failure"
+                                        );
+                                        emit(
+                                            &ctx,
+                                            &events,
+                                            GuiEvent::HookAppFailed {
+                                                app_id: app.id.clone(),
+                                                display_name: app.display_name.clone(),
+                                                message,
+                                            },
+                                        );
+                                    }
+                                }
+                            }
+                            eligible = approved;
+                        }
+                    }
                     let remaining = force_remaining_apps(&last_apps, &eligible);
                     tracing::info!(
                         apps = eligible.len(),
@@ -624,11 +707,14 @@ fn run_worker(ctx: Context, commands: Receiver<GuiCommand>, events: Sender<GuiEv
                     emit(&ctx, &events, GuiEvent::LeftoverScanning);
                     let report = runtime.junk_scanner().scan(&eligible, &remaining);
                     let task_scopes = scheduled_task_scopes(&runtime, &report.candidates);
+                    let post_hooks = (!dry_run && !hooks.is_empty()).then_some(hooks);
                     cleanup_context = Some(CleanupContext {
                         candidates: report.candidates.clone(),
                         uninstalled: eligible,
                         remaining,
                         force_backup: true,
+                        hooks: post_hooks,
+                        hook_timeout,
                     });
                     emit(
                         &ctx,
@@ -641,11 +727,10 @@ fn run_worker(ctx: Context, commands: Receiver<GuiCommand>, events: Sender<GuiEv
                     );
                     continue;
                 }
-                let (queue, queue_events) = UninstallQueue::new(
-                    apps.clone(),
-                    options.uninstall_options(),
-                    runtime.runner_deps(),
-                );
+                let mut run_options = options.uninstall_options();
+                run_options.hooks = hook_config_from(&options);
+                let (queue, queue_events) =
+                    UninstallQueue::new(apps.clone(), run_options, runtime.runner_deps());
                 let handle = thread::spawn(move || queue.run());
                 active = Some(ActiveQueue {
                     events: queue_events,
@@ -703,6 +788,34 @@ fn run_worker(ctx: Context, commands: Receiver<GuiCommand>, events: Sender<GuiEv
             GuiCommand::SetProtectedIds { ids } => {
                 protected_ids = ids.into_iter().collect();
             }
+            GuiCommand::SavePreset { preset } => {
+                let result = match rbu_win32::file_dialog::save_rbul_preset_file() {
+                    Ok(Some(path)) => serde_json::to_string_pretty(&preset)
+                        .map_err(|error| format!("Could not serialize preset: {error}"))
+                        .and_then(|json| {
+                            std::fs::write(&path, json)
+                                .map_err(|error| format!("Could not write preset: {error}"))
+                        })
+                        .map(|()| Some(path.display().to_string())),
+                    Ok(None) => Ok(None),
+                    Err(error) => Err(format!("Could not open the preset save dialog: {error}")),
+                };
+                emit(&ctx, &events, GuiEvent::PresetSaveFinished(result));
+            }
+            GuiCommand::LoadPreset => {
+                let result = match rbu_win32::file_dialog::pick_rbul_preset_file() {
+                    Ok(Some(path)) => std::fs::read_to_string(&path)
+                        .map_err(|error| format!("Could not read preset: {error}"))
+                        .and_then(|text| rbu_core::parse_preset_json(&text))
+                        .map(|preset| {
+                            let resolution = rbu_core::resolve_preset(&preset, &last_apps);
+                            Some((preset, resolution))
+                        }),
+                    Ok(None) => Ok(None),
+                    Err(error) => Err(format!("Could not open the preset open dialog: {error}")),
+                };
+                emit(&ctx, &events, GuiEvent::PresetLoadFinished(result));
+            }
             GuiCommand::QueueControl(_) => emit(
                 &ctx,
                 &events,
@@ -751,6 +864,9 @@ fn run_worker(ctx: Context, commands: Receiver<GuiCommand>, events: Sender<GuiEv
                     );
                     continue;
                 };
+                let post_hooks = context.hooks.clone();
+                let post_hook_apps = context.uninstalled.clone();
+                let post_hook_timeout = context.hook_timeout;
                 let backup_registry = effective_backup(backup_registry, context.force_backup);
                 let selected: Vec<JunkCandidate> = context
                     .candidates
@@ -789,6 +905,33 @@ fn run_worker(ctx: Context, commands: Receiver<GuiCommand>, events: Sender<GuiEv
                     &context.remaining,
                 );
                 emit(&ctx, &events, GuiEvent::CleanupFinished(report));
+                if let Some(config) = post_hooks {
+                    if let Some(raw) = config.command_for(rbu_core::HookPhase::Post) {
+                        for app in &post_hook_apps {
+                            if let Err(message) = run_worker_hook(
+                                &runtime,
+                                raw,
+                                app,
+                                rbu_core::HookPhase::Post,
+                                post_hook_timeout,
+                            ) {
+                                let warning = format!(
+                                    "Post-uninstall hook warning for {}: {message}",
+                                    app.display_name
+                                );
+                                tracing::warn!(
+                                    app_id = %app.id,
+                                    message = %warning,
+                                    "post-uninstall hook warning; cleanup result unchanged"
+                                );
+                                emit(&ctx, &events, GuiEvent::HookMessage { message: warning });
+                            }
+                        }
+                    }
+                    if let Some(context) = cleanup_context.as_mut() {
+                        context.hooks = None;
+                    }
+                }
             }
             GuiCommand::OpenInstallDir { app_id } => {
                 let Some(app) = last_apps.iter().find(|app| app.id == app_id) else {
@@ -1359,6 +1502,38 @@ fn emit(ctx: &Context, events: &Sender<GuiEvent>, event: GuiEvent) {
     }
 }
 
+fn hook_config_from(options: &WizardOptions) -> rbu_core::HookConfig {
+    let clean = |value: &str| {
+        let trimmed = value.trim();
+        (!trimmed.is_empty()).then(|| trimmed.to_owned())
+    };
+    rbu_core::HookConfig {
+        pre_uninstall: clean(&options.pre_uninstall_command),
+        post_uninstall: clean(&options.post_uninstall_command),
+    }
+}
+
+fn run_worker_hook(
+    runtime: &GuiRuntime,
+    raw: &str,
+    app: &AppEntry,
+    phase: rbu_core::HookPhase,
+    timeout: Duration,
+) -> Result<(), String> {
+    let spec = rbu_core::validate_hook(Some(raw), runtime.fs.as_ref())
+        .map_err(|error| format!("invalid hook command: {error}"))?
+        .ok_or_else(|| "hook command is empty".to_string())?;
+    let outcome = rbu_core::run_hook(runtime.launcher.as_ref(), &spec, app, phase, timeout)
+        .map_err(|error| format!("hook execution failed: {error}"))?;
+    if outcome.succeeded() {
+        Ok(())
+    } else {
+        Err(outcome
+            .message
+            .unwrap_or_else(|| "hook exited non-zero".into()))
+    }
+}
+
 /// Worker-side Force eligibility filter. Pure and shared with unit tests.
 fn force_preflight(
     apps: &[AppEntry],
@@ -1525,6 +1700,34 @@ fn open_in_explorer(target: &Path) -> Result<(), String> {
         .spawn()
         .map(|_| ())
         .map_err(|error| format!("Could not open {}: {error}", target.display()))
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum WebSearchRequest {
+    DefaultBrowser(String),
+    Url(String),
+}
+
+impl WebSearchRequest {
+    fn execute(&self) -> Result<(), rbu_win32::Win32Error> {
+        match self {
+            Self::DefaultBrowser(query) => rbu_win32::browser::open_default_browser_search(query),
+            Self::Url(url) => rbu_win32::browser::open_url_in_default_browser(url),
+        }
+    }
+}
+
+fn web_search_request(engine: SearchEngine, query: &str) -> Result<WebSearchRequest, &'static str> {
+    let query = rbu_win32::browser::sanitize_search_query(query);
+    if query.is_empty() {
+        return Err("Search query is empty");
+    }
+    match engine {
+        SearchEngine::BrowserDefault => Ok(WebSearchRequest::DefaultBrowser(query)),
+        _ => crate::state::view_model::web_search_url(engine, &query)
+            .map(WebSearchRequest::Url)
+            .ok_or("No URL for the selected search engine"),
+    }
 }
 
 /// `%SystemRoot%\System32\Tasks`, the folder the scanner reports tasks from.
@@ -2302,5 +2505,60 @@ mod tests {
                 Err("unexpected".into())
             });
         assert_eq!(ids, vec!["app".to_owned()]);
+    }
+
+    #[test]
+    fn hook_config_trims_blank_commands_and_keeps_real_ones() {
+        let mut options = WizardOptions::default();
+        assert!(hook_config_from(&options).is_empty());
+        options.pre_uninstall_command = "  powershell.exe -File pre.ps1  ".into();
+        options.post_uninstall_command = "   ".into();
+        let config = hook_config_from(&options);
+        assert_eq!(
+            config.pre_uninstall.as_deref(),
+            Some("powershell.exe -File pre.ps1")
+        );
+        assert_eq!(config.post_uninstall, None);
+        options.post_uninstall_command = "powershell.exe -File post.ps1".into();
+        assert_eq!(
+            hook_config_from(&options).post_uninstall.as_deref(),
+            Some("powershell.exe -File post.ps1")
+        );
+    }
+
+    #[test]
+    fn web_search_request_uses_native_default_or_explicit_encoded_url() {
+        assert_eq!(
+            web_search_request(SearchEngine::BrowserDefault, "  Alpha\nBeta  "),
+            Ok(WebSearchRequest::DefaultBrowser("AlphaBeta".into()))
+        );
+        assert_eq!(
+            web_search_request(SearchEngine::Google, "Alpha & Beta"),
+            Ok(WebSearchRequest::Url(
+                "https://www.google.com/search?q=Alpha%20%26%20Beta".into()
+            ))
+        );
+        assert_eq!(
+            web_search_request(SearchEngine::DuckDuckGo, "Alpha & Beta"),
+            Ok(WebSearchRequest::Url(
+                "https://duckduckgo.com/?q=Alpha%20%26%20Beta".into()
+            ))
+        );
+        assert_eq!(
+            web_search_request(SearchEngine::Brave, "Alpha"),
+            Ok(WebSearchRequest::Url(
+                "https://search.brave.com/search?q=Alpha".into()
+            ))
+        );
+        assert_eq!(
+            web_search_request(SearchEngine::Bing, "Alpha"),
+            Ok(WebSearchRequest::Url(
+                "https://www.bing.com/search?q=Alpha".into()
+            ))
+        );
+        assert_eq!(
+            web_search_request(SearchEngine::Google, " \n "),
+            Err("Search query is empty")
+        );
     }
 }

@@ -19,39 +19,83 @@ struct UninstallOutput {
     uninstall: QueueSummary,
     cleanup: Option<CleanupReport>,
     junk: Option<JunkReport>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    preset: Option<PresetOutput>,
+}
+
+#[derive(Serialize)]
+struct PresetOutput {
+    name: Option<String>,
+    matched: usize,
+    missing: Vec<String>,
 }
 
 pub fn run(args: UninstallArgs, context: &Context) -> Result<ExitStatus, CommandError> {
-    let target_ids = resolve_targets(&args.targets, args.json)?;
+    if args.targets.is_empty() && args.preset.is_none() {
+        return Err(CommandError::fatal(
+            "provide at least one APP_ID_OR_LIST_FILE or --preset <PATH>",
+            args.json,
+        ));
+    }
+    if args.preset.is_some() && !args.targets.is_empty() {
+        return Err(CommandError::fatal(
+            "--preset cannot be combined with explicit app targets",
+            args.json,
+        ));
+    }
+    let target_ids = if args.preset.is_none() {
+        Some(resolve_targets(&args.targets, args.json)?)
+    } else {
+        None
+    };
     let discovered = context.discovery().discover();
     for failure in &discovered.failures {
         eprintln!("warning: {}: {}", failure.provider, failure.message);
     }
 
-    let by_id: HashMap<String, rbu_core::AppEntry> = discovered
-        .apps
-        .iter()
-        .cloned()
-        .map(|app| (app.id.to_ascii_lowercase(), app))
-        .collect();
-    let mut seen = HashSet::new();
-    let mut selected = Vec::new();
-    let mut unknown = Vec::new();
-    for id in &target_ids {
-        if !seen.insert(id.to_ascii_lowercase()) {
-            continue;
+    let mut preset_output = None;
+    let selected = if let Some(path) = args.preset.as_deref() {
+        let (name, selected, missing) = load_preset_selection(path, &discovered.apps, args.json)?;
+        if !missing.is_empty() && !args.json {
+            eprintln!(
+                "warning: preset app(s) not installed: {}",
+                missing.join(", ")
+            );
         }
-        match by_id.get(&id.to_ascii_lowercase()) {
-            Some(app) => selected.push(app.clone()),
-            None => unknown.push(id.clone()),
+        preset_output = Some(PresetOutput {
+            name,
+            matched: selected.len(),
+            missing,
+        });
+        selected
+    } else {
+        let target_ids = target_ids.expect("explicit targets resolved above");
+        let by_id: HashMap<String, rbu_core::AppEntry> = discovered
+            .apps
+            .iter()
+            .cloned()
+            .map(|app| (app.id.to_ascii_lowercase(), app))
+            .collect();
+        let mut seen = HashSet::new();
+        let mut selected = Vec::new();
+        let mut unknown = Vec::new();
+        for id in &target_ids {
+            if !seen.insert(id.to_ascii_lowercase()) {
+                continue;
+            }
+            match by_id.get(&id.to_ascii_lowercase()) {
+                Some(app) => selected.push(app.clone()),
+                None => unknown.push(id.clone()),
+            }
         }
-    }
-    if !unknown.is_empty() {
-        return Err(CommandError::fatal(
-            format!("application id(s) not found: {}", unknown.join(", ")),
-            args.json,
-        ));
-    }
+        if !unknown.is_empty() {
+            return Err(CommandError::fatal(
+                format!("application id(s) not found: {}", unknown.join(", ")),
+                args.json,
+            ));
+        }
+        selected
+    };
 
     let interactive = std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
     let options = uninstall_options(&args, interactive);
@@ -108,6 +152,7 @@ pub fn run(args: UninstallArgs, context: &Context) -> Result<ExitStatus, Command
                 uninstall: summary,
                 cleanup: cleanup_report,
                 junk,
+                preset: preset_output,
             },
             true,
         )?;
@@ -141,6 +186,45 @@ fn resolve_targets(targets: &[String], json: bool) -> Result<Vec<String>, Comman
 
 fn can_run_noninteractive(app: &rbu_core::AppEntry) -> bool {
     app.source == rbu_core::AppSource::AppX || app.quiet_uninstall_string.is_some()
+}
+
+fn select_preset_apps(
+    preset: &rbu_core::RbulPreset,
+    apps: &[rbu_core::AppEntry],
+) -> (Vec<rbu_core::AppEntry>, Vec<String>) {
+    let resolution = rbu_core::resolve_preset(preset, apps);
+    let selected = resolution
+        .selected
+        .iter()
+        .filter_map(|index| apps.get(*index))
+        .cloned()
+        .collect();
+    (selected, resolution.missing)
+}
+
+type LoadedPresetSelection = (Option<String>, Vec<rbu_core::AppEntry>, Vec<String>);
+
+fn load_preset_selection(
+    path: &Path,
+    apps: &[rbu_core::AppEntry],
+    json: bool,
+) -> Result<LoadedPresetSelection, CommandError> {
+    let text = std::fs::read_to_string(path).map_err(|error| {
+        CommandError::fatal(
+            format!("failed to read preset {}: {error}", path.display()),
+            json,
+        )
+    })?;
+    let preset =
+        rbu_core::parse_preset_json(&text).map_err(|error| CommandError::fatal(error, json))?;
+    let (selected, missing) = select_preset_apps(&preset, apps);
+    if selected.is_empty() {
+        return Err(CommandError::fatal(
+            "preset matched no installed applications",
+            json,
+        ));
+    }
+    Ok((preset.name, selected, missing))
 }
 
 /// Translate the command-line flags into the queue options the core runner
@@ -511,6 +595,7 @@ mod tests {
     fn kill_locking_maps_onto_the_queue_option() {
         let mut args = UninstallArgs {
             targets: vec!["app-1".into()],
+            preset: None,
             quiet: false,
             remove_junk: None,
             restore_point: false,
@@ -529,6 +614,7 @@ mod tests {
     fn noninteractive_runs_force_quiet_mode() {
         let args = UninstallArgs {
             targets: vec!["app-1".into()],
+            preset: None,
             quiet: false,
             remove_junk: None,
             restore_point: false,
@@ -539,5 +625,89 @@ mod tests {
         };
         assert!(!uninstall_options(&args, true).quiet);
         assert!(uninstall_options(&args, false).quiet);
+    }
+
+    #[test]
+    fn preset_resolution_selects_installed_apps_and_reports_missing() {
+        let apps = vec![app("app-1"), app("app-2")];
+        let preset = rbu_core::RbulPreset {
+            version: 1,
+            name: Some("Demo".into()),
+            filters: rbu_core::PresetFilters::default(),
+            apps: vec![
+                rbu_core::PresetApp {
+                    id: "app-2".into(),
+                    name: "app-2".into(),
+                    publisher: None,
+                    source: None,
+                },
+                rbu_core::PresetApp {
+                    id: "missing".into(),
+                    name: "Missing App".into(),
+                    publisher: None,
+                    source: None,
+                },
+            ],
+        };
+        let (selected, missing) = select_preset_apps(&preset, &apps);
+        assert_eq!(selected.len(), 1);
+        assert_eq!(selected[0].id, "app-2");
+        assert_eq!(missing, vec!["Missing App".to_string()]);
+    }
+
+    #[test]
+    fn preset_loader_handles_v1_filters_missing_apps_and_rejects_bad_files() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "rbu-preset-cli-test-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::SeqCst)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let apps = vec![app("app-1"), app("app-2")];
+
+        let path = dir.join("filter.rbul");
+        std::fs::write(
+            &path,
+            r#"{"version":1,"name":"Filtered","filters":{"names":["app-2"]}}"#,
+        )
+        .unwrap();
+        let (name, selected, missing) = load_preset_selection(&path, &apps, true).unwrap();
+        assert_eq!(name.as_deref(), Some("Filtered"));
+        assert_eq!(selected.len(), 1);
+        assert_eq!(selected[0].id, "app-2");
+        assert!(missing.is_empty());
+
+        // Unknown hook/command JSON fields are ignored, never executed.
+        std::fs::write(
+            &path,
+            r#"{"version":1,"apps":[{"id":"app-1","name":"app-1"},{"id":"gone","name":"Gone"}],"hooks":{"pre":"calc.exe"}}"#,
+        )
+        .unwrap();
+        let (_, selected, missing) = load_preset_selection(&path, &apps, true).unwrap();
+        assert_eq!(selected[0].id, "app-1");
+        assert_eq!(missing, vec!["Gone".to_string()]);
+
+        for raw in [
+            r#"{"version":2,"apps":[{"id":"app-1","name":"app-1"}]}"#,
+            r#"{"version":0}"#,
+            r#"not json"#,
+        ] {
+            std::fs::write(&path, raw).unwrap();
+            assert!(
+                load_preset_selection(&path, &apps, true).is_err(),
+                "must reject {raw}"
+            );
+        }
+
+        std::fs::write(
+            &path,
+            r#"{"version":1,"apps":[{"id":"gone","name":"Gone"}]}"#,
+        )
+        .unwrap();
+        assert!(load_preset_selection(&path, &apps, true).is_err());
+        assert!(load_preset_selection(&dir.join("missing.rbul"), &apps, true).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

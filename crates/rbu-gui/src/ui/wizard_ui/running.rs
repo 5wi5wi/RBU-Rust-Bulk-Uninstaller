@@ -87,6 +87,112 @@ pub(super) fn show(
             }
         });
     }
+    if wizard.queue_running && !wizard.is_force() {
+        let mut retry_target: Option<String> = None;
+        let mut terminate_target: Option<String> = None;
+        ui.add_space(6.0);
+        egui::Frame::new()
+            .fill(tokens.surface)
+            .stroke(egui::Stroke::new(1.0, tokens.border))
+            .corner_radius(6)
+            .inner_margin(Margin::same(8))
+            .show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                for app_id in wizard.active_running_apps.clone() {
+                    let name = wizard.app_display_name(&app_id).to_owned();
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new(format!("Running: {name}"))
+                                .size(12.0)
+                                .color(tokens.text),
+                        );
+                        if wizard.can_terminate_app(&app_id) {
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                let response = danger_button(ui, "Terminate Hung").on_hover_text(
+                                    "Cooperatively terminate the active uninstaller if it is stuck",
+                                );
+                                response.widget_info(|| {
+                                    egui::WidgetInfo::labeled(
+                                        egui::WidgetType::Button,
+                                        ui.is_enabled(),
+                                        format!("Terminate Hung {name}"),
+                                    )
+                                });
+                                if response.clicked() {
+                                    terminate_target = Some(app_id.clone());
+                                }
+                            });
+                        }
+                    });
+                }
+                for app_id in wizard.retrying_apps.clone() {
+                    let name = wizard.app_display_name(&app_id).to_owned();
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new(format!("Retry wait: {name}"))
+                                .size(12.0)
+                                .color(tokens.text),
+                        );
+                        if wizard.can_retry_app(&app_id) {
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                let response = secondary_button(ui, "Retry")
+                                    .on_hover_text("Wake the automatic retry wait immediately");
+                                response.widget_info(|| {
+                                    egui::WidgetInfo::labeled(
+                                        egui::WidgetType::Button,
+                                        ui.is_enabled(),
+                                        format!("Retry {name}"),
+                                    )
+                                });
+                                if response.clicked() {
+                                    retry_target = Some(app_id.clone());
+                                }
+                            });
+                        }
+                    });
+                }
+                let failed: Vec<(String, String)> = wizard
+                    .results
+                    .iter()
+                    .filter(|result| wizard.can_retry_app(&result.app_id))
+                    .map(|result| (result.app_id.clone(), result.display_name.clone()))
+                    .collect();
+                for (app_id, name) in failed {
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new(format!("Failed: {name}"))
+                                .size(12.0)
+                                .color(tokens.danger),
+                        );
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            let response = secondary_button(ui, "Retry").on_hover_text(
+                                "Re-enqueue this failed app (bounded manual retries)",
+                            );
+                            response.widget_info(|| {
+                                egui::WidgetInfo::labeled(
+                                    egui::WidgetType::Button,
+                                    ui.is_enabled(),
+                                    format!("Retry {name}"),
+                                )
+                            });
+                            if response.clicked() {
+                                retry_target = Some(app_id.clone());
+                            }
+                        });
+                    });
+                }
+            });
+        if let Some(app_id) = retry_target {
+            wizard.note_retry_requested(&app_id);
+            let _ = commands.send(GuiCommand::QueueControl(QueueControl::Retry { app_id }));
+        }
+        if let Some(app_id) = terminate_target {
+            wizard.note_terminate_requested(&app_id);
+            let _ = commands.send(GuiCommand::QueueControl(QueueControl::TerminateHung {
+                app_id,
+            }));
+        }
+    }
     ui.add_space(8.0);
 
     if queue_finished {

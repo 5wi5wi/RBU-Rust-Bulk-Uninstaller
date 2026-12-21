@@ -1,17 +1,24 @@
+use std::collections::BTreeSet;
+
 use egui::{Align, Context, Key, Layout, TextEdit};
 
+use crate::state::filters::AppTag;
 use crate::theme;
-use crate::ui::{ghost_button, modal, primary_button, section_title};
+use crate::ui::{chip_toned, ghost_button, modal, primary_button, section_title, Tone};
 
 pub struct NoteEditor {
     pub app_id: String,
     pub app_name: String,
     pub text: String,
+    pub tags: BTreeSet<AppTag>,
     pub focus_pending: bool,
 }
 
-/// Returns `(app_id, note)` when the user saves.
-pub fn show(ctx: &Context, editor: &mut Option<NoteEditor>) -> Option<(String, String)> {
+/// Returns `(app_id, note, tags)` when the user saves.
+pub fn show(
+    ctx: &Context,
+    editor: &mut Option<NoteEditor>,
+) -> Option<(String, String, BTreeSet<AppTag>)> {
     let edit = editor.as_mut()?;
     let dark = ctx.style_of(ctx.theme()).visuals.dark_mode;
     let tokens = *theme::tokens_for(dark);
@@ -45,13 +52,48 @@ pub fn show(ctx: &Context, editor: &mut Option<NoteEditor>) -> Option<(String, S
                 response.request_focus();
                 edit.focus_pending = false;
             }
+            ui.add_space(10.0);
+            section_title(ui, "Safety / bloatware tags");
+            ui.add_space(4.0);
+            ui.label(
+                egui::RichText::new(
+                    "Local-only labels stored with this app; used by the sidebar filter.",
+                )
+                .size(11.0)
+                .color(tokens.text_muted),
+            );
+            ui.add_space(4.0);
+            ui.horizontal_wrapped(|ui| {
+                for tag in AppTag::ALL {
+                    let tone = match tag {
+                        AppTag::Safe => Tone::Success,
+                        AppTag::Bloatware => Tone::Accent,
+                        AppTag::Caution => Tone::Warning,
+                    };
+                    let active = edit.tags.contains(&tag);
+                    let chip = chip_toned(
+                        ui,
+                        active,
+                        tone,
+                        tag.label(),
+                        "Local tag saved with this app's note",
+                    );
+                    if chip.clicked() {
+                        if active {
+                            edit.tags.remove(&tag);
+                        } else {
+                            edit.tags.insert(tag);
+                        }
+                    }
+                }
+            });
             if ui.input(|input| input.modifiers.command && input.key_pressed(Key::Enter)) {
-                save = Some((edit.app_id.clone(), edit.text.clone()));
+                save = Some((edit.app_id.clone(), edit.text.clone(), edit.tags.clone()));
             }
             modal::footer(ui, |ui| {
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if primary_button(ui, "Save").clicked() {
-                        save = Some((edit.app_id.clone(), edit.text.clone()));
+                        save = Some((edit.app_id.clone(), edit.text.clone(), edit.tags.clone()));
                     }
                     if ghost_button(ui, "Cancel").clicked() {
                         cancel = true;
@@ -65,7 +107,7 @@ pub fn show(ctx: &Context, editor: &mut Option<NoteEditor>) -> Option<(String, S
         cancel = true;
     }
     if keys.confirm {
-        save = Some((edit.app_id.clone(), edit.text.clone()));
+        save = Some((edit.app_id.clone(), edit.text.clone(), edit.tags.clone()));
     }
     if save.is_some() || cancel {
         *editor = None;
@@ -89,6 +131,7 @@ mod tests {
                 app_id: "app-1".to_string(),
                 app_name: "Example App".to_string(),
                 text: "hello".to_string(),
+                tags: BTreeSet::new(),
                 focus_pending: false,
             });
             let shapes = paint(700.0, 700.0, theme, |ui| {
@@ -111,7 +154,17 @@ mod tests {
                 cards[0].width()
             );
             let painted = texts(&shapes);
-            for expected in ["Custom note", "Example App", "Note", "Save", "Cancel"] {
+            for expected in [
+                "Custom note",
+                "Example App",
+                "Note",
+                "Safety / bloatware tags",
+                "Safe",
+                "Bloatware",
+                "Caution",
+                "Save",
+                "Cancel",
+            ] {
                 assert!(
                     painted.iter().any(|(text, _)| text == expected),
                     "missing {expected:?} in {painted:?}"
@@ -148,7 +201,7 @@ mod tests {
         ctx: &Context,
         editor: &mut Option<NoteEditor>,
         events: Vec<egui::Event>,
-    ) -> Option<(String, String)> {
+    ) -> Option<(String, String, BTreeSet<AppTag>)> {
         let mut result = None;
         let modifiers = events
             .iter()
@@ -187,6 +240,7 @@ mod tests {
             app_id: "app-1".to_string(),
             app_name: "Example App".to_string(),
             text: "hello".to_string(),
+            tags: BTreeSet::new(),
             focus_pending,
         })
     }
@@ -201,7 +255,10 @@ mod tests {
             &mut idle,
             key_event(Key::Enter, egui::Modifiers::NONE),
         );
-        assert_eq!(saved, Some(("app-1".to_string(), "hello".to_string())));
+        assert_eq!(
+            saved,
+            Some(("app-1".to_string(), "hello".to_string(), BTreeSet::new()))
+        );
         assert!(idle.is_none());
 
         let ctx = key_context();

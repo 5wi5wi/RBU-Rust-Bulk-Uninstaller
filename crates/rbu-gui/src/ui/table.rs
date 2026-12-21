@@ -27,7 +27,7 @@ pub enum RowAction {
         extend: bool,
     },
     SelectAllFiltered,
-    ClearSelection,
+    DeselectVisible,
     Focus(String),
     ClearFocus,
     Sort(SortKey),
@@ -570,6 +570,26 @@ mod tests {
         model.toggle_protected("alpha");
         model.toggle_protected("gamma");
         assert_eq!(header_selection_state(&model), (false, false));
+    }
+
+    #[test]
+    fn header_selection_state_ignores_off_filter_selection() {
+        let mut model = AppListModel::default();
+        model.set_apps(vec![
+            AppEntry::new("alpha", "Alpha", AppSource::Registry),
+            AppEntry::new("beta", "Beta", AppSource::Registry),
+        ]);
+        model.toggle_selection("Beta");
+        model.set_search("alpha".into());
+        assert_eq!(model.selected_count(), 1);
+        assert_eq!(model.visible_count(), 1);
+        assert_eq!(header_selection_state(&model), (false, false));
+
+        model.select_all_filtered();
+        assert_eq!(header_selection_state(&model), (true, false));
+        model.toggle_select_all_filtered();
+        assert!(!model.selected.contains("Alpha"));
+        assert!(model.selected.contains("Beta"));
     }
 
     /// The Hidden tab reuses this table: a hidden-mode paint must show the hidden
@@ -1292,8 +1312,11 @@ mod tests {
             let mut unsigned = AppEntry::new("alpha", "Alpha", AppSource::Registry);
             unsigned.certificate_status = CertificateStatus::Unsigned;
             unsigned.uninstall_string = Some("unins000.exe".to_owned());
+            unsigned.publisher = Some("Acme Corp".to_owned());
+            unsigned.estimated_size_bytes = Some(1_048_576);
             let mut model = AppListModel::default();
             model.set_apps(vec![unsigned]);
+            let size_text = model.size_text(0).to_owned();
             let tokens = theme::tokens_for(theme_setting == ThemeSetting::Dark);
             let mut icons = IconCache::default();
             let (requests, _service) = mpsc::channel::<IconRequest>();
@@ -1319,24 +1342,49 @@ mod tests {
                         });
                 })
             };
-            let wash = |shapes: &[egui::epaint::ClippedShape]| {
-                shapes.iter().any(|clipped| match &clipped.shape {
-                    egui::epaint::Shape::Rect(rect) => {
-                        rect.fill == tokens.warning_soft && rect.rect.height() >= 30.0
-                    }
-                    _ => false,
-                })
+            let visible_wash = |shapes: &[egui::epaint::ClippedShape]| {
+                shapes
+                    .iter()
+                    .filter_map(|clipped| match &clipped.shape {
+                        egui::epaint::Shape::Rect(rect)
+                            if rect.fill == tokens.warning_soft && rect.rect.height() >= 30.0 =>
+                        {
+                            Some(rect.rect.intersect(clipped.clip_rect))
+                        }
+                        _ => None,
+                    })
+                    .filter(|rect| rect.is_positive())
+                    .collect::<Vec<_>>()
             };
             let plain = render(false);
             let tinted = render(true);
             assert!(
-                !wash(&plain),
+                visible_wash(&plain).is_empty(),
                 "{theme_setting:?}: default must stay untinted"
             );
+            let tinted_wash = visible_wash(&tinted);
             assert!(
-                wash(&tinted),
+                !tinted_wash.is_empty(),
                 "{theme_setting:?}: classic tint wash missing"
             );
+            for label in ["Alpha", "Acme Corp", size_text.as_str()] {
+                let cell = tinted
+                    .iter()
+                    .find_map(|clipped| match &clipped.shape {
+                        egui::epaint::Shape::Text(text) if text.galley.text() == label => {
+                            Some(clipped.clip_rect)
+                        }
+                        _ => None,
+                    })
+                    .unwrap_or_else(|| panic!("{theme_setting:?}: {label} cell was not painted"));
+                assert!(
+                    tinted_wash.iter().any(|wash| {
+                        wash.contains(cell.center())
+                            && wash.intersect(cell).width() >= cell.width() * 0.9
+                    }),
+                    "{theme_setting:?}: {label} cell {cell:?} did not receive the row wash {tinted_wash:?}"
+                );
+            }
             assert!(!rects_with_radius(&tinted, 8).is_empty());
         }
     }

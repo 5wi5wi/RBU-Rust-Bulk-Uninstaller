@@ -15,8 +15,8 @@ use windows::Win32::System::Com::{CoCreateInstance, CoTaskMemFree, CLSCTX_ALL};
 use windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
 use windows::Win32::UI::Shell::{
     FileOpenDialog, FileSaveDialog, IFileOpenDialog, IFileSaveDialog, IShellItem,
-    FOS_FORCEFILESYSTEM, FOS_OVERWRITEPROMPT, FOS_PATHMUSTEXIST, FOS_PICKFOLDERS,
-    SIGDN_FILESYSPATH,
+    FOS_FILEMUSTEXIST, FOS_FORCEFILESYSTEM, FOS_OVERWRITEPROMPT, FOS_PATHMUSTEXIST,
+    FOS_PICKFOLDERS, SIGDN_FILESYSPATH,
 };
 use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
 
@@ -165,6 +165,133 @@ pub fn pick_folder() -> Result<Option<PathBuf>, Win32Error> {
     handle
         .join()
         .map_err(|_| Win32Error::Message("the folder picker thread panicked".into()))?
+}
+
+/// Shows the save dialog for an `.rbul` preset on a dedicated STA thread.
+pub fn save_rbul_preset_file() -> Result<Option<PathBuf>, Win32Error> {
+    let handle = std::thread::Builder::new()
+        .name("rbu-preset-save-dialog".into())
+        .spawn(run_save_rbul_dialog)
+        .map_err(|error| {
+            Win32Error::Message(format!("failed to start the preset save dialog: {error}"))
+        })?;
+    handle
+        .join()
+        .map_err(|_| Win32Error::Message("the preset save dialog thread panicked".into()))?
+}
+
+/// Shows the open dialog for an `.rbul` preset on a dedicated STA thread.
+pub fn pick_rbul_preset_file() -> Result<Option<PathBuf>, Win32Error> {
+    let handle = std::thread::Builder::new()
+        .name("rbu-preset-open-dialog".into())
+        .spawn(run_open_rbul_dialog)
+        .map_err(|error| {
+            Win32Error::Message(format!("failed to start the preset open dialog: {error}"))
+        })?;
+    handle
+        .join()
+        .map_err(|_| Win32Error::Message("the preset open dialog thread panicked".into()))?
+}
+
+fn rbul_filter_specs() -> (Vec<COMDLG_FILTERSPEC>, Vec<Vec<u16>>, Vec<Vec<u16>>) {
+    let labels = vec![to_wide("RBU preset (*.rbul)")];
+    let spec_texts = vec![to_wide("*.rbul")];
+    let specs = labels
+        .iter()
+        .zip(&spec_texts)
+        .map(|(label, spec)| COMDLG_FILTERSPEC {
+            pszName: PCWSTR(label.as_ptr()),
+            pszSpec: PCWSTR(spec.as_ptr()),
+        })
+        .collect();
+    (specs, labels, spec_texts)
+}
+
+fn run_save_rbul_dialog() -> Result<Option<PathBuf>, Win32Error> {
+    let _apartment = init_apartment()?;
+    // SAFETY: standard COM activation of FileSaveDialog on this STA thread.
+    let dialog: IFileSaveDialog = unsafe { CoCreateInstance(&FileSaveDialog, None, CLSCTX_ALL) }
+        .map_err(|error| dialog_error("could not create the preset save dialog", error))?;
+    // SAFETY: `dialog` is a live interface and the flags are documented.
+    unsafe {
+        dialog
+            .SetOptions(FOS_PATHMUSTEXIST | FOS_OVERWRITEPROMPT)
+            .map_err(|error| dialog_error("could not configure the preset save dialog", error))?;
+    }
+    let (specs, _labels, _spec_texts) = rbul_filter_specs();
+    let extension = to_wide("rbul");
+    let file_name = to_wide("rbu-preset.rbul");
+    // SAFETY: `dialog` is live; spec pointers stay valid for the call.
+    unsafe {
+        dialog
+            .SetFileTypes(&specs)
+            .map_err(|error| dialog_error("could not set preset save filters", error))?;
+        dialog
+            .SetFileTypeIndex(1)
+            .map_err(|error| dialog_error("could not set the preset save filter", error))?;
+        dialog
+            .SetDefaultExtension(PCWSTR(extension.as_ptr()))
+            .map_err(|error| dialog_error("could not set the preset extension", error))?;
+        dialog
+            .SetFileName(PCWSTR(file_name.as_ptr()))
+            .map_err(|error| dialog_error("could not set the preset file name", error))?;
+    }
+    // SAFETY: foreground window is only used as an optional owner handle.
+    let owner = unsafe { GetForegroundWindow() };
+    let owner = (!owner.0.is_null()).then_some(owner);
+    // SAFETY: `dialog` is live; owner is a snapshot HWND.
+    if let Err(error) = unsafe { dialog.Show(owner) } {
+        if is_cancel_hresult(error.code().0) {
+            return Ok(None);
+        }
+        return Err(dialog_error("the preset save dialog failed", error));
+    }
+    // SAFETY: dialog closed successfully, so a result shell item exists.
+    let item: IShellItem = unsafe { dialog.GetResult() }
+        .map_err(|error| dialog_error("could not read the preset save result", error))?;
+    // SAFETY: result path is shell-allocated and owned by the guard.
+    let raw = unsafe { item.GetDisplayName(SIGDN_FILESYSPATH) }
+        .map_err(|error| dialog_error("could not read the preset path", error))?;
+    let guard = TaskMemPwstr(raw);
+    Ok(Some(guard.as_path()?))
+}
+
+fn run_open_rbul_dialog() -> Result<Option<PathBuf>, Win32Error> {
+    let _apartment = init_apartment()?;
+    // SAFETY: standard COM activation of FileOpenDialog on this STA thread.
+    let dialog: IFileOpenDialog = unsafe { CoCreateInstance(&FileOpenDialog, None, CLSCTX_ALL) }
+        .map_err(|error| dialog_error("could not create the preset open dialog", error))?;
+    // SAFETY: `dialog` is a live interface and the flags are documented.
+    unsafe {
+        dialog
+            .SetOptions(FOS_FORCEFILESYSTEM | FOS_FILEMUSTEXIST | FOS_PATHMUSTEXIST)
+            .map_err(|error| dialog_error("could not configure the preset open dialog", error))?;
+    }
+    let (specs, _labels, _spec_texts) = rbul_filter_specs();
+    // SAFETY: `dialog` is live; spec pointers stay valid for the call.
+    unsafe {
+        dialog
+            .SetFileTypes(&specs)
+            .map_err(|error| dialog_error("could not set preset open filters", error))?;
+    }
+    // SAFETY: foreground window is only used as an optional owner handle.
+    let owner = unsafe { GetForegroundWindow() };
+    let owner = (!owner.0.is_null()).then_some(owner);
+    // SAFETY: `dialog` is live; owner is a snapshot HWND.
+    if let Err(error) = unsafe { dialog.Show(owner) } {
+        if is_cancel_hresult(error.code().0) {
+            return Ok(None);
+        }
+        return Err(dialog_error("the preset open dialog failed", error));
+    }
+    // SAFETY: dialog closed successfully, so a result shell item exists.
+    let item: IShellItem = unsafe { dialog.GetResult() }
+        .map_err(|error| dialog_error("could not read the preset open result", error))?;
+    // SAFETY: result path is shell-allocated and owned by the guard.
+    let raw = unsafe { item.GetDisplayName(SIGDN_FILESYSPATH) }
+        .map_err(|error| dialog_error("could not read the preset path", error))?;
+    let guard = TaskMemPwstr(raw);
+    Ok(Some(guard.as_path()?))
 }
 
 fn run_folder_dialog() -> Result<Option<PathBuf>, Win32Error> {
@@ -443,5 +570,13 @@ mod tests {
         let options = FOS_PATHMUSTEXIST | FOS_OVERWRITEPROMPT;
         assert!(options.contains(FOS_PATHMUSTEXIST));
         assert!(options.contains(FOS_OVERWRITEPROMPT));
+    }
+
+    #[test]
+    fn rbul_dialog_filter_uses_the_preset_extension() {
+        let (specs, labels, texts) = rbul_filter_specs();
+        assert_eq!(specs.len(), 1);
+        assert_eq!(utf16_to_string(&labels[0]), "RBU preset (*.rbul)");
+        assert_eq!(utf16_to_string(&texts[0]), "*.rbul");
     }
 }

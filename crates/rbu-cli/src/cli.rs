@@ -87,8 +87,15 @@ pub struct ListArgs {
 
 #[derive(Debug, Args)]
 pub struct UninstallArgs {
-    #[arg(required = true, value_name = "APP_ID_OR_LIST_FILE")]
+    #[arg(
+        value_name = "APP_ID_OR_LIST_FILE",
+        required_unless_present = "preset",
+        conflicts_with = "preset"
+    )]
     pub targets: Vec<String>,
+    /// Resolve app selection from a JSON v1 `.rbul` preset.
+    #[arg(long, value_name = "PATH", conflicts_with = "targets")]
+    pub preset: Option<PathBuf>,
     #[arg(long)]
     pub quiet: bool,
     #[arg(
@@ -396,6 +403,33 @@ mod tests {
             Command::Uninstall(args) => assert!(args.kill_locking),
             _ => panic!("wrong command"),
         }
+    }
+
+    #[test]
+    fn parses_uninstall_preset_with_dry_run_and_json() {
+        let cli = Cli::try_parse_from([
+            "rbu",
+            "uninstall",
+            "--preset",
+            r"C:\presets\dev.rbul",
+            "--dry-run",
+            "--json",
+        ])
+        .unwrap();
+        match cli.command {
+            Command::Uninstall(args) => {
+                assert!(args.targets.is_empty());
+                assert_eq!(args.preset, Some(PathBuf::from(r"C:\presets\dev.rbul")));
+                assert!(args.dry_run);
+                assert!(args.json);
+                assert!(!args.quiet);
+            }
+            _ => panic!("wrong command"),
+        }
+        assert!(Cli::try_parse_from(["rbu", "uninstall"]).is_err());
+        assert!(
+            Cli::try_parse_from(["rbu", "uninstall", "app-1", "--preset", "dev.rbul"]).is_err()
+        );
     }
 
     #[test]

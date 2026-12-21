@@ -4,7 +4,8 @@ use super::*;
 
 impl RbuApp {
     pub(super) fn modal_open(&self) -> bool {
-        self.wizard.open
+        !self.onboarding_completed
+            || self.wizard.open
             || self.wizard.consent.is_some()
             || self.note_editor.is_some()
             || !self.startup.delete_targets.is_empty()
@@ -13,7 +14,10 @@ impl RbuApp {
             || self.history_ui.open
             || self.export.open
             || self.settings_modal_open
+            || self.preset_modal.open
+            || self.preset_dialog_open
             || self.tools.modal_open()
+            || self.selected_popover.is_open()
     }
 
     /// Whether the table may act on keys this frame.
@@ -123,7 +127,7 @@ impl RbuApp {
                 // bulk Unhide action. Delete stays Applications-only: the Hidden
                 // tab is a management view and never offers an uninstall.
                 if ctx.input_mut(|input| input.consume_key(Modifiers::CTRL, Key::A)) {
-                    self.model.select_all_filtered();
+                    self.model.toggle_select_all_filtered();
                 }
                 if self.tab != Tab::Applications || self.scanning {
                     return;
@@ -153,6 +157,7 @@ mod tests {
         RbuApp {
             model: Default::default(),
             theme: ThemeSetting::System,
+            search_engine: Default::default(),
             tab: Tab::Applications,
             pending_restore: None,
             command_tx,
@@ -182,6 +187,7 @@ mod tests {
             startup: Default::default(),
             wizard: Default::default(),
             tools: Default::default(),
+            selected_popover: Default::default(),
             export: Default::default(),
             dead_registry: Default::default(),
             apps_loaded: false,
@@ -215,7 +221,55 @@ mod tests {
             window_dirty_at: None,
             target_drag_active: false,
             portable_folder_dialog_open: false,
+            parallel_non_msi: 1,
+            pre_uninstall_command: String::new(),
+            post_uninstall_command: String::new(),
+            flash_taskbar: true,
+            completion_chime: false,
+            onboarding_completed: true,
+            onboarding: Default::default(),
+            preset_modal: Default::default(),
+            preset_dialog_open: false,
+            window_handle: 0,
+            queue_dry_run: false,
+            completion_notified: false,
         }
+    }
+
+    #[test]
+    fn selected_apps_popover_suppresses_table_shortcuts() {
+        let ctx = egui::Context::default();
+        let mut app = test_app(&ctx);
+        assert!(!app.modal_open());
+        app.selected_popover.open_at(egui::Rect::from_min_size(
+            egui::Pos2::new(10.0, 10.0),
+            egui::Vec2::new(100.0, 26.0),
+        ));
+        assert!(app.modal_open());
+        assert!(!app.table_keys_available(&ctx));
+    }
+
+    #[test]
+    fn switching_hidden_tab_clears_selection() {
+        let ctx = egui::Context::default();
+        let mut app = test_app(&ctx);
+        app.model.set_apps(vec![
+            AppEntry::new("alpha", "Alpha", rbu_core::AppSource::Registry),
+            AppEntry::new("beta", "Beta", rbu_core::AppSource::Registry),
+        ]);
+        app.model.toggle_selection("alpha");
+        app.model.toggle_selection("beta");
+        assert_eq!(app.model.selected_count(), 2);
+
+        app.tab = Tab::Hidden;
+        app.sync_hidden_view();
+        assert_eq!(app.model.selected_count(), 0);
+        assert!(app.model.show_hidden);
+
+        app.tab = Tab::Applications;
+        app.sync_hidden_view();
+        assert!(!app.model.show_hidden);
+        assert_eq!(app.model.selected_count(), 0);
     }
 
     #[test]
@@ -236,6 +290,17 @@ mod tests {
         app.settings_modal_open = true;
         assert!(app.modal_open());
         assert!(!app.table_keys_available(&ctx));
+    }
+
+    #[test]
+    fn first_run_onboarding_blocks_shortcuts_until_completed() {
+        let ctx = egui::Context::default();
+        let mut app = test_app(&ctx);
+        app.onboarding_completed = false;
+        assert!(app.modal_open());
+        assert!(!app.table_keys_available(&ctx));
+        app.onboarding_completed = true;
+        assert!(!app.modal_open());
     }
 
     #[test]

@@ -257,13 +257,16 @@ pub(super) fn show(
             })
             .inner
             .clicked()
+            && wizard.begin_cleanup()
+            && commands
+                .send(GuiCommand::Cleanup {
+                    candidate_ids,
+                    backup_registry,
+                    schedule_reboot_delete: false,
+                })
+                .is_err()
         {
-            wizard.cleanup_pending = true;
-            let _ = commands.send(GuiCommand::Cleanup {
-                candidate_ids,
-                backup_registry,
-                schedule_reboot_delete: false,
-            });
+            wizard.on_cleanup_failure("The engine worker is not running".into());
         }
         if wizard.cleanup_pending {
             ui.spinner();

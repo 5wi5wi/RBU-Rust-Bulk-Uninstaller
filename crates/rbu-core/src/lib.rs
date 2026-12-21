@@ -14,11 +14,13 @@ pub mod error;
 pub mod export;
 pub mod force;
 pub mod heuristics;
+pub mod hooks;
 pub mod junk;
 pub mod model;
 pub mod package_id;
 pub mod paths;
 pub mod ports;
+pub mod presets;
 pub mod program_files;
 pub mod providers;
 pub mod restore;
@@ -49,6 +51,7 @@ pub use export::{
 };
 pub use force::{force_eligibility, ForceIneligibility};
 pub use heuristics::InstallerHeuristics;
+pub use hooks::{run_hook, validate_hook, HookConfig, HookOutcome, HookPhase};
 pub use junk::{
     CleanupEngine, CleanupOptions, CleanupReport, CleanupResult, CleanupStatus, JunkCandidate,
     JunkFailure, JunkKind, JunkReport, JunkScanner,
@@ -66,6 +69,10 @@ pub use ports::{
     RegistryValueKind, RegistryView, RegistryWriter, RemoveError, RemoveOutcome, RestorePointError,
     RestorePointService, ShortcutError, ShortcutResolver, SignatureVerifier,
 };
+pub use presets::{
+    parse_preset_json, resolve_preset, PresetApp, PresetFilters, PresetResolution, RbulPreset,
+    RBUL_VERSION,
+};
 pub use program_files::{
     ProgramFilesCandidate, ProgramFilesDeletion, ProgramFilesFailure, ProgramFilesReport,
     ProgramFilesScanner,
@@ -75,9 +82,10 @@ pub use restore::{
     MAX_RESTORE_DESCRIPTION,
 };
 pub use runner::{
-    AppxRemover, LockingProcess, ProcessControl, ProcessLauncher, ProcessOutcome, QueueControl,
-    QueueEvent, QueueEvents, QueueItemStatus, QueueResult, QueueSummary, RunnerDeps, RunnerError,
-    RunningProcess, Sleeper, SystemSleeper, UninstallOptions, UninstallQueue,
+    plan_queue_orders, AppxRemover, LockingProcess, ProcessControl, ProcessLauncher,
+    ProcessOutcome, QueueControl, QueueEvent, QueueEvents, QueueItemStatus, QueueResult,
+    QueueSummary, RunnerDeps, RunnerError, RunningProcess, Sleeper, SystemSleeper,
+    UninstallOptions, UninstallQueue,
 };
 pub use safety::{
     CandidateRef, ConfidenceLevel, PathRole, RegistryRole, SafetyAssessment, SafetyEngine,

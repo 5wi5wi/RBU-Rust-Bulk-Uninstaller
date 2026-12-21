@@ -8,7 +8,7 @@ use egui::{
 };
 use rbu_core::AppSource;
 
-use crate::state::filters::{Filters, SOURCE_FILTERS};
+use crate::state::filters::{AppTag, Filters, SOURCE_FILTERS};
 use crate::state::search_query::{SearchField, SearchMode};
 use crate::state::settings::{SIDEBAR_WIDTH_DEFAULT, SIDEBAR_WIDTH_MAX, SIDEBAR_WIDTH_MIN};
 use crate::state::table_prefs::GroupBy;
@@ -474,6 +474,32 @@ pub fn show_panel(
                         output.filters_changed = true;
                     }
                 }
+
+                let _ = ui.push_id("sidebar-tags", |ui| {
+                    section_title(ui, "TAGS");
+                    ui.horizontal_wrapped(|ui| {
+                        for tag in AppTag::ALL {
+                            let active = model.filters.tag_filter == Some(tag);
+                            let tone = match tag {
+                                AppTag::Safe => Tone::Success,
+                                AppTag::Bloatware => Tone::Accent,
+                                AppTag::Caution => Tone::Warning,
+                            };
+                            if chip_toned(
+                                ui,
+                                active,
+                                tone,
+                                tag.label(),
+                                "Show only apps with this local tag",
+                            )
+                            .clicked()
+                            {
+                                model.filters.tag_filter = if active { None } else { Some(tag) };
+                                output.filters_changed = true;
+                            }
+                        }
+                    });
+                });
 
                 let _ = ui.push_id("sidebar-sources", |ui| {
                     section_title(ui, "SOURCES");

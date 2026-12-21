@@ -150,6 +150,10 @@ pub enum QueueControl {
     SkipCurrent,
     /// Stop the queue and terminate any running uninstaller.
     Abort,
+    /// Re-run a failed application, or skip the current automatic retry wait.
+    Retry { app_id: String },
+    /// Terminate the hung uninstaller for one application.
+    TerminateHung { app_id: String },
 }
 
 /// Channels owned by the caller while the queue runs.

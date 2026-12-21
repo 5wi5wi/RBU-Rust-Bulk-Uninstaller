@@ -8,6 +8,7 @@ impl RbuApp {
         PersistedState {
             version: crate::state::settings::STATE_VERSION,
             theme: self.theme,
+            search_engine: self.search_engine,
             filters: self.model.filters.clone(),
             sort: self.model.sort.clone(),
             notes: self.model.notes.clone(),
@@ -32,6 +33,13 @@ impl RbuApp {
             collapsed_groups: self.collapsed_groups.clone(),
             column_visibility: self.column_visibility,
             window: self.window,
+            parallel_non_msi: self.parallel_non_msi,
+            pre_uninstall_command: self.pre_uninstall_command.clone(),
+            post_uninstall_command: self.post_uninstall_command.clone(),
+            flash_taskbar: self.flash_taskbar,
+            completion_chime: self.completion_chime,
+            onboarding_completed: self.onboarding_completed,
+            app_tags: self.model.app_tags.clone(),
         }
     }
 

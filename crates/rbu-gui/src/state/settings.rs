@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use rbu_core::SystemPaths;
 use serde::{Deserialize, Serialize};
 
-use crate::state::filters::Filters;
+use crate::state::filters::{AppTag, Filters};
 use crate::state::sort::SortSpec;
 use crate::state::table_prefs::{ColumnVisibility, GroupBy};
 
@@ -26,6 +26,9 @@ pub const TREEMAP_HEIGHT_DEFAULT: f32 = 112.0;
 pub const TREEMAP_HEIGHT_MIN: f32 = 96.0;
 pub const TREEMAP_HEIGHT_MAX: f32 = 360.0;
 
+pub const PARALLEL_NON_MSI_MIN: usize = 1;
+pub const PARALLEL_NON_MSI_MAX: usize = 4;
+
 const MIN_WINDOW_WIDTH: f32 = 960.0;
 const MIN_WINDOW_HEIGHT: f32 = 600.0;
 /// Windows clamps the virtual desktop to ±32767; keep a wide margin so a stale
@@ -43,6 +46,40 @@ pub enum ThemeSetting {
     System,
     Light,
     Dark,
+}
+
+/// Search engine used by the row and Inspector `Search web` actions.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SearchEngine {
+    /// Resolve the default `https` browser and use its native search entry;
+    /// falls back to the encoded Google URL.
+    #[default]
+    BrowserDefault,
+    Google,
+    DuckDuckGo,
+    Brave,
+    Bing,
+}
+
+impl SearchEngine {
+    pub const ALL: [Self; 5] = [
+        Self::BrowserDefault,
+        Self::Google,
+        Self::DuckDuckGo,
+        Self::Brave,
+        Self::Bing,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::BrowserDefault => "Default browser (auto)",
+            Self::Google => "Google",
+            Self::DuckDuckGo => "DuckDuckGo",
+            Self::Brave => "Brave",
+            Self::Bing => "Bing",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -187,6 +224,8 @@ fn default_treemap_height() -> f32 {
 pub struct PersistedState {
     pub version: u32,
     pub theme: ThemeSetting,
+    #[serde(default)]
+    pub search_engine: SearchEngine,
     pub filters: Filters,
     pub sort: SortSpec,
     pub notes: BTreeMap<String, String>,
@@ -252,6 +291,27 @@ pub struct PersistedState {
     pub column_visibility: ColumnVisibility,
     #[serde(default)]
     pub window: Option<WindowPlacement>,
+    /// Parallel non-MSI uninstaller workers; MSI installers stay serialized.
+    #[serde(default = "default_parallel_non_msi")]
+    pub parallel_non_msi: usize,
+    /// Optional pre-uninstall hook command, tokenized without a shell.
+    #[serde(default)]
+    pub pre_uninstall_command: String,
+    /// Optional post-uninstall hook command, tokenized without a shell.
+    #[serde(default)]
+    pub post_uninstall_command: String,
+    /// Flash the taskbar button when a non-dry-run queue finishes.
+    #[serde(default = "default_flash_taskbar")]
+    pub flash_taskbar: bool,
+    /// Play an optional system chime when a non-dry-run queue finishes.
+    #[serde(default)]
+    pub completion_chime: bool,
+    /// Whether the first-run setup modal has been dismissed or completed.
+    #[serde(default)]
+    pub onboarding_completed: bool,
+    /// Local-only per-app safety/bloatware tags.
+    #[serde(default)]
+    pub app_tags: BTreeMap<String, BTreeSet<AppTag>>,
 }
 
 impl PersistedState {
@@ -277,7 +337,18 @@ impl PersistedState {
         self.treemap_height = self
             .treemap_height
             .clamp(TREEMAP_HEIGHT_MIN, TREEMAP_HEIGHT_MAX);
+        self.parallel_non_msi = self
+            .parallel_non_msi
+            .clamp(PARALLEL_NON_MSI_MIN, PARALLEL_NON_MSI_MAX);
     }
+}
+
+fn default_parallel_non_msi() -> usize {
+    PARALLEL_NON_MSI_MIN
+}
+
+fn default_flash_taskbar() -> bool {
+    true
 }
 
 impl Default for PersistedState {
@@ -285,6 +356,7 @@ impl Default for PersistedState {
         Self {
             version: STATE_VERSION,
             theme: ThemeSetting::default(),
+            search_engine: SearchEngine::default(),
             filters: Filters::default(),
             sort: SortSpec::default(),
             notes: BTreeMap::new(),
@@ -309,6 +381,13 @@ impl Default for PersistedState {
             collapsed_groups: BTreeSet::new(),
             column_visibility: ColumnVisibility::default(),
             window: None,
+            parallel_non_msi: PARALLEL_NON_MSI_MIN,
+            pre_uninstall_command: String::new(),
+            post_uninstall_command: String::new(),
+            flash_taskbar: true,
+            completion_chime: false,
+            onboarding_completed: false,
+            app_tags: BTreeMap::new(),
         }
     }
 }
@@ -391,7 +470,8 @@ pub fn save_state(path: &Path, state: &PersistedState) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::{
-        load_state, save_state, PersistedState, ThemeSetting, TreemapScale, WindowPlacement,
+        load_state, save_state, PersistedState, SearchEngine, ThemeSetting, TreemapScale,
+        WindowPlacement,
     };
     use crate::state::filters::Filters;
     use crate::state::table_prefs::{ColumnVisibility, GroupBy};
@@ -1091,5 +1171,105 @@ mod tests {
         // A pre-phase-3 state file has no such key and loads with an empty list.
         std::fs::write(&path, r#"{"version":1}"#).unwrap();
         assert!(load_state(&path).state.custom_portable_folders.is_empty());
+    }
+
+    #[test]
+    fn phase4_settings_defaults_roundtrip_clamp_and_keep_state_version_one() {
+        use crate::state::filters::AppTag;
+
+        let defaults = PersistedState::default();
+        assert_eq!(super::STATE_VERSION, 1);
+        assert_eq!(defaults.version, 1);
+        assert_eq!(defaults.parallel_non_msi, 1);
+        assert!(defaults.pre_uninstall_command.is_empty());
+        assert!(defaults.post_uninstall_command.is_empty());
+        assert!(defaults.flash_taskbar);
+        assert!(!defaults.completion_chime);
+        assert!(!defaults.onboarding_completed);
+        assert!(defaults.app_tags.is_empty());
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("gui-state.json");
+        let mut state = PersistedState {
+            parallel_non_msi: 4,
+            pre_uninstall_command: "powershell.exe -File pre.ps1".into(),
+            post_uninstall_command: "powershell.exe -File post.ps1".into(),
+            flash_taskbar: false,
+            completion_chime: true,
+            onboarding_completed: true,
+            ..PersistedState::default()
+        };
+        state.app_tags.insert(
+            "app-1".into(),
+            BTreeSet::from([AppTag::Safe, AppTag::Bloatware]),
+        );
+        save_state(&path, &state).unwrap();
+        let loaded = load_state(&path);
+        assert!(loaded.warning.is_none());
+        assert_eq!(loaded.state, state);
+        let json = std::fs::read_to_string(&path).unwrap();
+        assert!(json.contains("parallel_non_msi"));
+        assert!(json.contains("\"bloatware\""), "{json}");
+
+        // Old settings files get defaults, including flash_taskbar = true.
+        std::fs::write(&path, r#"{"version":1}"#).unwrap();
+        let old = load_state(&path).state;
+        assert_eq!(old.version, 1);
+        assert_eq!(old.parallel_non_msi, 1);
+        assert!(old.flash_taskbar);
+        assert!(!old.completion_chime);
+        assert!(!old.onboarding_completed);
+        assert!(old.app_tags.is_empty());
+
+        // Corrupted/hand-edited concurrency values clamp to 1..=4.
+        for (raw, expected) in [(0usize, 1usize), (9, 4)] {
+            std::fs::write(
+                &path,
+                format!(r#"{{"version":1,"parallel_non_msi":{raw}}}"#),
+            )
+            .unwrap();
+            assert_eq!(load_state(&path).state.parallel_non_msi, expected);
+        }
+    }
+
+    #[test]
+    fn search_engine_defaults_to_browser_default_and_roundtrips_every_variant() {
+        let old: PersistedState = serde_json::from_str(r#"{"version":1}"#).unwrap();
+        assert_eq!(old.search_engine, SearchEngine::BrowserDefault);
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("gui-state.json");
+        std::fs::write(&path, r#"{"version":1}"#).unwrap();
+        assert_eq!(
+            load_state(&path).state.search_engine,
+            SearchEngine::BrowserDefault
+        );
+
+        for engine in SearchEngine::ALL {
+            let state = PersistedState {
+                search_engine: engine,
+                ..PersistedState::default()
+            };
+            let json = serde_json::to_string(&state).unwrap();
+            let loaded: PersistedState = serde_json::from_str(&json).unwrap();
+            assert_eq!(loaded.search_engine, engine);
+            assert_eq!(loaded, state);
+        }
+        assert_eq!(
+            SearchEngine::BrowserDefault.label(),
+            "Default browser (auto)"
+        );
+        assert!(SearchEngine::ALL
+            .iter()
+            .any(|engine| engine.label() == "DuckDuckGo"));
+        assert!(SearchEngine::ALL
+            .iter()
+            .any(|engine| engine.label() == "Brave"));
+        assert!(SearchEngine::ALL
+            .iter()
+            .any(|engine| engine.label() == "Bing"));
+        assert!(SearchEngine::ALL
+            .iter()
+            .any(|engine| engine.label() == "Google"));
     }
 }

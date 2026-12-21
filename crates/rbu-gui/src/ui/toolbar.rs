@@ -1,8 +1,9 @@
 use egui::{
-    pos2, vec2, Align, Color32, CornerRadius, FontId, Layout, Margin, Pos2, Response, Sense, Shape,
-    Stroke, StrokeKind, TextEdit, TextStyle, Ui, Vec2, WidgetInfo, WidgetType,
+    pos2, vec2, Align, Color32, CornerRadius, FontId, Layout, Margin, Pos2, Rect, Response, Sense,
+    Shape, Stroke, StrokeKind, TextEdit, TextStyle, Ui, Vec2, WidgetInfo, WidgetType,
 };
 
+use crate::state::view_model::format_size;
 use crate::theme;
 use crate::ui::{danger_button, focus_ring, primary_button, secondary_button};
 
@@ -19,6 +20,8 @@ pub struct CommandBar {
     pub scanning: bool,
     /// Number of selected apps (0 disables the uninstall actions).
     pub selected: usize,
+    /// Total estimated size of the selected apps, shown in the desktop pill.
+    pub selected_size_bytes: u64,
     /// Applications shows the full action cluster; Hidden shows only the
     /// sidebar toggle (Hidden never offers uninstall).
     pub actions: bool,
@@ -29,6 +32,8 @@ pub struct CommandBar {
     pub force_eligible: usize,
     /// True while the Target Window crosshair is armed/awaiting capture.
     pub target_armed: bool,
+    /// True while the Selected Apps popover is open; flips the pill chevron.
+    pub selected_popover_open: bool,
 }
 
 /// What the action bar asked the app to do this frame.
@@ -43,6 +48,9 @@ pub struct ToolbarOutput {
     pub rescan: bool,
     pub export: bool,
     pub toggle_sidebar: bool,
+    pub toggle_selected_popover: bool,
+    /// Rect of the Selected Apps pill when it was clicked this frame.
+    pub selected_popover_rect: Option<Rect>,
 }
 
 /// Sunken search field with a painted magnifier and the `Ctrl+F` keycap hint.
@@ -434,6 +442,79 @@ fn sidebar_toggle_button(ui: &mut Ui, collapsed: bool) -> Response {
 /// Search, visibility, quick filters, sources and legend live in the collapsible
 /// left sidebar. Hidden renders only the sidebar toggle so it never exposes a
 /// dead or uninstall-capable control.
+fn selected_apps_pill(
+    ui: &mut Ui,
+    selected: usize,
+    selected_bytes: u64,
+    compact: bool,
+    open: bool,
+) -> Response {
+    let tokens = *theme::tokens(ui);
+    let label = if compact {
+        format!("{selected} selected")
+    } else {
+        format!(
+            "{selected} selected · {}",
+            format_size(Some(selected_bytes))
+        )
+    };
+    let font = FontId::new(12.0, theme::semibold_family());
+    let galley = ui.painter().layout_no_wrap(label, font, tokens.accent_text);
+    let text_width = galley.size().x;
+    let width = (text_width + 30.0).ceil();
+    let (rect, response) = ui.allocate_exact_size(Vec2::new(width, 26.0), Sense::click());
+    let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
+    let radius = CornerRadius::same(13);
+    ui.painter().rect_filled(rect, radius, tokens.accent_soft);
+    if response.hovered() {
+        ui.painter().rect_filled(rect, radius, tokens.overlay_hover);
+    }
+    ui.painter().rect_stroke(
+        rect,
+        radius,
+        Stroke::new(1.0, tokens.accent_border),
+        StrokeKind::Inside,
+    );
+    let text_x = rect.left() + ((rect.width() - (text_width + 6.0 + 8.0)) / 2.0);
+    ui.painter().galley(
+        pos2(text_x, rect.center().y - galley.size().y / 2.0),
+        galley,
+        tokens.accent_text,
+    );
+    // Painter-drawn 8x4 chevron in the same 1.5px vector style as the
+    // Inspector split CTA and Tools trigger; it flips upward when open and
+    // never depends on a font glyph.
+    let center = pos2(text_x + text_width + 6.0 + 4.0, rect.center().y);
+    let stroke = Stroke::new(1.5, tokens.accent_text);
+    let dy = if open { 2.0 } else { -2.0 };
+    ui.painter().line_segment(
+        [
+            pos2(center.x - 4.0, center.y + dy),
+            pos2(center.x, center.y - dy),
+        ],
+        stroke,
+    );
+    ui.painter().line_segment(
+        [
+            pos2(center.x, center.y - dy),
+            pos2(center.x + 4.0, center.y + dy),
+        ],
+        stroke,
+    );
+    focus_ring(ui, &response, 13);
+    response.widget_info(|| {
+        WidgetInfo::labeled(
+            WidgetType::Button,
+            true,
+            format!(
+                "Selected apps ({selected}), {} reclaimable. Show selected apps.",
+                format_size(Some(selected_bytes))
+            ),
+        )
+    });
+    response.on_hover_text("View selected apps")
+}
+
 pub fn show(ui: &mut Ui, bar: CommandBar) -> ToolbarOutput {
     let mut output = ToolbarOutput::default();
     // Below this width (for example 1280px with both 240px sidebar and 340px
@@ -444,6 +525,19 @@ pub fn show(ui: &mut Ui, bar: CommandBar) -> ToolbarOutput {
         ui.spacing_mut().item_spacing.x = 6.0;
         if sidebar_toggle_button(ui, bar.sidebar_collapsed).clicked() {
             output.toggle_sidebar = true;
+        }
+        if bar.selected > 0 {
+            let pill = selected_apps_pill(
+                ui,
+                bar.selected,
+                bar.selected_size_bytes,
+                compact,
+                bar.selected_popover_open,
+            );
+            if pill.clicked() {
+                output.toggle_selected_popover = true;
+                output.selected_popover_rect = Some(pill.rect);
+            }
         }
         if !bar.actions {
             return;
@@ -605,6 +699,7 @@ mod tests {
         bar: CommandBar,
     ) -> (ToolbarOutput, Vec<egui::epaint::ClippedShape>) {
         let ctx = Context::default();
+        crate::theme::install_fonts(&ctx);
         let input = RawInput {
             screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(width, 600.0))),
             ..Default::default()
@@ -632,10 +727,12 @@ mod tests {
             CommandBar {
                 scanning: false,
                 selected: 0,
+                selected_size_bytes: 0,
                 actions: true,
                 sidebar_collapsed: false,
                 force_eligible: 0,
                 target_armed: false,
+                selected_popover_open: false,
             },
         );
         assert!(!output.uninstall);
@@ -658,10 +755,12 @@ mod tests {
             CommandBar {
                 scanning: false,
                 selected: 3,
+                selected_size_bytes: 0,
                 actions: false,
                 sidebar_collapsed: true,
                 force_eligible: 0,
                 target_armed: false,
+                selected_popover_open: false,
             },
         );
         let text: Vec<String> = shapes
@@ -690,6 +789,7 @@ mod tests {
 
     fn click_label(width: f32, bar: CommandBar, label: &str) -> ToolbarOutput {
         let ctx = Context::default();
+        crate::theme::install_fonts(&ctx);
         let rect = Rect::from_min_size(Pos2::ZERO, Vec2::new(width, 600.0));
         let mut output = ToolbarOutput::default();
         let full = ctx.run_ui(
@@ -743,10 +843,12 @@ mod tests {
         let bar = CommandBar {
             scanning: false,
             selected: 2,
+            selected_size_bytes: 4_096,
             actions: true,
             sidebar_collapsed: false,
             force_eligible: 1,
             target_armed: false,
+            selected_popover_open: false,
         };
         assert!(click_label(960.0, bar, "Uninstall (2)").uninstall);
         assert!(click_label(960.0, bar, "Force Uninstall").force_uninstall);
@@ -754,6 +856,9 @@ mod tests {
         assert!(click_label(960.0, bar, "Rescan").rescan);
         assert!(click_label(960.0, bar, "Target Window").target_window);
         assert!(click_label(960.0, bar, "Export (2)").export);
+        let pill = click_label(960.0, bar, "2 selected · 4.0 KB");
+        assert!(pill.toggle_selected_popover);
+        assert!(pill.selected_popover_rect.is_some());
     }
 
     #[test]
@@ -761,10 +866,12 @@ mod tests {
         let bar = CommandBar {
             scanning: false,
             selected: 2,
+            selected_size_bytes: 4_096,
             actions: true,
             sidebar_collapsed: false,
             force_eligible: 2,
             target_armed: false,
+            selected_popover_open: false,
         };
         let (_output, shapes) = run_action_bar(640.0, bar);
         let labels = painted_labels(&shapes);
@@ -805,10 +912,12 @@ mod tests {
         let bar = CommandBar {
             scanning: false,
             selected: 2,
+            selected_size_bytes: 4_096,
             actions: true,
             sidebar_collapsed: false,
             force_eligible: 1,
             target_armed: false,
+            selected_popover_open: false,
         };
         assert!(click_label(640.0, bar, "Uninstall (2)").uninstall);
         assert!(click_label(640.0, bar, "Force").force_uninstall);
@@ -847,10 +956,12 @@ mod tests {
                         CommandBar {
                             scanning: false,
                             selected: 2,
+                            selected_size_bytes: 4_096,
                             actions: true,
                             sidebar_collapsed: false,
                             force_eligible: 2,
                             target_armed: false,
+                            selected_popover_open: false,
                         },
                     );
                 });
@@ -889,6 +1000,196 @@ mod tests {
                     "dual-panel toolbar clipped {:?}: {rect:?} / {:?}",
                     text.galley.text(),
                     clipped.clip_rect
+                );
+            }
+        }
+    }
+
+    fn selected_bar(selected: usize) -> CommandBar {
+        CommandBar {
+            scanning: false,
+            selected,
+            selected_size_bytes: 4_096,
+            actions: true,
+            sidebar_collapsed: false,
+            force_eligible: selected,
+            target_armed: false,
+            selected_popover_open: false,
+        }
+    }
+
+    #[test]
+    fn selected_pill_fits_640_and_1280_dual_panel_in_both_themes() {
+        use crate::test_support::{paint, THEMES};
+
+        for theme in THEMES {
+            let shapes = paint(640.0, 600.0, theme, |ui| {
+                ui.set_max_width(640.0);
+                let _ = show(ui, selected_bar(2));
+            });
+            let labels = painted_labels(&shapes);
+            assert!(
+                labels.iter().any(|label| label == "2 selected"),
+                "{theme:?}: compact Selected Apps pill missing: {labels:?}"
+            );
+            for clipped in &shapes {
+                if let egui::epaint::Shape::Text(text) = &clipped.shape {
+                    let rect = painted_text_rect(text);
+                    assert!(
+                        rect.left() >= clipped.clip_rect.left() - 0.5
+                            && rect.right() <= clipped.clip_rect.right() + 0.5,
+                        "{theme:?}: 640px toolbar clipped {:?}: {rect:?} / {:?}",
+                        text.galley.text(),
+                        clipped.clip_rect
+                    );
+                }
+            }
+            assert!(
+                bounds_of(&shapes).right() <= 640.5,
+                "{theme:?}: selected pill overflowed 640px"
+            );
+
+            let mut central_rect = None;
+            let shapes = paint(1280.0, 720.0, theme, |ui| {
+                egui::Panel::left("test-sidebar")
+                    .resizable(false)
+                    .exact_size(240.0)
+                    .frame(egui::Frame::new())
+                    .show_separator_line(false)
+                    .show(ui, |_| {});
+                egui::Panel::right("test-inspector")
+                    .resizable(false)
+                    .exact_size(340.0)
+                    .frame(egui::Frame::new())
+                    .show_separator_line(false)
+                    .show(ui, |_| {});
+                egui::CentralPanel::default()
+                    .frame(egui::Frame::new().inner_margin(egui::Margin::symmetric(12, 10)))
+                    .show(ui, |ui| {
+                        central_rect = Some(ui.max_rect());
+                        let _ = show(ui, selected_bar(2));
+                    });
+            });
+            let central = central_rect.expect("central panel painted");
+            let labels = painted_labels(&shapes);
+            assert!(
+                labels.iter().any(|label| label == "2 selected"),
+                "{theme:?}: dual-panel compact pill missing: {labels:?}"
+            );
+            let bounds = bounds_of(&shapes);
+            assert!(
+                bounds.left() >= central.left() - 0.5 && bounds.right() <= central.right() + 0.5,
+                "{theme:?}: pill escaped the 676px central toolbar: {bounds:?} / {central:?}"
+            );
+            for clipped in &shapes {
+                if let egui::epaint::Shape::Text(text) = &clipped.shape {
+                    let rect = painted_text_rect(text);
+                    assert!(
+                        rect.left() >= clipped.clip_rect.left() - 0.5
+                            && rect.right() <= clipped.clip_rect.right() + 0.5,
+                        "{theme:?}: dual-panel toolbar clipped {:?}: {rect:?} / {:?}",
+                        text.galley.text(),
+                        clipped.clip_rect
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn selected_pill_uses_accent_tokens_and_click_toggles_popover() {
+        use crate::state::settings::ThemeSetting;
+        use crate::test_support::{paint, text_runs, THEMES};
+
+        for theme in THEMES {
+            let dark = theme == ThemeSetting::Dark;
+            let tokens = crate::theme::tokens_for(dark);
+            let shapes = paint(960.0, 600.0, theme, |ui| {
+                ui.set_max_width(960.0);
+                let _ = show(ui, selected_bar(2));
+            });
+            let label = "2 selected · 4.0 KB";
+            let runs = text_runs(&shapes, label);
+            assert!(
+                runs.iter().any(|run| run.is_exactly(tokens.accent_text)),
+                "{theme:?}: selected pill label {label:?} must use accent_text: {runs:?}"
+            );
+            let has_fill = shapes.iter().any(|clipped| {
+                matches!(&clipped.shape, egui::epaint::Shape::Rect(rect) if rect.fill == tokens.accent_soft)
+            });
+            let has_border = shapes.iter().any(|clipped| {
+                matches!(
+                    &clipped.shape,
+                    egui::epaint::Shape::Rect(rect)
+                        if rect.stroke.width == 1.0 && rect.stroke.color == tokens.accent_border
+                )
+            });
+            assert!(
+                has_fill,
+                "{theme:?}: selected pill must use accent_soft fill"
+            );
+            assert!(
+                has_border,
+                "{theme:?}: selected pill must use accent_border stroke"
+            );
+        }
+        let output = click_label(640.0, selected_bar(2), "2 selected");
+        assert!(output.toggle_selected_popover);
+        assert!(output.selected_popover_rect.is_some());
+    }
+
+    #[test]
+    fn selected_pill_paints_a_vector_chevron_and_no_unicode_glyph() {
+        use crate::state::settings::ThemeSetting;
+        use crate::test_support::{paint, THEMES};
+
+        for theme in THEMES {
+            let tokens = crate::theme::tokens_for(theme == ThemeSetting::Dark);
+            let chevron = |shapes: &[egui::epaint::ClippedShape]| {
+                shapes
+                    .iter()
+                    .filter_map(|clipped| match &clipped.shape {
+                        egui::epaint::Shape::LineSegment { points, stroke }
+                            if (stroke.width - 1.5).abs() < f32::EPSILON
+                                && stroke.color == tokens.accent_text =>
+                        {
+                            Some(*points)
+                        }
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>()
+            };
+            for width in [640.0_f32, 960.0] {
+                let shapes = paint(width, 600.0, theme, |ui| {
+                    ui.set_max_width(width);
+                    let _ = show(ui, selected_bar(2));
+                });
+                let labels = painted_labels(&shapes);
+                assert!(
+                    labels
+                        .iter()
+                        .all(|label| !label.contains('▾') && !label.contains('□')),
+                    "{theme:?} @ {width}: raw Unicode chevron/tofu in pill text: {labels:?}"
+                );
+                let closed = chevron(&shapes);
+                assert!(
+                    closed.len() >= 2,
+                    "{theme:?} @ {width}: painted chevron segments missing"
+                );
+                assert!(
+                    closed[0][1].y > closed[0][0].y,
+                    "{theme:?} @ {width}: closed chevron must point down: {closed:?}"
+                );
+                let mut open_bar = selected_bar(2);
+                open_bar.selected_popover_open = true;
+                let opened_shapes = paint(width, 600.0, theme, |ui| {
+                    ui.set_max_width(width);
+                    let _ = show(ui, open_bar);
+                });
+                let opened = chevron(&opened_shapes);
+                assert!(
+                    opened.len() >= 2 && opened[0][1].y < opened[0][0].y,
+                    "{theme:?} @ {width}: open chevron must flip up: {opened:?}"
                 );
             }
         }

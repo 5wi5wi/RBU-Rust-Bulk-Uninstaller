@@ -130,10 +130,12 @@ impl RbuApp {
                         ui::toolbar::CommandBar {
                             scanning: self.scanning,
                             selected,
+                            selected_size_bytes: self.model.selected_size_bytes(),
                             actions: self.tab == Tab::Applications,
                             sidebar_collapsed: self.sidebar_collapsed,
                             force_eligible,
                             target_armed: self.target_drag_active,
+                            selected_popover_open: self.selected_popover.is_open(),
                         },
                     )
                 })
@@ -141,6 +143,11 @@ impl RbuApp {
             if toolbar.toggle_sidebar {
                 self.sidebar_collapsed = !self.sidebar_collapsed;
                 self.settings_dirty = true;
+            }
+            if toolbar.toggle_selected_popover {
+                if let Some(anchor) = toolbar.selected_popover_rect {
+                    self.selected_popover.toggle(anchor);
+                }
             }
             if toolbar.rescan {
                 self.request_rescan();

@@ -126,6 +126,7 @@ impl Context {
             restore_points: self.restore_points.clone(),
             process_control: self.process_control.clone(),
             appx_remover: self.appx_remover.clone(),
+            registry: self.registry.clone(),
             fs: self.fs.clone(),
             sleeper: self.sleeper.clone(),
             elevated: Win32Elevation::new().is_elevated(),

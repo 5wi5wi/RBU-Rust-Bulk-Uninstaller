@@ -1,5 +1,8 @@
 //! Process launcher backed by a Windows Job Object.
 
+use std::collections::BTreeMap;
+use std::ffi::{c_void, OsString};
+use std::os::windows::ffi::OsStringExt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -7,6 +10,7 @@ use rbu_core::command::CommandSpec;
 use rbu_core::runner::{ProcessLauncher, ProcessOutcome, RunnerError, RunningProcess};
 use windows::core::{PCWSTR, PWSTR};
 use windows::Win32::Foundation::{CloseHandle, ERROR_ACCESS_DENIED, HANDLE, HWND, POINT};
+use windows::Win32::System::Environment::{FreeEnvironmentStringsW, GetEnvironmentStringsW};
 use windows::Win32::System::Threading::{
     CreateProcessW, GetCurrentProcessId, GetExitCodeProcess, OpenProcess,
     QueryFullProcessImageNameW, ResumeThread, TerminateProcess, CREATE_SUSPENDED,
@@ -42,6 +46,14 @@ fn launch(command: &CommandSpec) -> Result<Box<dyn RunningProcess>, Win32Error> 
     let current_directory_ptr = current_directory
         .as_ref()
         .map_or(PCWSTR::null(), |path| PCWSTR(path.as_ptr()));
+    // An explicit environment replaces the child's whole block, so merge the
+    // inherited variables with this command's overrides. Empty overrides keep
+    // the legacy behavior (NULL => child inherits our environment).
+    let environment_block = (!command.env.is_empty())
+        .then(|| build_environment_block(&command.env, inherited_environment()));
+    let environment_ptr = environment_block
+        .as_ref()
+        .map(|block| block.as_ptr().cast::<c_void>());
 
     // Create the job before spawning so a job failure cannot leak a child.
     let job = Win32Job::create()?;
@@ -54,7 +66,11 @@ fn launch(command: &CommandSpec) -> Result<Box<dyn RunningProcess>, Win32Error> 
 
     // SAFETY: both UTF-16 buffers are null-terminated and outlive the call. The
     // startup and process-information pointers are valid for the duration of
-    // the call and the returned handles are owned below.
+    // the call and the returned handles are owned below. When present,
+    // `environment_ptr` points into `environment_block`, which stays alive
+    // until this call returns; the block is a double-NUL-terminated UTF-16
+    // buffer built with CREATE_UNICODE_ENVIRONMENT set. The parent environment
+    // is only read, never modified.
     unsafe {
         CreateProcessW(
             PCWSTR(program_wide.as_ptr()),
@@ -63,7 +79,7 @@ fn launch(command: &CommandSpec) -> Result<Box<dyn RunningProcess>, Win32Error> 
             None,
             false,
             CREATE_SUSPENDED | CREATE_UNICODE_ENVIRONMENT,
-            None,
+            environment_ptr,
             current_directory_ptr,
             &startup,
             &mut process_info,
@@ -270,6 +286,139 @@ fn pathext_extensions_from(raw: Option<&str>) -> Vec<String> {
 
 fn wide(value: &str) -> Vec<u16> {
     value.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+/// Build a `CreateProcessW` environment block from inherited variables plus
+/// per-command overrides (case-insensitive on Windows) as UTF-16 `KEY=VALUE`
+/// entries, sorted by key and terminated by a double NUL.
+///
+/// Hidden per-drive entries (`=C:=C:\...`) supplied by
+/// [`inherited_environment`] are preserved. Non-Unicode values, malformed keys
+/// and any key/value containing NUL are skipped so the block stays well-formed.
+/// The parent environment is never modified.
+fn build_environment_block(
+    overrides: &BTreeMap<String, String>,
+    inherited: impl IntoIterator<Item = (OsString, OsString)>,
+) -> Vec<u16> {
+    // Windows compares variable names case-insensitively. Folding to uppercase
+    // also gives the Unicode-order sort key required by CreateProcessW; the
+    // value keeps the original key spelling so the child sees familiar names.
+    let mut merged: BTreeMap<Vec<u16>, (String, String)> = BTreeMap::new();
+    for (key, value) in inherited {
+        let (Some(key), Some(value)) = (key.to_str(), value.to_str()) else {
+            continue;
+        };
+        if !valid_inherited_key(key) || value.contains('\0') {
+            continue;
+        }
+        merged.insert(env_key_fold(key), (key.to_owned(), value.to_owned()));
+    }
+    for (key, value) in overrides {
+        if key.is_empty() || key.contains(['=', '\0']) || value.contains('\0') {
+            continue;
+        }
+        merged.insert(env_key_fold(key), (key.clone(), value.clone()));
+    }
+
+    let mut block = Vec::new();
+    for (original_key, value) in merged.into_values() {
+        block.extend(original_key.encode_utf16());
+        block.push(b'=' as u16);
+        block.extend(value.encode_utf16());
+        block.push(0);
+    }
+    if block.is_empty() {
+        block.push(0);
+    }
+    block.push(0);
+    block
+}
+
+fn env_key_fold(key: &str) -> Vec<u16> {
+    key.to_uppercase().encode_utf16().collect()
+}
+
+fn valid_inherited_key(key: &str) -> bool {
+    if key.is_empty() || key.contains('\0') {
+        return false;
+    }
+    match key.strip_prefix('=') {
+        // Windows' hidden per-drive variables look like `=C:`.
+        Some(rest) => !rest.is_empty() && !rest.contains('='),
+        None => !key.contains('='),
+    }
+}
+
+/// Raw process environment straight from Win32 so hidden `=C:=...` entries are
+/// not lost by `std::env::vars_os` (which skips names beginning with `=`).
+fn inherited_environment() -> Vec<(OsString, OsString)> {
+    // SAFETY: GetEnvironmentStringsW takes no arguments and returns either a
+    // null pointer or a process-owned, double-NUL-terminated UTF-16 block.
+    let block = unsafe { GetEnvironmentStringsW() };
+    if block.0.is_null() {
+        return Vec::new();
+    }
+    let block = EnvironmentBlock(block.0);
+    let mut length = 0usize;
+    loop {
+        // SAFETY: Windows guarantees the block ends in two NUL units; scanning
+        // stops at that pair and never steps beyond it.
+        let unit = unsafe { *block.0.add(length) };
+        if unit == 0 {
+            // SAFETY: the first NUL of the terminating pair is at `length`,
+            // so the second is the next allocated unit in the same block.
+            if unsafe { *block.0.add(length + 1) } == 0 {
+                break;
+            }
+        }
+        length += 1;
+    }
+    // SAFETY: `length` counts initialized UTF-16 units before the double NUL
+    // in the live environment block owned by `block`.
+    let units = unsafe { std::slice::from_raw_parts(block.0, length) };
+    parse_environment_units(units)
+}
+
+struct EnvironmentBlock(*mut u16);
+
+impl Drop for EnvironmentBlock {
+    fn drop(&mut self) {
+        // SAFETY: `self.0` is the non-null original pointer returned by
+        // GetEnvironmentStringsW and is freed exactly once here.
+        let _ = unsafe { FreeEnvironmentStringsW(PCWSTR(self.0)) };
+    }
+}
+
+fn parse_environment_units(units: &[u16]) -> Vec<(OsString, OsString)> {
+    let mut entries = Vec::new();
+    let mut start = 0usize;
+    while start < units.len() {
+        let end = units[start..]
+            .iter()
+            .position(|&unit| unit == 0)
+            .map_or(units.len(), |offset| start + offset);
+        if end == start {
+            break;
+        }
+        let entry = &units[start..end];
+        let separator = if entry[0] == b'=' as u16 {
+            // Hidden per-drive entry: `=C:=C:\Windows`.
+            entry[1..]
+                .iter()
+                .position(|&unit| unit == b'=' as u16)
+                .map(|offset| offset + 1)
+        } else {
+            entry.iter().position(|&unit| unit == b'=' as u16)
+        };
+        if let Some(separator) = separator {
+            entries.push((
+                OsString::from_wide(&entry[..separator]),
+                OsString::from_wide(&entry[separator + 1..]),
+            ));
+        }
+        start = end + 1;
+    }
+    entries
 }
 
 /// Resolve a bare executable name under `%SystemRoot%\System32`.
@@ -500,6 +649,104 @@ mod tests {
                 CommandArgument::Quoted("exit 7".to_string()),
             ],
             working_directory: None,
+            env: Default::default(),
+        };
+
+        let mut process = launcher.launch(&command).expect("process should launch");
+        let outcome = process
+            .wait(Duration::from_secs(10))
+            .expect("process should be waitable");
+        assert_eq!(outcome, ProcessOutcome::Exited(7));
+    }
+
+    #[test]
+    fn environment_block_merges_and_overrides_case_insensitively() {
+        let inherited = [
+            (OsString::from("PATH"), OsString::from(r"C:\base")),
+            (OsString::from("RBU_X"), OsString::from("old")),
+        ];
+        let overrides = BTreeMap::from([
+            ("rbu_x".to_string(), "new".to_string()),
+            ("RBU_NEW".to_string(), "7".to_string()),
+        ]);
+        let block = build_environment_block(&overrides, inherited);
+        let text = String::from_utf16(&block).expect("valid UTF-16");
+        assert!(text.contains("PATH=C:\\base\0"));
+        assert!(
+            text.contains("rbu_x=new\0"),
+            "override should replace inherited"
+        );
+        assert!(!text.contains("RBU_X=old"));
+        assert!(text.contains("RBU_NEW=7\0"));
+        assert!(text.ends_with("\0\0"), "double-NUL terminated");
+    }
+
+    #[test]
+    fn environment_block_skips_malformed_entries() {
+        let inherited = [
+            (OsString::from("BAD=KEY"), OsString::from("x")),
+            (OsString::from("HAS\0NUL"), OsString::from("x")),
+            (OsString::from("VAL"), OsString::from("a\0b")),
+            (OsString::from(""), OsString::from("x")),
+        ];
+        let overrides = BTreeMap::from([("GOOD".to_string(), "yes".to_string())]);
+        let block = build_environment_block(&overrides, inherited);
+        let mut expected = wide("GOOD=yes");
+        expected.push(0);
+        assert_eq!(block, expected);
+    }
+
+    #[test]
+    fn environment_block_preserves_hidden_drive_entries_and_sorts_case_insensitively() {
+        let raw: Vec<u16> = "B=2\0=C:=C:\\Users\\alpha\0A=1\0".encode_utf16().collect();
+        let inherited = parse_environment_units(&raw);
+        assert_eq!(inherited[1].0, OsString::from("=C:"));
+        assert_eq!(inherited[1].1, OsString::from(r"C:\Users\alpha"));
+
+        let overrides = BTreeMap::from([("a".to_string(), "override".to_string())]);
+        let block = build_environment_block(&overrides, inherited);
+        let text = String::from_utf16(&block).expect("valid UTF-16");
+        assert!(
+            text.contains("=C:=C:\\Users\\alpha\0"),
+            "hidden per-drive entry was lost: {text:?}"
+        );
+        assert!(
+            text.starts_with("=C:=C:\\Users\\alpha\0a=override\0B=2\0"),
+            "keys are not in Windows case-insensitive order: {text:?}"
+        );
+        assert!(text.ends_with("\0\0"), "double-NUL terminated");
+    }
+
+    #[test]
+    fn environment_block_with_no_valid_entries_is_still_double_nul_terminated() {
+        let overrides = BTreeMap::from([("BAD=KEY".to_string(), "x".to_string())]);
+        let block = build_environment_block(&overrides, std::iter::empty());
+        assert_eq!(block, vec![0, 0]);
+    }
+
+    #[test]
+    fn invalid_override_does_not_remove_a_valid_inherited_value() {
+        let inherited = [(
+            OsString::from("PATH"),
+            OsString::from(r"C:\Windows\System32"),
+        )];
+        let overrides = BTreeMap::from([("path".to_string(), "bad\0value".to_string())]);
+        let block = build_environment_block(&overrides, inherited);
+        let text = String::from_utf16(&block).expect("valid UTF-16");
+        assert_eq!(text, "PATH=C:\\Windows\\System32\0\0");
+    }
+
+    #[test]
+    fn runs_process_with_overridden_environment() {
+        let launcher = Win32ProcessLauncher;
+        let command = CommandSpec {
+            program: PathBuf::from("cmd.exe"),
+            arguments: vec![
+                CommandArgument::Quoted("/C".to_string()),
+                CommandArgument::Quoted("exit %RBU_ENV_TEST%".to_string()),
+            ],
+            working_directory: None,
+            env: BTreeMap::from([("RBU_ENV_TEST".to_string(), "7".to_string())]),
         };
 
         let mut process = launcher.launch(&command).expect("process should launch");

@@ -132,6 +132,12 @@ impl RbuApp {
                         if menu.export {
                             self.open_export();
                         }
+                        if menu.save_preset {
+                            self.open_save_preset();
+                        }
+                        if menu.load_preset {
+                            self.open_load_preset();
+                        }
 
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             if let Some(action) = ui::chrome::window_controls(ui, maximized) {

@@ -32,7 +32,7 @@ pub(super) fn header(
         );
         if response.clicked() {
             actions.push(if all_selected {
-                RowAction::ClearSelection
+                RowAction::DeselectVisible
             } else {
                 RowAction::SelectAllFiltered
             });

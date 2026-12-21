@@ -1,8 +1,39 @@
 //! Worker messages: draining `GuiEvent`s and icon results into app state.
 
 use super::*;
+use rbu_core::QueueEvent;
 
 impl RbuApp {
+    /// Returns the completion cue once for a non-dry-run finished queue.
+    fn completion_decision(&mut self, event: &QueueEvent) -> Option<rbu_win32::NotifyDecision> {
+        match event {
+            QueueEvent::Started { dry_run, .. } => {
+                self.queue_dry_run = *dry_run;
+                self.completion_notified = false;
+                let hwnd = rbu_win32::current_process_window_handle();
+                if hwnd != 0 {
+                    self.window_handle = hwnd;
+                }
+                None
+            }
+            QueueEvent::Finished { summary } => {
+                if self.completion_notified {
+                    return None;
+                }
+                self.completion_notified = true;
+                let decision = rbu_win32::should_notify(
+                    self.queue_dry_run,
+                    summary.results.len(),
+                    summary.failed(),
+                    self.flash_taskbar,
+                    self.completion_chime,
+                );
+                (decision.flash || decision.chime).then_some(decision)
+            }
+            _ => None,
+        }
+    }
+
     /// Rebuild the Boot-column presence map from the current Startup entries
     /// and the model's latest install-owner index.
     pub(super) fn refresh_startup_presence(&mut self) {
@@ -246,12 +277,39 @@ impl RbuApp {
                     }
                 }
                 GuiEvent::Queue(event) => {
+                    let notify = self.completion_decision(&event);
                     if self.wizard.open {
                         self.wizard.apply_event(event);
+                    }
+                    if let Some(decision) = notify {
+                        rbu_win32::notify_uninstall_complete(
+                            self.window_handle,
+                            decision.flash,
+                            decision.chime,
+                        );
                     }
                 }
                 GuiEvent::UninstallFailed(message) => {
                     self.wizard.on_leftover_failure(message);
+                }
+                GuiEvent::HookAppFailed {
+                    app_id,
+                    display_name,
+                    message,
+                } => {
+                    if self.wizard.open {
+                        self.wizard
+                            .on_pre_hook_failed(app_id, display_name, message);
+                    } else {
+                        tracing::warn!(app_id, message, "pre-uninstall hook failed");
+                    }
+                }
+                GuiEvent::HookMessage { message } => {
+                    if self.wizard.open {
+                        self.wizard.push_hook_message(message);
+                    } else {
+                        tracing::info!(message, "uninstall hook message");
+                    }
                 }
                 GuiEvent::LeftoverScanning => {
                     self.wizard.on_leftover_scanning();
@@ -265,7 +323,7 @@ impl RbuApp {
                     self.wizard.set_task_scopes(task_scopes);
                 }
                 GuiEvent::CleanupStarted => {
-                    self.wizard.cleanup_pending = true;
+                    let _ = self.wizard.begin_cleanup();
                 }
                 GuiEvent::CleanupFinished(report) => {
                     self.wizard.on_cleanup(report);
@@ -295,6 +353,24 @@ impl RbuApp {
                     self.export.on_finished(result.clone());
                     match result {
                         Ok(message) => self.set_status(message),
+                        Err(message) => self.set_error(message),
+                    }
+                }
+                GuiEvent::PresetSaveFinished(result) => {
+                    self.preset_dialog_open = false;
+                    match result {
+                        Ok(Some(path)) => self.set_status(format!("Preset saved: {path}")),
+                        Ok(None) => self.set_status("Preset save cancelled"),
+                        Err(message) => self.set_error(message),
+                    }
+                }
+                GuiEvent::PresetLoadFinished(result) => {
+                    self.preset_dialog_open = false;
+                    match result {
+                        Ok(Some((preset, resolution))) => {
+                            self.preset_modal.open_loaded(preset, resolution);
+                        }
+                        Ok(None) => self.set_status("Preset load cancelled"),
                         Err(message) => self.set_error(message),
                     }
                 }
@@ -498,6 +574,7 @@ mod tests {
         let app = RbuApp {
             model: Default::default(),
             theme: ThemeSetting::System,
+            search_engine: Default::default(),
             tab: Tab::Applications,
             pending_restore: None,
             command_tx,
@@ -527,6 +604,7 @@ mod tests {
             startup: Default::default(),
             wizard: Default::default(),
             tools: Default::default(),
+            selected_popover: Default::default(),
             export: Default::default(),
             dead_registry: Default::default(),
             apps_loaded: false,
@@ -560,6 +638,18 @@ mod tests {
             window_dirty_at: None,
             target_drag_active: false,
             portable_folder_dialog_open: false,
+            parallel_non_msi: 1,
+            pre_uninstall_command: String::new(),
+            post_uninstall_command: String::new(),
+            flash_taskbar: true,
+            completion_chime: false,
+            onboarding_completed: true,
+            onboarding: Default::default(),
+            preset_modal: Default::default(),
+            preset_dialog_open: false,
+            window_handle: 0,
+            queue_dry_run: false,
+            completion_notified: false,
         };
         (app, event_tx, command_rx)
     }
@@ -1152,5 +1242,128 @@ mod tests {
         app.drain_events(&ctx);
         assert!(!app.portable_folder_dialog_open);
         assert!(!app.target_drag_active);
+    }
+
+    #[test]
+    fn completion_decision_fires_once_for_non_dry_run_and_never_for_dry_run() {
+        let ctx = egui::Context::default();
+        let (mut app, event_tx, _command_rx) = test_app_with_commands(&ctx);
+        app.flash_taskbar = true;
+        app.completion_chime = false;
+
+        let started = QueueEvent::Started {
+            total: 1,
+            dry_run: false,
+        };
+        assert!(app.completion_decision(&started).is_none());
+        let failed_summary = rbu_core::QueueSummary {
+            results: vec![rbu_core::QueueResult::new(
+                "app",
+                "App",
+                rbu_core::InstallerType::Unknown,
+                rbu_core::QueueItemStatus::Failed,
+            )],
+            aborted: false,
+        };
+        let finished = QueueEvent::Finished {
+            summary: failed_summary,
+        };
+        let decision = app
+            .completion_decision(&finished)
+            .expect("a finished non-dry-run queue should notify");
+        assert!(decision.flash);
+        assert!(!decision.chime);
+        assert!(
+            app.completion_decision(&finished).is_none(),
+            "the same Finished event must not alert twice"
+        );
+
+        let dry_started = QueueEvent::Started {
+            total: 1,
+            dry_run: true,
+        };
+        assert!(app.completion_decision(&dry_started).is_none());
+        assert!(app.completion_decision(&finished).is_none());
+        app.completion_decision(&started);
+        assert!(app.completion_decision(&finished).is_some());
+        drop(event_tx);
+    }
+
+    #[test]
+    fn loaded_preset_opens_review_modal_and_never_auto_starts_uninstall() {
+        let ctx = egui::Context::default();
+        let (mut app, event_tx, command_rx) = test_app_with_commands(&ctx);
+        app.preset_dialog_open = true;
+        event_tx
+            .send(GuiEvent::PresetLoadFinished(Ok(Some((
+                rbu_core::RbulPreset {
+                    version: 1,
+                    name: Some("Demo".into()),
+                    filters: rbu_core::PresetFilters::default(),
+                    apps: vec![rbu_core::PresetApp {
+                        id: "app".into(),
+                        name: "App".into(),
+                        publisher: None,
+                        source: None,
+                    }],
+                },
+                rbu_core::PresetResolution {
+                    explicit: vec![0],
+                    matched: Vec::new(),
+                    missing: Vec::new(),
+                    selected: vec![0],
+                },
+            )))))
+            .unwrap();
+        app.drain_events(&ctx);
+        assert!(!app.preset_dialog_open);
+        assert!(app.preset_modal.open);
+        assert!(
+            !app.wizard.open,
+            "loading a preset must never start uninstalling"
+        );
+        assert!(command_rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn first_run_onboarding_escape_marks_completed_and_dirty() {
+        let ctx = egui::Context::default();
+        let mut applied_theme = None;
+        let mut applied_dark = None;
+        crate::theme::install_fonts(&ctx);
+        crate::theme::apply(
+            &ctx,
+            crate::state::settings::ThemeSetting::Light,
+            &mut applied_theme,
+            &mut applied_dark,
+        );
+        ctx.all_styles_mut(|style| style.animation_time = 0.0);
+        let (mut app, _event_tx, _command_rx) = test_app_with_commands(&ctx);
+        app.onboarding_completed = false;
+        app.settings_dirty = false;
+        for events in [
+            Vec::new(),
+            vec![egui::Event::Key {
+                key: egui::Key::Escape,
+                physical_key: Some(egui::Key::Escape),
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        ] {
+            let _ = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(960.0, 720.0),
+                    )),
+                    events,
+                    ..Default::default()
+                },
+                |ui| app.show_overlays(ui.ctx()),
+            );
+        }
+        assert!(app.onboarding_completed);
+        assert!(app.settings_dirty);
     }
 }

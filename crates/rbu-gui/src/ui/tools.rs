@@ -39,6 +39,10 @@ pub struct MenuContext<'a> {
 pub struct MenuOutput {
     /// The user picked "Export selected…"; the app opens the export dialog.
     pub export: bool,
+    /// The user picked "Save preset…".
+    pub save_preset: bool,
+    /// The user picked "Load preset…".
+    pub load_preset: bool,
 }
 
 /// Top-bar Tools dropdown.
@@ -129,6 +133,8 @@ pub fn menu(
 
     let mut action = None;
     let mut export = false;
+    let mut save_preset = false;
+    let mut load_preset = false;
     egui::Popup::menu(&response)
         // Action rows close the menu explicitly.
         .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
@@ -206,6 +212,33 @@ pub fn menu(
                 export = true;
                 ui.close();
             }
+            ui.add_space(3.0);
+            ui.separator();
+            ui.add_space(3.0);
+            let preset_enabled = can_scan && !wizard_open;
+            let preset_disabled_hover = if wizard_open {
+                "Close the uninstall wizard first"
+            } else {
+                "Wait for the app scan to finish"
+            };
+            if ui
+                .add_enabled(preset_enabled, menu_item("Save preset…"))
+                .on_hover_text("Save the current selection/filtered apps as a .rbul JSON preset")
+                .on_disabled_hover_text(preset_disabled_hover)
+                .clicked()
+            {
+                save_preset = true;
+                ui.close();
+            }
+            if ui
+                .add_enabled(preset_enabled, menu_item("Load preset…"))
+                .on_hover_text("Review matched and missing apps before applying a .rbul preset")
+                .on_disabled_hover_text(preset_disabled_hover)
+                .clicked()
+            {
+                load_preset = true;
+                ui.close();
+            }
         });
 
     match action {
@@ -230,7 +263,11 @@ pub fn menu(
         Some(MenuAction::RestorePoint) => tools.restore.begin(),
         None => {}
     }
-    MenuOutput { export }
+    MenuOutput {
+        export,
+        save_preset,
+        load_preset,
+    }
 }
 
 fn menu_item(text: &str) -> Button<'_> {

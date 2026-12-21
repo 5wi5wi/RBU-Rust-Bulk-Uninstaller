@@ -8,8 +8,9 @@ use rbu_core::{
 };
 use time::Date;
 
-use crate::state::filters::{Filters, SOURCE_FILTERS};
+use crate::state::filters::{AppTag, Filters, SOURCE_FILTERS};
 use crate::state::search_query::{SearchOptions, SearchQuery};
+use crate::state::settings::SearchEngine;
 use crate::state::sort::{sort_indices, source_label, SortKey, SortSpec};
 use crate::state::startup::StartupPresenceIndex;
 use crate::state::table_nav::{range_bounds, step_row};
@@ -34,11 +35,15 @@ pub struct AppListModel {
     pub sort: SortSpec,
     pub filtered_indices: Vec<usize>,
     pub selected: BTreeSet<String>,
+    /// Session-only view filter: show just the selected apps. Never persisted.
+    pub selected_only: bool,
     /// Row shown in the inspector. Distinct from the uninstall selection.
     pub focused: Option<String>,
     /// Last clicked or toggled app id: the fixed end of a `Shift+Click` range.
     pub anchor: Option<String>,
     pub notes: BTreeMap<String, String>,
+    /// Local-only per-app safety/bloatware tags, mirrored from persisted state.
+    pub app_tags: BTreeMap<String, BTreeSet<AppTag>>,
     /// Registry-sourced apps whose uninstaller is missing; drives the removal action.
     pub dead_registry: BTreeSet<String>,
     /// Worker-computed install-folder presence per dead-registry app id, so the
@@ -65,6 +70,8 @@ pub struct AppListModel {
     sized_visible: usize,
     /// Sum of known estimated sizes across the current visible rows.
     visible_total_bytes: u64,
+    /// App ids in the current visible rows, for O(1) visibility checks.
+    visible_ids: HashSet<String>,
     /// Live per-source counts under the current search/visibility filters,
     /// ignoring the source whitelist itself so the sidebar can offer every
     /// source with a meaningful count.
@@ -206,12 +213,16 @@ impl AppListModel {
     }
 
     /// Selected apps that are currently visible.
-    ///
-    /// [`Self::recompute`] prunes `selected` to the visible set, so the answer is
-    /// a length. The table header used to derive it by scanning every filtered
-    /// index in the paint path.
     pub fn selected_visible(&self) -> usize {
-        self.selected.len()
+        self.selected
+            .iter()
+            .filter(|id| self.visible_ids.contains(id.as_str()))
+            .count()
+    }
+
+    /// Whether the current search/filter/selected-only view hides `id`.
+    pub fn is_filtered_out(&self, id: &str) -> bool {
+        !self.visible_ids.contains(id)
     }
 
     /// Pre-formatted size for `apps[index]`, or an em dash when unmeasured.
@@ -301,6 +312,13 @@ impl AppListModel {
 
     pub fn recompute(&mut self) {
         self.recompile_search();
+        if !self.show_hidden {
+            let hidden = &self.hidden;
+            self.selected.retain(|id| !hidden.contains(id));
+        }
+        if self.selected.is_empty() {
+            self.selected_only = false;
+        }
         self.hidden_installed = if self.hidden.is_empty() {
             0
         } else {
@@ -317,6 +335,12 @@ impl AppListModel {
                     && self
                         .filters
                         .matches_with_dead(app, self.dead_registry.contains(&app.id))
+                    && self.filters.tag_filter.is_none_or(|tag| {
+                        self.app_tags
+                            .get(&app.id)
+                            .is_some_and(|tags| tags.contains(&tag))
+                    })
+                    && (!self.selected_only || self.selected.contains(&app.id))
                     && self.search_matches(app)
             })
             .collect();
@@ -339,6 +363,13 @@ impl AppListModel {
             if self.hidden.contains(&app.id) != self.show_hidden
                 || (self.filters.protected_only && !self.protected.contains(&app.id))
                 || !base_filters.matches_with_dead(app, self.dead_registry.contains(&app.id))
+                || self.filters.tag_filter.is_some_and(|tag| {
+                    !self
+                        .app_tags
+                        .get(&app.id)
+                        .is_some_and(|tags| tags.contains(&tag))
+                })
+                || (self.selected_only && !self.selected.contains(&app.id))
             {
                 continue;
             }
@@ -358,23 +389,23 @@ impl AppListModel {
             &self.sort,
             &self.notes,
         );
-        if !self.selected.is_empty() || self.focused.is_some() || self.anchor.is_some() {
-            let visible: HashSet<&str> = self
-                .filtered_indices
-                .iter()
-                .map(|index| self.apps[*index].id.as_str())
-                .collect();
-            self.selected.retain(|id| visible.contains(id.as_str()));
+        self.visible_ids.clear();
+        for index in &self.filtered_indices {
+            if let Some(app) = self.apps.get(*index) {
+                self.visible_ids.insert(app.id.clone());
+            }
+        }
+        if self.focused.is_some() || self.anchor.is_some() {
             self.focused = self
                 .focused
                 .take()
-                .filter(|id| visible.contains(id.as_str()));
+                .filter(|id| self.visible_ids.contains(id.as_str()));
             // A filtered-out anchor can no longer extend a range: Shift+Click then
             // falls back to a plain toggle.
             self.anchor = self
                 .anchor
                 .take()
-                .filter(|id| visible.contains(id.as_str()));
+                .filter(|id| self.visible_ids.contains(id.as_str()));
         }
         self.revision = self.revision.wrapping_add(1);
     }
@@ -472,6 +503,7 @@ impl AppListModel {
         self.filters = Filters::default();
         self.search.clear();
         self.show_hidden = false;
+        self.selected_only = false;
         self.hidden.remove(id);
         self.recompute();
         self.focused = Some(id.to_owned());
@@ -536,6 +568,7 @@ impl AppListModel {
         } else {
             self.selected.insert(id.to_owned());
         }
+        self.selection_changed();
     }
 
     /// `Shift+Click` selection over the visible slice between the anchor and `id`.
@@ -576,27 +609,87 @@ impl AppListModel {
         }
         self.focused = Some(id.to_owned());
         // A range keeps the original anchor so repeated Shift+Clicks pivot on it.
+        self.selection_changed();
         RangeSelection::Range
     }
 
     pub fn select_only(&mut self, id: &str) {
         self.selected.clear();
         self.selected.insert(id.to_owned());
+        self.selection_changed();
     }
 
     /// Selects every visible app except protected ones: protection exists to
     /// keep a bulk selection from reaching them.
     pub fn select_all_filtered(&mut self) {
+        let mut changed = false;
         for index in &self.filtered_indices {
             let app = &self.apps[*index];
             if !self.protected.contains(&app.id) {
-                self.selected.insert(app.id.clone());
+                changed |= self.selected.insert(app.id.clone());
             }
+        }
+        if changed {
+            self.selection_changed();
+        }
+    }
+
+    /// Header checkbox / Ctrl+A: add every visible selectable row unless all of
+    /// them are already selected, in which case remove only the visible rows.
+    pub fn toggle_select_all_filtered(&mut self) {
+        let selectable_visible = self
+            .filtered_indices
+            .iter()
+            .filter(|index| !self.protected.contains(&self.apps[**index].id))
+            .count();
+        if selectable_visible > 0 && self.selected_visible() >= selectable_visible {
+            self.deselect_visible();
+        } else {
+            self.select_all_filtered();
+        }
+    }
+
+    /// Removes only the visible rows from the selection; off-filter selections stay.
+    pub fn deselect_visible(&mut self) {
+        let visible: Vec<String> = self
+            .filtered_indices
+            .iter()
+            .filter_map(|index| self.apps.get(*index))
+            .filter(|app| self.selected.contains(&app.id))
+            .map(|app| app.id.clone())
+            .collect();
+        if visible.is_empty() {
+            return;
+        }
+        for id in visible {
+            self.selected.remove(&id);
+        }
+        self.selection_changed();
+    }
+
+    pub fn deselect(&mut self, id: &str) {
+        if self.selected.remove(id) {
+            self.selection_changed();
         }
     }
 
     pub fn clear_selection(&mut self) {
         self.selected.clear();
+        self.selection_changed();
+    }
+
+    pub fn set_selected_only(&mut self, enabled: bool) {
+        let next = enabled && !self.selected.is_empty();
+        if self.selected_only != next {
+            self.selected_only = next;
+            self.recompute();
+        }
+    }
+
+    fn selection_changed(&mut self) {
+        if self.selected_only {
+            self.recompute();
+        }
     }
 
     /// Record the uninstaller executables resolved by the last scan.
@@ -672,6 +765,12 @@ impl AppListModel {
             .collect()
     }
 
+    pub fn selected_entries(&self) -> impl Iterator<Item = &AppEntry> {
+        self.apps
+            .iter()
+            .filter(|app| self.selected.contains(&app.id))
+    }
+
     /// Selected apps an uninstall queue may run, plus the display names of the
     /// protected apps that were skipped.
     ///
@@ -709,6 +808,24 @@ impl AppListModel {
         self.notes = notes;
         self.apply_persisted_notes();
         self.rebuild_haystacks();
+        self.recompute();
+    }
+
+    pub fn load_tags(&mut self, tags: BTreeMap<String, BTreeSet<AppTag>>) {
+        self.app_tags = tags;
+        self.recompute();
+    }
+
+    pub fn tags_for(&self, app_id: &str) -> BTreeSet<AppTag> {
+        self.app_tags.get(app_id).cloned().unwrap_or_default()
+    }
+
+    pub fn set_tags(&mut self, app_id: &str, tags: BTreeSet<AppTag>) {
+        if tags.is_empty() {
+            self.app_tags.remove(app_id);
+        } else {
+            self.app_tags.insert(app_id.to_owned(), tags);
+        }
         self.recompute();
     }
 
@@ -825,12 +942,6 @@ pub fn source_name(source: AppSource) -> &'static str {
     source_label(source)
 }
 
-/// Search engine used by the row and inspector `Search web` actions.
-///
-/// `https` only, and the query is percent-encoded below, so a display name can
-/// never smuggle a second parameter or a different host into the URL.
-pub const WEB_SEARCH_BASE: &str = "https://www.bing.com/search?q=";
-
 /// Terms sent to the browser: name, publisher when known, then the platform.
 pub fn web_search_query(app: &AppEntry) -> String {
     let mut query = app.display_name.trim().to_owned();
@@ -856,26 +967,32 @@ pub fn web_search_query(app: &AppEntry) -> String {
 /// UTF-8 names (`Café`, `日本語`) round-trip. Space becomes `%20`, which every
 /// search endpoint accepts unambiguously.
 pub fn percent_encode(input: &str) -> String {
-    const HEX: &[u8; 16] = b"0123456789ABCDEF";
-    let mut encoded = String::with_capacity(input.len());
-    for byte in input.bytes() {
-        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~') {
-            encoded.push(byte as char);
-        } else {
-            encoded.push('%');
-            encoded.push(HEX[(byte >> 4) as usize] as char);
-            encoded.push(HEX[(byte & 0x0F) as usize] as char);
-        }
-    }
-    encoded
+    rbu_win32::browser::percent_encode_query(input)
 }
 
-/// A fully encoded, `https`-only search URL for one app.
-pub fn web_search_url(app: &AppEntry) -> String {
-    format!(
-        "{WEB_SEARCH_BASE}{}",
-        percent_encode(&web_search_query(app))
-    )
+/// Base URL for an explicit engine. `BrowserDefault` has none: the worker
+/// resolves the default browser and uses its native search entry.
+pub fn search_engine_base(engine: SearchEngine) -> Option<&'static str> {
+    match engine {
+        SearchEngine::BrowserDefault => None,
+        SearchEngine::Google => Some("https://www.google.com/search?q="),
+        SearchEngine::DuckDuckGo => Some("https://duckduckgo.com/?q="),
+        SearchEngine::Brave => Some("https://search.brave.com/search?q="),
+        SearchEngine::Bing => Some("https://www.bing.com/search?q="),
+    }
+}
+
+/// A fully encoded, `https`-only search URL for an explicit engine.
+///
+/// `https` only and RFC 3986 percent-encoding means a display name can never
+/// smuggle a second parameter or a different host into the URL.
+pub fn web_search_url(engine: SearchEngine, query: &str) -> Option<String> {
+    search_engine_base(engine).map(|base| {
+        format!(
+            "{base}{}",
+            percent_encode(&rbu_win32::browser::sanitize_search_query(query))
+        )
+    })
 }
 
 /// Registry location behind a registry-sourced app, formatted for copy and display.
@@ -1052,7 +1169,7 @@ mod tests {
     }
 
     #[test]
-    fn source_filter_narrows_and_prunes_selection_and_focus() {
+    fn source_filter_narrows_the_view_without_pruning_selection() {
         let mut model = AppListModel::default();
         model.set_apps(vec![
             AppEntry::new("reg", "Registry app", AppSource::Registry),
@@ -1068,13 +1185,16 @@ mod tests {
         assert_eq!(model.visible_count(), 1);
         assert_eq!(model.row_app(0).unwrap().id, "msi");
         assert!(model.selected.contains("msi"));
-        assert!(!model.selected.contains("reg"));
+        assert!(model.selected.contains("reg"));
+        assert_eq!(model.selected_visible(), 1);
         assert_eq!(model.focused, None);
 
         model.filters.clear_sources();
         model.recompute();
         assert_eq!(model.visible_count(), 2);
         assert!(model.selected.contains("msi"));
+        assert!(model.selected.contains("reg"));
+        assert_eq!(model.selected_visible(), 2);
     }
 
     #[test]
@@ -1103,7 +1223,154 @@ mod tests {
         model.sort_by(SortKey::Name);
         assert_eq!(model.selected_count(), 2);
         model.set_search("alpha".into());
+        assert_eq!(model.selected_count(), 2);
+        assert_eq!(model.visible_count(), 1);
+    }
+
+    #[test]
+    fn selection_persists_across_search_changes() {
+        let mut model = AppListModel::default();
+        let mut zed = AppEntry::new("zed", "Zed", AppSource::Registry);
+        zed.estimated_size_bytes = Some(1_000);
+        let mut argus = AppEntry::new("argus", "Argus", AppSource::Registry);
+        argus.estimated_size_bytes = Some(2_000);
+        let mut other = AppEntry::new("other", "Other", AppSource::Registry);
+        other.estimated_size_bytes = Some(4_000);
+        model.set_apps(vec![zed, argus, other]);
+
+        model.set_search("zed".into());
+        assert_eq!(model.visible_count(), 1);
+        model.toggle_selection("zed");
+        model.set_search("argu".into());
+        assert_eq!(model.visible_count(), 1);
+        model.toggle_selection("argus");
+        model.set_search(String::new());
+
+        assert_eq!(model.visible_count(), 3);
+        assert!(model.selected.contains("zed"));
+        assert!(model.selected.contains("argus"));
+        assert_eq!(model.selected_count(), 2);
+        assert_eq!(model.selected_size_bytes(), 3_000);
+        assert_eq!(model.selected_apps().len(), 2);
+        assert_eq!(model.selected_visible(), 2);
+    }
+
+    #[test]
+    fn visible_select_all_and_uncheck_leave_off_filter_selection_intact() {
+        let mut model = AppListModel::default();
+        model.set_apps(vec![app("Alpha"), app("Beta"), app("Gamma")]);
+        model.toggle_selection("Alpha");
+        model.set_search("beta".into());
+        model.select_all_filtered();
+        assert!(model.selected.contains("Alpha"));
+        assert!(model.selected.contains("Beta"));
+
+        model.toggle_select_all_filtered();
+        assert!(model.selected.contains("Alpha"));
+        assert!(!model.selected.contains("Beta"));
+
+        model.set_search(String::new());
+        model.select_all_filtered();
+        model.toggle_select_all_filtered();
+        assert!(!model.selected.contains("Alpha"));
+        assert!(!model.selected.contains("Beta"));
+        assert!(!model.selected.contains("Gamma"));
+    }
+
+    #[test]
+    fn selected_only_filters_rows_and_auto_clears_when_selection_is_empty() {
+        let mut model = AppListModel::default();
+        model.set_apps(vec![app("Alpha"), app("Beta"), app("Gamma")]);
+        model.set_selected_only(true);
+        assert!(
+            !model.selected_only,
+            "empty selection cannot activate the mode"
+        );
+
+        model.toggle_selection("Alpha");
+        model.toggle_selection("Gamma");
+        model.set_selected_only(true);
+        assert!(model.selected_only);
+        assert_eq!(model.visible_count(), 2);
+        assert!(model.is_filtered_out("Beta"));
+
+        model.set_search("alpha".into());
+        assert_eq!(model.visible_count(), 1);
+        model.deselect("Alpha");
         assert_eq!(model.selected_count(), 1);
+        assert_eq!(model.visible_count(), 0);
+
+        model.set_search(String::new());
+        model.deselect("Gamma");
+        assert_eq!(model.selected_count(), 0);
+        assert!(
+            !model.selected_only,
+            "mode turns off when selection drops to zero"
+        );
+        assert_eq!(model.visible_count(), 3);
+    }
+
+    #[test]
+    fn selected_only_bumps_revision_and_invalidates_flat_rows_cache() {
+        use crate::state::grouping::{FlatRow, FlatRowsCache};
+        use crate::state::table_prefs::GroupBy;
+
+        let mut model = AppListModel::default();
+        model.set_apps(vec![app("Alpha"), app("Beta"), app("Gamma")]);
+        model.toggle_selection("Alpha");
+        model.toggle_selection("Gamma");
+        let mut cache = FlatRowsCache::default();
+        let collapsed = BTreeSet::new();
+        cache.refresh(
+            model.revision,
+            &model.apps,
+            &model.filtered_indices,
+            GroupBy::None,
+            &collapsed,
+        );
+        assert_eq!(cache.rows().len(), 3);
+
+        let before = model.revision;
+        model.set_selected_only(true);
+        assert!(model.revision > before);
+        cache.refresh(
+            model.revision,
+            &model.apps,
+            &model.filtered_indices,
+            GroupBy::None,
+            &collapsed,
+        );
+        let visible: Vec<&str> = cache
+            .rows()
+            .iter()
+            .filter_map(|row| match row {
+                FlatRow::App(index) => Some(model.apps[*index].id.as_str()),
+                FlatRow::Group(_) => None,
+            })
+            .collect();
+        assert_eq!(visible, vec!["Alpha", "Gamma"]);
+    }
+
+    #[test]
+    fn hidden_apps_cannot_stay_selected_in_the_applications_view() {
+        let mut model = AppListModel::default();
+        model.set_apps(vec![app("Alpha"), app("Beta")]);
+        model.toggle_selection("Beta");
+        model.set_selected_only(true);
+        assert!(model.selected.contains("Beta"));
+
+        model.hidden.insert("Beta".to_owned());
+        model.recompute();
+        assert!(!model.selected.contains("Beta"));
+        assert!(!model.selected_only);
+
+        model.show_hidden = true;
+        model.recompute();
+        model.toggle_selection("Beta");
+        assert!(model.selected.contains("Beta"));
+        model.show_hidden = false;
+        model.recompute();
+        assert!(!model.selected.contains("Beta"));
     }
 
     #[test]
@@ -1342,7 +1609,8 @@ mod tests {
                 .iter()
                 .map(String::as_str)
                 .collect::<Vec<_>>(),
-            vec!["Alpha"]
+            vec!["Alpha", "Beta"],
+            "the off-filter selection survives while the filtered anchor falls back to a toggle"
         );
     }
 
@@ -1518,21 +1786,38 @@ mod tests {
     }
 
     #[test]
-    fn web_search_url_is_https_and_fully_encoded() {
+    fn web_search_url_is_https_and_fully_encoded_for_each_explicit_engine() {
+        use crate::state::settings::SearchEngine;
+
         let mut beta = app("Notepad++");
         beta.publisher = Some("Don Ho & Friends".to_owned());
-        let url = super::web_search_url(&beta);
-        assert!(url.starts_with("https://"), "only https URLs are opened");
+        let query = super::web_search_query(&beta);
+        let encoded = "Notepad%2B%2B%20Don%20Ho%20%26%20Friends%20windows";
+        for (engine, base) in [
+            (SearchEngine::Google, "https://www.google.com/search?q="),
+            (SearchEngine::DuckDuckGo, "https://duckduckgo.com/?q="),
+            (SearchEngine::Brave, "https://search.brave.com/search?q="),
+            (SearchEngine::Bing, "https://www.bing.com/search?q="),
+        ] {
+            let url = super::web_search_url(engine, &query).expect("explicit engine URL");
+            assert!(url.starts_with("https://"), "only https URLs are opened");
+            assert_eq!(url, format!("{base}{encoded}"), "{engine:?}");
+            assert!(
+                !url.contains(' '),
+                "an unencoded space would truncate the query"
+            );
+            assert_eq!(url.matches('?').count(), 1, "one query string only");
+            assert_eq!(url.matches('&').count(), 0, "no smuggled parameter");
+        }
         assert_eq!(
-            url,
-            "https://www.bing.com/search?q=Notepad%2B%2B%20Don%20Ho%20%26%20Friends%20windows"
+            super::web_search_url(SearchEngine::BrowserDefault, &query),
+            None,
+            "default browser uses native search, not a hardcoded URL"
         );
-        assert!(
-            !url.contains(' '),
-            "an unencoded space would truncate the query"
+        assert_eq!(
+            super::web_search_url(SearchEngine::Google, "  A\nB\t ").as_deref(),
+            Some("https://www.google.com/search?q=AB")
         );
-        assert_eq!(url.matches('?').count(), 1, "one query string only");
-        assert_eq!(url.matches('&').count(), 0, "no smuggled parameter");
     }
 
     #[test]
@@ -1854,5 +2139,28 @@ mod tests {
         assert!(super::force_block_reason(&registry, false).is_none());
         let protected = super::force_block_reason(&registry, true).expect("protected is blocked");
         assert!(protected.contains("protected"), "{protected}");
+    }
+
+    #[test]
+    fn local_tags_filter_visible_rows_and_count_as_an_active_filter() {
+        use crate::state::filters::AppTag;
+
+        let mut model = model();
+        model.load_tags(BTreeMap::from([
+            ("Beta".to_string(), BTreeSet::from([AppTag::Safe])),
+            ("Alpha".to_string(), BTreeSet::from([AppTag::Bloatware])),
+        ]));
+        model.filters.tag_filter = Some(AppTag::Bloatware);
+        model.recompute();
+        assert_eq!(model.filters.active_count(), 1);
+        assert_eq!(model.visible_count(), 1);
+        assert_eq!(model.row_app(0).unwrap().id, "Alpha");
+
+        model.filters.tag_filter = Some(AppTag::Caution);
+        model.recompute();
+        assert_eq!(model.visible_count(), 0);
+        model.filters.tag_filter = None;
+        model.recompute();
+        assert_eq!(model.visible_count(), 2);
     }
 }

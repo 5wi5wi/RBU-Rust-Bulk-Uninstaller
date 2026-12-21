@@ -5,6 +5,34 @@
 use super::*;
 
 impl RbuApp {
+    pub(super) fn apply_selected_popover_action(
+        &mut self,
+        action: Option<ui::selected_popover::SelectedPopoverAction>,
+    ) {
+        let Some(action) = action else {
+            return;
+        };
+        match action {
+            ui::selected_popover::SelectedPopoverAction::Focus(id) => {
+                self.model.focus(&id);
+                self.selected_popover.close();
+            }
+            ui::selected_popover::SelectedPopoverAction::Deselect(id) => {
+                self.model.deselect(&id);
+                if self.model.selected.is_empty() {
+                    self.selected_popover.close();
+                }
+            }
+            ui::selected_popover::SelectedPopoverAction::ClearAll => {
+                self.model.clear_selection();
+                self.selected_popover.close();
+            }
+            ui::selected_popover::SelectedPopoverAction::SetSelectedOnly(enabled) => {
+                self.model.set_selected_only(enabled);
+            }
+        }
+    }
+
     pub(super) fn apply_actions(&mut self, ctx: &egui::Context, actions: Vec<RowAction>) {
         for action in actions {
             match action {
@@ -23,8 +51,8 @@ impl RbuApp {
                 RowAction::SelectAllFiltered => {
                     self.model.select_all_filtered();
                 }
-                RowAction::ClearSelection => {
-                    self.model.clear_selection();
+                RowAction::DeselectVisible => {
+                    self.model.deselect_visible();
                 }
                 RowAction::Focus(id) => {
                     // Clicking a row hands the keyboard back to the table, so the
@@ -63,9 +91,11 @@ impl RbuApp {
                 }
                 RowAction::SearchWeb(id) => {
                     if let Some(app) = self.model.app(&id) {
-                        let url = crate::state::view_model::web_search_url(app);
-                        // Same browser-launch helper the update modal uses.
-                        ctx.open_url(egui::OpenUrl::new_tab(url));
+                        let query = crate::state::view_model::web_search_query(app);
+                        let _ = self.command_tx.send(GuiCommand::SearchWeb {
+                            query,
+                            engine: self.search_engine,
+                        });
                     }
                 }
                 RowAction::EditNote(id) => {
@@ -75,6 +105,7 @@ impl RbuApp {
                             app_id: id,
                             app_name: app.display_name.clone(),
                             text: note,
+                            tags: self.model.tags_for(app.id.as_str()),
                             focus_pending: true,
                         });
                     }
@@ -173,6 +204,96 @@ impl RbuApp {
         self.export.begin(ids);
     }
 
+    fn preset_app(app: &rbu_core::AppEntry) -> rbu_core::PresetApp {
+        rbu_core::PresetApp {
+            id: app.id.clone(),
+            name: app.display_name.clone(),
+            publisher: app.publisher.clone(),
+            source: Some(crate::state::sort::source_label(app.source).to_owned()),
+        }
+    }
+
+    /// Build the `.rbul` snapshot: selected apps win; otherwise save the app
+    /// ids currently visible under the table filters.
+    fn current_preset(&self) -> rbu_core::RbulPreset {
+        let mut preset = rbu_core::RbulPreset {
+            version: rbu_core::RBUL_VERSION,
+            name: None,
+            filters: rbu_core::PresetFilters::default(),
+            apps: Vec::new(),
+        };
+        if !self.model.selected.is_empty() {
+            preset.apps = self
+                .model
+                .selected
+                .iter()
+                .filter_map(|id| self.model.app(id))
+                .map(Self::preset_app)
+                .collect();
+        } else {
+            preset.filters.ids = self
+                .model
+                .filtered_indices
+                .iter()
+                .filter_map(|index| self.model.apps.get(*index))
+                .map(|app| app.id.clone())
+                .collect();
+        }
+        preset
+    }
+
+    pub(super) fn open_save_preset(&mut self) {
+        let preset = self.current_preset();
+        if self
+            .command_tx
+            .send(GuiCommand::SavePreset { preset })
+            .is_err()
+        {
+            self.set_error("The engine worker is not running.");
+            return;
+        }
+        self.preset_dialog_open = true;
+        self.set_status("Choose where to save the .rbul preset…");
+    }
+
+    pub(super) fn open_load_preset(&mut self) {
+        if self.command_tx.send(GuiCommand::LoadPreset).is_err() {
+            self.set_error("The engine worker is not running.");
+            return;
+        }
+        self.preset_dialog_open = true;
+        self.set_status("Choose a .rbul preset to review…");
+    }
+
+    pub(super) fn apply_loaded_preset(&mut self, loaded: ui::presets_modal::LoadedPreset) {
+        let ids: Vec<String> = loaded
+            .resolution
+            .selected
+            .iter()
+            .filter_map(|index| self.model.apps.get(*index))
+            .map(|app| app.id.clone())
+            .collect();
+        if ids.is_empty() {
+            self.set_status("Preset has no installed apps to select");
+            return;
+        }
+        if self.tab != Tab::Applications {
+            self.change_tab(Tab::Applications);
+        }
+        self.model.show_hidden = false;
+        self.model.selected = ids.iter().cloned().collect();
+        self.model.focused = ids.first().cloned();
+        self.model.recompute();
+        self.settings_dirty = true;
+        if let Some(first) = ids.first() {
+            self.scroll_to_focused = Some(ScrollRequest::centered(first.clone()));
+        }
+        self.set_status(format!(
+            "Preset applied: {} matched app(s) selected",
+            ids.len()
+        ));
+    }
+
     pub(super) fn apply_hide(&mut self, ids: Vec<String>) {
         if ids.is_empty() {
             return;
@@ -242,7 +363,9 @@ impl RbuApp {
     pub(super) fn sync_hidden_view(&mut self) {
         let show_hidden = self.tab == Tab::Hidden;
         if self.model.show_hidden != show_hidden {
+            self.selected_popover.close();
             self.model.show_hidden = show_hidden;
+            self.model.clear_selection();
             self.model.recompute();
         }
     }
@@ -374,6 +497,7 @@ impl RbuApp {
         // Drop any Treemap/table hover hand-off from the previous view so the
         // first frame of the new tab cannot highlight a stale tile or row.
         self.hover_sync = HoverSync::default();
+        self.selected_popover.close();
         self.sync_hidden_view();
         if tab == Tab::Startup && self.startup.listing.is_none() && !self.startup.loading {
             // Boot-column prefetch after AppsLoaded usually already loaded or
