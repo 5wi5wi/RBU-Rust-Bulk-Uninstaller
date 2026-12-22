@@ -167,10 +167,15 @@ pub(super) fn show(
 
 fn force_confirmation_checkbox(ui: &mut Ui, confirmed: &mut bool) -> egui::Response {
     let before = *confirmed;
-    let response = ui.checkbox(
-        confirmed,
+    let response = fluent_checkbox_row(
+        ui,
+        *confirmed,
         "I understand Force Uninstall skips the native uninstaller",
+        true,
     );
+    if response.clicked() {
+        *confirmed = !*confirmed;
+    }
     // egui treats Enter as a primary click for focused widgets. Force Review
     // reserves its checkbox for an explicit pointer click or Space, so undo
     // any Enter-driven toggle before it can satisfy `can_start`.

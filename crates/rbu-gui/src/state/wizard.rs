@@ -700,10 +700,6 @@ impl WizardState {
                         .unwrap_or_default()
                 ));
             }
-            QueueEvent::QueueAborted { reason } => {
-                self.aborted = true;
-                self.log.push(format!("Queue aborted: {reason}"));
-            }
             QueueEvent::Finished { summary } => {
                 let succeeded = summary.succeeded();
                 let reboot_required = summary.reboot_required();

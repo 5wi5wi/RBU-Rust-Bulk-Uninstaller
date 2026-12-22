@@ -388,6 +388,7 @@ impl AppListModel {
             &mut self.filtered_indices,
             &self.sort,
             &self.notes,
+            &self.startup_presence,
         );
         self.visible_ids.clear();
         for index in &self.filtered_indices {
@@ -422,7 +423,11 @@ impl AppListModel {
     /// Replace the Boot-column presence map (after a startup load, batch, or
     /// rescan). Unknown app ids are harmless and never surface in the table.
     pub fn set_startup_presence(&mut self, presence: StartupPresenceIndex) {
+        let changed = self.startup_presence != presence;
         self.startup_presence = presence;
+        if changed && self.sort.key == SortKey::Boot {
+            self.recompute();
+        }
     }
 
     /// Boot-column state for one app; apps without a linked entry are `None`.
@@ -818,6 +823,18 @@ impl AppListModel {
 
     pub fn tags_for(&self, app_id: &str) -> BTreeSet<AppTag> {
         self.app_tags.get(app_id).cloned().unwrap_or_default()
+    }
+
+    /// Apps currently in the catalog that carry `tag`.
+    pub fn tag_count(&self, tag: AppTag) -> usize {
+        self.apps
+            .iter()
+            .filter(|app| {
+                self.app_tags
+                    .get(&app.id)
+                    .is_some_and(|tags| tags.contains(&tag))
+            })
+            .count()
     }
 
     pub fn set_tags(&mut self, app_id: &str, tags: BTreeSet<AppTag>) {
@@ -1403,6 +1420,27 @@ mod tests {
     }
 
     #[test]
+    fn invalid_filter_excludes_orphaned_folders_and_keeps_broken_registry() {
+        let mut model = AppListModel::default();
+        let mut orphan = AppEntry::new("Orphaned", "Orphaned App", AppSource::Orphaned);
+        orphan.is_orphaned = true;
+        let mut broken = app("BrokenReg");
+        broken.uninstall_string = Some(r"C:\Gone\unins000.exe".into());
+        model.set_apps(vec![orphan, broken]);
+        model.set_dead_registry(BTreeMap::from([("BrokenReg".to_string(), true)]));
+        model.filters.invalid_only = true;
+        model.recompute();
+        assert_eq!(model.visible_count(), 1);
+        assert_eq!(model.row_app(0).unwrap().id, "BrokenReg");
+
+        model.filters.invalid_only = false;
+        model.filters.sources = vec![AppSource::Orphaned];
+        model.recompute();
+        assert_eq!(model.visible_count(), 1);
+        assert_eq!(model.row_app(0).unwrap().id, "Orphaned");
+    }
+
+    #[test]
     fn focus_clears_when_filtered_out() {
         let mut model = model();
         model.focus("Beta");
@@ -1742,6 +1780,32 @@ mod tests {
             visible_ids(&model),
             vec!["Beta", "Alpha"],
             "Valid now ranks Beta ahead of Invalid Alpha"
+        );
+    }
+
+    #[test]
+    fn boot_sort_reorders_when_startup_presence_arrives() {
+        use crate::state::startup::StartupPresence;
+
+        let mut model = AppListModel::default();
+        model.set_apps(vec![
+            AppEntry::new("none", "None", AppSource::Registry),
+            AppEntry::new("disabled", "Disabled", AppSource::Registry),
+            AppEntry::new("enabled", "Enabled", AppSource::Registry),
+        ]);
+        model.sort = SortSpec {
+            key: SortKey::Boot,
+            ascending: true,
+        };
+        model.recompute();
+        model.set_startup_presence(BTreeMap::from([
+            ("disabled".to_owned(), StartupPresence::Disabled),
+            ("enabled".to_owned(), StartupPresence::Enabled(2)),
+        ]));
+        assert_eq!(
+            visible_ids(&model),
+            vec!["enabled", "disabled", "none"],
+            "Boot ascending ranks enabled, disabled, then unlinked apps"
         );
     }
 
@@ -2162,5 +2226,39 @@ mod tests {
         model.filters.tag_filter = None;
         model.recompute();
         assert_eq!(model.visible_count(), 2);
+    }
+
+    #[test]
+    fn set_tags_immediately_updates_active_tag_filter_and_excludes_untagged() {
+        use crate::state::filters::AppTag;
+
+        let mut model = AppListModel::default();
+        model.set_apps(vec![app("Alpha"), app("Beta"), app("Gamma")]);
+        model.filters.tag_filter = Some(AppTag::Safe);
+        model.recompute();
+        assert_eq!(model.visible_count(), 0);
+        assert_eq!(model.tag_count(AppTag::Safe), 0);
+
+        model.set_tags("Alpha", BTreeSet::from([AppTag::Safe]));
+        assert_eq!(model.visible_count(), 1);
+        assert_eq!(model.row_app(0).unwrap().id, "Alpha");
+        assert_eq!(model.tag_count(AppTag::Safe), 1);
+        assert_eq!(model.tag_count(AppTag::Bloatware), 0);
+
+        model.set_tags("Beta", BTreeSet::from([AppTag::Caution]));
+        assert_eq!(model.visible_count(), 1);
+        assert_eq!(model.tag_count(AppTag::Safe), 1);
+        assert_eq!(model.tag_count(AppTag::Caution), 1);
+
+        // Tags survive a rescan: a fresh catalog with the same stable app id
+        // still matches, while newly discovered untagged apps stay excluded.
+        model.set_apps(vec![app("Alpha"), app("Delta")]);
+        assert_eq!(model.visible_count(), 1);
+        assert_eq!(model.row_app(0).unwrap().id, "Alpha");
+        assert_eq!(model.tag_count(AppTag::Safe), 1);
+
+        model.set_tags("Alpha", BTreeSet::new());
+        assert_eq!(model.visible_count(), 0);
+        assert_eq!(model.tag_count(AppTag::Safe), 0);
     }
 }

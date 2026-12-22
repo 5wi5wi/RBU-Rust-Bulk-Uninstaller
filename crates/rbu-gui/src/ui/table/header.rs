@@ -134,16 +134,16 @@ pub(super) fn header(
         );
     }
     if columns.boot {
-        header.col(|ui| {
-            widths.push(ui.max_rect().width());
-            let tokens = theme::tokens(ui);
-            ui.label(
-                RichText::new("Boot")
-                    .font(FontId::new(11.0, theme::semibold_family()))
-                    .color(tokens.text_muted),
-            )
-            .on_hover_text("Runs at startup");
-        });
+        sortable_header(
+            header,
+            widths,
+            "Boot",
+            SortKey::Boot,
+            sorted,
+            ascending,
+            false,
+            actions,
+        );
     }
     let response = header.response();
     (response.rect.bottom(), response)

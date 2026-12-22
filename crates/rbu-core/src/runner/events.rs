@@ -131,9 +131,6 @@ pub enum QueueEvent {
     AppFinished {
         result: QueueResult,
     },
-    QueueAborted {
-        reason: String,
-    },
     Finished {
         summary: QueueSummary,
     },

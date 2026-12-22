@@ -300,10 +300,10 @@ pub struct PersistedState {
     /// Optional post-uninstall hook command, tokenized without a shell.
     #[serde(default)]
     pub post_uninstall_command: String,
-    /// Flash the taskbar button when a non-dry-run queue finishes.
+    /// Flash the taskbar button when a non-dry-run queue finishes (not on abort).
     #[serde(default = "default_flash_taskbar")]
     pub flash_taskbar: bool,
-    /// Play an optional system chime when a non-dry-run queue finishes.
+    /// Play an optional system chime when a non-dry-run queue finishes (not on abort).
     #[serde(default)]
     pub completion_chime: bool,
     /// Whether the first-run setup modal has been dismissed or completed.

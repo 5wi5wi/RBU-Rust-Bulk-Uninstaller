@@ -176,8 +176,11 @@ fn status_bar_row(
 impl RbuApp {
     pub(super) fn bottom_bar(&mut self, root: &mut egui::Ui) {
         let tokens = *theme::tokens(root);
+        let dark = root.visuals().dark_mode;
+        let footer_fill = if dark { tokens.sunken } else { tokens.bg_panel };
+        let divider = if dark { tokens.border } else { tokens.divider };
         let frame = egui::Frame::new()
-            .fill(tokens.sunken)
+            .fill(footer_fill)
             .inner_margin(egui::Margin {
                 left: 12,
                 right: 12,
@@ -193,7 +196,7 @@ impl RbuApp {
                 ui.painter().hline(
                     rect.x_range(),
                     rect.top() + 0.5,
-                    egui::Stroke::new(1.0, tokens.border),
+                    egui::Stroke::new(1.0, divider),
                 );
                 ui.add_space(4.0);
                 // 4px inset + 22px content keeps the DESIGN 26px status bar.

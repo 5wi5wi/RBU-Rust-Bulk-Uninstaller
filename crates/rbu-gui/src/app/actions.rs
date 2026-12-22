@@ -63,6 +63,10 @@ impl RbuApp {
                 RowAction::ClearFocus => {
                     self.model.focused = None;
                 }
+                RowAction::SetTags { id, tags } => {
+                    self.model.set_tags(&id, tags);
+                    self.settings_dirty = true;
+                }
                 RowAction::Sort(key) => {
                     self.model.sort_by(key);
                     self.settings_dirty = true;

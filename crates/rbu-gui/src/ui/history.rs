@@ -953,17 +953,17 @@ mod tests {
             // Exception-only outcome colours: only Failed is a danger badge.
             assert_eq!(
                 text_color(&shapes, "Failed"),
-                Some(tokens.danger),
+                Some(tokens.badge_invalid_fg),
                 "{theme_setting:?}: Failed is not a danger badge"
             );
             let quiet = text_color(&shapes, "Uninstalled")
                 .unwrap_or_else(|| panic!("{theme_setting:?}: the normal outcome is missing"));
             assert_ne!(
-                quiet, tokens.danger,
+                quiet, tokens.badge_invalid_fg,
                 "{theme_setting:?}: a normal removal must not be a danger badge"
             );
             assert_ne!(
-                quiet, tokens.warning,
+                quiet, tokens.badge_unsigned_fg,
                 "{theme_setting:?}: a normal removal must not be a warning badge"
             );
 

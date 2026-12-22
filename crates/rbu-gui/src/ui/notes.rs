@@ -4,7 +4,7 @@ use egui::{Align, Context, Key, Layout, TextEdit};
 
 use crate::state::filters::AppTag;
 use crate::theme;
-use crate::ui::{chip_toned, ghost_button, modal, primary_button, section_title, Tone};
+use crate::ui::{chip_toned, ghost_button, modal, primary_button, section_title, tag_tone};
 
 pub struct NoteEditor {
     pub app_id: String,
@@ -65,16 +65,11 @@ pub fn show(
             ui.add_space(4.0);
             ui.horizontal_wrapped(|ui| {
                 for tag in AppTag::ALL {
-                    let tone = match tag {
-                        AppTag::Safe => Tone::Success,
-                        AppTag::Bloatware => Tone::Accent,
-                        AppTag::Caution => Tone::Warning,
-                    };
                     let active = edit.tags.contains(&tag);
                     let chip = chip_toned(
                         ui,
                         active,
-                        tone,
+                        tag_tone(tag),
                         tag.label(),
                         "Local tag saved with this app's note",
                     );

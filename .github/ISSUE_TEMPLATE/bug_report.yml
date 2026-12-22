@@ -1,0 +1,76 @@
+name: Bug report
+description: Report a problem with RBU
+title: "[Bug]: "
+labels:
+  - bug
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for taking the time to report a bug. Please redact personal paths and other sensitive information before submitting.
+  - type: input
+    id: rbu-version
+    attributes:
+      label: RBU version
+      description: The version shown in the title bar or on the release page.
+      placeholder: "0.6.0"
+    validations:
+      required: true
+  - type: input
+    id: windows-version
+    attributes:
+      label: Windows version and architecture
+      description: For example, Windows 11 24H2 (x64) or Windows 10 22H2 (x64).
+      placeholder: "Windows 11 24H2 (x64)"
+    validations:
+      required: true
+  - type: dropdown
+    id: installation
+    attributes:
+      label: Installation type
+      options:
+        - Installer
+        - Portable
+    validations:
+      required: true
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: Reproduction steps
+      description: What did you do before the problem occurred?
+      placeholder: |
+        1. Open RBU
+        2. Select ...
+        3. Click ...
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected behavior
+      description: What did you expect to happen?
+    validations:
+      required: true
+  - type: textarea
+    id: actual
+    attributes:
+      label: Actual behavior
+      description: What happened instead? Include any error message shown in the UI.
+    validations:
+      required: true
+  - type: markdown
+    attributes:
+      value: |
+        <details>
+        <summary>How to capture debug logs</summary>
+
+        Run RBU from PowerShell with debug logging enabled:
+
+        ```powershell
+        $env:RUST_LOG = "rbu=debug"
+        .\rbu-gui.exe
+        ```
+
+        Reproduce the issue, then paste the relevant log lines into the Actual behavior field after redacting personal paths.
+
+        </details>

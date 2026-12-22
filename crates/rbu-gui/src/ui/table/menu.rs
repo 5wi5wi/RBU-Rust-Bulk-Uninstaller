@@ -3,6 +3,7 @@
 
 use super::rows::RowView;
 use super::*;
+use crate::state::filters::AppTag;
 
 /// Label for the bulk-aware hide/unhide item.
 fn hide_label(show_hidden: bool, count: usize) -> String {
@@ -30,7 +31,11 @@ fn shows_uninstall(show_hidden: bool) -> bool {
 }
 
 pub(super) fn show(response: egui::Response, view: &mut RowView<'_>) {
-    response.context_menu(|ui| {
+    let mut menu_response = response;
+    // Stable per-app id: opening the Inspector changes the table column
+    // mask and width, which must not reset this popup's open state.
+    menu_response.id = egui::Id::new(("applications-row-context-menu", view.app_id));
+    menu_response.context_menu(|ui| {
         if ui.button("Show details").clicked() {
             view.actions.push(RowAction::Focus(view.app_id.to_owned()));
             ui.close();
@@ -161,7 +166,41 @@ pub(super) fn show(response: egui::Response, view: &mut RowView<'_>) {
                 view.actions,
             );
         });
-        if ui.button("Edit custom note").clicked() {
+        ui.menu_button("Tag", |ui| {
+            let current = view.model.tags_for(view.app_id);
+            for tag in AppTag::ALL {
+                let active = current.contains(&tag);
+                let mut button = egui::Button::new(tag.label()).selected(active);
+                if active {
+                    button = button.right_text("✓");
+                }
+                if ui.add(button).clicked() {
+                    let mut next = current.clone();
+                    if active {
+                        next.remove(&tag);
+                    } else {
+                        next.insert(tag);
+                    }
+                    view.actions.push(RowAction::SetTags {
+                        id: view.app_id.to_owned(),
+                        tags: next,
+                    });
+                    ui.close();
+                }
+            }
+            ui.separator();
+            if ui
+                .add_enabled(!current.is_empty(), egui::Button::new("Clear tag"))
+                .clicked()
+            {
+                view.actions.push(RowAction::SetTags {
+                    id: view.app_id.to_owned(),
+                    tags: BTreeSet::new(),
+                });
+                ui.close();
+            }
+        });
+        if ui.button("Edit tags & note").clicked() {
             view.actions
                 .push(RowAction::EditNote(view.app_id.to_owned()));
             ui.close();
@@ -318,20 +357,10 @@ fn copy_summary(app: &AppEntry, location: Option<&str>) -> String {
 }
 
 fn column_toggle(ui: &mut Ui, label: &str, value: &mut bool, changed: &mut bool) {
-    let tokens = *theme::tokens(ui);
-    ui.horizontal(|ui| {
-        let mut clicked = crate::ui::fluent_checkbox(ui, *value, false, label).clicked();
-        let response = ui.add(
-            egui::Button::new(RichText::new(label).size(12.0).color(tokens.text)).frame(false),
-        );
-        if response.clicked() {
-            clicked = true;
-        }
-        if clicked {
-            *value = !*value;
-            *changed = true;
-        }
-    });
+    if crate::ui::fluent_checkbox_row(ui, *value, label, true).clicked() {
+        *value = !*value;
+        *changed = true;
+    }
 }
 
 /// Header right-click popover: per-column visibility checkboxes plus a reset.

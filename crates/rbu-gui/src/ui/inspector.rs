@@ -529,7 +529,7 @@ fn body(
             badge(
                 ui,
                 "Orphaned",
-                Tone::Warning,
+                Tone::Orphan,
                 "No registered install location",
             );
         }
@@ -654,7 +654,7 @@ fn body(
         }
     }
 
-    section(ui, "Note");
+    section(ui, "Note & tags");
     match model.note_for(app) {
         Some(note) => {
             ui.label(RichText::new(note).size(12.0).color(tokens.text));
@@ -666,9 +666,9 @@ fn body(
     if ghost_button(
         ui,
         if model.note_for(app).is_some() {
-            "Edit note"
+            "Edit tags & note"
         } else {
-            "Add note"
+            "Add tags & note"
         },
     )
     .clicked()

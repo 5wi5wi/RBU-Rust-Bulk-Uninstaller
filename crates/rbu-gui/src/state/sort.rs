@@ -4,6 +4,8 @@ use std::collections::BTreeMap;
 use rbu_core::{AppEntry, AppSource, CertificateStatus, QuietSupport};
 use serde::{Deserialize, Serialize};
 
+use crate::state::startup::{StartupPresence, StartupPresenceIndex};
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SortKey {
@@ -16,6 +18,7 @@ pub enum SortKey {
     Source,
     Certificate,
     Quiet,
+    Boot,
     Note,
 }
 
@@ -75,11 +78,12 @@ pub fn sort_indices(
     indices: &mut [usize],
     spec: &SortSpec,
     notes: &BTreeMap<String, String>,
+    startup_presence: &StartupPresenceIndex,
 ) {
     indices.sort_by(|left, right| {
         let left = &apps[*left];
         let right = &apps[*right];
-        let ordering = compare(left, right, spec.key, notes);
+        let ordering = compare(left, right, spec.key, notes, startup_presence);
         let ordering = if spec.ascending {
             ordering
         } else {
@@ -96,6 +100,7 @@ fn compare(
     right: &AppEntry,
     key: SortKey,
     notes: &BTreeMap<String, String>,
+    startup_presence: &StartupPresenceIndex,
 ) -> Ordering {
     match key {
         SortKey::Name => rbu_core::util::cmp_ignore_case(&left.display_name, &right.display_name),
@@ -107,6 +112,18 @@ fn compare(
         SortKey::Certificate => certificate_rank(left.certificate_status)
             .cmp(&certificate_rank(right.certificate_status)),
         SortKey::Quiet => quiet_rank(left.quiet_support).cmp(&quiet_rank(right.quiet_support)),
+        SortKey::Boot => boot_rank(
+            startup_presence
+                .get(&left.id)
+                .copied()
+                .unwrap_or(StartupPresence::None),
+        )
+        .cmp(&boot_rank(
+            startup_presence
+                .get(&right.id)
+                .copied()
+                .unwrap_or(StartupPresence::None),
+        )),
         SortKey::Note => optional_text(note(left, notes), note(right, notes)),
     }
 }
@@ -155,6 +172,16 @@ fn quiet_rank(support: QuietSupport) -> u8 {
     }
 }
 
+/// Ascending Boot order surfaces apps that start with Windows first, then
+/// linked-but-disabled entries, with unlinked apps last.
+fn boot_rank(presence: StartupPresence) -> u8 {
+    match presence {
+        StartupPresence::Enabled(_) => 0,
+        StartupPresence::Disabled => 1,
+        StartupPresence::None => 2,
+    }
+}
+
 pub fn source_label(source: AppSource) -> &'static str {
     match source {
         AppSource::Registry => "Registry",
@@ -188,7 +215,13 @@ mod tests {
     fn sorts_names_case_insensitively() {
         let apps = vec![app("beta", None), app("Alpha", None)];
         let mut indices = vec![0, 1];
-        sort_indices(&apps, &mut indices, &SortSpec::default(), &BTreeMap::new());
+        sort_indices(
+            &apps,
+            &mut indices,
+            &SortSpec::default(),
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+        );
         assert_eq!(indices, vec![1, 0]);
     }
 
@@ -204,8 +237,47 @@ mod tests {
                 ascending: true,
             },
             &BTreeMap::new(),
+            &BTreeMap::new(),
         );
         assert_eq!(indices, vec![1, 0]);
+    }
+
+    #[test]
+    fn boot_sort_orders_enabled_then_disabled_then_none() {
+        use crate::state::startup::StartupPresence;
+
+        let apps = vec![
+            AppEntry::new("none", "None", AppSource::Registry),
+            AppEntry::new("disabled", "Disabled", AppSource::Registry),
+            AppEntry::new("enabled", "Enabled", AppSource::Registry),
+        ];
+        let presence = BTreeMap::from([
+            ("enabled".to_owned(), StartupPresence::Enabled(2)),
+            ("disabled".to_owned(), StartupPresence::Disabled),
+        ]);
+        let mut indices = vec![0, 1, 2];
+        sort_indices(
+            &apps,
+            &mut indices,
+            &SortSpec {
+                key: SortKey::Boot,
+                ascending: true,
+            },
+            &BTreeMap::new(),
+            &presence,
+        );
+        assert_eq!(indices, vec![2, 1, 0]);
+        sort_indices(
+            &apps,
+            &mut indices,
+            &SortSpec {
+                key: SortKey::Boot,
+                ascending: false,
+            },
+            &BTreeMap::new(),
+            &presence,
+        );
+        assert_eq!(indices, vec![0, 1, 2]);
     }
 
     #[test]

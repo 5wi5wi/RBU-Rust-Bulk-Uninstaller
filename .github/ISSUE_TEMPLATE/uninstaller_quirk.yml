@@ -1,0 +1,61 @@
+name: Uninstaller quirk
+description: Report a vendor uninstaller that behaved unexpectedly
+title: "[Uninstaller quirk]: "
+labels:
+  - uninstaller-quirk
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Use this form when a vendor uninstaller behaves unusually under RBU (for example, a silent flag is ignored, the wrong exit code is returned, or the app remains installed). Redact personal paths before submitting.
+  - type: input
+    id: app-name
+    attributes:
+      label: App name
+      placeholder: "Example App"
+    validations:
+      required: true
+  - type: input
+    id: app-version
+    attributes:
+      label: App version
+      description: The version shown in the Applications table or the app's About dialog.
+      placeholder: "1.2.3"
+  - type: input
+    id: app-source
+    attributes:
+      label: App source
+      description: For example, Registry, MSI, NSIS, Inno Setup, or Microsoft Store.
+      placeholder: "Registry / NSIS"
+    validations:
+      required: true
+  - type: textarea
+    id: observed
+    attributes:
+      label: Observed exit code and behavior
+      description: What exit code did RBU report, and what did the uninstaller actually do?
+      placeholder: |
+        Exit code: ...
+        Behavior: ...
+    validations:
+      required: true
+  - type: dropdown
+    id: removed
+    attributes:
+      label: Was the app actually removed?
+      options:
+        - "Yes"
+        - "No"
+        - Partially
+        - Unknown
+    validations:
+      required: true
+  - type: textarea
+    id: uninstall-command
+    attributes:
+      label: Uninstall command
+      description: Paste the command RBU ran (from the Inspector or log). Redact personal paths such as C:\Users\<name>.
+      render: text
+      placeholder: '"C:\Program Files\Example\unins000.exe" /S'
+    validations:
+      required: true

@@ -40,6 +40,8 @@ struct StatusMessage {
 pub struct RbuApp {
     model: AppListModel,
     theme: ThemeSetting,
+    /// Theme chosen in the UI and applied at the start of the next frame.
+    pending_theme: Option<ThemeSetting>,
     search_engine: SearchEngine,
     tab: Tab,
     pending_restore: Option<RestartState>,
@@ -270,6 +272,7 @@ impl RbuApp {
         Self {
             model: saved.model,
             theme: saved.theme,
+            pending_theme: None,
             search_engine: saved.search_engine,
             tab: saved.tab,
             pending_restore: restore,
@@ -460,9 +463,15 @@ use top_bar::{
     TIGHT_TOP_BAR_WIDTH,
 };
 
-impl eframe::App for RbuApp {
-    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+impl RbuApp {
+    pub(crate) fn draw(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
+        if let Some(next) = self.pending_theme.take() {
+            if next != self.theme {
+                self.theme = next;
+                self.settings_dirty = true;
+            }
+        }
         let closing = ctx.input(|input| input.viewport().close_requested());
         self.drain_events(&ctx);
         self.handle_dropped_files(&ctx);
@@ -473,8 +482,8 @@ impl eframe::App for RbuApp {
         while let Ok(info) = self.update_rx.try_recv() {
             self.update = Some(info);
         }
-        theme::apply(
-            &ctx,
+        theme::apply_to_frame(
+            ui,
             self.theme,
             &mut self.applied_theme,
             &mut self.applied_dark,
@@ -500,7 +509,7 @@ impl eframe::App for RbuApp {
         if self.tab == Tab::Startup && !self.wizard.open {
             self.startup_inspector_panel(ui);
         }
-        let tokens = theme::tokens_for(ctx.style_of(ctx.theme()).visuals.dark_mode);
+        let tokens = *theme::tokens(ui);
         egui::CentralPanel::default()
             .frame(
                 egui::Frame::new()
@@ -535,6 +544,12 @@ impl eframe::App for RbuApp {
         {
             ctx.request_repaint_after(Duration::from_millis(100));
         }
+    }
+}
+
+impl eframe::App for RbuApp {
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        self.draw(ui);
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {

@@ -6,6 +6,11 @@ use super::*;
 impl RbuApp {
     pub(super) fn top_bar(&mut self, root: &mut egui::Ui) {
         let tokens = *theme::tokens(root);
+        let divider = if root.visuals().dark_mode {
+            tokens.border
+        } else {
+            tokens.divider
+        };
         let maximized = root
             .ctx()
             .input(|i| i.viewport().maximized.unwrap_or(false));
@@ -26,7 +31,7 @@ impl RbuApp {
                 ui.painter().hline(
                     rect.x_range(),
                     rect.bottom() - 0.5,
-                    egui::Stroke::new(1.0, tokens.border),
+                    egui::Stroke::new(1.0, divider),
                 );
                 let drag = ui.interact(
                     rect,
@@ -78,7 +83,7 @@ impl RbuApp {
                         ui.add_space(10.0);
                         let (rule, _) =
                             ui.allocate_exact_size(egui::vec2(1.0, 16.0), egui::Sense::hover());
-                        ui.painter().rect_filled(rule, 0.0, tokens.border);
+                        ui.painter().rect_filled(rule, 0.0, divider);
                         ui.add_space(10.0);
 
                         let apps = ui::nav_tab(
@@ -304,7 +309,8 @@ impl RbuApp {
 
     pub(super) fn theme_menu(&mut self, ui: &mut egui::Ui) {
         let tokens = *theme::tokens(ui);
-        let name = match self.theme {
+        let active = self.pending_theme.unwrap_or(self.theme);
+        let name = match active {
             ThemeSetting::System => "System",
             ThemeSetting::Light => "Light",
             ThemeSetting::Dark => "Dark",
@@ -333,7 +339,7 @@ impl RbuApp {
         paint_theme_glyph(
             ui,
             egui::pos2(rect.left() + 8.0 + glyph / 2.0, center_y),
-            self.theme,
+            active,
         );
         ui.painter().galley(
             egui::pos2(
@@ -364,15 +370,17 @@ impl RbuApp {
         response.widget_info(|| {
             egui::WidgetInfo::labeled(egui::WidgetType::ComboBox, true, format!("Theme: {name}"))
         });
-        let before = self.theme;
+        let mut selected = active;
         egui::Popup::menu(&response).show(|ui| {
             ui.set_min_width(150.0);
-            ui.selectable_value(&mut self.theme, ThemeSetting::System, "System");
-            ui.selectable_value(&mut self.theme, ThemeSetting::Light, "Light");
-            ui.selectable_value(&mut self.theme, ThemeSetting::Dark, "Dark");
+            ui.selectable_value(&mut selected, ThemeSetting::System, "System");
+            ui.selectable_value(&mut selected, ThemeSetting::Light, "Light");
+            ui.selectable_value(&mut selected, ThemeSetting::Dark, "Dark");
         });
-        if before != self.theme {
+        if selected != active {
+            self.pending_theme = Some(selected);
             self.settings_dirty = true;
+            ui.ctx().request_repaint();
         }
         response.on_hover_text("Theme");
     }

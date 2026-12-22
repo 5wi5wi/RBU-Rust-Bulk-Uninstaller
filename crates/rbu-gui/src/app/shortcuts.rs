@@ -157,6 +157,7 @@ mod tests {
         RbuApp {
             model: Default::default(),
             theme: ThemeSetting::System,
+            pending_theme: None,
             search_engine: Default::default(),
             tab: Tab::Applications,
             pending_restore: None,

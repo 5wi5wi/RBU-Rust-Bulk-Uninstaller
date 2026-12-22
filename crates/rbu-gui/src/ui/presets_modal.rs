@@ -114,11 +114,14 @@ pub fn show(ctx: &Context, state: &mut PresetModalState, apps: &[AppEntry]) -> P
                 ui.add_space(8.0);
                 section_title(ui, "Missing from this PC");
                 ui.add_space(4.0);
-                ui.label(
-                    RichText::new(resolution.missing.join(", "))
-                        .size(11.5)
-                        .color(tokens.warning),
-                );
+                egui::ScrollArea::vertical()
+                    .id_salt("preset-missing-apps")
+                    .max_height(180.0)
+                    .show(ui, |ui| {
+                        for name in &resolution.missing {
+                            ui.label(RichText::new(name).size(11.5).color(tokens.warning));
+                        }
+                    });
             }
             ui.add_space(10.0);
             ui.label(
@@ -254,5 +257,43 @@ mod tests {
         });
         assert!(out.apply.is_none(), "opening the modal must not apply");
         assert!(state.open);
+    }
+
+    #[test]
+    fn preset_modal_with_many_missing_apps_keeps_footer_inside_viewport() {
+        use crate::test_support::{paint, texts, THEMES};
+
+        for theme in THEMES {
+            let apps = vec![app("Alpha")];
+            let mut state = PresetModalState {
+                open: true,
+                loaded: Some(loaded()),
+            };
+            state
+                .loaded
+                .as_mut()
+                .expect("loaded preset")
+                .resolution
+                .missing = (0..60)
+                .map(|index| format!("Missing Application With A Long Vendor Name {index:02}"))
+                .collect();
+            let shapes = paint(960.0, 600.0, theme, |ui| {
+                let _ = show(ui.ctx(), &mut state, &apps);
+            });
+            let labels = texts(&shapes);
+            for expected in ["Apply preset", "Cancel"] {
+                let (_, rect) = labels
+                    .iter()
+                    .find(|(text, _)| text == expected)
+                    .unwrap_or_else(|| panic!("{theme:?}: missing footer button {expected:?}"));
+                assert!(
+                    rect.left() >= 0.0
+                        && rect.top() >= 0.0
+                        && rect.right() <= 960.0
+                        && rect.bottom() <= 600.0,
+                    "{theme:?}: {expected} escaped the viewport: {rect:?}"
+                );
+            }
+        }
     }
 }

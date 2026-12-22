@@ -4,7 +4,12 @@ use super::*;
 
 fn option_row(ui: &mut Ui, value: &mut bool, label: &str, description: &str, tooltip: &str) {
     let tokens = *theme::tokens(ui);
-    ui.checkbox(value, label).on_hover_text(tooltip);
+    if fluent_checkbox_row(ui, *value, label, true)
+        .on_hover_text(tooltip)
+        .clicked()
+    {
+        *value = !*value;
+    }
     ui.label(
         RichText::new(description)
             .size(11.0)

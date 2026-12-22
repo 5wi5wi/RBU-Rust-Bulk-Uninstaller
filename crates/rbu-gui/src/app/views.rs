@@ -3,6 +3,13 @@
 
 use super::*;
 
+fn tag_empty_state(tag: crate::state::filters::AppTag) -> (String, &'static str) {
+    (
+        format!("No apps tagged as {} yet", tag.label()),
+        "Right-click any app or open the Inspector to add Safe, Bloatware, or Caution tags.",
+    )
+}
+
 impl RbuApp {
     pub(super) fn empty_state(ui: &mut egui::Ui, title: &str, body: &str, action: &str) -> bool {
         let tokens = *theme::tokens(ui);
@@ -236,6 +243,17 @@ impl RbuApp {
             return;
         }
         if self.model.visible_count() == 0 {
+            if let Some(tag) = self.model.filters.tag_filter {
+                if self.model.tag_count(tag) == 0 {
+                    let (title, body) = tag_empty_state(tag);
+                    if Self::empty_state(ui, &title, body, "Reset filters") {
+                        self.model.filters = Default::default();
+                        self.model.set_search(String::new());
+                        self.settings_dirty = true;
+                    }
+                    return;
+                }
+            }
             if Self::empty_state(
                 ui,
                 "No apps match these filters",
@@ -586,8 +604,7 @@ impl RbuApp {
             ctx.request_repaint();
             return;
         }
-        let dark = ctx.style_of(ctx.theme()).visuals.dark_mode;
-        let tokens = theme::tokens_for(dark);
+        let tokens = *theme::tokens(root);
         let frame = egui::Frame::new()
             .fill(tokens.canvas)
             .inner_margin(egui::Margin {
@@ -667,8 +684,7 @@ impl RbuApp {
         let min = *range.start();
         let max = *range.end();
         let target = self.inspector_width.clamp(min, max);
-        let dark = ctx.style_of(ctx.theme()).visuals.dark_mode;
-        let tokens = theme::tokens_for(dark);
+        let tokens = *theme::tokens(root);
         let frame = egui::Frame::new()
             .fill(tokens.canvas)
             .inner_margin(egui::Margin {
@@ -717,5 +733,33 @@ impl RbuApp {
             }
         }
         self.apply_startup_actions(&ctx, actions);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::tag_empty_state;
+    use crate::state::filters::AppTag;
+    use crate::state::settings::ThemeSetting;
+    use crate::test_support::{paint, texts};
+
+    #[test]
+    fn zero_catalog_tag_empty_state_is_contextual_in_both_themes() {
+        let (title, body) = tag_empty_state(AppTag::Safe);
+        assert_eq!(title, "No apps tagged as Safe yet");
+        assert!(body.contains("Right-click any app"));
+        assert!(body.contains("Inspector"));
+        for theme in [ThemeSetting::Light, ThemeSetting::Dark] {
+            let shapes = paint(700.0, 400.0, theme, |ui| {
+                let _ = super::RbuApp::empty_state(ui, &title, body, "Reset filters");
+            });
+            let painted = texts(&shapes);
+            for expected in [title.as_str(), body, "Reset filters"] {
+                assert!(
+                    painted.iter().any(|(text, _)| text == expected),
+                    "{theme:?}: missing {expected:?}"
+                );
+            }
+        }
     }
 }

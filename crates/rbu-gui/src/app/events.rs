@@ -21,6 +21,10 @@ impl RbuApp {
                     return None;
                 }
                 self.completion_notified = true;
+                if summary.aborted {
+                    // Aborted runs (including manual user aborts) stay silent.
+                    return None;
+                }
                 let decision = rbu_win32::should_notify(
                     self.queue_dry_run,
                     summary.results.len(),
@@ -574,6 +578,7 @@ mod tests {
         let app = RbuApp {
             model: Default::default(),
             theme: ThemeSetting::System,
+            pending_theme: None,
             search_engine: Default::default(),
             tab: Tab::Applications,
             pending_restore: None,
@@ -1290,6 +1295,54 @@ mod tests {
     }
 
     #[test]
+    fn aborted_queue_never_alerts_while_completed_failed_run_still_alerts() {
+        let ctx = egui::Context::default();
+        let (mut app, event_tx, _command_rx) = test_app_with_commands(&ctx);
+        app.flash_taskbar = true;
+        app.completion_chime = true;
+
+        let started = QueueEvent::Started {
+            total: 1,
+            dry_run: false,
+        };
+        assert!(app.completion_decision(&started).is_none());
+        let aborted = QueueEvent::Finished {
+            summary: rbu_core::QueueSummary {
+                results: vec![rbu_core::QueueResult::new(
+                    "app",
+                    "App",
+                    rbu_core::InstallerType::Unknown,
+                    rbu_core::QueueItemStatus::Cancelled,
+                )],
+                aborted: true,
+            },
+        };
+        assert!(
+            app.completion_decision(&aborted).is_none(),
+            "a user-aborted queue must neither flash nor chime"
+        );
+
+        // The next normal run still alerts, including when some apps failed.
+        assert!(app.completion_decision(&started).is_none());
+        let finished = QueueEvent::Finished {
+            summary: rbu_core::QueueSummary {
+                results: vec![rbu_core::QueueResult::new(
+                    "app",
+                    "App",
+                    rbu_core::InstallerType::Unknown,
+                    rbu_core::QueueItemStatus::Failed,
+                )],
+                aborted: false,
+            },
+        };
+        let decision = app
+            .completion_decision(&finished)
+            .expect("a completed run with partial failures must still alert");
+        assert!(decision.flash && decision.chime);
+        drop(event_tx);
+    }
+
+    #[test]
     fn loaded_preset_opens_review_modal_and_never_auto_starts_uninstall() {
         let ctx = egui::Context::default();
         let (mut app, event_tx, command_rx) = test_app_with_commands(&ctx);
@@ -1365,5 +1418,245 @@ mod tests {
         }
         assert!(app.onboarding_completed);
         assert!(app.settings_dirty);
+    }
+
+    fn run_app_frame(
+        ctx: &egui::Context,
+        app: &mut RbuApp,
+        events: Vec<egui::Event>,
+    ) -> egui::FullOutput {
+        ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1280.0, 800.0),
+                )),
+                events,
+                ..Default::default()
+            },
+            |ui| app.draw(ui),
+        )
+    }
+
+    fn context_menu_app(
+        ctx: &egui::Context,
+    ) -> (
+        RbuApp,
+        std::sync::mpsc::Sender<GuiEvent>,
+        std::sync::mpsc::Receiver<GuiCommand>,
+    ) {
+        crate::theme::install_fonts(ctx);
+        ctx.all_styles_mut(|style| style.animation_time = 0.0);
+        let (mut app, event_tx, command_rx) = test_app_with_commands(ctx);
+        app.theme = ThemeSetting::Light;
+        app.engine_ready = true;
+        app.apps_loaded = true;
+        app.tab = Tab::Applications;
+        app.model.set_apps(vec![
+            AppEntry::new("alpha", "Alpha", AppSource::Registry),
+            AppEntry::new("beta", "Beta", AppSource::Registry),
+        ]);
+        (app, event_tx, command_rx)
+    }
+
+    fn painted_text_center(output: &egui::FullOutput, label: &str) -> egui::Pos2 {
+        let painted = crate::test_support::texts(&output.shapes);
+        painted
+            .iter()
+            .find(|(text, _)| text == label)
+            .map(|(_, rect)| rect.center())
+            .unwrap_or_else(|| {
+                panic!(
+                    "missing painted text {label:?}; got {:?}",
+                    painted
+                        .iter()
+                        .map(|(text, _)| text.as_str())
+                        .collect::<Vec<_>>()
+                )
+            })
+    }
+
+    fn click_at(
+        ctx: &egui::Context,
+        app: &mut RbuApp,
+        pos: egui::Pos2,
+        button: egui::PointerButton,
+    ) -> egui::FullOutput {
+        let _ = run_app_frame(ctx, app, vec![egui::Event::PointerMoved(pos)]);
+        let _ = run_app_frame(
+            ctx,
+            app,
+            vec![egui::Event::PointerButton {
+                pos,
+                button,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+        run_app_frame(
+            ctx,
+            app,
+            vec![egui::Event::PointerButton {
+                pos,
+                button,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        )
+    }
+
+    #[test]
+    fn first_secondary_click_opens_row_context_menu_without_opening_inspector() {
+        let ctx = egui::Context::default();
+        let (mut app, _event_tx, _command_rx) = context_menu_app(&ctx);
+        app.model.toggle_selection("alpha");
+        app.model.toggle_selection("beta");
+
+        let initial = run_app_frame(&ctx, &mut app, Vec::new());
+        assert!(app.model.focused.is_none());
+        assert!(app.inspector_last_app.is_none());
+        let row = painted_text_center(&initial, "Alpha");
+
+        let _ = click_at(&ctx, &mut app, row, egui::PointerButton::Secondary);
+        let opened_frame = run_app_frame(&ctx, &mut app, Vec::new());
+        let opened = crate::test_support::texts(&opened_frame.shapes);
+        assert!(
+            opened.iter().any(|(text, _)| text == "Show details"),
+            "first right-click must render the context menu: {opened:?}"
+        );
+        assert!(
+            opened.iter().any(|(text, _)| text == "Uninstall"),
+            "first right-click menu must include Uninstall: {opened:?}"
+        );
+        assert!(
+            opened.iter().all(|(text, _)| text != "Unknown publisher"),
+            "context menu must not paint the Inspector drawer"
+        );
+        assert!(
+            app.model.focused.is_none(),
+            "right-click must not focus a row or open the Inspector"
+        );
+        assert!(app.inspector_last_app.is_none());
+        assert_eq!(
+            app.model.selected.len(),
+            2,
+            "right-clicking an already-selected row must keep the multi-selection"
+        );
+
+        let next = run_app_frame(&ctx, &mut app, Vec::new());
+        let stayed_open = crate::test_support::texts(&next.shapes);
+        assert!(
+            stayed_open.iter().any(|(text, _)| text == "Show details"),
+            "context menu must stay open on the following frame: {stayed_open:?}"
+        );
+        assert!(
+            stayed_open.iter().any(|(text, _)| text == "Uninstall"),
+            "context menu items must survive the following frame"
+        );
+        assert!(
+            stayed_open
+                .iter()
+                .all(|(text, _)| text != "Unknown publisher"),
+            "the Inspector must remain closed after the menu settles"
+        );
+        assert!(app.model.focused.is_none());
+        assert!(app.inspector_last_app.is_none());
+    }
+
+    #[test]
+    fn context_menu_tag_safe_updates_sidebar_without_inspector_and_show_details_opens_it() {
+        use crate::state::filters::AppTag;
+
+        let ctx = egui::Context::default();
+        let (mut app, _event_tx, _command_rx) = context_menu_app(&ctx);
+        let settled = run_app_frame(&ctx, &mut app, Vec::new());
+        let initial = crate::test_support::texts(&settled.shapes);
+        assert!(
+            initial.iter().any(|(text, _)| text == "Safe 0"),
+            "sidebar must start with no Safe apps: {initial:?}"
+        );
+        let row = painted_text_center(&settled, "Alpha");
+
+        let _ = click_at(&ctx, &mut app, row, egui::PointerButton::Secondary);
+        let opened = run_app_frame(&ctx, &mut app, Vec::new());
+        let tag = painted_text_center(&opened, "Tag");
+        let tag_clicked = click_at(&ctx, &mut app, tag, egui::PointerButton::Primary);
+        let submenu = run_app_frame(&ctx, &mut app, Vec::new());
+        let _ = tag_clicked;
+        let submenu_painted = crate::test_support::texts(&submenu.shapes);
+        for item in ["Safe", "Bloatware", "Caution", "Clear tag"] {
+            assert!(
+                submenu_painted.iter().any(|(text, _)| text == item),
+                "Tag submenu missing {item:?}: {submenu_painted:?}"
+            );
+        }
+        let safe = painted_text_center(&submenu, "Safe");
+
+        let _ = click_at(&ctx, &mut app, safe, egui::PointerButton::Primary);
+        let after_tag = run_app_frame(&ctx, &mut app, Vec::new());
+        assert!(
+            app.model.tags_for("alpha").contains(&AppTag::Safe),
+            "clicking Safe must tag the app"
+        );
+        assert!(
+            app.snapshot()
+                .app_tags
+                .get("alpha")
+                .is_some_and(|tags| tags.contains(&AppTag::Safe)),
+            "the tag must be in the persisted snapshot"
+        );
+        assert!(app.settings_dirty, "adding a tag must request persistence");
+        assert!(app.model.focused.is_none());
+        assert!(app.inspector_last_app.is_none());
+        let tagged = crate::test_support::texts(&after_tag.shapes);
+        assert!(
+            tagged.iter().any(|(text, _)| text == "Safe 1"),
+            "sidebar Safe count must update on the next frame: {tagged:?}"
+        );
+        assert!(
+            tagged.iter().all(|(text, _)| text != "Unknown publisher"),
+            "tagging from the context menu must not open the Inspector"
+        );
+
+        let row = painted_text_center(&after_tag, "Alpha");
+        let _ = click_at(&ctx, &mut app, row, egui::PointerButton::Secondary);
+        let reopened = run_app_frame(&ctx, &mut app, Vec::new());
+        let show_details = painted_text_center(&reopened, "Show details");
+        let _ = click_at(&ctx, &mut app, show_details, egui::PointerButton::Primary);
+        let inspector = run_app_frame(&ctx, &mut app, Vec::new());
+        assert_eq!(app.model.focused.as_deref(), Some("alpha"));
+        assert_eq!(app.inspector_last_app.as_deref(), Some("alpha"));
+        let inspector_painted = crate::test_support::texts(&inspector.shapes);
+        assert!(
+            inspector_painted
+                .iter()
+                .any(|(text, _)| text == "Unknown publisher"),
+            "Show details must paint the Inspector: {inspector_painted:?}"
+        );
+
+        let beta = painted_text_center(&inspector, "Beta");
+        let _ = click_at(&ctx, &mut app, beta, egui::PointerButton::Secondary);
+        let with_inspector = run_app_frame(&ctx, &mut app, Vec::new());
+        let with_inspector_texts = crate::test_support::texts(&with_inspector.shapes);
+        assert!(
+            with_inspector_texts
+                .iter()
+                .any(|(text, _)| text == "Show details"),
+            "right-click must open the menu while the Inspector is already open"
+        );
+        assert_eq!(
+            app.model.focused.as_deref(),
+            Some("alpha"),
+            "right-click must not replace the open Inspector target"
+        );
+        let settled_with_inspector = run_app_frame(&ctx, &mut app, Vec::new());
+        let settled_texts = crate::test_support::texts(&settled_with_inspector.shapes);
+        assert!(
+            settled_texts.iter().any(|(text, _)| text == "Show details"),
+            "menu must stay open when the Inspector is already open"
+        );
+        assert!(settled_texts
+            .iter()
+            .any(|(text, _)| text == "Unknown publisher"));
     }
 }

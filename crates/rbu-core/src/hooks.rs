@@ -97,6 +97,9 @@ pub fn validate_hook(
     if command.contains('\0') || command.contains('\r') || command.contains('\n') {
         return Err("hook command must be a single line without control characters".into());
     }
+    if crate::command::has_unclosed_quote(command) {
+        return Err("unclosed quote in hook command".into());
+    }
     let parsed = parse_command(command, fs);
     if parsed.program.as_os_str().is_empty() {
         return Err("hook command has no executable program".into());
@@ -220,6 +223,7 @@ mod tests {
     use super::*;
     use crate::model::AppSource;
     use crate::ports::RealFileSystem;
+    use crate::test_support::InMemoryFileSystem;
     use crate::{ProcessOutcome, RunnerError, RunningProcess};
     use std::sync::{Arc, Mutex};
 
@@ -276,6 +280,30 @@ mod tests {
             .unwrap();
         assert!(spec.program.ends_with("cmd.exe"));
         assert!(!spec.arguments.is_empty());
+    }
+
+    #[test]
+    fn validate_hook_rejects_unclosed_quotes_and_accepts_quoted_paths() {
+        let fs = InMemoryFileSystem::new().with_file(r"C:\Program Files\tool.exe", b"MZ");
+        for invalid in [r#""foo"#, r#"'foo"#, r#"""#, r#"C:\tools\hook.exe "arg"#] {
+            assert_eq!(
+                validate_hook(Some(invalid), &fs),
+                Err("unclosed quote in hook command".into()),
+                "{invalid:?} must be rejected"
+            );
+        }
+
+        let spec = validate_hook(Some(r#""C:\Program Files\tool.exe" --flag"#), &fs)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            spec.program,
+            std::path::PathBuf::from(r"C:\Program Files\tool.exe")
+        );
+        assert_eq!(
+            spec.arguments,
+            vec![CommandArgument::Quoted("--flag".into())]
+        );
     }
 
     #[test]

@@ -1,6 +1,6 @@
 ## [0.6.0] - 2026-12-22
 
-### Added
+### 🚀 Features
 
 - *(gui)* Add modern 4-zone Fluent BCU workstation: collapsible filter sidebar, grouped applications table, resizable Disk Footprint treemap with bidirectional hover sync, animated slide-over Inspector with pinned quick actions and split Uninstall CTA, and enriched status bar with live Quiet / Restore Point / Admin pills
 - *(gui,core)* Add background non-blocking digital signature verification and bounded folder-size estimation
@@ -13,15 +13,22 @@
 - *(core,cli,gui)* Add reusable `.rbul` v1 JSON presets in the GUI (Tools -> Save preset… / Load preset…) and CLI (`rbu uninstall --preset <path> [--dry-run] [--json]`)
 - *(gui,win32)* Add default-browser web search dispatch with configurable engine override, three-step first-run onboarding, and Startup Manager animated inline toggle switches with balanced columns
 
-### Changed
+### 🚜 Refactor
 
 - *(gui)* Rework the desktop shell into the modern Fluent 4-zone BCU workstation and refresh the Dark and Light captures for v0.6.0
-- *(release)* Bump workspace, Cargo.lock, and installer version to 0.6.0
+
+### 🐛 Bug Fixes
+
+- *(gui)* Fix treemap/table hover synchronization, tooltip flicker, grouped-row allocations, and idle repaint overhead
+
+### 📚 Documentation
+
 - *(docs)* Update README feature reference for v0.6.0
 
-### Fixed
+### ⚙️ Miscellaneous Tasks
 
-- *(gui,core)* Apply Phase 2 verification performance, treemap/table hover synchronization, and tooltip fixes
+- *(release)* Bump workspace, Cargo.lock, and installer version to 0.6.0
+
 ## [0.5.7] - 2026-12-18
 
 ### 🐛 Bug Fixes

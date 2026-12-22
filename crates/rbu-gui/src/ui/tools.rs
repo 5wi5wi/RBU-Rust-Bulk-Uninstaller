@@ -1,6 +1,6 @@
 //! Tools dropdown and utility dialogs.
 
-use egui::{Align, Button, Checkbox, Id, Layout, RichText, Stroke, TextEdit, Vec2};
+use egui::{Align, Button, Id, Layout, RichText, Stroke, TextEdit, Vec2};
 use rbu_core::{ConfidenceLevel, ProgramFilesCandidate, ProgramFilesReport, RemoveOutcome};
 
 use crate::state::tools::{is_selectable, ProgramFilesState, RestorePointState, ToolsState};
@@ -617,15 +617,14 @@ fn folder_row(
         .file_name()
         .map(|name| name.to_string_lossy().into_owned())
         .unwrap_or_else(|| candidate.path.display().to_string());
-    let mut checked = state.selected.contains(&candidate.path);
+    let checked = state.selected.contains(&candidate.path);
     let selectable = is_selectable(candidate) && !state.scanning && !state.deleting;
 
     ui.push_id(&candidate.path, |ui| {
         ui.horizontal(|ui| {
-            if ui
-                .add_enabled(selectable, Checkbox::new(&mut checked, &name))
+            if crate::ui::fluent_checkbox_row(ui, checked, &name, selectable)
                 .on_hover_text(candidate.path.display().to_string())
-                .changed()
+                .clicked()
             {
                 state.toggle(&candidate.path);
             }

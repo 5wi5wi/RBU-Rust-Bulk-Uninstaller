@@ -11,10 +11,11 @@ use rbu_core::AppSource;
 use crate::state::filters::{AppTag, Filters, SOURCE_FILTERS};
 use crate::state::search_query::{SearchField, SearchMode};
 use crate::state::settings::{SIDEBAR_WIDTH_DEFAULT, SIDEBAR_WIDTH_MAX, SIDEBAR_WIDTH_MIN};
+use crate::state::sort::source_label;
 use crate::state::table_prefs::GroupBy;
 use crate::state::view_model::AppListModel;
 use crate::theme;
-use crate::ui::{chip_toned, fluent_checkbox, ghost_button, Tone};
+use crate::ui::{chip_toned, fluent_checkbox_row, ghost_button, pill_button, tag_tone, Tone};
 
 pub const SIDEBAR_ANIM_ID: &str = "rbu.sidebar.width";
 pub const SIDEBAR_COLLAPSE_ANIM_ID: &str = "rbu.sidebar.collapse";
@@ -88,44 +89,37 @@ fn section_title(ui: &mut Ui, text: &str) {
 }
 
 fn checkbox_row(ui: &mut Ui, checked: bool, label: &str, tooltip: &str) -> bool {
-    let tokens = *theme::tokens(ui);
-    let mut clicked = false;
-    ui.horizontal(|ui| {
-        let cb = fluent_checkbox(ui, checked, false, label);
-        let label_response = ui.add(
-            Label::new(RichText::new(label).size(12.5).color(tokens.text)).sense(Sense::click()),
-        );
-        clicked = cb.clicked() || label_response.clicked();
-        cb.union(label_response).on_hover_text(tooltip);
-    });
-    clicked
+    fluent_checkbox_row(ui, checked, label, true)
+        .on_hover_text(tooltip)
+        .clicked()
 }
 
 fn source_row(
     ui: &mut Ui,
-    _source: AppSource,
+    source: AppSource,
     label: &str,
     count: usize,
-    active: bool,
+    enabled: bool,
 ) -> (bool, bool) {
     let tokens = *theme::tokens(ui);
+    let colors = if enabled {
+        tokens.source_pill(source)
+    } else {
+        theme::PillColors {
+            fill: tokens.surface_subtle,
+            border: tokens.border,
+            text: tokens.text_muted,
+        }
+    };
+    let tooltip = if enabled {
+        format!("Toggle the {label} source filter")
+    } else {
+        format!("{label} is excluded — click to include it")
+    };
     let mut toggled = false;
     let mut only = false;
     ui.horizontal(|ui| {
-        let label_response = ui.add(
-            Label::new(RichText::new(label).size(12.0).color(if active {
-                tokens.accent_text
-            } else {
-                tokens.text
-            }))
-            .sense(Sense::click()),
-        );
-        if label_response
-            .on_hover_ui(|ui| {
-                ui.label(format!("Toggle the {label} source filter"));
-            })
-            .clicked()
-        {
+        if pill_button(ui, label, colors, enabled, &tooltip).clicked() {
             toggled = true;
         }
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -428,7 +422,7 @@ pub fn show_panel(
                         model.filters.invalid_only,
                         Tone::Danger,
                         "Invalid uninstallers",
-                        "Show only apps with no usable uninstall command",
+                        "Registered apps whose uninstaller executable is missing or broken (excludes Orphaned folders)",
                     )
                     .clicked()
                     {
@@ -476,21 +470,22 @@ pub fn show_panel(
                 }
 
                 let _ = ui.push_id("sidebar-tags", |ui| {
-                    section_title(ui, "TAGS");
+                    section_title(ui, "YOUR TAGS");
                     ui.horizontal_wrapped(|ui| {
                         for tag in AppTag::ALL {
                             let active = model.filters.tag_filter == Some(tag);
-                            let tone = match tag {
-                                AppTag::Safe => Tone::Success,
-                                AppTag::Bloatware => Tone::Accent,
-                                AppTag::Caution => Tone::Warning,
-                            };
+                            let count = model.tag_count(tag);
+                            let label = format!("{} {count}", tag.label());
+                            let tooltip = format!(
+                                "Your custom '{}' tags ({count} tagged) — right-click an app or use the Inspector to tag apps",
+                                tag.label()
+                            );
                             if chip_toned(
                                 ui,
                                 active,
-                                tone,
-                                tag.label(),
-                                "Show only apps with this local tag",
+                                tag_tone(tag),
+                                &label,
+                                &tooltip,
                             )
                             .clicked()
                             {
@@ -517,10 +512,11 @@ pub fn show_panel(
                             else {
                                 continue;
                             };
-                            let label = SOURCE_FILTERS[index].1;
+                            let label = source_label(*source);
                             let active = model.filters.sources.contains(source);
+                            let enabled = model.filters.sources.is_empty() || active;
                             let (toggled, only) =
-                                source_row(ui, *source, label, counts[index], active);
+                                source_row(ui, *source, label, counts[index], enabled);
                             if toggled {
                                 model.filters.toggle_source(*source);
                                 output.filters_changed = true;
@@ -542,31 +538,31 @@ pub fn show_panel(
                     legend_row(
                         ui,
                         "Signed",
-                        tokens.success,
+                        tokens.rail_success,
                         "Valid digital signature (success)",
                     );
                     legend_row(
                         ui,
                         "Unsigned",
-                        tokens.warning,
+                        tokens.rail_warning,
                         "No valid signature (warning)",
                     );
                     legend_row(
                         ui,
                         "Orphaned",
-                        tokens.warning,
-                        "Installed files or registry entries without a live app (warning)",
+                        tokens.rail_danger,
+                        "Installed files or registry entries without a live app (danger)",
                     );
                     legend_row(
                         ui,
                         "Invalid",
-                        tokens.danger,
+                        tokens.rail_danger,
                         "Missing or unusable uninstaller (danger)",
                     );
                     legend_row(
                         ui,
                         "Protected",
-                        tokens.accent,
+                        tokens.rail_info,
                         "Protected apps are never bulk-selected or queued (accent)",
                     );
                 });
@@ -575,12 +571,17 @@ pub fn show_panel(
 
     // Opaque 1px right hairline; the panel itself paints no frame stroke.
     let panel_rect = response.response.rect;
+    let divider = if root.visuals().dark_mode {
+        tokens.hairline
+    } else {
+        tokens.divider
+    };
     root.painter().line_segment(
         [
             Pos2::new(panel_rect.right() - 0.5, panel_rect.top()),
             Pos2::new(panel_rect.right() - 0.5, panel_rect.bottom()),
         ],
-        Stroke::new(1.0, tokens.hairline),
+        Stroke::new(1.0, divider),
     );
 
     if fully_open && resizing {
@@ -677,6 +678,7 @@ mod tests {
     #[test]
     fn expanded_panel_renders_and_clamps_out_of_range_width() {
         let ctx = Context::default();
+        theme::install_fonts(&ctx);
         let mut model = AppListModel::default();
         let mut width = 9999.0;
         let mut collapsed = false;
@@ -720,6 +722,73 @@ mod tests {
                 &mut GroupBy::default(),
             );
         })
+    }
+
+    /// Locate the filled shared pill around `label` and return its rectangle
+    /// and exact `(fill, border, text)` triplet.
+    fn painted_pill_for(
+        shapes: &[egui::epaint::ClippedShape],
+        label: &str,
+    ) -> Option<(Rect, theme::PillColors)> {
+        for clipped in shapes {
+            let egui::Shape::Text(text) = &clipped.shape else {
+                continue;
+            };
+            if text.galley.text() != label {
+                continue;
+            }
+            let text_rect = Rect::from_min_size(text.pos, text.galley.size());
+            let Some(rect) = shapes.iter().find_map(|candidate| match &candidate.shape {
+                egui::Shape::Rect(rect)
+                    if rect.corner_radius.nw == 9
+                        && (rect.rect.height() - 20.0).abs() < 0.1
+                        && rect.fill != egui::Color32::TRANSPARENT
+                        && rect.rect.contains(text_rect.center()) =>
+                {
+                    Some(rect.rect)
+                }
+                _ => None,
+            }) else {
+                continue;
+            };
+            let fill = shapes
+                .iter()
+                .find_map(|candidate| match &candidate.shape {
+                    egui::Shape::Rect(shape) if shape.rect == rect && shape.stroke.width == 0.0 => {
+                        Some(shape.fill)
+                    }
+                    _ => None,
+                })
+                .unwrap_or(egui::Color32::TRANSPARENT);
+            let border = shapes
+                .iter()
+                .find_map(|candidate| match &candidate.shape {
+                    egui::Shape::Rect(shape)
+                        if shape.rect == rect
+                            && (shape.stroke.width - 1.0).abs() < f32::EPSILON =>
+                    {
+                        Some(shape.stroke.color)
+                    }
+                    _ => None,
+                })
+                .unwrap_or(egui::Color32::TRANSPARENT);
+            let color = text
+                .galley
+                .job
+                .sections
+                .first()
+                .map(|section| section.format.color)
+                .unwrap_or(text.fallback_color);
+            return Some((
+                rect,
+                theme::PillColors {
+                    fill,
+                    border,
+                    text: color,
+                },
+            ));
+        }
+        None
     }
 
     fn search_rect(shapes: &[egui::epaint::ClippedShape]) -> Rect {
@@ -840,11 +909,11 @@ mod tests {
                 .collect();
             legend.sort_by_key(|color| (color.r(), color.g(), color.b()));
             let mut expected = vec![
-                tokens.success,
-                tokens.warning,
-                tokens.warning,
-                tokens.danger,
-                tokens.accent,
+                tokens.rail_success,
+                tokens.rail_warning,
+                tokens.rail_danger,
+                tokens.rail_danger,
+                tokens.rail_info,
             ];
             expected.sort_by_key(|color| (color.r(), color.g(), color.b()));
             assert_eq!(
@@ -1035,6 +1104,7 @@ mod tests {
     #[test]
     fn sidebar_splitter_drag_keeps_its_width_on_the_release_frame() {
         let ctx = Context::default();
+        theme::install_fonts(&ctx);
         let mut model = AppListModel::default();
         let mut width = SIDEBAR_WIDTH_DEFAULT;
         let mut collapsed = false;
@@ -1324,7 +1394,7 @@ mod tests {
                     let combo_or_chip = (rect.corner_radius.nw == 4
                         && rect.rect.height() >= 20.0
                         && rect.rect.height() <= 35.0)
-                        || rect.corner_radius.nw == 13;
+                        || (rect.corner_radius.nw == 9 && (rect.rect.height() - 20.0).abs() < 0.1);
                     if combo_or_chip {
                         assert!(
                             rect.rect.left() >= f32::from(SIDEBAR_PAD_X) - 0.5
@@ -1342,5 +1412,378 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn sidebar_active_unsigned_chip_matches_table_unsigned_pill_in_both_themes() {
+        use crate::test_support::{paint, THEMES};
+
+        for theme_setting in THEMES {
+            let tokens = theme::tokens_for(theme_setting == ThemeSetting::Dark);
+            let mut model = AppListModel::default();
+            model.filters.unsigned_only = true;
+            let mut width = SIDEBAR_WIDTH_DEFAULT;
+            let mut collapsed = false;
+            let mut focus = false;
+            let sidebar = paint(960.0, 600.0, theme_setting, |ui| {
+                let _ = show_panel(
+                    ui,
+                    &mut model,
+                    Id::new("sidebar-unsigned-pill-test"),
+                    &mut focus,
+                    &mut width,
+                    &mut collapsed,
+                    false,
+                    &mut GroupBy::default(),
+                );
+            });
+            let table = paint(960.0, 600.0, theme_setting, |ui| {
+                crate::ui::table_pill(ui, "Unsigned", Tone::Warning, "tip");
+            });
+            let expected = theme::PillColors {
+                fill: tokens.badge_unsigned_bg,
+                border: tokens.badge_unsigned_border,
+                text: tokens.badge_unsigned_fg,
+            };
+            let (_, chip) =
+                painted_pill_for(&sidebar, "Unsigned").expect("active Unsigned sidebar chip");
+            let (_, pill) = painted_pill_for(&table, "Unsigned").expect("Unsigned table pill");
+            assert_eq!(
+                chip, expected,
+                "{theme_setting:?}: sidebar Unsigned triplet"
+            );
+            assert_eq!(pill, expected, "{theme_setting:?}: table Unsigned triplet");
+            assert_eq!(chip, pill, "{theme_setting:?}: sidebar/table mismatch");
+        }
+    }
+
+    #[test]
+    fn sidebar_source_rows_render_matching_source_pills_without_clipping_at_960x600() {
+        use crate::test_support::THEMES;
+        use egui::Event;
+        use rbu_core::AppEntry;
+
+        for theme_setting in THEMES {
+            let tokens = theme::tokens_for(theme_setting == ThemeSetting::Dark);
+            let ctx = Context::default();
+            theme::install_fonts(&ctx);
+            let mut applied_theme = None;
+            let mut applied_dark = None;
+            theme::apply(&ctx, theme_setting, &mut applied_theme, &mut applied_dark);
+            let active = ctx.theme();
+            let mut style = (*ctx.style_of(active)).clone();
+            style.animation_time = 0.0;
+            ctx.set_style_of(active, style);
+            let mut model = AppListModel::default();
+            let apps = SOURCE_FILTERS
+                .iter()
+                .enumerate()
+                .map(|(index, (source, _))| {
+                    AppEntry::new(
+                        format!("source-{index}"),
+                        format!("Source App {index}"),
+                        *source,
+                    )
+                })
+                .collect();
+            model.set_apps(apps);
+            let mut width = SIDEBAR_WIDTH_DEFAULT;
+            let mut collapsed = false;
+            let mut focus = false;
+            let pointer = Pos2::new(100.0, 400.0);
+            let mut run = |events: Vec<Event>| -> Vec<egui::epaint::ClippedShape> {
+                let input = RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(960.0, 600.0))),
+                    events,
+                    ..Default::default()
+                };
+                let full = ctx.run_ui(input, |ui| {
+                    let _ = show_panel(
+                        ui,
+                        &mut model,
+                        Id::new(("sidebar-sources-pill-test", theme_setting as u8)),
+                        &mut focus,
+                        &mut width,
+                        &mut collapsed,
+                        false,
+                        &mut GroupBy::default(),
+                    );
+                });
+                full.shapes
+            };
+            let _ = run(vec![Event::PointerMoved(pointer)]);
+            for _ in 0..3 {
+                let wheel = Event::MouseWheel {
+                    unit: egui::MouseWheelUnit::Point,
+                    delta: Vec2::new(0.0, -110.0),
+                    phase: egui::TouchPhase::Move,
+                    modifiers: egui::Modifiers::NONE,
+                };
+                let _ = run(vec![Event::PointerMoved(pointer), wheel]);
+            }
+            let _ = run(vec![
+                Event::PointerMoved(pointer),
+                Event::MouseWheel {
+                    unit: egui::MouseWheelUnit::Point,
+                    delta: Vec2::new(0.0, -55.0),
+                    phase: egui::TouchPhase::Move,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ]);
+            let mut shapes = run(vec![Event::PointerMoved(pointer)]);
+            for _ in 0..15 {
+                shapes = run(vec![Event::PointerMoved(pointer)]);
+            }
+            let row_right =
+                SIDEBAR_WIDTH_DEFAULT - f32::from(SIDEBAR_PAD_X) - SIDEBAR_SCROLL_GUTTER;
+            for (source, _) in SOURCE_FILTERS {
+                let label = source_label(source);
+                let expected = tokens.source_pill(source);
+                let (pill_rect, colors) = painted_pill_for(&shapes, label)
+                    .unwrap_or_else(|| panic!("{theme_setting:?}: missing {label} source pill"));
+                assert_eq!(
+                    colors, expected,
+                    "{theme_setting:?}: {label} source pill triplet mismatch"
+                );
+                assert_eq!(
+                    source_pill_label(&shapes, &pill_rect, label),
+                    label,
+                    "{theme_setting:?}: {label} pill is not labelled with the canonical source name"
+                );
+                let clipped = shapes
+                    .iter()
+                    .find(|clipped| match &clipped.shape {
+                        egui::Shape::Rect(rect) => {
+                            rect.rect == pill_rect
+                                && rect.fill == expected.fill
+                                && rect.stroke.width == 0.0
+                        }
+                        _ => false,
+                    })
+                    .unwrap_or_else(|| {
+                        panic!("{theme_setting:?}: {label} source pill fill was not painted")
+                    });
+                assert!(
+                    pill_rect.left() >= clipped.clip_rect.left() - 0.5
+                        && pill_rect.right() <= clipped.clip_rect.right() + 0.5
+                        && pill_rect.top() >= clipped.clip_rect.top() - 0.5
+                        && pill_rect.bottom() <= clipped.clip_rect.bottom() + 0.5,
+                    "{theme_setting:?}: {label} pill is clipped: {pill_rect:?} in {:?}",
+                    clipped.clip_rect
+                );
+                let mut only_rect = None;
+                let mut count_rect = None;
+                for clipped in &shapes {
+                    let egui::Shape::Text(text) = &clipped.shape else {
+                        continue;
+                    };
+                    let rect = Rect::from_min_size(text.pos, text.galley.size());
+                    if (rect.center().y - pill_rect.center().y).abs() > 8.0 {
+                        continue;
+                    }
+                    if text.galley.text() == "Only" {
+                        only_rect = Some(rect);
+                    } else if !text.galley.text().is_empty()
+                        && text.galley.text().chars().all(|ch| ch.is_ascii_digit())
+                    {
+                        count_rect = Some(rect);
+                    }
+                }
+                let only_rect = only_rect
+                    .unwrap_or_else(|| panic!("{theme_setting:?}: {label} row has no Only"));
+                let count_rect = count_rect
+                    .unwrap_or_else(|| panic!("{theme_setting:?}: {label} row has no count"));
+                assert!(
+                    pill_rect.right() <= count_rect.left() + 0.5
+                        && count_rect.right() <= only_rect.left() + 0.5,
+                    "{theme_setting:?}: {label} pill overlaps count/Only: pill {pill_rect:?}, count {count_rect:?}, only {only_rect:?}"
+                );
+                assert!(
+                    pill_rect.right() <= row_right + 0.5 && only_rect.right() <= row_right + 0.5,
+                    "{theme_setting:?}: {label} row escapes the padded sidebar at {row_right}"
+                );
+            }
+        }
+    }
+
+    fn source_pill_label(
+        shapes: &[egui::epaint::ClippedShape],
+        pill: &Rect,
+        label: &str,
+    ) -> String {
+        shapes
+            .iter()
+            .find_map(|clipped| match &clipped.shape {
+                egui::Shape::Text(text) if text.galley.text() == label => {
+                    let rect = Rect::from_min_size(text.pos, text.galley.size());
+                    pill.contains(rect.center())
+                        .then(|| text.galley.text().to_owned())
+                }
+                _ => None,
+            })
+            .unwrap_or_default()
+    }
+
+    #[test]
+    fn excluded_source_pills_are_visually_muted_in_both_themes() {
+        use crate::test_support::{paint, THEMES};
+        use rbu_core::AppEntry;
+
+        for theme_setting in THEMES {
+            let tokens = theme::tokens_for(theme_setting == ThemeSetting::Dark);
+            let mut model = AppListModel::default();
+            let apps = SOURCE_FILTERS
+                .iter()
+                .enumerate()
+                .map(|(index, (source, _))| {
+                    AppEntry::new(
+                        format!("muted-source-{index}"),
+                        format!("Muted Source App {index}"),
+                        *source,
+                    )
+                })
+                .collect();
+            model.set_apps(apps);
+            model.filters.sources = vec![AppSource::Registry];
+            model.recompute();
+            let mut width = SIDEBAR_WIDTH_DEFAULT;
+            let mut collapsed = false;
+            let mut focus = false;
+            let shapes = paint(960.0, 600.0, theme_setting, |ui| {
+                let _ = show_panel(
+                    ui,
+                    &mut model,
+                    Id::new("sidebar-muted-sources-test"),
+                    &mut focus,
+                    &mut width,
+                    &mut collapsed,
+                    false,
+                    &mut GroupBy::default(),
+                );
+            });
+            let muted = theme::PillColors {
+                fill: tokens.surface_subtle,
+                border: tokens.border,
+                text: tokens.text_muted,
+            };
+            for (source, _) in SOURCE_FILTERS {
+                let label = source_label(source);
+                let (_, colors) = painted_pill_for(&shapes, label)
+                    .unwrap_or_else(|| panic!("{theme_setting:?}: missing {label} source pill"));
+                let expected = if source == AppSource::Registry {
+                    tokens.source_pill(source)
+                } else {
+                    muted
+                };
+                assert_eq!(
+                    colors, expected,
+                    "{theme_setting:?}: {label} source pill mismatch in filtered state"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn sidebar_your_tags_shows_counts_and_clicking_filters_tagged_apps() {
+        use crate::state::filters::AppTag;
+        use crate::test_support::texts;
+        use egui::{Event, PointerButton};
+        use rbu_core::AppEntry;
+        use std::collections::BTreeSet;
+
+        let ctx = Context::default();
+        theme::install_fonts(&ctx);
+        let mut applied_theme = None;
+        let mut applied_dark = None;
+        theme::apply(
+            &ctx,
+            ThemeSetting::Light,
+            &mut applied_theme,
+            &mut applied_dark,
+        );
+        let mut model = AppListModel::default();
+        model.set_apps(vec![
+            AppEntry::new("Alpha", "Alpha", AppSource::Registry),
+            AppEntry::new("Beta", "Beta", AppSource::Msi),
+            AppEntry::new("Gamma", "Gamma", AppSource::Winget),
+        ]);
+        model.set_tags("Alpha", BTreeSet::from([AppTag::Safe]));
+        model.set_tags("Beta", BTreeSet::from([AppTag::Caution]));
+        let mut width = SIDEBAR_WIDTH_DEFAULT;
+        let mut collapsed = false;
+        let mut focus = false;
+        let mut run = |model: &mut AppListModel,
+                       events: Vec<Event>|
+         -> (SidebarOutput, Vec<egui::epaint::ClippedShape>) {
+            let input = RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(960.0, 600.0))),
+                events,
+                ..Default::default()
+            };
+            let mut output = SidebarOutput::default();
+            let full = ctx.run_ui(input, |ui| {
+                output = show_panel(
+                    ui,
+                    model,
+                    Id::new("sidebar-tags-test"),
+                    &mut focus,
+                    &mut width,
+                    &mut collapsed,
+                    false,
+                    &mut GroupBy::default(),
+                );
+            });
+            (output, full.shapes)
+        };
+
+        let (_, first) = run(&mut model, Vec::new());
+        let painted = texts(&first);
+        for expected in ["YOUR TAGS", "Safe 1", "Bloatware 0", "Caution 1"] {
+            assert!(
+                painted.iter().any(|(text, _)| text == expected),
+                "missing {expected:?} in {painted:?}"
+            );
+        }
+        let safe_center = painted
+            .iter()
+            .find(|(text, _)| text == "Safe 1")
+            .map(|(_, rect)| rect.center())
+            .expect("Safe tag chip");
+        let _ = run(&mut model, vec![Event::PointerMoved(safe_center)]);
+        let mut clicked = SidebarOutput::default();
+        for pressed in [true, false] {
+            clicked = run(
+                &mut model,
+                vec![Event::PointerButton {
+                    pos: safe_center,
+                    button: PointerButton::Primary,
+                    pressed,
+                    modifiers: egui::Modifiers::NONE,
+                }],
+            )
+            .0;
+        }
+        assert!(clicked.filters_changed);
+        assert_eq!(model.filters.tag_filter, Some(AppTag::Safe));
+        assert_eq!(model.visible_count(), 1);
+        assert_eq!(model.row_app(0).unwrap().id, "Alpha");
+        assert!(
+            (0..model.visible_count())
+                .filter_map(|row| model.row_app(row))
+                .all(|app| app.id == "Alpha"),
+            "untagged Beta/Gamma must be excluded"
+        );
+
+        let (_, active) = run(&mut model, Vec::new());
+        let tokens = theme::tokens_for(false);
+        let (_, colors) = painted_pill_for(&active, "Safe 1").expect("active Safe chip");
+        assert_eq!(
+            colors,
+            theme::PillColors {
+                fill: tokens.badge_signed_bg,
+                border: tokens.badge_signed_border,
+                text: tokens.badge_signed_fg,
+            }
+        );
     }
 }

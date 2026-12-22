@@ -27,9 +27,9 @@ pub(super) const SOURCE_MIN: f32 = 72.0;
 pub(super) const SOURCE_MAX: f32 = 92.0;
 pub(super) const CERTIFICATE_MIN: f32 = 82.0;
 pub(super) const CERTIFICATE_INITIAL: f32 = 86.0;
-pub(super) const QUIET_MIN: f32 = 70.0;
-pub(super) const QUIET_INITIAL: f32 = 76.0;
-/// Icon-only Boot column: lightning glyph for the app's startup presence.
+pub(super) const QUIET_MIN: f32 = 80.0;
+pub(super) const QUIET_INITIAL: f32 = 84.0;
+/// Icon-only Boot column: power glyph for the app's startup presence.
 pub(super) const BOOT_WIDTH: f32 = 44.0;
 /// Extra breathing room required while the docked Inspector is open, so the
 /// lowest-priority columns auto-hide a little earlier on narrow windows.

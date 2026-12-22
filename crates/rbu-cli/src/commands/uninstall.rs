@@ -298,7 +298,6 @@ fn print_progress(event: &QueueEvent) {
             eprintln!("  terminating {} locking process(es)", processes.len());
         }
         QueueEvent::AppFinished { result } => eprintln!("{}", finished_line(result)),
-        QueueEvent::QueueAborted { reason } => eprintln!("queue aborted: {reason}"),
         QueueEvent::Finished { .. } => {}
     }
 }

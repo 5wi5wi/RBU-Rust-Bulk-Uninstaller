@@ -95,6 +95,7 @@ impl RbuApp {
             &mut self.post_uninstall_command,
             &mut self.flash_taskbar,
             &mut self.completion_chime,
+            self.pending_theme.unwrap_or(self.theme),
         );
         if settings.dirty {
             self.wizard_prefs = settings.preferences;
@@ -106,6 +107,10 @@ impl RbuApp {
             self.flash_taskbar = settings.flash_taskbar;
             self.completion_chime = settings.completion_chime;
             self.settings_dirty = true;
+            if settings.theme != self.pending_theme.unwrap_or(self.theme) {
+                self.pending_theme = Some(settings.theme);
+                ctx.request_repaint();
+            }
         }
         if settings.folders_changed {
             self.settings_dirty = true;

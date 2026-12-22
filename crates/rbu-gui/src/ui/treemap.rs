@@ -688,12 +688,17 @@ pub fn show(
                                 StrokeKind::Inside,
                             );
                         } else if hover_progress > 0.0 {
+                            let hover_border = if dark {
+                                tokens.border_strong
+                            } else {
+                                tokens.text_muted
+                            };
                             painter.rect_stroke(
                                 inset.shrink(0.5),
                                 RADIUS,
                                 Stroke::new(
                                     1.0,
-                                    mix_color(tint.border, tokens.border_strong, hover_progress),
+                                    mix_color(tint.border, hover_border, hover_progress),
                                 ),
                                 StrokeKind::Inside,
                             );

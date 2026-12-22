@@ -10,8 +10,9 @@ use crate::state::wizard::{
 };
 use crate::theme;
 use crate::ui::{
-    badge, cleanup_status_label, cleanup_status_tone, confidence_tone, danger_button, ghost_button,
-    notice, primary_button, secondary_button, section_title, status_label, status_tone, Tone,
+    badge, cleanup_status_label, cleanup_status_tone, confidence_tone, danger_button,
+    fluent_checkbox, fluent_checkbox_row, ghost_button, notice, primary_button, secondary_button,
+    section_title, status_label, status_tone, Tone,
 };
 use crate::worker::GuiCommand;
 
@@ -63,6 +64,17 @@ pub struct WizardOutput {
     pub saved_options: Option<WizardOptions>,
 }
 
+fn header_summary(apps: &[AppEntry]) -> String {
+    let count = apps.len();
+    let known_size: u64 = apps.iter().filter_map(|app| app.estimated_size_bytes).sum();
+    let noun = if count == 1 { "app" } else { "apps" };
+    if known_size == 0 {
+        format!("{count} {noun}")
+    } else {
+        format!("{count} {noun} · {}", format_size(Some(known_size)))
+    }
+}
+
 pub fn show(
     ui: &mut Ui,
     wizard: &mut WizardState,
@@ -81,19 +93,9 @@ pub fn show(
         ui.label(theme::semibold("Bulk Uninstall", 16.0));
         ui.add_space(8.0);
         ui.label(
-            RichText::new(format!(
-                "{} app(s) · {}",
-                wizard.apps.len(),
-                format_size(Some(
-                    wizard
-                        .apps
-                        .iter()
-                        .filter_map(|app| app.estimated_size_bytes)
-                        .sum()
-                ))
-            ))
-            .size(11.0)
-            .color(tokens.text_muted),
+            RichText::new(header_summary(&wizard.apps))
+                .size(11.0)
+                .color(tokens.text_muted),
         );
     });
     if let Some(error) = &wizard.error {
@@ -833,5 +835,52 @@ mod tests {
         });
         assert!(!wizard.open, "Escape on Done must close the wizard");
         assert!(wizard.should_rescan());
+    }
+
+    #[test]
+    fn wizard_header_uses_plain_pluralization_and_omits_zero_size() {
+        use crate::state::view_model::format_size;
+        use crate::state::wizard::WizardState;
+        use crate::test_support::{paint, texts, THEMES};
+        use std::collections::BTreeSet;
+        use std::sync::mpsc;
+
+        let mut unknown = AppEntry::new("unknown", "Unknown Size", AppSource::Registry);
+        unknown.estimated_size_bytes = None;
+        let mut known_a = AppEntry::new("known-a", "Known A", AppSource::Registry);
+        known_a.estimated_size_bytes = Some(24_000_000);
+        let mut known_b = AppEntry::new("known-b", "Known B", AppSource::Registry);
+        known_b.estimated_size_bytes = Some(24_000_000);
+
+        for theme in THEMES {
+            for (apps, expected) in [
+                (vec![unknown.clone()], "1 app".to_string()),
+                (vec![unknown.clone(), unknown.clone()], "2 apps".to_string()),
+                (
+                    vec![known_a.clone(), known_b.clone()],
+                    format!("2 apps · {}", format_size(Some(48_000_000))),
+                ),
+            ] {
+                let mut wizard = WizardState::default();
+                wizard.open(apps);
+                let (commands, _rx) = mpsc::channel();
+                let dead = BTreeSet::new();
+                let shapes = paint(1100.0, 900.0, theme, |ui| {
+                    super::show(ui, &mut wizard, &commands, false, &dead);
+                });
+                let labels: Vec<String> =
+                    texts(&shapes).into_iter().map(|(text, _)| text).collect();
+                assert!(
+                    labels.iter().any(|label| label == &expected),
+                    "{theme:?}: expected header {expected:?}, got {labels:?}"
+                );
+                assert!(
+                    !labels
+                        .iter()
+                        .any(|label| label.contains("app(s)") || label.contains("0 B")),
+                    "{theme:?}: header leaked placeholder grammar or zero size: {labels:?}"
+                );
+            }
+        }
     }
 }

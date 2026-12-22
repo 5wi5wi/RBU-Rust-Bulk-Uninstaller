@@ -24,6 +24,42 @@ const POLL_INTERVAL: Duration = Duration::from_millis(250);
 const CONSENT_POLL: Duration = Duration::from_millis(50);
 const MAX_MANUAL_RETRIES: u32 = 3;
 
+/// Argument names that mark a vendor uninstaller as silent. Prefixes (`-`, `/`)
+/// and casing are normalized by [`is_silent_argument`] before matching.
+const SILENT_FLAGS: &[&str] = &[
+    "s",
+    "silent",
+    "quiet",
+    "q",
+    "qn",
+    "qb",
+    "passive",
+    "verysilent",
+    "norestart",
+    "noupdate",
+    "noreboot",
+    "noinstall",
+    "nolicensetool",
+    "suppressmsgboxes",
+    "suppressprompt",
+    "silentuninstall",
+    "uninstallsilent",
+    "hideui",
+    "h",
+    "sall",
+];
+
+fn is_silent_argument(argument: &str) -> bool {
+    let token = argument.trim_matches(|ch: char| ch == '"' || ch == '\'');
+    let lowered = token.to_ascii_lowercase();
+    let lowered = lowered.trim_start_matches(['-', '/']);
+    SILENT_FLAGS.iter().any(|flag| {
+        lowered == *flag
+            || lowered.starts_with(&format!("{flag}="))
+            || lowered.starts_with(&format!("{flag}:"))
+    })
+}
+
 /// Stable launch orders for a queue, with interactive work first.
 ///
 /// The returned values are indices into `apps`. MSI and launcher-protocol apps
@@ -78,48 +114,6 @@ pub fn plan_queue_orders(
                             .any(|argument| is_silent_argument(argument)));
                 !silent
             })
-    }
-
-    fn is_silent_argument(argument: &str) -> bool {
-        let token = argument.trim_matches(|ch: char| ch == '"' || ch == '\'');
-        let lowered = token.to_ascii_lowercase();
-        let lowered = lowered.trim_start_matches(['-', '/']);
-        const SILENT_FLAGS: [&str; 29] = [
-            "s",
-            "silent",
-            "quiet",
-            "q",
-            "qn",
-            "qb",
-            "passive",
-            "verysilent",
-            "verysilent",
-            "norestart",
-            "noupdate",
-            "noreboot",
-            "noinstall",
-            "nolicensetool",
-            "suppressmsgboxes",
-            "suppressprompt",
-            "silentuninstall",
-            "uninstallsilent",
-            "hideui",
-            "h",
-            "sall",
-            "/s",
-            "/q",
-            "/qn",
-            "/qb",
-            "/silent",
-            "/quiet",
-            "/verysilent",
-            "/passive",
-        ];
-        SILENT_FLAGS.iter().any(|flag| {
-            lowered == *flag
-                || lowered.starts_with(&format!("{flag}="))
-                || lowered.starts_with(&format!("{flag}:"))
-        })
     }
 
     let mut loud = Vec::new();
@@ -1569,7 +1563,7 @@ fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 
 #[cfg(test)]
 mod tests {
-    use super::removal_verified;
+    use super::{is_silent_argument, removal_verified, SILENT_FLAGS};
     use crate::model::{AppEntry, AppSource};
     use crate::ports::{FileSystem, RegistryReader};
     use crate::test_support::{InMemoryFileSystem, MockRegistry};
@@ -1588,5 +1582,30 @@ mod tests {
             ),
             "neither registry key nor uninstaller path must never count as removed"
         );
+    }
+
+    #[test]
+    fn silent_flags_are_unique_and_accept_slash_or_dash_prefixes() {
+        let mut unique = SILENT_FLAGS.to_vec();
+        unique.sort_unstable();
+        unique.dedup();
+        assert_eq!(
+            unique.len(),
+            SILENT_FLAGS.len(),
+            "SILENT_FLAGS must not contain duplicates"
+        );
+        assert!(
+            SILENT_FLAGS
+                .iter()
+                .all(|flag| !flag.starts_with(['/', '-'])),
+            "prefixes are stripped before matching, so stored flags must not carry them"
+        );
+        for argument in ["/S", "-quiet", "/qn", "--verysilent", "/norestart=1"] {
+            assert!(
+                is_silent_argument(argument),
+                "{argument} must be recognized as a silent flag"
+            );
+        }
+        assert!(!is_silent_argument("/repair"));
     }
 }

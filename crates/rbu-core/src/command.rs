@@ -183,8 +183,8 @@ fn parse_quoted(expanded: &str, fs: &dyn FileSystem) -> ParsedCommand {
         };
     }
 
-    // Unterminated quote: keep the remainder as the program rather than
-    // dropping a potentially valid path.
+    // Keep legacy uninstaller strings permissive here; user-configured hook
+    // commands are rejected by `has_unclosed_quote` before reaching this path.
     let program = PathBuf::from(after_quote.trim());
     ParsedCommand {
         program_exists: fs.exists(&program) && !fs.is_dir(&program),
@@ -406,6 +406,79 @@ pub fn tokenize_windows(input: &str) -> Vec<String> {
     arguments
 }
 
+/// True when a double or token-leading single quote is never closed.
+///
+/// Double quotes follow the same backslash-escape rules as [`tokenize_windows`].
+/// Single quotes are treated as delimiters only at the start of a token, so an
+/// apostrophe inside a path such as `C:\Users\O'Brien\tool.exe` stays literal.
+pub(crate) fn has_unclosed_quote(input: &str) -> bool {
+    let mut in_double = false;
+    let mut in_single = false;
+    let mut token_start = true;
+    let mut chars = input.chars().peekable();
+
+    while let Some(ch) = chars.next() {
+        if in_double {
+            match ch {
+                '\\' => {
+                    let mut count = 1;
+                    while chars.peek() == Some(&'\\') {
+                        chars.next();
+                        count += 1;
+                    }
+                    if chars.peek() == Some(&'"') {
+                        chars.next();
+                        if count % 2 == 0 {
+                            in_double = false;
+                        }
+                    }
+                }
+                '"' => {
+                    if chars.peek() == Some(&'"') {
+                        chars.next();
+                    } else {
+                        in_double = false;
+                    }
+                }
+                _ => {}
+            }
+        } else if in_single {
+            if ch == '\'' {
+                in_single = false;
+            }
+        } else {
+            match ch {
+                '\\' => {
+                    let mut count = 1;
+                    while chars.peek() == Some(&'\\') {
+                        chars.next();
+                        count += 1;
+                    }
+                    if chars.peek() == Some(&'"') {
+                        chars.next();
+                        if count % 2 == 0 {
+                            in_double = true;
+                        }
+                    }
+                    token_start = false;
+                }
+                '"' => {
+                    in_double = true;
+                    token_start = false;
+                }
+                '\'' if token_start => {
+                    in_single = true;
+                    token_start = false;
+                }
+                ch if ch.is_whitespace() => token_start = true,
+                _ => token_start = false,
+            }
+        }
+    }
+
+    in_double || in_single
+}
+
 /// Quote one argument for `CreateProcessW` / Windows `CommandLineToArgvW`.
 pub fn quote_argument(argument: &str) -> String {
     if !argument.is_empty() && !argument.chars().any(|ch| ch.is_whitespace() || ch == '"') {
@@ -536,6 +609,28 @@ mod tests {
             tokenize_windows(r#"app.exe "" --x"#),
             vec!["app.exe", "", "--x"]
         );
+    }
+
+    #[test]
+    fn detects_unclosed_quotes_with_windows_escapes() {
+        for invalid in [
+            r#""foo"#,
+            r#"'foo"#,
+            r#"""#,
+            r#"' "#,
+            r#"C:\tools\hook.exe "arg"#,
+        ] {
+            assert!(has_unclosed_quote(invalid), "{invalid:?} is unclosed");
+        }
+        for valid in [
+            r#""C:\Program Files\tool.exe" --flag"#,
+            r#"app.exe "" --x"#,
+            r#"--flag "say \"hi\"" -Dfoo.bar=baz"#,
+            r#"C:\Users\O'Brien\tool.exe"#,
+            r#"tool.exe -Command "Write-Host 'hi'""#,
+        ] {
+            assert!(!has_unclosed_quote(valid), "{valid:?} is balanced");
+        }
     }
 
     #[test]

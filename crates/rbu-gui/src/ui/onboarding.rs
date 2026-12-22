@@ -1,11 +1,11 @@
 //! First-run three-step setup modal. Every control writes a real persisted
 //! preference; there are no demo-only or click-to-select placeholder settings.
 
-use egui::{Align, Context, Id, Label, Layout, RichText, Sense, Ui};
+use egui::{Align, Context, Id, Layout, RichText, Ui};
 
 use crate::theme;
 use crate::ui::{
-    fluent_checkbox, ghost_button, modal, primary_button, secondary_button, section_title,
+    fluent_checkbox_row, ghost_button, modal, primary_button, secondary_button, section_title,
 };
 
 pub const ONBOARDING_MODAL_ID: &str = "rbu.onboarding.modal";
@@ -24,25 +24,13 @@ pub struct OnboardingOutput {
 }
 
 fn toggle_row(ui: &mut Ui, checked: &mut bool, label: &str, tooltip: &str) -> bool {
-    let tokens = *theme::tokens(ui);
-    let mut toggled = false;
-    ui.horizontal(|ui| {
-        let cb = fluent_checkbox(ui, *checked, false, label).on_hover_text(tooltip);
-        if cb.clicked() {
-            toggled = true;
-        }
-        let response = ui.add(
-            Label::new(RichText::new(label).size(12.5).color(tokens.text)).sense(Sense::click()),
-        );
-        if response.clicked() {
-            toggled = true;
-        }
-        response.on_hover_text(tooltip);
-    });
-    if toggled {
+    let clicked = fluent_checkbox_row(ui, *checked, label, true)
+        .on_hover_text(tooltip)
+        .clicked();
+    if clicked {
         *checked = !*checked;
     }
-    toggled
+    clicked
 }
 
 /// Renders the first-run modal while the caller has `onboarding_completed = false`.

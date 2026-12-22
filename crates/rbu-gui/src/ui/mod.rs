@@ -22,11 +22,14 @@ pub mod wizard_ui;
 use std::sync::mpsc::Sender;
 
 use egui::{
-    pos2, Align2, Color32, CornerRadius, FontId, Frame, Key, Margin, Rect, Response, RichText,
-    Sense, Stroke, StrokeKind, Ui, Vec2, WidgetInfo, WidgetType,
+    pos2, Align2, Color32, CornerRadius, FontId, Frame, Margin, Rect, Response, RichText, Sense,
+    Stroke, StrokeKind, Ui, Vec2, WidgetInfo, WidgetType,
 };
-use rbu_core::{AppEntry, CleanupStatus, ConfidenceLevel, QueueItemStatus, StartupEntry};
+use rbu_core::{
+    AppEntry, AppSource, CleanupStatus, ConfidenceLevel, QueueItemStatus, StartupEntry,
+};
 
+use crate::state::filters::AppTag;
 use crate::theme;
 use crate::worker::icons::{startup_icon_spec, IconCache, IconRequest};
 
@@ -37,6 +40,18 @@ pub enum Tone {
     Success,
     Warning,
     Danger,
+    Orphan,
+    Source(AppSource),
+}
+
+/// Shared semantic tone for the user's local tags; the sidebar and note editor
+/// use the same pill triplets as the table's status pills.
+pub fn tag_tone(tag: AppTag) -> Tone {
+    match tag {
+        AppTag::Safe => Tone::Success,
+        AppTag::Bloatware => Tone::Warning,
+        AppTag::Caution => Tone::Danger,
+    }
 }
 
 pub fn tone_color(ui: &Ui, tone: Tone) -> Color32 {
@@ -47,6 +62,8 @@ pub fn tone_color(ui: &Ui, tone: Tone) -> Color32 {
         Tone::Success => tokens.success,
         Tone::Warning => tokens.warning,
         Tone::Danger => tokens.danger,
+        Tone::Orphan => tokens.badge_orphan_fg,
+        Tone::Source(source) => tokens.source_pill(source).text,
     }
 }
 
@@ -58,6 +75,8 @@ pub fn tone_soft(ui: &Ui, tone: Tone) -> Color32 {
         Tone::Success => tokens.success_soft,
         Tone::Warning => tokens.warning_soft,
         Tone::Danger => tokens.danger_soft,
+        Tone::Orphan => tokens.badge_orphan_bg,
+        Tone::Source(source) => tokens.source_pill(source).fill,
     }
 }
 
@@ -70,6 +89,8 @@ pub fn tone_border(ui: &Ui, tone: Tone) -> Color32 {
         Tone::Success => tokens.success_border,
         Tone::Warning => tokens.warning_border,
         Tone::Danger => tokens.danger_border,
+        Tone::Orphan => tokens.badge_orphan_border,
+        Tone::Source(source) => tokens.source_pill(source).border,
     }
 }
 
@@ -104,6 +125,43 @@ const PILL_HEIGHT: f32 = 20.0;
 /// Horizontal text padding inside a pill. With the 1px inside stroke this keeps
 /// the outer width a 7px margin plus stroke produced before.
 const PILL_PADDING_X: f32 = 8.0;
+/// Shared corner radius for every status, source, and active filter pill.
+const PILL_RADIUS: u8 = 9;
+
+fn pill_colors(tokens: &theme::Tokens, tone: Tone) -> (Color32, Color32, Color32) {
+    match tone {
+        Tone::Neutral => (tokens.surface_subtle, tokens.border, tokens.text_muted),
+        Tone::Success => (
+            tokens.badge_signed_bg,
+            tokens.badge_signed_border,
+            tokens.badge_signed_fg,
+        ),
+        Tone::Warning => (
+            tokens.badge_unsigned_bg,
+            tokens.badge_unsigned_border,
+            tokens.badge_unsigned_fg,
+        ),
+        Tone::Danger => (
+            tokens.badge_invalid_bg,
+            tokens.badge_invalid_border,
+            tokens.badge_invalid_fg,
+        ),
+        Tone::Accent => (
+            tokens.badge_protected_bg,
+            tokens.badge_protected_border,
+            tokens.badge_protected_fg,
+        ),
+        Tone::Orphan => (
+            tokens.badge_orphan_bg,
+            tokens.badge_orphan_border,
+            tokens.badge_orphan_fg,
+        ),
+        Tone::Source(source) => {
+            let pill = tokens.source_pill(source);
+            (pill.fill, pill.border, pill.text)
+        }
+    }
+}
 
 pub fn badge(ui: &mut Ui, text: &str, tone: Tone, tooltip: &str) -> Response {
     // Neutral states stay plain text: a pill would read as a status tone.
@@ -112,14 +170,53 @@ pub fn badge(ui: &mut Ui, text: &str, tone: Tone, tooltip: &str) -> Response {
             .label(RichText::new(text).size(11.0).color(theme::faint(ui)))
             .on_hover_text(tooltip);
     }
+    let tokens = theme::tokens(ui);
+    let (fill, border, color) = pill_colors(tokens, tone);
     painted_pill(
         ui,
         text,
-        tone_soft(ui, tone),
-        tone_border(ui, tone),
-        tone_color(ui, tone),
+        theme::PillColors {
+            fill,
+            border,
+            text: color,
+        },
+        Sense::hover(),
         tooltip,
     )
+}
+
+/// Compact status pill shared by the Applications table's Source, Certificate
+/// and Quiet columns. Unlike [`badge`], Neutral is a real pill (muted surface,
+/// faint border) so pending/unknown states keep the same geometry as colored
+/// statuses without borrowing their tone.
+pub fn table_pill(ui: &mut Ui, text: &str, tone: Tone, tooltip: &str) -> Response {
+    let tokens = theme::tokens(ui);
+    let (fill, border, color) = pill_colors(tokens, tone);
+    painted_pill(
+        ui,
+        text,
+        theme::PillColors {
+            fill,
+            border,
+            text: color,
+        },
+        Sense::hover(),
+        tooltip,
+    )
+}
+
+/// Clickable pill using the same geometry and token triplet as [`table_pill`].
+pub fn pill_button(
+    ui: &mut Ui,
+    text: &str,
+    colors: theme::PillColors,
+    selected: bool,
+    tooltip: &str,
+) -> Response {
+    let response = painted_pill(ui, text, colors, Sense::click(), tooltip);
+    response.widget_info(|| WidgetInfo::selected(WidgetType::Checkbox, true, selected, text));
+    focus_ring(ui, &response, PILL_RADIUS);
+    response
 }
 
 /// Compact painted pill with an explicit height and a width hugging the text.
@@ -129,29 +226,32 @@ pub fn badge(ui: &mut Ui, text: &str, tone: Tone, tooltip: &str) -> Response {
 fn painted_pill(
     ui: &mut Ui,
     text: &str,
-    fill: Color32,
-    border: Color32,
-    color: Color32,
+    colors: theme::PillColors,
+    sense: Sense,
     tooltip: &str,
 ) -> Response {
     let galley = ui.painter().layout_no_wrap(
         text.to_owned(),
         FontId::new(11.0, theme::semibold_family()),
-        color,
+        colors.text,
     );
     let width = (galley.size().x + 2.0 * PILL_PADDING_X).ceil();
-    let (rect, response) = ui.allocate_exact_size(Vec2::new(width, PILL_HEIGHT), Sense::hover());
-    let radius = CornerRadius::same(9);
-    ui.painter().rect_filled(rect, radius, fill);
-    ui.painter()
-        .rect_stroke(rect, radius, Stroke::new(1.0, border), StrokeKind::Inside);
+    let (rect, response) = ui.allocate_exact_size(Vec2::new(width, PILL_HEIGHT), sense);
+    let radius = CornerRadius::same(PILL_RADIUS);
+    ui.painter().rect_filled(rect, radius, colors.fill);
+    ui.painter().rect_stroke(
+        rect,
+        radius,
+        Stroke::new(1.0, colors.border),
+        StrokeKind::Inside,
+    );
     ui.painter().galley(
         pos2(
             rect.center().x - galley.size().x / 2.0,
             rect.center().y - galley.size().y / 2.0,
         ),
         galley,
-        color,
+        colors.text,
     );
     response.on_hover_text(tooltip)
 }
@@ -414,47 +514,17 @@ pub fn neutral_toggle_chip(ui: &mut Ui, active: bool, text: &str, tooltip: &str)
 /// Toned capsule chip; `chip` keeps the accent tone for legacy callers.
 pub fn chip_toned(ui: &mut Ui, active: bool, tone: Tone, text: &str, tooltip: &str) -> Response {
     let tokens = *theme::tokens(ui);
-    let tone_color = tone_color(ui, tone);
-    let dark = ui.visuals().dark_mode;
-    let active_fill = match tone {
-        Tone::Neutral => tokens.sunken,
-        _ => tint(tone_color, if dark { 42 } else { 24 }),
+    let colors = if active {
+        let (fill, border, text) = pill_colors(&tokens, tone);
+        theme::PillColors { fill, border, text }
+    } else {
+        theme::PillColors {
+            fill: Color32::TRANSPARENT,
+            border: tokens.border,
+            text: tokens.text_muted,
+        }
     };
-    let active_hover_fill = match tone {
-        Tone::Neutral => tokens.sunken,
-        _ => tint(tone_color, if dark { 56 } else { 34 }),
-    };
-    let active_border = tokens.hairline;
-    painted_chip(
-        ui,
-        text,
-        tooltip,
-        ChipVisual {
-            active,
-            fill: if active {
-                active_fill
-            } else {
-                Color32::TRANSPARENT
-            },
-            hover_fill: if active {
-                active_hover_fill
-            } else {
-                tokens.overlay_hover
-            },
-            border: if active { active_border } else { tokens.border },
-            hover_border: if active {
-                active_border
-            } else {
-                tokens.control_border_hover
-            },
-            text: if active {
-                tone_color
-            } else {
-                tokens.text_muted
-            },
-            check: None,
-        },
-    )
+    pill_button(ui, text, colors, active, tooltip)
 }
 
 pub fn chip(ui: &mut Ui, selected: bool, text: &str, tooltip: &str) -> Response {
@@ -560,66 +630,100 @@ pub fn fluent_checkbox(
 ) -> Response {
     let tokens = *theme::tokens(ui);
     let enabled = ui.is_enabled();
-    let (rect, mut response) = ui.allocate_exact_size(Vec2::splat(16.0), Sense::click());
-    let hovered = response.hovered();
+    let (rect, response) = ui.allocate_exact_size(Vec2::splat(16.0), Sense::click());
+    let hovered = enabled && response.hovered();
+    let active = enabled && response.is_pointer_button_down_on();
     let radius = CornerRadius::same(4);
     let marked = checked || indeterminate;
     if marked {
-        let fill = if hovered {
+        let fill = if !enabled {
+            tokens.text_faint
+        } else if active {
+            tokens.accent_pressed
+        } else if hovered {
             tokens.accent_hover
         } else {
             tokens.accent
         };
         ui.painter().rect_filled(rect, radius, fill);
     } else {
-        ui.painter().rect_filled(
-            rect,
-            radius,
-            if hovered {
-                tokens.hover
-            } else {
-                tokens.surface
-            },
-        );
-        ui.painter().rect_stroke(
-            rect,
-            radius,
-            Stroke::new(
-                1.25,
-                if hovered {
-                    tokens.control_border_hover
-                } else {
-                    tokens.control_border
-                },
-            ),
-            StrokeKind::Inside,
-        );
+        let fill = if !enabled {
+            tokens.surface_subtle
+        } else if active {
+            tokens.pressed
+        } else if hovered {
+            tokens.hover
+        } else {
+            tokens.surface
+        };
+        let border = if !enabled {
+            tokens.border
+        } else if hovered || active {
+            tokens.control_border_hover
+        } else {
+            tokens.control_border
+        };
+        ui.painter().rect_filled(rect, radius, fill);
+        ui.painter()
+            .rect_stroke(rect, radius, Stroke::new(1.25, border), StrokeKind::Inside);
     }
+    let mark_color = if enabled {
+        Color32::WHITE
+    } else {
+        tokens.surface
+    };
     if checked && !indeterminate {
-        paint_check(ui, rect.center(), Color32::WHITE, 1.6);
+        paint_check(ui, rect.center(), mark_color, 1.6);
     } else if indeterminate {
         ui.painter().line_segment(
             [
                 pos2(rect.center().x - 4.0, rect.center().y),
                 pos2(rect.center().x + 4.0, rect.center().y),
             ],
-            Stroke::new(1.6, Color32::WHITE),
+            Stroke::new(1.6, mark_color),
         );
     }
-    if response.has_focus() {
-        ui.painter().rect_stroke(
-            rect.expand(1.5),
-            CornerRadius::same(5),
-            Stroke::new(1.5, tokens.focus),
-            StrokeKind::Outside,
+    focus_ring(ui, &response, 4);
+    response.widget_info(|| {
+        if indeterminate {
+            // `selected: None` makes egui emit AccessKit `Toggled::Mixed`.
+            let mut info = WidgetInfo::new(WidgetType::Checkbox);
+            info.enabled = enabled;
+            info.label = (!access_label.is_empty()).then(|| access_label.to_owned());
+            info
+        } else {
+            WidgetInfo::selected(WidgetType::Checkbox, enabled, checked, access_label)
+        }
+    });
+    response
+}
+
+/// Fluent checkbox with a clickable label in one row.
+///
+/// The returned response is the union of the box and the label, so callers can
+/// use `.clicked()` for pointer and Space/Enter activation and attach a tooltip
+/// to the whole row.
+pub fn fluent_checkbox_row(ui: &mut Ui, checked: bool, label: &str, enabled: bool) -> Response {
+    let tokens = *theme::tokens(ui);
+    ui.horizontal(|ui| {
+        let checkbox = if enabled {
+            fluent_checkbox(ui, checked, false, label)
+        } else {
+            ui.add_enabled_ui(false, |ui| fluent_checkbox(ui, checked, false, label))
+                .inner
+        };
+        let color = if enabled {
+            tokens.text
+        } else {
+            tokens.text_faint
+        };
+        let label_response = ui.add_enabled(
+            enabled,
+            egui::Label::new(RichText::new(label).size(12.5).color(color)).sense(Sense::click()),
         );
-    }
-    response
-        .widget_info(|| WidgetInfo::selected(WidgetType::Checkbox, enabled, marked, access_label));
-    if response.has_focus() && enabled && ui.input(|input| input.key_pressed(Key::Space)) {
-        response.mark_changed();
-    }
-    response
+        checkbox.union(label_response)
+    })
+    .inner
 }
 
 /// Widget visuals for a row of secondary buttons, applied to `ui` in place.
@@ -1057,57 +1161,209 @@ mod tests {
     }
 
     #[test]
-    fn active_toned_chips_use_translucent_fills_and_hairline_borders() {
+    fn active_toned_chips_match_table_pill_triplets_in_both_themes() {
         for theme in THEMES {
             let dark = theme == crate::state::settings::ThemeSetting::Dark;
             let tokens = theme::tokens_for(dark);
-            let shapes = paint(600.0, 200.0, theme, |ui| {
-                for (tone, label) in [
-                    (Tone::Danger, "Invalid uninstallers"),
-                    (Tone::Warning, "Unsigned"),
-                    (Tone::Accent, "Protected"),
-                ] {
+            let cases = [
+                (
+                    Tone::Danger,
+                    "Invalid uninstallers",
+                    theme::PillColors {
+                        fill: tokens.badge_invalid_bg,
+                        border: tokens.badge_invalid_border,
+                        text: tokens.badge_invalid_fg,
+                    },
+                ),
+                (
+                    Tone::Warning,
+                    "Unsigned",
+                    theme::PillColors {
+                        fill: tokens.badge_unsigned_bg,
+                        border: tokens.badge_unsigned_border,
+                        text: tokens.badge_unsigned_fg,
+                    },
+                ),
+                (
+                    Tone::Accent,
+                    "Protected",
+                    theme::PillColors {
+                        fill: tokens.badge_protected_bg,
+                        border: tokens.badge_protected_border,
+                        text: tokens.badge_protected_fg,
+                    },
+                ),
+            ];
+            for (tone, label, expected) in cases {
+                let chips = paint(600.0, 200.0, theme, |ui| {
                     chip_toned(ui, true, tone, label, "tip");
+                });
+                let pills = paint(600.0, 200.0, theme, |ui| {
+                    table_pill(ui, label, tone, "tip");
+                });
+                for shapes in [&chips, &pills] {
+                    let text_rect = shapes
+                        .iter()
+                        .find_map(|clipped| match &clipped.shape {
+                            egui::Shape::Text(text) if text.galley.text() == label => {
+                                Some(egui::Rect::from_min_size(text.pos, text.galley.size()))
+                            }
+                            _ => None,
+                        })
+                        .expect("pill label");
+                    let rect = shapes
+                        .iter()
+                        .find_map(|clipped| match &clipped.shape {
+                            egui::Shape::Rect(rect)
+                                if rect.fill == expected.fill
+                                    && rect.corner_radius.nw == 9
+                                    && (rect.rect.height() - 20.0).abs() < 0.1
+                                    && rect.rect.contains(text_rect.center()) =>
+                            {
+                                Some(rect.rect)
+                            }
+                            _ => None,
+                        })
+                        .unwrap_or_else(|| {
+                            panic!("{theme:?}: {label} does not use its badge fill")
+                        });
+                    assert!(
+                        shapes.iter().any(|clipped| match &clipped.shape {
+                            egui::Shape::Rect(outer) => {
+                                outer.rect == rect
+                                    && outer.stroke.width == 1.0
+                                    && outer.stroke.color == expected.border
+                            }
+                            _ => false,
+                        }),
+                        "{theme:?}: {label} does not use its 1px badge border"
+                    );
+                    let runs = crate::test_support::text_runs(shapes, label);
+                    assert!(
+                        runs.iter().any(|run| run.is_exactly(expected.text)),
+                        "{theme:?}: {label} text is not {:?}",
+                        expected.text
+                    );
                 }
+            }
+        }
+    }
+
+    fn checkbox_fill(shapes: &[egui::epaint::ClippedShape], fill: Color32) -> bool {
+        shapes.iter().any(|clipped| match &clipped.shape {
+            egui::Shape::Rect(rect) => {
+                (rect.rect.width() - 16.0).abs() < 0.01
+                    && (rect.rect.height() - 16.0).abs() < 0.01
+                    && rect.fill == fill
+            }
+            _ => false,
+        })
+    }
+
+    fn checkbox_outline(shapes: &[egui::epaint::ClippedShape], color: Color32) -> bool {
+        shapes.iter().any(|clipped| match &clipped.shape {
+            egui::Shape::Rect(rect) => {
+                (rect.rect.width() - 16.0).abs() < 0.01
+                    && (rect.rect.height() - 16.0).abs() < 0.01
+                    && rect.stroke.color == color
+            }
+            _ => false,
+        })
+    }
+
+    #[test]
+    fn fluent_checkbox_renders_all_states_in_both_themes() {
+        for theme in THEMES {
+            let dark = theme == crate::state::settings::ThemeSetting::Dark;
+            let tokens = theme::tokens_for(dark);
+
+            let checked = paint(160.0, 80.0, theme, |ui| {
+                let response = fluent_checkbox(ui, true, false, "Checked");
+                assert!(response.enabled());
             });
-            let chips: Vec<Color32> = shapes
+            assert!(
+                checkbox_fill(&checked, tokens.accent),
+                "{theme:?}: checked box must paint the Fluent accent fill"
+            );
+            let check_strokes = checked
                 .iter()
-                .filter_map(|clipped| match &clipped.shape {
-                    egui::Shape::Rect(rect)
-                        if rect.corner_radius.nw == 13
-                            && (rect.rect.height() - 26.0).abs() < 0.1
-                            && rect.fill.a() > 0 =>
-                    {
-                        Some(rect.fill)
-                    }
-                    _ => None,
+                .filter(|clipped| {
+                    matches!(
+                        &clipped.shape,
+                        egui::Shape::LineSegment { stroke, .. }
+                            if stroke.color == Color32::WHITE && (stroke.width - 1.6).abs() < 0.01
+                    )
                 })
-                .collect();
-            assert_eq!(chips.len(), 3, "{theme:?}: expected three active chips");
-            for fill in chips {
-                assert!(
-                    fill.a() < 255,
-                    "{theme:?}: active chip fill must be a soft translucent tint, got {fill:?}"
-                );
-            }
-            let strokes: Vec<(Color32, f32)> = shapes
-                .iter()
-                .filter_map(|clipped| match &clipped.shape {
+                .count();
+            assert!(
+                check_strokes >= 2,
+                "{theme:?}: checked box must paint the white vector checkmark"
+            );
+
+            let unchecked = paint(160.0, 80.0, theme, |ui| {
+                let _ = fluent_checkbox(ui, false, false, "Unchecked");
+            });
+            assert!(
+                checkbox_fill(&unchecked, tokens.surface)
+                    && checkbox_outline(&unchecked, tokens.control_border),
+                "{theme:?}: unchecked box must use the surface fill and control outline"
+            );
+
+            let mixed = paint(160.0, 80.0, theme, |ui| {
+                let _ = fluent_checkbox(ui, false, true, "Partially selected");
+            });
+            assert!(
+                checkbox_fill(&mixed, tokens.accent),
+                "{theme:?}: indeterminate box must keep the accent fill"
+            );
+            assert!(
+                mixed.iter().any(|clipped| matches!(
+                    &clipped.shape,
+                    egui::Shape::LineSegment { stroke, .. }
+                        if stroke.color == Color32::WHITE && (stroke.width - 1.6).abs() < 0.01
+                )),
+                "{theme:?}: indeterminate box must paint the white dash"
+            );
+        }
+    }
+
+    #[test]
+    fn disabled_fluent_checkbox_uses_muted_palette_and_shared_focus_ring() {
+        for theme in THEMES {
+            let dark = theme == crate::state::settings::ThemeSetting::Dark;
+            let tokens = theme::tokens_for(dark);
+            let disabled = paint(160.0, 80.0, theme, |ui| {
+                ui.add_enabled_ui(false, |ui| {
+                    let response = fluent_checkbox(ui, true, false, "Disabled");
+                    assert!(!response.enabled());
+                });
+            });
+            assert!(
+                !checkbox_fill(&disabled, tokens.accent),
+                "{theme:?}: disabled checked box must not paint the enabled accent"
+            );
+            assert!(
+                disabled.iter().any(|clipped| matches!(
+                    &clipped.shape,
                     egui::Shape::Rect(rect)
-                        if rect.corner_radius.nw == 13
-                            && (rect.rect.height() - 26.0).abs() < 0.1
-                            && rect.stroke.width > 0.0 =>
-                    {
-                        Some((rect.stroke.color, rect.stroke.width))
-                    }
-                    _ => None,
-                })
-                .collect();
-            assert_eq!(strokes.len(), 3, "{theme:?}: expected three chip outlines");
-            for (stroke, width) in strokes {
-                assert_eq!(stroke, tokens.hairline);
-                assert!((width - 1.0).abs() < f32::EPSILON);
-            }
+                        if (rect.rect.width() - 16.0).abs() < 0.01
+                            && (rect.rect.height() - 16.0).abs() < 0.01
+                            && rect.fill.a() > 0
+                            && rect.fill.a() < 255
+                )),
+                "{theme:?}: disabled checked box must be painted with the faded muted fill"
+            );
+
+            let focused = paint(160.0, 80.0, theme, |ui| {
+                let response = fluent_checkbox(ui, false, false, "Focused");
+                response.request_focus();
+            });
+            assert!(
+                stroke_widths(&focused, tokens.focus)
+                    .iter()
+                    .any(|width| *width >= 1.5),
+                "{theme:?}: focused checkbox must paint the shared 1.5px focus ring"
+            );
         }
     }
 }

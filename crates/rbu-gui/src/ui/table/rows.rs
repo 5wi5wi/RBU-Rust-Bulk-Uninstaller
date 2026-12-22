@@ -7,6 +7,8 @@ use super::*;
 pub(super) const GROUP_HEADER_HEIGHT: f32 = 30.0;
 /// Mirrors the master animation table's 80ms hover pairing.
 const HOVER_ANIM_SECONDS: f32 = 0.08;
+/// Width of a row's left status accent.
+const STATUS_RAIL_WIDTH: f32 = 3.0;
 
 /// One painted group header's visible rectangle, registered for click/hover
 /// after the virtualized body finishes.
@@ -41,7 +43,7 @@ pub(super) struct RowView<'a> {
     pub actions: &'a mut Vec<RowAction>,
 }
 
-/// Muted 3px status rail tone for one row. Precedence keeps an unusable
+/// Vivid status rail accent for one row. Precedence keeps an unusable
 /// uninstaller/signature and a dead registry entry in the danger tone, then
 /// surfaces protection ahead of the certificate/orphan warnings.
 fn status_rail_color(
@@ -53,13 +55,15 @@ fn status_rail_color(
         || model.is_dead_registry(&app.id)
         || app.certificate_status == CertificateStatus::Invalid
     {
-        Some(tokens.danger)
+        Some(tokens.rail_danger)
     } else if model.is_protected(&app.id) {
-        Some(tokens.accent)
-    } else if app.is_orphaned || app.certificate_status == CertificateStatus::Unsigned {
-        Some(tokens.warning)
+        Some(tokens.rail_info)
+    } else if app.is_orphaned {
+        Some(tokens.rail_danger)
+    } else if app.certificate_status == CertificateStatus::Unsigned {
+        Some(tokens.rail_warning)
     } else if app.certificate_status == CertificateStatus::Valid {
-        Some(tokens.success)
+        Some(tokens.rail_success)
     } else {
         None
     }
@@ -146,9 +150,9 @@ pub(super) fn row(
             row_painter.rect_filled(
                 Rect::from_min_size(
                     pos2(view.table_rect.left(), rect.top()),
-                    Vec2::new(3.0, rect.height()),
+                    Vec2::new(STATUS_RAIL_WIDTH, rect.height()),
                 ),
-                0.0,
+                CornerRadius::ZERO,
                 color,
             );
         }
@@ -160,7 +164,7 @@ pub(super) fn row(
             // themes; `accent` only reaches 2.31:1 on the dark one.
             row_painter.rect_filled(
                 Rect::from_min_size(
-                    pos2(view.table_rect.left() + 5.0, rect.top()),
+                    pos2(view.table_rect.left() + STATUS_RAIL_WIDTH + 2.0, rect.top()),
                     Vec2::new(3.0, rect.height()),
                 ),
                 0.0,
@@ -310,12 +314,7 @@ pub(super) fn row(
     }
     if view.columns.source {
         row.col(|ui| {
-            ui.label(
-                RichText::new(source_label(view.app.source))
-                    .size(11.5)
-                    .color(view.tokens.text_muted),
-            )
-            .on_hover_text(source_label(view.app.source));
+            source_cell(ui, view.app);
         });
     }
     if view.columns.certificate {
@@ -339,7 +338,10 @@ pub(super) fn row(
     }
 
     let response = row.response();
-    if response.clicked() || response.secondary_clicked() {
+    // Only a primary click focuses the row. A secondary click owns the context
+    // menu; routing it through Focus would open the Inspector and reflow the
+    // table columns while the popup is opening.
+    if response.clicked() {
         // A Shift+Click anywhere on the row extends the range from
         // the anchor; a plain click only moves the inspector.
         if view.shift_held {
@@ -361,8 +363,9 @@ fn boot_cell(
 ) {
     use crate::state::startup::StartupPresence;
     let color = match presence {
-        StartupPresence::Enabled(_) => tokens.success,
-        StartupPresence::Disabled | StartupPresence::None => tokens.text_faint,
+        StartupPresence::Enabled(_) => tokens.boot_enabled,
+        StartupPresence::Disabled => tokens.boot_disabled,
+        StartupPresence::None => tokens.text_faint,
     };
     let tooltip = boot_tooltip(presence);
     let (rect, response) =
@@ -373,33 +376,50 @@ fn boot_cell(
                 ui.painter()
                     .layout_no_wrap("—".to_owned(), FontId::proportional(11.5), color);
             ui.painter().galley(
-                pos2(rect.left(), rect.center().y - galley.size().y / 2.0),
+                pos2(
+                    rect.center().x - galley.size().x / 2.0,
+                    rect.center().y - galley.size().y / 2.0,
+                ),
                 galley,
                 color,
             );
         }
         StartupPresence::Enabled(_) | StartupPresence::Disabled => {
-            let cx = rect.left() + 12.0;
-            let cy = rect.center().y;
-            let upper = vec![
-                pos2(cx - 1.5, cy - 6.0),
-                pos2(cx + 4.5, cy - 6.0),
-                pos2(cx + 0.5, cy - 0.5),
-                pos2(cx - 3.5, cy - 0.5),
-            ];
-            let lower = vec![
-                pos2(cx + 3.5, cy + 0.5),
-                pos2(cx + 0.5, cy + 6.5),
-                pos2(cx - 4.5, cy + 6.5),
-                pos2(cx - 0.5, cy + 0.5),
-            ];
-            ui.painter()
-                .add(egui::Shape::convex_polygon(upper, color, Stroke::NONE));
-            ui.painter()
-                .add(egui::Shape::convex_polygon(lower, color, Stroke::NONE));
+            paint_power_icon(ui.painter(), rect.center(), color);
         }
     }
     response.on_hover_text(tooltip.as_ref());
+}
+
+/// Crisp 12px power glyph: an open 9px circle with a centered top stem, both
+/// drawn as 1.5px strokes around a half-pixel-snapped centre.
+fn paint_power_icon(painter: &egui::Painter, center: egui::Pos2, color: Color32) {
+    let center = pos2(
+        (center.x * 2.0).round() / 2.0,
+        (center.y * 2.0).round() / 2.0,
+    );
+    let stroke = Stroke::new(1.5, color);
+    let circle_center = pos2(center.x, center.y + 0.75);
+    let radius = 4.5;
+    let start = (-60.0_f32).to_radians();
+    let end = 240.0_f32.to_radians();
+    let steps = 32;
+    let mut arc = Vec::with_capacity(steps + 1);
+    for step in 0..=steps {
+        let angle = start + (end - start) * step as f32 / steps as f32;
+        arc.push(pos2(
+            circle_center.x + radius * angle.cos(),
+            circle_center.y + radius * angle.sin(),
+        ));
+    }
+    painter.add(egui::Shape::line(arc, stroke));
+    painter.add(egui::Shape::line(
+        vec![
+            pos2(center.x, center.y - 5.25),
+            pos2(center.x, center.y - 0.5),
+        ],
+        stroke,
+    ));
 }
 
 fn boot_tooltip(
@@ -407,9 +427,11 @@ fn boot_tooltip(
 ) -> std::borrow::Cow<'static, str> {
     use crate::state::startup::StartupPresence;
     match presence {
-        StartupPresence::Enabled(1) => std::borrow::Cow::Borrowed("Runs at startup (1 enabled)"),
+        StartupPresence::Enabled(1) => {
+            std::borrow::Cow::Borrowed("Starts with Windows (1 enabled)")
+        }
         StartupPresence::Enabled(count) => {
-            std::borrow::Cow::Owned(format!("Runs at startup ({count} enabled)"))
+            std::borrow::Cow::Owned(format!("Starts with Windows ({count} enabled)"))
         }
         StartupPresence::Disabled => std::borrow::Cow::Borrowed("Startup entry disabled"),
         StartupPresence::None => std::borrow::Cow::Borrowed("No startup entry linked"),
@@ -510,64 +532,72 @@ pub(super) fn group_header(
     });
 }
 
-fn certificate_cell(ui: &mut Ui, status: CertificateStatus, verifying: bool) {
-    let tokens = *theme::tokens(ui);
-    // Inline progress for the one row being checked; the tone dot keeps the cell
-    // readable while the worker runs WinVerifyTrust off the UI thread.
-    if verifying {
-        status_dot_label(
+fn source_cell(ui: &mut Ui, app: &AppEntry) {
+    if app.is_orphaned || app.source == AppSource::Orphaned {
+        table_pill(
             ui,
-            tokens.accent,
+            "Orphaned",
+            Tone::Orphan,
+            "No registered install location",
+        );
+        return;
+    }
+    let label = source_label(app.source);
+    table_pill(ui, label, Tone::Source(app.source), label);
+}
+
+fn certificate_cell(ui: &mut Ui, status: CertificateStatus, verifying: bool) {
+    // Inline progress shares the neutral pill geometry while the worker runs
+    // WinVerifyTrust off the UI thread.
+    if verifying {
+        table_pill(
+            ui,
             "Checking…",
-            tokens.text_muted,
+            Tone::Neutral,
             "Verifying the Authenticode signature of the uninstaller",
         );
         return;
     }
     match status {
-        CertificateStatus::Valid => status_dot_label(
+        CertificateStatus::Valid => table_pill(
             ui,
-            tokens.success,
             "Signed",
-            tokens.text_muted,
+            Tone::Success,
             "Authenticode status of the uninstaller",
         ),
-        CertificateStatus::Unsigned => {
-            badge(
-                ui,
-                "Unsigned",
-                Tone::Warning,
-                "The uninstaller is not code-signed",
-            );
-        }
-        CertificateStatus::Invalid => {
-            badge(
-                ui,
-                "Invalid",
-                Tone::Danger,
-                "The uninstaller signature is invalid",
-            );
-        }
-        CertificateStatus::Unchecked => {
-            ui.label(
-                RichText::new("Unchecked")
-                    .size(11.0)
-                    .color(tokens.text_faint),
-            )
-            .on_hover_text("Authenticode status has not been checked yet");
-        }
-    }
+        CertificateStatus::Unsigned => table_pill(
+            ui,
+            "Unsigned",
+            Tone::Warning,
+            "The uninstaller is not code-signed",
+        ),
+        CertificateStatus::Invalid => table_pill(
+            ui,
+            "Invalid",
+            Tone::Danger,
+            "The uninstaller signature is invalid",
+        ),
+        CertificateStatus::Unchecked => table_pill(
+            ui,
+            "Unchecked",
+            Tone::Neutral,
+            "Authenticode status has not been checked yet",
+        ),
+    };
 }
 
 fn quiet_cell(ui: &mut Ui, support: QuietSupport) {
-    let tokens = *theme::tokens(ui);
     match support {
         QuietSupport::Supported => {
-            ui.label(RichText::new("Quiet").size(11.5).color(tokens.text_muted))
-                .on_hover_text("A silent uninstall command is known");
+            table_pill(
+                ui,
+                "Quiet",
+                Tone::Accent,
+                "A silent uninstall command is known",
+            );
         }
         QuietSupport::Uncertain => {
-            badge(
+            table_pill(
                 ui,
                 "Maybe",
                 Tone::Warning,
@@ -575,19 +605,15 @@ fn quiet_cell(ui: &mut Ui, support: QuietSupport) {
             );
         }
         QuietSupport::Unsupported => {
-            // A category, not a status: recessed neutral pill, no tone.
-            painted_pill(
+            table_pill(
                 ui,
                 "Interactive",
-                tokens.surface_subtle,
-                tokens.border,
-                tokens.text_muted,
+                Tone::Neutral,
                 "The uninstaller requires interaction",
             );
         }
         QuietSupport::Unknown => {
-            ui.label(RichText::new("Unknown").size(11.0).color(tokens.text_faint))
-                .on_hover_text(quiet_label(support));
+            table_pill(ui, "Unknown", Tone::Neutral, quiet_label(support));
         }
     }
 }
@@ -751,28 +777,19 @@ struct NamePill {
     color: Color32,
 }
 
-/// The exception states a row names beside the app: orphaned, protected.
+/// The exception states a row names beside the app: protected.
 ///
-/// `DESIGN.md` allows a badge only for the exception, so neither pill appears
-/// for the default state.
+/// `DESIGN.md` allows a badge only for the exception, so no pill appears for
+/// the default state.
 fn name_pills(app: &AppEntry, model: &AppListModel, tokens: &theme::Tokens) -> Vec<NamePill> {
     let mut pills = Vec::new();
-    if app.is_orphaned {
-        pills.push(NamePill {
-            text: "Orphaned",
-            width: 58.0,
-            fill: tokens.warning_soft,
-            border: tokens.warning_border,
-            color: tokens.warning,
-        });
-    }
     if model.is_protected(&app.id) {
         pills.push(NamePill {
             text: "Protected",
             width: 62.0,
-            fill: tokens.accent_soft,
-            border: tokens.accent_border,
-            color: tokens.accent_text,
+            fill: tokens.badge_protected_bg,
+            border: tokens.badge_protected_border,
+            color: tokens.badge_protected_fg,
         });
     }
     pills
@@ -820,15 +837,132 @@ mod tests {
 
         let pills = name_pills(&app, &model, theme::tokens_for(false));
         let widths: Vec<f32> = pills.iter().map(|pill| pill.width).collect();
-        assert_eq!(widths, [58.0, 62.0]);
+        assert_eq!(widths, [62.0], "Orphaned belongs in Source, not Name");
         let has_note = model.note_for(&app).is_some();
         assert!(has_note);
-        assert_eq!(name_cell_reserved(&pills, has_note), 139.0);
-        assert_eq!(name_cell_reserved(&pills, false), 132.0);
+        assert_eq!(name_cell_reserved(&pills, has_note), 75.0);
+        assert_eq!(name_cell_reserved(&pills, false), 68.0);
     }
 
     #[test]
-    fn status_rails_use_muted_semantic_tones_with_expected_precedence() {
+    fn orphaned_source_cell_uses_the_danger_pill_in_both_themes() {
+        use crate::state::settings::ThemeSetting;
+        use crate::test_support::{paint, text_color, texts};
+
+        for theme_setting in THEMES {
+            let mut app = AppEntry::new("alpha", "Alpha", AppSource::Registry);
+            app.is_orphaned = true;
+            let tokens = theme::tokens_for(theme_setting == ThemeSetting::Dark);
+            let shapes = paint(120.0, 40.0, theme_setting, |ui| {
+                source_cell(ui, &app);
+            });
+            assert!(
+                texts(&shapes).iter().any(|(text, _)| text == "Orphaned"),
+                "{theme_setting:?}: Orphaned source label missing"
+            );
+            assert_eq!(
+                text_color(&shapes, "Orphaned"),
+                Some(tokens.badge_invalid_fg),
+                "{theme_setting:?}: Orphaned pill text must use the danger foreground"
+            );
+            let pill = shapes.iter().find_map(|clipped| match &clipped.shape {
+                egui::Shape::Rect(rect)
+                    if rect.fill == tokens.badge_invalid_bg
+                        && rect.stroke.width == 0.0
+                        && rect.corner_radius.nw == 9
+                        && (rect.rect.height() - 20.0).abs() < 0.01 =>
+                {
+                    Some(rect.rect)
+                }
+                _ => None,
+            });
+            assert!(
+                pill.is_some(),
+                "{theme_setting:?}: Orphaned must paint the shared danger pill"
+            );
+            let pill = pill.expect("pill rect was checked above");
+            assert!(
+                shapes.iter().any(|clipped| match &clipped.shape {
+                    egui::Shape::Rect(rect) => {
+                        rect.rect == pill
+                            && rect.stroke.width == 1.0
+                            && rect.stroke.color == tokens.badge_invalid_border
+                    }
+                    _ => false,
+                }),
+                "{theme_setting:?}: Orphaned pill needs its danger hairline border"
+            );
+        }
+    }
+
+    #[test]
+    fn every_source_cell_paints_its_compact_toned_pill() {
+        use crate::state::settings::ThemeSetting;
+        use crate::test_support::{paint, text_color, texts};
+
+        let sources = [
+            AppSource::Registry,
+            AppSource::Msi,
+            AppSource::AppX,
+            AppSource::Winget,
+            AppSource::Scoop,
+            AppSource::Chocolatey,
+            AppSource::Steam,
+            AppSource::Epic,
+            AppSource::Gog,
+            AppSource::Ea,
+            AppSource::Ubisoft,
+            AppSource::Orphaned,
+        ];
+        for theme_setting in THEMES {
+            let tokens = theme::tokens_for(theme_setting == ThemeSetting::Dark);
+            for source in sources {
+                let app = AppEntry::new("app", "App", source);
+                let expected = tokens.source_pill(source);
+                let label = source_label(source);
+                let shapes = paint(180.0, 40.0, theme_setting, |ui| {
+                    source_cell(ui, &app);
+                });
+                assert!(
+                    texts(&shapes).iter().any(|(text, _)| text == label),
+                    "{theme_setting:?}: {source:?} pill label missing"
+                );
+                assert_eq!(
+                    text_color(&shapes, label),
+                    Some(expected.text),
+                    "{theme_setting:?}: {source:?} pill text colour mismatch"
+                );
+                let fill = shapes.iter().find_map(|clipped| match &clipped.shape {
+                    egui::Shape::Rect(rect)
+                        if rect.fill == expected.fill
+                            && rect.stroke.width == 0.0
+                            && rect.corner_radius.nw == 9
+                            && (rect.rect.height() - 20.0).abs() < 0.01 =>
+                    {
+                        Some(rect.rect)
+                    }
+                    _ => None,
+                });
+                let fill = fill.unwrap_or_else(|| {
+                    panic!("{theme_setting:?}: {source:?} pill fill rectangle missing")
+                });
+                assert!(
+                    shapes.iter().any(|clipped| match &clipped.shape {
+                        egui::Shape::Rect(rect) => {
+                            rect.rect == fill
+                                && rect.stroke.width == 1.0
+                                && rect.stroke.color == expected.border
+                        }
+                        _ => false,
+                    }),
+                    "{theme_setting:?}: {source:?} pill hairline border mismatch"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn status_rails_use_vivid_semantic_accents_with_expected_precedence() {
         use crate::state::settings::ThemeSetting;
         use rbu_core::CertificateStatus;
         use std::collections::BTreeMap;
@@ -845,34 +979,39 @@ mod tests {
             valid.certificate_status = CertificateStatus::Valid;
             assert_eq!(
                 status_rail_color(tokens, &valid, &empty),
-                Some(tokens.success)
+                Some(tokens.rail_success)
             );
 
             let mut unsigned = usable.clone();
             unsigned.certificate_status = CertificateStatus::Unsigned;
             assert_eq!(
                 status_rail_color(tokens, &unsigned, &empty),
-                Some(tokens.warning)
+                Some(tokens.rail_warning)
             );
 
             let mut orphaned = usable.clone();
             orphaned.is_orphaned = true;
             assert_eq!(
                 status_rail_color(tokens, &orphaned, &empty),
-                Some(tokens.warning)
+                Some(tokens.rail_danger)
+            );
+            assert_ne!(
+                status_rail_color(tokens, &orphaned, &empty),
+                status_rail_color(tokens, &unsigned, &empty),
+                "{theme_setting:?}: orphaned must stay distinct from unsigned"
             );
 
             let missing = AppEntry::new("missing", "Missing", AppSource::Registry);
             assert_eq!(
                 status_rail_color(tokens, &missing, &empty),
-                Some(tokens.danger)
+                Some(tokens.rail_danger)
             );
 
             let mut invalid_cert = usable.clone();
             invalid_cert.certificate_status = CertificateStatus::Invalid;
             assert_eq!(
                 status_rail_color(tokens, &invalid_cert, &empty),
-                Some(tokens.danger)
+                Some(tokens.rail_danger)
             );
 
             let mut dead = usable.clone();
@@ -882,7 +1021,7 @@ mod tests {
             dead_model.set_dead_registry(BTreeMap::from([("dead".to_owned(), true)]));
             assert_eq!(
                 status_rail_color(tokens, &dead, &dead_model),
-                Some(tokens.danger)
+                Some(tokens.rail_danger)
             );
 
             let mut protected = usable.clone();
@@ -893,7 +1032,7 @@ mod tests {
             protected_model.toggle_protected("protected");
             assert_eq!(
                 status_rail_color(tokens, &protected, &protected_model),
-                Some(tokens.accent),
+                Some(tokens.rail_info),
                 "{theme_setting:?}: protection accent must be visible on a valid row"
             );
         }
@@ -941,28 +1080,44 @@ mod tests {
                         );
                     });
             });
-            let rails: Vec<(Rect, Color32)> = shapes
+            let rails: Vec<(Rect, Color32, u8)> = shapes
                 .iter()
                 .filter_map(|clipped| match &clipped.shape {
                     egui::Shape::Rect(rect)
-                        if (rect.rect.width() - 3.0).abs() < 0.1 && rect.rect.height() >= 30.0 =>
+                        if ((rect.rect.width() - STATUS_RAIL_WIDTH).abs() < 0.1
+                            || (rect.rect.width() - 3.0).abs() < 0.1)
+                            && rect.rect.height() >= 20.0 =>
                     {
-                        Some((rect.rect, rect.fill))
+                        Some((rect.rect, rect.fill, rect.corner_radius.nw))
                     }
                     _ => None,
                 })
                 .collect();
             let status = rails
                 .iter()
-                .find(|(_, fill)| *fill == tokens.warning)
+                .find(|(_, fill, _)| *fill == tokens.rail_warning)
                 .unwrap_or_else(|| panic!("{theme_setting:?}: warning status rail missing"));
             let selection = rails
                 .iter()
-                .find(|(_, fill)| *fill == tokens.accent_text)
+                .find(|(_, fill, _)| *fill == tokens.accent_text)
                 .unwrap_or_else(|| panic!("{theme_setting:?}: selection rail missing"));
-            assert!((status.0.width() - 3.0).abs() < 0.1);
+            assert!((status.0.width() - STATUS_RAIL_WIDTH).abs() < 0.1);
             assert!(
-                (selection.0.left() - status.0.left() - 5.0).abs() < 0.1,
+                (status.0.height() - ROW_HEIGHT).abs() < 0.1,
+                "{theme_setting:?}: status rail must span the full row height: {status:?}"
+            );
+            assert_eq!(
+                status.2,
+                CornerRadius::ZERO.nw,
+                "{theme_setting:?}: status rail corners must be square"
+            );
+            assert!(
+                (status.0.top() - selection.0.top()).abs() < 0.1
+                    && (selection.0.bottom() - status.0.bottom()).abs() < 0.1,
+                "{theme_setting:?}: status rail must run edge-to-edge: {status:?} vs {selection:?}"
+            );
+            assert!(
+                (selection.0.left() - status.0.left() - (STATUS_RAIL_WIDTH + 2.0)).abs() < 0.1,
                 "{theme_setting:?}: selection rail not inset beside status rail: {selection:?} vs {status:?}"
             );
             assert!(
@@ -973,9 +1128,9 @@ mod tests {
     }
 
     #[test]
-    fn boot_cell_paints_the_bolt_for_linked_states_and_a_dash_when_unlinked() {
+    fn boot_cell_paints_green_enabled_red_disabled_power_icon_and_dash_when_unlinked() {
         use crate::state::startup::StartupPresence;
-        use crate::test_support::texts;
+        use crate::test_support::{text_color, texts};
 
         for presence in [
             StartupPresence::Enabled(1),
@@ -985,6 +1140,7 @@ mod tests {
         ] {
             let ctx = egui::Context::default();
             theme::install_fonts(&ctx);
+            let mut painted_tokens = None;
             let input = egui::RawInput {
                 screen_rect: Some(Rect::from_min_size(
                     egui::Pos2::ZERO,
@@ -994,39 +1150,101 @@ mod tests {
             };
             let output = ctx.run_ui(input, |ui| {
                 let tokens = *theme::tokens(ui);
+                painted_tokens = Some(tokens);
                 ui.allocate_ui(Vec2::new(60.0, 24.0), |ui| {
                     boot_cell(ui, presence, &tokens);
                 });
             });
             let shapes = output.shapes;
-            let bolt_paths = shapes
+            let tokens = painted_tokens.expect("tokens were captured");
+            let paths: Vec<(usize, bool, Color32, f32, Rect)> = shapes
                 .iter()
-                .filter(|clipped| {
-                    matches!(
-                        &clipped.shape,
-                        egui::Shape::Path(path) if path.closed && path.points.len() == 4
-                    )
+                .filter_map(|clipped| match &clipped.shape {
+                    egui::Shape::Path(path) if path.stroke.width > 0.0 => {
+                        let (mut left, mut right) = (f32::INFINITY, f32::NEG_INFINITY);
+                        let (mut top, mut bottom) = (f32::INFINITY, f32::NEG_INFINITY);
+                        for point in &path.points {
+                            left = left.min(point.x);
+                            right = right.max(point.x);
+                            top = top.min(point.y);
+                            bottom = bottom.max(point.y);
+                        }
+                        Some((
+                            path.points.len(),
+                            path.closed,
+                            match &path.stroke.color {
+                                egui::epaint::ColorMode::Solid(color) => *color,
+                                _ => Color32::TRANSPARENT,
+                            },
+                            path.stroke.width,
+                            Rect::from_min_max(pos2(left, top), pos2(right, bottom)),
+                        ))
+                    }
+                    _ => None,
                 })
-                .count();
+                .collect();
+            if !matches!(presence, StartupPresence::None) {
+                let expected = match presence {
+                    StartupPresence::Enabled(_) => tokens.boot_enabled,
+                    StartupPresence::Disabled => tokens.boot_disabled,
+                    StartupPresence::None => tokens.text_faint,
+                };
+                assert_eq!(
+                    paths.len(),
+                    2,
+                    "power icon is an open arc plus a centered stem"
+                );
+                assert!(
+                    paths.iter().all(|(_, closed, color, width, _)| !*closed
+                        && (*width - 1.5).abs() < 0.01
+                        && *color == expected),
+                    "power icon stroke mismatch for {presence:?}: {paths:?}"
+                );
+                assert!(
+                    paths.iter().any(|(points, _, _, _, _)| *points > 10),
+                    "power icon arc is missing"
+                );
+                let stem = paths
+                    .iter()
+                    .find(|(points, _, _, _, _)| *points == 2)
+                    .expect("power icon stem is missing");
+                let bounds = paths
+                    .iter()
+                    .fold(None::<Rect>, |bounds, (_, _, _, _, rect)| {
+                        Some(match bounds {
+                            Some(existing) => existing.union(*rect),
+                            None => *rect,
+                        })
+                    })
+                    .expect("power icon has painted bounds");
+                assert!(
+                    (bounds.center().x - stem.4.center().x).abs() < 0.01,
+                    "power icon stem is not centered: {stem:?} in {bounds:?}"
+                );
+                assert!(
+                    (bounds.width() - 9.0).abs() < 0.05 && (bounds.height() - 10.5).abs() < 0.05,
+                    "power icon proportions drifted: {bounds:?}"
+                );
+            }
             let painted_text = texts(&shapes);
             match presence {
                 StartupPresence::None => {
-                    assert_eq!(bolt_paths, 0);
+                    assert!(paths.is_empty());
                     assert!(painted_text.iter().any(|(text, _)| text == "—"));
+                    assert_eq!(text_color(&shapes, "—"), Some(tokens.text_faint));
                 }
                 StartupPresence::Enabled(_) | StartupPresence::Disabled => {
-                    assert_eq!(bolt_paths, 2, "lightning bolt is two painted quads");
                     assert!(!painted_text.iter().any(|(text, _)| text == "—"));
                 }
             }
         }
         assert_eq!(
             boot_tooltip(StartupPresence::Enabled(1)),
-            "Runs at startup (1 enabled)"
+            "Starts with Windows (1 enabled)"
         );
         assert_eq!(
             boot_tooltip(StartupPresence::Enabled(4)),
-            "Runs at startup (4 enabled)"
+            "Starts with Windows (4 enabled)"
         );
         assert_eq!(
             boot_tooltip(StartupPresence::Disabled),
@@ -1116,15 +1334,15 @@ mod tests {
                 };
                 if rect.corner_radius.nw == 4
                     && (rect.rect.height() - 17.0).abs() < 0.5
-                    && (rect.fill == tokens.accent_soft || rect.fill == tokens.warning_soft)
+                    && rect.fill == tokens.badge_protected_bg
                 {
                     pill_rights.push(rect.rect.right());
                 }
             }
             assert_eq!(
                 pill_rights.len(),
-                2,
-                "{theme_setting:?}: expected both pills, got rights {pill_rights:?}"
+                1,
+                "{theme_setting:?}: expected only the Protected name pill, got rights {pill_rights:?}"
             );
             let pill_right = pill_rights.iter().copied().reduce(f32::max).unwrap_or(0.0);
             assert!(
@@ -1134,8 +1352,13 @@ mod tests {
                 pill_right
             );
 
-            for (text, rect) in texts(&shapes) {
-                if text == "Orphaned" || text == "Protected" {
+            let painted = texts(&shapes);
+            assert!(
+                !painted.iter().any(|(text, _)| text == "Orphaned"),
+                "{theme_setting:?}: Orphaned must not render inline in Name"
+            );
+            for (text, rect) in painted {
+                if text == "Protected" {
                     continue;
                 }
                 assert!(

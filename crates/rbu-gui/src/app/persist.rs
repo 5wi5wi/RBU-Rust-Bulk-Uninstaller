@@ -7,7 +7,7 @@ impl RbuApp {
     pub(super) fn snapshot(&self) -> PersistedState {
         PersistedState {
             version: crate::state::settings::STATE_VERSION,
-            theme: self.theme,
+            theme: self.pending_theme.unwrap_or(self.theme),
             search_engine: self.search_engine,
             filters: self.model.filters.clone(),
             sort: self.model.sort.clone(),

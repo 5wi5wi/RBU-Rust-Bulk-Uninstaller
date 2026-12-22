@@ -3,12 +3,12 @@
 
 use std::path::PathBuf;
 
-use egui::{Align, Context, Id, Label, Layout, RichText, Sense, TextEdit, Ui};
+use egui::{Align, Context, Id, Label, Layout, RichText, TextEdit, Ui};
 
-use crate::state::settings::SearchEngine;
+use crate::state::settings::{SearchEngine, ThemeSetting};
 use crate::state::wizard::WizardPreferences;
 use crate::theme;
-use crate::ui::{fluent_checkbox, modal, primary_button, secondary_button, section_title};
+use crate::ui::{fluent_checkbox_row, modal, primary_button, secondary_button, section_title};
 
 pub const SETTINGS_MODAL_ID: &str = "rbu.settings.modal";
 pub const SETTINGS_MODAL_WIDTH: f32 = 600.0;
@@ -18,6 +18,7 @@ pub const SETTINGS_MODAL_WIDTH: f32 = 600.0;
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct SettingsModalOutput {
     pub dirty: bool,
+    pub theme: ThemeSetting,
     pub preferences: WizardPreferences,
     pub classic_bcu_row_tint: bool,
     pub search_engine: SearchEngine,
@@ -34,28 +35,17 @@ pub struct SettingsModalOutput {
 }
 
 fn toggle_row(ui: &mut Ui, checked: &mut bool, label: &str, tooltip: &str) -> bool {
-    let tokens = *theme::tokens(ui);
-    let mut toggled = false;
-    ui.horizontal(|ui| {
-        let cb = fluent_checkbox(ui, *checked, false, label).on_hover_text(tooltip);
-        if cb.clicked() {
-            toggled = true;
-        }
-        let response = ui.add(
-            Label::new(RichText::new(label).size(12.5).color(tokens.text)).sense(Sense::click()),
-        );
-        if response.clicked() {
-            toggled = true;
-        }
-        response.on_hover_text(tooltip);
-    });
-    if toggled {
+    let clicked = fluent_checkbox_row(ui, *checked, label, true)
+        .on_hover_text(tooltip)
+        .clicked();
+    if clicked {
         *checked = !*checked;
     }
-    toggled
+    clicked
 }
 
 struct SettingsDraft {
+    theme: ThemeSetting,
     preferences: WizardPreferences,
     classic_bcu_row_tint: bool,
     search_engine: SearchEngine,
@@ -66,13 +56,16 @@ struct SettingsDraft {
     completion_chime: bool,
 }
 
+fn hook_error(command: &str) -> Option<String> {
+    rbu_core::validate_hook(Some(command), &rbu_core::RealFileSystem).err()
+}
+
 fn hook_warning(ui: &mut Ui, label: &str, command: &str, tokens: &crate::theme::Tokens) {
-    let raw = Some(command.trim()).filter(|value| !value.is_empty());
-    if let Err(error) = rbu_core::validate_hook(raw, &rbu_core::RealFileSystem) {
+    if let Some(error) = hook_error(command) {
         ui.label(
             RichText::new(format!("{label}: {error}"))
                 .size(11.0)
-                .color(tokens.warning),
+                .color(tokens.danger),
         );
     }
 }
@@ -129,6 +122,23 @@ fn show_left_column(
     ui.add_space(12.0);
     section_title(ui, "Appearance");
     ui.add_space(4.0);
+    ui.label(RichText::new("Theme").size(12.0).color(tokens.text));
+    ui.add_space(2.0);
+    let mut selected_theme = draft.theme;
+    egui::ComboBox::from_id_salt("settings-theme")
+        .selected_text(theme_label(selected_theme))
+        .width(ui.available_width().clamp(140.0, 240.0))
+        .show_ui(ui, |ui| {
+            ui.selectable_value(&mut selected_theme, ThemeSetting::System, "System");
+            ui.selectable_value(&mut selected_theme, ThemeSetting::Light, "Light");
+            ui.selectable_value(&mut selected_theme, ThemeSetting::Dark, "Dark");
+        });
+    if selected_theme != draft.theme {
+        draft.theme = selected_theme;
+        *dirty = true;
+        ui.ctx().request_repaint();
+    }
+    ui.add_space(8.0);
     if toggle_row(
         ui,
         &mut draft.classic_bcu_row_tint,
@@ -284,14 +294,11 @@ fn show_right_column(
     );
     ui.add_space(4.0);
     ui.label(RichText::new("Pre-uninstall command").size(12.0));
-    let pre = ui.add(
+    ui.add(
         TextEdit::singleline(&mut draft.pre_uninstall_command)
             .desired_width(ui.available_width())
             .hint_text("powershell.exe -File before.ps1"),
     );
-    if pre.changed() {
-        *dirty = true;
-    }
     hook_warning(
         ui,
         "Pre-uninstall command",
@@ -300,14 +307,11 @@ fn show_right_column(
     );
     ui.add_space(6.0);
     ui.label(RichText::new("Post-uninstall command").size(12.0));
-    let post = ui.add(
+    ui.add(
         TextEdit::singleline(&mut draft.post_uninstall_command)
             .desired_width(ui.available_width())
             .hint_text("powershell.exe -File after.ps1"),
     );
-    if post.changed() {
-        *dirty = true;
-    }
     hook_warning(
         ui,
         "Post-uninstall command",
@@ -322,7 +326,7 @@ fn show_right_column(
         ui,
         &mut draft.flash_taskbar,
         "Flash taskbar when finished",
-        "Flashes the RBU taskbar button once when a non-dry-run queue finishes.",
+        "Flashes the RBU taskbar button once when a non-dry-run queue finishes. Manually aborted runs stay silent.",
     ) {
         *dirty = true;
     }
@@ -331,12 +335,14 @@ fn show_right_column(
         ui,
         &mut draft.completion_chime,
         "Play completion chime",
-        "Plays the Windows notification sound once when a non-dry-run queue finishes.",
+        "Plays the Windows notification sound once when a non-dry-run queue finishes. Manually aborted runs stay silent.",
     ) {
         *dirty = true;
     }
     ui.label(
-        RichText::new("Triggered once when a non-dry-run uninstall queue finishes.")
+        RichText::new(
+            "Triggered once when a non-dry-run uninstall queue finishes; manually aborted runs stay silent.",
+        )
             .size(11.0)
             .color(tokens.text_faint),
     );
@@ -357,10 +363,18 @@ pub fn show(
     post_uninstall_command: &mut String,
     flash_taskbar: &mut bool,
     completion_chime: &mut bool,
+    theme: ThemeSetting,
 ) -> SettingsModalOutput {
+    let pre_draft_id = Id::new(SETTINGS_MODAL_ID).with("pre-hook-draft");
+    let post_draft_id = Id::new(SETTINGS_MODAL_ID).with("post-hook-draft");
     if !*open {
+        ctx.data_mut(|data| {
+            let _ = data.remove_temp::<String>(pre_draft_id);
+            let _ = data.remove_temp::<String>(post_draft_id);
+        });
         return SettingsModalOutput {
             dirty: false,
+            theme,
             preferences: *preferences,
             classic_bcu_row_tint: *classic_bcu_row_tint,
             search_engine: *search_engine,
@@ -373,13 +387,22 @@ pub fn show(
             folders_changed: false,
         };
     }
+    let (pre_draft, post_draft) = ctx.data_mut(|data| {
+        (
+            data.get_temp_mut_or(pre_draft_id, pre_uninstall_command.clone())
+                .clone(),
+            data.get_temp_mut_or(post_draft_id, post_uninstall_command.clone())
+                .clone(),
+        )
+    });
     let mut draft = SettingsDraft {
+        theme,
         preferences: *preferences,
         classic_bcu_row_tint: *classic_bcu_row_tint,
         search_engine: *search_engine,
         parallel_non_msi: (*parallel_non_msi).clamp(1, 4),
-        pre_uninstall_command: pre_uninstall_command.clone(),
-        post_uninstall_command: post_uninstall_command.clone(),
+        pre_uninstall_command: pre_draft,
+        post_uninstall_command: post_draft,
         flash_taskbar: *flash_taskbar,
         completion_chime: *completion_chime,
     };
@@ -430,9 +453,19 @@ pub fn show(
                     });
             }
 
+            let hooks_valid = hook_error(&draft.pre_uninstall_command).is_none()
+                && hook_error(&draft.post_uninstall_command).is_none();
             modal::footer(ui, |ui| {
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if primary_button(ui, "Done").clicked() {
+                    let done = ui
+                        .add_enabled_ui(hooks_valid, |ui| primary_button(ui, "Done"))
+                        .inner;
+                    let done = if hooks_valid {
+                        done
+                    } else {
+                        done.on_disabled_hover_text("Fix the invalid uninstall hook before closing")
+                    };
+                    if done.clicked() {
                         close_clicked = true;
                     }
                 });
@@ -440,21 +473,39 @@ pub fn show(
         },
     );
 
+    let hooks_valid = hook_error(&draft.pre_uninstall_command).is_none()
+        && hook_error(&draft.post_uninstall_command).is_none();
+    let hook_dirty = hooks_valid
+        && (draft.pre_uninstall_command != *pre_uninstall_command
+            || draft.post_uninstall_command != *post_uninstall_command);
+    let dirty = dirty || hook_dirty;
     if dirty {
         *preferences = draft.preferences;
         *classic_bcu_row_tint = draft.classic_bcu_row_tint;
         *search_engine = draft.search_engine;
         *parallel_non_msi = draft.parallel_non_msi;
-        *pre_uninstall_command = draft.pre_uninstall_command.clone();
-        *post_uninstall_command = draft.post_uninstall_command.clone();
+        if hooks_valid {
+            *pre_uninstall_command = draft.pre_uninstall_command.clone();
+            *post_uninstall_command = draft.post_uninstall_command.clone();
+        }
         *flash_taskbar = draft.flash_taskbar;
         *completion_chime = draft.completion_chime;
     }
     if close_requested || close_clicked {
         *open = false;
+        ctx.data_mut(|data| {
+            let _ = data.remove_temp::<String>(pre_draft_id);
+            let _ = data.remove_temp::<String>(post_draft_id);
+        });
+    } else {
+        ctx.data_mut(|data| {
+            data.insert_temp(pre_draft_id, draft.pre_uninstall_command.clone());
+            data.insert_temp(post_draft_id, draft.post_uninstall_command.clone());
+        });
     }
     SettingsModalOutput {
         dirty,
+        theme: draft.theme,
         preferences: *preferences,
         classic_bcu_row_tint: *classic_bcu_row_tint,
         search_engine: *search_engine,
@@ -465,6 +516,14 @@ pub fn show(
         completion_chime: *completion_chime,
         add_folder,
         folders_changed,
+    }
+}
+
+fn theme_label(theme: ThemeSetting) -> &'static str {
+    match theme {
+        ThemeSetting::System => "System",
+        ThemeSetting::Light => "Light",
+        ThemeSetting::Dark => "Dark",
     }
 }
 
@@ -501,6 +560,7 @@ mod tests {
             &mut post,
             &mut flash,
             &mut chime,
+            ThemeSetting::System,
         )
     }
 
@@ -545,6 +605,7 @@ mod tests {
                 "Create restore point",
                 "Back up registry leftovers before cleanup",
                 "Appearance",
+                "Theme",
                 "Classic BCU row tinting",
                 "Portable app folders",
                 "No custom portable folders yet.",
@@ -835,6 +896,7 @@ mod tests {
                     &mut post,
                     &mut flash,
                     &mut chime,
+                    theme,
                 );
             });
             let labels: Vec<String> = texts(&shapes).into_iter().map(|(text, _)| text).collect();
@@ -918,5 +980,420 @@ mod tests {
             bounds.right() <= 640.5,
             "settings modal overflowed 640x400: {bounds:?}"
         );
+    }
+
+    #[test]
+    fn invalid_hook_draft_is_never_committed_or_persisted_on_close() {
+        use crate::test_support::texts;
+        use egui::{Event, Key, Modifiers, PointerButton, Pos2, RawInput, Rect};
+
+        let rect = Rect::from_min_size(Pos2::ZERO, egui::vec2(960.0, 720.0));
+        let invalid = r"C:\rbu-missing-hook-program\tool.exe";
+        let initial_pre = "powershell.exe -File before.ps1".to_string();
+        let initial_post = "powershell.exe -File after.ps1".to_string();
+
+        for target in ["pre", "post"] {
+            let ctx = Context::default();
+            crate::theme::install_fonts(&ctx);
+            let mut applied_theme = None;
+            let mut applied_dark = None;
+            crate::theme::apply(
+                &ctx,
+                ThemeSetting::Light,
+                &mut applied_theme,
+                &mut applied_dark,
+            );
+            ctx.all_styles_mut(|style| style.animation_time = 0.0);
+
+            let mut open = true;
+            let mut prefs = WizardPreferences::default();
+            let mut tint = false;
+            let mut engine = SearchEngine::default();
+            let mut folders = Vec::new();
+            let mut parallel = 1usize;
+            let mut pre = initial_pre.clone();
+            let mut post = initial_post.clone();
+            let mut flash = true;
+            let mut chime = false;
+
+            let mut run = |ctx: &Context,
+                           events: Vec<Event>|
+             -> (egui::FullOutput, SettingsModalOutput, bool) {
+                let mut output = SettingsModalOutput::default();
+                let full = ctx.run_ui(
+                    RawInput {
+                        screen_rect: Some(rect),
+                        events,
+                        ..Default::default()
+                    },
+                    |ui| {
+                        output = show(
+                            ui.ctx(),
+                            &mut open,
+                            &mut prefs,
+                            &mut tint,
+                            &mut engine,
+                            &mut folders,
+                            false,
+                            &mut parallel,
+                            &mut pre,
+                            &mut post,
+                            &mut flash,
+                            &mut chime,
+                            ThemeSetting::Light,
+                        );
+                    },
+                );
+                (full, output, open)
+            };
+            let pointer = |pressed: bool, pos: Pos2| Event::PointerButton {
+                pos,
+                button: PointerButton::Primary,
+                pressed,
+                modifiers: Modifiers::NONE,
+            };
+            let key = |key: Key, modifiers: Modifiers| Event::Key {
+                key,
+                physical_key: Some(key),
+                pressed: true,
+                repeat: false,
+                modifiers,
+            };
+
+            for _ in 0..4 {
+                let _ = run(&ctx, vec![]);
+            }
+            let (first, _, _) = run(&ctx, vec![]);
+            let target_text = if target == "pre" {
+                &initial_pre
+            } else {
+                &initial_post
+            };
+            let painted_texts = texts(&first.shapes);
+            let field_pos = painted_texts
+                .iter()
+                .find(|(text, _)| text == target_text)
+                .map(|(_, rect)| rect.center())
+                .unwrap_or_else(|| {
+                    panic!(
+                        "{target}: hook text field was not painted: {:?}",
+                        painted_texts
+                            .iter()
+                            .map(|(text, _)| text.as_str())
+                            .collect::<Vec<_>>()
+                    )
+                });
+
+            let _ = run(&ctx, vec![Event::PointerMoved(field_pos)]);
+            let _ = run(&ctx, vec![pointer(true, field_pos)]);
+            let _ = run(&ctx, vec![pointer(false, field_pos)]);
+            let _ = run(&ctx, vec![]);
+            let _ = run(&ctx, vec![key(Key::A, Modifiers::COMMAND)]);
+            let _ = run(&ctx, vec![]);
+            let _ = run(&ctx, vec![Event::Paste(invalid.to_string())]);
+            let _ = run(&ctx, vec![]);
+            let (invalid_frame, invalid_output, still_open) = run(&ctx, vec![]);
+            let labels: Vec<String> = texts(&invalid_frame.shapes)
+                .into_iter()
+                .map(|(text, _)| text)
+                .collect();
+            let prefix = if target == "pre" {
+                "Pre-uninstall command:"
+            } else {
+                "Post-uninstall command:"
+            };
+            assert!(
+                labels.iter().any(|label| label.starts_with(prefix)),
+                "{target}: invalid hook must show inline validation feedback: {labels:?}"
+            );
+            assert!(
+                !invalid_output.dirty,
+                "{target}: an invalid hook draft must not mark settings dirty"
+            );
+            assert!(
+                still_open,
+                "{target}: invalid draft must keep Settings open"
+            );
+            assert_eq!(invalid_output.pre_uninstall_command, initial_pre);
+            assert_eq!(invalid_output.post_uninstall_command, initial_post);
+
+            // Done is disabled while invalid: clicking it must leave the modal open.
+            let done_pos = texts(&invalid_frame.shapes)
+                .into_iter()
+                .find(|(text, _)| text == "Done")
+                .map(|(_, rect)| rect.center())
+                .expect("Done button painted");
+            let _ = run(&ctx, vec![Event::PointerMoved(done_pos)]);
+            let _ = run(&ctx, vec![pointer(true, done_pos)]);
+            let _ = run(&ctx, vec![pointer(false, done_pos)]);
+            let (_, _, open_after_done) = run(&ctx, vec![]);
+            assert!(
+                open_after_done,
+                "{target}: Done must be disabled while the hook draft is invalid"
+            );
+
+            // Escape still dismisses, reverting the invalid draft to the saved hook.
+            let (_, _, open_after_escape) = run(&ctx, vec![key(Key::Escape, Modifiers::NONE)]);
+            assert!(
+                !open_after_escape,
+                "{target}: Escape must close Settings with an invalid draft"
+            );
+            let _ = run(&ctx, vec![]);
+            drop(run);
+
+            assert_eq!(pre, initial_pre, "{target}: invalid pre hook leaked");
+            assert_eq!(post, initial_post, "{target}: invalid post hook leaked");
+            assert!(rbu_core::validate_hook(Some(&pre), &rbu_core::RealFileSystem).is_ok());
+            assert!(rbu_core::validate_hook(Some(&post), &rbu_core::RealFileSystem).is_ok());
+        }
+    }
+
+    #[test]
+    fn unclosed_hook_quote_drafts_show_inline_error_disable_done_and_never_persist() {
+        use crate::test_support::texts;
+        use egui::{Event, Key, Modifiers, PointerButton, Pos2, RawInput, Rect};
+
+        let rect = Rect::from_min_size(Pos2::ZERO, egui::vec2(960.0, 720.0));
+        let initial_pre = "powershell.exe -File before.ps1".to_string();
+        let initial_post = "powershell.exe -File after.ps1".to_string();
+        let pointer = |pressed: bool, pos: Pos2| Event::PointerButton {
+            pos,
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+
+        for invalid in [r#""foo"#, r#"'foo"#, r#"""#, r#"C:\tools\hook.exe "arg"#] {
+            let ctx = Context::default();
+            crate::theme::install_fonts(&ctx);
+            let mut applied_theme = None;
+            let mut applied_dark = None;
+            crate::theme::apply(
+                &ctx,
+                ThemeSetting::Light,
+                &mut applied_theme,
+                &mut applied_dark,
+            );
+            ctx.all_styles_mut(|style| style.animation_time = 0.0);
+            ctx.data_mut(|data| {
+                data.insert_temp(
+                    Id::new(SETTINGS_MODAL_ID).with("pre-hook-draft"),
+                    invalid.to_string(),
+                );
+            });
+
+            let mut open = true;
+            let mut prefs = WizardPreferences::default();
+            let mut tint = false;
+            let mut engine = SearchEngine::default();
+            let mut folders = Vec::new();
+            let mut parallel = 1usize;
+            let mut pre = initial_pre.clone();
+            let mut post = initial_post.clone();
+            let mut flash = true;
+            let mut chime = false;
+            let mut run = |ctx: &Context,
+                           events: Vec<Event>|
+             -> (egui::FullOutput, SettingsModalOutput, bool) {
+                let mut output = SettingsModalOutput::default();
+                let full = ctx.run_ui(
+                    RawInput {
+                        screen_rect: Some(rect),
+                        events,
+                        ..Default::default()
+                    },
+                    |ui| {
+                        output = show(
+                            ui.ctx(),
+                            &mut open,
+                            &mut prefs,
+                            &mut tint,
+                            &mut engine,
+                            &mut folders,
+                            false,
+                            &mut parallel,
+                            &mut pre,
+                            &mut post,
+                            &mut flash,
+                            &mut chime,
+                            ThemeSetting::Light,
+                        );
+                    },
+                );
+                (full, output, open)
+            };
+            for _ in 0..4 {
+                let _ = run(&ctx, vec![]);
+            }
+            let (invalid_frame, invalid_output, still_open) = run(&ctx, vec![]);
+            let labels: Vec<String> = texts(&invalid_frame.shapes)
+                .into_iter()
+                .map(|(text, _)| text)
+                .collect();
+            assert!(
+                labels.iter().any(|label| {
+                    label.starts_with("Pre-uninstall command:")
+                        && label.contains("unclosed quote in hook command")
+                }),
+                "{invalid:?}: missing explicit unclosed-quote inline error: {labels:?}"
+            );
+            assert!(
+                still_open,
+                "{invalid:?}: invalid draft must keep Settings open"
+            );
+            assert!(
+                !invalid_output.dirty,
+                "{invalid:?}: invalid draft must not mark settings dirty"
+            );
+            assert_eq!(invalid_output.pre_uninstall_command, initial_pre);
+            assert_eq!(invalid_output.post_uninstall_command, initial_post);
+
+            let done_pos = texts(&invalid_frame.shapes)
+                .into_iter()
+                .find(|(text, _)| text == "Done")
+                .map(|(_, rect)| rect.center())
+                .expect("Done button painted");
+            let _ = run(&ctx, vec![Event::PointerMoved(done_pos)]);
+            let _ = run(&ctx, vec![pointer(true, done_pos)]);
+            let _ = run(&ctx, vec![pointer(false, done_pos)]);
+            let (_, _, open_after_done) = run(&ctx, vec![]);
+            assert!(
+                open_after_done,
+                "{invalid:?}: Done must stay disabled for an unclosed quote"
+            );
+
+            let (_, _, open_after_escape) = run(
+                &ctx,
+                vec![Event::Key {
+                    key: Key::Escape,
+                    physical_key: Some(Key::Escape),
+                    pressed: true,
+                    repeat: false,
+                    modifiers: Modifiers::NONE,
+                }],
+            );
+            assert!(
+                !open_after_escape,
+                "{invalid:?}: Escape must close Settings"
+            );
+            let _ = run(&ctx, vec![]);
+            drop(run);
+            assert_eq!(pre, initial_pre, "{invalid:?}: invalid pre hook leaked");
+            assert_eq!(post, initial_post, "{invalid:?}: invalid post hook leaked");
+            assert!(rbu_core::validate_hook(Some(&pre), &rbu_core::RealFileSystem).is_ok());
+            assert!(rbu_core::validate_hook(Some(&post), &rbu_core::RealFileSystem).is_ok());
+        }
+    }
+
+    #[test]
+    fn quoted_hook_path_with_spaces_is_valid_and_commits_on_done() {
+        use crate::test_support::texts;
+        use egui::{Event, PointerButton, Pos2, RawInput, Rect};
+
+        let dir = tempfile::tempdir().unwrap();
+        let program_dir = dir.path().join("Program Files");
+        std::fs::create_dir_all(&program_dir).unwrap();
+        let program = program_dir.join("tool.exe");
+        std::fs::write(&program, b"MZ").unwrap();
+        let command = format!("\"{}\" --flag", program.display());
+        assert!(rbu_core::validate_hook(Some(&command), &rbu_core::RealFileSystem).is_ok());
+
+        let rect = Rect::from_min_size(Pos2::ZERO, egui::vec2(960.0, 720.0));
+        let ctx = Context::default();
+        crate::theme::install_fonts(&ctx);
+        let mut applied_theme = None;
+        let mut applied_dark = None;
+        crate::theme::apply(
+            &ctx,
+            ThemeSetting::Light,
+            &mut applied_theme,
+            &mut applied_dark,
+        );
+        ctx.all_styles_mut(|style| style.animation_time = 0.0);
+        ctx.data_mut(|data| {
+            data.insert_temp(
+                Id::new(SETTINGS_MODAL_ID).with("pre-hook-draft"),
+                command.clone(),
+            );
+        });
+
+        let mut open = true;
+        let mut prefs = WizardPreferences::default();
+        let mut tint = false;
+        let mut engine = SearchEngine::default();
+        let mut folders = Vec::new();
+        let mut parallel = 1usize;
+        let mut pre = "powershell.exe -File before.ps1".to_string();
+        let mut post = String::new();
+        let mut flash = true;
+        let mut chime = false;
+        let mut run =
+            |ctx: &Context, events: Vec<Event>| -> (egui::FullOutput, SettingsModalOutput, bool) {
+                let mut output = SettingsModalOutput::default();
+                let full = ctx.run_ui(
+                    RawInput {
+                        screen_rect: Some(rect),
+                        events,
+                        ..Default::default()
+                    },
+                    |ui| {
+                        output = show(
+                            ui.ctx(),
+                            &mut open,
+                            &mut prefs,
+                            &mut tint,
+                            &mut engine,
+                            &mut folders,
+                            false,
+                            &mut parallel,
+                            &mut pre,
+                            &mut post,
+                            &mut flash,
+                            &mut chime,
+                            ThemeSetting::Light,
+                        );
+                    },
+                );
+                (full, output, open)
+            };
+        for _ in 0..4 {
+            let _ = run(&ctx, vec![]);
+        }
+        let (frame, _, still_open) = run(&ctx, vec![]);
+        assert!(still_open);
+        let labels: Vec<String> = texts(&frame.shapes)
+            .into_iter()
+            .map(|(text, _)| text)
+            .collect();
+        assert!(
+            !labels
+                .iter()
+                .any(|label| label.contains("unclosed quote in hook command")),
+            "valid quoted path must not report an unclosed quote: {labels:?}"
+        );
+        let done_pos = texts(&frame.shapes)
+            .into_iter()
+            .find(|(text, _)| text == "Done")
+            .map(|(_, rect)| rect.center())
+            .expect("Done button painted");
+        let pointer = |pressed: bool, pos: Pos2| Event::PointerButton {
+            pos,
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let _ = run(&ctx, vec![Event::PointerMoved(done_pos)]);
+        let _ = run(&ctx, vec![pointer(true, done_pos)]);
+        let (_, release_output, open_after_release) = run(&ctx, vec![pointer(false, done_pos)]);
+        let (_, _, open_after_followup) = run(&ctx, vec![]);
+        drop(run);
+        assert!(
+            !open_after_release || !open_after_followup,
+            "Done must close Settings for a valid quoted hook path"
+        );
+        assert!(release_output.dirty || pre == command);
+        assert_eq!(pre, command);
+        assert_eq!(post, String::new());
+        assert!(rbu_core::validate_hook(Some(&pre), &rbu_core::RealFileSystem).is_ok());
     }
 }

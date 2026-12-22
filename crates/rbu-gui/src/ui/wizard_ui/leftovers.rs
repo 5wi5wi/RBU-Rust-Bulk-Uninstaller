@@ -151,19 +151,14 @@ pub(super) fn show(
                 for index in indices {
                     let candidate = &wizard.leftovers[index];
                     let selectable = is_selectable(candidate);
-                    let mut selected = wizard.leftover_selected.contains(&candidate.id);
+                    let selected = wizard.leftover_selected.contains(&candidate.id);
                     ui.horizontal(|ui| {
-                        let response =
-                            ui.add_enabled(selectable, egui::Checkbox::new(&mut selected, ""));
-                        response.widget_info(|| {
-                            egui::WidgetInfo::selected(
-                                egui::WidgetType::Checkbox,
-                                selectable,
-                                selected,
-                                "Select leftover candidate",
-                            )
-                        });
-                        if response.changed() {
+                        let response = ui
+                            .add_enabled_ui(selectable, |ui| {
+                                fluent_checkbox(ui, selected, false, "Select leftover candidate")
+                            })
+                            .inner;
+                        if response.clicked() {
                             toggled = Some(candidate.id.clone());
                         }
                         ui.label(

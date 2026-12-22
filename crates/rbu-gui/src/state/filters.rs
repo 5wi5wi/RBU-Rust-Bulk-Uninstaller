@@ -115,7 +115,8 @@ impl Filters {
         if !self.sources.is_empty() && !self.sources.contains(&app.source) {
             return false;
         }
-        if self.invalid_only && !(invalid_uninstaller(app) || is_dead) {
+        let orphaned = app.is_orphaned || app.source == AppSource::Orphaned;
+        if self.invalid_only && (orphaned || !(invalid_uninstaller(app) || is_dead)) {
             return false;
         }
         if self.unsigned_only && app.certificate_status != CertificateStatus::Unsigned {
@@ -127,6 +128,9 @@ impl Filters {
 
 /// AppX and Steam use provider-specific removal, so a missing command is not invalid.
 pub fn invalid_uninstaller(app: &AppEntry) -> bool {
+    if app.is_orphaned || app.source == AppSource::Orphaned {
+        return false;
+    }
     if matches!(app.source, AppSource::AppX | AppSource::Steam) {
         return false;
     }
@@ -203,6 +207,33 @@ mod tests {
             "Registry",
             AppSource::Registry
         )));
+    }
+
+    #[test]
+    fn invalid_uninstaller_excludes_orphaned_folders_but_matches_broken_registry() {
+        let mut orphan_source = AppEntry::new("orphan:1", "Leftover", AppSource::Orphaned);
+        orphan_source.is_orphaned = true;
+        assert!(!invalid_uninstaller(&orphan_source));
+
+        let mut orphan_registry = app("registered-leftover");
+        orphan_registry.is_orphaned = true;
+        assert!(!invalid_uninstaller(&orphan_registry));
+
+        let broken_registry = app("broken-registry");
+        assert!(invalid_uninstaller(&broken_registry));
+
+        let filters = Filters {
+            invalid_only: true,
+            ..Default::default()
+        };
+        assert!(filters.matches(&broken_registry));
+        assert!(!filters.matches(&orphan_source));
+        assert!(!filters.matches(&orphan_registry));
+        assert!(!filters.matches_with_dead(&orphan_source, true));
+
+        let mut missing_executable = app("missing-executable");
+        missing_executable.uninstall_string = Some(r"C:\Gone\unins000.exe".into());
+        assert!(filters.matches_with_dead(&missing_executable, true));
     }
 
     #[test]
