@@ -1,3 +1,30 @@
+## [0.6.1] - 2026-12-22
+
+### 🚀 Features
+
+- *(gui)* Add color-coded compact pills across Source, Certificate, and Quiet columns synced with sidebar Sources, Quick Filters, and Your Tags
+- *(gui)* Add quick `Tag` submenu (`Safe`, `Bloatware`, `Caution`, `Clear tag`) to the Applications right-click menu and inline tag counts with contextual empty states
+- *(gui)* Add 3-state vector Boot column icon (green when enabled, red when disabled) and Theme selector in Settings
+
+### 🐛 Bug Fixes
+
+- *(gui)* Fix single right-click on table rows opening the Inspector drawer and dismissing the context menu
+- *(gui)* Fix delayed/half-themed frame when switching Dark and Light modes with atomic frame-start theme application
+- *(gui)* Unify all remaining wizard, popover, and modal checkboxes onto RBU's Fluent checkbox and clean up `0 B` unknown-size headers in Bulk Uninstall
+- *(gui)* Exclude `Orphaned` folders from the `Invalid uninstallers` quick filter and move the `Orphaned` pill into the `Source` column
+- *(gui)* Bound the Preset modal missing-app list inside a scroll area so large `.rbul` imports never clip footer actions
+- *(gui,core)* Reject unclosed quotes in pre/post-uninstall hook commands and prevent invalid hook drafts from persisting on Settings close
+- *(gui,core)* Silence taskbar flash and completion chime when a queue is manually aborted, deduplicate `SILENT_FLAGS`, and remove unused `QueueAborted` event variant
+
+### 🎨 Styling
+
+- *(gui)* Overhaul Light theme contrast, surface hierarchy, treemap fills, semantic badges, and vibrant status rails
+
+### ⚙️ Miscellaneous Tasks
+
+- *(github)* Add structured Bug Report and Uninstaller Quirk issue templates
+- *(release)* Bump workspace, Cargo.lock, and installer version to 0.6.1
+
 ## [0.6.0] - 2026-12-22
 
 ### 🚀 Features
