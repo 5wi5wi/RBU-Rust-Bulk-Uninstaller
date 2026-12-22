@@ -22,7 +22,7 @@ RBU is an independent, clean-room Rust rewrite of [Bulk Crap Uninstaller (BCU)](
 
 ### RBU vs BCU comparison
 
-https://github.com/user-attachments/assets/d515ce5a-6b83-4256-a82d-e5e6eee54c26
+https://github.com/user-attachments/assets/6d4133b4-62cc-4216-a092-bf14dd74c99d
 
 ## Highlights
 
