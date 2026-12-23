@@ -109,6 +109,8 @@ pub struct Tokens {
     pub source_ea: PillColors,
     pub source_ubisoft: PillColors,
     pub source_portable: PillColors,
+    /// Categorical drive-filter pill used by the Applications sidebar.
+    pub drive_pill: PillColors,
     // Dedicated Startup categorical pill triplets. Source and Scope identify
     // what an entry is, so they stay outside the semantic status tones and
     // remain calm, distinct categories in both themes.
@@ -291,6 +293,11 @@ pub const LIGHT: Tokens = Tokens {
         border: Color32::from_rgb(232, 121, 249),
         text: Color32::from_rgb(134, 25, 143),
     },
+    drive_pill: PillColors {
+        fill: Color32::from_rgb(236, 254, 255),
+        border: Color32::from_rgb(103, 232, 249),
+        text: Color32::from_rgb(21, 94, 117),
+    },
     startup_source_run: PillColors {
         fill: Color32::from_rgb(241, 245, 249),
         border: Color32::from_rgb(148, 163, 184),
@@ -449,6 +456,11 @@ pub const DARK: Tokens = Tokens {
         fill: Color32::from_rgb(51, 25, 50),
         border: Color32::from_rgb(140, 59, 136),
         text: Color32::from_rgb(240, 171, 252),
+    },
+    drive_pill: PillColors {
+        fill: Color32::from_rgb(18, 49, 62),
+        border: Color32::from_rgb(53, 134, 160),
+        text: Color32::from_rgb(165, 243, 252),
     },
     startup_source_run: PillColors {
         fill: Color32::from_rgb(30, 37, 48),
@@ -2022,6 +2034,23 @@ mod tests {
                 dimmed_accent_text(palette),
                 palette.accent_text,
                 "{label}: disabled App link must stay a dimmed accent, not identical"
+            );
+        }
+    }
+
+    #[test]
+    fn drive_pill_meets_wcag_aa_in_both_themes() {
+        for (dark, palette) in [(false, &LIGHT), (true, &DARK)] {
+            let label = if dark { "dark" } else { "light" };
+            assert_contrast(
+                palette.drive_pill.text,
+                palette.drive_pill.fill,
+                4.5,
+                &format!("{label} Drive pill text/fill"),
+            );
+            assert_ne!(
+                palette.drive_pill.border, palette.drive_pill.fill,
+                "{label} Drive pill border"
             );
         }
     }

@@ -6,6 +6,7 @@ use egui::{
     Align, CornerRadius, Id, Label, Layout, Pos2, Rect, RichText, ScrollArea, Sense, Stroke, Ui,
     Vec2, WidgetInfo, WidgetType,
 };
+use rbu_core::util::format_bytes;
 use rbu_core::AppSource;
 
 use crate::state::filters::{AppTag, Filters, SOURCE_FILTERS};
@@ -166,6 +167,21 @@ fn source_row(
         &format!("{label} is excluded — click to include it"),
         &format!("Show only {label}"),
         &format!("{count} {label} apps match the current search and filters"),
+    )
+}
+
+fn drive_row(ui: &mut Ui, label: &str, count: usize, bytes: u64, enabled: bool) -> (bool, bool) {
+    let tokens = *theme::tokens(ui);
+    source_row_colors(
+        ui,
+        label,
+        tokens.drive_pill,
+        enabled,
+        count,
+        &format!("Toggle the {label} drive filter"),
+        &format!("{label} is excluded — click to include it"),
+        &format!("Show only apps on {label}"),
+        &format!("{label} — {count} apps · {}", format_bytes(bytes)),
     )
 }
 
@@ -434,7 +450,7 @@ pub fn show_panel(
                         ui,
                         format!("Clear filters ({})", model.filters.active_count()),
                     )
-                    .on_hover_text("Reset visibility, quick filters, and source filters")
+                    .on_hover_text("Reset visibility, quick filters, source and drive filters")
                     .clicked()
                     {
                         model.filters = Filters::default();
@@ -502,6 +518,39 @@ pub fn show_panel(
                                 }
                                 output.filters_changed = true;
                             }
+                        }
+                    }
+                });
+
+                let _ = ui.push_id("sidebar-drives", |ui| {
+                    let drive_len = model.detected_drives().len();
+                    if drive_len == 0 {
+                        return;
+                    }
+                    section_title(ui, "DRIVES");
+                    for index in 0..drive_len {
+                        let drive = model.detected_drives()[index];
+                        let label = format!("{drive}:\\");
+                        let active = model.filters.drives.contains(&drive);
+                        let enabled = model.filters.drives.is_empty() || active;
+                        let (toggled, only) = drive_row(
+                            ui,
+                            &label,
+                            model.drive_count(drive),
+                            model.drive_bytes(drive),
+                            enabled,
+                        );
+                        if toggled {
+                            model.filters.toggle_drive(drive);
+                            output.filters_changed = true;
+                        }
+                        if only {
+                            if model.filters.drives.as_slice() == [drive] {
+                                model.filters.clear_drives();
+                            } else {
+                                model.filters.drives = vec![drive];
+                            }
+                            output.filters_changed = true;
                         }
                     }
                 });
@@ -1660,6 +1709,153 @@ mod tests {
                     pill_rect.right() <= row_right + 0.5 && only_rect.right() <= row_right + 0.5,
                     "{theme_setting:?}: {label} row escapes the padded sidebar at {row_right}"
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn sidebar_drives_render_counts_and_only_in_both_themes_and_sizes() {
+        use crate::test_support::THEMES;
+        use egui::Event;
+        use rbu_core::AppEntry;
+        use std::path::PathBuf;
+
+        for theme_setting in THEMES {
+            for (width, height) in [(1280.0, 800.0), (960.0, 600.0)] {
+                let tokens = theme::tokens_for(theme_setting == ThemeSetting::Dark);
+                let ctx = Context::default();
+                theme::install_fonts(&ctx);
+                let mut applied_theme = None;
+                let mut applied_dark = None;
+                theme::apply(&ctx, theme_setting, &mut applied_theme, &mut applied_dark);
+                let active = ctx.theme();
+                let mut style = (*ctx.style_of(active)).clone();
+                style.animation_time = 0.0;
+                ctx.set_style_of(active, style);
+
+                let mut model = AppListModel::default();
+                let fixture = [
+                    ("Alpha", 'C'),
+                    ("Beta", 'C'),
+                    ("Gamma", 'D'),
+                    ("Delta", 'D'),
+                    ("Epsilon", 'D'),
+                    ("Zeta", 'E'),
+                ];
+                let apps = fixture
+                    .iter()
+                    .enumerate()
+                    .map(|(index, (name, drive))| {
+                        let mut app =
+                            AppEntry::new(format!("drive-{index}"), *name, AppSource::Registry);
+                        app.install_location =
+                            Some(PathBuf::from(format!("{drive}:\\Apps\\{name}")));
+                        app.estimated_size_bytes = Some(1_000_000_000);
+                        app
+                    })
+                    .collect();
+                model.set_apps(apps);
+
+                let mut width_sidebar = SIDEBAR_WIDTH_DEFAULT;
+                let mut collapsed = false;
+                let mut focus = false;
+                let pointer = Pos2::new(100.0, height * 0.65);
+                let mut run = |events: Vec<Event>| -> Vec<egui::epaint::ClippedShape> {
+                    let input = RawInput {
+                        screen_rect: Some(Rect::from_min_size(
+                            Pos2::ZERO,
+                            Vec2::new(width, height),
+                        )),
+                        events,
+                        ..Default::default()
+                    };
+                    let full = ctx.run_ui(input, |ui| {
+                        let _ = show_panel(
+                            ui,
+                            &mut model,
+                            Id::new((
+                                "sidebar-drives-render-test",
+                                theme_setting as u8,
+                                width as u32,
+                            )),
+                            &mut focus,
+                            &mut width_sidebar,
+                            &mut collapsed,
+                            false,
+                            &mut GroupBy::default(),
+                        );
+                    });
+                    full.shapes
+                };
+                let drives = [("C:\\", "2"), ("D:\\", "3"), ("E:\\", "1")];
+                let all_drives_visible = |shapes: &[egui::epaint::ClippedShape]| -> bool {
+                    drives.iter().all(|(label, _)| {
+                        let Some((pill_rect, colors)) = painted_pill_for(shapes, label) else {
+                            return false;
+                        };
+                        colors == tokens.drive_pill && shapes.iter().any(|clipped| {
+                            matches!(
+                                &clipped.shape,
+                                egui::Shape::Rect(rect)
+                                    if rect.rect == pill_rect
+                                        && rect.fill == tokens.drive_pill.fill
+                                        && clipped.clip_rect.left() <= pill_rect.left() + 0.5
+                                        && clipped.clip_rect.right() >= pill_rect.right() - 0.5
+                                        && clipped.clip_rect.top() <= pill_rect.top() + 0.5
+                                        && clipped.clip_rect.bottom() >= pill_rect.bottom() - 0.5
+                            )
+                        })
+                    })
+                };
+
+                let mut shapes = run(vec![Event::PointerMoved(pointer)]);
+                for _ in 0..40 {
+                    if all_drives_visible(&shapes) {
+                        break;
+                    }
+                    shapes = run(vec![
+                        Event::PointerMoved(pointer),
+                        Event::MouseWheel {
+                            unit: egui::MouseWheelUnit::Point,
+                            delta: Vec2::new(0.0, -40.0),
+                            phase: egui::TouchPhase::Move,
+                            modifiers: egui::Modifiers::NONE,
+                        },
+                    ]);
+                }
+                shapes = run(vec![Event::PointerMoved(pointer)]);
+                assert!(
+                    all_drives_visible(&shapes),
+                    "{theme_setting:?} {width}x{height}: drive pills missing or clipped"
+                );
+                assert!(
+                    shapes.iter().any(|clipped| matches!(
+                        &clipped.shape,
+                        egui::Shape::Text(text) if text.galley.text() == "DRIVES"
+                    )),
+                    "{theme_setting:?} {width}x{height}: DRIVES heading missing"
+                );
+                for (label, expected_count) in drives {
+                    let (pill_rect, _) = painted_pill_for(&shapes, label)
+                        .unwrap_or_else(|| panic!("{theme_setting:?}: missing {label} drive pill"));
+                    let mut has_only = false;
+                    let mut has_count = false;
+                    for clipped in &shapes {
+                        let egui::Shape::Text(text) = &clipped.shape else {
+                            continue;
+                        };
+                        let rect = Rect::from_min_size(text.pos, text.galley.size());
+                        if (rect.center().y - pill_rect.center().y).abs() > 8.0 {
+                            continue;
+                        }
+                        has_only |= text.galley.text() == "Only";
+                        has_count |= text.galley.text() == expected_count;
+                    }
+                    assert!(
+                        has_only && has_count,
+                        "{theme_setting:?} {width}x{height}: {label} row missing count {expected_count} or Only"
+                    );
+                }
             }
         }
     }

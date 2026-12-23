@@ -64,6 +64,9 @@ pub enum SortField {
 pub struct ListArgs {
     #[arg(long, value_parser = parse_source, value_name = "SOURCE")]
     pub source: Option<AppSource>,
+    /// Show only apps installed on this drive (D, d, D:, or D:\).
+    #[arg(long, value_parser = parse_drive, value_name = "LETTER")]
+    pub drive: Option<char>,
     #[arg(long, value_name = "QUERY")]
     pub filter: Option<String>,
     /// Include hidden system components.
@@ -292,6 +295,20 @@ fn parse_source(value: &str) -> Result<AppSource, String> {
     }
 }
 
+fn parse_drive(value: &str) -> Result<char, String> {
+    let trimmed = value.trim();
+    let trimmed = trimmed.strip_suffix('\\').unwrap_or(trimmed);
+    let trimmed = trimmed.strip_suffix('/').unwrap_or(trimmed);
+    let trimmed = trimmed.strip_suffix(':').unwrap_or(trimmed);
+    let mut chars = trimmed.chars();
+    match (chars.next(), chars.next()) {
+        (Some(ch), None) if ch.is_ascii_alphabetic() => Ok(ch.to_ascii_uppercase()),
+        _ => Err(format!(
+            "invalid drive '{value}'; expected a single ASCII letter such as D or D:\\"
+        )),
+    }
+}
+
 fn parse_confidence(value: &str) -> Result<ConfidenceLevel, String> {
     match value
         .to_ascii_lowercase()
@@ -408,6 +425,23 @@ mod tests {
                 Command::List(args) => assert_eq!(args.sort, Some(expected)),
                 _ => panic!("wrong command"),
             }
+        }
+    }
+
+    #[test]
+    fn drive_filter_accepts_letter_colon_and_root_forms() {
+        for raw in ["D", "d", "D:", "D:\\", "d:/"] {
+            let cli = Cli::try_parse_from(["rbu", "list", "--drive", raw]).unwrap();
+            match cli.command {
+                Command::List(args) => assert_eq!(args.drive, Some('D'), "{raw}"),
+                _ => panic!("wrong command"),
+            }
+        }
+        for raw in ["", "DD", "1", "D:extra"] {
+            assert!(
+                Cli::try_parse_from(["rbu", "list", "--drive", raw]).is_err(),
+                "{raw}"
+            );
         }
     }
 

@@ -53,6 +53,10 @@ pub struct Filters {
     pub protected_only: bool,
     /// Source-filter selection; empty means every provider source is shown.
     pub sources: Vec<AppSource>,
+    /// Drive-filter selection (normalized ASCII drive letters); empty means
+    /// every detected drive is shown.
+    #[serde(default)]
+    pub drives: Vec<char>,
     /// Optional local tag filter; `None` shows every app regardless of tags.
     #[serde(default)]
     pub tag_filter: Option<AppTag>,
@@ -68,6 +72,7 @@ impl Default for Filters {
             unsigned_only: false,
             protected_only: false,
             sources: Vec::new(),
+            drives: Vec::new(),
             tag_filter: None,
         }
     }
@@ -83,6 +88,7 @@ impl Filters {
             + usize::from(self.unsigned_only)
             + usize::from(self.protected_only)
             + usize::from(!self.sources.is_empty())
+            + usize::from(!self.drives.is_empty())
             + usize::from(self.tag_filter.is_some())
     }
 
@@ -98,6 +104,27 @@ impl Filters {
         self.sources.clear();
     }
 
+    pub fn toggle_drive(&mut self, drive: char) {
+        let drive = drive.to_ascii_uppercase();
+        if let Some(position) = self.drives.iter().position(|selected| *selected == drive) {
+            self.drives.remove(position);
+        } else {
+            self.drives.push(drive);
+        }
+    }
+
+    pub fn clear_drives(&mut self) {
+        self.drives.clear();
+    }
+
+    pub(crate) fn matches_drive(&self, drive: Option<char>) -> bool {
+        self.drives.is_empty()
+            || drive.is_some_and(|drive| {
+                let drive = drive.to_ascii_uppercase();
+                self.drives.contains(&drive)
+            })
+    }
+
     pub fn matches(&self, app: &AppEntry) -> bool {
         self.matches_with_dead(app, false)
     }
@@ -105,6 +132,7 @@ impl Filters {
     pub fn matches_with_dead(&self, app: &AppEntry, is_dead: bool) -> bool {
         self.matches_except_sources(app, is_dead)
             && (self.sources.is_empty() || self.sources.contains(&app.source))
+            && self.matches_drive(app.install_drive())
     }
 
     /// All visibility and quick-filter checks except the source whitelist.
@@ -304,5 +332,46 @@ mod tests {
         filters.clear_sources();
         assert!(filters.sources.is_empty());
         assert!(filters.matches(&AppEntry::new("reg", "Registry", AppSource::Registry)));
+    }
+
+    #[test]
+    fn drive_filter_narrows_and_clears() {
+        let mut filters = Filters::default();
+        let mut on_c = app("c-app");
+        on_c.install_location = Some(r"C:\Apps\C".into());
+        let mut on_d = app("d-app");
+        on_d.install_location = Some(r"d:\Apps\D".into());
+        let unknown = app("unknown");
+
+        assert!(filters.matches(&on_c));
+        assert!(filters.matches(&on_d));
+        assert!(filters.matches(&unknown));
+
+        filters.toggle_drive('d');
+        assert_eq!(filters.drives, vec!['D']);
+        assert_eq!(filters.active_count(), 1);
+        assert!(!filters.matches(&on_c));
+        assert!(filters.matches(&on_d));
+        assert!(!filters.matches(&unknown));
+
+        filters.toggle_drive('C');
+        assert_eq!(filters.drives, vec!['D', 'C']);
+        assert!(filters.matches(&on_c));
+        assert!(filters.matches(&on_d));
+
+        filters.toggle_drive('D');
+        assert_eq!(filters.drives, vec!['C']);
+        assert!(filters.matches(&on_c));
+        assert!(!filters.matches(&on_d));
+
+        filters.toggle_drive('c');
+        assert!(filters.drives.is_empty());
+        assert_eq!(filters.active_count(), 0);
+        assert!(filters.matches(&on_d));
+
+        filters.toggle_drive('E');
+        filters.clear_drives();
+        assert!(filters.drives.is_empty());
+        assert!(filters.matches(&on_d));
     }
 }

@@ -81,6 +81,12 @@ fn keep_app(app: &AppEntry, args: &ListArgs, fs: &dyn FileSystem, query: &str) -
     if args.source.is_some_and(|source| app.source != source) {
         return false;
     }
+    if args
+        .drive
+        .is_some_and(|drive| app.install_drive() != Some(drive))
+    {
+        return false;
+    }
     if args.dead_only && !rbu_core::is_dead_registry_entry(app, fs) {
         return false;
     }
@@ -167,6 +173,7 @@ mod tests {
     fn args() -> ListArgs {
         ListArgs {
             source: None,
+            drive: None,
             filter: None,
             all: false,
             dead_only: false,
@@ -245,6 +252,22 @@ mod tests {
             !keep_app(&invalid, &options, &MissingFileSystem, ""),
             "the GUI filter is exactly CertificateStatus::Unsigned"
         );
+    }
+
+    #[test]
+    fn drive_filter_keeps_only_apps_on_the_requested_drive() {
+        let mut on_d = app("d-app", "D App");
+        on_d.install_location = Some(r"D:\Apps\D".into());
+        let mut on_c = app("c-app", "C App");
+        on_c.install_location = Some(r"C:\Apps\C".into());
+        let unknown = app("unknown", "Unknown");
+        let options = ListArgs {
+            drive: Some('D'),
+            ..args()
+        };
+        assert!(keep_app(&on_d, &options, &MissingFileSystem, ""));
+        assert!(!keep_app(&on_c, &options, &MissingFileSystem, ""));
+        assert!(!keep_app(&unknown, &options, &MissingFileSystem, ""));
     }
 
     #[test]
