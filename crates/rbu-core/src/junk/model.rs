@@ -17,6 +17,9 @@ pub enum JunkKind {
     DesktopShortcut,
     UninstallRegistryKey,
     AppRegistryKey,
+    EmptyRegistryKey,
+    RegisteredApplication,
+    TaskFolder,
     ScheduledTask,
     Service,
 }
@@ -31,6 +34,9 @@ impl JunkKind {
             Self::DesktopShortcut => "desktop",
             Self::UninstallRegistryKey => "uninstall-key",
             Self::AppRegistryKey => "app-key",
+            Self::EmptyRegistryKey => "empty-key",
+            Self::RegisteredApplication => "registered-app",
+            Self::TaskFolder => "task-folder",
             Self::ScheduledTask => "task",
             Self::Service => "service",
         }
@@ -45,13 +51,22 @@ impl JunkKind {
             Self::DesktopShortcut => "desktop shortcut",
             Self::UninstallRegistryKey => "uninstall registry key",
             Self::AppRegistryKey => "application registry key",
+            Self::EmptyRegistryKey => "empty registry key",
+            Self::RegisteredApplication => "stale registry value",
+            Self::TaskFolder => "empty Task Scheduler folder",
             Self::ScheduledTask => "scheduled task",
             Self::Service => "Windows service",
         }
     }
 
     pub fn is_registry(self) -> bool {
-        matches!(self, Self::UninstallRegistryKey | Self::AppRegistryKey)
+        matches!(
+            self,
+            Self::UninstallRegistryKey
+                | Self::AppRegistryKey
+                | Self::EmptyRegistryKey
+                | Self::RegisteredApplication
+        )
     }
 
     pub fn is_manual_only(self) -> bool {
@@ -65,6 +80,9 @@ pub struct JunkCandidate {
     pub app_ids: Vec<String>,
     pub kind: JunkKind,
     pub path: Option<PathBuf>,
+    /// Live review evidence only. Never treat a shared registration as a tree.
+    #[serde(skip)]
+    pub registration: Option<super::Registration>,
     pub registry_key: Option<RegistryKey>,
     pub target: Option<PathBuf>,
     pub display: String,
@@ -86,6 +104,9 @@ pub struct JunkCandidate {
     /// Settings and saved data require explicit selection in the review UI.
     #[serde(default)]
     pub requires_review: bool,
+    /// Public launchers can be used by other Windows accounts.
+    #[serde(skip)]
+    pub public_launcher: bool,
     pub manual_only: bool,
     pub reparse_point: bool,
 }

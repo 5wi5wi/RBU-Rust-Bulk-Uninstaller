@@ -106,6 +106,17 @@ impl RbuApp {
                         .send(GuiCommand::OpenStartupLocation { command });
                 }
                 ui::startup::StartupAction::GoToApp { app_id } => self.go_to_app(&app_id),
+                ui::startup::StartupAction::UninstallApp { app_id } => {
+                    if self.scanning || self.startup.busy || self.startup.loading {
+                        self.set_status("Wait for the scan to finish before uninstalling");
+                    } else if !self.wizard.open && !self.model.is_protected(&app_id) {
+                        if let Some(app) = self.model.app(&app_id) {
+                            // Preserve the independent Applications selection on cancel.
+                            self.wizard
+                                .open_with_options(vec![app.clone()], self.wizard_options());
+                        }
+                    }
+                }
                 ui::startup::StartupAction::Status(text) => self.set_status(text),
                 ui::startup::StartupAction::RestartAsAdmin => self.restart_elevated(),
             }
@@ -676,10 +687,8 @@ impl RbuApp {
         let Some(entry) = self.startup.focused_entry().cloned() else {
             return;
         };
-        let owner = self
-            .model
-            .install_owners()
-            .owner_of_command(&entry.command)
+        let owner = entry
+            .owner(self.model.install_owners())
             .map(|(app_id, name)| (app_id.to_owned(), name.to_owned()));
         let range = ui::inspector::width_range(ctx.content_rect().width());
         let min = *range.start();

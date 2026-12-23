@@ -17,6 +17,7 @@ pub mod http;
 pub mod icon;
 pub mod job;
 pub mod known_folders;
+mod local_file;
 pub mod monitor;
 pub mod msi;
 pub mod process;

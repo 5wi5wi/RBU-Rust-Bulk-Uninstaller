@@ -5,7 +5,9 @@ mod cleanup;
 mod model;
 mod paths;
 mod reboot;
+mod registrations;
 mod registry;
+pub use registrations::{Registration, TaskFolders};
 mod selection;
 pub use selection::{CleanupChoice, FolderSelection, Mark};
 
@@ -53,6 +55,27 @@ impl JunkScanner {
         &self,
         input: &str,
         remaining: &[AppEntry],
+    ) -> Result<(AppEntry, JunkReport), String> {
+        self.scan_named_data(input, remaining, false, None)
+    }
+
+    /// Include dedicated launcher directories only when the caller can verify
+    /// references from other startup entries, scheduled tasks and services.
+    pub fn scan_related_data(
+        &self,
+        input: &str,
+        remaining: &[AppEntry],
+        user_sid: Option<&str>,
+    ) -> Result<(AppEntry, JunkReport), String> {
+        self.scan_named_data(input, remaining, true, user_sid)
+    }
+
+    fn scan_named_data(
+        &self,
+        input: &str,
+        remaining: &[AppEntry],
+        include_shared: bool,
+        launcher_user: Option<&str>,
     ) -> Result<(AppEntry, JunkReport), String> {
         use crate::util::{app_name_variants, normalize_name_key};
         let name = input.trim();
@@ -111,19 +134,38 @@ impl JunkScanner {
         let mut report = JunkReport::default();
         let mut seen = std::collections::BTreeSet::new();
         let folded = name.to_lowercase();
-        for root in [
-            &self.paths.appdata,
-            &self.paths.local_appdata,
-            &self.paths.local_low(),
-        ]
-        .into_iter()
-        .flatten()
-        {
-            for (path, _) in paths::child_dirs(self.fs.as_ref(), root, &mut report.failures) {
-                if !path
+        let roots = [
+            (self.paths.appdata.clone(), false),
+            (self.paths.local_appdata.clone(), false),
+            (self.paths.local_low(), false),
+            (self.paths.program_data.clone(), true),
+            (self.paths.public_root.clone(), true),
+        ];
+        for (root, shared) in roots {
+            let Some(root) = root else {
+                continue;
+            };
+            if shared && (!include_shared || search.len() < 3) {
+                continue;
+            }
+            for (path, _) in paths::child_dirs(self.fs.as_ref(), &root, &mut report.failures) {
+                let Some(leaf) = path
                     .file_name()
                     .and_then(|n| n.to_str())
-                    .is_some_and(|leaf| leaf.to_lowercase() == folded)
+                    .map(str::to_lowercase)
+                else {
+                    continue;
+                };
+                let matches = if shared {
+                    launcher_directory(&leaf, &folded, launcher_user)
+                } else {
+                    leaf == folded
+                        || (search.len() >= 3
+                            && (backup_product(&leaf) == Some(&folded)
+                                || leaf == format!("{folded} app.exe")
+                                || leaf == format!("{folded}.exe")))
+                };
+                if !matches
                     || path.parent() != Some(root.as_path())
                     || !seen.insert(normalize_path_key(&path))
                 {
@@ -140,6 +182,25 @@ impl JunkScanner {
                     self.path_candidate(&app, JunkKind::AppDataDirectory, path, None, assessment);
                 if candidate.file_count.is_some() && !candidate.hard_blocked {
                     candidate.contents = Some(Arc::new(contents));
+                }
+                if shared {
+                    candidate.public_launcher = self.paths.public_root.as_ref() == Some(&root);
+                    let preview = candidate.contents.as_deref();
+                    if !preview.is_some_and(|tree| {
+                        dedicated_launcher(tree, &folded)
+                            && candidate.file_count == Some(tree.entries.len() as u64)
+                    }) {
+                        if leaf != folded
+                            || preview.is_some_and(|tree| {
+                                tree.entries.iter().any(|item| {
+                                    launcher_product(&item.name).as_deref() == Some(&folded)
+                                })
+                            })
+                        {
+                            report.failures.push(JunkFailure {label:candidate.display, message:"Folder kept. It contains other items or its contents could not be verified.".into()});
+                        }
+                        continue;
+                    }
                 }
                 report.candidates.push(candidate);
             }
@@ -257,6 +318,96 @@ impl JunkScanner {
     }
 }
 
+fn backup_product(leaf: &str) -> Option<&str> {
+    let name = leaf.strip_prefix('.').unwrap_or(leaf);
+    ["backups", "backup"].iter().find_map(|suffix| {
+        let base = name.strip_suffix(suffix)?;
+        base.strip_suffix(['.', '-', '_', ' '])
+    })
+}
+
+impl JunkCandidate {
+    pub fn separate_selection(&self) -> bool {
+        self.public_launcher || self.is_backup_folder()
+    }
+
+    pub fn is_backup_folder(&self) -> bool {
+        self.kind == JunkKind::AppDataDirectory
+            && self
+                .path
+                .as_deref()
+                .and_then(Path::file_name)
+                .and_then(|n| n.to_str())
+                .is_some_and(|name| backup_product(&name.to_lowercase()).is_some())
+    }
+}
+
+/// Only interpret known launcher suffixes. Never strip an arbitrary word.
+pub fn launcher_product(file: &str) -> Option<String> {
+    let lower = file.to_lowercase();
+    let stem = lower.strip_suffix(".exe")?;
+    [
+        "startuplauncher",
+        "loginlauncher",
+        "startuphelper",
+        "loginhelper",
+        "launcher",
+        "autostart",
+        "startup",
+    ]
+    .iter()
+    .find_map(|suffix| {
+        let product = stem
+            .strip_suffix(suffix)?
+            .trim_end_matches(['.', '-', '_', ' ']);
+        (product.chars().filter(|c| c.is_alphanumeric()).count() >= 3).then(|| product.to_owned())
+    })
+}
+
+pub fn launcher_directory(leaf: &str, product: &str, sid: Option<&str>) -> bool {
+    if leaf.contains("-s-1-")
+        && !sid.is_some_and(|s| leaf.ends_with(&format!("-{}", s.to_lowercase())))
+    {
+        return false;
+    }
+    if leaf == product {
+        return true;
+    }
+    let Some(suffix) = leaf
+        .strip_prefix(product)
+        .and_then(|rest| rest.strip_prefix(['.', '-', '_', ' ']))
+    else {
+        return false;
+    };
+    matches!(
+        suffix.split(['.', '-', '_', ' ']).next(),
+        Some("startup" | "launcher" | "autostart" | "loginhelper")
+    )
+}
+
+fn dedicated_launcher(tree: &crate::safety::FolderPreview, product: &str) -> bool {
+    if tree.subfolders != 0 || tree.entries.is_empty() || tree.entries.len() > 3 {
+        return false;
+    }
+    let Some(exe) = tree
+        .entries
+        .iter()
+        .find(|f| launcher_product(&f.name).as_deref() == Some(product))
+    else {
+        return false;
+    };
+    let name = exe.name.to_lowercase();
+    let log = format!("{}.log", name.trim_end_matches(".exe"));
+    let exe_log = format!("{name}.log");
+    tree.entries.iter().all(|f| {
+        f.depth == 0
+            && f.bytes.is_some()
+            && [&name, &log, &exe_log]
+                .iter()
+                .any(|allowed| allowed.eq_ignore_ascii_case(&f.name))
+    })
+}
+
 fn registry_candidate(
     app: &AppEntry,
     kind: JunkKind,
@@ -311,6 +462,8 @@ fn finalize(
         hard_blocked: assessment.hard_blocked,
         reasons: assessment.reasons,
         requires_review: false,
+        public_launcher: false,
+        registration: None,
         selected_by_default: !manual_only
             && !assessment.hard_blocked
             && assessment.level >= ConfidenceLevel::Good,

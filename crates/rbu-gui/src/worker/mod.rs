@@ -2,6 +2,8 @@ pub mod enrichment;
 pub mod icons;
 pub mod runtime;
 
+mod startup_cleanup;
+
 use enrichment::EnrichmentHandle;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -38,6 +40,9 @@ use runtime::GuiRuntime;
 
 pub enum GuiCommand {
     FindLeftovers(String),
+    RemoveLinkedStartup {
+        entry: Box<StartupEntry>,
+    },
     RescanLeftovers,
     Rescan,
     StartUninstall {
@@ -79,7 +84,7 @@ pub enum GuiCommand {
         enabled: bool,
     },
     DeleteStartupBatch {
-        ids: Vec<String>,
+        entries: Vec<StartupEntry>,
     },
     Cleanup {
         choices: BTreeMap<String, rbu_core::junk::CleanupChoice>,
@@ -182,6 +187,8 @@ pub enum GuiEvent {
     StartupLoading,
     StartupLoaded(StartupListing),
     StartupFailed(String),
+    StartupLinks(Vec<StartupEntry>),
+    StartupReview(Option<String>),
     /// One bulk startup mutation finished: the post-batch listing plus every
     /// per-item outcome, so the GUI reports successes and failures together.
     StartupBatchFinished {
@@ -325,6 +332,7 @@ pub struct FolderDeletion {
 }
 
 struct ActiveQueue {
+    startup_before: Vec<StartupEntry>,
     events: QueueEvents,
     handle: thread::JoinHandle<QueueSummary>,
 }
@@ -342,6 +350,7 @@ impl UpdateJob {
 }
 
 struct CleanupContext {
+    startup: startup_cleanup::Scan,
     removed_name: Option<String>,
     candidates: Vec<JunkCandidate>,
     uninstalled: Vec<AppEntry>,
@@ -383,22 +392,8 @@ fn find_removed_data(
     name: &str,
 ) -> Result<(AppEntry, rbu_core::JunkReport, Vec<AppEntry>), String> {
     let apps = complete_inventory(runtime.discovery.discover())?;
-    let (app, mut report) = runtime.junk_scanner().scan_removed_data(name, &apps)?;
-    for candidate in &mut report.candidates {
-        if candidate.hard_blocked {
-            continue;
-        }
-        if let Some(path) = &candidate.path {
-            if !runtime
-                .process_control
-                .find_locking(path)
-                .is_ok_and(|locks| locks.is_empty())
-            {
-                candidate.hard_blocked = true;
-                candidate.reasons.insert(0,"RBU could not confirm that these program files are unused. Close running copies and search again.".into());
-            }
-        }
-    }
+    let live = runtime.startup.list();
+    let (app, report) = startup_cleanup::related_data(runtime, name, &apps, &live)?;
     Ok((app, report, apps))
 }
 
@@ -528,9 +523,23 @@ fn run_worker(ctx: Context, commands: Receiver<GuiCommand>, events: Sender<GuiEv
                         cleanup_context = None;
                     } else {
                         emit(&ctx, &events, GuiEvent::LeftoverScanning);
-                        let report = runtime.junk_scanner().scan(&uninstalled, &remaining);
+                        let mut report = runtime.junk_scanner().scan(&uninstalled, &remaining);
+                        let mut startup = startup_cleanup::Scan::after_uninstall(&uninstalled);
+                        startup.refresh(
+                            &runtime,
+                            &uninstalled,
+                            &remaining,
+                            &active_queue.startup_before,
+                            &mut report,
+                        );
+                        emit(
+                            &ctx,
+                            &events,
+                            GuiEvent::StartupLinks(startup.linked.clone()),
+                        );
                         let task_scopes = scheduled_task_scopes(&runtime, &report.candidates);
                         cleanup_context = Some(CleanupContext {
+                            startup,
                             removed_name: None,
                             candidates: report.candidates.clone(),
                             uninstalled,
@@ -582,9 +591,13 @@ fn run_worker(ctx: Context, commands: Receiver<GuiCommand>, events: Sender<GuiEv
                             )
                         })
                     });
-                    let mut report = runtime
-                        .junk_scanner()
-                        .scan(&context.uninstalled, &remaining);
+                    let mut report = if context.uninstalled.is_empty() {
+                        rbu_core::JunkReport::default()
+                    } else {
+                        runtime
+                            .junk_scanner()
+                            .scan(&context.uninstalled, &remaining)
+                    };
                     for current in remaining
                         .iter()
                         .filter(|app| context.uninstalled.iter().any(|old| old.id == app.id))
@@ -596,6 +609,18 @@ fn run_worker(ctx: Context, commands: Receiver<GuiCommand>, events: Sender<GuiEv
                                     .into(),
                         });
                     }
+                    context.startup.refresh(
+                        &runtime,
+                        &context.uninstalled,
+                        &remaining,
+                        &[],
+                        &mut report,
+                    );
+                    emit(
+                        &ctx,
+                        &events,
+                        GuiEvent::StartupLinks(context.startup.linked.clone()),
+                    );
                     context.remaining = remaining;
                     context.candidates = report.candidates.clone();
                     Ok::<_, String>(report)
@@ -628,6 +653,7 @@ fn run_worker(ctx: Context, commands: Receiver<GuiCommand>, events: Sender<GuiEv
                 let report = match scan {
                     Ok((app, report, remaining)) => {
                         cleanup_context = Some(CleanupContext {
+                            startup: Default::default(),
                             removed_name: Some(name),
                             candidates: report.candidates.clone(),
                             uninstalled: vec![app],
@@ -857,6 +883,7 @@ fn run_worker(ctx: Context, commands: Receiver<GuiCommand>, events: Sender<GuiEv
                     let task_scopes = scheduled_task_scopes(&runtime, &report.candidates);
                     let post_hooks = (!dry_run && !hooks.is_empty()).then_some(hooks);
                     cleanup_context = Some(CleanupContext {
+                        startup: Default::default(),
                         removed_name: None,
                         candidates: report.candidates.clone(),
                         uninstalled: eligible,
@@ -878,10 +905,12 @@ fn run_worker(ctx: Context, commands: Receiver<GuiCommand>, events: Sender<GuiEv
                 }
                 let mut run_options = options.uninstall_options();
                 run_options.hooks = hook_config_from(&options);
+                let startup_before = runtime.startup.list().entries;
                 let (queue, queue_events) =
                     UninstallQueue::new(apps.clone(), run_options, runtime.runner_deps());
                 let handle = thread::spawn(move || queue.run());
                 active = Some(ActiveQueue {
+                    startup_before,
                     events: queue_events,
                     handle,
                 });
@@ -995,10 +1024,68 @@ fn run_worker(ctx: Context, commands: Receiver<GuiCommand>, events: Sender<GuiEv
                 } else {
                     BulkAction::Disable
                 };
-                finish_startup_batch(&runtime.startup, &ctx, &events, &ids, action);
+                finish_startup_batch(&runtime.startup, &ctx, &events, &ids, action, &[]);
             }
-            GuiCommand::DeleteStartupBatch { ids } => {
-                finish_startup_batch(&runtime.startup, &ctx, &events, &ids, BulkAction::Delete);
+            GuiCommand::DeleteStartupBatch { entries } => {
+                let ids: Vec<_> = entries.iter().map(|entry| entry.id.clone()).collect();
+                let removed = finish_startup_batch(
+                    &runtime.startup,
+                    &ctx,
+                    &events,
+                    &ids,
+                    BulkAction::Delete,
+                    &entries,
+                );
+                if removed.iter().any(|entry| {
+                    entry.missing_target.is_some()
+                        || startup_cleanup::removed_task_folder(entry).is_some()
+                }) {
+                    let label = if removed.len() == 1 {
+                        removed[0].name.clone()
+                    } else {
+                        format!("{} entries", removed.len())
+                    };
+                    cleanup_context = Some(CleanupContext {
+                        startup: startup_cleanup::Scan::removed(removed),
+                        removed_name: None,
+                        candidates: vec![],
+                        uninstalled: vec![],
+                        remaining: vec![],
+                        force_backup: false,
+                        hooks: None,
+                        hook_timeout: Duration::ZERO,
+                    });
+                    emit(&ctx, &events, GuiEvent::StartupReview(Some(label)));
+                }
+            }
+            GuiCommand::RemoveLinkedStartup { entry } => {
+                let Some(context) = cleanup_context
+                    .as_mut()
+                    .filter(|c| c.startup.linked.contains(entry.as_ref()))
+                else {
+                    emit(
+                        &ctx,
+                        &events,
+                        GuiEvent::CleanupFailed("Startup entry changed. Scan again.".into()),
+                    );
+                    continue;
+                };
+                let removed = finish_startup_batch(
+                    &runtime.startup,
+                    &ctx,
+                    &events,
+                    std::slice::from_ref(&entry.id),
+                    BulkAction::Delete,
+                    std::slice::from_ref(entry.as_ref()),
+                );
+                if removed.is_empty() {
+                    let message =
+                        "Could not remove this startup entry. Check permissions and scan again.";
+                    emit(&ctx, &events, GuiEvent::CleanupFailed(message.into()));
+                } else {
+                    context.startup.add_removed(removed);
+                    emit(&ctx, &events, GuiEvent::StartupReview(None));
+                }
             }
             GuiCommand::Cleanup {
                 choices,
@@ -1047,12 +1134,24 @@ fn run_worker(ctx: Context, commands: Receiver<GuiCommand>, events: Sender<GuiEv
                 // A name search carries no uninstall proof. Refresh application
                 // ownership and compare the reviewed snapshot before recycling.
                 let refreshed;
-                let remaining = if let Some(name) = &context.removed_name {
+                let remaining = if context.startup.includes(&selected) {
+                    match context.startup.recheck(&runtime, &selected) {
+                        Ok(apps) => {
+                            refreshed = apps;
+                            &refreshed
+                        }
+                        Err(message) => {
+                            emit(&ctx, &events, GuiEvent::CleanupFailed(message));
+                            continue;
+                        }
+                    }
+                } else if let Some(name) = &context.removed_name {
                     match find_removed_data(&runtime, name) {
                         Ok((_, report, apps))
                             if selected.iter().all(|c| {
                                 c.requires_review
-                                    && c.kind == rbu_core::JunkKind::AppDataDirectory
+                                    && (c.kind == rbu_core::JunkKind::AppDataDirectory
+                                        || c.registration.is_some())
                                     && report.candidates.contains(c)
                             }) =>
                         {
@@ -1060,7 +1159,14 @@ fn run_worker(ctx: Context, commands: Receiver<GuiCommand>, events: Sender<GuiEv
                             &refreshed
                         }
                         Ok(_) => {
-                            emit(&ctx, &events, GuiEvent::CleanupFailed("Folder contents or ownership changed. Search again before cleanup.".into()));
+                            emit(
+                                &ctx,
+                                &events,
+                                GuiEvent::CleanupFailed(
+                                    "Leftovers or ownership changed. Search again before cleanup."
+                                        .into(),
+                                ),
+                            );
                             continue;
                         }
                         Err(message) => {
@@ -1088,14 +1194,17 @@ fn run_worker(ctx: Context, commands: Receiver<GuiCommand>, events: Sender<GuiEv
                     delete_mode: DeleteMode::RecycleBin,
                     permanent_fallback: false,
                     schedule_reboot_delete: schedule_reboot_delete
-                        && context.removed_name.is_none(),
+                        && context.removed_name.is_none()
+                        && !context.startup.includes(&selected),
                     backup_root: backup_registry.then(|| runtime.backup_root()).flatten(),
                     dry_run: false,
                 };
                 emit(&ctx, &events, GuiEvent::CleanupStarted);
+                let mut sources = context.uninstalled.clone();
+                sources.extend(context.startup.sources.iter().cloned());
                 let report = runtime.cleanup_engine(options).run_reviewed(
                     &context.candidates,
-                    &context.uninstalled,
+                    &sources,
                     remaining,
                     &choices,
                 );
@@ -1572,6 +1681,7 @@ fn run_startup_batch(
     manager: &StartupManager,
     ids: &[String],
     action: BulkAction,
+    reviewed: &[StartupEntry],
 ) -> (StartupListing, usize, Vec<StartupMutationFailure>) {
     let mut unique: Vec<String> = Vec::new();
     for id in ids {
@@ -1581,6 +1691,7 @@ fn run_startup_batch(
     }
     let initial = manager.list();
     let mut succeeded = 0;
+    let mut deleted = Vec::new();
     let mut failures = Vec::new();
     for id in &unique {
         let Some(entry) = initial
@@ -1598,9 +1709,25 @@ fn run_startup_batch(
         let result = match action {
             BulkAction::Enable => manager.set_enabled(entry, true, false),
             BulkAction::Disable => manager.set_enabled(entry, false, false),
+            BulkAction::Delete if !reviewed.contains(entry) => {
+                let field = match reviewed.iter().find(|old| old.same_registration(entry)) {
+                    Some(old) if old.command != entry.command => "command",
+                    Some(old) if old.enabled != entry.enabled => "enabled state",
+                    Some(old) if old.launch_path != entry.launch_path => "launcher path",
+                    Some(old) if old.missing_target != entry.missing_target => {
+                        "target availability"
+                    }
+                    _ => "registration",
+                };
+                Err(StartupError::new(
+                    0,
+                    format!("Startup {field} changed. Rescan and review before removing it."),
+                ))
+            }
             BulkAction::Delete => manager.delete(entry, false),
         };
         match result {
+            Ok(()) if action == BulkAction::Delete => deleted.push(entry),
             Ok(()) => succeeded += 1,
             Err(mut error) => {
                 if error.is_access_denied() {
@@ -1617,6 +1744,32 @@ fn run_startup_batch(
         }
     }
     let listing = manager.list();
+    for entry in deleted {
+        let problem = if listing
+            .entries
+            .iter()
+            .any(|live| entry.same_registration(live))
+        {
+            Some("Windows still lists this startup entry. Its files were left alone.")
+        } else if listing
+            .failures
+            .iter()
+            .any(|failure| failure.source == entry.source)
+        {
+            Some("Could not verify removal. Rescan Startup before trying again.")
+        } else {
+            None
+        };
+        if let Some(message) = problem {
+            failures.push(StartupMutationFailure {
+                id: entry.id.clone(),
+                name: entry.name.clone(),
+                message: message.into(),
+            });
+        } else {
+            succeeded += 1;
+        }
+    }
     (listing, succeeded, failures)
 }
 
@@ -1626,8 +1779,24 @@ fn finish_startup_batch(
     events: &Sender<GuiEvent>,
     ids: &[String],
     action: BulkAction,
-) {
-    let (listing, succeeded, failures) = run_startup_batch(manager, ids, action);
+    reviewed: &[StartupEntry],
+) -> Vec<StartupEntry> {
+    let (listing, succeeded, failures) = run_startup_batch(manager, ids, action, reviewed);
+    let removed = reviewed
+        .iter()
+        .filter(|entry| {
+            action == BulkAction::Delete
+                && ids.contains(&entry.id)
+                && !failures
+                    .iter()
+                    .any(|failure| failure.id.eq_ignore_ascii_case(&entry.id))
+                && !listing
+                    .entries
+                    .iter()
+                    .any(|live| entry.same_registration(live))
+        })
+        .cloned()
+        .collect();
     emit(
         ctx,
         events,
@@ -1638,6 +1807,7 @@ fn finish_startup_batch(
             failures,
         },
     );
+    removed
 }
 
 fn finish_startup_mutation(
@@ -1670,6 +1840,7 @@ fn signature_failure(app_id: String, message: String) -> GuiEvent {
 /// so no spinner is stranded; everything else stays a generic failure.
 fn busy_rejection(command: GuiCommand, message: &str) -> GuiEvent {
     match command {
+        GuiCommand::RemoveLinkedStartup { .. } => GuiEvent::CleanupFailed(message.to_owned()),
         GuiCommand::VerifySignature { app_id } => signature_failure(app_id, message.to_owned()),
         GuiCommand::ResolveWindowTarget => GuiEvent::WindowTargetResolved {
             result: Err(message.to_owned()),
@@ -2313,7 +2484,7 @@ mod tests {
                 enabled: true,
             },
             GuiCommand::DeleteStartupBatch {
-                ids: vec!["a".to_owned()],
+                entries: vec![fake_entry("a", true)],
             },
         ] {
             match busy_rejection(command, "busy") {
@@ -2330,6 +2501,8 @@ mod tests {
         errors: Mutex<BTreeMap<String, StartupError>>,
         toggles: Mutex<Vec<(String, bool)>>,
         deletes: Mutex<Vec<String>>,
+        no_effect: bool,
+        partial_after_delete: bool,
     }
 
     impl StartupStore for FakeStartupStore {
@@ -2338,7 +2511,14 @@ mod tests {
                 .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             StartupListing {
                 entries: self.entries.lock().unwrap().clone(),
-                failures: Vec::new(),
+                failures: if self.partial_after_delete && !self.deletes.lock().unwrap().is_empty() {
+                    vec![rbu_core::StartupFailure {
+                        source: StartupSource::Run,
+                        message: "read failed".into(),
+                    }]
+                } else {
+                    vec![]
+                },
             }
         }
 
@@ -2363,11 +2543,108 @@ mod tests {
                 return Err(error);
             }
             self.deletes.lock().unwrap().push(entry.id.clone());
+            if self.no_effect {
+                return Ok(());
+            }
             self.entries
                 .lock()
                 .unwrap()
                 .retain(|stored| stored.id != entry.id);
             Ok(())
+        }
+    }
+
+    #[test]
+    fn startup_does_not_claim_success_on_no_effect_or_incomplete_readback() {
+        for no_effect in [true, false] {
+            let entry = fake_entry("Stale", true);
+            let manager = StartupManager::new(Arc::new(FakeStartupStore {
+                entries: Mutex::new(vec![entry.clone()]),
+                no_effect,
+                partial_after_delete: !no_effect,
+                ..Default::default()
+            }));
+            let (tx, rx) = std::sync::mpsc::channel();
+            let removed = super::finish_startup_batch(
+                &manager,
+                &egui::Context::default(),
+                &tx,
+                std::slice::from_ref(&entry.id),
+                BulkAction::Delete,
+                std::slice::from_ref(&entry),
+            );
+            assert!(removed.is_empty());
+            let GuiEvent::StartupBatchFinished {
+                succeeded,
+                failures,
+                ..
+            } = rx.recv().unwrap()
+            else {
+                panic!()
+            };
+            assert_eq!(succeeded, 0);
+            assert_eq!(failures.len(), 1);
+            assert_eq!(failures[0].name, "Stale");
+        }
+    }
+
+    #[test]
+    fn startup_scan_only_receives_successful_deletes() {
+        let good = fake_entry("Good", true);
+        let denied = fake_entry("Denied", true);
+        let ids = vec![good.id.clone(), denied.id.clone()];
+        let reviewed = vec![good.clone(), denied.clone()];
+        let (store, manager) = fake_manager(reviewed.clone());
+        store
+            .errors
+            .lock()
+            .unwrap()
+            .insert(denied.id, StartupError::new(5, "denied"));
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let ctx = egui::Context::default();
+        let removed =
+            super::finish_startup_batch(&manager, &ctx, &tx, &ids, BulkAction::Delete, &reviewed);
+        assert_eq!(removed, vec![good]);
+        assert!(super::finish_startup_batch(
+            &manager,
+            &ctx,
+            &tx,
+            &ids,
+            BulkAction::Delete,
+            &reviewed
+        )
+        .is_empty());
+        assert!(super::finish_startup_batch(
+            &manager,
+            &ctx,
+            &tx,
+            &ids,
+            BulkAction::Disable,
+            &reviewed
+        )
+        .is_empty());
+    }
+
+    #[test]
+    fn startup_delete_rejects_replaced_commands_and_restored_files() {
+        let current = fake_entry("Example", true);
+        let (_store, manager) = fake_manager(vec![current.clone()]);
+        for restored in [false, true] {
+            let mut old = current.clone();
+            if restored {
+                old.missing_target = Some(r"C:\Demo.exe".into());
+            } else {
+                old.command = "previous.exe".to_owned();
+            }
+            let (listing, succeeded, failures) = run_startup_batch(
+                &manager,
+                std::slice::from_ref(&current.id),
+                BulkAction::Delete,
+                &[old],
+            );
+            assert_eq!(listing.entries.len(), 1);
+            assert_eq!(succeeded, 0);
+            assert_eq!(failures.len(), 1);
         }
     }
 
@@ -2404,7 +2681,8 @@ mod tests {
         ];
         let ids: Vec<String> = entries.iter().map(|entry| entry.id.clone()).collect();
         let (store, manager) = fake_manager(entries);
-        let (listing, succeeded, failures) = run_startup_batch(&manager, &ids, BulkAction::Disable);
+        let (listing, succeeded, failures) =
+            run_startup_batch(&manager, &ids, BulkAction::Disable, &[]);
         assert_eq!(list_calls(&store), 2);
         assert_eq!(succeeded, 3);
         assert!(failures.is_empty(), "{failures:?}");
@@ -2432,7 +2710,7 @@ mod tests {
             .unwrap()
             .insert(ids[2].clone(), StartupError::new(42, "boom"));
         let (_listing, succeeded, failures) =
-            run_startup_batch(&manager, &ids, BulkAction::Disable);
+            run_startup_batch(&manager, &ids, BulkAction::Disable, &[]);
         assert_eq!(list_calls(&store), 2);
         assert_eq!(succeeded, 2);
         assert_eq!(failures.len(), 2);
@@ -2465,7 +2743,7 @@ mod tests {
         ids.push("run:gone".to_owned());
         let (store, manager) = fake_manager(entries);
         let (_listing, succeeded, failures) =
-            run_startup_batch(&manager, &ids, BulkAction::Disable);
+            run_startup_batch(&manager, &ids, BulkAction::Disable, &[]);
         assert_eq!(list_calls(&store), 2);
         assert_eq!(succeeded, 1);
         assert_eq!(failures.len(), 1);
@@ -2489,7 +2767,7 @@ mod tests {
         // Reorder so the uppercase duplicates follow their lowercase first-seen ids.
         let (store, manager) = fake_manager(entries);
         let (_listing, succeeded, failures) =
-            run_startup_batch(&manager, &ids, BulkAction::Disable);
+            run_startup_batch(&manager, &ids, BulkAction::Disable, &[]);
         assert_eq!(succeeded, 2);
         assert!(failures.is_empty(), "{failures:?}");
         assert_eq!(store.toggles.lock().unwrap().len(), 2);
@@ -2508,8 +2786,9 @@ mod tests {
             .map(|entry| entry.id.clone())
             .collect();
         let kept = entries[2].clone();
-        let (store, manager) = fake_manager(entries);
-        let (listing, succeeded, failures) = run_startup_batch(&manager, &ids, BulkAction::Delete);
+        let (store, manager) = fake_manager(entries.clone());
+        let (listing, succeeded, failures) =
+            run_startup_batch(&manager, &ids, BulkAction::Delete, &entries);
         assert_eq!(list_calls(&store), 2);
         assert_eq!(succeeded, 2);
         assert!(failures.is_empty(), "{failures:?}");

@@ -113,6 +113,18 @@ pub trait RegistryReader: Send + Sync {
 /// Destructive registry access. Only the cleanup engine may call this.
 pub trait RegistryWriter: Send + Sync {
     fn delete_tree(&self, key: &RegistryKey) -> Result<(), RegistryError>;
+
+    fn delete_empty_key(&self, _key: &RegistryKey) -> Result<(), RegistryError> {
+        Err(RegistryError::new(-1, "Empty key removal is unavailable"))
+    }
+
+    fn delete_matching_value(
+        &self,
+        _key: &RegistryKey,
+        _value: &RegistryValue,
+    ) -> Result<(), RegistryError> {
+        Err(RegistryError::new(-1, "Value removal is unavailable"))
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Error)]

@@ -117,7 +117,9 @@ pub(crate) fn show_with_icons(
     }
     ui.set_width(width);
     ui.horizontal(|ui| {
-        let title = if wizard.finder_name.is_some() {
+        let title = if wizard.startup_review.is_some() {
+            "Startup leftovers"
+        } else if wizard.finder_name.is_some() {
             "Find leftovers"
         } else if wizard.is_force() {
             "Force Uninstall"
@@ -129,13 +131,13 @@ pub(crate) fn show_with_icons(
         ui.label(theme::semibold(title, 18.0));
         ui.add_space(8.0);
         ui.label(
-            RichText::new(
+            RichText::new(wizard.startup_review.clone().unwrap_or_else(|| {
                 wizard
                     .finder_name
                     .as_ref()
-                    .map(|_| "AppData".to_owned())
-                    .unwrap_or_else(|| header_summary(&wizard.apps)),
-            )
+                    .map(|_| "Files and Windows registrations".to_owned())
+                    .unwrap_or_else(|| header_summary(&wizard.apps))
+            }))
             .size(11.0)
             .color(tokens.text_muted),
         );
@@ -145,7 +147,7 @@ pub(crate) fn show_with_icons(
         notice(ui, Tone::Danger, error);
     }
     ui.add_space(10.0);
-    if wizard.finder_name.is_none() {
+    if wizard.finder_name.is_none() && wizard.startup_review.is_none() {
         step_indicator(ui, wizard.step);
     }
     ui.add_space(12.0);

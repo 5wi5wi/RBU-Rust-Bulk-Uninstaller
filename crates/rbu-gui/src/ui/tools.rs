@@ -162,7 +162,9 @@ pub fn menu(
             let cleanup_enabled = can_scan && !wizard_open;
             if ui
                 .add_enabled(cleanup_enabled, menu_item("Find leftovers…"))
-                .on_hover_text("Review AppData folders for a removed app")
+                .on_hover_text(
+                    "Find files, registry entries and empty task folders for a removed app",
+                )
                 .on_disabled_hover_text("Wait for scanning to finish and close the current wizard.")
                 .clicked()
             {

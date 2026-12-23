@@ -249,6 +249,22 @@ impl RbuApp {
                     self.icons
                         .retain_live(&self.model.apps, self.startup.entries());
                 }
+                GuiEvent::StartupLinks(entries) => {
+                    self.wizard.linked_startup = entries;
+                    self.wizard.confirm_startup = None;
+                }
+                GuiEvent::StartupReview(name) => {
+                    if let Some(name) = name {
+                        self.wizard.open_startup_review(name);
+                        self.wizard.startup_error = self.startup.error.clone();
+                    }
+                    self.wizard.cleanup_pending = false;
+                    if self.command_tx.send(GuiCommand::RescanLeftovers).is_ok() {
+                        self.wizard.request_leftover_rescan();
+                    } else {
+                        self.wizard.error = Some("The leftover scanner is unavailable.".into());
+                    }
+                }
                 GuiEvent::StartupFailed(message) => {
                     self.startup.loading = false;
                     self.startup.busy = false;
@@ -839,6 +855,33 @@ mod tests {
     }
 
     #[test]
+    fn startup_mixed_delete_keeps_failed_name_visible_in_review() {
+        let ctx = egui::Context::default();
+        let (mut app, tx, _rx) = test_app_with_commands(&ctx);
+        tx.send(GuiEvent::StartupBatchFinished {
+            listing: StartupListing::default(),
+            action: BulkAction::Delete,
+            succeeded: 1,
+            failures: vec![StartupMutationFailure {
+                id: "bad".into(),
+                name: "Stale entry".into(),
+                message: "Still present".into(),
+            }],
+        })
+        .unwrap();
+        tx.send(GuiEvent::StartupReview(Some("Deleted entry".into())))
+            .unwrap();
+        app.drain_events(&ctx);
+        assert!(app.wizard.open);
+        assert!(app
+            .wizard
+            .startup_error
+            .as_deref()
+            .unwrap()
+            .contains("Stale entry"));
+    }
+
+    #[test]
     fn batch_with_failures_aggregates_every_failure_and_sets_startup_error() {
         let ctx = egui::Context::default();
         let (mut app, event_tx) = test_app(&ctx);
@@ -920,6 +963,32 @@ mod tests {
         assert!(
             matches!(&app.update_ui.phase, UpdatePhase::Failed(message) if message == "verification failed")
         );
+    }
+
+    #[test]
+    fn startup_uninstall_only_reviews_the_linked_app() {
+        let ctx = egui::Context::default();
+        let (mut app, _tx, commands) = test_app_with_commands(&ctx);
+        app.scanning = false;
+        app.model.set_apps(vec![
+            AppEntry::new("one", "First", AppSource::Registry),
+            AppEntry::new("two", "Second", AppSource::Registry),
+        ]);
+        app.model
+            .selected
+            .extend(["one".to_owned(), "two".to_owned()]);
+        app.apply_startup_actions(
+            &ctx,
+            vec![crate::ui::startup::StartupAction::UninstallApp {
+                app_id: "two".into(),
+            }],
+        );
+        assert!(app.wizard.open);
+        assert_eq!(app.wizard.step, crate::state::wizard::WizardStep::Review);
+        assert_eq!(app.wizard.apps.len(), 1);
+        assert_eq!(app.wizard.apps[0].id, "two");
+        assert_eq!(app.model.selected.len(), 2);
+        assert!(commands.try_recv().is_err());
     }
 
     fn startup_entry(name: &str, command: &str, enabled: bool) -> StartupEntry {

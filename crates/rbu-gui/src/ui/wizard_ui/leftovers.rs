@@ -45,10 +45,11 @@ pub(super) fn toolbar(ui: &mut Ui, wizard: &mut WizardState) {
     }
     let tokens = *theme::tokens(ui);
     let groups = wizard.groups();
-    let has_risky = groups.contains_key(&LeftoverGroup::Risky);
+    let has_risky = wizard.leftovers.iter().any(is_risky);
     let risky_unlocked = wizard.leftover_risky_unlocked;
     let can_select_more = wizard.leftovers.iter().any(|candidate| {
-        wizard.leftover_is_selectable(candidate)
+        !candidate.separate_selection()
+            && wizard.leftover_is_selectable(candidate)
             && (!wizard.leftover_selected.contains(&candidate.id)
                 || wizard.partial.contains_key(&candidate.id))
     });
@@ -61,7 +62,9 @@ pub(super) fn toolbar(ui: &mut Ui, wizard: &mut WizardState) {
                 secondary_button(ui, "Select all")
             })
             .inner
-            .on_hover_text("Includes settings and personal data. Clean is a separate step.")
+            .on_hover_text(
+                "Includes app data. Backups and Public launchers are selected separately.",
+            )
             .on_disabled_hover_text(if wizard.cleanup_pending {
                 "Cleanup is in progress."
             } else if wizard.leftover_selected.is_empty() {
@@ -111,7 +114,7 @@ pub(super) fn toolbar(ui: &mut Ui, wizard: &mut WizardState) {
             };
             if ghost_button(ui, label)
                 .on_hover_text(
-                    "Select all includes unlocked items. Locking clears their selections.",
+                    "Locking clears risky selections. Backups and Public launchers still require individual selection.",
                 )
                 .clicked()
             {
@@ -140,7 +143,7 @@ pub(super) fn toolbar(ui: &mut Ui, wizard: &mut WizardState) {
         notice(
             ui,
             Tone::Danger,
-            "Risky items are unlocked. Select all now includes them. Locking clears risky selections.",
+            "Risky items are unlocked. Review each reason before selecting. Locking clears risky selections.",
         );
     }
     ui.separator();
@@ -152,13 +155,13 @@ fn finder(ui: &mut Ui, wizard: &mut WizardState, commands: &Sender<GuiCommand>) 
         search_heading(ui, wizard);
     }
     if !wizard.finder_searched {
-        ui.label("Enter the exact folder name of an app you already removed.");
-        ui.label("RBU checks the top level of Local, LocalLow and Roaming in your AppData folder.");
+        ui.label("Enter the name of an app you already removed.");
+        ui.label("RBU checks app data, backups, launchers, registry entries and empty Task Scheduler folders.");
         ui.add_space(8.0);
         let name = wizard.finder_name.as_mut().expect("finder open");
         let input = ui.add(
             egui::TextEdit::singleline(name)
-                .hint_text("App folder name")
+                .hint_text("App name")
                 .desired_width(ui.available_width())
                 .char_limit(255),
         );
@@ -174,7 +177,7 @@ fn finder(ui: &mut Ui, wizard: &mut WizardState, commands: &Sender<GuiCommand>) 
         ui.add_space(8.0);
         action_row(ui, |ui| {
             let find = ui
-                .add_enabled_ui(ready, |ui| primary_button(ui, "Find folders"))
+                .add_enabled_ui(ready, |ui| primary_button(ui, "Find leftovers"))
                 .inner;
             if ready && (enter || find.clicked()) {
                 if commands
@@ -197,13 +200,13 @@ fn finder(ui: &mut Ui, wizard: &mut WizardState, commands: &Sender<GuiCommand>) 
     if wizard.leftover_scanning {
         ui.horizontal(|ui| {
             ui.spinner();
-            ui.label("Checking AppData folders…");
+            ui.label("Checking folders and registrations…");
         });
         return true;
     }
     if wizard.leftovers.is_empty() {
         if wizard.leftover_failures.is_empty() {
-            ui.label("No matching folders found in Local, LocalLow or Roaming.");
+            ui.label("No matching leftovers found in the locations checked.");
         } else {
             for failure in &wizard.leftover_failures {
                 notice(ui, Tone::Warning, &failure.message);
@@ -215,6 +218,68 @@ fn finder(ui: &mut Ui, wizard: &mut WizardState, commands: &Sender<GuiCommand>) 
         return true;
     }
     false
+}
+
+fn startup_rows(
+    ui: &mut Ui,
+    wizard: &mut WizardState,
+    commands: &Sender<GuiCommand>,
+    elevated: bool,
+) {
+    if wizard.linked_startup.is_empty() {
+        return;
+    }
+    card(ui, |ui| {
+        section_title(ui, "Startup entries");
+        ui.label(
+            "These entries still point to a missing app. Removing an entry stops future launches.",
+        );
+        for entry in &wizard.linked_startup {
+            let confirming = wizard.confirm_startup.as_ref() == Some(&entry.id);
+            ui.horizontal_wrapped(|ui| {
+                ui.label(theme::semibold(&entry.name, 13.0));
+                ui.label(entry.source.label());
+                if entry.scope == rbu_core::StartupScope::Machine && !elevated {
+                    ui.label("Administrator required");
+                } else if !confirming && ghost_button(ui, "Remove entry…").clicked() {
+                    wizard.confirm_startup = Some(entry.id.clone());
+                }
+            });
+            ui.add(egui::Label::new(&entry.command).truncate())
+                .on_hover_text(&entry.command);
+            if confirming {
+                if entry.source == rbu_core::StartupSource::StartupFolder {
+                    let file = rbu_win32::startup::startup_file(entry);
+                    ui.label(format!(
+                        "Permanently delete this Startup file or shortcut?\n{}",
+                        file.display()
+                    ));
+                } else {
+                    ui.label("Permanently remove this startup registration?");
+                }
+                ui.label(
+                    "RBU saves a copy in %LOCALAPPDATA%\\rbu\\startup-backups first. A new scan clears file selections.",
+                );
+                ui.horizontal(|ui| {
+                    if secondary_button(ui, "Cancel").clicked() {
+                        wizard.confirm_startup = None;
+                    }
+                    if danger_button(ui, "Remove and scan").clicked() {
+                        let command = GuiCommand::RemoveLinkedStartup {
+                            entry: Box::new(entry.clone()),
+                        };
+                        if commands.send(command).is_ok() {
+                            wizard.cleanup_pending = true;
+                        } else {
+                            wizard.error = Some("The startup manager is unavailable.".into());
+                            wizard.confirm_startup = None;
+                        }
+                    }
+                });
+            }
+        }
+    });
+    ui.add_space(8.0);
 }
 
 pub(super) fn show(
@@ -239,14 +304,20 @@ pub(super) fn show(
         );
         ui.add_space(8.0);
     }
+    if let Some(message) = &wizard.startup_error {
+        notice(ui, Tone::Warning, message);
+        ui.add_space(6.0);
+    }
     if wizard.leftover_scanning {
         card(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.spinner();
                 ui.label(
-                    RichText::new(
-                        "Checking files, folders, shortcuts and registry entries for removed apps…",
-                    )
+                    RichText::new(if wizard.startup_review.is_some() {
+                        "Checking launchers, app data and registrations…"
+                    } else {
+                        "Checking files, folders, shortcuts and registry entries for removed apps…"
+                    })
                     .size(12.0)
                     .color(tokens.text_muted),
                 );
@@ -255,6 +326,23 @@ pub(super) fn show(
         return;
     }
 
+    if wizard.startup_review.is_some() && !wizard.leftovers.is_empty() {
+        ui.label("Review the selected items before cleanup.");
+        ui.add_space(6.0);
+    }
+    if wizard.cleanup_pending && wizard.confirm_startup.is_some() {
+        ui.horizontal(|ui| {
+            ui.spinner();
+            ui.label("Removing startup entry…");
+        });
+        return;
+    }
+    ui.add_enabled_ui(!wizard.cleanup_pending, |ui| {
+        startup_rows(ui, wizard, commands, elevated)
+    });
+    if wizard.cleanup_pending && wizard.confirm_startup.is_some() {
+        return;
+    }
     let failed_count = wizard.failed_results().count();
     if failed_count > 0 {
         notice(
@@ -285,7 +373,7 @@ pub(super) fn show(
 
     if wizard.leftovers.is_empty() {
         let succeeded = wizard.succeeded_count();
-        if succeeded == 0 {
+        if succeeded == 0 && wizard.startup_review.is_none() {
             notice(
                 ui,
                 Tone::Warning,
@@ -302,6 +390,10 @@ pub(super) fn show(
                     ui.label(format!("{}: {}", failure.label, failure.message));
                 }
             });
+        } else if wizard.startup_review.is_some() {
+            ui.label("No matching leftovers found in the locations checked.");
+        } else if !wizard.linked_startup.is_empty() {
+            ui.label("No other leftovers found.");
         } else if wizard.has_failures() {
             notice(
                 ui,
@@ -317,7 +409,7 @@ pub(super) fn show(
         }
         ui.add_space(8.0);
         action_row(ui, |ui| {
-            if succeeded > 0 {
+            if succeeded > 0 || wizard.startup_review.is_some() {
                 rescan_button(ui, wizard, commands);
             }
             if primary_button(ui, "Close").clicked() {
@@ -348,7 +440,7 @@ pub(super) fn show(
     if wizard.finder_name.is_none() {
         ui.label(
         RichText::new(format!(
-            "Top-level folders  {folders}     Registry keys  {registry_count}     Other items  {other}"
+            "Top-level folders  {folders}     Registry entries  {registry_count}     Other items  {other}"
         ))
         .strong(),
     );
@@ -358,18 +450,21 @@ pub(super) fn show(
             ui.label(theme::semibold(summary, 12.5));
         }
         let guidance = if wizard.finder_name.is_some() {
-            "Name matches can belong to other apps. Check items to recycle. Uncheck anything you want to keep."
+            "Name matches can belong to other apps. Select items to clean. Uncheck anything you want to keep."
         } else {
             "Selecting a folder includes everything inside it. Uncheck anything you want to keep."
         };
         ui.label(RichText::new(guidance).size(12.0).color(tokens.text_muted));
     }
     ui.add_space(6.0);
+    if backup_registry && registry_count > 0 {
+        ui.label("RBU saves a .reg backup before removing selected registry entries.");
+    }
     if !backup_registry && registry_count > 0 {
         notice(
             ui,
             Tone::Warning,
-            "Registry cleanup is off. RBU will keep all leftover registry keys.",
+            "Registry cleanup is off. RBU will keep all leftover registry entries.",
         );
         ui.add_space(8.0);
     }
@@ -383,7 +478,10 @@ pub(super) fn show(
         card(ui, |ui| {
             let (label, tone) = match group {
                 LeftoverGroup::Likely => ("Likely leftovers", Tone::Accent),
+                LeftoverGroup::Registrations => ("Windows registrations", Tone::Accent),
                 LeftoverGroup::AppData => ("Review app data", Tone::Accent),
+                LeftoverGroup::Backups => ("Backups · select separately", Tone::Neutral),
+                LeftoverGroup::Public => ("Public launchers · select separately", Tone::Neutral),
                 LeftoverGroup::Uncertain => ("Check first", Tone::Warning),
                 LeftoverGroup::Risky if wizard.leftover_risky_unlocked => {
                     ("Extra review · unlocked", Tone::Danger)
@@ -448,6 +546,23 @@ pub(super) fn show(
                 ui.horizontal_top(|ui| {
                     ui.add_space(16.0 + ui.spacing().item_spacing.x);
                     ui.vertical(|ui| {
+                        if candidate.hard_blocked
+                            && candidate.contents.is_none()
+                            && candidate.file_count.is_none()
+                            && matches!(
+                                candidate.kind,
+                                rbu_core::JunkKind::InstallDirectory
+                                    | rbu_core::JunkKind::AppDataDirectory
+                                    | rbu_core::JunkKind::PublisherDirectory
+                            )
+                        {
+                            if let Some(path) = &candidate.path {
+                                if ghost_button(ui, "Open folder").clicked() {
+                                    let _ = commands
+                                        .send(GuiCommand::OpenFolder { path: path.clone() });
+                                }
+                            }
+                        }
                         if let Some(i) = show_details(ui, candidate, &reasons, wizard) {
                             entry_toggle = Some((candidate.id.clone(), i));
                         }
@@ -576,7 +691,11 @@ pub(super) fn actions(ui: &mut Ui, wizard: &mut WizardState, commands: &Sender<G
             );
         }
         rescan_button(ui, wizard, commands);
-        if ghost_button(ui, "Close").clicked() {
+        if ui
+            .add_enabled_ui(!wizard.cleanup_pending, |ui| ghost_button(ui, "Close"))
+            .inner
+            .clicked()
+        {
             wizard.close();
         }
         if !wizard.partial.is_empty() {
@@ -656,6 +775,10 @@ fn show_details(
     wizard: &WizardState,
 ) -> Option<usize> {
     let tokens = *theme::tokens(ui);
+    if candidate.registration.is_some() {
+        ui.add(egui::Label::new(RichText::new(reasons).size(12.0).color(tokens.text_muted)).wrap());
+        return None;
+    }
     let mut details = candidate.kind.label().to_owned();
     if let Some(tree) = &candidate.contents {
         if !tree.entries.is_empty() {
@@ -1004,7 +1127,7 @@ mod tests {
         wizard.open_finder();
         wizard.finder_name = Some("Editor".into());
         let output = render(&ctx, &mut wizard, &commands);
-        let button = text_center(&output.shapes, "Find folders");
+        let button = text_center(&output.shapes, "Find leftovers");
         let _ = click(&ctx, &mut wizard, &commands, button);
         assert!(
             matches!(received.try_recv(),Ok(GuiCommand::FindLeftovers(name)) if name=="Editor")
@@ -1538,6 +1661,28 @@ mod tests {
             }
             _ => panic!("unexpected command"),
         }
+    }
+
+    #[test]
+    fn risky_backup_has_a_working_unlock_but_stays_out_of_bulk_selection() {
+        let ctx = context();
+        let (commands, _rx) = mpsc::channel();
+        let display = r"C:\Local\.Example.backups";
+        let mut item = path_candidate("backup", display, ConfidenceLevel::Bad, false);
+        item.kind = rbu_core::JunkKind::AppDataDirectory;
+        item.path = Some(display.into());
+        item.requires_review = true;
+        let mut wizard = leftover_wizard(vec![item]);
+        let output = render(&ctx, &mut wizard, &commands);
+        let unlock = text_center(&output.shapes, "Unlock risky items");
+        let _ = click(&ctx, &mut wizard, &commands, unlock);
+        assert!(wizard.leftover_risky_unlocked);
+        wizard.select_all_leftovers();
+        assert!(wizard.leftover_selected.is_empty());
+        let output = render(&ctx, &mut wizard, &commands);
+        let checkbox = checkbox_center(&output.shapes, display);
+        let _ = click(&ctx, &mut wizard, &commands, checkbox);
+        assert!(wizard.leftover_selected.contains("backup"));
     }
 
     #[test]

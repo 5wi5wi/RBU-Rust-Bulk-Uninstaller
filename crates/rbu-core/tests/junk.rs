@@ -652,6 +652,85 @@ fn cleanup_writes_utf16_backup_before_deleting() {
 }
 
 #[test]
+fn startup_folder_scan_is_exact_unchecked_and_snapshot_bound() {
+    let (_temp, paths, _, fs, registry, shortcuts, _) = fixture();
+    let root = paths.program_data.clone().unwrap();
+    let dir = root.join("Demo-Startup-Production");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("Demo.StartupLauncher.exe"), b"exe").unwrap();
+    std::fs::write(dir.join("Demo.StartupLauncher.log"), b"log").unwrap();
+    let scanner = JunkScanner::new(fs, registry, shortcuts, paths);
+    let scan = || scanner.scan_related_data("Demo", &[], None).unwrap().1;
+    let found = scan();
+    assert_eq!(found.candidates.len(), 1);
+    let item = &found.candidates[0];
+    assert_eq!(item.path.as_ref(), Some(&dir));
+    assert_eq!(item.file_count, Some(2));
+    assert_eq!(item.size_bytes, Some(6));
+    assert!(item.requires_review && !item.hard_blocked && !item.selected_by_default);
+    std::fs::write(dir.join("unrelated.txt"), b"new data").unwrap();
+    assert!(scan().candidates.is_empty());
+    assert_eq!(scan().failures.len(), 1);
+}
+
+#[test]
+fn related_folders_require_product_boundaries_and_dedicated_contents() {
+    let (_temp, paths, mut app, fs, registry, shortcuts, _) = fixture();
+    let local = paths.local_appdata.clone().unwrap();
+    let public = paths.public_root.clone().unwrap();
+    let shared = paths.program_data.clone().unwrap();
+    let add = |dir: &std::path::Path, file: &str| {
+        std::fs::create_dir_all(dir).unwrap();
+        std::fs::write(dir.join(file), b"x").unwrap();
+    };
+    add(&local.join(".Nova Notes.backups"), "user.db");
+    add(&local.join("nova notes app.exe"), "settings");
+    add(&local.join(".Nova Notes Plus.backups"), "user.db");
+    add(&local.join("Nova Notes projects"), "user.txt");
+    add(&public.join("Nova Notes"), "Nova Notes.Launcher.exe");
+    add(&public.join("Nova Notes"), "Nova Notes.Launcher.log");
+    add(
+        &shared.join("Nova Notes-Startup-S-1-5-21-7"),
+        "Nova Notes.StartupLauncher.exe",
+    );
+    add(
+        &shared.join("Nova Notes-Startup-S-1-5-21-8"),
+        "Nova Notes.StartupLauncher.exe",
+    );
+    add(&shared.join("Nova Notes-Launcher"), "Other.Launcher.exe");
+    add(&shared.join("Nova Notes"), "Nova Notes.exe");
+    add(
+        &shared.join("SquirrelMachineInstalls"),
+        "Nova Notes.Launcher.exe",
+    );
+    let scanner = JunkScanner::new(fs, registry, shortcuts, paths);
+    let scan = || {
+        scanner
+            .scan_related_data("Nova Notes", &[], Some("S-1-5-21-7"))
+            .unwrap()
+            .1
+    };
+    let items = scan().candidates;
+    assert_eq!(items.len(), 4, "{items:?}");
+    assert!(items
+        .iter()
+        .all(|c| c.requires_review && !c.selected_by_default && !c.hard_blocked));
+    assert_eq!(items.iter().filter(|c| c.public_launcher).count(), 1);
+    assert_eq!(items.iter().filter(|c| c.is_backup_folder()).count(), 1);
+    assert!(items.iter().any(|c| c
+        .path
+        .as_ref()
+        .unwrap()
+        .ends_with("Nova Notes-Startup-S-1-5-21-7")));
+    add(&public.join("Nova Notes").join("private"), "notes.db");
+    assert!(!scan().candidates.iter().any(|c| c.public_launcher));
+    app.display_name = "Nova Notes".into();
+    assert!(scanner
+        .scan_related_data("Nova Notes", &[app], None)
+        .is_err());
+}
+
+#[test]
 fn removed_name_search_is_exact_guarded_and_never_preselected() {
     let (_temp, paths, app, fs, registry, shortcuts, _install) = fixture();
     let local = paths.local_appdata.as_ref().unwrap().join("acme editor");
@@ -1027,6 +1106,8 @@ fn a_safety_blocked_candidate_is_never_scheduled_for_reboot() {
         file_count: None,
         contents: None,
         requires_review: false,
+        public_launcher: false,
+        registration: None,
         confidence: ConfidenceLevel::Good,
         hard_blocked: false,
         reasons: vec!["test fixture".into()],
@@ -1087,4 +1168,204 @@ fn an_unelevated_process_reports_the_missing_administrator_rights() {
         "the typed elevation error must reach the user: {cleaned:?}"
     );
     assert!(deleter.scheduled.lock().unwrap().is_empty());
+}
+
+#[derive(Default)]
+struct DemoTasks(Mutex<bool>);
+impl rbu_core::junk::TaskFolders for DemoTasks {
+    fn is_empty(&self, name: &str) -> Result<bool, String> {
+        Ok(name == "Demo" && !*self.0.lock().unwrap())
+    }
+    fn remove_empty(&self, name: &str) -> Result<(), String> {
+        assert_eq!(name, "Demo");
+        *self.0.lock().unwrap() = true;
+        Ok(())
+    }
+}
+
+fn user_key(path: &str) -> RegistryKey {
+    RegistryKey::new(RegistryHive::Hkcu, RegistryView::Native64, path)
+}
+
+fn reg_string(name: &str, path: &str) -> RegistryValue {
+    RegistryValue {
+        name: name.into(),
+        kind: RegistryValueKind::String,
+        data: RegistryData::String(path.into()),
+    }
+}
+
+#[test]
+fn registrations_are_product_specific_empty_or_provably_stale() {
+    let (_tmp, paths, _, fs, reg, shortcuts, _) = fixture();
+    let scanner = JunkScanner::new(fs, reg.clone(), shortcuts, paths);
+    let registered = user_key(r"Software\RegisteredApplications");
+    let package = r"Software\Classes\Local Settings\Software\Microsoft\Windows\CurrentVersion\AppModel\Repository\Packages\Vendor.Demo_1.2.3.4_x64__vendor\Demo\Capabilities";
+    let mut expanded = reg_string("expanded", package);
+    expanded.kind = RegistryValueKind::ExpandString;
+    reg.entries.lock().unwrap().insert(
+        registered,
+        vec![
+            reg_string("old", package),
+            reg_string("other", &package.replace("Vendor.Demo", "Demo.Editor")),
+            reg_string("live", r"Software\Demo\Capabilities"),
+            reg_string("control", r"Software\Demo Pro\Capabilities"),
+            reg_string("bad", r"Software\..\Demo\Capabilities"),
+            expanded,
+        ],
+    );
+    let empty = user_key(r"Software\Demo-Production");
+    let protocol = user_key(r"Software\Microsoft\Windows\Shell\Associations\UrlAssociations\demo");
+    reg.insert(user_key(r"Software\Demo\Capabilities"));
+    reg.insert(user_key(r"Software\Demo"));
+    reg.insert(empty.clone());
+    reg.insert(protocol.clone());
+    let scan = |name: &str, apps: &[AppEntry]| {
+        let mut report = rbu_core::JunkReport::default();
+        let app = AppEntry::new("id", name, AppSource::Orphaned);
+        scanner.scan_registrations(&app, apps, &DemoTasks::default(), &mut report);
+        assert!(report.failures.is_empty());
+        report.candidates
+    };
+    let found = scan("Demo", &[]);
+    assert_eq!(found.len(), 4);
+    assert_eq!(
+        found
+            .iter()
+            .filter(|c| c.kind == JunkKind::RegisteredApplication)
+            .count(),
+        1
+    );
+    assert!(found.iter().any(|c| c.display.ends_with("old")));
+    assert!(found
+        .iter()
+        .all(|c| c.requires_review && !c.selected_by_default && c.registry_key.is_none()));
+    let installed = AppEntry::new(
+        "appx:Vendor.Demo_3.0.0.0_x64__vendor",
+        "Localized name",
+        AppSource::AppX,
+    );
+    assert!(scan("Demo", &[installed]).is_empty());
+    for name in [
+        "Microsoft",
+        "Classes",
+        "RegisteredApplications",
+        r"Demo\Other",
+        "Demo.",
+        "..",
+        "Windows",
+    ] {
+        reg.insert(user_key(&format!(r"Software\{name}")));
+        assert!(scan(name, &[]).is_empty());
+    }
+    reg.insert(user_key(r"Software\Classes\demo"));
+    reg.insert(user_key(package));
+    reg.entries
+        .lock()
+        .unwrap()
+        .insert(empty, vec![reg_string("", "default")]);
+    let found = scan("Demo", &[]);
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].kind, JunkKind::TaskFolder);
+}
+
+impl RegistryWriter for MockRegistry {
+    fn delete_tree(&self, _: &RegistryKey) -> Result<(), RegistryError> {
+        panic!("never delete shared trees")
+    }
+    fn delete_empty_key(&self, key: &RegistryKey) -> Result<(), RegistryError> {
+        assert!(self.entries.lock().unwrap().remove(key).unwrap().is_empty());
+        Ok(())
+    }
+    fn delete_matching_value(
+        &self,
+        key: &RegistryKey,
+        v: &RegistryValue,
+    ) -> Result<(), RegistryError> {
+        self.entries
+            .lock()
+            .unwrap()
+            .get_mut(key)
+            .unwrap()
+            .retain(|other| other != v);
+        Ok(())
+    }
+}
+
+#[test]
+fn reviewed_registration_cleanup_is_narrow_and_aborts_on_backup_failure() {
+    let (_tmp, paths, _, fs, reg, shortcuts, _) = fixture();
+    let scanner = JunkScanner::new(fs.clone(), reg.clone(), shortcuts, paths.clone());
+    let tasks = Arc::new(DemoTasks::default());
+    let registered = user_key(r"Software\RegisteredApplications");
+    let stale = reg_string("demo", r"Software\Demo\Capabilities");
+    let other = reg_string("Other", r"Software\Other\Capabilities");
+    let key = user_key(r"Software\Demo-Production");
+    reg.insert(key.clone());
+    reg.entries
+        .lock()
+        .unwrap()
+        .insert(registered.clone(), vec![stale, other.clone()]);
+    let app = AppEntry::new("id", "Demo", AppSource::Orphaned);
+    let mut report = rbu_core::JunkReport::default();
+    scanner.scan_registrations(&app, &[], tasks.as_ref(), &mut report);
+    assert_eq!(report.candidates.len(), 3);
+    let run = |writer: Arc<dyn FileWriter>, remaining: &[AppEntry]| {
+        let opts = CleanupOptions {
+            min_confidence: rbu_core::ConfidenceLevel::Questionable,
+            allow_questionable: true,
+            reviewed_user_data: true,
+            backup_root: Some(PathBuf::from("backups")),
+            ..Default::default()
+        };
+        CleanupEngine::new(
+            fs.clone(),
+            reg.clone(),
+            reg.clone(),
+            Arc::new(TestRemover::default()),
+            writer,
+            paths.clone(),
+            opts,
+        )
+        .with_task_folders(tasks.clone())
+        .run(&report.candidates, std::slice::from_ref(&app), remaining)
+    };
+    let writer = Arc::new(MemoryWriter::default());
+    assert!(run(writer.clone(), std::slice::from_ref(&app))
+        .results
+        .iter()
+        .all(|r| r.status == CleanupStatus::Skipped));
+    assert!(run(Arc::new(FailingWriter), &[]).aborted);
+    assert!(!*tasks.0.lock().unwrap());
+    assert_eq!(reg.values(&registered).unwrap().len(), 2);
+    assert!(reg.key_exists(&key).unwrap());
+    // A key acquiring a child between review and cleanup must survive.
+    reg.insert(key.child("New"));
+    let done = run(writer.clone(), &[]);
+    assert!(reg.key_exists(&key).unwrap());
+    assert_eq!(
+        done.results
+            .iter()
+            .filter(|r| r.status == CleanupStatus::Cleaned)
+            .count(),
+        2
+    );
+    assert_eq!(reg.values(&registered).unwrap(), vec![other]);
+    let files = writer.files.lock().unwrap();
+    let bytes = files
+        .iter()
+        .find(|(name, _)| name.extension().is_some_and(|ext| ext == "reg"))
+        .unwrap()
+        .1;
+    let text = String::from_utf16(
+        &bytes
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .copied()
+            .map(u16::from_le_bytes)
+            .collect::<Vec<_>>(),
+    )
+    .unwrap();
+    assert!(text.contains("Capabilities") && !text.contains("Other"));
 }

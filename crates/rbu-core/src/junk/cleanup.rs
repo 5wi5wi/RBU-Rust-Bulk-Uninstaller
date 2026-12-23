@@ -119,6 +119,7 @@ pub struct CleanupEngine {
     /// Only set when the caller opted into reboot scheduling; without it the
     /// engine reports locked paths and deletes nothing extra.
     rebooter: Option<Arc<dyn RebootDeleter>>,
+    tasks: Option<Arc<dyn super::TaskFolders>>,
 }
 
 impl CleanupEngine {
@@ -140,7 +141,13 @@ impl CleanupEngine {
             paths,
             options,
             rebooter: None,
+            tasks: None,
         }
+    }
+
+    pub fn with_task_folders(mut self, tasks: Arc<dyn super::TaskFolders>) -> Self {
+        self.tasks = Some(tasks);
+        self
     }
 
     /// Opt in to registering locked leftovers for deletion at the next reboot.
@@ -197,6 +204,33 @@ impl CleanupEngine {
                 continue;
             };
 
+            if matches!(
+                candidate.kind,
+                JunkKind::TaskFolder | JunkKind::RegisteredApplication | JunkKind::EmptyRegistryKey
+            ) || candidate.registration.is_some()
+            {
+                if !self.options.reviewed_user_data
+                    || !self.options.allow_questionable
+                    || self.options.min_confidence > ConfidenceLevel::Questionable
+                    || candidate.manual_only
+                    || candidate.hard_blocked
+                    || !matches!(choice, CleanupChoice::Whole)
+                    || candidate.registry_key.is_some()
+                    || candidate.path.is_some()
+                    || !candidate.registration.as_ref().is_some_and(|r| {
+                        r.matches(app, candidate, remaining)
+                            && r.current(self.registry.as_ref(), self.tasks.as_deref()) == Ok(true)
+                    })
+                {
+                    report.results.push(skip(
+                        candidate,
+                        "Registration changed or could not be verified. Scan again.",
+                    ));
+                } else {
+                    selected.push(candidate.clone());
+                }
+                continue;
+            }
             let mut fresh = crate::safety::FolderPreview::default();
             let assessment = match (&candidate.registry_key, &candidate.path) {
                 (Some(key), _) if candidate.kind.is_registry() => {
@@ -346,14 +380,19 @@ impl CleanupEngine {
             .iter()
             .filter_map(|candidate| candidate.registry_key.clone())
             .collect();
-        if !registry_keys.is_empty() {
+        let registrations: Vec<_> = selected
+            .iter()
+            .filter_map(|c| c.registration.as_ref()?.backup())
+            .collect();
+        if !registry_keys.is_empty() || !registrations.is_empty() {
             let root = self.backup_root();
             let backup = root.as_deref().map(|root| {
-                RegistryBackup::build(
+                RegistryBackup::build_reviewed(
                     self.registry.as_ref(),
                     self.writer.as_ref(),
                     root,
                     &registry_keys,
+                    &registrations,
                 )
             });
             match backup {
@@ -393,6 +432,9 @@ impl CleanupEngine {
             .iter()
             .filter(|candidate| candidate.kind.is_registry())
         {
+            if candidate.registration.is_some() {
+                continue;
+            }
             let Some(key) = &candidate.registry_key else {
                 continue;
             };
@@ -404,12 +446,27 @@ impl CleanupEngine {
                 });
         }
 
+        for candidate in &selected {
+            if let Some(registration) = &candidate.registration {
+                report.results.push(
+                    match registration.remove(
+                        self.registry.as_ref(),
+                        self.registry_writer.as_ref(),
+                        self.tasks.as_deref(),
+                    ) {
+                        Ok(()) => cleaned(candidate, "Removed and verified"),
+                        Err(message) => failed(candidate, message),
+                    },
+                );
+            }
+        }
+
         // A complete reviewed parent already includes its children. Recycling
         // them first would invalidate the parent's snapshot and double-count bytes.
         let mut included = BTreeMap::<String, Vec<String>>::new();
         let mut files: Vec<&JunkCandidate> = selected
             .iter()
-            .filter(|candidate| !candidate.kind.is_registry())
+            .filter(|candidate| !candidate.kind.is_registry() && candidate.registration.is_none())
             .collect();
         files.sort_by_key(|candidate| {
             std::cmp::Reverse(
