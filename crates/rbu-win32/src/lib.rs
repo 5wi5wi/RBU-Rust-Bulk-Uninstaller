@@ -19,6 +19,7 @@ pub mod job;
 pub mod known_folders;
 pub mod monitor;
 pub mod msi;
+pub mod optional_features;
 pub mod process;
 pub mod reboot;
 pub mod recycle;
@@ -30,6 +31,7 @@ pub mod shortcut;
 pub mod signature;
 pub mod startup;
 pub mod update;
+pub mod windows_update;
 
 mod winrt;
 
@@ -255,6 +257,7 @@ pub use icon::{IconImage, Win32IconExtractor};
 pub use known_folders::{desktop_directory, Win32KnownFolders};
 pub use monitor::{centered_position, primary_work_area, rect_is_on_any_monitor, ScreenRect};
 pub use msi::Win32MsiProducts;
+pub use optional_features::Win32OptionalFeatures;
 pub use process::{
     launch_disk_cleanup, spawn_detached, system32_executable, window_target_at,
     window_target_under_cursor, Win32ProcessLauncher, WindowTarget, WindowTargetError,
@@ -275,3 +278,4 @@ pub use update::{
     launch_installer, launch_installer_checked, spawn_installer_update_cleanup,
     spawn_portable_update, InstallerLaunch, StagingGuard, UpdateLaunchError,
 };
+pub use windows_update::Win32WindowsUpdates;

@@ -313,6 +313,34 @@ fn scanner_finds_reversible_leftovers_and_blocks_shared_installs() {
 }
 
 #[test]
+fn scanner_skips_windows_features_and_updates_leftovers() {
+    let (_temp, paths, base_app, fs, registry, shortcuts, install) = fixture();
+    for source in [AppSource::WindowsFeature, AppSource::WindowsUpdate] {
+        let mut app = base_app.clone();
+        app.source = source;
+        app.install_location = Some(install.clone());
+        let scanner = JunkScanner::new(
+            fs.clone(),
+            registry.clone(),
+            shortcuts.clone(),
+            paths.clone(),
+        );
+        let report = scanner.scan(std::slice::from_ref(&app), &[]);
+        assert!(
+            report.candidates.is_empty(),
+            "{source:?} must never scan filesystem or registry leftovers"
+        );
+        assert!(
+            report
+                .failures
+                .iter()
+                .any(|failure| failure.message.contains("leftover scan skipped")),
+            "{source:?} must explain why the leftover scan was skipped"
+        );
+    }
+}
+
+#[test]
 fn nested_streamrift_app_key_is_good_and_selected_by_default() {
     let temp = tempfile::TempDir::new().unwrap();
     let paths = SystemPaths::for_test(&canonical_root(temp.path()));

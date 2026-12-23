@@ -224,6 +224,13 @@ impl CleanupEngine {
                 ));
                 continue;
             };
+            if app.source.skips_leftovers() {
+                report.results.push(skip(
+                    candidate,
+                    "Windows features and updates are managed by Component Based Servicing; leftover cleanup is skipped",
+                ));
+                continue;
+            }
             let assessment = match (&candidate.registry_key, &candidate.path) {
                 (Some(key), _) if candidate.kind.is_registry() => {
                     let role = match candidate.kind {

@@ -1191,6 +1191,9 @@ pub fn force_ineligibility_label(reason: rbu_core::ForceIneligibility) -> &'stat
     use rbu_core::ForceIneligibility::*;
     match reason {
         Protected => "protected apps cannot be force-uninstalled",
+        WindowsComponent => {
+            "Windows features and updates are managed by Windows and cannot be force-uninstalled"
+        }
         SystemComponent => "system components are blocked",
         StoreAppX => "Store/AppX apps need the native uninstaller",
         LauncherGame => "game launcher-managed apps need their launcher",
@@ -1469,6 +1472,51 @@ mod tests {
         assert!(model.row_index("Alpha Game").is_some());
         assert!(model.row_index("Beta Game").is_none());
         assert_eq!(model.filters.active_count(), 0);
+    }
+
+    #[test]
+    fn windows_component_visibility_and_source_filters_invalidate_candidates() {
+        let mut model = AppListModel::default();
+        let mut feature = AppEntry::new("winfeature:NetFx3", "NetFx3", AppSource::WindowsFeature);
+        feature.is_system_component = true;
+        let mut update =
+            AppEntry::new("winupdate:KB5043076", "KB5043076", AppSource::WindowsUpdate);
+        update.is_system_component = true;
+        model.set_apps(vec![
+            AppEntry::new("regular", "Regular", AppSource::Registry),
+            feature,
+            update,
+        ]);
+        assert_eq!(model.visible_count(), 1);
+        let cached_version = model.candidate_data_version;
+        assert!(model.candidates_valid);
+
+        model.filters.show_windows_features = true;
+        model.recompute();
+        assert_eq!(model.visible_count(), 2);
+        assert_eq!(model.filters.active_count(), 1);
+        assert_eq!(model.candidate_data_version, cached_version);
+        assert!(model.candidates_valid);
+        assert!(model.is_visible_id("winfeature:NetFx3"));
+        assert!(!model.is_visible_id("winupdate:KB5043076"));
+
+        model.filters.show_windows_updates = true;
+        model.recompute();
+        assert_eq!(model.visible_count(), 3);
+        assert_eq!(model.filters.active_count(), 2);
+        assert!(model.is_visible_id("winupdate:KB5043076"));
+
+        model.filters.sources = vec![AppSource::WindowsUpdate];
+        model.recompute();
+        assert_eq!(model.visible_count(), 1);
+        assert!(model.is_visible_id("winupdate:KB5043076"));
+        assert!(!model.is_visible_id("winfeature:NetFx3"));
+        assert!(!model.is_visible_id("regular"));
+
+        model.filters.show_windows_updates = false;
+        model.recompute();
+        assert_eq!(model.visible_count(), 0);
+        assert_eq!(model.filters.active_count(), 2);
     }
 
     #[test]

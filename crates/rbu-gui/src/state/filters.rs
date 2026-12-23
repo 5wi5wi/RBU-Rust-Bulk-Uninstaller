@@ -23,7 +23,7 @@ impl AppTag {
 }
 
 /// Source-filter order and labels in the Applications toolbar dropdown.
-pub const SOURCE_FILTERS: [(AppSource, &str); 12] = [
+pub const SOURCE_FILTERS: [(AppSource, &str); 14] = [
     (AppSource::Registry, "Registry"),
     (AppSource::Msi, "MSI"),
     (AppSource::AppX, "Store/AppX"),
@@ -36,6 +36,8 @@ pub const SOURCE_FILTERS: [(AppSource, &str); 12] = [
     (AppSource::Ea, "EA"),
     (AppSource::Ubisoft, "Ubisoft"),
     (AppSource::Orphaned, "Orphaned"),
+    (AppSource::WindowsFeature, "Windows feature"),
+    (AppSource::WindowsUpdate, "Windows update"),
 ];
 
 /// Visibility toggles for the app table.
@@ -45,6 +47,10 @@ pub struct Filters {
     pub hide_system: bool,
     pub show_store: bool,
     pub show_orphaned: bool,
+    /// Opt-in: show Windows Optional Features (serviced by Windows).
+    pub show_windows_features: bool,
+    /// Opt-in: show removable Windows Updates (serviced by Windows).
+    pub show_windows_updates: bool,
     /// Diagnostic filter: when true, show only apps with no usable uninstall command.
     pub invalid_only: bool,
     /// Diagnostic filter: when true, show only unsigned apps.
@@ -68,6 +74,8 @@ impl Default for Filters {
             hide_system: true,
             show_store: true,
             show_orphaned: true,
+            show_windows_features: false,
+            show_windows_updates: false,
             invalid_only: false,
             unsigned_only: false,
             protected_only: false,
@@ -84,6 +92,8 @@ impl Filters {
         usize::from(!self.hide_system)
             + usize::from(!self.show_store)
             + usize::from(!self.show_orphaned)
+            + usize::from(self.show_windows_features)
+            + usize::from(self.show_windows_updates)
             + usize::from(self.invalid_only)
             + usize::from(self.unsigned_only)
             + usize::from(self.protected_only)
@@ -137,7 +147,15 @@ impl Filters {
 
     /// All visibility and quick-filter checks except the source whitelist.
     pub(crate) fn matches_except_sources(&self, app: &AppEntry, is_dead: bool) -> bool {
-        if self.hide_system && app.is_system_component {
+        if app.source == AppSource::WindowsFeature {
+            if !self.show_windows_features {
+                return false;
+            }
+        } else if app.source == AppSource::WindowsUpdate {
+            if !self.show_windows_updates {
+                return false;
+            }
+        } else if self.hide_system && app.is_system_component {
             return false;
         }
         if !self.show_store && app.source == AppSource::AppX {
@@ -172,6 +190,8 @@ pub(crate) fn source_filter_index(source: AppSource) -> Option<usize> {
         AppSource::Ea => 9,
         AppSource::Ubisoft => 10,
         AppSource::Orphaned => 11,
+        AppSource::WindowsFeature => 12,
+        AppSource::WindowsUpdate => 13,
     })
 }
 
@@ -301,12 +321,38 @@ mod tests {
     fn source_filter_empty_shows_every_provider() {
         let filters = Filters::default();
         assert!(filters.sources.is_empty());
-        assert_eq!(SOURCE_FILTERS.len(), 12);
+        assert_eq!(SOURCE_FILTERS.len(), 14);
         for (source, label) in SOURCE_FILTERS {
             let app = AppEntry::new("app", "App", source);
-            assert!(filters.matches(&app), "default filter hid {label}");
+            if matches!(source, AppSource::WindowsFeature | AppSource::WindowsUpdate) {
+                assert!(!filters.matches(&app), "default filter showed {label}");
+            } else {
+                assert!(filters.matches(&app), "default filter hid {label}");
+            }
         }
         assert_eq!(filters.active_count(), 0);
+    }
+
+    #[test]
+    fn windows_components_are_opt_in_even_when_hide_system_is_off() {
+        let mut filters = Filters {
+            hide_system: false,
+            ..Default::default()
+        };
+        let feature = AppEntry::new("winfeature:NetFx3", "NetFx3", AppSource::WindowsFeature);
+        let update = AppEntry::new("winupdate:KB5043076", "KB5043076", AppSource::WindowsUpdate);
+        assert!(!filters.matches(&feature));
+        assert!(!filters.matches(&update));
+        assert_eq!(filters.active_count(), 1);
+
+        filters.show_windows_features = true;
+        assert!(filters.matches(&feature));
+        assert!(!filters.matches(&update));
+        assert_eq!(filters.active_count(), 2);
+
+        filters.show_windows_updates = true;
+        assert!(filters.matches(&update));
+        assert_eq!(filters.active_count(), 3);
     }
 
     #[test]

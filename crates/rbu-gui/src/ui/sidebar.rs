@@ -38,7 +38,7 @@ pub struct SidebarOutput {
     pub group_by_changed: bool,
 }
 
-const SOURCE_GROUPS: [(&str, &[AppSource]); 3] = [
+const SOURCE_GROUPS: [(&str, &[AppSource]); 4] = [
     (
         "Desktop & Package Managers",
         &[
@@ -61,6 +61,10 @@ const SOURCE_GROUPS: [(&str, &[AppSource]); 3] = [
         ],
     ),
     ("Orphaned", &[AppSource::Orphaned]),
+    (
+        "System Components",
+        &[AppSource::WindowsFeature, AppSource::WindowsUpdate],
+    ),
 ];
 
 const SEARCH_FIELDS: [(SearchField, &str); 5] = [
@@ -379,6 +383,24 @@ pub fn show_panel(
                     "Include orphaned apps",
                 ) {
                     model.filters.show_orphaned = !model.filters.show_orphaned;
+                    output.filters_changed = true;
+                }
+                if checkbox_row(
+                    ui,
+                    model.filters.show_windows_features,
+                    "Windows features",
+                    "Include Windows Optional Features (uninstall requires Administrator)",
+                ) {
+                    model.filters.show_windows_features = !model.filters.show_windows_features;
+                    output.filters_changed = true;
+                }
+                if checkbox_row(
+                    ui,
+                    model.filters.show_windows_updates,
+                    "Windows updates",
+                    "Include removable Windows Updates (uninstall requires Administrator)",
+                ) {
+                    model.filters.show_windows_updates = !model.filters.show_windows_updates;
                     output.filters_changed = true;
                 }
 
@@ -1593,6 +1615,8 @@ mod tests {
                     )
                 })
                 .collect();
+            model.filters.show_windows_features = true;
+            model.filters.show_windows_updates = true;
             model.set_apps(apps);
             let mut width = SIDEBAR_WIDTH_DEFAULT;
             let mut collapsed = false;
@@ -1618,69 +1642,48 @@ mod tests {
                 });
                 full.shapes
             };
-            let _ = run(vec![Event::PointerMoved(pointer)]);
-            for _ in 0..3 {
-                let wheel = Event::MouseWheel {
-                    unit: egui::MouseWheelUnit::Point,
-                    delta: Vec2::new(0.0, -110.0),
-                    phase: egui::TouchPhase::Move,
-                    modifiers: egui::Modifiers::NONE,
-                };
-                let _ = run(vec![Event::PointerMoved(pointer), wheel]);
-            }
-            let _ = run(vec![
-                Event::PointerMoved(pointer),
-                Event::MouseWheel {
-                    unit: egui::MouseWheelUnit::Point,
-                    delta: Vec2::new(0.0, -55.0),
-                    phase: egui::TouchPhase::Move,
-                    modifiers: egui::Modifiers::NONE,
-                },
-            ]);
-            let mut shapes = run(vec![Event::PointerMoved(pointer)]);
-            for _ in 0..15 {
-                shapes = run(vec![Event::PointerMoved(pointer)]);
-            }
             let row_right =
                 SIDEBAR_WIDTH_DEFAULT - f32::from(SIDEBAR_PAD_X) - SIDEBAR_SCROLL_GUTTER;
-            for (source, _) in SOURCE_FILTERS {
+            let mut verified = std::collections::HashSet::new();
+            let mut verify_source = |source: AppSource, shapes: &[egui::epaint::ClippedShape]| {
                 let label = source_label(source);
                 let expected = tokens.source_pill(source);
-                let (pill_rect, colors) = painted_pill_for(&shapes, label)
-                    .unwrap_or_else(|| panic!("{theme_setting:?}: missing {label} source pill"));
+                let Some((pill_rect, colors)) = painted_pill_for(shapes, label) else {
+                    return;
+                };
+                let Some(clipped) = shapes.iter().find(|clipped| match &clipped.shape {
+                    egui::Shape::Rect(rect) => {
+                        rect.rect == pill_rect
+                            && rect.fill == expected.fill
+                            && rect.stroke.width == 0.0
+                    }
+                    _ => false,
+                }) else {
+                    return;
+                };
+                assert!(
+                    pill_rect.left() >= clipped.clip_rect.left() - 0.5
+                        && pill_rect.right() <= clipped.clip_rect.right() + 0.5,
+                    "{theme_setting:?}: {label} pill is horizontally clipped: {pill_rect:?} in {:?}",
+                    clipped.clip_rect
+                );
+                if pill_rect.top() < clipped.clip_rect.top() - 0.5
+                    || pill_rect.bottom() > clipped.clip_rect.bottom() + 0.5
+                {
+                    return;
+                }
                 assert_eq!(
                     colors, expected,
                     "{theme_setting:?}: {label} source pill triplet mismatch"
                 );
                 assert_eq!(
-                    source_pill_label(&shapes, &pill_rect, label),
+                    source_pill_label(shapes, &pill_rect, label),
                     label,
                     "{theme_setting:?}: {label} pill is not labelled with the canonical source name"
                 );
-                let clipped = shapes
-                    .iter()
-                    .find(|clipped| match &clipped.shape {
-                        egui::Shape::Rect(rect) => {
-                            rect.rect == pill_rect
-                                && rect.fill == expected.fill
-                                && rect.stroke.width == 0.0
-                        }
-                        _ => false,
-                    })
-                    .unwrap_or_else(|| {
-                        panic!("{theme_setting:?}: {label} source pill fill was not painted")
-                    });
-                assert!(
-                    pill_rect.left() >= clipped.clip_rect.left() - 0.5
-                        && pill_rect.right() <= clipped.clip_rect.right() + 0.5
-                        && pill_rect.top() >= clipped.clip_rect.top() - 0.5
-                        && pill_rect.bottom() <= clipped.clip_rect.bottom() + 0.5,
-                    "{theme_setting:?}: {label} pill is clipped: {pill_rect:?} in {:?}",
-                    clipped.clip_rect
-                );
                 let mut only_rect = None;
                 let mut count_rect = None;
-                for clipped in &shapes {
+                for clipped in shapes {
                     let egui::Shape::Text(text) = &clipped.shape else {
                         continue;
                     };
@@ -1709,7 +1712,31 @@ mod tests {
                     pill_rect.right() <= row_right + 0.5 && only_rect.right() <= row_right + 0.5,
                     "{theme_setting:?}: {label} row escapes the padded sidebar at {row_right}"
                 );
+                verified.insert(source);
+            };
+            let initial_shapes = run(vec![Event::PointerMoved(pointer)]);
+            for (source, _) in SOURCE_FILTERS {
+                verify_source(source, &initial_shapes);
             }
+            for _ in 0..80 {
+                let shapes = run(vec![
+                    Event::PointerMoved(pointer),
+                    Event::MouseWheel {
+                        unit: egui::MouseWheelUnit::Point,
+                        delta: Vec2::new(0.0, -40.0),
+                        phase: egui::TouchPhase::Move,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ]);
+                for (source, _) in SOURCE_FILTERS {
+                    verify_source(source, &shapes);
+                }
+            }
+            assert_eq!(
+                verified.len(),
+                SOURCE_FILTERS.len(),
+                "{theme_setting:?}: some source rows were never fully visible while scrolling"
+            );
         }
     }
 

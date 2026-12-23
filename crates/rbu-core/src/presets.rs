@@ -89,6 +89,8 @@ fn normalized_source(source: AppSource) -> &'static str {
         AppSource::Ea => "ea",
         AppSource::Ubisoft => "ubisoft",
         AppSource::Orphaned => "orphaned",
+        AppSource::WindowsFeature => "windows-feature",
+        AppSource::WindowsUpdate => "windows-update",
     }
 }
 

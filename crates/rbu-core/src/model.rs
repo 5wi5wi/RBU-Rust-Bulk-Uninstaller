@@ -77,6 +77,8 @@ pub enum AppSource {
     Ea,
     Ubisoft,
     Orphaned,
+    WindowsFeature,
+    WindowsUpdate,
 }
 
 impl AppSource {
@@ -89,6 +91,23 @@ impl AppSource {
             self,
             Self::Steam | Self::Epic | Self::Gog | Self::Ea | Self::Ubisoft
         )
+    }
+
+    /// Windows Optional Features and removable OS updates are managed by
+    /// Component Based Servicing, not by ordinary uninstaller files.
+    pub fn is_windows_component(self) -> bool {
+        matches!(self, Self::WindowsFeature | Self::WindowsUpdate)
+    }
+
+    /// These sources run `dism.exe`/`wusa.exe`, which require an elevated token.
+    pub fn requires_elevation(self) -> bool {
+        self.is_windows_component()
+    }
+
+    /// Windows owns their servicing store and registry keys, so RBU must never
+    /// scan for or delete filesystem/registry leftovers from these entries.
+    pub fn skips_leftovers(self) -> bool {
+        self.is_windows_component()
     }
 }
 

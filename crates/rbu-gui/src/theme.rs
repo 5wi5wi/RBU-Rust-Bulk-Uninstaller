@@ -109,6 +109,8 @@ pub struct Tokens {
     pub source_ea: PillColors,
     pub source_ubisoft: PillColors,
     pub source_portable: PillColors,
+    pub source_windows_feature: PillColors,
+    pub source_windows_update: PillColors,
     /// Categorical drive-filter pill used by the Applications sidebar.
     pub drive_pill: PillColors,
     // Dedicated Startup categorical pill triplets. Source and Scope identify
@@ -143,6 +145,8 @@ impl Tokens {
                 border: self.badge_orphan_border,
                 text: self.badge_orphan_fg,
             },
+            AppSource::WindowsFeature => self.source_windows_feature,
+            AppSource::WindowsUpdate => self.source_windows_update,
         }
     }
 
@@ -292,6 +296,16 @@ pub const LIGHT: Tokens = Tokens {
         fill: Color32::from_rgb(250, 232, 255),
         border: Color32::from_rgb(232, 121, 249),
         text: Color32::from_rgb(134, 25, 143),
+    },
+    source_windows_feature: PillColors {
+        fill: Color32::from_rgb(232, 245, 233),
+        border: Color32::from_rgb(67, 160, 71),
+        text: Color32::from_rgb(27, 94, 32),
+    },
+    source_windows_update: PillColors {
+        fill: Color32::from_rgb(255, 243, 224),
+        border: Color32::from_rgb(245, 158, 11),
+        text: Color32::from_rgb(146, 64, 14),
     },
     drive_pill: PillColors {
         fill: Color32::from_rgb(236, 254, 255),
@@ -456,6 +470,16 @@ pub const DARK: Tokens = Tokens {
         fill: Color32::from_rgb(51, 25, 50),
         border: Color32::from_rgb(140, 59, 136),
         text: Color32::from_rgb(240, 171, 252),
+    },
+    source_windows_feature: PillColors {
+        fill: Color32::from_rgb(20, 48, 38),
+        border: Color32::from_rgb(52, 168, 120),
+        text: Color32::from_rgb(134, 239, 172),
+    },
+    source_windows_update: PillColors {
+        fill: Color32::from_rgb(56, 40, 20),
+        border: Color32::from_rgb(180, 120, 50),
+        text: Color32::from_rgb(253, 200, 120),
     },
     drive_pill: PillColors {
         fill: Color32::from_rgb(18, 49, 62),
@@ -1944,6 +1968,8 @@ mod tests {
             AppSource::Ea,
             AppSource::Ubisoft,
             AppSource::Orphaned,
+            AppSource::WindowsFeature,
+            AppSource::WindowsUpdate,
         ];
         for (dark, palette) in [(false, &LIGHT), (true, &DARK)] {
             let label = if dark { "dark" } else { "light" };
@@ -1991,6 +2017,34 @@ mod tests {
         assert_eq!(LIGHT.boot_disabled, Color32::from_rgb(220, 38, 38));
         assert_eq!(DARK.boot_enabled, Color32::from_rgb(74, 222, 128));
         assert_eq!(DARK.boot_disabled, Color32::from_rgb(248, 113, 113));
+    }
+
+    #[test]
+    fn windows_component_source_pills_meet_wcag_aa_in_both_themes() {
+        for (dark, palette) in [(false, &LIGHT), (true, &DARK)] {
+            let label = if dark { "dark" } else { "light" };
+            for (name, source) in [
+                ("WindowsFeature", AppSource::WindowsFeature),
+                ("WindowsUpdate", AppSource::WindowsUpdate),
+            ] {
+                let pill = palette.source_pill(source);
+                assert_contrast(
+                    pill.text,
+                    pill.fill,
+                    4.5,
+                    &format!("{label} {name} Source pill text/fill"),
+                );
+                assert_ne!(pill.border, pill.fill, "{label} {name} border");
+                assert_eq!(
+                    palette.source_pill(source),
+                    if source == AppSource::WindowsFeature {
+                        palette.source_windows_feature
+                    } else {
+                        palette.source_windows_update
+                    }
+                );
+            }
+        }
     }
 
     #[test]

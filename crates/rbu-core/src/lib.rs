@@ -66,10 +66,11 @@ pub use paths::SystemPaths;
 pub use ports::{
     AppProvider, AppxPackageInfo, AppxPackageSource, DeleteMode, DirEntryInfo, DirEntryMeta,
     ElevationError, ElevationService, FileRemover, FileSystem, FileWriter, KnownFolder,
-    KnownFolderError, KnownFolders, MsiProduct, MsiProductSource, RealFileSystem, RealFileWriter,
-    RegistryData, RegistryError, RegistryHive, RegistryKey, RegistryReader, RegistryValue,
-    RegistryValueKind, RegistryView, RegistryWriter, RemoveError, RemoveOutcome, RestorePointError,
-    RestorePointService, ShortcutError, ShortcutResolver, SignatureVerifier,
+    KnownFolderError, KnownFolders, MsiProduct, MsiProductSource, OptionalFeatureInfo,
+    OptionalFeatureSource, RealFileSystem, RealFileWriter, RegistryData, RegistryError,
+    RegistryHive, RegistryKey, RegistryReader, RegistryValue, RegistryValueKind, RegistryView,
+    RegistryWriter, RemoveError, RemoveOutcome, RestorePointError, RestorePointService,
+    ShortcutError, ShortcutResolver, SignatureVerifier, WindowsUpdateInfo, WindowsUpdateSource,
 };
 pub use presets::{
     parse_preset_json, resolve_preset, PresetApp, PresetFilters, PresetResolution, RbulPreset,

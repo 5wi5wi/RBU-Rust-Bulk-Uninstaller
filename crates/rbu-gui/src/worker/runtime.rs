@@ -13,7 +13,7 @@ use rbu_core::ports::{
 use rbu_core::providers::{
     AppxAppProvider, ChocolateyAppProvider, EaAppProvider, EpicAppProvider, GogAppProvider,
     MsiAppProvider, OrphanScanner, RegistryAppProvider, ScoopAppProvider, SteamAppProvider,
-    UbisoftAppProvider, WingetAppProvider,
+    UbisoftAppProvider, WindowsFeatureProvider, WindowsUpdateProvider, WingetAppProvider,
 };
 use rbu_core::runner::{ProcessControl, ProcessLauncher, Sleeper, SystemSleeper};
 use rbu_core::signature::SignatureVerification;
@@ -23,8 +23,9 @@ use rbu_core::{
 };
 use rbu_win32::{
     Win32AppxPackages, Win32AppxRemover, Win32Elevation, Win32KnownFolders, Win32MsiProducts,
-    Win32ProcessControl, Win32ProcessLauncher, Win32Registry, Win32RegistryWriter,
-    Win32RestorePoint, Win32ShortcutResolver, Win32SignatureVerifier, Win32StartupStore,
+    Win32OptionalFeatures, Win32ProcessControl, Win32ProcessLauncher, Win32Registry,
+    Win32RegistryWriter, Win32RestorePoint, Win32ShortcutResolver, Win32SignatureVerifier,
+    Win32StartupStore, Win32WindowsUpdates,
 };
 
 pub struct GuiRuntime {
@@ -206,6 +207,14 @@ fn build_discovery_engine(
         Box::new(GogAppProvider::new(registry.clone())),
         Box::new(EaAppProvider::new(registry.clone())),
         Box::new(UbisoftAppProvider::new(registry.clone())),
+        Box::new(WindowsFeatureProvider::new(
+            Arc::new(Win32OptionalFeatures::new()),
+            paths.windows_dir.clone(),
+        )),
+        Box::new(WindowsUpdateProvider::new(
+            Arc::new(Win32WindowsUpdates::new(registry.clone())),
+            paths.windows_dir.clone(),
+        )),
     ];
     let orphan = OrphanScanner::new_with_custom_dirs(fs.clone(), paths, custom_folders.to_vec());
     let signatures = SignatureVerification::new(fs.clone(), signature_verifier.clone());

@@ -72,6 +72,12 @@ pub struct ListArgs {
     /// Include hidden system components.
     #[arg(long, alias = "include-system")]
     pub all: bool,
+    /// Include Windows Optional Features (hidden by default).
+    #[arg(long)]
+    pub include_features: bool,
+    /// Include removable Windows Updates (hidden by default).
+    #[arg(long)]
+    pub include_updates: bool,
     /// Show only registry entries whose uninstall command no longer exists.
     #[arg(long)]
     pub dead_only: bool,
@@ -102,6 +108,9 @@ pub struct UninstallArgs {
     /// Resolve app selection from a JSON v1 `.rbul` preset.
     #[arg(long, value_name = "PATH", conflicts_with = "targets")]
     pub preset: Option<PathBuf>,
+    /// Only uninstall selected apps discovered from this source.
+    #[arg(long, value_parser = parse_source, value_name = "SOURCE")]
+    pub source: Option<AppSource>,
     #[arg(long)]
     pub quiet: bool,
     #[arg(
@@ -289,8 +298,10 @@ fn parse_source(value: &str) -> Result<AppSource, String> {
         "ea" | "ea-app" | "origin" => Ok(AppSource::Ea),
         "ubisoft" | "ubisoft-connect" | "uplay" => Ok(AppSource::Ubisoft),
         "orphaned" | "orphan" => Ok(AppSource::Orphaned),
+        "windows-feature" | "windowsfeature" | "feature" => Ok(AppSource::WindowsFeature),
+        "windows-update" | "windowsupdate" | "update" => Ok(AppSource::WindowsUpdate),
         _ => Err(format!(
-            "unknown source '{value}'; expected registry, msi, appx, winget, scoop, chocolatey, steam, epic, gog, ea, ubisoft, or orphaned"
+            "unknown source '{value}'; expected registry, msi, appx, winget, scoop, chocolatey, steam, epic, gog, ea, ubisoft, orphaned, windows-feature, or windows-update"
         )),
     }
 }
@@ -676,5 +687,48 @@ mod tests {
             );
         }
         assert!(parse_source("not-a-source").is_err());
+    }
+
+    #[test]
+    fn parses_windows_component_sources_and_visibility_flags() {
+        for (value, expected) in [
+            ("windows-feature", AppSource::WindowsFeature),
+            ("windowsfeature", AppSource::WindowsFeature),
+            ("windows-update", AppSource::WindowsUpdate),
+            ("WINDOWS-UPDATE", AppSource::WindowsUpdate),
+        ] {
+            assert_eq!(parse_source(value).unwrap(), expected, "{value}");
+        }
+        let cli = Cli::try_parse_from([
+            "rbu",
+            "list",
+            "--source",
+            "windows-update",
+            "--include-features",
+            "--include-updates",
+        ])
+        .unwrap();
+        match cli.command {
+            Command::List(args) => {
+                assert_eq!(args.source, Some(AppSource::WindowsUpdate));
+                assert!(args.include_features);
+                assert!(args.include_updates);
+            }
+            _ => panic!("wrong command"),
+        }
+        let cli = Cli::try_parse_from([
+            "rbu",
+            "uninstall",
+            "--source",
+            "windows-feature",
+            "winfeature:NetFx3",
+        ])
+        .unwrap();
+        match cli.command {
+            Command::Uninstall(args) => {
+                assert_eq!(args.source, Some(AppSource::WindowsFeature));
+            }
+            _ => panic!("wrong command"),
+        }
     }
 }

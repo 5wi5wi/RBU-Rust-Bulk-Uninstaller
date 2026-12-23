@@ -541,6 +541,38 @@ pub trait AppxPackageSource: Send + Sync {
     }
 }
 
+/// One Windows Optional Feature reported by `Win32_OptionalFeature` or a
+/// fixture. `enabled` mirrors `InstallState == 1`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OptionalFeatureInfo {
+    pub name: String,
+    pub caption: Option<String>,
+    pub enabled: bool,
+}
+
+/// Read-only source of Windows Optional Features.
+pub trait OptionalFeatureSource: Send + Sync {
+    fn features(&self) -> Result<Vec<OptionalFeatureInfo>, ProviderError>;
+}
+
+/// One installed Windows update candidate. `removable` is the platform's
+/// uninstallability verdict; permanent Servicing Stack Updates and base OS
+/// packages must arrive with `removable == false` or be filtered before this
+/// layer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WindowsUpdateInfo {
+    pub kb: String,
+    pub title: Option<String>,
+    pub classification: Option<String>,
+    pub install_date: Option<time::Date>,
+    pub removable: bool,
+}
+
+/// Read-only source of installed Windows updates.
+pub trait WindowsUpdateSource: Send + Sync {
+    fn updates(&self) -> Result<Vec<WindowsUpdateInfo>, ProviderError>;
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum ElevationError {
     #[error("elevation was cancelled or denied")]

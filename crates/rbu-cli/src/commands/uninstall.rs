@@ -61,7 +61,7 @@ pub fn run(args: UninstallArgs, context: &Context) -> Result<ExitStatus, Command
     }
 
     let mut preset_output = None;
-    let selected = if let Some(path) = args.preset.as_deref() {
+    let mut selected = if let Some(path) = args.preset.as_deref() {
         let (name, selected, missing) = load_preset_selection(path, &discovered.apps, args.json)?;
         if !missing.is_empty() && !args.json {
             eprintln!(
@@ -103,6 +103,15 @@ pub fn run(args: UninstallArgs, context: &Context) -> Result<ExitStatus, Command
         }
         selected
     };
+    if let Some(source) = args.source {
+        selected.retain(|app| app.source == source);
+        if selected.is_empty() {
+            return Err(CommandError::fatal(
+                format!("no selected applications match source {source:?}"),
+                args.json,
+            ));
+        }
+    }
 
     let interactive = std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
     let options = uninstall_options(&args, interactive);
@@ -604,6 +613,7 @@ mod tests {
         let mut args = UninstallArgs {
             targets: vec!["app-1".into()],
             preset: None,
+            source: None,
             quiet: false,
             remove_junk: None,
             restore_point: false,
@@ -623,6 +633,7 @@ mod tests {
         let args = UninstallArgs {
             targets: vec!["app-1".into()],
             preset: None,
+            source: None,
             quiet: false,
             remove_junk: None,
             restore_point: false,
