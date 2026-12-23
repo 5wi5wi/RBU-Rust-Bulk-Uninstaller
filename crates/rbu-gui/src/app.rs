@@ -497,11 +497,14 @@ impl RbuApp {
         if has_sized && !self.wizard.open {
             self.footprint(ui);
         }
-        if !self.wizard.open
-            && (self.tab == Tab::Applications
-                || (self.tab == Tab::Hidden && self.model.hidden_count() > 0))
-        {
-            self.sidebar(ui);
+        if !self.wizard.open {
+            if self.tab == Tab::Startup {
+                self.startup_sidebar(ui);
+            } else if self.tab == Tab::Applications
+                || (self.tab == Tab::Hidden && self.model.hidden_count() > 0)
+            {
+                self.sidebar(ui);
+            }
         }
         if matches!(self.tab, Tab::Applications | Tab::Hidden) && !self.wizard.open {
             self.inspector_panel(ui);

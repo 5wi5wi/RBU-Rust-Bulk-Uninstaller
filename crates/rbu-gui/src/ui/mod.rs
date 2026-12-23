@@ -192,7 +192,7 @@ pub fn badge(ui: &mut Ui, text: &str, tone: Tone, tooltip: &str) -> Response {
 pub fn table_pill(ui: &mut Ui, text: &str, tone: Tone, tooltip: &str) -> Response {
     let tokens = theme::tokens(ui);
     let (fill, border, color) = pill_colors(tokens, tone);
-    painted_pill(
+    table_pill_colored(
         ui,
         text,
         theme::PillColors {
@@ -200,9 +200,20 @@ pub fn table_pill(ui: &mut Ui, text: &str, tone: Tone, tooltip: &str) -> Respons
             border,
             text: color,
         },
-        Sense::hover(),
         tooltip,
     )
+}
+
+/// Shared compact table pill with an explicit `(fill, border, text)` triplet,
+/// used for categorical Startup Source/Scope columns whose colours are not
+/// semantic status tones.
+pub fn table_pill_colored(
+    ui: &mut Ui,
+    text: &str,
+    colors: theme::PillColors,
+    tooltip: &str,
+) -> Response {
+    painted_pill(ui, text, colors, Sense::hover(), tooltip)
 }
 
 /// Clickable pill using the same geometry and token triplet as [`table_pill`].
