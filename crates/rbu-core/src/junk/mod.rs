@@ -8,7 +8,10 @@ mod reboot;
 mod registry;
 
 pub use backup::{BackupEntry, BackupManifest, RegistryBackup};
-pub use cleanup::{CleanupEngine, CleanupOptions, CleanupReport, CleanupResult, CleanupStatus};
+pub use cleanup::{
+    CleanupEngine, CleanupOptions, CleanupReport, CleanupResult, CleanupStatus, CleanupSummary,
+    ScheduledOnRebootSummary,
+};
 pub use model::{JunkCandidate, JunkFailure, JunkKind, JunkReport};
 pub use reboot::{RebootScheduleFailure, RebootScheduleReport, RebootScheduler};
 

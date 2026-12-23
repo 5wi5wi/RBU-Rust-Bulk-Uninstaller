@@ -145,6 +145,40 @@ pub(super) fn show(
             .color(tokens.text_muted),
         );
     });
+    ui.add_space(6.0);
+    let reboot_response = ui
+        .add_enabled_ui(elevated, |ui| {
+            ui.horizontal(|ui| {
+                let checkbox = fluent_checkbox(
+                    ui,
+                    elevated && wizard.leftover_delete_on_reboot,
+                    false,
+                    "Schedule locked items for deletion on reboot",
+                );
+                ui.label(
+                    RichText::new("Schedule locked items for deletion on reboot")
+                        .size(11.0)
+                        .color(if elevated {
+                            tokens.text
+                        } else {
+                            tokens.text_faint
+                        }),
+                );
+                checkbox
+            })
+            .inner
+        })
+        .inner;
+    let reboot_response = if elevated {
+        reboot_response.on_hover_text(
+            "If a selected leftover is locked by a running process, register it for deletion at the next reboot.",
+        )
+    } else {
+        reboot_response.on_disabled_hover_text("Requires Administrator privileges")
+    };
+    if reboot_response.clicked() {
+        wizard.leftover_delete_on_reboot = !wizard.leftover_delete_on_reboot;
+    }
     if wizard.leftover_risky_unlocked {
         ui.add_space(6.0);
         notice(
@@ -329,7 +363,7 @@ pub(super) fn show(
                     candidate_ids,
                     backup_registry,
                     allow_risky: wizard.leftover_risky_unlocked,
-                    schedule_reboot_delete: false,
+                    delete_on_reboot: elevated && wizard.leftover_delete_on_reboot,
                 })
                 .is_err()
         {
@@ -567,13 +601,23 @@ mod tests {
         commands: &mpsc::Sender<GuiCommand>,
         events: Vec<Event>,
     ) -> FullOutput {
+        frame_with_elevation(ctx, wizard, commands, events, false)
+    }
+
+    fn frame_with_elevation(
+        ctx: &Context,
+        wizard: &mut WizardState,
+        commands: &mpsc::Sender<GuiCommand>,
+        events: Vec<Event>,
+        elevated: bool,
+    ) -> FullOutput {
         ctx.run_ui(
             RawInput {
                 screen_rect: Some(Rect::from_min_size(Pos2::ZERO, VIEW)),
                 events,
                 ..Default::default()
             },
-            |ui| show(ui, wizard, commands, false),
+            |ui| show(ui, wizard, commands, elevated),
         )
     }
 
@@ -584,6 +628,16 @@ mod tests {
     ) -> FullOutput {
         let _ = frame(ctx, wizard, commands, Vec::new());
         frame(ctx, wizard, commands, Vec::new())
+    }
+
+    fn render_with_elevation(
+        ctx: &Context,
+        wizard: &mut WizardState,
+        commands: &mpsc::Sender<GuiCommand>,
+        elevated: bool,
+    ) -> FullOutput {
+        let _ = frame_with_elevation(ctx, wizard, commands, Vec::new(), elevated);
+        frame_with_elevation(ctx, wizard, commands, Vec::new(), elevated)
     }
 
     fn pointer_button(pos: Pos2, pressed: bool) -> Event {
@@ -601,9 +655,37 @@ mod tests {
         commands: &mpsc::Sender<GuiCommand>,
         pos: Pos2,
     ) -> FullOutput {
-        let _ = frame(ctx, wizard, commands, vec![Event::PointerMoved(pos)]);
-        let _ = frame(ctx, wizard, commands, vec![pointer_button(pos, true)]);
-        frame(ctx, wizard, commands, vec![pointer_button(pos, false)])
+        click_with_elevation(ctx, wizard, commands, pos, false)
+    }
+
+    fn click_with_elevation(
+        ctx: &Context,
+        wizard: &mut WizardState,
+        commands: &mpsc::Sender<GuiCommand>,
+        pos: Pos2,
+        elevated: bool,
+    ) -> FullOutput {
+        let _ = frame_with_elevation(
+            ctx,
+            wizard,
+            commands,
+            vec![Event::PointerMoved(pos)],
+            elevated,
+        );
+        let _ = frame_with_elevation(
+            ctx,
+            wizard,
+            commands,
+            vec![pointer_button(pos, true)],
+            elevated,
+        );
+        frame_with_elevation(
+            ctx,
+            wizard,
+            commands,
+            vec![pointer_button(pos, false)],
+            elevated,
+        )
     }
 
     fn text_center(shapes: &[egui::epaint::ClippedShape], label: &str) -> Pos2 {
@@ -842,5 +924,75 @@ mod tests {
         let risky = checkbox_center(&output.shapes, risky_display);
         let _ = click(&ctx, &mut wizard, &commands, risky);
         assert!(wizard.leftover_selected.contains("junk:risky"));
+    }
+
+    #[test]
+    fn elevated_delete_on_reboot_checkbox_toggles_and_requests_fallback() {
+        let ctx = context();
+        let (commands, received) = mpsc::channel();
+        let display = r"C:\Program Files\Good";
+        let mut wizard = leftover_wizard(vec![path_candidate(
+            "junk:good",
+            display,
+            ConfidenceLevel::Good,
+            false,
+        )]);
+        let label = "Schedule locked items for deletion on reboot";
+
+        let output = render_with_elevation(&ctx, &mut wizard, &commands, true);
+        let reboot_checkbox = checkbox_center(&output.shapes, label);
+        assert!(!wizard.leftover_delete_on_reboot);
+        let _ = click_with_elevation(&ctx, &mut wizard, &commands, reboot_checkbox, true);
+        assert!(wizard.leftover_delete_on_reboot);
+
+        let output = render_with_elevation(&ctx, &mut wizard, &commands, true);
+        let clean = text_center(&output.shapes, "Clean 1 candidate(s)");
+        let _ = click_with_elevation(&ctx, &mut wizard, &commands, clean, true);
+
+        match received
+            .try_recv()
+            .expect("Clean must send a cleanup command")
+        {
+            GuiCommand::Cleanup {
+                delete_on_reboot, ..
+            } => assert!(delete_on_reboot),
+            _ => panic!("unexpected command"),
+        }
+    }
+
+    #[test]
+    fn unelevated_delete_on_reboot_checkbox_is_disabled_and_stays_off() {
+        let ctx = context();
+        let (commands, received) = mpsc::channel();
+        let display = r"C:\Program Files\Good";
+        let mut wizard = leftover_wizard(vec![path_candidate(
+            "junk:good",
+            display,
+            ConfidenceLevel::Good,
+            false,
+        )]);
+        let label = "Schedule locked items for deletion on reboot";
+
+        let output = render_with_elevation(&ctx, &mut wizard, &commands, false);
+        let reboot_checkbox = checkbox_center(&output.shapes, label);
+        let _ = click_with_elevation(&ctx, &mut wizard, &commands, reboot_checkbox, false);
+        assert!(
+            !wizard.leftover_delete_on_reboot,
+            "a non-elevated run must never enable the reboot fallback"
+        );
+
+        let output = render_with_elevation(&ctx, &mut wizard, &commands, false);
+        let clean = text_center(&output.shapes, "Clean 1 candidate(s)");
+        let _ = click_with_elevation(&ctx, &mut wizard, &commands, clean, false);
+
+        match received
+            .try_recv()
+            .expect("Clean must send a cleanup command")
+        {
+            GuiCommand::Cleanup {
+                delete_on_reboot, ..
+            } => assert!(!delete_on_reboot),
+            _ => panic!("unexpected command"),
+        }
     }
 }

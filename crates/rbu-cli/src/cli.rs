@@ -113,9 +113,13 @@ pub struct UninstallArgs {
     #[arg(long)]
     pub kill_locking: bool,
     /// Opt-in: register leftovers a running process keeps locked for deletion
-    /// at the next reboot. Requires an elevated process.
-    #[arg(long, requires = "remove_junk")]
-    pub schedule_reboot_delete: bool,
+    /// at the next reboot. Requires an elevated process and --remove-junk.
+    #[arg(
+        long,
+        visible_alias = "schedule-reboot-delete",
+        requires = "remove_junk"
+    )]
+    pub delete_on_reboot: bool,
     #[arg(long)]
     pub dry_run: bool,
     #[arg(long)]
@@ -424,6 +428,32 @@ mod tests {
             Command::Uninstall(args) => assert!(args.kill_locking),
             _ => panic!("wrong command"),
         }
+    }
+
+    #[test]
+    fn uninstall_delete_on_reboot_is_opt_in_and_requires_leftover_cleanup() {
+        let default =
+            Cli::try_parse_from(["rbu", "uninstall", "app-1", "--remove-junk", "good"]).unwrap();
+        match default.command {
+            Command::Uninstall(args) => assert!(!args.delete_on_reboot),
+            _ => panic!("wrong command"),
+        }
+
+        let opted_in = Cli::try_parse_from([
+            "rbu",
+            "uninstall",
+            "app-1",
+            "--remove-junk",
+            "good",
+            "--delete-on-reboot",
+        ])
+        .unwrap();
+        match opted_in.command {
+            Command::Uninstall(args) => assert!(args.delete_on_reboot),
+            _ => panic!("wrong command"),
+        }
+
+        assert!(Cli::try_parse_from(["rbu", "uninstall", "app-1", "--delete-on-reboot"]).is_err());
     }
 
     #[test]

@@ -3,9 +3,9 @@ use std::io::IsTerminal;
 use std::path::Path;
 
 use rbu_core::{
-    CleanupEngine, CleanupOptions, CleanupReport, ConfidenceLevel, DeleteMode, JunkReport,
-    QueueControl, QueueEvent, QueueEvents, QueueItemStatus, QueueResult, QueueSummary, RunnerDeps,
-    UninstallOptions, UninstallQueue,
+    CleanupEngine, CleanupOptions, CleanupReport, CleanupSummary, ConfidenceLevel, DeleteMode,
+    JunkReport, QueueControl, QueueEvent, QueueEvents, QueueItemStatus, QueueResult, QueueSummary,
+    RunnerDeps, UninstallOptions, UninstallQueue,
 };
 use serde::Serialize;
 
@@ -17,10 +17,17 @@ use crate::output;
 #[derive(Serialize)]
 struct UninstallOutput {
     uninstall: QueueSummary,
-    cleanup: Option<CleanupReport>,
+    cleanup: Option<CleanupView>,
     junk: Option<JunkReport>,
     #[serde(skip_serializing_if = "Option::is_none")]
     preset: Option<PresetOutput>,
+}
+
+#[derive(Serialize)]
+struct CleanupView {
+    #[serde(flatten)]
+    report: CleanupReport,
+    summary: CleanupSummary,
 }
 
 #[derive(Serialize)]
@@ -133,7 +140,7 @@ pub fn run(args: UninstallArgs, context: &Context) -> Result<ExitStatus, Command
         Some(run_cleanup(
             level,
             args.dry_run,
-            args.schedule_reboot_delete,
+            args.delete_on_reboot,
             &discovered.apps,
             &summary,
             context,
@@ -150,7 +157,10 @@ pub fn run(args: UninstallArgs, context: &Context) -> Result<ExitStatus, Command
         output::print_json(
             &UninstallOutput {
                 uninstall: summary,
-                cleanup: cleanup_report,
+                cleanup: cleanup_report.map(|report| CleanupView {
+                    summary: report.summary(),
+                    report,
+                }),
                 junk,
                 preset: preset_output,
             },
@@ -339,7 +349,7 @@ fn cleanup_status_label(status: rbu_core::CleanupStatus) -> &'static str {
     match status {
         rbu_core::CleanupStatus::Cleaned => "cleaned",
         rbu_core::CleanupStatus::Recycled => "recycled",
-        rbu_core::CleanupStatus::ScheduledForReboot => "scheduled for reboot",
+        rbu_core::CleanupStatus::ScheduledOnReboot => "scheduled for reboot",
         rbu_core::CleanupStatus::Skipped => "skipped",
         rbu_core::CleanupStatus::Failed => "failed",
         rbu_core::CleanupStatus::DryRun => "dry run",
@@ -381,7 +391,7 @@ fn junk_partition(
 fn run_cleanup(
     level: ConfidenceLevel,
     dry_run: bool,
-    schedule_reboot_delete: bool,
+    delete_on_reboot: bool,
     apps: &[rbu_core::AppEntry],
     summary: &QueueSummary,
     context: &Context,
@@ -401,7 +411,7 @@ fn run_cleanup(
         min_confidence: level,
         allow_questionable: level <= ConfidenceLevel::Questionable,
         delete_mode: DeleteMode::RecycleBin,
-        schedule_reboot_delete,
+        delete_on_reboot,
         backup_root,
         dry_run,
         ..CleanupOptions::default()
@@ -442,7 +452,7 @@ fn status_for(
         return ExitStatus::Partial;
     }
     // Nothing failed, but the machine is not clean until Windows restarts.
-    if cleanup.is_some_and(rbu_core::CleanupReport::requires_reboot) {
+    if cleanup.is_some_and(rbu_core::CleanupReport::reboot_recommended) {
         return ExitStatus::Reboot;
     }
     if summary.reboot_required() > 0 {
@@ -476,10 +486,10 @@ fn print_text_summary(
                 output::cell(&result.message),
             ));
         }
-        if cleanup.requires_reboot() {
+        if cleanup.reboot_recommended() {
             text.push_str(&format!(
-                "\n{} item(s) scheduled for deletion on reboot; restart Windows to finish\n",
-                cleanup.scheduled_for_reboot()
+                "\n{} item(s) scheduled for deletion on reboot; restart Windows to complete removal (RBU will not reboot automatically)\n",
+                cleanup.scheduled_on_reboot()
             ));
         }
         if let Some(directory) = &cleanup.backup_directory {
@@ -598,7 +608,7 @@ mod tests {
             remove_junk: None,
             restore_point: false,
             kill_locking: false,
-            schedule_reboot_delete: false,
+            delete_on_reboot: false,
             dry_run: false,
             json: false,
         };
@@ -617,7 +627,7 @@ mod tests {
             remove_junk: None,
             restore_point: false,
             kill_locking: false,
-            schedule_reboot_delete: false,
+            delete_on_reboot: false,
             dry_run: false,
             json: false,
         };
@@ -707,5 +717,49 @@ mod tests {
         assert!(load_preset_selection(&path, &apps, true).is_err());
         assert!(load_preset_selection(&dir.join("missing.rbul"), &apps, true).is_err());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cleanup_json_reports_scheduled_on_reboot_distinctly() {
+        let paths = vec![
+            std::path::PathBuf::from(r"C:\Program Files\Demo\demo.exe"),
+            std::path::PathBuf::from(r"C:\Program Files\Demo"),
+        ];
+        let report = CleanupReport {
+            results: vec![rbu_core::CleanupResult {
+                candidate_id: "junk:locked".into(),
+                kind: rbu_core::JunkKind::InstallDirectory,
+                display: r"C:\Program Files\Demo".into(),
+                status: rbu_core::CleanupStatus::ScheduledOnReboot,
+                message: "locked; 2 path(s) scheduled for deletion on reboot".into(),
+            }],
+            scheduled_on_reboot_paths: paths.clone(),
+            ..CleanupReport::default()
+        };
+        let view = CleanupView {
+            summary: report.summary(),
+            report,
+        };
+        let json = serde_json::to_value(&view).unwrap();
+
+        assert_eq!(json["results"][0]["status"], "scheduled_on_reboot");
+        assert_eq!(json["summary"]["deleted"], 0);
+        assert_eq!(json["summary"]["failed"], 0);
+        assert_eq!(json["summary"]["scheduled_on_reboot"]["count"], 1);
+        assert_eq!(
+            json["summary"]["scheduled_on_reboot"]["reboot_recommended"],
+            true
+        );
+        assert_eq!(
+            json["summary"]["scheduled_on_reboot"]["paths"]
+                .as_array()
+                .unwrap()
+                .len(),
+            paths.len()
+        );
+        assert_eq!(
+            status_for(&QueueSummary::default(), Some(&view.report), false),
+            ExitStatus::Reboot
+        );
     }
 }

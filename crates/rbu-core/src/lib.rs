@@ -55,8 +55,8 @@ pub use force::{force_eligibility, ForceIneligibility};
 pub use heuristics::InstallerHeuristics;
 pub use hooks::{run_hook, validate_hook, HookConfig, HookOutcome, HookPhase};
 pub use junk::{
-    CleanupEngine, CleanupOptions, CleanupReport, CleanupResult, CleanupStatus, JunkCandidate,
-    JunkFailure, JunkKind, JunkReport, JunkScanner,
+    CleanupEngine, CleanupOptions, CleanupReport, CleanupResult, CleanupStatus, CleanupSummary,
+    JunkCandidate, JunkFailure, JunkKind, JunkReport, JunkScanner, ScheduledOnRebootSummary,
 };
 pub use model::{
     AppEntry, AppSource, Architecture, CertificateStatus, DiscoveryReport, InstallerType,

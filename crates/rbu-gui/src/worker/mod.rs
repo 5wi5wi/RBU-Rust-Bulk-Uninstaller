@@ -86,7 +86,7 @@ pub enum GuiCommand {
         allow_risky: bool,
         /// Opt-in reboot fallback: locked leftovers are registered for deletion
         /// at the next reboot after their normal delete fails again.
-        schedule_reboot_delete: bool,
+        delete_on_reboot: bool,
     },
     OpenInstallDir {
         app_id: String,
@@ -859,7 +859,7 @@ fn run_worker(ctx: Context, commands: Receiver<GuiCommand>, events: Sender<GuiEv
                 candidate_ids,
                 backup_registry,
                 allow_risky,
-                schedule_reboot_delete,
+                delete_on_reboot,
             } => {
                 let Some(context) = cleanup_context.as_ref() else {
                     emit(
@@ -903,7 +903,7 @@ fn run_worker(ctx: Context, commands: Receiver<GuiCommand>, events: Sender<GuiEv
                             .any(|candidate| candidate.confidence == ConfidenceLevel::Bad),
                     delete_mode: DeleteMode::RecycleBin,
                     permanent_fallback: false,
-                    schedule_reboot_delete,
+                    delete_on_reboot,
                     backup_root: backup_registry.then(|| runtime.backup_root()).flatten(),
                     dry_run: false,
                 };

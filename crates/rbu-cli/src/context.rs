@@ -76,7 +76,7 @@ impl Context {
 
     /// Opt-in reboot fallback for locked leftovers.
     ///
-    /// Built on demand: only a run that passes `--schedule-reboot-delete` and
+    /// Built on demand: only a run that passes `--delete-on-reboot` and
     /// hits a locked path ever needs it.
     pub fn reboot_deleter(&self) -> Arc<dyn RebootDeleter> {
         Arc::new(rbu_win32::Win32RebootDeleter::new())
