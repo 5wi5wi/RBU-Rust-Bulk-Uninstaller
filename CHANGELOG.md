@@ -1,3 +1,22 @@
+## [0.6.2] - 2026-12-23
+
+### ⚡ Performance
+
+- *(gui)* Precompute case-folded search fields, cache compiled `SearchQuery` and non-search candidate sets, replace `HashSet<String>` visible membership with `Vec<bool>` + O(1) id index, and cache folded name sort keys (**18.32x** geometric-mean search speedup across 60 scenarios; 5,000-app active typing frames **5.56x** faster at 1.68 ms)
+- *(core)* Replace linear `InstallOwnerIndex` prefix scan with an ancestor-walk `HashMap` (**29.72x** faster at 5,000 apps) and index orphan discovery name/claimed-path matching (**13.05x** faster at 5,000 directories)
+
+### 🐛 Bug Fixes
+
+- *(core,gui)* Fix false-positive `bad` leftover classification on nested `Software\<vendor>\<app>` registry keys (e.g., publisher suffixes like `Inc`), separate `hard_blocked` system paths from risky candidates, and add an explicit `Unlock risky items` toggle with inline block reasons in the Bulk Uninstall Leftovers step
+
+### 🧪 Testing
+
+- *(core,gui)* Add 500/5,000-app Criterion search, frame, startup-owner, and mocked orphan discovery benchmarks alongside cache-invalidation and leftover-classification regression tests
+
+### ⚙️ Miscellaneous Tasks
+
+- *(release)* Bump workspace, Cargo.lock, and installer version to 0.6.2
+
 ## [0.6.1] - 2026-12-22
 
 ### 🚀 Features
