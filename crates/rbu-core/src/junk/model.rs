@@ -69,6 +69,12 @@ pub struct JunkCandidate {
     pub target: Option<PathBuf>,
     pub display: String,
     pub size_bytes: Option<u64>,
+    /// Absent when a safety limit prevented a complete walk.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file_count: Option<u64>,
+    /// In-memory scan snapshot only. Never serialize personal filenames or use them for deletion.
+    #[serde(skip)]
+    pub contents: Option<std::sync::Arc<crate::safety::FolderPreview>>,
     pub confidence: ConfidenceLevel,
     /// The safety engine rejected the path/key itself (system/shared/protected),
     /// not merely its content confidence. Hard-blocked candidates are never
@@ -77,6 +83,9 @@ pub struct JunkCandidate {
     pub hard_blocked: bool,
     pub reasons: Vec<String>,
     pub selected_by_default: bool,
+    /// Settings and saved data require explicit selection in the review UI.
+    #[serde(default)]
+    pub requires_review: bool,
     pub manual_only: bool,
     pub reparse_point: bool,
 }

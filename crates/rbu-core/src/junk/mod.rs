@@ -6,6 +6,8 @@ mod model;
 mod paths;
 mod reboot;
 mod registry;
+mod selection;
+pub use selection::{CleanupChoice, FolderSelection, Mark};
 
 pub use backup::{BackupEntry, BackupManifest, RegistryBackup};
 pub use cleanup::{CleanupEngine, CleanupOptions, CleanupReport, CleanupResult, CleanupStatus};
@@ -44,6 +46,107 @@ impl JunkScanner {
         }
     }
 
+    /// An app may have been removed outside RBU. Treat the input as a name,
+    /// never a path, publisher, executable or uninstall command. Only direct
+    /// children of the user's data roots can be offered for review.
+    pub fn scan_removed_data(
+        &self,
+        input: &str,
+        remaining: &[AppEntry],
+    ) -> Result<(AppEntry, JunkReport), String> {
+        use crate::util::{app_name_variants, normalize_name_key};
+        let name = input.trim();
+        let key = normalize_name_key(name);
+        if name.is_empty()
+            || name.len() > 255
+            || name.ends_with('.')
+            || name
+                .chars()
+                .any(|c| c.is_control() || r#"\/:*?"<>|"#.contains(c))
+        {
+            return Err("Enter only the app's folder name, without a path or wildcard.".into());
+        }
+        let compact = |s: &str| {
+            s.chars()
+                .filter(|ch| ch.is_alphanumeric())
+                .flat_map(char::to_lowercase)
+                .collect::<String>()
+        };
+        let search = compact(name);
+        if search.is_empty() || crate::safety::shared_data_name(&key) {
+            return Err("This is a shared folder name. Choose a specific removed app.".into());
+        }
+        if remaining.iter().any(|app| {
+            app_name_variants(&app.display_name)
+                .iter()
+                .any(|v| compact(v) == search)
+                || app.publisher.as_ref().is_some_and(|p| compact(p) == search)
+                || app
+                    .install_location
+                    .as_deref()
+                    .and_then(Path::file_name)
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| compact(n) == search)
+                || app
+                    .display_icon
+                    .as_deref()
+                    .and_then(crate::util::exe_path_from_command)
+                    .as_deref()
+                    .and_then(Path::file_stem)
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| compact(n) == search)
+                || (search == "code" && compact(&app.display_name).contains("visualstudiocode"))
+        }) {
+            return Err(
+                "This name matches an installed app or its publisher. Check Applications first."
+                    .into(),
+            );
+        }
+        let app = AppEntry::new(
+            stable_id("removed-data", &[&key]),
+            name,
+            crate::model::AppSource::Orphaned,
+        );
+        let safety = SafetyEngine::new(self.fs.as_ref(), &self.paths, remaining);
+        let mut report = JunkReport::default();
+        let mut seen = std::collections::BTreeSet::new();
+        let folded = name.to_lowercase();
+        for root in [
+            &self.paths.appdata,
+            &self.paths.local_appdata,
+            &self.paths.local_low(),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            for (path, _) in paths::child_dirs(self.fs.as_ref(), root, &mut report.failures) {
+                if !path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|leaf| leaf.to_lowercase() == folded)
+                    || path.parent() != Some(root.as_path())
+                    || !seen.insert(normalize_path_key(&path))
+                {
+                    continue;
+                }
+                let mut contents = crate::safety::FolderPreview::default();
+                let assessment = safety.assess_with_preview(
+                    &app,
+                    &path,
+                    &crate::safety::PathRole::AppDataDirectory,
+                    Some(&mut contents),
+                );
+                let mut candidate =
+                    self.path_candidate(&app, JunkKind::AppDataDirectory, path, None, assessment);
+                if candidate.file_count.is_some() && !candidate.hard_blocked {
+                    candidate.contents = Some(Arc::new(contents));
+                }
+                report.candidates.push(candidate);
+            }
+        }
+        Ok((app, report))
+    }
+
     /// Scan leftovers from `uninstalled`, protecting anything referenced by
     /// `remaining`.
     pub fn scan(&self, uninstalled: &[AppEntry], remaining: &[AppEntry]) -> JunkReport {
@@ -60,9 +163,22 @@ impl JunkScanner {
             &mut report.failures,
         ) {
             let app = &uninstalled[scanned.app_index];
-            let assessment = safety.assess_path(app, &scanned.path, &scanned.role);
-            let candidate =
+            let mut contents = crate::safety::FolderPreview::default();
+            let role = if scanned.kind == JunkKind::AppDataDirectory
+                && app.install_location.as_ref().is_some_and(|path| {
+                    normalize_path_key(path) == normalize_path_key(&scanned.path)
+                }) {
+                crate::safety::PathRole::InstallDirectory
+            } else {
+                scanned.role
+            };
+            let assessment =
+                safety.assess_with_preview(app, &scanned.path, &role, Some(&mut contents));
+            let mut candidate =
                 self.path_candidate(app, scanned.kind, scanned.path, scanned.target, assessment);
+            if candidate.file_count.is_some() && !candidate.hard_blocked {
+                candidate.contents = Some(Arc::new(contents));
+            }
             merge(&mut candidates, candidate);
         }
 
@@ -103,18 +219,21 @@ impl JunkScanner {
         // The safety pass already walked this tree; reuse its counts instead of
         // traversing the directory a second time. The fallback only runs for
         // paths whose walk could not produce a complete count.
-        let size_bytes = if assessment.level >= ConfidenceLevel::Good {
-            assessment
-                .stats
-                .map(|(bytes, _)| bytes)
-                .or_else(|| directory_size(self.fs.as_ref(), &path))
-        } else {
-            None
+        let size_bytes = match assessment.stats {
+            Some((bytes, _)) => Some(bytes),
+            None if !assessment.hard_blocked && assessment.level >= ConfidenceLevel::Good => {
+                directory_size(self.fs.as_ref(), &path)
+            }
+            None => None,
         };
         let display = display_for(&path);
         let reparse_point = self.fs.is_reparse_point(&path);
         let manual_only = kind.is_manual_only();
-        finalize(
+        let review_data = kind == JunkKind::AppDataDirectory
+            || self.paths.local_low().is_some_and(|root| {
+                crate::util::path_is_within(&normalize_path_key(&path), &normalize_path_key(&root))
+            });
+        let mut candidate = finalize(
             app,
             kind,
             Some(path.clone()),
@@ -126,7 +245,15 @@ impl JunkScanner {
             manual_only,
             reparse_point,
             CandidateRef::Path(path),
-        )
+        );
+        if review_data {
+            candidate.requires_review = true;
+            candidate.selected_by_default = false;
+            candidate
+                .reasons
+                .push("May contain settings or personal data.".into());
+        }
+        candidate
     }
 }
 
@@ -178,9 +305,12 @@ fn finalize(
         target,
         display,
         size_bytes,
+        contents: None,
+        file_count: assessment.stats.map(|(_, count)| count),
         confidence: assessment.level,
         hard_blocked: assessment.hard_blocked,
         reasons: assessment.reasons,
+        requires_review: false,
         selected_by_default: !manual_only
             && !assessment.hard_blocked
             && assessment.level >= ConfidenceLevel::Good,
@@ -221,15 +351,23 @@ fn merge(candidates: &mut BTreeMap<String, JunkCandidate>, candidate: JunkCandid
                     existing.reasons.push(reason);
                 }
             }
-            if candidate.confidence > existing.confidence {
-                existing.confidence = candidate.confidence;
+            // A second match must never bypass a safety cap on the same path.
+            existing.confidence = existing.confidence.min(candidate.confidence);
+            existing.requires_review |= candidate.requires_review;
+            existing.selected_by_default = !existing.requires_review
+                && existing.selected_by_default
+                && candidate.selected_by_default;
+            if candidate.contents != existing.contents {
+                existing.contents = None;
+                existing.file_count = None;
+                existing.size_bytes = None;
             }
-            existing.selected_by_default =
-                existing.selected_by_default || candidate.selected_by_default;
             existing.manual_only = existing.manual_only || candidate.manual_only;
             existing.hard_blocked = existing.hard_blocked || candidate.hard_blocked;
             existing.reparse_point = existing.reparse_point || candidate.reparse_point;
-            existing.size_bytes = existing.size_bytes.or(candidate.size_bytes);
+            if existing.hard_blocked {
+                existing.contents = None;
+            }
         }
         None => {
             candidates.insert(key, candidate);

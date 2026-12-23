@@ -37,6 +37,8 @@ use crate::update::{self, PrepareError, PreparedUpdate, UpdateInfo};
 use runtime::GuiRuntime;
 
 pub enum GuiCommand {
+    FindLeftovers(String),
+    RescanLeftovers,
     Rescan,
     StartUninstall {
         app_ids: Vec<String>,
@@ -80,7 +82,7 @@ pub enum GuiCommand {
         ids: Vec<String>,
     },
     Cleanup {
-        candidate_ids: Vec<String>,
+        choices: BTreeMap<String, rbu_core::junk::CleanupChoice>,
         backup_registry: bool,
         /// The user explicitly unlocked bad-rated leftovers for this run.
         allow_risky: bool,
@@ -340,6 +342,7 @@ impl UpdateJob {
 }
 
 struct CleanupContext {
+    removed_name: Option<String>,
     candidates: Vec<JunkCandidate>,
     uninstalled: Vec<AppEntry>,
     remaining: Vec<AppEntry>,
@@ -349,6 +352,54 @@ struct CleanupContext {
     /// Force-mode post hooks run once after leftover cleanup.
     hooks: Option<rbu_core::HookConfig>,
     hook_timeout: Duration,
+}
+
+fn same_removed_entry(
+    current: &AppEntry,
+    removed: &AppEntry,
+    force: bool,
+    fs: &dyn FileSystem,
+) -> bool {
+    current.id == removed.id
+        && current.source == removed.source
+        && current.version == removed.version
+        && current.registry_key == removed.registry_key
+        && current.install_location == removed.install_location
+        && current.uninstall_string == removed.uninstall_string
+        && current.quiet_uninstall_string == removed.quiet_uninstall_string
+        && (force || (current.uninstall_string.is_some() && is_dead_registry_entry(current, fs)))
+}
+
+fn complete_inventory(report: rbu_core::DiscoveryReport) -> Result<Vec<AppEntry>, String> {
+    if report.apps.is_empty() || !report.failures.is_empty() {
+        Err("RBU could not check every app source. Rescan Applications before searching for leftovers.".into())
+    } else {
+        Ok(report.apps)
+    }
+}
+
+fn find_removed_data(
+    runtime: &GuiRuntime,
+    name: &str,
+) -> Result<(AppEntry, rbu_core::JunkReport, Vec<AppEntry>), String> {
+    let apps = complete_inventory(runtime.discovery.discover())?;
+    let (app, mut report) = runtime.junk_scanner().scan_removed_data(name, &apps)?;
+    for candidate in &mut report.candidates {
+        if candidate.hard_blocked {
+            continue;
+        }
+        if let Some(path) = &candidate.path {
+            if !runtime
+                .process_control
+                .find_locking(path)
+                .is_ok_and(|locks| locks.is_empty())
+            {
+                candidate.hard_blocked = true;
+                candidate.reasons.insert(0,"RBU could not confirm that these program files are unused. Close running copies and search again.".into());
+            }
+        }
+    }
+    Ok((app, report, apps))
 }
 
 pub fn spawn(ctx: Context) -> (Sender<GuiCommand>, Receiver<GuiEvent>) {
@@ -480,6 +531,7 @@ fn run_worker(ctx: Context, commands: Receiver<GuiCommand>, events: Sender<GuiEv
                         let report = runtime.junk_scanner().scan(&uninstalled, &remaining);
                         let task_scopes = scheduled_task_scopes(&runtime, &report.candidates);
                         cleanup_context = Some(CleanupContext {
+                            removed_name: None,
                             candidates: report.candidates.clone(),
                             uninstalled,
                             remaining,
@@ -512,6 +564,98 @@ fn run_worker(ctx: Context, commands: Receiver<GuiCommand>, events: Sender<GuiEv
             Err(_) => return,
         };
         match command {
+            GuiCommand::RescanLeftovers => {
+                let result = (|| {
+                    let context = cleanup_context
+                        .as_mut()
+                        .filter(|c| c.removed_name.is_none())
+                        .ok_or("No previous uninstall scan is available.")?;
+                    context.candidates.clear();
+                    let mut remaining = complete_inventory(runtime.discovery.discover())?;
+                    remaining.retain(|app| {
+                        !context.uninstalled.iter().any(|removed| {
+                            same_removed_entry(
+                                app,
+                                removed,
+                                context.force_backup,
+                                runtime.fs.as_ref(),
+                            )
+                        })
+                    });
+                    let mut report = runtime
+                        .junk_scanner()
+                        .scan(&context.uninstalled, &remaining);
+                    for current in remaining
+                        .iter()
+                        .filter(|app| context.uninstalled.iter().any(|old| old.id == app.id))
+                    {
+                        report.failures.push(rbu_core::JunkFailure {
+                            label: current.display_name.clone(),
+                            message:
+                                "This app is still registered. Its files and keys remain protected."
+                                    .into(),
+                        });
+                    }
+                    context.remaining = remaining;
+                    context.candidates = report.candidates.clone();
+                    Ok::<_, String>(report)
+                })();
+                let report = result.unwrap_or_else(|message| rbu_core::JunkReport {
+                    candidates: Vec::new(),
+                    failures: vec![rbu_core::JunkFailure {
+                        label: "Scan again".into(),
+                        message,
+                    }],
+                });
+                let task_scopes = scheduled_task_scopes(&runtime, &report.candidates);
+                emit(
+                    &ctx,
+                    &events,
+                    GuiEvent::LeftoversReady {
+                        candidates: report.candidates,
+                        failures: report.failures,
+                        task_scopes,
+                    },
+                );
+            }
+            GuiCommand::FindLeftovers(name) => {
+                cleanup_context = None;
+                let scan = if discovery_loaded {
+                    find_removed_data(&runtime, &name)
+                } else {
+                    Err("Wait for the application scan to finish.".to_owned())
+                };
+                let report = match scan {
+                    Ok((app, report, remaining)) => {
+                        cleanup_context = Some(CleanupContext {
+                            removed_name: Some(name),
+                            candidates: report.candidates.clone(),
+                            uninstalled: vec![app],
+                            remaining,
+                            force_backup: false,
+                            hooks: None,
+                            hook_timeout: Duration::ZERO,
+                        });
+                        report
+                    }
+                    Err(message) => rbu_core::JunkReport {
+                        candidates: Vec::new(),
+                        failures: vec![rbu_core::JunkFailure {
+                            label: "Search".into(),
+                            message,
+                        }],
+                    },
+                };
+                emit(
+                    &ctx,
+                    &events,
+                    GuiEvent::LeftoversReady {
+                        candidates: report.candidates,
+                        failures: report.failures,
+                        task_scopes: Default::default(),
+                    },
+                );
+            }
             GuiCommand::ScanProgramFilesCleanup => {
                 if !discovery_loaded {
                     emit(
@@ -713,6 +857,7 @@ fn run_worker(ctx: Context, commands: Receiver<GuiCommand>, events: Sender<GuiEv
                     let task_scopes = scheduled_task_scopes(&runtime, &report.candidates);
                     let post_hooks = (!dry_run && !hooks.is_empty()).then_some(hooks);
                     cleanup_context = Some(CleanupContext {
+                        removed_name: None,
                         candidates: report.candidates.clone(),
                         uninstalled: eligible,
                         remaining,
@@ -856,7 +1001,7 @@ fn run_worker(ctx: Context, commands: Receiver<GuiCommand>, events: Sender<GuiEv
                 finish_startup_batch(&runtime.startup, &ctx, &events, &ids, BulkAction::Delete);
             }
             GuiCommand::Cleanup {
-                candidate_ids,
+                choices,
                 backup_registry,
                 allow_risky,
                 schedule_reboot_delete,
@@ -876,7 +1021,7 @@ fn run_worker(ctx: Context, commands: Receiver<GuiCommand>, events: Sender<GuiEv
                 let selected: Vec<JunkCandidate> = context
                     .candidates
                     .iter()
-                    .filter(|candidate| candidate_ids.contains(&candidate.id))
+                    .filter(|candidate| choices.contains_key(&candidate.id))
                     .filter(|candidate| is_selectable_with_risky(candidate, allow_risky))
                     .filter(|candidate| backup_registry || !candidate.kind.is_registry())
                     .cloned()
@@ -889,12 +1034,51 @@ fn run_worker(ctx: Context, commands: Receiver<GuiCommand>, events: Sender<GuiEv
                     );
                     continue;
                 }
+                if choices.len() != selected.len() {
+                    emit(
+                        &ctx,
+                        &events,
+                        GuiEvent::CleanupFailed(
+                            "Selection changed or unavailable. Scan again.".into(),
+                        ),
+                    );
+                    continue;
+                }
+                // A name search carries no uninstall proof. Refresh application
+                // ownership and compare the reviewed snapshot before recycling.
+                let refreshed;
+                let remaining = if let Some(name) = &context.removed_name {
+                    match find_removed_data(&runtime, name) {
+                        Ok((_, report, apps))
+                            if selected.iter().all(|c| {
+                                c.requires_review
+                                    && c.kind == rbu_core::JunkKind::AppDataDirectory
+                                    && report.candidates.contains(c)
+                            }) =>
+                        {
+                            refreshed = apps;
+                            &refreshed
+                        }
+                        Ok(_) => {
+                            emit(&ctx, &events, GuiEvent::CleanupFailed("Folder contents or ownership changed. Search again before cleanup.".into()));
+                            continue;
+                        }
+                        Err(message) => {
+                            emit(&ctx, &events, GuiEvent::CleanupFailed(message));
+                            continue;
+                        }
+                    }
+                } else {
+                    &context.remaining
+                };
                 let min_confidence = selected
                     .iter()
                     .map(|candidate| candidate.confidence)
                     .min()
                     .unwrap_or(ConfidenceLevel::Good);
                 let options = CleanupOptions {
+                    reviewed_user_data: true,
+                    include_app_data: false,
                     min_confidence,
                     allow_questionable: min_confidence <= ConfidenceLevel::Questionable,
                     allow_risky: allow_risky
@@ -903,15 +1087,17 @@ fn run_worker(ctx: Context, commands: Receiver<GuiCommand>, events: Sender<GuiEv
                             .any(|candidate| candidate.confidence == ConfidenceLevel::Bad),
                     delete_mode: DeleteMode::RecycleBin,
                     permanent_fallback: false,
-                    schedule_reboot_delete,
+                    schedule_reboot_delete: schedule_reboot_delete
+                        && context.removed_name.is_none(),
                     backup_root: backup_registry.then(|| runtime.backup_root()).flatten(),
                     dry_run: false,
                 };
                 emit(&ctx, &events, GuiEvent::CleanupStarted);
-                let report = runtime.cleanup_engine(options).run(
-                    &selected,
+                let report = runtime.cleanup_engine(options).run_reviewed(
+                    &context.candidates,
                     &context.uninstalled,
-                    &context.remaining,
+                    remaining,
+                    &choices,
                 );
                 emit(&ctx, &events, GuiEvent::CleanupFinished(report));
                 if let Some(config) = post_hooks {
@@ -1917,6 +2103,62 @@ fn open_services() -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn rescan_distinguishes_a_dead_key_from_a_reinstalled_or_pending_app() {
+        use rbu_core::{
+            AppEntry, AppSource, RealFileSystem, RegistryHive, RegistryKey, RegistryView,
+        };
+        let temp = tempfile::tempdir().unwrap();
+        let file = temp.path().join("uninstall.exe");
+        let mut old = AppEntry::new("id", "Example", AppSource::Registry);
+        old.registry_key = Some(RegistryKey::new(
+            RegistryHive::Hkcu,
+            RegistryView::Native64,
+            r"Software\Microsoft\Windows\CurrentVersion\Uninstall\Example",
+        ));
+        old.uninstall_string = Some(format!("\"{}\"", file.display()));
+        let mut current = old.clone();
+        assert!(super::same_removed_entry(
+            &current,
+            &old,
+            false,
+            &RealFileSystem
+        ));
+        current.version = Some("2".into());
+        assert!(!super::same_removed_entry(
+            &current,
+            &old,
+            false,
+            &RealFileSystem
+        ));
+        std::fs::write(&file, b"pending").unwrap();
+        assert!(!super::same_removed_entry(
+            &old,
+            &old,
+            false,
+            &RealFileSystem
+        ));
+        assert!(super::same_removed_entry(&old, &old, true, &RealFileSystem));
+    }
+
+    #[test]
+    fn name_search_rejects_partial_inventory() {
+        let mut report = rbu_core::DiscoveryReport {
+            apps: vec![rbu_core::AppEntry::new(
+                "a",
+                "Example",
+                rbu_core::AppSource::Registry,
+            )],
+            failures: vec![],
+        };
+        assert!(super::complete_inventory(report.clone()).is_ok());
+        report.failures.push(rbu_core::ProviderFailure {
+            provider: "registry".into(),
+            message: "unavailable".into(),
+        });
+        assert!(super::complete_inventory(report).is_err());
+    }
+
     use super::*;
     use rbu_core::{StartupManager, StartupStore};
 

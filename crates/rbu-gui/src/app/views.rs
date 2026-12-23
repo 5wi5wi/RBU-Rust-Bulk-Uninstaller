@@ -40,12 +40,13 @@ impl RbuApp {
 
     pub(super) fn central(&mut self, ui: &mut egui::Ui) {
         if self.wizard.open {
-            let output = ui::wizard_ui::show(
+            let output = ui::wizard_ui::show_with_icons(
                 ui,
                 &mut self.wizard,
                 &self.command_tx,
                 self.elevated,
                 self.model.dead_registry_ids(),
+                Some((&mut self.icons, &self.icon_service.requests)),
             );
             if output.restart {
                 self.restart_elevated();

@@ -50,6 +50,12 @@ pub fn rbu_local_dir() -> Option<PathBuf> {
 }
 
 impl SystemPaths {
+    pub(crate) fn local_low(&self) -> Option<PathBuf> {
+        self.user_profile
+            .as_ref()
+            .map(|profile| profile.join("AppData").join("LocalLow"))
+    }
+
     /// Detect roots from environment variables, with conventional fallbacks.
     pub fn detect() -> Self {
         let env = |name: &str| std::env::var_os(name).map(PathBuf::from);

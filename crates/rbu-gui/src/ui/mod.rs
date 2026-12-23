@@ -628,9 +628,20 @@ pub fn fluent_checkbox(
     indeterminate: bool,
     access_label: &str,
 ) -> Response {
+    let (_, response) = ui.allocate_exact_size(Vec2::splat(16.0), Sense::click());
+    paint_checkbox(ui, response, checked, indeterminate, access_label)
+}
+
+fn paint_checkbox(
+    ui: &Ui,
+    response: Response,
+    checked: bool,
+    indeterminate: bool,
+    access_label: &str,
+) -> Response {
+    let rect = response.rect;
     let tokens = *theme::tokens(ui);
     let enabled = ui.is_enabled();
-    let (rect, response) = ui.allocate_exact_size(Vec2::splat(16.0), Sense::click());
     let hovered = enabled && response.hovered();
     let active = enabled && response.is_pointer_button_down_on();
     let radius = CornerRadius::same(4);
