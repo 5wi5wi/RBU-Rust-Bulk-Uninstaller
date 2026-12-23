@@ -53,7 +53,7 @@ pub use export::{
     app_id_list, csv_bytes, installer_name, json_bytes, parse_app_id_list, source_name,
 };
 pub use footprint::{rbu_local_dir, CleanupMode, CleanupRoots, FootprintCategory, SelfCleanReport};
-pub use force::{force_eligibility, ForceIneligibility};
+pub use force::{force_eligibility, ForceDeps, ForceIneligibility, ForceOptions, ForceQueue};
 pub use heuristics::InstallerHeuristics;
 pub use hooks::{run_hook, validate_hook, HookConfig, HookOutcome, HookPhase};
 pub use junk::{
@@ -87,10 +87,10 @@ pub use restore::{
     MAX_RESTORE_DESCRIPTION,
 };
 pub use runner::{
-    plan_queue_orders, AppxRemover, LockingProcess, ProcessControl, ProcessLauncher,
-    ProcessOutcome, QueueControl, QueueEvent, QueueEvents, QueueItemStatus, QueueResult,
-    QueueSummary, RunnerDeps, RunnerError, RunningProcess, Sleeper, SystemSleeper,
-    UninstallOptions, UninstallQueue,
+    plan_queue_orders, AppxRemover, CancelSignal, CancellationToken, LockingProcess,
+    ProcessControl, ProcessLauncher, ProcessOutcome, QueueControl, QueueEvent, QueueEvents,
+    QueueItemStatus, QueueResult, QueueSummary, RunnerDeps, RunnerError, RunningProcess, Sleeper,
+    SystemSleeper, UninstallOptions, UninstallQueue,
 };
 pub use safety::{
     CandidateRef, ConfidenceLevel, PathRole, RegistryRole, SafetyAssessment, SafetyEngine,

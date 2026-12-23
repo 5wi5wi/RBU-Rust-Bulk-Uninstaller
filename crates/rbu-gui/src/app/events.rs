@@ -1347,6 +1347,42 @@ mod tests {
     }
 
     #[test]
+    fn aborted_force_and_appx_runs_never_flash_or_chime() {
+        let ctx = egui::Context::default();
+        let (mut app, event_tx, _command_rx) = test_app_with_commands(&ctx);
+        app.flash_taskbar = true;
+        app.completion_chime = true;
+
+        for (installer_type, name) in [
+            (rbu_core::InstallerType::Unknown, "Force App"),
+            (rbu_core::InstallerType::AppX, "Store App"),
+        ] {
+            assert!(app
+                .completion_decision(&QueueEvent::Started {
+                    total: 1,
+                    dry_run: false,
+                })
+                .is_none());
+            let aborted = QueueEvent::Finished {
+                summary: rbu_core::QueueSummary {
+                    results: vec![rbu_core::QueueResult::new(
+                        "app",
+                        name,
+                        installer_type,
+                        rbu_core::QueueItemStatus::Cancelled,
+                    )],
+                    aborted: true,
+                },
+            };
+            assert!(
+                app.completion_decision(&aborted).is_none(),
+                "{name} abort must neither flash nor chime"
+            );
+        }
+        drop(event_tx);
+    }
+
+    #[test]
     fn loaded_preset_opens_review_modal_and_never_auto_starts_uninstall() {
         let ctx = egui::Context::default();
         let (mut app, event_tx, command_rx) = test_app_with_commands(&ctx);

@@ -5,9 +5,9 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use rbu_core::runner::{
-    AppxRemover, LockingProcess, ProcessControl, ProcessLauncher, ProcessOutcome, QueueControl,
-    QueueEvent, QueueItemStatus, RunnerDeps, RunnerError, RunningProcess, Sleeper,
-    UninstallOptions, UninstallQueue,
+    AppxRemover, CancelSignal, CancellationToken, LockingProcess, ProcessControl, ProcessLauncher,
+    ProcessOutcome, QueueControl, QueueEvent, QueueItemStatus, RunnerDeps, RunnerError,
+    RunningProcess, Sleeper, UninstallOptions, UninstallQueue,
 };
 use rbu_core::{
     AppEntry, AppSource, CommandSpec, InstallerType, RealFileSystem, RegistryError, RegistryHive,
@@ -233,6 +233,64 @@ impl AppxRemover for FakeAppx {
             .lock()
             .unwrap()
             .push(package_full_name.to_string());
+        Ok(())
+    }
+}
+
+struct HungAppx {
+    calls: AtomicUsize,
+    block_first_only: bool,
+    observed: Mutex<Vec<CancelSignal>>,
+}
+
+impl HungAppx {
+    fn new(block_first_only: bool) -> Arc<Self> {
+        Arc::new(Self {
+            calls: AtomicUsize::new(0),
+            block_first_only,
+            observed: Mutex::new(Vec::new()),
+        })
+    }
+
+    fn calls(&self) -> usize {
+        self.calls.load(Ordering::SeqCst)
+    }
+
+    fn observed(&self) -> Vec<CancelSignal> {
+        self.observed.lock().unwrap().clone()
+    }
+}
+
+impl AppxRemover for HungAppx {
+    fn remove(&self, _package_full_name: &str) -> Result<(), RunnerError> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    }
+
+    fn remove_with_cancel(
+        &self,
+        _package_full_name: &str,
+        _timeout: Duration,
+        cancel: &CancellationToken,
+        poll: &dyn Fn(),
+    ) -> Result<(), RunnerError> {
+        let call = self.calls.fetch_add(1, Ordering::SeqCst);
+        if !self.block_first_only || call == 0 {
+            loop {
+                poll();
+                match cancel.signal() {
+                    CancelSignal::Aborted => {
+                        self.observed.lock().unwrap().push(CancelSignal::Aborted);
+                        return Err(RunnerError::aborted());
+                    }
+                    CancelSignal::Terminated => {
+                        self.observed.lock().unwrap().push(CancelSignal::Terminated);
+                        return Err(RunnerError::terminated());
+                    }
+                    CancelSignal::None => std::thread::sleep(Duration::from_millis(5)),
+                }
+            }
+        }
         Ok(())
     }
 }
@@ -2457,4 +2515,135 @@ fn queue_hooks_skip_pre_on_failure_and_warn_without_flipping_post_success() {
     );
     assert_eq!(summary.results[0].status, QueueItemStatus::DryRun);
     assert!(dry_launcher.commands().is_empty());
+}
+
+fn appx_app(full_name: &str) -> AppEntry {
+    let mut entry = AppEntry::new(format!("appx:{full_name}"), full_name, AppSource::AppX);
+    entry.installer_type = InstallerType::AppX;
+    entry
+}
+
+#[test]
+fn abort_before_appx_removal_never_calls_remover_and_cancels_queue() {
+    let remover = HungAppx::new(false);
+    let options = UninstallOptions {
+        timeout: Duration::from_secs(60),
+        ..base_options()
+    };
+    let (control, _events, handle) = spawn_queue(
+        vec![
+            appx_app("Contoso.Store_1.0.0.0_x64__abc"),
+            appx_app("Fabrikam.Store_1.0.0.0_x64__def"),
+        ],
+        options,
+        deps(
+            FakeLauncher::new([]),
+            FakeRestore::ok(),
+            FakeControl::empty(),
+            remover.clone(),
+        ),
+    );
+    control.send(QueueControl::Abort).unwrap();
+    let summary = handle.join().unwrap();
+    assert!(summary.aborted);
+    assert_eq!(summary.results.len(), 2);
+    assert!(summary
+        .results
+        .iter()
+        .all(|result| result.status == QueueItemStatus::Cancelled));
+    assert_eq!(remover.calls(), 0);
+}
+
+#[test]
+fn abort_during_appx_removal_terminates_and_stops_remaining_apps() {
+    let remover = HungAppx::new(false);
+    let options = UninstallOptions {
+        timeout: Duration::from_secs(60),
+        ..base_options()
+    };
+    let (control, events, handle) = spawn_queue(
+        vec![
+            appx_app("Contoso.Store_1.0.0.0_x64__abc"),
+            appx_app("Fabrikam.Store_1.0.0.0_x64__def"),
+        ],
+        options,
+        deps(
+            FakeLauncher::new([]),
+            FakeRestore::ok(),
+            FakeControl::empty(),
+            remover.clone(),
+        ),
+    );
+    let started = std::time::Instant::now();
+    loop {
+        match events.recv_timeout(Duration::from_secs(5)).unwrap() {
+            QueueEvent::AppStarted { app_id, .. }
+                if app_id == "appx:Contoso.Store_1.0.0.0_x64__abc" =>
+            {
+                control.send(QueueControl::Abort).unwrap();
+                break;
+            }
+            _ => continue,
+        }
+    }
+    let summary = handle.join().unwrap();
+    assert!(started.elapsed() < Duration::from_secs(2));
+    assert!(summary.aborted);
+    assert_eq!(summary.results.len(), 2);
+    assert!(summary
+        .results
+        .iter()
+        .all(|result| result.status == QueueItemStatus::Cancelled));
+    assert_eq!(remover.calls(), 1);
+    assert_eq!(remover.observed(), vec![CancelSignal::Aborted]);
+}
+
+#[test]
+fn terminate_hung_during_appx_removal_fails_current_and_runs_next_app() {
+    let remover = HungAppx::new(true);
+    let options = UninstallOptions {
+        timeout: Duration::from_secs(60),
+        ..base_options()
+    };
+    let (control, events, handle) = spawn_queue(
+        vec![
+            appx_app("Contoso.Store_1.0.0.0_x64__abc"),
+            appx_app("Fabrikam.Store_1.0.0.0_x64__def"),
+        ],
+        options,
+        deps(
+            FakeLauncher::new([]),
+            FakeRestore::ok(),
+            FakeControl::empty(),
+            remover.clone(),
+        ),
+    );
+    let started = std::time::Instant::now();
+    loop {
+        match events.recv_timeout(Duration::from_secs(5)).unwrap() {
+            QueueEvent::AppStarted { app_id, .. }
+                if app_id == "appx:Contoso.Store_1.0.0.0_x64__abc" =>
+            {
+                control
+                    .send(QueueControl::TerminateHung {
+                        app_id: "appx:Contoso.Store_1.0.0.0_x64__abc".into(),
+                    })
+                    .unwrap();
+                break;
+            }
+            _ => continue,
+        }
+    }
+    let summary = handle.join().unwrap();
+    assert!(started.elapsed() < Duration::from_secs(2));
+    assert!(!summary.aborted);
+    assert_eq!(summary.results.len(), 2);
+    assert_eq!(summary.results[0].status, QueueItemStatus::Failed);
+    assert_eq!(
+        summary.results[0].message.as_deref(),
+        Some("Terminated by user")
+    );
+    assert_eq!(summary.results[1].status, QueueItemStatus::Succeeded);
+    assert_eq!(remover.calls(), 2);
+    assert_eq!(remover.observed(), vec![CancelSignal::Terminated]);
 }

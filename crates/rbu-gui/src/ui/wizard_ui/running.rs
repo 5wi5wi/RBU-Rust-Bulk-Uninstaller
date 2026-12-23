@@ -28,32 +28,6 @@ pub(super) fn show(
     dead: &BTreeSet<String>,
 ) -> Option<Vec<String>> {
     let tokens = *theme::tokens(ui);
-    if wizard.is_force() {
-        // Force mode never has a native queue: there is nothing to abort or
-        // skip, and vendor-uninstaller results are not produced. Show only the
-        // leftover-scanning progress state.
-        ui.label(theme::semibold(
-            if wizard.leftover_scanning {
-                "Force scanning leftovers…"
-            } else {
-                "Starting Force Uninstall…"
-            },
-            13.0,
-        ));
-        ui.add_space(6.0);
-        ui.horizontal(|ui| {
-            ui.spinner();
-            ui.label(
-                RichText::new(
-                    "Native uninstaller skipped. Scanning only for detected leftover files, registry keys, and shortcuts.",
-                )
-                .size(12.0)
-                .color(tokens.text_muted),
-            );
-        });
-        ui.add_space(8.0);
-        return None;
-    }
     let queue_finished = wizard.queue_finished();
     let mut remove_dead = None;
     let fraction = if wizard.total == 0 {
@@ -74,20 +48,21 @@ pub(super) fn show(
     if !queue_finished {
         ui.horizontal(|ui| {
             if danger_button(ui, "Abort")
-                .on_hover_text("Stop the queue after the current app")
+                .on_hover_text("Stop the current operation and cancel remaining apps")
                 .clicked()
             {
                 let _ = commands.send(GuiCommand::QueueControl(QueueControl::Abort));
             }
-            if secondary_button(ui, "Skip current")
-                .on_hover_text("Skip the app that is running now")
-                .clicked()
+            if !wizard.is_force()
+                && secondary_button(ui, "Skip current")
+                    .on_hover_text("Skip the app that is running now")
+                    .clicked()
             {
                 let _ = commands.send(GuiCommand::QueueControl(QueueControl::SkipCurrent));
             }
         });
     }
-    if wizard.queue_running && !wizard.is_force() {
+    if wizard.queue_running {
         let mut retry_target: Option<String> = None;
         let mut terminate_target: Option<String> = None;
         ui.add_space(6.0);

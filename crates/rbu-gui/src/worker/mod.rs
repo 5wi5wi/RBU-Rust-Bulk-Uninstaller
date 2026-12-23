@@ -17,10 +17,10 @@ use rbu_core::util::{normalize_path_key, paths_overlap, InstallOwnerIndex};
 use rbu_core::{
     is_dead_registry_entry, remove_dead_registry_entries, AppEntry, CleanupOptions, CleanupReport,
     ConfidenceLevel, DeadRegistryRemovalResult, DeleteMode, DiscoveryReport, ElevationError,
-    FileSystem, ForceIneligibility, JunkCandidate, JunkFailure, ProgramFilesReport,
-    ProgramFilesScanner, QueueControl, QueueEvent, QueueEvents, QueueSummary, RbulPreset,
-    RealFileSystem, RegistryKey, RemoveOutcome, StartupEntry, StartupError, StartupListing,
-    StartupManager, StartupScope, StartupSource, UninstallQueue,
+    FileSystem, ForceDeps, ForceIneligibility, ForceOptions, ForceQueue, JunkCandidate,
+    JunkFailure, ProgramFilesReport, ProgramFilesScanner, QueueControl, QueueEvent, QueueEvents,
+    QueueSummary, RbulPreset, RealFileSystem, RegistryKey, RemoveOutcome, StartupEntry,
+    StartupError, StartupListing, StartupManager, StartupScope, StartupSource, UninstallQueue,
 };
 
 use crate::state::export::ExportFormat;
@@ -326,6 +326,7 @@ pub struct FolderDeletion {
 struct ActiveQueue {
     events: QueueEvents,
     handle: thread::JoinHandle<QueueSummary>,
+    force: bool,
 }
 
 /// An update download running on its own thread so it can be cancelled.
@@ -347,9 +348,6 @@ struct CleanupContext {
     /// Force runs always require a registry backup, regardless of the per-run
     /// toggle or what a caller sends in `GuiCommand::Cleanup`.
     force_backup: bool,
-    /// Force-mode post hooks run once after leftover cleanup.
-    hooks: Option<rbu_core::HookConfig>,
-    hook_timeout: Duration,
 }
 
 pub fn spawn(ctx: Context) -> (Sender<GuiCommand>, Receiver<GuiEvent>) {
@@ -484,9 +482,7 @@ fn run_worker(ctx: Context, commands: Receiver<GuiCommand>, events: Sender<GuiEv
                             candidates: report.candidates.clone(),
                             uninstalled,
                             remaining,
-                            force_backup: false,
-                            hooks: None,
-                            hook_timeout: Duration::ZERO,
+                            force_backup: active_queue.force,
                         });
                         emit(
                             &ctx,
@@ -632,11 +628,10 @@ fn run_worker(ctx: Context, commands: Receiver<GuiCommand>, events: Sender<GuiEv
                     continue;
                 }
                 if options.mode == UninstallMode::Force {
-                    // Force Uninstall never creates an UninstallQueue and never
-                    // launches a native uninstaller: go straight to the
-                    // leftover scanner with every other installed app kept in
-                    // the safety remaining index.
-                    let (mut eligible, skipped) = force_preflight(&apps, &protected_ids);
+                    // Force Uninstall never launches a native uninstaller, but
+                    // it runs through its own cancellable queue so Abort and
+                    // Terminate Hung stay live during Force hooks and removal.
+                    let (eligible, skipped) = force_preflight(&apps, &protected_ids);
                     if eligible.is_empty() {
                         let details = skipped
                             .iter()
@@ -665,71 +660,34 @@ fn run_worker(ctx: Context, commands: Receiver<GuiCommand>, events: Sender<GuiEv
                         );
                     }
                     let run_options = options.uninstall_options();
-                    let dry_run = run_options.dry_run;
-                    let hooks = hook_config_from(&options);
-                    let hook_timeout = run_options.timeout;
-                    if !dry_run {
-                        if let Some(raw) = hooks.command_for(rbu_core::HookPhase::Pre) {
-                            let mut approved = Vec::new();
-                            for app in eligible {
-                                match run_worker_hook(
-                                    &runtime,
-                                    raw,
-                                    &app,
-                                    rbu_core::HookPhase::Pre,
-                                    hook_timeout,
-                                ) {
-                                    Ok(()) => approved.push(app),
-                                    Err(message) => {
-                                        let message =
-                                            format!("pre-uninstall hook failed: {message}");
-                                        tracing::warn!(
-                                            app_id = %app.id,
-                                            message = %message,
-                                            "Force Uninstall skipped app after pre-hook failure"
-                                        );
-                                        emit(
-                                            &ctx,
-                                            &events,
-                                            GuiEvent::HookAppFailed {
-                                                app_id: app.id.clone(),
-                                                display_name: app.display_name.clone(),
-                                                message,
-                                            },
-                                        );
-                                    }
-                                }
-                            }
-                            eligible = approved;
-                        }
-                    }
-                    let remaining = force_remaining_apps(&last_apps, &eligible);
-                    tracing::info!(
-                        apps = eligible.len(),
-                        remaining = remaining.len(),
-                        "starting Force Uninstall leftover scan (native uninstallers skipped)"
-                    );
-                    emit(&ctx, &events, GuiEvent::LeftoverScanning);
-                    let report = runtime.junk_scanner().scan(&eligible, &remaining);
-                    let task_scopes = scheduled_task_scopes(&runtime, &report.candidates);
-                    let post_hooks = (!dry_run && !hooks.is_empty()).then_some(hooks);
-                    cleanup_context = Some(CleanupContext {
-                        candidates: report.candidates.clone(),
-                        uninstalled: eligible,
-                        remaining,
-                        force_backup: true,
-                        hooks: post_hooks,
-                        hook_timeout,
+                    let force_options = ForceOptions {
+                        dry_run: run_options.dry_run,
+                        timeout: run_options.timeout,
+                        hooks: hook_config_from(&options),
+                        backup_root: runtime.backup_root(),
+                        delete_mode: DeleteMode::RecycleBin,
+                        auto_kill_locking_processes: run_options.auto_kill_locking_processes,
+                        protected_ids: protected_ids.clone(),
+                    };
+                    let force_deps = ForceDeps {
+                        launcher: runtime.launcher.clone(),
+                        process_control: runtime.process_control.clone(),
+                        registry: runtime.registry.clone(),
+                        registry_writer: runtime.registry_writer.clone(),
+                        fs: runtime.fs.clone(),
+                        remover: runtime.remover.clone(),
+                        writer: runtime.writer.clone(),
+                        startup: Some(runtime.startup.clone()),
+                        paths: runtime.paths.clone(),
+                    };
+                    let (queue, queue_events) =
+                        ForceQueue::new(eligible, force_options, force_deps);
+                    let handle = thread::spawn(move || queue.run());
+                    active = Some(ActiveQueue {
+                        events: queue_events,
+                        handle,
+                        force: true,
                     });
-                    emit(
-                        &ctx,
-                        &events,
-                        GuiEvent::LeftoversReady {
-                            candidates: report.candidates,
-                            failures: report.failures,
-                            task_scopes,
-                        },
-                    );
                     continue;
                 }
                 let mut run_options = options.uninstall_options();
@@ -740,6 +698,7 @@ fn run_worker(ctx: Context, commands: Receiver<GuiCommand>, events: Sender<GuiEv
                 active = Some(ActiveQueue {
                     events: queue_events,
                     handle,
+                    force: false,
                 });
             }
             GuiCommand::ResolveWindowTarget => {
@@ -864,9 +823,6 @@ fn run_worker(ctx: Context, commands: Receiver<GuiCommand>, events: Sender<GuiEv
                     );
                     continue;
                 };
-                let post_hooks = context.hooks.clone();
-                let post_hook_apps = context.uninstalled.clone();
-                let post_hook_timeout = context.hook_timeout;
                 let backup_registry = effective_backup(backup_registry, context.force_backup);
                 let selected: Vec<JunkCandidate> = context
                     .candidates
@@ -909,33 +865,6 @@ fn run_worker(ctx: Context, commands: Receiver<GuiCommand>, events: Sender<GuiEv
                     &context.remaining,
                 );
                 emit(&ctx, &events, GuiEvent::CleanupFinished(report));
-                if let Some(config) = post_hooks {
-                    if let Some(raw) = config.command_for(rbu_core::HookPhase::Post) {
-                        for app in &post_hook_apps {
-                            if let Err(message) = run_worker_hook(
-                                &runtime,
-                                raw,
-                                app,
-                                rbu_core::HookPhase::Post,
-                                post_hook_timeout,
-                            ) {
-                                let warning = format!(
-                                    "Post-uninstall hook warning for {}: {message}",
-                                    app.display_name
-                                );
-                                tracing::warn!(
-                                    app_id = %app.id,
-                                    message = %warning,
-                                    "post-uninstall hook warning; cleanup result unchanged"
-                                );
-                                emit(&ctx, &events, GuiEvent::HookMessage { message: warning });
-                            }
-                        }
-                    }
-                    if let Some(context) = cleanup_context.as_mut() {
-                        context.hooks = None;
-                    }
-                }
             }
             GuiCommand::OpenInstallDir { app_id } => {
                 let Some(app) = last_apps.iter().find(|app| app.id == app_id) else {
@@ -1560,27 +1489,6 @@ fn hook_config_from(options: &WizardOptions) -> rbu_core::HookConfig {
     }
 }
 
-fn run_worker_hook(
-    runtime: &GuiRuntime,
-    raw: &str,
-    app: &AppEntry,
-    phase: rbu_core::HookPhase,
-    timeout: Duration,
-) -> Result<(), String> {
-    let spec = rbu_core::validate_hook(Some(raw), runtime.fs.as_ref())
-        .map_err(|error| format!("invalid hook command: {error}"))?
-        .ok_or_else(|| "hook command is empty".to_string())?;
-    let outcome = rbu_core::run_hook(runtime.launcher.as_ref(), &spec, app, phase, timeout)
-        .map_err(|error| format!("hook execution failed: {error}"))?;
-    if outcome.succeeded() {
-        Ok(())
-    } else {
-        Err(outcome
-            .message
-            .unwrap_or_else(|| "hook exited non-zero".into()))
-    }
-}
-
 /// Worker-side Force eligibility filter. Pure and shared with unit tests.
 fn force_preflight(
     apps: &[AppEntry],
@@ -1599,6 +1507,7 @@ fn force_preflight(
 
 /// Every installed app that was not force-uninstalled stays in the junk
 /// scanner's safety index, including ineligible apps from the same selection.
+#[cfg(test)]
 fn force_remaining_apps(all_apps: &[AppEntry], eligible: &[AppEntry]) -> Vec<AppEntry> {
     let eligible_ids: BTreeSet<&str> = eligible.iter().map(|app| app.id.as_str()).collect();
     all_apps
