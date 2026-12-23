@@ -39,6 +39,19 @@ impl RbuApp {
     }
 
     pub(super) fn central(&mut self, ui: &mut egui::Ui) {
+        if self.wizard.open
+            && matches!(
+                self.wizard.step,
+                crate::state::wizard::WizardStep::Review
+                    | crate::state::wizard::WizardStep::Options
+            )
+        {
+            for app in &mut self.wizard.apps {
+                if let Some(current) = self.model.app(&app.id) {
+                    app.disk_usage = current.disk_usage;
+                }
+            }
+        }
         if self.wizard.open {
             let output = ui::wizard_ui::show(
                 ui,
@@ -275,16 +288,7 @@ impl RbuApp {
         ui.painter()
             .rect_filled(bar_rect, 1.0, tokens.surface_subtle);
         if self.enrichment_active && !self.scanning && bar_rect.width() > 1.0 {
-            let phase = (ui.input(|input| input.time) * 0.9).fract() as f32;
-            let width = (bar_rect.width() * 0.22).clamp(48.0, bar_rect.width());
-            let x = bar_rect.left() - width + (bar_rect.width() + width) * phase;
-            let segment = egui::Rect::from_min_max(
-                egui::pos2(x.max(bar_rect.left()), bar_rect.top()),
-                egui::pos2((x + width).min(bar_rect.right()), bar_rect.bottom()),
-            );
-            if segment.is_positive() {
-                ui.painter().rect_filled(segment, 1.0, tokens.accent);
-            }
+            ui.painter().rect_filled(bar_rect, 1.0, tokens.accent);
         }
         let _ =
             bar_response.on_hover_text("Checking signatures and folder sizes in the background");
@@ -292,6 +296,7 @@ impl RbuApp {
         let inspector_open = self.tab != Tab::Startup
             && (self.model.focused_app().is_some() || self.inspector_last_app.is_some());
         self.refresh_flat_rows();
+        self.storage_table_rect = Some(ui.available_rect_before_wrap());
         ui::table::show(
             ui,
             &self.model,
@@ -527,6 +532,7 @@ impl RbuApp {
                 );
             });
         });
+        self.storage_map_rect = Some(response.response.rect);
         let panel_height = response.response.rect.height();
         if panel_height.is_finite() && panel_height > 0.0 {
             self.treemap_panel_height = panel_height;

@@ -1093,7 +1093,15 @@ impl WizardState {
                 let app = self.apps.iter().find(|app| app.id == result.app_id);
                 let (outcome, reclaimed_bytes) = match result.status {
                     QueueItemStatus::Succeeded | QueueItemStatus::RebootRequired => {
-                        let estimated = app.and_then(|app| app.estimated_size_bytes).unwrap_or(0);
+                        // The footprint includes caches and personal data that can
+                        // survive the uninstall. Count only program bytes here.
+                        let estimated = app
+                            .and_then(|app| {
+                                app.disk_usage
+                                    .map(|usage| usage.program)
+                                    .or(app.estimated_size_bytes)
+                            })
+                            .unwrap_or(0);
                         let leftovers = leftover_bytes
                             .get(&result.app_id)
                             .copied()
