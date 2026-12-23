@@ -301,6 +301,21 @@ impl Sleeper for NoSleep {
     fn sleep(&self, _duration: Duration) {}
 }
 
+struct RemovingSleeper {
+    path: PathBuf,
+    removed: AtomicUsize,
+    calls: Arc<AtomicUsize>,
+}
+
+impl Sleeper for RemovingSleeper {
+    fn sleep(&self, _duration: Duration) {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        if self.removed.swap(1, Ordering::SeqCst) == 0 {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+}
+
 struct FakeRegistry {
     present: Mutex<HashSet<RegistryKey>>,
 }
@@ -649,6 +664,49 @@ fn whitespace_quiet_override_preserves_interactive_fallback() {
 }
 
 #[test]
+fn user_quiet_override_replaces_quirk_synthesized_defaults() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut entry = app(
+        dir.path(),
+        "demo",
+        InstallerType::InnoSetup,
+        AppSource::Registry,
+        false,
+    );
+    let parsed =
+        rbu_core::parse_command(entry.uninstall_string.as_deref().unwrap(), &RealFileSystem);
+    let synthesized = rbu_core::resolve_quirk(&entry)
+        .expect("Inno app should match its quirk")
+        .synthesize_quiet(&parsed)
+        .unwrap();
+    assert!(synthesized.contains("/VERYSILENT"));
+    entry.quiet_uninstall_string = Some(synthesized);
+
+    let launcher = FakeLauncher::new([Behavior::Exit(0)]);
+    let mut options = base_options();
+    options
+        .quiet_overrides
+        .insert("demo".into(), "/CUSTOMQUIET".into());
+    let summary = run(
+        vec![entry],
+        options,
+        deps(
+            launcher.clone(),
+            FakeRestore::ok(),
+            FakeControl::empty(),
+            FakeAppx::new(),
+        ),
+    );
+    assert_eq!(summary.succeeded(), 1);
+    let command = &launcher.commands()[0];
+    assert!(command.ends_with("/uninstall /CUSTOMQUIET"), "{command}");
+    assert!(
+        !command.contains("/VERYSILENT") && !command.contains("/SP-"),
+        "user override must win over quirk defaults: {command}"
+    );
+}
+
+#[test]
 fn reboot_exit_code_is_reported() {
     let dir = tempfile::tempdir().unwrap();
     let launcher = FakeLauncher::new([Behavior::Exit(3010)]);
@@ -735,7 +793,10 @@ fn windows_components_require_elevation_before_launch() {
 #[test]
 fn chromium_exit_19_is_success_without_retry() {
     let dir = tempfile::tempdir().unwrap();
-    let launcher = FakeLauncher::new([Behavior::Exit(19)]);
+    let launcher = FakeLauncher::new([Behavior::ExitAndRemove {
+        code: 19,
+        path: dir.path().join("setup.exe"),
+    }]);
     let summary = run(
         vec![chromium_app(dir.path(), "chromium")],
         base_options(),
@@ -751,6 +812,30 @@ fn chromium_exit_19_is_success_without_retry() {
     assert_eq!(summary.results[0].exit_code, Some(19));
     assert_eq!(summary.results[0].attempts, 1);
     assert_eq!(launcher.commands().len(), 1);
+}
+
+#[test]
+fn chromium_exit_19_without_verified_removal_stays_failed() {
+    let dir = tempfile::tempdir().unwrap();
+    let launcher = FakeLauncher::new([Behavior::Exit(19)]);
+    let summary = run(
+        vec![chromium_app(dir.path(), "chromium")],
+        UninstallOptions {
+            max_retries: 0,
+            ..base_options()
+        },
+        deps(
+            launcher.clone(),
+            FakeRestore::ok(),
+            FakeControl::empty(),
+            FakeAppx::new(),
+        ),
+    );
+    assert_eq!(summary.results[0].status, QueueItemStatus::Failed);
+    assert_eq!(summary.results[0].exit_code, Some(19));
+    assert_eq!(summary.failed(), 1);
+    let message = summary.results[0].message.as_deref().unwrap_or("");
+    assert!(message.contains("Chromium") && message.contains("still installed"));
 }
 
 #[test]
@@ -922,6 +1007,102 @@ fn chromium_exit_20_with_registry_key_still_present_stays_failed() {
         .as_deref()
         .unwrap_or("")
         .contains("UNINSTALL_FAILED (20)"));
+}
+
+#[test]
+fn squirrel_nonzero_exit_waits_for_detached_cleanup_and_verifies_removal() {
+    let dir = tempfile::tempdir().unwrap();
+    let exe = dir.path().join("Update.exe");
+    std::fs::write(&exe, b"MZ").unwrap();
+    let mut entry = AppEntry::new("discord", "Discord", AppSource::Registry);
+    entry.installer_type = InstallerType::Squirrel;
+    entry.install_location = Some(dir.path().to_path_buf());
+    entry.uninstall_string = Some(format!(r#""{}" --uninstall"#, exe.display()));
+    entry.quiet_uninstall_string = Some(format!(r#""{}" --uninstall -s"#, exe.display()));
+    let calls = Arc::new(AtomicUsize::new(0));
+    let mut runner_deps = deps(
+        FakeLauncher::new([Behavior::Exit(5)]),
+        FakeRestore::ok(),
+        FakeControl::empty(),
+        FakeAppx::new(),
+    );
+    runner_deps.sleeper = Arc::new(RemovingSleeper {
+        path: exe.clone(),
+        removed: AtomicUsize::new(0),
+        calls: calls.clone(),
+    });
+    let summary = run(
+        vec![entry],
+        UninstallOptions {
+            max_retries: 0,
+            ..base_options()
+        },
+        runner_deps,
+    );
+    assert_eq!(summary.results[0].status, QueueItemStatus::Succeeded);
+    assert_eq!(summary.results[0].exit_code, Some(5));
+    assert!(
+        summary.results[0]
+            .message
+            .as_deref()
+            .unwrap_or("")
+            .contains("removed"),
+        "verified detached cleanup should explain the non-zero success: {:?}",
+        summary.results[0].message
+    );
+    assert!(calls.load(Ordering::SeqCst) > 0);
+    assert!(!exe.exists());
+}
+
+#[test]
+fn msi_1605_succeeds_only_when_product_registration_is_verified_absent() {
+    let key = uninstall_key("demo-msi");
+    let make_app = || {
+        let mut entry = AppEntry::new("msi-demo", "Demo MSI", AppSource::Registry);
+        entry.installer_type = InstallerType::Msi;
+        entry.uninstall_string =
+            Some("msiexec.exe /x {11111111-2222-3333-4444-555555555555}".into());
+        entry.quiet_uninstall_string =
+            Some("msiexec.exe /x {11111111-2222-3333-4444-555555555555} /qn /norestart".into());
+        entry.registry_key = Some(key.clone());
+        entry
+    };
+
+    let absent = run(
+        vec![make_app()],
+        base_options(),
+        deps_with_registry(
+            FakeLauncher::new([Behavior::Exit(1605)]),
+            FakeRestore::ok(),
+            FakeControl::empty(),
+            FakeAppx::new(),
+            FakeRegistry::empty(),
+        ),
+    );
+    assert_eq!(absent.results[0].status, QueueItemStatus::Succeeded);
+    assert_eq!(absent.results[0].exit_code, Some(1605));
+
+    let present = run(
+        vec![make_app()],
+        UninstallOptions {
+            max_retries: 0,
+            ..base_options()
+        },
+        deps_with_registry(
+            FakeLauncher::new([Behavior::Exit(1605)]),
+            FakeRestore::ok(),
+            FakeControl::empty(),
+            FakeAppx::new(),
+            FakeRegistry::empty().with_key(key),
+        ),
+    );
+    assert_eq!(present.results[0].status, QueueItemStatus::Failed);
+    assert_eq!(present.results[0].exit_code, Some(1605));
+    assert!(present.results[0]
+        .message
+        .as_deref()
+        .unwrap_or("")
+        .contains("still installed"));
 }
 
 #[test]

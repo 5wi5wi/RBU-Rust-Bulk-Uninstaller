@@ -525,6 +525,16 @@ fn body(
             quiet_tone(app.quiet_support),
             "Whether a silent uninstall command is known",
         );
+        if let Some(quirk) = rbu_core::resolve_quirk(app) {
+            badge(
+                ui,
+                &format!("Quirk: {}", quirk.label),
+                Tone::Neutral,
+                quirk
+                    .user_note
+                    .unwrap_or("Matched installer behavior profile"),
+            );
+        }
         if app.is_orphaned {
             badge(
                 ui,
@@ -711,8 +721,12 @@ fn quiet_flags_editor(
     let parsed = rbu_core::quiet_override_tokens(&quiet_edit.text);
     match &parsed {
         Ok(overrides) => {
-            let preview =
-                rbu_core::preview_with_override(program, app.uninstaller_command(), overrides);
+            let base = rbu_core::quiet_command_base(app, &rbu_core::RealFileSystem, overrides);
+            let preview = rbu_core::preview_with_override(
+                program,
+                base.or_else(|| app.uninstaller_command()),
+                overrides,
+            );
             mono_block(ui, &preview, false);
         }
         Err(error) => {
@@ -1308,6 +1322,82 @@ mod tests {
                 .iter()
                 .any(|(text, _)| text.contains("control characters")),
             "the validation error must be visible next to the field"
+        );
+    }
+
+    #[test]
+    fn quirk_badge_is_painted_only_for_matched_entries() {
+        let matched = sample_app();
+        let model = model_with_uninstaller(&matched);
+        let mut icons = IconCache::default();
+        let (requests, _service) = mpsc::channel::<IconRequest>();
+        let shapes = paint(DEFAULT_WIDTH, 1400.0, ThemeSetting::Light, |ui| {
+            show_inspector(
+                ui,
+                &matched,
+                &model,
+                &mut super::QuietEdit::default(),
+                &mut icons,
+                &requests,
+                &mut Vec::new(),
+            );
+        });
+        assert!(
+            texts(&shapes)
+                .iter()
+                .any(|(text, _)| text == "Quirk: Inno Setup"),
+            "matched installer must paint its quirk badge"
+        );
+
+        let mut plain = AppEntry::new("plain", "Plain", AppSource::Registry);
+        plain.certificate_status = CertificateStatus::Valid;
+        let mut plain_model = AppListModel::default();
+        plain_model.set_apps(vec![plain.clone()]);
+        let mut icons = IconCache::default();
+        let shapes = paint(DEFAULT_WIDTH, 1400.0, ThemeSetting::Light, |ui| {
+            show_inspector(
+                ui,
+                &plain,
+                &plain_model,
+                &mut super::QuietEdit::default(),
+                &mut icons,
+                &requests,
+                &mut Vec::new(),
+            );
+        });
+        assert!(
+            !texts(&shapes)
+                .iter()
+                .any(|(text, _)| text.starts_with("Quirk:")),
+            "plain entries must not paint a quirk badge"
+        );
+    }
+
+    #[test]
+    fn quirk_badge_hover_shows_the_matched_note() {
+        let app = sample_app();
+        let model = model_with_uninstaller(&app);
+        let mut harness = HoverHarness::new(model);
+        let settled = harness.run(Vec::new());
+        let badge_rect = texts(&settled)
+            .into_iter()
+            .find(|(text, _)| text == "Quirk: Inno Setup")
+            .map(|(_, rect)| rect)
+            .expect("matched quirk badge should paint");
+        harness.run(vec![egui::Event::PointerMoved(egui::pos2(
+            badge_rect.max.x - 8.0,
+            badge_rect.center().y,
+        ))]);
+        let mut shapes = Vec::new();
+        for _ in 0..4 {
+            shapes = harness.run(Vec::new());
+        }
+        let painted = texts(&shapes);
+        assert!(
+            painted
+                .iter()
+                .any(|(text, _)| text.contains("Inno Setup uninstaller")),
+            "hovering the quirk badge must show its user note: {painted:?}"
         );
     }
 

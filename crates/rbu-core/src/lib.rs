@@ -25,6 +25,7 @@ pub mod ports;
 pub mod presets;
 pub mod program_files;
 pub mod providers;
+pub mod quirks;
 pub mod restore;
 pub mod runner;
 pub mod safety;
@@ -81,6 +82,11 @@ pub use presets::{
 pub use program_files::{
     ProgramFilesCandidate, ProgramFilesDeletion, ProgramFilesFailure, ProgramFilesReport,
     ProgramFilesScanner,
+};
+pub use quirks::{
+    classify_exit, failure_message, infer_installer_type, quiet_command_base, resolve_quirk,
+    ExitCodePolicy, ExitDisposition, InstallerQuirkRule, ProcessBehavior, QuietPolicy, QuirkInfo,
+    INSTALLER_QUIRKS, QUIRK_RULES,
 };
 pub use restore::{
     restore_point_error, sanitize_restore_description, DEFAULT_RESTORE_DESCRIPTION,

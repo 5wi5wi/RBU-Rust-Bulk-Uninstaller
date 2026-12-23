@@ -21,6 +21,15 @@ struct UninstallOutput {
     junk: Option<JunkReport>,
     #[serde(skip_serializing_if = "Option::is_none")]
     preset: Option<PresetOutput>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    quirks: Option<Vec<QuirkOutput>>,
+}
+
+#[derive(Serialize)]
+struct QuirkOutput {
+    app_id: String,
+    #[serde(flatten)]
+    info: rbu_core::QuirkInfo,
 }
 
 #[derive(Serialize)]
@@ -152,6 +161,7 @@ pub fn run(args: UninstallArgs, context: &Context) -> Result<ExitStatus, Command
     } else {
         selected.iter().cloned().partition(can_run_noninteractive)
     };
+    let dry_run_quirks = args.dry_run.then(|| quirk_outputs(&eligible));
 
     let had_eligible = !eligible.is_empty();
     let mut summary = if had_eligible {
@@ -203,13 +213,25 @@ pub fn run(args: UninstallArgs, context: &Context) -> Result<ExitStatus, Command
                 }),
                 junk,
                 preset: preset_output,
+                quirks: dry_run_quirks,
             },
             true,
         )?;
     } else {
-        print_text_summary(&summary, cleanup_report.as_ref())?;
+        print_text_summary(&summary, cleanup_report.as_ref(), dry_run_quirks.as_deref())?;
     }
     Ok(status)
+}
+
+fn quirk_outputs(apps: &[rbu_core::AppEntry]) -> Vec<QuirkOutput> {
+    apps.iter()
+        .filter_map(|app| {
+            rbu_core::resolve_quirk(app).map(|quirk| QuirkOutput {
+                app_id: app.id.clone(),
+                info: quirk.info(),
+            })
+        })
+        .collect()
 }
 
 fn resolve_targets(targets: &[String], json: bool) -> Result<Vec<String>, CommandError> {
@@ -571,7 +593,16 @@ fn status_for(
 fn print_text_summary(
     summary: &QueueSummary,
     cleanup: Option<&CleanupReport>,
+    quirks: Option<&[QuirkOutput]>,
 ) -> Result<(), CommandError> {
+    output::print_text(&render_text_summary(summary, cleanup, quirks))
+}
+
+fn render_text_summary(
+    summary: &QueueSummary,
+    cleanup: Option<&CleanupReport>,
+    quirks: Option<&[QuirkOutput]>,
+) -> String {
     let mut text = String::from("STATUS\tAPP_ID\tNAME\tMESSAGE\n");
     for result in &summary.results {
         text.push_str(&format!(
@@ -581,6 +612,18 @@ fn print_text_summary(
             output::cell(&result.display_name),
             output::cell(result.message.as_deref().unwrap_or("")),
         ));
+    }
+    if let Some(quirks) = quirks.filter(|quirks| !quirks.is_empty()) {
+        text.push_str("\nQUIRK\tAPP_ID\tID\tLABEL\tNOTE\n");
+        for quirk in quirks {
+            text.push_str(&format!(
+                "quirk\t{}\t{}\t{}\t{}\n",
+                output::cell(&quirk.app_id),
+                output::cell(&quirk.info.id),
+                output::cell(&quirk.info.label),
+                output::cell(quirk.info.user_note.as_deref().unwrap_or("")),
+            ));
+        }
     }
     if let Some(cleanup) = cleanup {
         text.push_str("\nCLEANUP\tKIND\tDISPLAY\tMESSAGE\n");
@@ -603,7 +646,7 @@ fn print_text_summary(
             text.push_str(&format!("\nregistry backup: {}\n", directory.display()));
         }
     }
-    output::print_text(&text)
+    text
 }
 
 #[cfg(test)]
@@ -657,6 +700,53 @@ mod tests {
         };
         assert!(junk_partition(&apps, &summary, false).0.is_empty());
         assert_eq!(junk_partition(&apps, &summary, true).0.len(), 1);
+    }
+
+    #[test]
+    fn dry_run_quirks_are_rendered_in_text_and_json_only_when_matched() {
+        let mut matched =
+            rbu_core::AppEntry::new("inno-demo", "Inno Demo", rbu_core::AppSource::Registry);
+        matched.uninstall_string = Some(r#""C:\Demo\unins000.exe""#.into());
+        let plain = app("plain-demo");
+
+        let quirks = quirk_outputs(&[matched.clone(), plain.clone()]);
+        assert_eq!(quirks.len(), 1);
+        assert_eq!(quirks[0].info.id, "inno-setup");
+        assert_eq!(quirks[0].info.label, "Inno Setup");
+
+        let summary = QueueSummary {
+            results: vec![
+                result("inno-demo", QueueItemStatus::DryRun),
+                result("plain-demo", QueueItemStatus::DryRun),
+            ],
+            aborted: false,
+        };
+        let text = render_text_summary(&summary, None, Some(&quirks));
+        assert!(text.contains("QUIRK\tAPP_ID\tID\tLABEL\tNOTE"));
+        assert!(text.contains("inno-setup"), "{text}");
+        assert!(text.contains("Inno Setup"), "{text}");
+        assert!(
+            text.contains("Inno Setup uninstaller: appends missing /VERYSILENT"),
+            "{text}"
+        );
+
+        let json = serde_json::to_value(UninstallOutput {
+            uninstall: summary,
+            cleanup: None,
+            junk: None,
+            preset: None,
+            quirks: Some(quirks),
+        })
+        .unwrap();
+        assert_eq!(json["quirks"][0]["app_id"], "inno-demo");
+        assert_eq!(json["quirks"][0]["id"], "inno-setup");
+        assert_eq!(json["quirks"][0]["label"], "Inno Setup");
+        assert!(json["quirks"][0]["user_note"]
+            .as_str()
+            .unwrap_or("")
+            .contains("/VERYSILENT"));
+
+        assert!(quirk_outputs(&[plain]).is_empty());
     }
 
     #[test]
