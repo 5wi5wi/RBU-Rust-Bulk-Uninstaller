@@ -234,6 +234,9 @@ pub struct WizardState {
     /// Explicit power-user opt-in for bad-rated, non-hard-blocked leftovers.
     /// Always false for a fresh scan; locking again clears risky selections.
     pub leftover_risky_unlocked: bool,
+    /// Opt-in fallback for leftovers held open by a running process. Never
+    /// persisted and reset for each fresh scan; only usable when elevated.
+    pub leftover_delete_on_reboot: bool,
     pub leftover_scanning: bool,
     pub cleanup: Option<rbu_core::CleanupReport>,
     pub cleanup_pending: bool,
@@ -295,6 +298,7 @@ impl Default for WizardState {
             leftover_failures: Vec::new(),
             leftover_selected: BTreeSet::new(),
             leftover_risky_unlocked: false,
+            leftover_delete_on_reboot: false,
             leftover_scanning: false,
             cleanup: None,
             cleanup_pending: false,
@@ -349,6 +353,7 @@ impl WizardState {
         self.leftover_failures.clear();
         self.leftover_selected.clear();
         self.leftover_risky_unlocked = false;
+        self.leftover_delete_on_reboot = false;
         self.leftover_scanning = false;
         self.cleanup = None;
         self.cleanup_pending = false;
@@ -772,6 +777,7 @@ impl WizardState {
         self.leftovers.clear();
         self.leftover_selected.clear();
         self.leftover_risky_unlocked = false;
+        self.leftover_delete_on_reboot = false;
         self.leftover_failures.clear();
         self.cleanup_backup_dir = None;
         self.manual.clear();
@@ -795,6 +801,7 @@ impl WizardState {
         }
         self.leftover_scanning = false;
         self.leftover_risky_unlocked = false;
+        self.leftover_delete_on_reboot = false;
         self.leftover_selected = leftovers
             .iter()
             .filter(|candidate| candidate.selected_by_default && is_selectable(candidate))
@@ -858,15 +865,13 @@ impl WizardState {
         self.did_modify_apps |= report.results.iter().any(|result| {
             matches!(
                 result.status,
-                CleanupStatus::Cleaned
-                    | CleanupStatus::Recycled
-                    | CleanupStatus::ScheduledForReboot
+                CleanupStatus::Cleaned | CleanupStatus::Recycled | CleanupStatus::ScheduledOnReboot
             )
         });
-        if report.requires_reboot() {
+        if report.reboot_recommended() {
             self.log.push(format!(
                 "{} leftover(s) scheduled for deletion on reboot",
-                report.scheduled_for_reboot()
+                report.scheduled_on_reboot()
             ));
         }
         // A follow-up report (reboot scheduling from the Done screen) merges
@@ -877,7 +882,7 @@ impl WizardState {
             if let Some(timestamp) = self.history_timestamp {
                 let mut names: Vec<String> = Vec::new();
                 for result in &report.results {
-                    if result.status != CleanupStatus::ScheduledForReboot {
+                    if result.status != CleanupStatus::ScheduledOnReboot {
                         continue;
                     }
                     let Some(candidate) = self
@@ -930,6 +935,11 @@ impl WizardState {
             for path in report.locked_paths {
                 if !existing.locked_paths.contains(&path) {
                     existing.locked_paths.push(path);
+                }
+            }
+            for path in report.scheduled_on_reboot_paths {
+                if !existing.scheduled_on_reboot_paths.contains(&path) {
+                    existing.scheduled_on_reboot_paths.push(path);
                 }
             }
             existing.backup_directory = existing.backup_directory.or(report.backup_directory);
@@ -992,7 +1002,7 @@ impl WizardState {
                 // Already queued for the next reboot: nothing left to offer.
                 !report.results.iter().any(|result| {
                     result.candidate_id == candidate.id
-                        && result.status == CleanupStatus::ScheduledForReboot
+                        && result.status == CleanupStatus::ScheduledOnReboot
                 })
             })
             .collect()
@@ -1068,7 +1078,7 @@ impl WizardState {
                         }
                     }
                     CleanupStatus::Failed => partial.extend(candidate.app_ids.iter().cloned()),
-                    CleanupStatus::ScheduledForReboot => {
+                    CleanupStatus::ScheduledOnReboot => {
                         reboot_scheduled.extend(candidate.app_ids.iter().cloned())
                     }
                     CleanupStatus::Skipped | CleanupStatus::DryRun => {}
@@ -1400,6 +1410,7 @@ mod tests {
                 PathBuf::from(path),
                 PathBuf::from(r"C:\Program Files\Acme\Other"),
             ],
+            scheduled_on_reboot_paths: Vec::new(),
         });
 
         let entries = wizard.take_history();
@@ -1433,6 +1444,7 @@ mod tests {
             backup_directory: None,
             aborted: false,
             locked_paths: vec![std::path::PathBuf::from(path)],
+            scheduled_on_reboot_paths: Vec::new(),
         });
 
         let offered: Vec<&str> = wizard
@@ -1458,6 +1470,7 @@ mod tests {
             backup_directory: None,
             aborted: false,
             locked_paths: Vec::new(),
+            scheduled_on_reboot_paths: Vec::new(),
         });
 
         assert!(wizard.locked_leftovers().is_empty());
@@ -1474,12 +1487,13 @@ mod tests {
                 candidate_id: "junk:locked".into(),
                 kind: JunkKind::InstallDirectory,
                 display: path.into(),
-                status: CleanupStatus::ScheduledForReboot,
+                status: CleanupStatus::ScheduledOnReboot,
                 message: "locked; 2 path(s) scheduled for deletion on reboot".into(),
             }],
             backup_directory: None,
             aborted: false,
             locked_paths: vec![std::path::PathBuf::from(path)],
+            scheduled_on_reboot_paths: Vec::new(),
         });
 
         assert!(
@@ -1520,6 +1534,7 @@ mod tests {
             backup_directory: None,
             aborted: false,
             locked_paths: vec![std::path::PathBuf::from(path)],
+            scheduled_on_reboot_paths: Vec::new(),
         });
         assert_eq!(wizard.locked_leftovers().len(), 1);
         assert!(wizard.begin_reboot_schedule());
@@ -1534,12 +1549,13 @@ mod tests {
                 candidate_id: "junk:locked".into(),
                 kind: JunkKind::InstallDirectory,
                 display: path.into(),
-                status: CleanupStatus::ScheduledForReboot,
+                status: CleanupStatus::ScheduledOnReboot,
                 message: "locked; 3 path(s) scheduled for deletion on reboot".into(),
             }],
             backup_directory: None,
             aborted: false,
             locked_paths: vec![std::path::PathBuf::from(path)],
+            scheduled_on_reboot_paths: Vec::new(),
         });
 
         assert!(wizard.locked_leftovers().is_empty());
@@ -1563,6 +1579,7 @@ mod tests {
             backup_directory: None,
             aborted: false,
             locked_paths: vec![std::path::PathBuf::from(path)],
+            scheduled_on_reboot_paths: Vec::new(),
         });
 
         assert!(!wizard.cleanup.as_ref().unwrap().requires_reboot());
@@ -1925,6 +1942,7 @@ mod tests {
             backup_directory: None,
             aborted: false,
             locked_paths: Vec::new(),
+            scheduled_on_reboot_paths: Vec::new(),
         });
         assert!(cleanup.should_rescan());
     }
@@ -2034,6 +2052,7 @@ mod tests {
             backup_directory: None,
             aborted: false,
             locked_paths: Vec::new(),
+            scheduled_on_reboot_paths: Vec::new(),
         });
 
         let entries = wizard.take_history();
@@ -2100,6 +2119,7 @@ mod tests {
             backup_directory: None,
             aborted: false,
             locked_paths: Vec::new(),
+            scheduled_on_reboot_paths: Vec::new(),
         });
 
         let entries = wizard.take_history();
@@ -2346,6 +2366,7 @@ mod tests {
             backup_directory: Some(backup.clone()),
             aborted: false,
             locked_paths: Vec::new(),
+            scheduled_on_reboot_paths: Vec::new(),
         });
 
         let entries = wizard.take_history();
@@ -2466,6 +2487,7 @@ mod tests {
             backup_directory: None,
             aborted: false,
             locked_paths: vec![std::path::PathBuf::from(path)],
+            scheduled_on_reboot_paths: Vec::new(),
         });
         assert!(wizard.begin_reboot_schedule());
         wizard.on_cleanup(CleanupReport {
@@ -2473,12 +2495,13 @@ mod tests {
                 candidate_id: "junk:locked".into(),
                 kind: JunkKind::InstallDirectory,
                 display: path.into(),
-                status: CleanupStatus::ScheduledForReboot,
+                status: CleanupStatus::ScheduledOnReboot,
                 message: "locked; scheduled for deletion on reboot".into(),
             }],
             backup_directory: None,
             aborted: false,
             locked_paths: vec![std::path::PathBuf::from(path)],
+            scheduled_on_reboot_paths: Vec::new(),
         });
 
         assert_eq!(
@@ -2502,7 +2525,7 @@ mod tests {
                 candidate_id: "junk:locked".into(),
                 kind: JunkKind::UninstallRegistryKey,
                 display: path.into(),
-                status: CleanupStatus::ScheduledForReboot,
+                status: CleanupStatus::ScheduledOnReboot,
                 message: "locked; scheduled for deletion on reboot".into(),
             }],
             backup_directory: Some(PathBuf::from(r"C:\backups\second")),
@@ -2511,6 +2534,7 @@ mod tests {
                 PathBuf::from(path),
                 PathBuf::from(r"C:\Program Files\Acme\Second"),
             ],
+            scheduled_on_reboot_paths: Vec::new(),
         });
 
         let cleanup = wizard.cleanup.as_ref().expect("merged cleanup report");
@@ -2518,7 +2542,7 @@ mod tests {
         assert_eq!(cleanup.results[0].candidate_id, "junk:locked");
         assert_eq!(
             cleanup.results[0].status,
-            CleanupStatus::ScheduledForReboot,
+            CleanupStatus::ScheduledOnReboot,
             "the follow-up replaces the failed result in place"
         );
         assert_eq!(cleanup.results[1].candidate_id, "junk:other");
@@ -2608,6 +2632,7 @@ mod tests {
             backup_directory: Some(PathBuf::from(r"C:\backups\second")),
             aborted: false,
             locked_paths: vec![PathBuf::from(path)],
+            scheduled_on_reboot_paths: Vec::new(),
         });
 
         let cleanup = wizard.cleanup.as_ref().expect("merged cleanup report");
