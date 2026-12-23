@@ -303,7 +303,7 @@ pub struct PersistedState {
     /// Persisted docked Inspector width (clamped to the supported range on load).
     #[serde(default = "default_inspector_width")]
     pub inspector_width: f32,
-    /// Opt-in "Classic BCU" full-row status wash for the Applications table.
+    /// "Classic BCU" full-row status wash for the Applications table.
     #[serde(default)]
     pub classic_bcu_row_tint: bool,
     /// Extra directories the orphan scanner treats as portable-app roots.
@@ -463,6 +463,7 @@ pub fn load_state(path: &Path) -> LoadOutcome {
         Err(error) if error.kind() == io::ErrorKind::NotFound => LoadOutcome {
             state: PersistedState {
                 group_by: GroupBy::Recent,
+                classic_bcu_row_tint: true,
                 ..Default::default()
             },
             warning: None,
@@ -1058,6 +1059,7 @@ mod tests {
             loaded.state,
             PersistedState {
                 group_by: GroupBy::Recent,
+                classic_bcu_row_tint: true,
                 ..Default::default()
             }
         );
@@ -1119,7 +1121,19 @@ mod tests {
     fn recent_is_the_first_run_default_but_explicit_none_is_preserved() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("gui-state.json");
-        assert_eq!(load_state(&path).state.group_by, GroupBy::Recent);
+        let fresh = load_state(&path).state;
+        assert_eq!(fresh.group_by, GroupBy::Recent);
+        assert_eq!(fresh.sort.key, crate::state::sort::SortKey::Name);
+        assert!(fresh.sort.ascending && fresh.filters.hide_system);
+        assert!(!fresh.filters.show_windows_features && !fresh.filters.show_windows_updates);
+        assert!(fresh.classic_bcu_row_tint);
+        let custom = PersistedState {
+            group_by: GroupBy::InstallDate,
+            classic_bcu_row_tint: false,
+            ..fresh
+        };
+        save_state(&path, &custom).unwrap();
+        assert_eq!(load_state(&path).state, custom);
         std::fs::write(&path, r#"{"version":1,"group_by":"none"}"#).unwrap();
         assert_eq!(load_state(&path).state.group_by, GroupBy::None);
     }
