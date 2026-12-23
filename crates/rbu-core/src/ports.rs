@@ -99,6 +99,15 @@ pub trait RegistryReader: Send + Sync {
     fn subkeys(&self, key: &RegistryKey) -> Result<Vec<String>, RegistryError>;
     fn values(&self, key: &RegistryKey) -> Result<Vec<RegistryValue>, RegistryError>;
 
+    fn string_value(&self, key: &RegistryKey, name: &str) -> Option<String> {
+        self.values(key)
+            .ok()?
+            .iter()
+            .find(|value| value.name.eq_ignore_ascii_case(name))?
+            .as_str()
+            .map(str::to_owned)
+    }
+
     /// Whether a key exists. Implementations should distinguish "not found"
     /// from access denied instead of treating both as missing.
     fn key_exists(&self, key: &RegistryKey) -> Result<bool, RegistryError> {
@@ -151,6 +160,10 @@ pub trait FileSystem: Send + Sync {
     /// PE string scans without loading multi-gigabyte installers.
     fn read_prefix(&self, path: &Path, limit: usize) -> io::Result<Vec<u8>>;
     fn exists(&self, path: &Path) -> bool;
+    /// A service folder is safe to release only if the image is known to be absent.
+    fn may_exist(&self, path: &Path) -> bool {
+        self.exists(path)
+    }
     fn is_dir(&self, path: &Path) -> bool;
     fn file_size(&self, path: &Path) -> Option<u64>;
 
@@ -239,6 +252,10 @@ impl FileSystem for RealFileSystem {
 
     fn exists(&self, path: &Path) -> bool {
         path.exists()
+    }
+
+    fn may_exist(&self, path: &Path) -> bool {
+        path.try_exists().unwrap_or(true)
     }
 
     fn is_dir(&self, path: &Path) -> bool {
