@@ -72,6 +72,14 @@ Download the latest release from [GitHub Releases](https://github.com/5wi5wi/RBU
 > [!WARNING]
 > Release binaries are not code-signed yet, so Windows SmartScreen may warn on first run. Verify the download hash against `SHA256SUMS.txt` before proceeding.
 
+### Verify release provenance
+
+Release builds are attested with GitHub Artifact Attestations. Verify a downloaded `.zip` or `-setup.exe` asset against this repository:
+
+```bash
+gh attestation verify <file> -R 5wi5wi/RBU-Rust-Bulk-Uninstaller
+```
+
 ### Uninstall & cleanup
 
 - **Inno Setup install:** Uninstall RBU from Windows Settings, or run the uninstaller with `/VERYSILENT /PURGEDATA` for a silent uninstall that also removes saved settings, history, logs, and `.reg` backups.
