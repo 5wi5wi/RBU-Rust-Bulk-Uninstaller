@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -8,8 +9,7 @@ use crate::model::{AppEntry, AppSource, InstallerType};
 use crate::paths::SystemPaths;
 use crate::ports::FileSystem;
 use crate::util::{
-    exe_path_from_command, normalize_name_key, normalize_path_key, path_is_within, paths_overlap,
-    stable_id,
+    exe_path_from_command, normalize_name_key, normalize_path_key, path_is_within, stable_id,
 };
 
 const GENERIC_DIRECTORIES: &[&str] = &[
@@ -148,10 +148,10 @@ impl OrphanScanner {
             self.claim_command_parent(&mut claimed, &normalized_roots, app.display_icon.as_deref());
         }
 
-        let known_names: Vec<KnownName> = known
-            .iter()
-            .filter_map(|app| KnownName::new(&app.display_name))
-            .collect();
+        let known_names = KnownNameIndex::new(known);
+        let claimed_set: HashSet<String> = claimed.into_iter().collect();
+        let mut claimed_sorted: Vec<String> = claimed_set.iter().cloned().collect();
+        claimed_sorted.sort_unstable();
 
         let mut candidates: Vec<(PathBuf, String, String)> = self
             .roots
@@ -174,9 +174,7 @@ impl OrphanScanner {
             if matches_known_name(name, &known_names) {
                 return false;
             }
-            !claimed
-                .iter()
-                .any(|claimed_path| paths_overlap(claimed_path, candidate))
+            !is_claimed_path(candidate, &claimed_set, &claimed_sorted)
         });
 
         let orphans = candidates
@@ -323,33 +321,54 @@ fn is_generic_name_token(token: &str) -> bool {
     )
 }
 
-/// A known installed-application name with its match tokens derived once per
-/// scan instead of once per candidate directory.
-struct KnownName {
-    compact: String,
-    normalized: String,
-    /// First token, only when the normalized name has at least two tokens.
-    first_token: Option<String>,
+/// Known-name match keys built once per scan. Exact and prefix checks use
+/// sorted key lists and a first-token set, so each candidate costs
+/// O(log n) instead of scanning every installed app.
+#[derive(Default)]
+struct KnownNameIndex {
+    first_tokens: HashSet<String>,
+    compact_sorted: Vec<String>,
+    normalized_sorted: Vec<String>,
 }
 
-impl KnownName {
-    fn new(display_name: &str) -> Option<Self> {
-        let compact = compact_name(display_name);
-        if compact.is_empty() {
-            return None;
+impl KnownNameIndex {
+    fn new(known: &[AppEntry]) -> Self {
+        let mut index = Self::default();
+        for app in known {
+            let compact = compact_name(&app.display_name);
+            if compact.is_empty() {
+                continue;
+            }
+            let normalized = normalize_name_key(&app.display_name);
+            let mut tokens = name_tokens(&normalized);
+            if tokens.len() >= 2 {
+                index.first_tokens.insert(tokens.swap_remove(0));
+            }
+            index.compact_sorted.push(compact);
+            index.normalized_sorted.push(normalized);
         }
-        let normalized = normalize_name_key(display_name);
-        let tokens = name_tokens(&normalized);
-        let first_token = (tokens.len() >= 2).then(|| tokens[0].clone());
-        Some(Self {
-            compact,
-            normalized,
-            first_token,
-        })
+        index.compact_sorted.sort_unstable();
+        index.normalized_sorted.sort_unstable();
+        index.compact_sorted.dedup();
+        index.normalized_sorted.dedup();
+        index
     }
 }
 
-fn matches_known_name(name: &str, known_names: &[KnownName]) -> bool {
+fn prefix_exists(sorted: &[String], prefix: &str) -> bool {
+    let position = sorted.partition_point(|known| known.as_str() < prefix);
+    sorted
+        .get(position)
+        .is_some_and(|known| known.starts_with(prefix))
+}
+
+fn exact_exists(sorted: &[String], needle: &str) -> bool {
+    sorted
+        .binary_search_by(|known| known.as_str().cmp(needle))
+        .is_ok()
+}
+
+fn matches_known_name(name: &str, known_names: &KnownNameIndex) -> bool {
     let candidate = compact_name(name);
     if candidate.is_empty() {
         return false;
@@ -359,18 +378,52 @@ fn matches_known_name(name: &str, known_names: &[KnownName]) -> bool {
     let candidate_first = candidate_tokens.first().filter(|token| {
         candidate_tokens.len() >= 2 && token.len() >= 3 && !is_generic_name_token(token)
     });
-    let candidate_prefix = (normalized.len() >= 2).then(|| format!("{normalized} "));
+    candidate_first.is_some_and(|token| known_names.first_tokens.contains(token))
+        || (if candidate.len() >= 4 {
+            prefix_exists(&known_names.compact_sorted, &candidate)
+        } else {
+            exact_exists(&known_names.compact_sorted, &candidate)
+        })
+        || exact_exists(&known_names.normalized_sorted, &normalized)
+        || (normalized.len() >= 2 && {
+            let mut prefix = String::with_capacity(normalized.len() + 1);
+            prefix.push_str(&normalized);
+            prefix.push(' ');
+            prefix_exists(&known_names.normalized_sorted, &prefix)
+        })
+}
 
-    known_names.iter().any(|known| {
-        let same_first_token = candidate_first
-            .is_some_and(|token| known.first_token.as_deref() == Some(token.as_str()));
-        known.compact.as_str() == candidate.as_str()
-            || (candidate.len() >= 4 && known.compact.as_str().starts_with(candidate.as_str()))
-            || known.normalized.as_str() == normalized.as_str()
-            || candidate_prefix
-                .as_deref()
-                .is_some_and(|prefix| known.normalized.starts_with(prefix))
-            || same_first_token
+fn is_claimed_path(candidate: &str, claimed: &HashSet<String>, claimed_sorted: &[String]) -> bool {
+    let mut current = candidate;
+    loop {
+        if claimed.contains(current) {
+            return true;
+        }
+        let Some(separator) = current.rfind('\\') else {
+            break;
+        };
+        if separator == 0 {
+            break;
+        }
+        if separator == 2 && current.as_bytes().get(1) == Some(&b':') {
+            if claimed.contains(&current[..3]) {
+                return true;
+            }
+            break;
+        }
+        current = &current[..separator];
+    }
+    let mut position = claimed_sorted.partition_point(|path| path.as_str() < candidate);
+    if claimed_sorted
+        .get(position)
+        .is_some_and(|path| path == candidate)
+    {
+        position += 1;
+    }
+    claimed_sorted.get(position).is_some_and(|path| {
+        path.len() > candidate.len()
+            && path.starts_with(candidate)
+            && path.as_bytes()[candidate.len()] == b'\\'
     })
 }
 
@@ -599,5 +652,33 @@ mod tests {
         let orphans = scanner.discover(&[]).unwrap();
         assert_eq!(orphans.len(), 1);
         assert_eq!(orphans[0].display_name, "NormalApp");
+    }
+
+    #[test]
+    fn claimed_path_index_preserves_overlap_and_sibling_boundaries() {
+        let claimed: HashSet<String> =
+            [r"c:\program files\vendor\app", r"c:\program files\old\sub"]
+                .into_iter()
+                .map(str::to_owned)
+                .collect();
+        let mut sorted: Vec<String> = claimed.iter().cloned().collect();
+        sorted.sort_unstable();
+
+        assert!(is_claimed_path(
+            r"c:\program files\vendor\app",
+            &claimed,
+            &sorted
+        ));
+        assert!(is_claimed_path(
+            r"c:\program files\vendor\app\bin",
+            &claimed,
+            &sorted
+        ));
+        assert!(is_claimed_path(r"c:\program files\old", &claimed, &sorted));
+        assert!(!is_claimed_path(
+            r"c:\program files\vendor\application",
+            &claimed,
+            &sorted
+        ));
     }
 }

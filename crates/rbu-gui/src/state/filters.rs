@@ -103,6 +103,12 @@ impl Filters {
     }
 
     pub fn matches_with_dead(&self, app: &AppEntry, is_dead: bool) -> bool {
+        self.matches_except_sources(app, is_dead)
+            && (self.sources.is_empty() || self.sources.contains(&app.source))
+    }
+
+    /// All visibility and quick-filter checks except the source whitelist.
+    pub(crate) fn matches_except_sources(&self, app: &AppEntry, is_dead: bool) -> bool {
         if self.hide_system && app.is_system_component {
             return false;
         }
@@ -110,9 +116,6 @@ impl Filters {
             return false;
         }
         if !self.show_orphaned && app.is_orphaned {
-            return false;
-        }
-        if !self.sources.is_empty() && !self.sources.contains(&app.source) {
             return false;
         }
         let orphaned = app.is_orphaned || app.source == AppSource::Orphaned;
@@ -124,6 +127,24 @@ impl Filters {
         }
         true
     }
+}
+
+/// Position in [`SOURCE_FILTERS`], in O(1) instead of scanning the table.
+pub(crate) fn source_filter_index(source: AppSource) -> Option<usize> {
+    Some(match source {
+        AppSource::Registry => 0,
+        AppSource::Msi => 1,
+        AppSource::AppX => 2,
+        AppSource::Winget => 3,
+        AppSource::Scoop => 4,
+        AppSource::Chocolatey => 5,
+        AppSource::Steam => 6,
+        AppSource::Epic => 7,
+        AppSource::Gog => 8,
+        AppSource::Ea => 9,
+        AppSource::Ubisoft => 10,
+        AppSource::Orphaned => 11,
+    })
 }
 
 /// AppX and Steam use provider-specific removal, so a missing command is not invalid.

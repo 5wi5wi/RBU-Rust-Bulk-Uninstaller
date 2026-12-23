@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::PathBuf;
 
 use rbu_core::util::{format_bytes, InstallOwnerIndex};
@@ -8,10 +8,10 @@ use rbu_core::{
 };
 use time::Date;
 
-use crate::state::filters::{AppTag, Filters, SOURCE_FILTERS};
-use crate::state::search_query::{SearchOptions, SearchQuery};
+use crate::state::filters::{source_filter_index, AppTag, Filters, SOURCE_FILTERS};
+use crate::state::search_query::{PreparedSearchFields, SearchOptions, SearchQuery};
 use crate::state::settings::SearchEngine;
-use crate::state::sort::{sort_indices, source_label, SortKey, SortSpec};
+use crate::state::sort::{sort_indices_prepared, source_label, SortKey, SortSpec};
 use crate::state::startup::StartupPresenceIndex;
 use crate::state::table_nav::{range_bounds, step_row};
 
@@ -31,9 +31,22 @@ pub struct AppListModel {
     pub search_error: Option<String>,
     /// Compiled form of the last valid search; `None` before the first parse.
     compiled_search: Option<SearchQuery>,
+    /// Input the compiled query was last built from, so unchanged searches do
+    /// not re-run regex compilation or query parsing during `recompute`.
+    compiled_search_input: Option<(String, SearchOptions)>,
+    /// Case-folded searchable fields per app, rebuilt only with the catalog data.
+    search_index: Vec<PreparedSearchFields>,
     pub filters: Filters,
     pub sort: SortSpec,
     pub filtered_indices: Vec<usize>,
+    /// Apps passing every non-search predicate (ignoring the source whitelist).
+    /// Reused across search keystrokes; rebuilt only when filter state changes.
+    candidates: Vec<usize>,
+    candidates_valid: bool,
+    candidate_filters: Filters,
+    candidate_show_hidden: bool,
+    candidate_data_version: u64,
+    data_version: u64,
     pub selected: BTreeSet<String>,
     /// Session-only view filter: show just the selected apps. Never persisted.
     pub selected_only: bool,
@@ -43,16 +56,16 @@ pub struct AppListModel {
     pub anchor: Option<String>,
     pub notes: BTreeMap<String, String>,
     /// Local-only per-app safety/bloatware tags, mirrored from persisted state.
-    pub app_tags: BTreeMap<String, BTreeSet<AppTag>>,
+    app_tags: BTreeMap<String, BTreeSet<AppTag>>,
     /// Registry-sourced apps whose uninstaller is missing; drives the removal action.
-    pub dead_registry: BTreeSet<String>,
+    dead_registry: BTreeSet<String>,
     /// Worker-computed install-folder presence per dead-registry app id, so the
     /// confirmation modal never stats the filesystem from the UI thread.
     dead_registry_install_locations: BTreeMap<String, bool>,
     /// Apps the user hid from the Applications list.
-    pub hidden: BTreeSet<String>,
+    hidden: BTreeSet<String>,
     /// Apps the user protected: never selected in bulk and never queued.
-    pub protected: BTreeSet<String>,
+    protected: BTreeSet<String>,
     /// Extra silent flags per app id, mirrored from the persisted settings.
     pub quiet_overrides: BTreeMap<String, String>,
     /// Apps whose Authenticode check is running on the worker.
@@ -70,8 +83,10 @@ pub struct AppListModel {
     sized_visible: usize,
     /// Sum of known estimated sizes across the current visible rows.
     visible_total_bytes: u64,
-    /// App ids in the current visible rows, for O(1) visibility checks.
-    visible_ids: HashSet<String>,
+    /// App id -> catalog index, built once per scan for O(1) id lookups.
+    app_index: HashMap<String, usize>,
+    /// Visibility bit per catalog index, rebuilt without cloning ids.
+    visible_flags: Vec<bool>,
     /// Live per-source counts under the current search/visibility filters,
     /// ignoring the source whitelist itself so the sidebar can offer every
     /// source with a meaningful count.
@@ -91,8 +106,36 @@ pub struct AppListModel {
 }
 
 impl AppListModel {
+    /// Bump the filter-data generation and drop the cached candidate set.
+    fn invalidate_candidates(&mut self) {
+        self.candidates_valid = false;
+        self.data_version = self.data_version.wrapping_add(1);
+    }
+
+    pub fn hidden_ids(&self) -> &BTreeSet<String> {
+        &self.hidden
+    }
+
+    pub fn protected_ids(&self) -> &BTreeSet<String> {
+        &self.protected
+    }
+
+    pub fn dead_registry_ids(&self) -> &BTreeSet<String> {
+        &self.dead_registry
+    }
+
+    pub fn app_tags_map(&self) -> &BTreeMap<String, BTreeSet<AppTag>> {
+        &self.app_tags
+    }
+
     pub fn set_apps(&mut self, apps: Vec<AppEntry>) {
         self.apps = apps;
+        self.app_index = self
+            .apps
+            .iter()
+            .enumerate()
+            .map(|(index, app)| (app.id.clone(), index))
+            .collect();
         // Install owners may change with a new scan; the app refreshes the
         // Boot-column map right after this call from the current listing.
         self.startup_presence.clear();
@@ -116,6 +159,7 @@ impl AppListModel {
             .anchor
             .take()
             .filter(|id| existing.contains(id.as_str()));
+        self.invalidate_candidates();
         self.recompute();
     }
 
@@ -130,6 +174,7 @@ impl AppListModel {
             .keys()
             .cloned()
             .collect();
+        self.invalidate_candidates();
         self.recompute();
     }
 
@@ -147,6 +192,7 @@ impl AppListModel {
 
     pub fn set_hidden(&mut self, hidden: BTreeSet<String>) {
         self.hidden = hidden;
+        self.invalidate_candidates();
         self.recompute();
     }
 
@@ -157,6 +203,7 @@ impl AppListModel {
     pub fn set_protected(&mut self, protected: BTreeSet<String>) {
         self.protected = protected;
         self.selected.retain(|id| !self.protected.contains(id));
+        self.invalidate_candidates();
         self.recompute();
     }
 
@@ -179,6 +226,7 @@ impl AppListModel {
             }
             true
         };
+        self.invalidate_candidates();
         self.recompute();
         protected
     }
@@ -216,13 +264,19 @@ impl AppListModel {
     pub fn selected_visible(&self) -> usize {
         self.selected
             .iter()
-            .filter(|id| self.visible_ids.contains(id.as_str()))
+            .filter(|id| self.is_visible_id(id))
             .count()
     }
 
     /// Whether the current search/filter/selected-only view hides `id`.
     pub fn is_filtered_out(&self, id: &str) -> bool {
-        !self.visible_ids.contains(id)
+        !self.is_visible_id(id)
+    }
+
+    fn is_visible_id(&self, id: &str) -> bool {
+        self.app_index
+            .get(id)
+            .is_some_and(|index| self.visible_flags.get(*index).copied().unwrap_or(false))
     }
 
     /// Pre-formatted size for `apps[index]`, or an em dash when unmeasured.
@@ -243,6 +297,7 @@ impl AppListModel {
             self.hidden.insert(id.clone());
             self.selected.remove(id);
         }
+        self.invalidate_candidates();
         self.recompute();
     }
 
@@ -250,6 +305,7 @@ impl AppListModel {
         for id in ids {
             self.hidden.remove(id);
         }
+        self.invalidate_candidates();
         self.recompute();
     }
 
@@ -280,6 +336,15 @@ impl AppListModel {
     }
 
     fn recompile_search(&mut self) {
+        let unchanged = self
+            .compiled_search_input
+            .as_ref()
+            .is_some_and(|(input, options)| {
+                input == &self.search && options == &self.search_options
+            });
+        if unchanged {
+            return;
+        }
         match SearchQuery::parse(&self.search, self.search_options.clone()) {
             Ok(query) => {
                 self.compiled_search = Some(query);
@@ -291,18 +356,24 @@ impl AppListModel {
                 self.search_error = Some(error.0);
             }
         }
+        self.compiled_search_input = Some((self.search.clone(), self.search_options.clone()));
     }
 
-    fn search_matches(&self, app: &AppEntry) -> bool {
-        self.compiled_search.as_ref().is_none_or(|query| {
-            let registry = registry_path(app);
-            query.matches(
-                app,
-                registry.as_deref(),
-                self.note_for(app),
-                source_label(app.source),
-            )
-        })
+    fn search_matches_at(&self, index: usize, app: &AppEntry) -> bool {
+        self.compiled_search
+            .as_ref()
+            .is_none_or(|query| match self.search_index.get(index) {
+                Some(fields) => query.matches_prepared(app, fields),
+                None => {
+                    let registry = registry_path(app);
+                    query.matches(
+                        app,
+                        registry.as_deref(),
+                        self.note_for(app),
+                        source_label(app.source),
+                    )
+                }
+            })
     }
 
     pub fn sort_by(&mut self, key: SortKey) {
@@ -327,86 +398,99 @@ impl AppListModel {
                 .filter(|app| self.hidden.contains(&app.id))
                 .count()
         };
-        self.filtered_indices = (0..self.apps.len())
-            .filter(|index| {
-                let app = &self.apps[*index];
-                self.hidden.contains(&app.id) == self.show_hidden
-                    && (!self.filters.protected_only || self.protected.contains(&app.id))
-                    && self
-                        .filters
-                        .matches_with_dead(app, self.dead_registry.contains(&app.id))
-                    && self.filters.tag_filter.is_none_or(|tag| {
-                        self.app_tags
-                            .get(&app.id)
-                            .is_some_and(|tags| tags.contains(&tag))
-                    })
-                    && (!self.selected_only || self.selected.contains(&app.id))
-                    && self.search_matches(app)
-            })
-            .collect();
-        self.sized_visible = self
-            .filtered_indices
-            .iter()
-            .filter(|index| self.apps[**index].estimated_size_bytes.unwrap_or(0) > 0)
-            .count();
-        self.visible_total_bytes = self
-            .filtered_indices
-            .iter()
-            .filter_map(|index| self.apps[*index].estimated_size_bytes)
-            .sum();
-        self.source_counts = [0; SOURCE_FILTERS.len()];
-        let base_filters = Filters {
-            sources: Vec::new(),
-            ..self.filters.clone()
-        };
-        for app in &self.apps {
-            if self.hidden.contains(&app.id) != self.show_hidden
-                || (self.filters.protected_only && !self.protected.contains(&app.id))
-                || !base_filters.matches_with_dead(app, self.dead_registry.contains(&app.id))
-                || self.filters.tag_filter.is_some_and(|tag| {
+        let reuse_candidates = !self.selected_only
+            && self.candidates_valid
+            && self.candidate_data_version == self.data_version
+            && self.candidate_show_hidden == self.show_hidden
+            && self.candidate_filters == self.filters;
+        let mut candidates = std::mem::take(&mut self.candidates);
+        if !reuse_candidates {
+            candidates.clear();
+            for (index, app) in self.apps.iter().enumerate() {
+                if self.hidden.contains(&app.id) != self.show_hidden {
+                    continue;
+                }
+                if self.filters.protected_only && !self.protected.contains(&app.id) {
+                    continue;
+                }
+                let is_dead = self.filters.invalid_only && self.dead_registry.contains(&app.id);
+                if !self.filters.matches_except_sources(app, is_dead) {
+                    continue;
+                }
+                if self.filters.tag_filter.is_some_and(|tag| {
                     !self
                         .app_tags
                         .get(&app.id)
                         .is_some_and(|tags| tags.contains(&tag))
-                })
-                || (self.selected_only && !self.selected.contains(&app.id))
-            {
-                continue;
+                }) {
+                    continue;
+                }
+                if self.selected_only && !self.selected.contains(&app.id) {
+                    continue;
+                }
+                candidates.push(index);
             }
-            if !self.search_matches(app) {
-                continue;
-            }
-            if let Some(position) = SOURCE_FILTERS
-                .iter()
-                .position(|(source, _)| *source == app.source)
-            {
-                self.source_counts[position] += 1;
+            if self.selected_only {
+                self.candidates_valid = false;
+            } else {
+                self.candidates_valid = true;
+                self.candidate_filters = self.filters.clone();
+                self.candidate_show_hidden = self.show_hidden;
+                self.candidate_data_version = self.data_version;
             }
         }
-        sort_indices(
+        let mut filtered = std::mem::take(&mut self.filtered_indices);
+        filtered.clear();
+        self.source_counts = [0; SOURCE_FILTERS.len()];
+        let mut sized_visible = 0usize;
+        let mut visible_total_bytes = 0u64;
+        for &index in &candidates {
+            let Some(app) = self.apps.get(index) else {
+                continue;
+            };
+            if !self.search_matches_at(index, app) {
+                continue;
+            }
+            if let Some(position) = source_filter_index(app.source) {
+                self.source_counts[position] += 1;
+            }
+            if !self.filters.sources.is_empty() && !self.filters.sources.contains(&app.source) {
+                continue;
+            }
+            filtered.push(index);
+            if app.estimated_size_bytes.unwrap_or(0) > 0 {
+                sized_visible += 1;
+            }
+            if let Some(bytes) = app.estimated_size_bytes {
+                visible_total_bytes = visible_total_bytes.saturating_add(bytes);
+            }
+        }
+        self.candidates = candidates;
+        self.filtered_indices = filtered;
+        self.sized_visible = sized_visible;
+        self.visible_total_bytes = visible_total_bytes;
+        sort_indices_prepared(
             &self.apps,
             &mut self.filtered_indices,
             &self.sort,
             &self.notes,
             &self.startup_presence,
+            &self.search_index,
         );
-        self.visible_ids.clear();
+        self.visible_flags.clear();
+        self.visible_flags.resize(self.apps.len(), false);
         for index in &self.filtered_indices {
-            if let Some(app) = self.apps.get(*index) {
-                self.visible_ids.insert(app.id.clone());
+            if let Some(visible) = self.visible_flags.get_mut(*index) {
+                *visible = true;
             }
         }
         if self.focused.is_some() || self.anchor.is_some() {
-            self.focused = self
-                .focused
-                .take()
-                .filter(|id| self.visible_ids.contains(id.as_str()));
+            let focused = self.focused.take().filter(|id| self.is_visible_id(id));
             // A filtered-out anchor can no longer extend a range: Shift+Click then
             // falls back to a plain toggle.
-            self.anchor = self
-                .anchor
-                .take()
-                .filter(|id| self.visible_ids.contains(id.as_str()));
+            let anchor = self.anchor.take().filter(|id| self.is_visible_id(id));
+            self.focused = focused;
+            self.anchor = anchor;
         }
         self.revision = self.revision.wrapping_add(1);
     }
@@ -448,6 +532,7 @@ impl AppListModel {
             return false;
         }
         self.apps[index].certificate_status = status;
+        self.invalidate_candidates();
         if self.filters.unsigned_only || self.sort.key == SortKey::Certificate {
             self.recompute();
         } else {
@@ -510,6 +595,7 @@ impl AppListModel {
         self.show_hidden = false;
         self.selected_only = false;
         self.hidden.remove(id);
+        self.invalidate_candidates();
         self.recompute();
         self.focused = Some(id.to_owned());
         self.row_index(id).is_some()
@@ -728,6 +814,7 @@ impl AppListModel {
             };
             app.certificate_status = status;
         }
+        self.invalidate_candidates();
         if self.filters.unsigned_only || self.sort.key == SortKey::Certificate {
             self.recompute();
         }
@@ -798,7 +885,9 @@ impl AppListModel {
     }
 
     pub fn app(&self, id: &str) -> Option<&AppEntry> {
-        self.apps.iter().find(|app| app.id == id)
+        self.app_index
+            .get(id)
+            .and_then(|index| self.apps.get(*index))
     }
 
     pub fn note_for<'a>(&'a self, app: &'a AppEntry) -> Option<&'a str> {
@@ -818,6 +907,7 @@ impl AppListModel {
 
     pub fn load_tags(&mut self, tags: BTreeMap<String, BTreeSet<AppTag>>) {
         self.app_tags = tags;
+        self.invalidate_candidates();
         self.recompute();
     }
 
@@ -843,6 +933,7 @@ impl AppListModel {
         } else {
             self.app_tags.insert(app_id.to_owned(), tags);
         }
+        self.invalidate_candidates();
         self.recompute();
     }
 
@@ -879,16 +970,24 @@ impl AppListModel {
     fn rebuild_haystacks(&mut self) {
         // Search now compiles its own matcher; keep only the preformatted
         // display strings that used to share this rebuild point.
-        self.size_texts = self
+        let size_texts = self
             .apps
             .iter()
             .map(|app| format_size(app.estimated_size_bytes))
             .collect();
-        self.date_texts = self
+        let date_texts = self
             .apps
             .iter()
             .map(|app| format_date(app.install_date))
             .collect();
+        let search_index = self
+            .apps
+            .iter()
+            .map(|app| PreparedSearchFields::new(app, registry_path(app), self.note_for(app)))
+            .collect();
+        self.size_texts = size_texts;
+        self.date_texts = date_texts;
+        self.search_index = search_index;
     }
 }
 
@@ -1060,7 +1159,9 @@ mod tests {
     use super::{format_size, AppListModel, RangeSelection};
     use crate::state::search_query::{SearchField, SearchMode, SearchOptions};
     use crate::state::sort::{SortKey, SortSpec};
-    use rbu_core::{AppEntry, AppSource, CertificateStatus};
+    use rbu_core::{
+        AppEntry, AppSource, CertificateStatus, RegistryHive, RegistryKey, RegistryView,
+    };
 
     fn app(name: &str) -> AppEntry {
         AppEntry::new(name, name, AppSource::Registry)
@@ -1376,8 +1477,7 @@ mod tests {
         model.set_selected_only(true);
         assert!(model.selected.contains("Beta"));
 
-        model.hidden.insert("Beta".to_owned());
-        model.recompute();
+        model.hide_apps(&["Beta".to_owned()]);
         assert!(!model.selected.contains("Beta"));
         assert!(!model.selected_only);
 
@@ -1396,8 +1496,7 @@ mod tests {
         model.filters.unsigned_only = true;
         model.recompute();
         assert_eq!(model.visible_count(), 0);
-        model.apps[0].certificate_status = CertificateStatus::Unsigned;
-        model.recompute();
+        assert!(model.set_certificate_status("Alpha", CertificateStatus::Unsigned));
         assert_eq!(model.visible_count(), 1);
     }
 
@@ -1527,8 +1626,9 @@ mod tests {
         assert_eq!(model.apps[model.filtered_indices[0]].id, "Beta");
 
         // A persisted id whose app is no longer installed stays out of the table.
-        model.hidden.insert("Gone".into());
-        model.recompute();
+        let mut hidden = model.hidden_ids().clone();
+        hidden.insert("Gone".into());
+        model.set_hidden(hidden);
         assert_eq!(model.visible_count(), 1);
         assert_eq!(model.hidden_count(), 1);
     }
@@ -2260,5 +2360,119 @@ mod tests {
         model.set_tags("Alpha", BTreeSet::new());
         assert_eq!(model.visible_count(), 0);
         assert_eq!(model.tag_count(AppTag::Safe), 0);
+    }
+
+    #[test]
+    fn indexed_search_preserves_unicode_case_folding_fields_invert_and_empty_query() {
+        let mut cafe = AppEntry::new("cafe", "Café Suite", AppSource::Registry);
+        cafe.publisher = Some("Éditeur Crème".into());
+        cafe.install_location = Some(PathBuf::from(r"C:\Apps\Café"));
+        cafe.registry_key = Some(RegistryKey::new(
+            RegistryHive::Hkcu,
+            RegistryView::Native64,
+            r"Software\Éditeur\Composant",
+        ));
+        let mut vendor = AppEntry::new("vendor", "Vendor Suite", AppSource::Msi);
+        vendor.publisher = Some("Publisher One".into());
+        vendor.install_location = Some(PathBuf::from(r"C:\Apps\Vendor"));
+        let mut model = AppListModel::default();
+        model.set_apps(vec![cafe, vendor]);
+
+        model.set_search("CAFÉ".into());
+        assert_eq!(visible_ids(&model), vec!["cafe"]);
+
+        model.set_search_options(SearchOptions {
+            field: SearchField::Name,
+            mode: SearchMode::Exact,
+            invert: false,
+        });
+        model.set_search("CAFÉ SUITE".into());
+        assert_eq!(visible_ids(&model), vec!["cafe"]);
+        model.set_search("ÉDITEUR".into());
+        assert!(model.filtered_indices.is_empty());
+
+        model.set_search_options(SearchOptions {
+            field: SearchField::Publisher,
+            mode: SearchMode::Contains,
+            invert: false,
+        });
+        model.set_search("éditeur".into());
+        assert_eq!(visible_ids(&model), vec!["cafe"]);
+
+        model.set_search_options(SearchOptions {
+            field: SearchField::Path,
+            mode: SearchMode::Contains,
+            invert: false,
+        });
+        model.set_search("café".into());
+        assert_eq!(visible_ids(&model), vec!["cafe"]);
+
+        model.set_search_options(SearchOptions {
+            field: SearchField::Registry,
+            mode: SearchMode::Contains,
+            invert: false,
+        });
+        model.set_search(r"software\éditeur".into());
+        assert_eq!(visible_ids(&model), vec!["cafe"]);
+
+        model.set_search_options(SearchOptions {
+            field: SearchField::Any,
+            mode: SearchMode::Regex,
+            invert: false,
+        });
+        model.set_search(r"^café\s+suite$".into());
+        assert!(model.search_error.is_none());
+        assert_eq!(visible_ids(&model), vec!["cafe"]);
+
+        model.set_search_options(SearchOptions {
+            field: SearchField::Any,
+            mode: SearchMode::Contains,
+            invert: true,
+        });
+        model.set_search("CAFÉ".into());
+        assert_eq!(visible_ids(&model), vec!["vendor"]);
+        model.set_search("   ".into());
+        assert_eq!(visible_ids(&model), vec!["cafe", "vendor"]);
+    }
+
+    #[test]
+    fn prepared_search_index_rebuilds_on_note_rescan_hidden_and_filter_changes() {
+        let mut beta = app("Beta");
+        beta.publisher = Some("Old Publisher".into());
+        let mut model = AppListModel::default();
+        model.set_apps(vec![app("Alpha"), beta]);
+        model.set_search("old publisher".into());
+        assert_eq!(visible_ids(&model), vec!["Beta"]);
+
+        model.set_search("marker".into());
+        model.set_note("Beta", "fresh marker".into());
+        assert_eq!(visible_ids(&model), vec!["Beta"]);
+        model.set_note("Beta", String::new());
+        assert!(model.filtered_indices.is_empty());
+
+        // A rescan replaces the prepared index under the active query.
+        let mut gamma = app("Gamma");
+        gamma.publisher = Some("Fresh Marker".into());
+        model.set_apps(vec![gamma]);
+        assert_eq!(visible_ids(&model), vec!["Gamma"]);
+        model.set_apps(vec![app("Delta")]);
+        assert!(model.filtered_indices.is_empty());
+
+        model.set_search(String::new());
+        let mut system = app("System");
+        system.is_system_component = true;
+        model.set_apps(vec![app("Alpha"), system]);
+        assert_eq!(visible_ids(&model), vec!["Alpha"]);
+        model.filters.hide_system = false;
+        model.recompute();
+        assert_eq!(visible_ids(&model), vec!["Alpha", "System"]);
+        model.filters.hide_system = true;
+        model.recompute();
+        assert_eq!(visible_ids(&model), vec!["Alpha"]);
+
+        model.set_hidden(BTreeSet::from(["Alpha".to_owned()]));
+        assert!(model.filtered_indices.is_empty());
+        model.set_hidden(BTreeSet::new());
+        assert_eq!(visible_ids(&model), vec!["Alpha"]);
     }
 }

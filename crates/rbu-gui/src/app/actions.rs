@@ -330,7 +330,7 @@ impl RbuApp {
         let protected = self.model.toggle_protected(id);
         self.settings_dirty = true;
         let _ = self.command_tx.send(GuiCommand::SetProtectedIds {
-            ids: self.model.protected.iter().cloned().collect(),
+            ids: self.model.protected_ids().iter().cloned().collect(),
         });
         self.set_status(if protected {
             "App protected from bulk uninstall"

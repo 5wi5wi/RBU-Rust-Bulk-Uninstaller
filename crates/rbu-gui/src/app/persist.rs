@@ -20,8 +20,8 @@ impl RbuApp {
             kill_locking: self.wizard_prefs.kill_locking,
             create_restore_point: self.wizard_prefs.restore_point,
             backup_registry: self.wizard_prefs.backup_registry,
-            hidden_app_ids: self.model.hidden.clone(),
-            protected_ids: self.model.protected.clone(),
+            hidden_app_ids: self.model.hidden_ids().clone(),
+            protected_ids: self.model.protected_ids().clone(),
             quiet_overrides: self.model.quiet_overrides.clone(),
             sidebar_width: self.sidebar_width,
             sidebar_collapsed: self.sidebar_collapsed,
@@ -39,7 +39,7 @@ impl RbuApp {
             flash_taskbar: self.flash_taskbar,
             completion_chime: self.completion_chime,
             onboarding_completed: self.onboarding_completed,
-            app_tags: self.model.app_tags.clone(),
+            app_tags: self.model.app_tags_map().clone(),
         }
     }
 

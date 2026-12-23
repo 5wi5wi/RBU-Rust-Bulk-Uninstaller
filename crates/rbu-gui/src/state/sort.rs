@@ -4,6 +4,7 @@ use std::collections::BTreeMap;
 use rbu_core::{AppEntry, AppSource, CertificateStatus, QuietSupport};
 use serde::{Deserialize, Serialize};
 
+use crate::state::search_query::PreparedSearchFields;
 use crate::state::startup::{StartupPresence, StartupPresenceIndex};
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -80,6 +81,54 @@ pub fn sort_indices(
     notes: &BTreeMap<String, String>,
     startup_presence: &StartupPresenceIndex,
 ) {
+    sort_indices_impl(apps, indices, spec, notes, startup_presence, None);
+}
+
+pub(crate) fn sort_indices_prepared(
+    apps: &[AppEntry],
+    indices: &mut [usize],
+    spec: &SortSpec,
+    notes: &BTreeMap<String, String>,
+    startup_presence: &StartupPresenceIndex,
+    search_fields: &[PreparedSearchFields],
+) {
+    sort_indices_impl(
+        apps,
+        indices,
+        spec,
+        notes,
+        startup_presence,
+        Some(search_fields),
+    );
+}
+
+fn sort_indices_impl(
+    apps: &[AppEntry],
+    indices: &mut [usize],
+    spec: &SortSpec,
+    notes: &BTreeMap<String, String>,
+    startup_presence: &StartupPresenceIndex,
+    search_fields: Option<&[PreparedSearchFields]>,
+) {
+    if spec.key == SortKey::Name {
+        indices.sort_by(|left_index, right_index| {
+            let left = &apps[*left_index];
+            let right = &apps[*right_index];
+            let ordering = match search_fields {
+                Some(fields) if fields.len() == apps.len() => fields[*left_index]
+                    .name_lower()
+                    .cmp(fields[*right_index].name_lower()),
+                _ => rbu_core::util::cmp_ignore_case(&left.display_name, &right.display_name),
+            };
+            let ordering = if spec.ascending {
+                ordering
+            } else {
+                ordering.reverse()
+            };
+            ordering.then_with(|| left.id.cmp(&right.id))
+        });
+        return;
+    }
     indices.sort_by(|left, right| {
         let left = &apps[*left];
         let right = &apps[*right];

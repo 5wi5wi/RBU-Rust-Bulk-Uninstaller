@@ -45,7 +45,7 @@ impl RbuApp {
                 &mut self.wizard,
                 &self.command_tx,
                 self.elevated,
-                &self.model.dead_registry,
+                self.model.dead_registry_ids(),
             );
             if output.restart {
                 self.restart_elevated();

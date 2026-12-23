@@ -1,4 +1,5 @@
 use std::borrow::Cow;
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use time::{Date, Month};
@@ -420,14 +421,6 @@ pub fn exe_path_from_command(command: &str) -> Option<PathBuf> {
     (!path.is_empty()).then(|| PathBuf::from(path))
 }
 
-/// One install location reduced to the key and identity that decide ownership.
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct InstallRoot {
-    key: String,
-    id: String,
-    name: String,
-}
-
 /// Directory names that sit above every program on the machine.
 ///
 /// A vendor that reports one of these as its install location (a shared launcher
@@ -460,11 +453,13 @@ pub(crate) fn is_specific_install_root(key: &str) -> bool {
 ///
 /// Ownership is longest-prefix over [`normalize_path_key`], so an app installed
 /// inside another app's tree (a game under its launcher, an add-on under its
-/// host) owns its own files. Keys are stored longest-first with ties broken on the
-/// app id, so a command always resolves to the same owner between runs.
+/// host) owns its own files. Lookup walks the executable's ancestors from the
+/// full path upward, so the first match is the longest root; duplicate roots
+/// keep the smallest app id, so a command always resolves to the same owner
+/// between runs.
 #[derive(Debug, Clone, Default)]
 pub struct InstallOwnerIndex {
-    roots: Vec<InstallRoot>,
+    roots: HashMap<String, (String, String)>,
 }
 
 impl InstallOwnerIndex {
@@ -473,20 +468,27 @@ impl InstallOwnerIndex {
     where
         I: IntoIterator<Item = (String, String, Option<PathBuf>)>,
     {
-        let mut roots: Vec<InstallRoot> = apps
-            .into_iter()
-            .filter_map(|(id, name, location)| {
-                let key = normalize_path_key(location.as_deref()?);
-                is_specific_install_root(&key).then_some(InstallRoot { key, id, name })
-            })
-            .collect();
-        roots.sort_by(|left, right| {
-            right
-                .key
-                .len()
-                .cmp(&left.key.len())
-                .then_with(|| left.id.cmp(&right.id))
-        });
+        let apps = apps.into_iter();
+        let mut roots = HashMap::with_capacity(apps.size_hint().0);
+        for (id, name, location) in apps {
+            let Some(location) = location else {
+                continue;
+            };
+            let key = normalize_path_key(&location);
+            if !is_specific_install_root(&key) {
+                continue;
+            }
+            match roots.entry(key) {
+                std::collections::hash_map::Entry::Vacant(entry) => {
+                    entry.insert((id, name));
+                }
+                std::collections::hash_map::Entry::Occupied(mut entry) => {
+                    if id < entry.get().0 {
+                        entry.insert((id, name));
+                    }
+                }
+            }
+        }
         Self { roots }
     }
 
@@ -501,10 +503,24 @@ impl InstallOwnerIndex {
     }
 
     fn owner_of_key(&self, key: &str) -> Option<(&str, &str)> {
-        self.roots
-            .iter()
-            .find(|root| path_is_within(key, &root.key))
-            .map(|root| (root.id.as_str(), root.name.as_str()))
+        let mut current = key;
+        loop {
+            if let Some((id, name)) = self.roots.get(current) {
+                return Some((id.as_str(), name.as_str()));
+            }
+            let separator = current.rfind('\\')?;
+            if separator == 0 {
+                return None;
+            }
+            if separator == 2 && current.as_bytes().get(1) == Some(&b':') {
+                current = &current[..3];
+                return self
+                    .roots
+                    .get(current)
+                    .map(|(id, name)| (id.as_str(), name.as_str()));
+            }
+            current = &current[..separator];
+        }
     }
 }
 
