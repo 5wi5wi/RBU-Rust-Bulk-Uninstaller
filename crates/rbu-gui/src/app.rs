@@ -129,7 +129,7 @@ pub struct RbuApp {
     onboarding_completed: bool,
     onboarding: ui::onboarding::OnboardingState,
     preset_modal: ui::presets_modal::PresetModalState,
-    /// A native `.rbul` save/load dialog is open on the worker.
+    /// A native `.rbul` save or `.rbul`/`.bcul` open dialog is open on the worker.
     preset_dialog_open: bool,
     /// Last observed RBU top-level window handle for taskbar completion flash.
     window_handle: isize,

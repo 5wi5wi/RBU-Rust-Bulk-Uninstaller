@@ -17,10 +17,10 @@ use rbu_core::util::{normalize_path_key, paths_overlap, InstallOwnerIndex};
 use rbu_core::{
     is_dead_registry_entry, remove_dead_registry_entries, AppEntry, CleanupOptions, CleanupReport,
     ConfidenceLevel, DeadRegistryRemovalResult, DeleteMode, DiscoveryReport, ElevationError,
-    FileSystem, ForceIneligibility, JunkCandidate, JunkFailure, PresetResolution,
-    ProgramFilesReport, ProgramFilesScanner, QueueControl, QueueEvent, QueueEvents, QueueSummary,
-    RbulPreset, RealFileSystem, RegistryKey, RemoveOutcome, StartupEntry, StartupError,
-    StartupListing, StartupManager, StartupScope, StartupSource, UninstallQueue,
+    FileSystem, ForceIneligibility, JunkCandidate, JunkFailure, ProgramFilesReport,
+    ProgramFilesScanner, QueueControl, QueueEvent, QueueEvents, QueueSummary, RbulPreset,
+    RealFileSystem, RegistryKey, RemoveOutcome, StartupEntry, StartupError, StartupListing,
+    StartupManager, StartupScope, StartupSource, UninstallQueue,
 };
 
 use crate::state::export::ExportFormat;
@@ -62,7 +62,8 @@ pub enum GuiCommand {
     SavePreset {
         preset: RbulPreset,
     },
-    /// Show the native open dialog, parse/validate, and resolve a `.rbul` preset.
+    /// Show the native open dialog, parse/validate, and resolve an `.rbul`
+    /// preset or read-only `.bcul` list.
     LoadPreset,
     QueueControl(QueueControl),
     /// Reload the history log and its backup folders off the UI thread.
@@ -232,7 +233,7 @@ pub enum GuiEvent {
     /// Native save dialog result: `Ok(Some(path))` saved, `Ok(None)` cancelled.
     PresetSaveFinished(Result<Option<String>, String>),
     /// Native open dialog + parse/resolve result: `Ok(None)` cancelled.
-    PresetLoadFinished(Result<Option<(RbulPreset, PresetResolution)>, String>),
+    PresetLoadFinished(Result<Option<crate::ui::presets_modal::LoadedPreset>, String>),
     ProgramFilesReady(ProgramFilesReport),
     ProgramFilesFailed(String),
     ProgramFilesDeleted {
@@ -808,13 +809,7 @@ fn run_worker(ctx: Context, commands: Receiver<GuiCommand>, events: Sender<GuiEv
             }
             GuiCommand::LoadPreset => {
                 let result = match rbu_win32::file_dialog::pick_rbul_preset_file() {
-                    Ok(Some(path)) => std::fs::read_to_string(&path)
-                        .map_err(|error| format!("Could not read preset: {error}"))
-                        .and_then(|text| rbu_core::parse_preset_json(&text))
-                        .map(|preset| {
-                            let resolution = rbu_core::resolve_preset(&preset, &last_apps);
-                            Some((preset, resolution))
-                        }),
+                    Ok(Some(path)) => load_import_file(&path, &last_apps).map(Some),
                     Ok(None) => Ok(None),
                     Err(error) => Err(format!("Could not open the preset open dialog: {error}")),
                 };
@@ -1512,6 +1507,45 @@ fn busy_rejection(command: GuiCommand, message: &str) -> GuiEvent {
 fn emit(ctx: &Context, events: &Sender<GuiEvent>, event: GuiEvent) {
     if events.send(event).is_ok() {
         ctx.request_repaint();
+    }
+}
+
+fn load_import_file(
+    path: &std::path::Path,
+    apps: &[AppEntry],
+) -> Result<crate::ui::presets_modal::LoadedPreset, String> {
+    let is_bcul = path
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .is_some_and(|extension| extension.eq_ignore_ascii_case("bcul"));
+    if is_bcul {
+        let metadata = std::fs::metadata(path)
+            .map_err(|error| format!("Could not read .bcul list: {error}"))?;
+        if metadata.len() > rbu_core::MAX_BCUL_BYTES as u64 {
+            return Err(format!(
+                ".bcul file is too large ({} bytes); maximum is {} bytes",
+                metadata.len(),
+                rbu_core::MAX_BCUL_BYTES
+            ));
+        }
+        let bytes =
+            std::fs::read(path).map_err(|error| format!("Could not read .bcul list: {error}"))?;
+        let result = rbu_core::import_bcul(&bytes, apps)?;
+        let name = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .map(ToOwned::to_owned);
+        Ok(crate::ui::presets_modal::LoadedPreset::from_bcul(
+            result, apps, name,
+        ))
+    } else {
+        let text = std::fs::read_to_string(path)
+            .map_err(|error| format!("Could not read preset: {error}"))?;
+        let preset = rbu_core::parse_preset_json(&text)?;
+        let resolution = rbu_core::resolve_preset(&preset, apps);
+        Ok(crate::ui::presets_modal::LoadedPreset::from_rbul(
+            preset, resolution,
+        ))
     }
 }
 
@@ -2573,5 +2607,42 @@ mod tests {
             web_search_request(SearchEngine::Google, " \n "),
             Err("Search query is empty")
         );
+    }
+
+    #[test]
+    fn import_file_detects_bcul_and_reports_safe_diagnostics() {
+        let dir = tempfile::tempdir().unwrap();
+        let apps = vec![AppEntry::new(
+            "app-1",
+            "App One",
+            rbu_core::AppSource::Registry,
+        )];
+        let bcul = dir.path().join("apps.bcul");
+        std::fs::write(
+            &bcul,
+            "\u{feff}<UninstallList><Filters>\
+             <Filter><Name>keep</Name><ComparisonTargetId>DisplayName</ComparisonTargetId><ComparisonMethod>Contains</ComparisonMethod><FilterText>App One</FilterText></Filter>\
+             <Filter><Name>missing</Name><ComparisonTargetId>DisplayName</ComparisonTargetId><ComparisonMethod>Equals</ComparisonMethod><FilterText>Gone</FilterText></Filter>\
+             <Filter><Name>danger</Name><ComparisonTargetId>UninstallString</ComparisonTargetId><ComparisonMethod>Contains</ComparisonMethod><FilterText>calc.exe</FilterText></Filter>\
+             </Filters><UninstallString>calc.exe</UninstallString></UninstallList>",
+        )
+        .unwrap();
+        let loaded = load_import_file(&bcul, &apps).unwrap();
+        assert!(loaded.is_bcul);
+        assert_eq!(loaded.resolution.selected, vec![0]);
+        assert_eq!(loaded.resolution.missing, vec!["missing".to_string()]);
+        assert!(loaded.ignored_rules.iter().any(|rule| rule
+            .reason
+            .contains("UninstallString target skipped for safety")));
+
+        let rbul = dir.path().join("apps.rbul");
+        std::fs::write(
+            &rbul,
+            r#"{"version":1,"apps":[{"id":"app-1","name":"App One"}]}"#,
+        )
+        .unwrap();
+        let loaded = load_import_file(&rbul, &apps).unwrap();
+        assert!(!loaded.is_bcul);
+        assert_eq!(loaded.resolution.selected, vec![0]);
     }
 }

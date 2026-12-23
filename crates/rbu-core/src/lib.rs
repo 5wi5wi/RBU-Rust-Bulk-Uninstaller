@@ -5,6 +5,7 @@
 //! This crate contains no platform-specific code. All operating-system access
 //! is expressed through the traits in [`ports`] and implemented by `rbu-win32`.
 
+pub mod bcul;
 pub mod command;
 pub mod csv;
 pub mod dead_registry;
@@ -37,6 +38,7 @@ pub mod util;
 #[cfg(test)]
 pub(crate) mod test_support;
 
+pub use bcul::{import_bcul, BculIgnoredRule, BculImportResult, MAX_BCUL_BYTES};
 pub use command::{
     parse_command, preview_with_override, quiet_override_tokens, quote_argument,
     resolve_executable, uninstaller_executable, CommandArgument, CommandSpec, ParsedCommand,

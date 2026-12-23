@@ -105,7 +105,7 @@ pub struct UninstallArgs {
         conflicts_with = "preset"
     )]
     pub targets: Vec<String>,
-    /// Resolve app selection from a JSON v1 `.rbul` preset.
+    /// Resolve app selection from a JSON v1 `.rbul` preset or a read-only `.bcul` list.
     #[arg(long, value_name = "PATH", conflicts_with = "targets")]
     pub preset: Option<PathBuf>,
     /// Only uninstall selected apps discovered from this source.
@@ -552,6 +552,28 @@ mod tests {
         assert!(
             Cli::try_parse_from(["rbu", "uninstall", "app-1", "--preset", "dev.rbul"]).is_err()
         );
+    }
+
+    #[test]
+    fn parses_uninstall_read_only_bcul_list_path() {
+        let cli = Cli::try_parse_from([
+            "rbu",
+            "uninstall",
+            "--preset",
+            r"C:\lists\devices.bcul",
+            "--dry-run",
+            "--json",
+        ])
+        .unwrap();
+        match cli.command {
+            Command::Uninstall(args) => {
+                assert!(args.targets.is_empty());
+                assert_eq!(args.preset, Some(PathBuf::from(r"C:\lists\devices.bcul")));
+                assert!(args.dry_run);
+                assert!(args.json);
+            }
+            _ => panic!("wrong command"),
+        }
     }
 
     #[test]
