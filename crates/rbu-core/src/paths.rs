@@ -34,20 +34,7 @@ pub struct SystemPaths {
     pub chocolatey_lib: Option<PathBuf>,
 }
 
-/// `%LOCALAPPDATA%\rbu`, the only per-user root RBU stages files under.
-///
-/// `%TEMP%` is shared with every process on the machine, so predictable names
-/// there can be pre-created by another local user. A per-user root removes that
-/// attack surface for elevated handoffs and updater helpers.
-pub fn rbu_local_dir() -> Option<PathBuf> {
-    let base = std::env::var_os("LOCALAPPDATA")
-        .map(PathBuf::from)
-        .or_else(|| {
-            std::env::var_os("USERPROFILE")
-                .map(|profile| PathBuf::from(profile).join("AppData").join("Local"))
-        })?;
-    Some(base.join("rbu"))
-}
+pub use crate::footprint::rbu_local_dir;
 
 impl SystemPaths {
     /// Detect roots from environment variables, with conventional fallbacks.
@@ -55,16 +42,8 @@ impl SystemPaths {
         let env = |name: &str| std::env::var_os(name).map(PathBuf::from);
         let system_drive = env("SystemDrive").unwrap_or_else(|| PathBuf::from("C:"));
         let user_profile = env("USERPROFILE");
-        let local_appdata = env("LOCALAPPDATA").or_else(|| {
-            user_profile
-                .as_ref()
-                .map(|profile| profile.join(r"AppData\Local"))
-        });
-        let appdata = env("APPDATA").or_else(|| {
-            user_profile
-                .as_ref()
-                .map(|profile| profile.join(r"AppData\Roaming"))
-        });
+        let local_appdata = crate::footprint::local_appdata_dir();
+        let appdata = crate::footprint::roaming_appdata_dir();
         let program_data = env("PROGRAMDATA").or_else(|| Some(system_drive.join("ProgramData")));
         let public_root = Some(system_drive.join(r"Users\Public"));
         let scoop_root =
