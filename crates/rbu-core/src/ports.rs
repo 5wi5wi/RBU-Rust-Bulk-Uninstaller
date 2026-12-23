@@ -96,6 +96,10 @@ impl RegistryValue {
 /// Read-only registry access. The Windows implementation expands
 /// `REG_EXPAND_SZ` values and strips trailing NUL characters.
 pub trait RegistryReader: Send + Sync {
+    fn last_write_date(&self, _key: &RegistryKey) -> Option<time::Date> {
+        None
+    }
+
     fn subkeys(&self, key: &RegistryKey) -> Result<Vec<String>, RegistryError>;
     fn values(&self, key: &RegistryKey) -> Result<Vec<RegistryValue>, RegistryError>;
 
@@ -145,6 +149,10 @@ impl RegistryError {
 
 /// Minimal filesystem seam used by every provider and the orphan scanner.
 pub trait FileSystem: Send + Sync {
+    fn created_date(&self, _path: &Path) -> Option<time::Date> {
+        None
+    }
+
     fn read_dir(&self, path: &Path) -> io::Result<Vec<DirEntryInfo>>;
     fn read_to_string(&self, path: &Path) -> io::Result<String>;
     /// Read at most `limit` bytes from the start of a file. Used for bounded
@@ -211,6 +219,16 @@ pub struct DirEntryMeta {
 pub struct RealFileSystem;
 
 impl FileSystem for RealFileSystem {
+    fn created_date(&self, path: &Path) -> Option<time::Date> {
+        let timestamp = std::fs::symlink_metadata(path).ok()?.created().ok()?;
+        if timestamp <= std::time::UNIX_EPOCH || timestamp > std::time::SystemTime::now() {
+            return None;
+        }
+        let instant = time::OffsetDateTime::from(timestamp);
+        let offset = time::UtcOffset::local_offset_at(instant).unwrap_or(time::UtcOffset::UTC);
+        Some(instant.to_offset(offset).date())
+    }
+
     fn read_dir(&self, path: &Path) -> io::Result<Vec<DirEntryInfo>> {
         let mut entries = Vec::new();
         for entry in std::fs::read_dir(path)? {
@@ -486,6 +504,7 @@ pub struct MsiProduct {
     pub version: Option<String>,
     pub install_location: Option<PathBuf>,
     pub install_date: Option<time::Date>,
+    pub display_icon: Option<String>,
     pub is_system_component: bool,
 }
 
@@ -504,6 +523,8 @@ pub struct AppxPackageInfo {
     pub version: String,
     pub architecture: Architecture,
     pub install_location: Option<PathBuf>,
+    pub install_date: Option<time::Date>,
+    pub display_icon: Option<String>,
     pub is_framework: bool,
     pub is_resource_package: bool,
     pub is_bundle: bool,

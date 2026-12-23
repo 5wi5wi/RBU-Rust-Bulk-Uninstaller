@@ -98,6 +98,8 @@ pub struct AppEntry {
     pub publisher: Option<String>,
     pub version: Option<String>,
     pub install_date: Option<Date>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub install_date_estimated: bool,
     pub install_location: Option<PathBuf>,
     pub uninstall_string: Option<String>,
     pub quiet_uninstall_string: Option<String>,
@@ -110,6 +112,9 @@ pub struct AppEntry {
     pub certificate_status: CertificateStatus,
     pub source: AppSource,
     pub display_icon: Option<String>,
+    /// Artwork only. Unlike DisplayIcon, this never claims a folder for cleanup.
+    #[serde(skip)]
+    pub provider_icon: Option<String>,
     pub registry_key: Option<RegistryKey>,
     pub custom_note: Option<String>,
 }
@@ -123,6 +128,7 @@ impl AppEntry {
             publisher: None,
             version: None,
             install_date: None,
+            install_date_estimated: false,
             install_location: None,
             uninstall_string: None,
             quiet_uninstall_string: None,
@@ -135,6 +141,7 @@ impl AppEntry {
             certificate_status: CertificateStatus::Unchecked,
             source,
             display_icon: None,
+            provider_icon: None,
             registry_key: None,
             custom_note: None,
         }

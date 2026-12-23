@@ -17,6 +17,7 @@ pub mod http;
 pub mod icon;
 pub mod job;
 pub mod known_folders;
+mod local_file;
 pub mod monitor;
 pub mod msi;
 pub mod process;
@@ -32,6 +33,16 @@ pub mod startup;
 pub mod update;
 
 mod winrt;
+
+fn local_install_date(ticks: i64) -> Option<time::Date> {
+    let seconds = ticks.div_euclid(10_000_000) - 11_644_473_600;
+    let instant = time::OffsetDateTime::from_unix_timestamp(seconds).ok()?;
+    if seconds <= 0 || instant > time::OffsetDateTime::now_utc() {
+        return None;
+    }
+    let offset = time::UtcOffset::local_offset_at(instant).unwrap_or(time::UtcOffset::UTC);
+    Some(instant.to_offset(offset).date())
+}
 
 mod notify {
     use windows::Win32::Foundation::HWND;

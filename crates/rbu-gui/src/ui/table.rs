@@ -120,19 +120,9 @@ mod rows;
 pub(crate) use columns::SIZE_GUTTER;
 use columns::*;
 
-/// `(all_selected, some_selected)` for the header checkbox, counted against
-/// selectable (non-protected) visible rows: `select_all_filtered` skips
-/// protected apps, so they must not keep `all_selected` permanently false.
+#[cfg(test)]
 fn header_selection_state(model: &AppListModel) -> (bool, bool) {
-    let selectable_visible = model
-        .filtered_indices
-        .iter()
-        .filter(|index| !model.is_protected(&model.apps[**index].id))
-        .count();
-    let selected_visible = model.selected_visible();
-    let all_selected = selectable_visible > 0 && selected_visible == selectable_visible;
-    let some_selected = selected_visible > 0 && selected_visible < selectable_visible;
-    (all_selected, some_selected)
+    model.selection_state_in(model.filtered_indices.iter().copied())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -244,7 +234,11 @@ pub fn show(
             tokens.surface_subtle,
         );
 
-        let (all_selected, some_selected) = header_selection_state(model);
+        let (all_selected, some_selected) =
+            model.selection_state_in(flat.iter().filter_map(|row| match row {
+                FlatRow::App(index) => Some(*index),
+                FlatRow::Group(_) => None,
+            }));
 
         let mut header_bottom = None;
         let mut header_response: Option<egui::Response> = None;
@@ -685,6 +679,11 @@ mod tests {
             (true, false),
             "every selectable row is selected, so the header clears on the next click"
         );
+
+        model.toggle_selection("beta");
+        assert!(model.selected.contains("beta"));
+        model.toggle_select_all_filtered();
+        assert!(model.selected.is_empty());
 
         // No selectable rows at all: never vacuously all-selected.
         model.toggle_protected("alpha");
@@ -2003,7 +2002,7 @@ mod tests {
             "Registry",
             "2 apps · 3.0 KB",
             "MSI",
-            "1 apps · —",
+            "1 app",
             "Alpha",
             "Beta",
             "Gamma",

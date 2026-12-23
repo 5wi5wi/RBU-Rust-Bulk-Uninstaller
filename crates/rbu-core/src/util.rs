@@ -381,24 +381,42 @@ pub fn expand_env_vars(input: &str) -> String {
     output
 }
 
-/// Parse an install date in either `YYYYMMDD` or `YYYY-MM-DD` form.
+/// Parse compact and separated year-first installer dates without guessing a locale.
 pub fn parse_install_date(raw: &str) -> Option<Date> {
     let trimmed = raw.trim();
     let (year, month, day) = if trimmed.len() == 8 && trimmed.bytes().all(|b| b.is_ascii_digit()) {
-        (
-            trimmed[0..4].parse::<i32>().ok()?,
-            trimmed[4..6].parse::<u8>().ok()?,
-            trimmed[6..8].parse::<u8>().ok()?,
-        )
+        (&trimmed[..4], &trimmed[4..6], &trimmed[6..])
     } else {
-        let mut parts = trimmed.split('-');
-        (
-            parts.next()?.parse::<i32>().ok()?,
-            parts.next()?.parse::<u8>().ok()?,
-            parts.next()?.parse::<u8>().ok()?,
-        )
+        let separator = trimmed
+            .chars()
+            .nth(4)
+            .filter(|c| matches!(c, '-' | '/' | '.'))?;
+        let mut parts = trimmed.split(separator);
+        let fields = (parts.next()?, parts.next()?, parts.next()?);
+        if parts.next().is_some() {
+            return None;
+        }
+        fields
     };
-    Date::from_calendar_date(year, Month::try_from(month).ok()?, day).ok()
+    if year.len() != 4
+        || month.len() > 2
+        || day.len() > 2
+        || ![year, month, day]
+            .iter()
+            .all(|s| s.bytes().all(|b| b.is_ascii_digit()))
+    {
+        return None;
+    }
+    let year = year.parse().ok()?;
+    if year < 1970 {
+        return None;
+    }
+    Date::from_calendar_date(
+        year,
+        Month::try_from(month.parse::<u8>().ok()?).ok()?,
+        day.parse().ok()?,
+    )
+    .ok()
 }
 
 /// Best-effort extraction of an executable path from an uninstall command.
@@ -631,6 +649,18 @@ mod tests {
         let compact = parse_install_date("20240315").unwrap();
         let dashed = parse_install_date("2024-03-15").unwrap();
         assert_eq!(compact, dashed);
+        assert_eq!(parse_install_date("2024/3/15"), Some(compact));
+        assert_eq!(parse_install_date("2024.03.15"), Some(compact));
+        for invalid in [
+            "2023-02-29",
+            "2024-01-02-03",
+            "04/05/2026",
+            "00010101",
+            "2026/1.2",
+            "２024-03-15",
+        ] {
+            assert!(parse_install_date(invalid).is_none(), "{invalid}");
+        }
         assert!(parse_install_date("not a date").is_none());
         assert!(parse_install_date("2024-13-01").is_none());
     }

@@ -277,7 +277,7 @@ pub(super) fn row(
                 view.tokens.text,
                 FontId::monospace(11.5),
                 view.size_text.to_owned(),
-                "Estimated installed size",
+                "Estimated installed size. Updates, caches and shared files can change how much space uninstalling will free.",
             ),
             None => (
                 view.tokens.text_faint,
@@ -302,7 +302,15 @@ pub(super) fn row(
     if view.columns.install_date {
         row.col(|ui| {
             if view.app.install_date.is_some() {
-                ui.label(mono(ui, view.date_text, view.tokens.text_muted));
+                let response = ui.label(mono(ui, view.date_text, view.tokens.text_muted));
+                if view.app.install_date_estimated {
+                    response.on_hover_text(match view.app.source {
+                        AppSource::AppX => "Windows reports when this package was installed or last updated.",
+                        AppSource::Chocolatey | AppSource::Scoop => "Estimated from when the package folder was created. Moving or updating it can change this date.",
+                        AppSource::Steam => "Estimated from when Steam created the local game manifest.",
+                        _ => "Estimated from the last change to the uninstall registry entry. Updates and repairs can change this date.",
+                    });
+                }
             } else {
                 ui.label(
                     RichText::new(view.date_text)
@@ -498,7 +506,11 @@ pub(super) fn group_header(
         ));
         let label_x = table_rect.left() + 30.0;
         let label_galley = painter.layout_no_wrap(
-            header.label.clone(),
+            if matches!(header.key.as_str(), "recent:new" | "recent:store") {
+                format!("{} (today and the previous 7 days)", header.label)
+            } else {
+                header.label.clone()
+            },
             FontId::new(12.5, theme::semibold_family()),
             tokens.text,
         );
@@ -508,10 +520,14 @@ pub(super) fn group_header(
             label_galley,
             tokens.text,
         );
+        let size = header
+            .total_bytes
+            .map(|bytes| format!(" · {}", crate::state::view_model::format_size(Some(bytes))))
+            .unwrap_or_default();
         let summary_text = format!(
-            "{} apps · {}",
+            "{} {}{size}",
             header.count,
-            crate::state::view_model::format_size(header.total_bytes)
+            if header.count == 1 { "app" } else { "apps" }
         );
         let summary_galley =
             painter.layout_no_wrap(summary_text, FontId::monospace(10.5), tokens.text_muted);

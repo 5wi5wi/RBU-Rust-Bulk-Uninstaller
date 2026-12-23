@@ -550,6 +550,9 @@ fn body(
     field(ui, "Version", app.version.as_deref().unwrap_or("—"), true);
     field(ui, "Size", &format_size(app.estimated_size_bytes), true);
     field(ui, "Installed", &format_date(app.install_date), true);
+    if app.install_date_estimated {
+        ui.weak("Installation date estimated from Windows metadata.");
+    }
     field(ui, "Source", source_label(app.source), false);
     field(ui, "Installer", installer_label(app.installer_type), false);
     field(

@@ -109,6 +109,7 @@ pub struct WindowPlacement {
     pub width: f32,
     pub height: f32,
     pub maximized: bool,
+    pub native_scale: Option<f32>,
 }
 
 impl WindowPlacement {
@@ -119,10 +120,49 @@ impl WindowPlacement {
     /// monitor was disconnected) is recentered on the primary monitor.
     #[must_use]
     pub fn sanitized(self) -> Option<Self> {
-        self.sanitized_with(
-            rbu_win32::monitor::rect_is_on_any_monitor,
-            rbu_win32::monitor::primary_work_area,
+        use rbu_win32::monitor::{primary_work_area, rect_is_on_any_monitor, scale_for_rect};
+        let mut rescue_scale = None;
+        let valid = self.sanitized_with(rect_is_on_any_monitor, || {
+            let work = primary_work_area()?;
+            let scale = scale_for_rect(work).unwrap_or(1.0);
+            rescue_scale = Some(scale);
+            Some(work.in_points(scale))
+        })?;
+        if rescue_scale.is_some() {
+            return Some(Self {
+                native_scale: rescue_scale,
+                ..valid
+            });
+        }
+        let scale = scale_for_rect(valid.physical_rect()).unwrap_or(1.0);
+        Some(valid.on_display(scale))
+    }
+
+    pub(crate) fn launch_position(self, live_pixels_per_point: f32) -> egui::Pos2 {
+        let anchor = self.physical_rect();
+        egui::pos2(
+            anchor.left as f32 / live_pixels_per_point,
+            anchor.top as f32 / live_pixels_per_point,
         )
+    }
+
+    fn physical_rect(self) -> rbu_win32::monitor::ScreenRect {
+        let scale = self.native_scale.unwrap_or(1.0);
+        rbu_win32::monitor::ScreenRect::from_xywh(
+            (self.x * scale).round() as i32,
+            (self.y * scale).round() as i32,
+            (self.width * scale).round() as i32,
+            (self.height * scale).round() as i32,
+        )
+    }
+
+    fn on_display(mut self, scale: f32) -> Self {
+        if let Some(old) = self.native_scale {
+            self.x *= old / scale;
+            self.y *= old / scale;
+        }
+        self.native_scale = Some(scale);
+        self
     }
 
     /// `sanitized` with the monitor facts injected, so tests never depend on
@@ -137,6 +177,7 @@ impl WindowPlacement {
             .iter()
             .all(|value| value.is_finite());
         if !finite
+            || self.native_scale.is_some_and(|s| !(0.5..=8.0).contains(&s))
             || self.x <= MINIMIZED_WINDOW_COORD
             || self.y <= MINIMIZED_WINDOW_COORD
             || !(MIN_WINDOW_WIDTH..=SAFE_WINDOW_COORD).contains(&self.width)
@@ -151,15 +192,7 @@ impl WindowPlacement {
         if visible_width < MIN_VISIBLE_COORD || visible_height < MIN_VISIBLE_COORD {
             return None;
         }
-        // Values are already within ±SAFE_WINDOW_COORD and capped sizes, so
-        // the i32 conversion cannot overflow; `from_xywh` saturates anyway.
-        let rect = rbu_win32::monitor::ScreenRect::from_xywh(
-            self.x as i32,
-            self.y as i32,
-            self.width as i32,
-            self.height as i32,
-        );
-        if on_any_monitor(rect) {
+        if on_any_monitor(self.physical_rect()) {
             return Some(self);
         }
         let work = primary_work_area()?;
@@ -179,6 +212,7 @@ impl WindowPlacement {
             width,
             height,
             maximized: self.maximized,
+            native_scale: None,
         })
     }
 }
@@ -437,7 +471,10 @@ pub fn load_state(path: &Path) -> LoadOutcome {
             },
         },
         Err(error) if error.kind() == io::ErrorKind::NotFound => LoadOutcome {
-            state: PersistedState::default(),
+            state: PersistedState {
+                group_by: GroupBy::Recent,
+                ..Default::default()
+            },
             warning: None,
         },
         Err(error) => LoadOutcome {
@@ -484,6 +521,7 @@ mod tests {
             y: 160.0,
             width: 1280.0,
             height: 800.0,
+            native_scale: None,
             maximized: false,
         }
     }
@@ -818,6 +856,7 @@ mod tests {
                 y,
                 width,
                 height,
+                native_scale: None,
                 maximized: false,
             };
             assert_eq!(broken.sanitized(), None, "{x},{y},{width},{height}");
@@ -880,6 +919,7 @@ mod tests {
             y: 200.0,
             width: 1280.0,
             height: 800.0,
+            native_scale: None,
             maximized: false,
         };
         let recentered = stale.sanitized_with(
@@ -904,6 +944,7 @@ mod tests {
                 y: 120.0,
                 width: 1280.0,
                 height: 800.0,
+                native_scale: None,
                 maximized: false,
             })
         );
@@ -920,6 +961,7 @@ mod tests {
                 y: 120.0,
                 width: 1280.0,
                 height: 800.0,
+                native_scale: None,
                 maximized: true,
             })
         );
@@ -932,6 +974,7 @@ mod tests {
             y: 200.0,
             width: 2560.0,
             height: 1200.0,
+            native_scale: None,
             maximized: false,
         };
         assert_eq!(
@@ -941,6 +984,7 @@ mod tests {
                 y: 0.0,
                 width: 1920.0,
                 height: 1040.0,
+                native_scale: None,
                 maximized: false,
             })
         );
@@ -959,6 +1003,7 @@ mod tests {
                 y: 50.0,
                 width: 1920.0,
                 height: 1040.0,
+                native_scale: None,
                 maximized: false,
             })
         );
@@ -1019,7 +1064,13 @@ mod tests {
     fn missing_file_uses_defaults() {
         let dir = tempfile::tempdir().unwrap();
         let loaded = load_state(&dir.path().join("missing.json"));
-        assert_eq!(loaded.state, PersistedState::default());
+        assert_eq!(
+            loaded.state,
+            PersistedState {
+                group_by: GroupBy::Recent,
+                ..Default::default()
+            }
+        );
         assert!(loaded.state.show_treemap);
         assert!(loaded.warning.is_none());
     }
@@ -1047,6 +1098,40 @@ mod tests {
         let loaded = load_state(&path);
         assert!(loaded.warning.is_some());
         assert!(loaded.state.notes.is_empty());
+    }
+
+    #[test]
+    fn display_scale_keeps_the_physical_anchor_and_logical_size() {
+        for scale in [1.0, 1.25, 1.5, 2.0] {
+            let saved = WindowPlacement {
+                x: -1200.0,
+                y: 80.0,
+                width: 1000.0,
+                height: 680.0,
+                native_scale: Some(scale),
+                maximized: false,
+            };
+            let physical = saved.physical_rect();
+            assert_eq!(physical.left, (-1200.0 * scale) as i32);
+            assert_eq!(physical.width(), (1000.0 * scale) as i32);
+            let moved = saved.on_display(1.5);
+            assert_eq!(moved.physical_rect().left, physical.left);
+            assert_eq!(moved.physical_rect().top, physical.top);
+            let launch = saved.launch_position(1.5);
+            assert_eq!((launch.x * 1.5).round() as i32, physical.left);
+            assert_eq!((launch.y * 1.5).round() as i32, physical.top);
+            assert_eq!(moved.width, 1000.0);
+            assert_eq!(moved.height, 680.0);
+        }
+    }
+
+    #[test]
+    fn recent_is_the_first_run_default_but_explicit_none_is_preserved() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("gui-state.json");
+        assert_eq!(load_state(&path).state.group_by, GroupBy::Recent);
+        std::fs::write(&path, r#"{"version":1,"group_by":"none"}"#).unwrap();
+        assert_eq!(load_state(&path).state.group_by, GroupBy::None);
     }
 
     #[test]
@@ -1130,6 +1215,7 @@ mod tests {
         assert_eq!(json["group_by"], "install_date");
         for (variant, name) in [
             (GroupBy::None, "none"),
+            (GroupBy::Recent, "recent"),
             (GroupBy::Source, "source"),
             (GroupBy::Publisher, "publisher"),
             (GroupBy::Certificate, "certificate"),

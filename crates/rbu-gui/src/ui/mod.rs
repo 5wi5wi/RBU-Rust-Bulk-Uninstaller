@@ -291,7 +291,17 @@ pub fn app_icon(
     requests: &Sender<IconRequest>,
 ) {
     if let Some(texture) = icons.texture(&app.id) {
-        ui.add(egui::Image::new(texture).fit_to_exact_size(Vec2::splat(size)));
+        let mut image = egui::Image::new(texture).fit_to_exact_size(Vec2::splat(size));
+        let dark = ui.visuals().dark_mode;
+        if icons.needs_backdrop(&app.id, dark) {
+            image = image
+                .bg_fill(egui::Color32::from_gray(if dark { 190 } else { 80 }))
+                .corner_radius(3.0);
+        }
+        let response = ui.add(image);
+        if let Some(hint) = icons.fallback_hint(&app.id) {
+            response.on_hover_text(hint);
+        }
         return;
     }
     initial_tile(ui, &app.display_name, size, false).on_hover_text(&app.display_name);

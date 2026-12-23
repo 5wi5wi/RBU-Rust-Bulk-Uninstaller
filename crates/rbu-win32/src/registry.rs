@@ -56,6 +56,33 @@ impl Win32Registry {
 }
 
 impl RegistryReader for Win32Registry {
+    fn last_write_date(&self, key: &RegistryKey) -> Option<time::Date> {
+        let handle = open_key(key).ok()?;
+        let mut stamp = windows::Win32::Foundation::FILETIME::default();
+        // SAFETY: handle stays open and stamp is writable for the call.
+        unsafe {
+            windows::Win32::System::Registry::RegQueryInfoKeyW(
+                handle.0,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                Some(&mut stamp),
+            )
+            .ok()
+            .ok()?;
+        }
+        crate::local_install_date(
+            (i64::from(stamp.dwHighDateTime) << 32) | i64::from(stamp.dwLowDateTime),
+        )
+    }
+
     fn subkeys(&self, key: &RegistryKey) -> Result<Vec<String>, RegistryError> {
         let hkey = open_key(key)?;
         let mut names = Vec::new();
