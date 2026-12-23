@@ -32,7 +32,7 @@ AppUpdatesURL=https://github.com/5wi5wi/RBU-Rust-Bulk-Uninstaller
 DefaultDirName={autopf}\RBU
 DisableProgramGroupPage=yes
 PrivilegesRequired=lowest
-PrivilegesRequiredOverridesAllowed=dialog
+PrivilegesRequiredOverridesAllowed=dialog commandline
 MinVersion=10.0
 OutputDir={#OutputDir}
 OutputBaseFilename={#OutputBaseFilename}
@@ -222,13 +222,17 @@ begin
     else
     begin
       UpdatePath(HKCU, EnvironmentKeyHKCU, Entry, True);
-      UpdatePath(HKLM, EnvironmentKeyHKLM, Entry, False);
     end;
   end
   else
   begin
-    UpdatePath(HKCU, EnvironmentKeyHKCU, Entry, False);
-    UpdatePath(HKLM, EnvironmentKeyHKLM, Entry, False);
+    if IsAdminInstallMode then
+    begin
+      UpdatePath(HKLM, EnvironmentKeyHKLM, Entry, False);
+      UpdatePath(HKCU, EnvironmentKeyHKCU, Entry, False);
+    end
+    else
+      UpdatePath(HKCU, EnvironmentKeyHKCU, Entry, False);
   end;
 end;
 
@@ -422,8 +426,10 @@ begin
     Exit;
 
   Entry := ExpandConstant('{app}');
-  UpdatePath(HKCU, EnvironmentKeyHKCU, Entry, False);
-  UpdatePath(HKLM, EnvironmentKeyHKLM, Entry, False);
+  if IsAdminInstallMode then
+    UpdatePath(HKLM, EnvironmentKeyHKLM, Entry, False)
+  else
+    UpdatePath(HKCU, EnvironmentKeyHKCU, Entry, False);
 
   CleanupLegacyTempUpdaters;
 
