@@ -12,6 +12,7 @@ pub mod dedupe;
 pub mod engine;
 pub mod error;
 pub mod export;
+pub mod footprint;
 pub mod force;
 pub mod heuristics;
 pub mod hooks;
@@ -49,6 +50,7 @@ pub use error::ProviderError;
 pub use export::{
     app_id_list, csv_bytes, installer_name, json_bytes, parse_app_id_list, source_name,
 };
+pub use footprint::{rbu_local_dir, CleanupMode, CleanupRoots, FootprintCategory, SelfCleanReport};
 pub use force::{force_eligibility, ForceIneligibility};
 pub use heuristics::InstallerHeuristics;
 pub use hooks::{run_hook, validate_hook, HookConfig, HookOutcome, HookPhase};
@@ -60,7 +62,7 @@ pub use model::{
     AppEntry, AppSource, Architecture, CertificateStatus, DiscoveryReport, InstallerType,
     ProviderFailure, QuietSupport,
 };
-pub use paths::{rbu_local_dir, SystemPaths};
+pub use paths::SystemPaths;
 pub use ports::{
     AppProvider, AppxPackageInfo, AppxPackageSource, DeleteMode, DirEntryInfo, DirEntryMeta,
     ElevationError, ElevationService, FileRemover, FileSystem, FileWriter, KnownFolder,

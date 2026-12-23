@@ -46,6 +46,9 @@ pub enum Command {
     RestorePoint(RestorePointArgs),
     /// Check for a newer RBU release, or apply it.
     Update(UpdateArgs),
+    /// Remove RBU's own caches, temp files, or all saved user data.
+    #[command(name = "self-clean")]
+    SelfClean(SelfCleanArgs),
 }
 
 /// Field `--sort` orders the application list by.
@@ -207,6 +210,24 @@ pub struct ProgramFilesArgs {
     pub permanent: bool,
     #[arg(long)]
     pub dry_run: bool,
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct SelfCleanArgs {
+    /// Preview what would be removed without deleting anything.
+    #[arg(long)]
+    pub dry_run: bool,
+    /// Remove only runtime caches and stale updater temp files; keep saved user data.
+    #[arg(long, conflicts_with = "all")]
+    pub cache_only: bool,
+    /// Remove all RBU user data, logs/history, registry backups, caches, and temp files.
+    #[arg(long, conflicts_with = "cache_only")]
+    pub all: bool,
+    /// Confirm the full wipe requested by --all.
+    #[arg(long)]
+    pub yes: bool,
     #[arg(long)]
     pub json: bool,
 }
@@ -403,6 +424,32 @@ mod tests {
             Command::Uninstall(args) => assert!(args.kill_locking),
             _ => panic!("wrong command"),
         }
+    }
+
+    #[test]
+    fn parses_self_clean_modes() {
+        let dry = Cli::try_parse_from(["rbu", "self-clean", "--dry-run"]).unwrap();
+        match dry.command {
+            Command::SelfClean(args) => {
+                assert!(args.dry_run);
+                assert!(!args.cache_only);
+                assert!(!args.all);
+                assert!(!args.yes);
+            }
+            _ => panic!("wrong command"),
+        }
+
+        let all = Cli::try_parse_from(["rbu", "self-clean", "--all", "--yes"]).unwrap();
+        match all.command {
+            Command::SelfClean(args) => {
+                assert!(args.all);
+                assert!(args.yes);
+                assert!(!args.cache_only);
+            }
+            _ => panic!("wrong command"),
+        }
+
+        assert!(Cli::try_parse_from(["rbu", "self-clean", "--cache-only", "--all"]).is_err());
     }
 
     #[test]

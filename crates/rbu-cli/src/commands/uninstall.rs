@@ -394,8 +394,7 @@ fn run_cleanup(
         .local_appdata
         .as_ref()
         .map(|root: &std::path::PathBuf| {
-            root.join("rbu")
-                .join("backups")
+            rbu_core::footprint::backups_root_in(root)
                 .join(format!("uninstall-{}", crate::commands::unix_seconds()))
         });
     let options = CleanupOptions {

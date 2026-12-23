@@ -521,6 +521,10 @@ impl RbuApp {
                     if self.update_ui.on_ready() {
                         let _ = self.command_tx.send(GuiCommand::ApplyPreparedUpdate);
                         tracing::info!(version = %prepared.plan.version, "update verified");
+                    } else {
+                        // The user cancelled while the final chunks were verified.
+                        // Ask the worker to discard the prepared staging directory.
+                        let _ = self.command_tx.send(GuiCommand::CancelUpdateDownload);
                     }
                 }
                 GuiEvent::UpdateFailed(message) => {

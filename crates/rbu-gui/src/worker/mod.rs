@@ -1181,9 +1181,7 @@ fn run_worker(ctx: Context, commands: Receiver<GuiCommand>, events: Sender<GuiEv
                 if let Some(job) = update_job.take() {
                     let _ = job.handle.join();
                 }
-                if let Ok(mut slot) = prepared_slot.lock() {
-                    *slot = None;
-                }
+                discard_prepared_update(&prepared_slot);
                 let target = match update::detect_target() {
                     Ok(target) => target,
                     Err(message) => {
@@ -1238,6 +1236,7 @@ fn run_worker(ctx: Context, commands: Receiver<GuiCommand>, events: Sender<GuiEv
                 if let Some(job) = &update_job {
                     job.cancel.store(true, Ordering::Relaxed);
                 }
+                discard_prepared_update(&prepared_slot);
             }
             GuiCommand::ApplyPreparedUpdate => {
                 let prepared = prepared_slot.lock().ok().and_then(|mut slot| slot.take());
@@ -1251,16 +1250,21 @@ fn run_worker(ctx: Context, commands: Receiver<GuiCommand>, events: Sender<GuiEv
                 };
                 match update::apply_update(&prepared, runtime.elevated) {
                     Ok(()) => emit(&ctx, &events, GuiEvent::UpdateApplied),
-                    Err(message) => {
-                        if let Ok(mut slot) = prepared_slot.lock() {
-                            *slot = Some(prepared);
-                        }
-                        emit(&ctx, &events, GuiEvent::UpdateFailed(message));
-                    }
+                    Err(message) => emit(&ctx, &events, GuiEvent::UpdateFailed(message)),
                 }
             }
-            GuiCommand::Shutdown => return,
+            GuiCommand::Shutdown => {
+                discard_prepared_update(&prepared_slot);
+                return;
+            }
         }
+    }
+}
+
+fn discard_prepared_update(slot: &Mutex<Option<PreparedUpdate>>) {
+    let prepared = slot.lock().ok().and_then(|mut slot| slot.take());
+    if let Some(prepared) = prepared {
+        let _ = std::fs::remove_dir_all(&prepared.temp_dir);
     }
 }
 

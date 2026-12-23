@@ -450,7 +450,7 @@ impl CleanupEngine {
         if let Some(root) = &self.options.backup_root {
             return Some(root.clone());
         }
-        let base = self.paths.local_appdata.as_ref()?.join(r"rbu\backups");
+        let base = crate::footprint::backups_root_in(self.paths.local_appdata.as_ref()?);
         Some(base.join(time::OffsetDateTime::now_utc().unix_timestamp().to_string()))
     }
 }

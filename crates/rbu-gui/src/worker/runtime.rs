@@ -146,8 +146,7 @@ impl GuiRuntime {
 
     pub fn backup_root(&self) -> Option<PathBuf> {
         self.paths.local_appdata.clone().map(|root| {
-            root.join("rbu")
-                .join("backups")
+            rbu_core::footprint::backups_root_in(&root)
                 .join(format!("gui-uninstall-{}", now_seconds()))
         })
     }

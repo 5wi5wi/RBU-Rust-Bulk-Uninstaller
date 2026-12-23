@@ -272,6 +272,6 @@ pub use signature::Win32SignatureVerifier;
 pub use startup::{scheduled_task_location, scheduled_task_scope, Win32StartupStore};
 pub use update::{
     cleanup_stale_update_temp, cleanup_stale_update_temp_in, installer_arguments, installer_launch,
-    launch_installer, launch_installer_checked, spawn_portable_update, InstallerLaunch,
-    StagingGuard, UpdateLaunchError,
+    launch_installer, launch_installer_checked, spawn_installer_update_cleanup,
+    spawn_portable_update, InstallerLaunch, StagingGuard, UpdateLaunchError,
 };
