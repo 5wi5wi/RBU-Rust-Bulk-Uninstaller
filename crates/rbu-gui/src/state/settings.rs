@@ -21,7 +21,7 @@ pub const INSPECTOR_WIDTH_DEFAULT: f32 = 340.0;
 pub const INSPECTOR_WIDTH_MIN: f32 = 300.0;
 pub const INSPECTOR_WIDTH_MAX: f32 = 420.0;
 /// Default and clamp bounds for the resizable, collapsible Disk Footprint panel.
-pub const TREEMAP_HEIGHT_DEFAULT: f32 = 112.0;
+pub const TREEMAP_HEIGHT_DEFAULT: f32 = 160.0;
 pub const TREEMAP_HEIGHT_MIN: f32 = 96.0;
 pub const TREEMAP_HEIGHT_MAX: f32 = 360.0;
 
