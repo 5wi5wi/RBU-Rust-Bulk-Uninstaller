@@ -18,7 +18,6 @@
     <a href="https://www.rust-lang.org/"><img src="https://img.shields.io/badge/Built_with-Rust-000000?style=for-the-badge&amp;logo=rust&amp;logoColor=white" alt="Built with Rust"></a>
   </p>
   <!-- Pending listings: uncomment each line once the package is live.
-    <img src="https://img.shields.io/badge/Rustyard-RBU-6f42c1?style=for-the-badge" alt="Rustyard">
     <img src="https://img.shields.io/badge/Scoop-RBU-2f81f7?style=for-the-badge" alt="Scoop">
     <img src="https://img.shields.io/badge/WinGet-RBU-0078D4?style=for-the-badge" alt="WinGet">
   -->
