@@ -179,6 +179,7 @@ fn finalize(
         display,
         size_bytes,
         confidence: assessment.level,
+        hard_blocked: assessment.hard_blocked,
         reasons: assessment.reasons,
         selected_by_default: !manual_only
             && !assessment.hard_blocked
@@ -226,6 +227,7 @@ fn merge(candidates: &mut BTreeMap<String, JunkCandidate>, candidate: JunkCandid
             existing.selected_by_default =
                 existing.selected_by_default || candidate.selected_by_default;
             existing.manual_only = existing.manual_only || candidate.manual_only;
+            existing.hard_blocked = existing.hard_blocked || candidate.hard_blocked;
             existing.reparse_point = existing.reparse_point || candidate.reparse_point;
             existing.size_bytes = existing.size_bytes.or(candidate.size_bytes);
         }

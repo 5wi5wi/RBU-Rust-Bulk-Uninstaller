@@ -110,12 +110,29 @@ pub(super) fn show(
         );
         ui.add_space(8.0);
     }
+    let has_risky = wizard.leftovers.iter().any(is_risky);
+    let risky_unlocked = wizard.leftover_risky_unlocked;
     ui.horizontal(|ui| {
         if secondary_button(ui, "Select safe").clicked() {
             wizard.select_safe_leftovers();
         }
         if ghost_button(ui, "Clear").clicked() {
             wizard.clear_leftovers();
+        }
+        if has_risky {
+            let label = if risky_unlocked {
+                "Lock risky items"
+            } else {
+                "Unlock risky items"
+            };
+            if ghost_button(ui, label)
+                .on_hover_text(
+                    "Bad-rated candidates stay unselected by default. Unlock to select only the ones you have verified.",
+                )
+                .clicked()
+            {
+                wizard.set_leftover_risky_unlocked(!risky_unlocked);
+            }
         }
         ui.add_space(6.0);
         ui.label(
@@ -128,6 +145,14 @@ pub(super) fn show(
             .color(tokens.text_muted),
         );
     });
+    if wizard.leftover_risky_unlocked {
+        ui.add_space(6.0);
+        notice(
+            ui,
+            Tone::Danger,
+            "Risky items are unlocked. Bad-rated candidates are excluded from Select safe; review each reason before selecting it.",
+        );
+    }
     ui.add_space(6.0);
 
     let mut toggled = None;
@@ -150,14 +175,37 @@ pub(super) fn show(
                 ui.add_space(4.0);
                 for index in indices {
                     let candidate = &wizard.leftovers[index];
-                    let selectable = is_selectable(candidate);
+                    let selectable = wizard.leftover_is_selectable(candidate);
                     let selected = wizard.leftover_selected.contains(&candidate.id);
+                    let reason = candidate
+                        .reasons
+                        .first()
+                        .cloned()
+                        .unwrap_or_else(|| candidate.id.clone());
+                    // The path is what gets truncated, so it leads the tooltip.
+                    let tooltip = format!("{}\n{reason}", candidate.display);
                     ui.horizontal(|ui| {
                         let response = ui
                             .add_enabled_ui(selectable, |ui| {
                                 fluent_checkbox(ui, selected, false, "Select leftover candidate")
                             })
                             .inner;
+                        let response = if selectable {
+                            response
+                        } else if candidate.hard_blocked {
+                            response.on_disabled_hover_text(format!(
+                                "Blocked: {reason}\n{}",
+                                candidate.display
+                            ))
+                        } else if is_risky(candidate) {
+                            response.on_disabled_hover_text(
+                                "Risky item locked. Use \"Unlock risky items\" in the toolbar to select it.",
+                            )
+                        } else {
+                            response.on_disabled_hover_text(
+                                "This candidate is handled by its manual-review action.",
+                            )
+                        };
                         if response.clicked() {
                             toggled = Some(candidate.id.clone());
                         }
@@ -166,13 +214,6 @@ pub(super) fn show(
                                 .size(11.0)
                                 .color(tokens.text_muted),
                         );
-                        let reason = candidate
-                            .reasons
-                            .first()
-                            .cloned()
-                            .unwrap_or_else(|| candidate.id.clone());
-                        // The path is what gets truncated, so it leads the tooltip.
-                        let tooltip = format!("{}\n{reason}", candidate.display);
                         ui.add(
                             egui::Label::new(
                                 RichText::new(&candidate.display)
@@ -206,6 +247,17 @@ pub(super) fn show(
                             }
                         });
                     });
+                    if candidate.hard_blocked {
+                        ui.horizontal(|ui| {
+                            ui.add_space(24.0);
+                            ui.label(
+                                RichText::new(hard_block_summary(candidate))
+                                    .size(11.0)
+                                    .color(tokens.text_muted),
+                            )
+                            .on_hover_text(reason);
+                        });
+                    }
                     // Services and scheduled tasks are never deleted
                     // automatically: the row carries the repair action instead.
                     if candidate.manual_only {
@@ -238,6 +290,25 @@ pub(super) fn show(
         apply_manual_request(wizard, commands, &candidate_id, request);
     }
 
+    let has_cleanable = wizard
+        .leftovers
+        .iter()
+        .any(|candidate| !candidate.hard_blocked && !candidate.manual_only);
+    if !has_cleanable {
+        let all_hard_blocked = wizard
+            .leftovers
+            .iter()
+            .all(|candidate| candidate.hard_blocked);
+        notice(
+            ui,
+            Tone::Neutral,
+            if all_hard_blocked {
+                "All remaining candidates are blocked shared/system items, so Clean is disabled."
+            } else {
+                "Only blocked or manual-review candidates remain, so Clean is disabled; use the row actions above."
+            },
+        );
+    }
     ui.add_space(8.0);
     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
         let candidate_ids: Vec<String> = wizard
@@ -257,6 +328,7 @@ pub(super) fn show(
                 .send(GuiCommand::Cleanup {
                     candidate_ids,
                     backup_registry,
+                    allow_risky: wizard.leftover_risky_unlocked,
                     schedule_reboot_delete: false,
                 })
                 .is_err()
@@ -275,6 +347,25 @@ pub(super) fn show(
             wizard.close();
         }
     });
+}
+
+/// Short inline explanation for a permanently blocked row, with the full
+/// safety reason available in its hover tooltip.
+fn hard_block_summary(candidate: &rbu_core::JunkCandidate) -> &'static str {
+    let reason = candidate
+        .reasons
+        .first()
+        .map(|reason| reason.to_ascii_lowercase())
+        .unwrap_or_default();
+    if reason.contains("symlink") || reason.contains("junction") {
+        "Blocked: symlink or junction"
+    } else if reason.contains("overlaps") || reason.contains("still-installed") {
+        "Blocked: used by an installed app"
+    } else if reason.contains("generic") {
+        "Blocked: generic name"
+    } else {
+        "Blocked: shared/system path"
+    }
 }
 
 /// Whether disabling a task must wait for elevation.
@@ -441,8 +532,136 @@ fn apply_manual_request(
 
 #[cfg(test)]
 mod tests {
-    use super::disable_task_blocked;
-    use rbu_core::StartupScope;
+    use super::{disable_task_blocked, show};
+    use crate::state::settings::ThemeSetting;
+    use crate::state::wizard::{sample_candidate, WizardState};
+    use crate::test_support::texts;
+    use crate::worker::GuiCommand;
+    use egui::{Context, Event, FullOutput, Modifiers, PointerButton, Pos2, RawInput, Rect, Vec2};
+    use rbu_core::{ConfidenceLevel, JunkKind, StartupScope};
+    use std::sync::mpsc;
+
+    const VIEW: Vec2 = Vec2::new(1100.0, 900.0);
+
+    fn context() -> Context {
+        let ctx = Context::default();
+        crate::theme::install_fonts(&ctx);
+        let mut applied_theme = None;
+        let mut applied_dark = None;
+        let _ = crate::theme::apply(
+            &ctx,
+            ThemeSetting::Light,
+            &mut applied_theme,
+            &mut applied_dark,
+        );
+        let active = ctx.theme();
+        let mut style = (*ctx.style_of(active)).clone();
+        style.animation_time = 0.0;
+        ctx.set_style_of(active, style);
+        ctx
+    }
+
+    fn frame(
+        ctx: &Context,
+        wizard: &mut WizardState,
+        commands: &mpsc::Sender<GuiCommand>,
+        events: Vec<Event>,
+    ) -> FullOutput {
+        ctx.run_ui(
+            RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, VIEW)),
+                events,
+                ..Default::default()
+            },
+            |ui| show(ui, wizard, commands, false),
+        )
+    }
+
+    fn render(
+        ctx: &Context,
+        wizard: &mut WizardState,
+        commands: &mpsc::Sender<GuiCommand>,
+    ) -> FullOutput {
+        let _ = frame(ctx, wizard, commands, Vec::new());
+        frame(ctx, wizard, commands, Vec::new())
+    }
+
+    fn pointer_button(pos: Pos2, pressed: bool) -> Event {
+        Event::PointerButton {
+            pos,
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        }
+    }
+
+    fn click(
+        ctx: &Context,
+        wizard: &mut WizardState,
+        commands: &mpsc::Sender<GuiCommand>,
+        pos: Pos2,
+    ) -> FullOutput {
+        let _ = frame(ctx, wizard, commands, vec![Event::PointerMoved(pos)]);
+        let _ = frame(ctx, wizard, commands, vec![pointer_button(pos, true)]);
+        frame(ctx, wizard, commands, vec![pointer_button(pos, false)])
+    }
+
+    fn text_center(shapes: &[egui::epaint::ClippedShape], label: &str) -> Pos2 {
+        texts(shapes)
+            .into_iter()
+            .find(|(text, _)| text == label)
+            .map(|(_, rect)| rect.center())
+            .unwrap_or_else(|| panic!("missing painted text {label:?}"))
+    }
+
+    fn checkbox_center(shapes: &[egui::epaint::ClippedShape], display: &str) -> Pos2 {
+        let label_rect = texts(shapes)
+            .into_iter()
+            .find(|(text, _)| text == display)
+            .map(|(_, rect)| rect)
+            .unwrap_or_else(|| panic!("missing candidate row {display:?}"));
+        shapes
+            .iter()
+            .filter_map(|clipped| match &clipped.shape {
+                egui::Shape::Rect(rect)
+                    if (rect.rect.width() - 16.0).abs() < 0.01
+                        && (rect.rect.height() - 16.0).abs() < 0.01 =>
+                {
+                    Some(rect.rect.center())
+                }
+                _ => None,
+            })
+            .min_by(|a, b| {
+                (a.y - label_rect.center().y)
+                    .abs()
+                    .total_cmp(&(b.y - label_rect.center().y).abs())
+            })
+            .expect("candidate checkbox")
+    }
+
+    fn path_candidate(
+        id: &str,
+        display: &str,
+        confidence: ConfidenceLevel,
+        hard_blocked: bool,
+    ) -> rbu_core::JunkCandidate {
+        let mut candidate = sample_candidate(id, JunkKind::InstallDirectory, confidence, false);
+        candidate.display = display.into();
+        candidate.hard_blocked = hard_blocked;
+        candidate.selected_by_default = confidence != ConfidenceLevel::Bad;
+        candidate.reasons = vec![if hard_blocked {
+            "registry key is inside protected subtree software\\microsoft".into()
+        } else {
+            "tree contains .dll or .sys outside the app's own install directory".into()
+        }];
+        candidate
+    }
+
+    fn leftover_wizard(candidates: Vec<rbu_core::JunkCandidate>) -> WizardState {
+        let mut wizard = WizardState::default();
+        wizard.on_leftovers(candidates, Vec::new());
+        wizard
+    }
 
     #[test]
     fn disable_task_gate_blocks_non_user_scopes_when_unelevated() {
@@ -452,5 +671,176 @@ mod tests {
         assert!(!disable_task_blocked(None, true));
         assert!(!disable_task_blocked(Some(StartupScope::Machine), true));
         assert!(!disable_task_blocked(Some(StartupScope::User), true));
+    }
+
+    #[test]
+    fn clicking_a_candidate_checkbox_selects_it_and_enables_clean() {
+        let ctx = context();
+        let (commands, received) = mpsc::channel();
+        let display = r"C:\Program Files\Good";
+        let mut wizard = leftover_wizard(vec![path_candidate(
+            "junk:good",
+            display,
+            ConfidenceLevel::Good,
+            false,
+        )]);
+        wizard.clear_leftovers();
+
+        let output = render(&ctx, &mut wizard, &commands);
+        assert!(wizard.leftover_selected.is_empty());
+        let checkbox = checkbox_center(&output.shapes, display);
+        let _ = click(&ctx, &mut wizard, &commands, checkbox);
+
+        assert!(wizard.leftover_selected.contains("junk:good"));
+        let output = render(&ctx, &mut wizard, &commands);
+        let clean_label = "Clean 1 candidate(s)";
+        let _ = text_center(&output.shapes, clean_label);
+
+        let _ = click(&ctx, &mut wizard, &commands, checkbox);
+        assert!(wizard.leftover_selected.is_empty());
+        let output = render(&ctx, &mut wizard, &commands);
+        assert!(texts(&output.shapes)
+            .iter()
+            .any(|(text, _)| text == "Clean 0 candidate(s)"));
+        let checkbox = checkbox_center(&output.shapes, display);
+        let _ = click(&ctx, &mut wizard, &commands, checkbox);
+        assert!(wizard.leftover_selected.contains("junk:good"));
+        let output = render(&ctx, &mut wizard, &commands);
+        let clean = text_center(&output.shapes, clean_label);
+        let _ = click(&ctx, &mut wizard, &commands, clean);
+
+        match received
+            .try_recv()
+            .expect("Clean must send a cleanup command")
+        {
+            GuiCommand::Cleanup {
+                candidate_ids,
+                allow_risky,
+                ..
+            } => {
+                assert_eq!(candidate_ids, vec!["junk:good"]);
+                assert!(!allow_risky);
+            }
+            _ => panic!("unexpected command"),
+        }
+    }
+
+    #[test]
+    fn bad_non_system_candidates_unlock_and_select_after_confirmation() {
+        let ctx = context();
+        let (commands, received) = mpsc::channel();
+        let display = r"C:\Program Files\Risky";
+        let mut wizard = leftover_wizard(vec![path_candidate(
+            "junk:risky",
+            display,
+            ConfidenceLevel::Bad,
+            false,
+        )]);
+
+        let output = render(&ctx, &mut wizard, &commands);
+        let checkbox = checkbox_center(&output.shapes, display);
+        let _ = click(&ctx, &mut wizard, &commands, checkbox);
+        assert!(
+            wizard.leftover_selected.is_empty(),
+            "a locked risky item must not be selectable"
+        );
+
+        let output = render(&ctx, &mut wizard, &commands);
+        let unlock = text_center(&output.shapes, "Unlock risky items");
+        let _ = click(&ctx, &mut wizard, &commands, unlock);
+        assert!(wizard.leftover_risky_unlocked);
+        let output = render(&ctx, &mut wizard, &commands);
+        assert!(
+            texts(&output.shapes)
+                .iter()
+                .any(|(text, _)| text.contains("Risky items are unlocked")),
+            "unlocking must paint the danger confirmation note"
+        );
+        assert!(texts(&output.shapes)
+            .iter()
+            .any(|(text, _)| text == "Lock risky items"));
+
+        let checkbox = checkbox_center(&output.shapes, display);
+        let _ = click(&ctx, &mut wizard, &commands, checkbox);
+        assert!(wizard.leftover_selected.contains("junk:risky"));
+        let output = render(&ctx, &mut wizard, &commands);
+        let clean_label = "Clean 1 candidate(s)";
+        let clean = text_center(&output.shapes, clean_label);
+        let _ = click(&ctx, &mut wizard, &commands, clean);
+
+        match received
+            .try_recv()
+            .expect("unlocked risky item must be cleanable")
+        {
+            GuiCommand::Cleanup {
+                candidate_ids,
+                allow_risky,
+                ..
+            } => {
+                assert_eq!(candidate_ids, vec!["junk:risky"]);
+                assert!(allow_risky);
+            }
+            _ => panic!("unexpected command"),
+        }
+    }
+
+    #[test]
+    fn hard_blocked_system_candidate_stays_unselectable_with_visible_reason() {
+        let ctx = context();
+        let (commands, received) = mpsc::channel();
+        let display = r"C:\Windows\System32";
+        let mut wizard = leftover_wizard(vec![path_candidate(
+            "junk:blocked",
+            display,
+            ConfidenceLevel::Bad,
+            true,
+        )]);
+
+        let output = render(&ctx, &mut wizard, &commands);
+        assert!(
+            texts(&output.shapes)
+                .iter()
+                .any(|(text, _)| text == "Blocked: shared/system path"),
+            "hard-blocked row must paint its inline reason"
+        );
+        assert!(
+            texts(&output.shapes)
+                .iter()
+                .any(|(text, _)| text.contains("All remaining candidates are blocked")),
+            "the footer must explain why Clean is disabled"
+        );
+        let checkbox = checkbox_center(&output.shapes, display);
+        let _ = click(&ctx, &mut wizard, &commands, checkbox);
+        assert!(wizard.leftover_selected.is_empty());
+        assert!(wizard.cleanup_candidates(true).is_empty());
+        assert!(received.try_recv().is_err());
+    }
+
+    #[test]
+    fn unlocking_risky_items_never_enables_hard_blocked_candidates() {
+        let ctx = context();
+        let (commands, _received) = mpsc::channel();
+        let risky_display = r"C:\Program Files\Risky";
+        let blocked_display = r"C:\Windows\System32";
+        let mut wizard = leftover_wizard(vec![
+            path_candidate("junk:risky", risky_display, ConfidenceLevel::Bad, false),
+            path_candidate("junk:blocked", blocked_display, ConfidenceLevel::Bad, true),
+        ]);
+
+        let output = render(&ctx, &mut wizard, &commands);
+        let unlock = text_center(&output.shapes, "Unlock risky items");
+        let _ = click(&ctx, &mut wizard, &commands, unlock);
+        assert!(wizard.leftover_risky_unlocked);
+
+        let output = render(&ctx, &mut wizard, &commands);
+        let blocked = checkbox_center(&output.shapes, blocked_display);
+        let _ = click(&ctx, &mut wizard, &commands, blocked);
+        assert!(
+            !wizard.leftover_selected.contains("junk:blocked"),
+            "a hard-blocked item must stay unselectable after unlocking risky items"
+        );
+        let risky = checkbox_center(&output.shapes, risky_display);
+        let _ = click(&ctx, &mut wizard, &commands, risky);
+        assert!(wizard.leftover_selected.contains("junk:risky"));
     }
 }

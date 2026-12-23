@@ -5,9 +5,7 @@ use egui::{Align, Key, Layout, Margin, Modifiers, RichText, ScrollArea, Ui};
 use rbu_core::{AppEntry, AppSource, CleanupStatus, QueueControl, QueueItemStatus, QueueResult};
 
 use crate::state::view_model::{format_size, installer_label, quiet_label};
-use crate::state::wizard::{
-    is_machine_wide, is_selectable, WizardOptions, WizardState, WizardStep,
-};
+use crate::state::wizard::{is_machine_wide, is_risky, WizardOptions, WizardState, WizardStep};
 use crate::theme;
 use crate::ui::{
     badge, cleanup_status_label, cleanup_status_tone, confidence_tone, danger_button,

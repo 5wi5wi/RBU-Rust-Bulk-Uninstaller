@@ -70,6 +70,11 @@ pub struct JunkCandidate {
     pub display: String,
     pub size_bytes: Option<u64>,
     pub confidence: ConfidenceLevel,
+    /// The safety engine rejected the path/key itself (system/shared/protected),
+    /// not merely its content confidence. Hard-blocked candidates are never
+    /// selectable, even after the user unlocks risky items.
+    #[serde(default)]
+    pub hard_blocked: bool,
     pub reasons: Vec<String>,
     pub selected_by_default: bool,
     pub manual_only: bool,

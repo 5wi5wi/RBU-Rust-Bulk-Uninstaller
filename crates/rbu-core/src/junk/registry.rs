@@ -9,7 +9,8 @@ use crate::model::AppEntry;
 use crate::ports::{RegistryHive, RegistryKey, RegistryReader, RegistryView};
 use crate::safety::RegistryRole;
 use crate::util::{
-    exe_path_from_command, expand_env_vars, normalize_name_key, normalize_path_key, path_is_within,
+    exe_path_from_command, expand_env_vars, is_publisher_name, normalize_name_key,
+    normalize_path_key, path_is_within,
 };
 
 pub(super) struct ScannedRegistry {
@@ -108,7 +109,10 @@ fn collect_app_keys(
     let publisher = app.publisher.as_deref().map(normalize_name_key);
     for (root_index, root) in roots.roots.iter().enumerate() {
         for (child_name, child_key) in &root.children {
-            if publisher.as_deref() == Some(child_name.as_str()) {
+            if publisher
+                .as_deref()
+                .is_some_and(|publisher| is_publisher_name(child_name, publisher))
+            {
                 // Expand a publisher key once even when several apps share it.
                 let grandchildren = publisher_children
                     .entry((root_index, child_name.clone()))

@@ -288,6 +288,46 @@ fn scanner_finds_reversible_leftovers_and_blocks_shared_installs() {
 }
 
 #[test]
+fn nested_streamrift_app_key_is_good_and_selected_by_default() {
+    let temp = tempfile::TempDir::new().unwrap();
+    let paths = SystemPaths::for_test(&canonical_root(temp.path()));
+    let mut app = AppEntry::new("app:streamrift", "StreamRift", AppSource::Registry);
+    app.publisher = Some("StreamRift Inc".into());
+    let key = RegistryKey::new(
+        RegistryHive::Hkcu,
+        RegistryView::Native64,
+        r"Software\streamrift\StreamRift",
+    );
+    let registry = Arc::new(MockRegistry::default());
+    registry.insert(RegistryKey::new(
+        RegistryHive::Hkcu,
+        RegistryView::Native64,
+        r"Software\streamrift",
+    ));
+    registry.insert(key.clone());
+    let scanner = JunkScanner::new(
+        Arc::new(RealFileSystem),
+        registry,
+        Arc::new(TestShortcuts {
+            targets: HashMap::new(),
+        }),
+        paths,
+    );
+
+    let report = scanner.scan(&[app], &[]);
+    let candidate = report
+        .candidates
+        .iter()
+        .find(|candidate| candidate.registry_key.as_ref() == Some(&key))
+        .expect("the exact nested app registry key must be discovered");
+
+    assert_eq!(candidate.kind, JunkKind::AppRegistryKey);
+    assert_eq!(candidate.confidence, rbu_core::ConfidenceLevel::Good);
+    assert!(!candidate.hard_blocked);
+    assert!(candidate.selected_by_default);
+}
+
+#[test]
 fn cleanup_writes_utf16_backup_before_deleting() {
     let (_temp, paths, app, fs, registry, shortcuts, install) = fixture();
     let scanner = JunkScanner::new(fs.clone(), registry.clone(), shortcuts, paths.clone());
@@ -329,6 +369,61 @@ fn cleanup_writes_utf16_backup_before_deleting() {
     assert!(files
         .keys()
         .any(|path| path.file_name().is_some_and(|name| name == "manifest.json")));
+}
+
+#[test]
+fn bad_rated_leftover_requires_explicit_unlock_and_hard_blocks_still_win() {
+    let (_temp, paths, app, fs, registry, shortcuts, _install) = fixture();
+    let appdata = paths.appdata.as_ref().unwrap().join("Acme Editor");
+    std::fs::write(appdata.join("helper.dll"), b"dll").unwrap();
+    let scanner = JunkScanner::new(fs.clone(), registry.clone(), shortcuts, paths.clone());
+    let report = scanner.scan(std::slice::from_ref(&app), &[]);
+    let risky = report
+        .candidates
+        .iter()
+        .find(|candidate| candidate.kind == JunkKind::AppDataDirectory)
+        .expect("appdata candidate");
+    assert_eq!(risky.confidence, rbu_core::ConfidenceLevel::Bad);
+    assert!(!risky.hard_blocked);
+
+    let engine = |allow_risky| {
+        let remover = Arc::new(TestRemover::default());
+        let cleanup = CleanupEngine::new(
+            fs.clone(),
+            registry.clone(),
+            Arc::new(TestRegistryWriter::default()),
+            remover.clone(),
+            Arc::new(MemoryWriter::default()),
+            paths.clone(),
+            CleanupOptions {
+                min_confidence: rbu_core::ConfidenceLevel::Bad,
+                allow_questionable: true,
+                allow_risky,
+                backup_root: Some(_temp.path().join("backup")),
+                ..CleanupOptions::default()
+            },
+        );
+        (cleanup, remover)
+    };
+
+    let (cleanup, remover) = engine(false);
+    let refused = cleanup.run(std::slice::from_ref(risky), std::slice::from_ref(&app), &[]);
+    assert!(refused
+        .results
+        .iter()
+        .any(|result| result.status == CleanupStatus::Skipped
+            && result.message.contains("explicit unlock")));
+    assert!(remover.removed.lock().unwrap().is_empty());
+    assert!(appdata.exists());
+
+    let (cleanup, remover) = engine(true);
+    let cleaned = cleanup.run(std::slice::from_ref(risky), std::slice::from_ref(&app), &[]);
+    assert!(cleaned
+        .results
+        .iter()
+        .any(|result| result.status == CleanupStatus::Recycled));
+    assert!(!remover.removed.lock().unwrap().is_empty());
+    assert!(!appdata.exists());
 }
 
 #[test]
@@ -563,6 +658,7 @@ fn a_safety_blocked_candidate_is_never_scheduled_for_reboot() {
         display: program_files.display().to_string(),
         size_bytes: None,
         confidence: ConfidenceLevel::Good,
+        hard_blocked: false,
         reasons: vec!["test fixture".into()],
         selected_by_default: true,
         manual_only: false,

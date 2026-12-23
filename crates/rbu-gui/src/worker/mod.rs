@@ -30,7 +30,9 @@ use crate::state::history::{
 use crate::state::restart::{self, RestartState};
 use crate::state::settings::{load_state, state_path, SearchEngine};
 use crate::state::startup::BulkAction;
-use crate::state::wizard::{is_selectable, leftover_scan_inputs, UninstallMode, WizardOptions};
+use crate::state::wizard::{
+    is_selectable_with_risky, leftover_scan_inputs, UninstallMode, WizardOptions,
+};
 use crate::update::{self, PrepareError, PreparedUpdate, UpdateInfo};
 use runtime::GuiRuntime;
 
@@ -80,6 +82,8 @@ pub enum GuiCommand {
     Cleanup {
         candidate_ids: Vec<String>,
         backup_registry: bool,
+        /// The user explicitly unlocked bad-rated leftovers for this run.
+        allow_risky: bool,
         /// Opt-in reboot fallback: locked leftovers are registered for deletion
         /// at the next reboot after their normal delete fails again.
         schedule_reboot_delete: bool,
@@ -854,6 +858,7 @@ fn run_worker(ctx: Context, commands: Receiver<GuiCommand>, events: Sender<GuiEv
             GuiCommand::Cleanup {
                 candidate_ids,
                 backup_registry,
+                allow_risky,
                 schedule_reboot_delete,
             } => {
                 let Some(context) = cleanup_context.as_ref() else {
@@ -872,7 +877,7 @@ fn run_worker(ctx: Context, commands: Receiver<GuiCommand>, events: Sender<GuiEv
                     .candidates
                     .iter()
                     .filter(|candidate| candidate_ids.contains(&candidate.id))
-                    .filter(|candidate| is_selectable(candidate))
+                    .filter(|candidate| is_selectable_with_risky(candidate, allow_risky))
                     .filter(|candidate| backup_registry || !candidate.kind.is_registry())
                     .cloned()
                     .collect();
@@ -892,6 +897,10 @@ fn run_worker(ctx: Context, commands: Receiver<GuiCommand>, events: Sender<GuiEv
                 let options = CleanupOptions {
                     min_confidence,
                     allow_questionable: min_confidence <= ConfidenceLevel::Questionable,
+                    allow_risky: allow_risky
+                        && selected
+                            .iter()
+                            .any(|candidate| candidate.confidence == ConfidenceLevel::Bad),
                     delete_mode: DeleteMode::RecycleBin,
                     permanent_fallback: false,
                     schedule_reboot_delete,

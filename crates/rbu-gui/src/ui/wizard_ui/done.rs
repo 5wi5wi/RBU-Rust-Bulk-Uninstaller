@@ -141,6 +141,7 @@ pub(super) fn show(
                         .send(GuiCommand::Cleanup {
                             candidate_ids: locked,
                             backup_registry: false,
+                            allow_risky: false,
                             schedule_reboot_delete: true,
                         })
                         .is_err()

@@ -20,6 +20,10 @@ use crate::safety::{ConfidenceLevel, PathRole, RegistryRole, SafetyEngine};
 pub struct CleanupOptions {
     pub min_confidence: ConfidenceLevel,
     pub allow_questionable: bool,
+    /// Opt-in for manually unlocked bad-rated candidates. Hard-blocked
+    /// candidates are still rejected by the safety re-check.
+    #[serde(default)]
+    pub allow_risky: bool,
     pub delete_mode: DeleteMode,
     pub permanent_fallback: bool,
     /// Opt-in: when a delete fails because a process holds the path, register
@@ -36,6 +40,7 @@ impl Default for CleanupOptions {
         Self {
             min_confidence: ConfidenceLevel::Good,
             allow_questionable: false,
+            allow_risky: false,
             delete_mode: DeleteMode::RecycleBin,
             permanent_fallback: false,
             schedule_reboot_delete: false,
@@ -196,10 +201,20 @@ impl CleanupEngine {
                 ));
                 continue;
             }
-            if assessment.hard_blocked || assessment.level == ConfidenceLevel::Bad {
+            if assessment.hard_blocked {
                 report.results.push(skip(
                     candidate,
                     &format!("safety blocked: {}", assessment.reasons.join("; ")),
+                ));
+                continue;
+            }
+            if assessment.level == ConfidenceLevel::Bad && !self.options.allow_risky {
+                report.results.push(skip(
+                    candidate,
+                    &format!(
+                        "bad-rated candidate requires explicit unlock: {}",
+                        assessment.reasons.join("; ")
+                    ),
                 ));
                 continue;
             }

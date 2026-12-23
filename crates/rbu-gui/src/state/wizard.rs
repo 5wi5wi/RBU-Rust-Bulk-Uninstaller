@@ -231,6 +231,9 @@ pub struct WizardState {
     pub leftovers: Vec<JunkCandidate>,
     pub leftover_failures: Vec<JunkFailure>,
     pub leftover_selected: BTreeSet<String>,
+    /// Explicit power-user opt-in for bad-rated, non-hard-blocked leftovers.
+    /// Always false for a fresh scan; locking again clears risky selections.
+    pub leftover_risky_unlocked: bool,
     pub leftover_scanning: bool,
     pub cleanup: Option<rbu_core::CleanupReport>,
     pub cleanup_pending: bool,
@@ -291,6 +294,7 @@ impl Default for WizardState {
             leftovers: Vec::new(),
             leftover_failures: Vec::new(),
             leftover_selected: BTreeSet::new(),
+            leftover_risky_unlocked: false,
             leftover_scanning: false,
             cleanup: None,
             cleanup_pending: false,
@@ -344,6 +348,7 @@ impl WizardState {
         self.leftovers.clear();
         self.leftover_failures.clear();
         self.leftover_selected.clear();
+        self.leftover_risky_unlocked = false;
         self.leftover_scanning = false;
         self.cleanup = None;
         self.cleanup_pending = false;
@@ -766,6 +771,7 @@ impl WizardState {
         self.leftover_scanning = true;
         self.leftovers.clear();
         self.leftover_selected.clear();
+        self.leftover_risky_unlocked = false;
         self.leftover_failures.clear();
         self.cleanup_backup_dir = None;
         self.manual.clear();
@@ -788,6 +794,7 @@ impl WizardState {
             self.step = WizardStep::Leftovers;
         }
         self.leftover_scanning = false;
+        self.leftover_risky_unlocked = false;
         self.leftover_selected = leftovers
             .iter()
             .filter(|candidate| candidate.selected_by_default && is_selectable(candidate))
@@ -1152,10 +1159,35 @@ impl WizardState {
     }
 
     pub fn toggle_leftover(&mut self, id: &str) {
+        let selectable = self
+            .leftovers
+            .iter()
+            .find(|candidate| candidate.id == id)
+            .is_some_and(|candidate| self.leftover_is_selectable(candidate));
+        if !selectable {
+            return;
+        }
         if self.leftover_selected.contains(id) {
             self.leftover_selected.remove(id);
         } else {
             self.leftover_selected.insert(id.to_owned());
+        }
+    }
+
+    pub fn leftover_is_selectable(&self, candidate: &JunkCandidate) -> bool {
+        is_selectable_with_risky(candidate, self.leftover_risky_unlocked)
+    }
+
+    pub fn set_leftover_risky_unlocked(&mut self, unlocked: bool) {
+        self.leftover_risky_unlocked = unlocked;
+        if !unlocked {
+            let risky_ids: BTreeSet<String> = self
+                .leftovers
+                .iter()
+                .filter(|candidate| is_risky(candidate))
+                .map(|candidate| candidate.id.clone())
+                .collect();
+            self.leftover_selected.retain(|id| !risky_ids.contains(id));
         }
     }
 
@@ -1179,15 +1211,31 @@ impl WizardState {
         self.leftovers
             .iter()
             .filter(|candidate| self.leftover_selected.contains(&candidate.id))
-            .filter(|candidate| is_selectable(candidate))
+            .filter(|candidate| self.leftover_is_selectable(candidate))
             .filter(|candidate| backup_registry || !candidate.kind.is_registry())
             .cloned()
             .collect()
     }
 }
 
+/// Whether a candidate is a bad-rated item that power users may explicitly unlock.
+pub fn is_risky(candidate: &JunkCandidate) -> bool {
+    !candidate.manual_only
+        && !candidate.hard_blocked
+        && candidate.confidence == ConfidenceLevel::Bad
+}
+
 pub fn is_selectable(candidate: &JunkCandidate) -> bool {
-    !candidate.manual_only && candidate.confidence != ConfidenceLevel::Bad
+    is_selectable_with_risky(candidate, false)
+}
+
+/// Selection gate shared by the Leftovers UI, state cleanup list, and worker.
+/// Hard-blocked and manual-only candidates stay excluded even when risky items
+/// are unlocked.
+pub fn is_selectable_with_risky(candidate: &JunkCandidate, allow_risky: bool) -> bool {
+    !candidate.manual_only
+        && !candidate.hard_blocked
+        && (candidate.confidence != ConfidenceLevel::Bad || allow_risky)
 }
 
 pub fn is_machine_wide(app: &AppEntry) -> bool {
@@ -1253,6 +1301,7 @@ pub fn sample_candidate(
         display: id.into(),
         size_bytes: None,
         confidence,
+        hard_blocked: false,
         reasons: Vec::new(),
         selected_by_default: true,
         manual_only,
@@ -1743,6 +1792,38 @@ mod tests {
             ConfidenceLevel::Bad,
             false
         )));
+    }
+
+    #[test]
+    fn risky_unlock_allows_bad_item_but_never_hard_blocked_and_relocks_cleanly() {
+        let mut bad = sample_candidate(
+            "bad",
+            JunkKind::InstallDirectory,
+            ConfidenceLevel::Bad,
+            false,
+        );
+        bad.selected_by_default = false;
+        let mut blocked = sample_candidate(
+            "blocked",
+            JunkKind::InstallDirectory,
+            ConfidenceLevel::Good,
+            false,
+        );
+        blocked.hard_blocked = true;
+        blocked.selected_by_default = false;
+
+        let mut wizard = WizardState::default();
+        wizard.on_leftovers(vec![bad, blocked], Vec::new());
+        wizard.set_leftover_risky_unlocked(true);
+        wizard.toggle_leftover("bad");
+        wizard.toggle_leftover("blocked");
+        assert!(wizard.leftover_selected.contains("bad"));
+        assert!(!wizard.leftover_selected.contains("blocked"));
+        assert_eq!(wizard.cleanup_candidates(true).len(), 1);
+
+        wizard.set_leftover_risky_unlocked(false);
+        assert!(wizard.leftover_selected.is_empty());
+        assert!(wizard.cleanup_candidates(true).is_empty());
     }
 
     #[test]

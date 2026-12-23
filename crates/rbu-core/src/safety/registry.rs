@@ -64,12 +64,19 @@ pub fn protected_registry_reason(
             return Some("registry key has no application component".into());
         }
         // Match the same display-name variants discovery proposes, never a bare
-        // publisher name: "7-Zip 24.08 (x64)" owns "Software\7-Zip".
+        // publisher name: "7-Zip 24.08 (x64)" owns "Software\7-Zip". A nested
+        // app key such as "Software\StreamRift\StreamRift" is still owned by
+        // the app even when its leaf matches the publisher prefix.
+        let app_key = app_name_variants(&app.display_name).contains(&leaf);
         let publisher_like = app
             .publisher
             .as_deref()
             .is_some_and(|publisher| is_publisher_name(&leaf, publisher));
-        if publisher_like || !app_name_variants(&app.display_name).contains(&leaf) {
+        let nested = path
+            .strip_prefix(r"software\wow6432node\")
+            .or_else(|| path.strip_prefix(r"software\"))
+            .is_some_and(|relative| relative.contains('\\'));
+        if !app_key || (publisher_like && !nested) {
             return Some("registry key name does not match the removed application".into());
         }
     }
@@ -221,5 +228,23 @@ mod tests {
             RegistryRole::AppKey
         )
         .is_none());
+    }
+
+    #[test]
+    fn nested_app_key_matching_the_publisher_name_is_allowed() {
+        let mut app = app();
+        app.display_name = "StreamRift".into();
+        app.publisher = Some("StreamRift".into());
+        assert!(protected_registry_reason(
+            &app_key(r"Software\streamrift\StreamRift"),
+            &app,
+            RegistryRole::AppKey
+        )
+        .is_none());
+        assert!(
+            protected_registry_reason(&app_key(r"Software\StreamRift"), &app, RegistryRole::AppKey)
+                .is_some(),
+            "a top-level publisher root remains blocked"
+        );
     }
 }
