@@ -142,14 +142,18 @@ pub(crate) fn show_panel(
                         for source in STARTUP_SOURCES {
                             let label = source_label(source);
                             let full = source.label();
+                            let filter_active = state.filters.sources != 0;
                             let active = state.filters.source_active(source);
-                            let enabled = state.filters.sources == 0 || active;
+                            let included = !filter_active || active;
+                            let only_active = state.filters.source_is_only(source);
                             let count = counts.sources[startup_source_index(source)];
                             let (toggled, only) = source_row_colors(
                                 ui,
                                 label,
                                 tokens.startup_source_pill(source),
-                                enabled,
+                                included,
+                                filter_active,
+                                only_active,
                                 count,
                                 &format!("Toggle the {full} source filter"),
                                 &format!("{full} is excluded — click to include it"),

@@ -198,6 +198,27 @@ impl RbuApp {
         if self.tab == Tab::Applications {
             self.show_warnings(ui);
         }
+        let chips = self.model.filters.active_chips();
+        if !chips.is_empty() {
+            let labels: Vec<String> = chips.iter().map(|chip| chip.label()).collect();
+            let bar = ui::active_filter_bar(ui, &labels);
+            let mut changed = false;
+            if let Some(index) = bar.dismissed {
+                if let Some(chip) = chips.get(index) {
+                    self.model.filters.clear_chip(*chip);
+                    changed = true;
+                }
+            }
+            if bar.clear_all {
+                self.model.filters = Default::default();
+                changed = true;
+            }
+            if changed {
+                self.model.recompute();
+                self.settings_dirty = true;
+            }
+            ui.add_space(6.0);
+        }
 
         if !self.engine_ready && self.model.apps.is_empty() {
             ui.add_space(20.0);
@@ -704,8 +725,8 @@ impl RbuApp {
         };
         let owner = self
             .model
-            .install_owners()
-            .owner_of_command(&entry.command)
+            .startup_links()
+            .owner_for_entry(&entry.id)
             .map(|(app_id, name)| (app_id.to_owned(), name.to_owned()));
         let range = ui::inspector::width_range(ctx.content_rect().width());
         let min = *range.start();

@@ -569,6 +569,15 @@ fn body(
         false,
     );
 
+    if let Some(links) = model.startup_links().app_links(&app.id) {
+        section(ui, "Startup entries");
+        for entry in &links.entries {
+            if startup_entry_link(ui, entry) {
+                actions.push(RowAction::OpenStartupEntry(entry.entry_id.clone()));
+            }
+        }
+    }
+
     section(ui, "Location");
     let location = app
         .install_location
@@ -915,6 +924,76 @@ pub(crate) fn field(ui: &mut Ui, label: &str, value: &str, mono: bool) {
     });
     let (rule, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 1.0), Sense::hover());
     ui.painter().rect_filled(rule, 0.0, tokens.divider);
+}
+
+/// One linked Startup row in the Applications Inspector: compact status dot,
+/// clickable name, and preformatted `Source · Scope`.
+fn startup_entry_link(ui: &mut Ui, entry: &crate::state::startup::StartupLinkSummary) -> bool {
+    let tokens = *theme::tokens(ui);
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 28.0), Sense::hover());
+    if ui
+        .ctx()
+        .pointer_hover_pos()
+        .is_some_and(|pointer| rect.contains(pointer))
+    {
+        ui.painter()
+            .rect_filled(rect, CornerRadius::same(4), tokens.overlay_hover);
+    }
+    let inner = rect.shrink2(Vec2::new(6.0, 0.0));
+    let mut row_ui = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(inner)
+            .layout(Layout::left_to_right(Align::Center)),
+    );
+    row_ui.spacing_mut().item_spacing.x = 6.0;
+    let (dot, _) = row_ui.allocate_exact_size(Vec2::new(8.0, 18.0), Sense::hover());
+    row_ui.painter().circle_filled(
+        dot.center(),
+        3.0,
+        if entry.enabled {
+            tokens.rail_success
+        } else {
+            tokens.text_faint
+        },
+    );
+    let meta_width = (inner.width() * 0.42).clamp(48.0, 88.0);
+    let name_width = (inner.width() - 8.0 - 6.0 - meta_width - 6.0).max(24.0);
+    row_ui.allocate_ui_with_layout(
+        Vec2::new(name_width, 20.0),
+        Layout::left_to_right(Align::Center),
+        |ui| {
+            ui.set_min_width(name_width);
+            ui.add(
+                egui::Label::new(theme::semibold(&entry.name, 12.0).color(tokens.accent_text))
+                    .truncate(),
+            );
+        },
+    );
+    row_ui.allocate_ui_with_layout(
+        Vec2::new(meta_width, 20.0),
+        Layout::right_to_left(Align::Center),
+        |ui| {
+            ui.set_min_width(meta_width);
+            ui.add(
+                egui::Label::new(
+                    RichText::new(&entry.meta)
+                        .size(10.5)
+                        .color(tokens.text_muted),
+                )
+                .truncate(),
+            );
+        },
+    );
+    // Registered after the child labels so it stays the top click target.
+    let response = ui.interact(
+        rect,
+        ui.id()
+            .with(("startup-entry-link", entry.entry_id.as_str())),
+        Sense::click(),
+    );
+    focus_ring(ui, &response, 4);
+    response.widget_info(|| WidgetInfo::labeled(WidgetType::Button, true, &entry.name));
+    response.on_hover_text(&entry.tooltip).clicked()
 }
 
 /// `tokens.well` mono block. `selectable` lets the user copy the value; the
@@ -1558,6 +1637,74 @@ mod tests {
                 .any(|(text, _)| text == "Unprotect the app to uninstall it"
                     || text == "Unhide the app to uninstall it"),
             "enabled CTA must never show a disabled-state tip: {painted:?}"
+        );
+    }
+
+    #[test]
+    fn linked_startup_entries_paint_and_click_opens_the_exact_entry() {
+        use crate::state::startup::StartupLinkIndex;
+        use rbu_core::{StartupEntry, StartupScope, StartupSource};
+
+        let app = sample_app();
+        let mut model = model_with_uninstaller(&app);
+        let enabled = StartupEntry::new(
+            "Alpha Tray",
+            r"C:\Program Files\Alpha\AlphaTray.exe",
+            StartupSource::Run,
+            StartupScope::User,
+            true,
+            "run:alpha-tray",
+        );
+        let disabled = StartupEntry::new(
+            "Alpha Update",
+            r"C:\Program Files\Alpha\AlphaUpdate.exe",
+            StartupSource::RunOnce,
+            StartupScope::Machine,
+            false,
+            "runonce:alpha-update",
+        );
+        model.set_startup_links(StartupLinkIndex::build(
+            &[enabled.clone(), disabled],
+            model.install_owners(),
+        ));
+        let mut harness = HoverHarness::new(model);
+        let shapes = harness.run(Vec::new());
+        let painted = texts(&shapes);
+        assert!(
+            painted.iter().any(|(text, _)| text == "Startup entries"),
+            "linked apps paint the Startup section: {painted:?}"
+        );
+        assert!(
+            painted.iter().any(|(text, _)| text == "Alpha Tray"),
+            "Startup entry name is painted: {painted:?}"
+        );
+        assert!(
+            painted.iter().any(|(text, _)| text == "Run · User"),
+            "preformatted source/scope is painted: {painted:?}"
+        );
+        let center = painted
+            .iter()
+            .find(|(text, _)| text == "Alpha Tray")
+            .map(|(_, rect)| rect.center())
+            .expect("linked Alpha Tray row");
+        harness.run(vec![egui::Event::PointerMoved(center)]);
+        harness.run(vec![egui::Event::PointerButton {
+            pos: center,
+            button: egui::PointerButton::Primary,
+            pressed: true,
+            modifiers: egui::Modifiers::NONE,
+        }]);
+        harness.run(vec![egui::Event::PointerButton {
+            pos: center,
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: egui::Modifiers::NONE,
+        }]);
+        assert!(
+            harness.actions.iter().any(
+                |action| matches!(action, RowAction::OpenStartupEntry(id) if id == &enabled.id)
+            ),
+            "clicking the Inspector entry must request that exact Startup row"
         );
     }
 
