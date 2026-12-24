@@ -535,8 +535,9 @@ fn run_worker(ctx: Context, commands: Receiver<GuiCommand>, events: Sender<GuiEv
                     );
                     continue;
                 }
-                let report =
-                    ProgramFilesScanner::new(runtime.fs.clone(), &runtime.paths).scan(&last_apps);
+                let report = ProgramFilesScanner::new(runtime.fs.clone(), &runtime.paths)
+                    .with_services(runtime.registry.clone())
+                    .scan(&last_apps);
                 emit(&ctx, &events, GuiEvent::ProgramFilesReady(report));
             }
             GuiCommand::DeleteProgramFilesFolders { paths } => {
@@ -552,8 +553,9 @@ fn run_worker(ctx: Context, commands: Receiver<GuiCommand>, events: Sender<GuiEv
                     continue;
                 }
                 let deletions = delete_program_files(&runtime, &last_apps, &paths);
-                let report =
-                    ProgramFilesScanner::new(runtime.fs.clone(), &runtime.paths).scan(&last_apps);
+                let report = ProgramFilesScanner::new(runtime.fs.clone(), &runtime.paths)
+                    .with_services(runtime.registry.clone())
+                    .scan(&last_apps);
                 emit(
                     &ctx,
                     &events,
@@ -1250,6 +1252,7 @@ fn delete_program_files(
     // The scanner owns the direct-child, reparse-point and unclaimed checks, so
     // the GUI and the CLI cannot drift apart about what may be deleted.
     ProgramFilesScanner::new(runtime.fs.clone(), &runtime.paths)
+        .with_services(runtime.registry.clone())
         .delete(
             paths,
             remaining,

@@ -146,6 +146,15 @@ impl RegistryReader for Win32Registry {
         Ok(values)
     }
 
+    fn string_value(&self, key: &RegistryKey, name: &str) -> Option<String> {
+        let handle = open_key(key).ok()?;
+        let value = read_raw_value_from(handle.0, name).ok()??;
+        match decode_value_slice(value.kind, &value.bytes).1 {
+            RegistryData::String(s) => Some(s),
+            _ => None,
+        }
+    }
+
     fn key_exists(&self, key: &RegistryKey) -> Result<bool, RegistryError> {
         match open_key(key) {
             Ok(_) => Ok(true),

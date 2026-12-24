@@ -119,7 +119,7 @@ impl DiscoveryEngine {
             )),
             Box::new(GogAppProvider::new(sources.registry.clone())),
             Box::new(EaAppProvider::new(sources.registry.clone())),
-            Box::new(UbisoftAppProvider::new(sources.registry)),
+            Box::new(UbisoftAppProvider::new(sources.registry.clone())),
         ];
         if options.include_windows_features {
             providers.push(Box::new(WindowsFeatureProvider::new(
@@ -134,7 +134,7 @@ impl DiscoveryEngine {
             )));
         }
 
-        let orphan = OrphanScanner::new(sources.fs.clone(), paths);
+        let orphan = OrphanScanner::new(sources.fs.clone(), paths).with_services(sources.registry);
         let signatures = SignatureVerification::new(sources.fs.clone(), sources.signature_verifier);
         let heuristics = InstallerHeuristics::new(sources.fs);
         Self::new(providers, Some(orphan), Some(signatures), options).with_heuristics(heuristics)
