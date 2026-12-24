@@ -6,8 +6,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use rbu_core::ports::{
-    DeleteMode, FileRemover, RegistryError, RegistryKey, RegistryReader, RegistryValue,
-    RegistryWriter, RemoveError, RemoveOutcome,
+    DeleteMode, DirEntryInfo, FileRemover, FileSystem, RegistryError, RegistryKey, RegistryReader,
+    RegistryValue, RegistryWriter, RemoveError, RemoveOutcome,
 };
 use rbu_core::runner::{
     LockingProcess, ProcessControl, ProcessLauncher, ProcessOutcome, QueueControl, QueueEvent,
@@ -249,16 +249,82 @@ fn force_deps(
     writer: Arc<dyn RegistryWriter>,
     remover: Arc<dyn FileRemover>,
 ) -> ForceDeps {
+    force_deps_with_fs(
+        root,
+        launcher,
+        control,
+        registry,
+        writer,
+        remover,
+        Arc::new(RealFileSystem),
+    )
+}
+
+fn force_deps_with_fs(
+    root: &Path,
+    launcher: Arc<dyn ProcessLauncher>,
+    control: Arc<dyn ProcessControl>,
+    registry: Arc<dyn RegistryReader>,
+    writer: Arc<dyn RegistryWriter>,
+    remover: Arc<dyn FileRemover>,
+    fs: Arc<dyn FileSystem>,
+) -> ForceDeps {
     ForceDeps {
         launcher,
         process_control: control,
         registry,
         registry_writer: writer,
-        fs: Arc::new(RealFileSystem),
+        fs,
         remover,
         writer: Arc::new(RealFileWriter),
         startup: None,
         paths: SystemPaths::for_test(root),
+    }
+}
+
+struct AliasedFileSystem {
+    alias: PathBuf,
+    canonical: PathBuf,
+}
+
+impl AliasedFileSystem {
+    fn resolve(&self, path: &Path) -> PathBuf {
+        path.strip_prefix(&self.alias)
+            .map_or_else(|_| path.to_path_buf(), |rest| self.canonical.join(rest))
+    }
+}
+
+impl FileSystem for AliasedFileSystem {
+    fn read_dir(&self, path: &Path) -> std::io::Result<Vec<DirEntryInfo>> {
+        RealFileSystem.read_dir(&self.resolve(path))
+    }
+
+    fn read_to_string(&self, path: &Path) -> std::io::Result<String> {
+        RealFileSystem.read_to_string(&self.resolve(path))
+    }
+
+    fn read_prefix(&self, path: &Path, limit: usize) -> std::io::Result<Vec<u8>> {
+        RealFileSystem.read_prefix(&self.resolve(path), limit)
+    }
+
+    fn exists(&self, path: &Path) -> bool {
+        RealFileSystem.exists(&self.resolve(path))
+    }
+
+    fn is_dir(&self, path: &Path) -> bool {
+        RealFileSystem.is_dir(&self.resolve(path))
+    }
+
+    fn file_size(&self, path: &Path) -> Option<u64> {
+        RealFileSystem.file_size(&self.resolve(path))
+    }
+
+    fn is_reparse_point(&self, path: &Path) -> bool {
+        RealFileSystem.is_reparse_point(&self.resolve(path))
+    }
+
+    fn canonicalize(&self, path: &Path) -> std::io::Result<PathBuf> {
+        Ok(self.resolve(path))
     }
 }
 
@@ -293,9 +359,14 @@ fn abort_before_force_pre_hook_skips_hook_removal_and_post_hook() {
     let (queue, events) = ForceQueue::new(vec![app], force_options(root), deps);
     events.control.send(QueueControl::Abort).unwrap();
     let summary = queue.run();
-    assert!(summary.aborted);
+    assert!(summary.aborted, "message: {:?}", summary.results[0].message);
     assert_eq!(summary.results.len(), 1);
-    assert_eq!(summary.results[0].status, QueueItemStatus::Cancelled);
+    assert_eq!(
+        summary.results[0].status,
+        QueueItemStatus::Cancelled,
+        "message: {:?}",
+        summary.results[0].message
+    );
     assert!(launcher.launched().is_empty());
     assert!(remover.calls().is_empty());
     assert!(writer.deleted().is_empty());
@@ -336,12 +407,20 @@ fn abort_during_force_pre_hook_terminates_hook_and_stops_queue() {
     let started = Instant::now();
     let summary = handle.join().unwrap();
     assert!(started.elapsed() < Duration::from_secs(2));
-    assert!(summary.aborted);
+    assert!(summary.aborted, "message: {:?}", summary.results[0].message);
     assert_eq!(summary.results.len(), 2);
-    assert!(summary
-        .results
-        .iter()
-        .all(|result| result.status == QueueItemStatus::Cancelled));
+    assert!(
+        summary
+            .results
+            .iter()
+            .all(|result| result.status == QueueItemStatus::Cancelled),
+        "messages: {:?}",
+        summary
+            .results
+            .iter()
+            .map(|result| result.message.as_deref())
+            .collect::<Vec<_>>()
+    );
     assert_eq!(launcher.launched().len(), 1);
     assert_eq!(launcher.terminated.load(Ordering::SeqCst), 1);
     assert!(remover.calls().is_empty());
@@ -387,7 +466,12 @@ fn terminate_hung_during_force_pre_hook_fails_cleanly_without_hanging() {
     let summary = handle.join().unwrap();
     assert!(started.elapsed() < Duration::from_secs(2));
     assert!(!summary.aborted);
-    assert_eq!(summary.results[0].status, QueueItemStatus::Failed);
+    assert_eq!(
+        summary.results[0].status,
+        QueueItemStatus::Failed,
+        "message: {:?}",
+        summary.results[0].message
+    );
     assert!(
         summary.results[0]
             .message
@@ -436,12 +520,20 @@ fn abort_midway_through_force_stages_skips_removal_and_post_hook() {
     let started = Instant::now();
     let summary = handle.join().unwrap();
     assert!(started.elapsed() < Duration::from_secs(2));
-    assert!(summary.aborted);
+    assert!(summary.aborted, "message: {:?}", summary.results[0].message);
     assert_eq!(summary.results.len(), 2);
-    assert!(summary
-        .results
-        .iter()
-        .all(|result| result.status == QueueItemStatus::Cancelled));
+    assert!(
+        summary
+            .results
+            .iter()
+            .all(|result| result.status == QueueItemStatus::Cancelled),
+        "messages: {:?}",
+        summary
+            .results
+            .iter()
+            .map(|result| result.message.as_deref())
+            .collect::<Vec<_>>()
+    );
     assert_eq!(control.killed.lock().unwrap().as_slice(), &[42]);
     assert!(remover.calls().is_empty(), "file deletion must not start");
     assert!(
@@ -477,8 +569,17 @@ fn force_removal_runs_stages_backs_up_registry_and_runs_post_hook() {
     options.auto_kill_locking_processes = true;
     let (queue, _events) = ForceQueue::new(vec![app.clone()], options, deps);
     let summary = queue.run();
-    assert!(!summary.aborted);
-    assert_eq!(summary.results[0].status, QueueItemStatus::Succeeded);
+    assert!(
+        !summary.aborted,
+        "message: {:?}",
+        summary.results[0].message
+    );
+    assert_eq!(
+        summary.results[0].status,
+        QueueItemStatus::Succeeded,
+        "message: {:?}",
+        summary.results[0].message
+    );
     assert_eq!(launcher.launched().len(), 2);
     assert_eq!(control.killed.lock().unwrap().as_slice(), &[42]);
     assert_eq!(remover.calls()[0].0, app.install_location.clone().unwrap());
@@ -494,4 +595,47 @@ fn force_removal_runs_stages_backs_up_registry_and_runs_post_hook() {
             .any(|path| path.extension().is_some_and(|ext| ext == "reg")),
         "missing .reg backup in {backup_files:?}"
     );
+}
+
+#[test]
+fn force_removal_accepts_an_8_3_short_path_install_location() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let alias_root = root.join("RUNNER~1");
+    let mut app = force_app(root, "ContosoEditor");
+    app.install_location = Some(alias_root.join("ContosoEditor"));
+    let key = app.registry_key.clone().unwrap();
+    let launcher = FakeLauncher::new([LaunchBehavior::Exit(0), LaunchBehavior::Exit(0)]);
+    let remover = FakeRemover::new();
+    let writer = FakeRegistryWriter::new();
+    let deps = force_deps_with_fs(
+        root,
+        launcher.clone(),
+        FakeControl::empty(),
+        FakeRegistry::new(key.clone()),
+        writer.clone(),
+        remover.clone(),
+        Arc::new(AliasedFileSystem {
+            alias: alias_root,
+            canonical: root.to_path_buf(),
+        }),
+    );
+    let (queue, _events) = ForceQueue::new(vec![app.clone()], force_options(root), deps);
+
+    let summary = queue.run();
+
+    assert!(
+        !summary.aborted,
+        "message: {:?}",
+        summary.results[0].message
+    );
+    assert_eq!(
+        summary.results[0].status,
+        QueueItemStatus::Succeeded,
+        "message: {:?}",
+        summary.results[0].message
+    );
+    assert_eq!(launcher.launched().len(), 2);
+    assert_eq!(remover.calls()[0].0, app.install_location.clone().unwrap());
+    assert_eq!(writer.deleted(), vec![key]);
 }
