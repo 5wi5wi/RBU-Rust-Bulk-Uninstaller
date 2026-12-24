@@ -2275,6 +2275,62 @@ mod tests {
     }
 
     #[test]
+    fn active_scope_marks_the_selected_pill_and_dims_the_excluded_one() {
+        for theme_setting in [ThemeSetting::Light, ThemeSetting::Dark] {
+            let tokens = theme::tokens_for(theme_setting == ThemeSetting::Dark);
+            let mut harness = Harness::new(state(), theme_setting, false);
+            harness.state.filters.scope = Some(StartupScope::User);
+            let painted = harness.paint_shell(960.0, 600.0);
+
+            let user = painted_pills_for_label(&painted.shapes, "User 2")
+                .into_iter()
+                .find(|(rect, _)| rect.center().x < crate::state::settings::SIDEBAR_WIDTH_DEFAULT)
+                .expect("sidebar User scope pill");
+            assert_eq!(
+                user.1,
+                tokens.startup_scope_pill(StartupScope::User),
+                "{theme_setting:?}: active scope pill must use its bright token triplet"
+            );
+            let user_checks = painted
+                .shapes
+                .iter()
+                .filter(|clipped| match &clipped.shape {
+                    egui::Shape::LineSegment { points, stroke }
+                        if stroke.color == user.1.text && (stroke.width - 1.4).abs() < 0.01 =>
+                    {
+                        user.0.contains(points[0]) && user.0.contains(points[1])
+                    }
+                    _ => false,
+                })
+                .count();
+            assert!(
+                user_checks >= 2,
+                "{theme_setting:?}: active scope pill lacks its check indicator"
+            );
+
+            let machine = painted_pills_for_label(&painted.shapes, "Machine 2")
+                .into_iter()
+                .find(|(rect, _)| rect.center().x < crate::state::settings::SIDEBAR_WIDTH_DEFAULT)
+                .expect("sidebar Machine scope pill");
+            assert_eq!(
+                machine.1,
+                theme::PillColors {
+                    fill: tokens.surface_subtle,
+                    border: tokens.border,
+                    text: tokens.text_faint,
+                },
+                "{theme_setting:?}: excluded scope pill must be visibly muted"
+            );
+
+            harness.click_shell("User 2", 0, 960.0, 600.0);
+            assert_eq!(
+                harness.state.filters.scope, None,
+                "{theme_setting:?}: clicking the active scope must clear it"
+            );
+        }
+    }
+
+    #[test]
     fn startup_sidebar_collapse_toggle_collapses_and_restores_the_panel() {
         let mut harness = Harness::new(state(), ThemeSetting::Light, false);
         let expanded = harness.paint_shell(960.0, 600.0);

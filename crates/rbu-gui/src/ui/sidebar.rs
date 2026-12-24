@@ -2309,4 +2309,88 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn windows_component_rows_clear_two_digit_counts_at_minimum_sidebar_width() {
+        use crate::test_support::{paint, THEMES};
+        use rbu_core::AppEntry;
+
+        for theme_setting in THEMES {
+            let mut model = AppListModel::default();
+            model.filters.show_windows_features = true;
+            model.filters.show_windows_updates = true;
+            let mut apps: Vec<AppEntry> = (0..22)
+                .map(|index| {
+                    AppEntry::new(
+                        format!("feature-{index}"),
+                        format!("Windows Feature {index}"),
+                        AppSource::WindowsFeature,
+                    )
+                })
+                .collect();
+            apps.extend((0..3).map(|index| {
+                AppEntry::new(
+                    format!("update-{index}"),
+                    format!("Windows Update {index}"),
+                    AppSource::WindowsUpdate,
+                )
+            }));
+            model.set_apps(apps);
+            model.recompute();
+
+            for width in [SIDEBAR_WIDTH_DEFAULT, SIDEBAR_WIDTH_MIN] {
+                let mut width_value = width;
+                let mut collapsed = false;
+                let mut focus = false;
+                let shapes = paint(960.0, 1400.0, theme_setting, |ui| {
+                    let _ = show_panel(
+                        ui,
+                        &mut model,
+                        Id::new(("sidebar-windows-min-width", theme_setting as u8)),
+                        &mut focus,
+                        &mut width_value,
+                        &mut collapsed,
+                        false,
+                        &mut GroupBy::default(),
+                    );
+                });
+                let row_right = width - f32::from(SIDEBAR_PAD_X) - SIDEBAR_SCROLL_GUTTER;
+                for (label, expected_count) in [("Windows feature", "22"), ("Windows update", "3")]
+                {
+                    let (pill, _) = painted_pill_for(&shapes, label)
+                        .unwrap_or_else(|| panic!("{theme_setting:?}: missing {label} pill"));
+                    let mut only_rect = None;
+                    let mut count_rect = None;
+                    for clipped in &shapes {
+                        let egui::Shape::Text(text) = &clipped.shape else {
+                            continue;
+                        };
+                        let rect = Rect::from_min_size(text.pos, text.galley.size());
+                        if (rect.center().y - pill.center().y).abs() > 8.0 {
+                            continue;
+                        }
+                        if text.galley.text() == "Only" {
+                            only_rect = Some(rect);
+                        } else if text.galley.text() == expected_count {
+                            count_rect = Some(rect);
+                        }
+                    }
+                    let only_rect = only_rect
+                        .unwrap_or_else(|| panic!("{theme_setting:?}: {label} has no Only"));
+                    let count_rect = count_rect.unwrap_or_else(|| {
+                        panic!("{theme_setting:?}: {label} has no count {expected_count}")
+                    });
+                    assert!(
+                        pill.right() <= count_rect.left() + 0.5
+                            && count_rect.right() <= only_rect.left() + 0.5
+                            && pill.left() >= 12.0
+                            && only_rect.right() <= row_right + 0.5,
+                        "{theme_setting:?} width {width}: {label} crowds its count/Only: \
+                         pill {pill:?}, count {count_rect:?}, Only {only_rect:?}, \
+                         row_right {row_right}"
+                    );
+                }
+            }
+        }
+    }
 }

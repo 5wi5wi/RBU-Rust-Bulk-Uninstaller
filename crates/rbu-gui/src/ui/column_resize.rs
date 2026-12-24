@@ -200,10 +200,15 @@ pub(crate) fn dividers(
                     .map(|position| position.x)
                     .or_else(|| ui.input(|input| input.pointer.latest_pos().map(|p| p.x)))
                     .unwrap_or(drag.start_pointer_x);
+                let previous_width = widths.get(index).copied().unwrap_or(spec.default);
                 let width = (drag.start_width + pointer_x - drag.start_pointer_x)
                     .clamp(spec.min, drag.ceiling);
                 state.widths.insert(spec.id, width);
-                active_guide = Some(pointer_x.clamp(table_rect.left(), table_rect.right()));
+                // Keep the guide on the real column boundary after the width is
+                // clamped, even while the pointer keeps moving past a limit.
+                let boundary_x = x + (width - previous_width);
+                active_guide =
+                    Some(boundary_x.clamp(table_rect.left() + 4.0, table_rect.right() - 4.0));
                 ui.ctx().set_cursor_icon(CursorIcon::ResizeHorizontal);
                 ui.ctx().request_repaint();
             }
