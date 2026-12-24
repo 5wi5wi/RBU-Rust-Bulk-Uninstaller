@@ -847,14 +847,36 @@ impl AppListModel {
         self.selection_changed();
     }
 
-    /// Selects every visible app except protected ones: protection exists to
-    /// keep a bulk selection from reaching them.
-    pub fn select_all_filtered(&mut self) {
+    pub fn selection_state_in(&self, indices: impl Iterator<Item = usize>) -> (bool, bool) {
+        let mut selected = false;
+        let mut unchecked = false;
+        for index in indices {
+            let id = &self.apps[index].id;
+            if self.protected.contains(id) {
+                continue;
+            }
+            if self.selected.contains(id) {
+                selected = true;
+            } else {
+                unchecked = true;
+            }
+            if selected && unchecked {
+                break;
+            }
+        }
+        (selected && !unchecked, selected && unchecked)
+    }
+
+    pub fn set_selection_in(&mut self, indices: &[usize], select: bool) {
         let mut changed = false;
-        for index in &self.filtered_indices {
-            let app = &self.apps[*index];
-            if !self.protected.contains(&app.id) {
-                changed |= self.selected.insert(app.id.clone());
+        for &index in indices {
+            let id = &self.apps[index].id;
+            if !select || !self.protected.contains(id) {
+                changed |= if select {
+                    self.selected.insert(id.clone())
+                } else {
+                    self.selected.remove(id)
+                };
             }
         }
         if changed {
@@ -862,37 +884,15 @@ impl AppListModel {
         }
     }
 
-    /// Header checkbox / Ctrl+A: add every visible selectable row unless all of
-    /// them are already selected, in which case remove only the visible rows.
-    pub fn toggle_select_all_filtered(&mut self) {
-        let selectable_visible = self
-            .filtered_indices
-            .iter()
-            .filter(|index| !self.protected.contains(&self.apps[**index].id))
-            .count();
-        if selectable_visible > 0 && self.selected_visible() >= selectable_visible {
-            self.deselect_visible();
-        } else {
-            self.select_all_filtered();
-        }
+    pub fn select_all_filtered(&mut self) {
+        self.set_selection_in(&self.filtered_indices.clone(), true);
     }
 
-    /// Removes only the visible rows from the selection; off-filter selections stay.
-    pub fn deselect_visible(&mut self) {
-        let visible: Vec<String> = self
-            .filtered_indices
-            .iter()
-            .filter_map(|index| self.apps.get(*index))
-            .filter(|app| self.selected.contains(&app.id))
-            .map(|app| app.id.clone())
-            .collect();
-        if visible.is_empty() {
-            return;
-        }
-        for id in visible {
-            self.selected.remove(&id);
-        }
-        self.selection_changed();
+    pub fn toggle_select_all_filtered(&mut self) {
+        let all = self
+            .selection_state_in(self.filtered_indices.iter().copied())
+            .0;
+        self.set_selection_in(&self.filtered_indices.clone(), !all);
     }
 
     pub fn deselect(&mut self, id: &str) {
@@ -1134,7 +1134,13 @@ impl AppListModel {
         let date_texts = self
             .apps
             .iter()
-            .map(|app| format_date(app.install_date))
+            .map(|app| {
+                let mut text = format_date(app.install_date);
+                if app.install_date_estimated {
+                    text.insert(0, '~');
+                }
+                text
+            })
             .collect();
         let search_index = self
             .apps
