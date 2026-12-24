@@ -223,6 +223,10 @@ mod tests {
             pending_storage: Vec::new(),
             storage_table_rect: None,
             storage_map_rect: None,
+            windows_features_loading: false,
+            windows_updates_loading: false,
+            windows_features_loaded: false,
+            windows_updates_loaded: false,
             treemap: Default::default(),
             scroll_to_focused: None,
             window: None,
@@ -475,7 +479,7 @@ mod tests {
         press_f5(&mut app, &ctx);
         assert!(app.scanning);
         assert!(
-            matches!(command_rx.try_recv(), Ok(GuiCommand::Rescan)),
+            matches!(command_rx.try_recv(), Ok(GuiCommand::Rescan { .. })),
             "F5 on Applications rescans"
         );
 
@@ -497,7 +501,7 @@ mod tests {
         press_f5(&mut app, &ctx);
         assert!(app.scanning);
         assert!(
-            matches!(command_rx.try_recv(), Ok(GuiCommand::Rescan)),
+            matches!(command_rx.try_recv(), Ok(GuiCommand::Rescan { .. })),
             "F5 on Hidden rescans"
         );
     }
