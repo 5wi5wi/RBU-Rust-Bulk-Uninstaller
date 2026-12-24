@@ -55,6 +55,8 @@ impl RbuApp {
                 Err(std::sync::mpsc::TryRecvError::Empty) => break,
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => {
                     self.enrichment_active = false;
+                    self.windows_features_loading = false;
+                    self.windows_updates_loading = false;
                     if self.scanning
                         || self.startup.loading
                         || self.startup.busy
@@ -127,6 +129,10 @@ impl RbuApp {
                     self.icons
                         .retain_live(&self.model.apps, self.startup.entries());
                     self.scanning = false;
+                    self.windows_features_loading = false;
+                    self.windows_updates_loading = false;
+                    self.windows_features_loaded = self.model.filters.show_windows_features;
+                    self.windows_updates_loaded = self.model.filters.show_windows_updates;
                     self.status = Some(StatusMessage {
                         text: format!("Loaded {count} apps"),
                         error: false,
@@ -138,6 +144,32 @@ impl RbuApp {
                     if self.engine_ready && !self.startup.loading {
                         self.request_startup_load();
                     }
+                    self.sync_windows_component_filters();
+                }
+                GuiEvent::WindowsComponentsLoaded { source, report } => {
+                    let count = report.apps.len();
+                    match source {
+                        rbu_core::AppSource::WindowsFeature => {
+                            self.windows_features_loading = false;
+                            self.windows_features_loaded = true;
+                        }
+                        rbu_core::AppSource::WindowsUpdate => {
+                            self.windows_updates_loading = false;
+                            self.windows_updates_loaded = true;
+                        }
+                        _ => {}
+                    }
+                    self.provider_failures.extend(report.failures);
+                    self.model.set_apps(report.apps);
+                    self.refresh_startup_links();
+                    self.icons
+                        .retain_live(&self.model.apps, self.startup.entries());
+                    let label = match source {
+                        rbu_core::AppSource::WindowsFeature => "Windows features",
+                        rbu_core::AppSource::WindowsUpdate => "Windows updates",
+                        _ => "Windows components",
+                    };
+                    self.set_status(format!("Loaded {label} ({count} total apps)"));
                 }
                 GuiEvent::DeadRegistryReady(entries) => {
                     self.model.set_dead_registry(entries);
@@ -637,6 +669,10 @@ mod tests {
             flat_rows: crate::state::grouping::FlatRowsCache::default(),
             enrichment_active: false,
             enrichment_generation: 0,
+            windows_features_loading: false,
+            windows_updates_loading: false,
+            windows_features_loaded: false,
+            windows_updates_loaded: false,
             treemap: Default::default(),
             scroll_to_focused: None,
             window: None,
@@ -2036,5 +2072,77 @@ mod tests {
         assert!(!cleared_texts
             .iter()
             .any(|(text, _)| text == "Active filters"));
+    }
+
+    #[test]
+    fn component_toggles_lazy_load_only_requested_source_and_preserve_table_filters() {
+        let ctx = egui::Context::default();
+        let (mut app, event_tx, command_rx) = test_app_with_commands(&ctx);
+        let existing = AppEntry::new("reg:keep", "Existing App", AppSource::Registry);
+        app.model.set_apps(vec![existing.clone()]);
+        app.model.filters.hide_system = true;
+        app.model.filters.show_store = true;
+        app.apps_loaded = true;
+        app.engine_ready = true;
+
+        // Turning on only Windows features asks only for that provider.
+        app.model.filters.show_windows_features = true;
+        let expected_filters = app.model.filters.clone();
+        app.sync_windows_component_filters();
+        assert!(app.windows_features_loading);
+        assert!(!app.windows_updates_loading);
+        match command_rx.try_recv() {
+            Ok(GuiCommand::LoadWindowsComponent {
+                source: AppSource::WindowsFeature,
+            }) => {}
+            _ => panic!("toggling Windows features must lazily request that provider"),
+        }
+        assert_eq!(app.model.apps.len(), 1, "existing table stays loaded");
+        assert_eq!(app.model.filters, expected_filters);
+
+        let feature = AppEntry::new("winfeature:NetFx3", "NetFx3", AppSource::WindowsFeature);
+        event_tx
+            .send(GuiEvent::WindowsComponentsLoaded {
+                source: AppSource::WindowsFeature,
+                report: rbu_core::DiscoveryReport {
+                    apps: vec![existing.clone(), feature.clone()],
+                    failures: Vec::new(),
+                },
+            })
+            .unwrap();
+        app.drain_events(&ctx);
+        assert!(!app.windows_features_loading);
+        assert!(app.windows_features_loaded);
+        assert_eq!(app.model.apps.len(), 2);
+        assert!(app.model.app("reg:keep").is_some());
+        assert!(app.model.app("winfeature:NetFx3").is_some());
+        assert_eq!(app.model.filters, expected_filters);
+
+        // The second toggle requests only Windows updates.
+        app.model.filters.show_windows_updates = true;
+        let expected_filters = app.model.filters.clone();
+        app.sync_windows_component_filters();
+        assert!(app.windows_updates_loading);
+        match command_rx.try_recv() {
+            Ok(GuiCommand::LoadWindowsComponent {
+                source: AppSource::WindowsUpdate,
+            }) => {}
+            _ => panic!("toggling Windows updates must lazily request only that provider"),
+        }
+        let update = AppEntry::new("winupdate:KB5043076", "KB5043076", AppSource::WindowsUpdate);
+        event_tx
+            .send(GuiEvent::WindowsComponentsLoaded {
+                source: AppSource::WindowsUpdate,
+                report: rbu_core::DiscoveryReport {
+                    apps: vec![existing, feature, update],
+                    failures: Vec::new(),
+                },
+            })
+            .unwrap();
+        app.drain_events(&ctx);
+        assert!(!app.windows_updates_loading);
+        assert!(app.windows_updates_loaded);
+        assert_eq!(app.model.apps.len(), 3);
+        assert_eq!(app.model.filters, expected_filters);
     }
 }

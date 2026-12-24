@@ -15,12 +15,13 @@ use std::time::Duration;
 use egui::Context;
 use rbu_core::util::{normalize_path_key, paths_overlap, InstallOwnerIndex};
 use rbu_core::{
-    is_dead_registry_entry, remove_dead_registry_entries, AppEntry, CleanupOptions, CleanupReport,
-    ConfidenceLevel, DeadRegistryRemovalResult, DeleteMode, DiscoveryReport, ElevationError,
-    FileSystem, ForceDeps, ForceIneligibility, ForceOptions, ForceQueue, JunkCandidate,
-    JunkFailure, ProgramFilesReport, ProgramFilesScanner, QueueControl, QueueEvent, QueueEvents,
-    QueueSummary, RbulPreset, RealFileSystem, RegistryKey, RemoveOutcome, StartupEntry,
-    StartupError, StartupListing, StartupManager, StartupScope, StartupSource, UninstallQueue,
+    is_dead_registry_entry, remove_dead_registry_entries, AppEntry, AppSource, CleanupOptions,
+    CleanupReport, ConfidenceLevel, DeadRegistryRemovalResult, DeleteMode, DiscoveryReport,
+    ElevationError, FileSystem, ForceDeps, ForceIneligibility, ForceOptions, ForceQueue,
+    JunkCandidate, JunkFailure, ProgramFilesReport, ProgramFilesScanner, QueueControl, QueueEvent,
+    QueueEvents, QueueSummary, RbulPreset, RealFileSystem, RegistryKey, RemoveOutcome,
+    StartupEntry, StartupError, StartupListing, StartupManager, StartupScope, StartupSource,
+    UninstallQueue,
 };
 
 use crate::state::export::ExportFormat;
@@ -37,7 +38,15 @@ use crate::update::{self, PrepareError, PreparedUpdate, UpdateInfo};
 use runtime::GuiRuntime;
 
 pub enum GuiCommand {
-    Rescan,
+    Rescan {
+        include_windows_features: bool,
+        include_windows_updates: bool,
+    },
+    /// Lazily discover one opt-in Windows component provider and merge it into
+    /// the already-loaded catalog.
+    LoadWindowsComponent {
+        source: AppSource,
+    },
     StartUninstall {
         app_ids: Vec<String>,
         options: WizardOptions,
@@ -167,6 +176,10 @@ pub enum GuiEvent {
     },
     ScanStarted,
     AppsLoaded(DiscoveryReport),
+    WindowsComponentsLoaded {
+        source: AppSource,
+        report: DiscoveryReport,
+    },
     /// Uninstaller executables that resolved for the last scan, so row actions can
     /// be enabled without touching the filesystem from `App::ui`.
     UninstallerPaths(BTreeMap<String, PathBuf>),
@@ -372,6 +385,10 @@ fn run_worker(ctx: Context, commands: Receiver<GuiCommand>, events: Sender<GuiEv
     let loaded_state = load_state(&state_path);
     let mut protected_ids = loaded_state.state.protected_ids.clone();
     let portable_folders = loaded_state.state.custom_portable_folders.clone();
+    runtime.set_windows_component_filters(
+        loaded_state.state.filters.show_windows_features,
+        loaded_state.state.filters.show_windows_updates,
+    );
     if let Some(warning) = loaded_state.warning {
         warnings.push(warning);
     }
@@ -392,17 +409,6 @@ fn run_worker(ctx: Context, commands: Receiver<GuiCommand>, events: Sender<GuiEv
         },
     );
 
-    // Initial history snapshot here, so the History menu is ready with no
-    // filesystem access on the UI thread.
-    load_history_snapshot(&ctx, &events, &history_path);
-
-    // Best-effort cleanup of updater staging left by an earlier run. This thread
-    // is already off the UI path, and a locked entry is skipped silently.
-    let removed = rbu_win32::cleanup_stale_update_temp();
-    if removed > 0 {
-        tracing::debug!(removed, "removed stale updater temp entries");
-    }
-
     let mut last_apps: Vec<AppEntry> = Vec::new();
     let mut cleanup_context: Option<CleanupContext> = None;
     let discovery_loaded = true;
@@ -416,6 +422,14 @@ fn run_worker(ctx: Context, commands: Receiver<GuiCommand>, events: Sender<GuiEv
         &mut enrichment_generation,
     );
     let _ = discovery_loaded;
+
+    // Initial history snapshot and updater-temp cleanup run after the first
+    // scan so the app list and background enrichment are started immediately.
+    load_history_snapshot(&ctx, &events, &history_path);
+    let removed = rbu_win32::cleanup_stale_update_temp();
+    if removed > 0 {
+        tracing::debug!(removed, "removed stale updater temp entries");
+    }
 
     let mut active: Option<ActiveQueue> = None;
     let mut update_job: Option<UpdateJob> = None;
@@ -603,7 +617,14 @@ fn run_worker(ctx: Context, commands: Receiver<GuiCommand>, events: Sender<GuiEv
                 }
                 Err(message) => emit(&ctx, &events, GuiEvent::OperationFailed(message.to_owned())),
             },
-            GuiCommand::Rescan => {
+            GuiCommand::Rescan {
+                include_windows_features,
+                include_windows_updates,
+            } => {
+                runtime.set_windows_component_filters(
+                    include_windows_features,
+                    include_windows_updates,
+                );
                 scan(
                     &runtime,
                     &ctx,
@@ -612,6 +633,35 @@ fn run_worker(ctx: Context, commands: Receiver<GuiCommand>, events: Sender<GuiEv
                     &mut cleanup_context,
                     &enrichment,
                     &mut enrichment_generation,
+                );
+            }
+            GuiCommand::LoadWindowsComponent { source } => {
+                let Some(component_report) = runtime.discover_windows_component(source) else {
+                    emit(
+                        &ctx,
+                        &events,
+                        GuiEvent::OperationFailed("Unsupported Windows component source".into()),
+                    );
+                    continue;
+                };
+                let failures = component_report.failures;
+                let mut apps = std::mem::take(&mut last_apps);
+                apps.retain(|app| app.source != source);
+                apps.extend(component_report.apps);
+                let mut apps = rbu_core::dedupe::dedupe(apps);
+                apps.sort_by(|left, right| {
+                    rbu_core::util::cmp_ignore_case(&left.display_name, &right.display_name)
+                        .then_with(|| left.id.cmp(&right.id))
+                });
+                last_apps = apps.clone();
+                cleanup_context = None;
+                emit(
+                    &ctx,
+                    &events,
+                    GuiEvent::WindowsComponentsLoaded {
+                        source,
+                        report: DiscoveryReport { apps, failures },
+                    },
                 );
             }
             GuiCommand::StartUninstall { app_ids, options } => {
@@ -1227,8 +1277,13 @@ fn scan(
 ) {
     emit(ctx, events, GuiEvent::ScanStarted);
     let report = runtime.discovery.discover();
-    let dead: BTreeMap<String, bool> = report
-        .apps
+    *last_apps = report.apps.clone();
+    *cleanup_context = None;
+    emit(ctx, events, GuiEvent::AppsLoaded(report));
+    // Kick off background signature/size work before any post-scan filesystem
+    // checks so it starts immediately with the rendered list.
+    begin_enrichment(ctx, events, enrichment, enrichment_generation, last_apps);
+    let dead: BTreeMap<String, bool> = last_apps
         .iter()
         .filter(|app| is_dead_registry_entry(app, runtime.fs.as_ref()))
         .map(|app| {
@@ -1241,20 +1296,15 @@ fn scan(
         .collect();
     // Resolve uninstaller executables on this thread: the row actions need the
     // answer but `App::ui` must never stat the filesystem.
-    let paths: BTreeMap<String, PathBuf> = report
-        .apps
+    let paths: BTreeMap<String, PathBuf> = last_apps
         .iter()
         .filter_map(|app| {
             rbu_core::uninstaller_executable(app, runtime.fs.as_ref())
                 .map(|path| (app.id.clone(), path))
         })
         .collect();
-    *last_apps = report.apps.clone();
-    *cleanup_context = None;
-    emit(ctx, events, GuiEvent::AppsLoaded(report));
     emit(ctx, events, GuiEvent::UninstallerPaths(paths));
     emit(ctx, events, GuiEvent::DeadRegistryReady(dead));
-    begin_enrichment(ctx, events, enrichment, enrichment_generation, last_apps);
 }
 
 /// Start one background enrichment generation for the scanned apps. Runs on the
@@ -2008,7 +2058,13 @@ mod tests {
                 _ => panic!("a refused update command must fail the update"),
             }
         }
-        match busy_rejection(GuiCommand::Rescan, "busy") {
+        match busy_rejection(
+            GuiCommand::Rescan {
+                include_windows_features: false,
+                include_windows_updates: false,
+            },
+            "busy",
+        ) {
             GuiEvent::OperationFailed(message) => assert_eq!(message, "busy"),
             _ => panic!("any other refused command stays a generic failure"),
         }

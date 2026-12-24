@@ -314,6 +314,22 @@ impl RbuApp {
         }
         let _ =
             bar_response.on_hover_text("Checking signatures and folder sizes in the background");
+        if self.windows_features_loading || self.windows_updates_loading {
+            let label = match (self.windows_features_loading, self.windows_updates_loading) {
+                (true, true) => "Loading Windows features and updates…",
+                (true, false) => "Loading Windows features…",
+                (false, true) => "Loading Windows updates…",
+                (false, false) => "",
+            };
+            ui.horizontal(|ui| {
+                ui.add(egui::Spinner::new().size(10.0));
+                ui.label(
+                    egui::RichText::new(label)
+                        .size(11.0)
+                        .color(tokens.text_muted),
+                );
+            });
+        }
         ui.add_space(4.0);
         let inspector_open = self.tab != Tab::Startup
             && (self.model.focused_app().is_some() || self.inspector_last_app.is_some());
@@ -459,6 +475,9 @@ impl RbuApp {
         );
         if output.filters_changed || output.layout_changed || output.group_by_changed {
             self.settings_dirty = true;
+        }
+        if output.filters_changed {
+            self.sync_windows_component_filters();
         }
     }
 
