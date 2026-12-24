@@ -1,6 +1,7 @@
 pub mod enrichment;
 pub mod icons;
 pub mod runtime;
+mod storage;
 
 use enrichment::EnrichmentHandle;
 
@@ -284,11 +285,10 @@ pub enum GuiEvent {
         generation: u64,
         message: String,
     },
-    /// One background directory-size estimate.
-    EnrichmentSize {
-        app_id: String,
+    /// Batched storage measurements for the current inventory only.
+    EnrichmentSizes {
         generation: u64,
-        bytes: u64,
+        sizes: Vec<(String, rbu_core::model::DiskUsage)>,
     },
     /// Every job of this generation finished (or none was needed).
     EnrichmentFinished {
@@ -1275,6 +1275,7 @@ fn scan(
     enrichment: &EnrichmentHandle,
     enrichment_generation: &mut u64,
 ) {
+    enrichment.cancel();
     emit(ctx, events, GuiEvent::ScanStarted);
     let report = runtime.discovery.discover();
     *last_apps = report.apps.clone();
@@ -1317,7 +1318,6 @@ fn begin_enrichment(
     generation: &mut u64,
     apps: &[AppEntry],
 ) {
-    enrichment.cancel();
     *generation = generation.wrapping_add(1).max(1);
     let current = *generation;
     emit(

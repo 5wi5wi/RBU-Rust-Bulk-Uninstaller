@@ -64,7 +64,7 @@ pub struct WizardOutput {
 
 fn header_summary(apps: &[AppEntry]) -> String {
     let count = apps.len();
-    let known_size: u64 = apps.iter().filter_map(|app| app.estimated_size_bytes).sum();
+    let known_size: u64 = apps.iter().filter_map(|app| app.footprint_bytes()).sum();
     let noun = if count == 1 { "app" } else { "apps" };
     if known_size == 0 {
         format!("{count} {noun}")

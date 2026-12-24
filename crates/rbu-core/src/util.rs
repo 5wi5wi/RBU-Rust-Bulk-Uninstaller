@@ -463,7 +463,7 @@ const GENERIC_ROOT_NAMES: [&str; 7] = [
 /// A drive root (`c:\\`), a bare UNC share, and the well-known shared containers
 /// above are rejected; anything narrower is kept, so `d:\\games` still owns the
 /// games installed underneath it.
-pub(crate) fn is_specific_install_root(key: &str) -> bool {
+pub fn is_specific_install_root(key: &str) -> bool {
     let parts: Vec<&str> = key.split('\\').filter(|part| !part.is_empty()).collect();
     match parts.last() {
         Some(name) if parts.len() > 1 => !GENERIC_ROOT_NAMES.contains(name),
