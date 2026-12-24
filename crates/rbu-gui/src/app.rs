@@ -109,6 +109,12 @@ pub struct RbuApp {
     /// current generation; drives the thin table progress indicator.
     enrichment_active: bool,
     enrichment_generation: u64,
+    /// Lazy opt-in Windows component providers: loading flags drive the inline
+    /// status row, loaded flags suppress repeat queries after a toggle.
+    windows_features_loading: bool,
+    windows_updates_loading: bool,
+    windows_features_loaded: bool,
+    windows_updates_loaded: bool,
     treemap: ui::treemap::TreemapCache,
     /// One-shot request to scroll the table to this app id.
     scroll_to_focused: Option<ScrollRequest>,
@@ -327,6 +333,10 @@ impl RbuApp {
             flat_rows: FlatRowsCache::default(),
             enrichment_active: false,
             enrichment_generation: 0,
+            windows_features_loading: false,
+            windows_updates_loading: false,
+            windows_features_loaded: false,
+            windows_updates_loaded: false,
             treemap: ui::treemap::TreemapCache::default(),
             scroll_to_focused: None,
             window,
@@ -368,9 +378,60 @@ impl RbuApp {
     /// channel is gone so idle frames are not scheduled forever.
     fn request_rescan(&mut self) {
         self.scanning = true;
-        if self.command_tx.send(GuiCommand::Rescan).is_err() {
+        self.windows_features_loading = false;
+        self.windows_updates_loading = false;
+        if self
+            .command_tx
+            .send(GuiCommand::Rescan {
+                include_windows_features: self.model.filters.show_windows_features,
+                include_windows_updates: self.model.filters.show_windows_updates,
+            })
+            .is_err()
+        {
             self.scanning = false;
             self.set_error("The engine worker is not running.");
+        }
+    }
+
+    /// Request only the opt-in Windows component provider the user just turned
+    /// on, leaving the loaded application table and filters in place.
+    pub(super) fn sync_windows_component_filters(&mut self) {
+        if !self.apps_loaded || self.scanning {
+            return;
+        }
+        for (shown, loaded, loading, source, label) in [
+            (
+                self.model.filters.show_windows_features,
+                self.windows_features_loaded,
+                self.windows_features_loading,
+                rbu_core::AppSource::WindowsFeature,
+                "Windows features",
+            ),
+            (
+                self.model.filters.show_windows_updates,
+                self.windows_updates_loaded,
+                self.windows_updates_loading,
+                rbu_core::AppSource::WindowsUpdate,
+                "Windows updates",
+            ),
+        ] {
+            if !shown || loaded || loading {
+                continue;
+            }
+            if self
+                .command_tx
+                .send(GuiCommand::LoadWindowsComponent { source })
+                .is_err()
+            {
+                self.set_error("The engine worker is not running.");
+                continue;
+            }
+            match source {
+                rbu_core::AppSource::WindowsFeature => self.windows_features_loading = true,
+                rbu_core::AppSource::WindowsUpdate => self.windows_updates_loading = true,
+                _ => {}
+            }
+            self.set_status(format!("Loading {label}…"));
         }
     }
 
@@ -544,6 +605,8 @@ impl RbuApp {
             || self.startup.loading
             || self.startup.busy
             || self.enrichment_active
+            || self.windows_features_loading
+            || self.windows_updates_loading
         {
             ctx.request_repaint_after(Duration::from_millis(100));
         }

@@ -139,6 +139,7 @@ pub trait StartupStore: Send + Sync {
 }
 
 /// Lists, deduplicates and mutates startup entries.
+#[derive(Clone)]
 pub struct StartupManager {
     store: Arc<dyn StartupStore>,
 }
