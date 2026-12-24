@@ -113,6 +113,18 @@ pub trait RegistryReader: Send + Sync {
 /// Destructive registry access. Only the cleanup engine may call this.
 pub trait RegistryWriter: Send + Sync {
     fn delete_tree(&self, key: &RegistryKey) -> Result<(), RegistryError>;
+
+    fn delete_empty_key(&self, _key: &RegistryKey) -> Result<(), RegistryError> {
+        Err(RegistryError::new(-1, "Empty key removal is unavailable"))
+    }
+
+    fn delete_matching_value(
+        &self,
+        _key: &RegistryKey,
+        _value: &RegistryValue,
+    ) -> Result<(), RegistryError> {
+        Err(RegistryError::new(-1, "Value removal is unavailable"))
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
@@ -153,6 +165,9 @@ pub trait FileSystem: Send + Sync {
     fn exists(&self, path: &Path) -> bool;
     fn is_dir(&self, path: &Path) -> bool;
     fn file_size(&self, path: &Path) -> Option<u64>;
+    fn modified(&self, _path: &Path) -> Option<std::time::SystemTime> {
+        None
+    }
 
     /// True for symlinks, junctions and other reparse points. Safety checks
     /// must never descend through them.
@@ -180,6 +195,7 @@ pub trait FileSystem: Send + Sync {
                     0
                 };
                 DirEntryMeta {
+                    modified: self.modified(&entry.path),
                     path: entry.path,
                     is_dir: entry.is_dir,
                     is_file: entry.is_file,
@@ -200,6 +216,7 @@ pub struct DirEntryInfo {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DirEntryMeta {
+    pub modified: Option<std::time::SystemTime>,
     pub path: PathBuf,
     pub is_dir: bool,
     pub is_file: bool,
@@ -243,6 +260,10 @@ impl FileSystem for RealFileSystem {
 
     fn is_dir(&self, path: &Path) -> bool {
         path.is_dir()
+    }
+
+    fn modified(&self, path: &Path) -> Option<std::time::SystemTime> {
+        std::fs::symlink_metadata(path).ok()?.modified().ok()
     }
 
     fn file_size(&self, path: &Path) -> Option<u64> {
@@ -289,6 +310,7 @@ impl FileSystem for RealFileSystem {
             let (is_reparse_point, file_size) = (meta.file_type().is_symlink(), meta.len());
 
             entries.push(DirEntryMeta {
+                modified: meta.modified().ok(),
                 path: entry.path(),
                 is_dir: meta.is_dir(),
                 is_file: meta.is_file(),

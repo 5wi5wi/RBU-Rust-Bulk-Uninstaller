@@ -148,6 +148,19 @@ pub fn normalize_name_key(name: &str) -> String {
     }
 }
 
+/// Strip only version and architecture suffixes, never arbitrary product words.
+pub fn versionless_app_name(name: &str) -> String {
+    let mut tokens: Vec<_> = name.split_whitespace().collect();
+    while tokens.len() > 1 {
+        let token = tokens[tokens.len() - 1].trim_matches(['(', ')']);
+        if !is_version_token(token.trim_start_matches(['v', 'V'])) {
+            break;
+        }
+        tokens.pop();
+    }
+    normalize_name_key(&tokens.join(" "))
+}
+
 /// Whether a whitespace token is a version/architecture suffix rather than a name.
 fn is_version_token(token: &str) -> bool {
     if token.is_empty() {
@@ -482,6 +495,7 @@ pub(crate) fn is_specific_install_root(key: &str) -> bool {
 #[derive(Debug, Clone, Default)]
 pub struct InstallOwnerIndex {
     roots: HashMap<String, (String, String)>,
+    shared: std::collections::HashSet<String>,
 }
 
 impl InstallOwnerIndex {
@@ -492,6 +506,7 @@ impl InstallOwnerIndex {
     {
         let apps = apps.into_iter();
         let mut roots = HashMap::with_capacity(apps.size_hint().0);
+        let mut shared = std::collections::HashSet::new();
         for (id, name, location) in apps {
             let Some(location) = location else {
                 continue;
@@ -505,18 +520,32 @@ impl InstallOwnerIndex {
                     entry.insert((id, name));
                 }
                 std::collections::hash_map::Entry::Occupied(mut entry) => {
+                    if id != entry.get().0 {
+                        shared.insert(entry.key().clone());
+                    }
                     if id < entry.get().0 {
                         entry.insert((id, name));
                     }
                 }
             }
         }
-        Self { roots }
+        Self { roots, shared }
+    }
+
+    /// A deterministic tie break is insufficient for offering an uninstall action.
+    pub fn unique_owner_of(&self, path: &Path) -> Option<(&str, &str)> {
+        if path
+            .components()
+            .any(|part| matches!(part, std::path::Component::ParentDir))
+        {
+            return None;
+        }
+        self.owner_of_key(&normalize_path_key(path), true)
     }
 
     /// The app that owns `exe`, as `(id, display name)`.
     pub fn owner_of(&self, exe: &Path) -> Option<(&str, &str)> {
-        self.owner_of_key(&normalize_path_key(exe))
+        self.owner_of_key(&normalize_path_key(exe), false)
     }
 
     /// The app that owns the executable a startup or uninstall command launches.
@@ -524,11 +553,12 @@ impl InstallOwnerIndex {
         self.owner_of(&exe_path_from_command(command)?)
     }
 
-    fn owner_of_key(&self, key: &str) -> Option<(&str, &str)> {
+    fn owner_of_key(&self, key: &str, unique: bool) -> Option<(&str, &str)> {
         let mut current = key;
         loop {
             if let Some((id, name)) = self.roots.get(current) {
-                return Some((id.as_str(), name.as_str()));
+                return (!unique || !self.shared.contains(current))
+                    .then_some((id.as_str(), name.as_str()));
             }
             let separator = current.rfind('\\')?;
             if separator == 0 {

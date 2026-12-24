@@ -354,6 +354,7 @@ mod tests {
             fs.entries.insert(
                 PathBuf::from(dir),
                 vec![DirEntryMeta {
+                    modified: None,
                     path: PathBuf::from(dir).join("payload.bin"),
                     is_dir: false,
                     is_file: true,

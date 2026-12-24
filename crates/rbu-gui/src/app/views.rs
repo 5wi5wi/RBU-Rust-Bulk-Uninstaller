@@ -40,12 +40,13 @@ impl RbuApp {
 
     pub(super) fn central(&mut self, ui: &mut egui::Ui) {
         if self.wizard.open {
-            let output = ui::wizard_ui::show(
+            let output = ui::wizard_ui::show_with_icons(
                 ui,
                 &mut self.wizard,
                 &self.command_tx,
                 self.elevated,
                 self.model.dead_registry_ids(),
+                Some((&mut self.icons, &self.icon_service.requests)),
             );
             if output.restart {
                 self.restart_elevated();
@@ -106,6 +107,17 @@ impl RbuApp {
                         .send(GuiCommand::OpenStartupLocation { command });
                 }
                 ui::startup::StartupAction::GoToApp { app_id } => self.go_to_app(&app_id),
+                ui::startup::StartupAction::UninstallApp { app_id } => {
+                    if self.scanning || self.startup.busy || self.startup.loading {
+                        self.set_status("Wait for the scan to finish before uninstalling");
+                    } else if !self.wizard.open && !self.model.is_protected(&app_id) {
+                        if let Some(app) = self.model.app(&app_id) {
+                            // Preserve the independent Applications selection on cancel.
+                            self.wizard
+                                .open_with_options(vec![app.clone()], self.wizard_options());
+                        }
+                    }
+                }
                 ui::startup::StartupAction::Status(text) => self.set_status(text),
                 ui::startup::StartupAction::RestartAsAdmin => self.restart_elevated(),
                 ui::startup::StartupAction::ToggleSidebar => {
