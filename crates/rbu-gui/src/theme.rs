@@ -882,7 +882,7 @@ pub fn apply_to_frame(
     changed
 }
 
-/// Loads Segoe UI and a monospace face once, at startup.
+/// Loads Segoe UI, a monospace face, and CJK fallback faces once, at startup.
 ///
 /// Missing files are not fatal: egui's bundled fonts stay in each family as
 /// fallback, including non-Latin coverage for headings.
@@ -892,6 +892,17 @@ pub fn install_fonts(ctx: &Context) {
     let regular = load_first(&["segoeui.ttf"]);
     let semibold = load_first(&["seguisb.ttf", "segoeuib.ttf"]);
     let mono = load_first(&["CascadiaMono.ttf", "consola.ttf"]);
+    let cjk = load_first(&[
+        "msyh.ttc",
+        "msyh.ttf",
+        "NotoSansSC-VF.ttf",
+        "simhei.ttf",
+        "simsun.ttc",
+        "NotoSansCJK-Regular.ttc",
+        "YuGothR.ttc",
+        "malgun.ttf",
+    ]);
+    let cjk_semibold = load_first(&["msyhbd.ttc", "msyhbd.ttf", "simhei.ttf"]);
 
     if let Some(data) = regular {
         fonts.font_data.insert(
@@ -916,6 +927,32 @@ pub fn install_fonts(ctx: &Context) {
             .insert(0, "rbu-mono".to_owned());
     }
 
+    if let Some(data) = cjk {
+        fonts
+            .font_data
+            .insert("rbu-cjk".to_owned(), Arc::new(FontData::from_owned(data)));
+        // Place right before egui's bundled emoji/icon fallbacks (or at end).
+        let prop = fonts.families.entry(FontFamily::Proportional).or_default();
+        if let Some(pos) = prop.iter().position(|name| name.contains("Emoji")) {
+            prop.insert(pos, "rbu-cjk".to_owned());
+        } else {
+            prop.push("rbu-cjk".to_owned());
+        }
+        let mono_fam = fonts.families.entry(FontFamily::Monospace).or_default();
+        if let Some(pos) = mono_fam.iter().position(|name| name.contains("Emoji")) {
+            mono_fam.insert(pos, "rbu-cjk".to_owned());
+        } else {
+            mono_fam.push("rbu-cjk".to_owned());
+        }
+    }
+
+    if let Some(data) = cjk_semibold {
+        fonts.font_data.insert(
+            "rbu-cjk-semibold".to_owned(),
+            Arc::new(FontData::from_owned(data)),
+        );
+    }
+
     let fallback = fonts
         .families
         .get(&FontFamily::Proportional)
@@ -931,6 +968,9 @@ pub fn install_fonts(ctx: &Context) {
     }
     if fonts.font_data.contains_key("rbu-segoe-ui") {
         semibold_chain.push("rbu-segoe-ui".to_owned());
+    }
+    if fonts.font_data.contains_key("rbu-cjk-semibold") {
+        semibold_chain.push("rbu-cjk-semibold".to_owned());
     }
     semibold_chain.extend(fallback);
     fonts.families.insert(semibold_family(), semibold_chain);
