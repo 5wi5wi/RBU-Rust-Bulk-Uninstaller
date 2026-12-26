@@ -1,22 +1,20 @@
 //! Registry access with explicit 32/64-bit views.
 
 use rbu_core::ports::{
-    RegistryData, RegistryError, RegistryHive, RegistryKey, RegistryReader, RegistryValue,
-    RegistryValueKind, RegistryView, RegistryWriter,
+    RegistryError, RegistryHive, RegistryKey, RegistryReader, RegistryValue, RegistryView,
+    RegistryWriter,
 };
 use windows::core::{PCWSTR, PWSTR};
 use windows::Win32::Foundation::{
     ERROR_FILE_NOT_FOUND, ERROR_MORE_DATA, ERROR_NO_MORE_ITEMS, ERROR_SUCCESS,
 };
 use windows::Win32::Storage::FileSystem::DELETE;
-use windows::Win32::System::Environment::ExpandEnvironmentStringsW;
 use windows::Win32::System::Registry::{
     RegCloseKey, RegCreateKeyExW, RegDeleteKeyExW, RegDeleteTreeW, RegDeleteValueW, RegEnumKeyExW,
     RegEnumValueW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW, HKEY, HKEY_CURRENT_USER,
     HKEY_LOCAL_MACHINE, KEY_CREATE_SUB_KEY, KEY_ENUMERATE_SUB_KEYS, KEY_QUERY_VALUE, KEY_READ,
-    KEY_SET_VALUE, KEY_WOW64_32KEY, KEY_WOW64_64KEY, REG_BINARY, REG_DWORD, REG_EXPAND_SZ,
-    REG_MULTI_SZ, REG_NONE, REG_OPTION_NON_VOLATILE, REG_QWORD, REG_SAM_FLAGS, REG_SZ,
-    REG_VALUE_TYPE,
+    KEY_SET_VALUE, KEY_WOW64_32KEY, KEY_WOW64_64KEY, REG_DWORD, REG_NONE, REG_OPTION_NON_VOLATILE,
+    REG_SAM_FLAGS, REG_VALUE_TYPE,
 };
 
 use crate::error::registry_error;
@@ -81,7 +79,8 @@ impl RegistryReader for Win32Registry {
 
             match result {
                 ERROR_SUCCESS => {
-                    names.push(String::from_utf16_lossy(&buffer[..length as usize]));
+                    let length = (length as usize).min(buffer.len());
+                    names.push(String::from_utf16_lossy(&buffer[..length]));
                     index += 1;
                 }
                 ERROR_NO_MORE_ITEMS => break,
@@ -123,10 +122,14 @@ impl RegistryReader for Win32Registry {
 
             match result {
                 ERROR_SUCCESS => {
-                    let name = String::from_utf16_lossy(&name_buf[..name_length as usize]);
+                    let name_length = (name_length as usize).min(name_buf.len());
+                    let name = String::from_utf16_lossy(&name_buf[..name_length]);
                     let len = (data_length as usize).min(data_buf.len());
-                    let (kind, data) = decode_value_slice(value_type, &data_buf[..len]);
-                    values.push(RegistryValue { name, kind, data });
+                    values.push(RegistryValue::from_raw(
+                        name,
+                        value_type.0,
+                        &data_buf[..len],
+                    ));
                     index += 1;
                 }
                 ERROR_NO_MORE_ITEMS => break,
@@ -318,26 +321,42 @@ fn read_raw_value_from(hkey: HKEY, name: &str) -> Result<Option<RawRegistryValue
     }
 
     let mut data = vec![0u8; size as usize];
-    if size > 0 {
-        let mut read = size;
-        // SAFETY: `data` has exactly `size` writable bytes and `read` starts at
-        // that capacity. `name_wide` stays alive for the duration of the call.
+    loop {
+        let mut read = data.len() as u32;
+        let buffer = if data.is_empty() {
+            None
+        } else {
+            Some(data.as_mut_ptr())
+        };
+        // SAFETY: when present, `data` has `read` writable bytes; when absent the
+        // API is queried for the required size. `name_wide` stays alive for the
+        // call and the out pointers are valid. If the value grows between calls,
+        // the reported size is used to grow the buffer before retrying.
         let result = unsafe {
             RegQueryValueExW(
                 hkey,
                 PCWSTR(name_wide.as_ptr()),
                 None,
                 Some(&mut value_type as *mut REG_VALUE_TYPE),
-                Some(data.as_mut_ptr()),
+                buffer,
                 Some(&mut read as *mut u32),
             )
         };
 
-        if result != ERROR_SUCCESS {
-            return Err(registry_error(result));
+        match result {
+            ERROR_SUCCESS if read as usize > data.len() => {
+                data.resize(read as usize, 0);
+            }
+            ERROR_SUCCESS => {
+                data.truncate(read as usize);
+                break;
+            }
+            ERROR_MORE_DATA if read as usize > data.len() => {
+                data.resize(read as usize, 0);
+            }
+            ERROR_FILE_NOT_FOUND => return Ok(None),
+            other => return Err(registry_error(other)),
         }
-
-        data.truncate(read as usize);
     }
 
     Ok(Some(RawRegistryValue {
@@ -413,98 +432,6 @@ pub(crate) fn delete_raw_value(
     Ok(())
 }
 
-fn decode_value_slice(kind: REG_VALUE_TYPE, bytes: &[u8]) -> (RegistryValueKind, RegistryData) {
-    match kind {
-        REG_SZ => (
-            RegistryValueKind::String,
-            RegistryData::String(utf16_string(bytes)),
-        ),
-        REG_EXPAND_SZ => (
-            RegistryValueKind::ExpandString,
-            RegistryData::String(expand_environment(&utf16_string(bytes))),
-        ),
-        REG_DWORD if bytes.len() >= 4 => (
-            RegistryValueKind::Dword,
-            RegistryData::Dword(u32::from_le_bytes(
-                bytes[..4].try_into().expect("length checked"),
-            )),
-        ),
-        REG_QWORD if bytes.len() >= 8 => (
-            RegistryValueKind::Qword,
-            RegistryData::Qword(u64::from_le_bytes(
-                bytes[..8].try_into().expect("length checked"),
-            )),
-        ),
-        REG_MULTI_SZ => (
-            RegistryValueKind::MultiString,
-            RegistryData::MultiString(multi_string(bytes)),
-        ),
-        REG_BINARY => (
-            RegistryValueKind::Binary,
-            RegistryData::Binary(bytes.to_vec()),
-        ),
-        _ => (
-            RegistryValueKind::Other,
-            RegistryData::Binary(bytes.to_vec()),
-        ),
-    }
-}
-
-fn utf16_string(bytes: &[u8]) -> String {
-    let mut units: Vec<u16> = bytes
-        .as_chunks::<2>()
-        .0
-        .iter()
-        .map(|&[lo, hi]| u16::from_le_bytes([lo, hi]))
-        .collect();
-    while units.last() == Some(&0) {
-        units.pop();
-    }
-    String::from_utf16_lossy(&units)
-}
-
-fn multi_string(bytes: &[u8]) -> Vec<String> {
-    let units: Vec<u16> = bytes
-        .as_chunks::<2>()
-        .0
-        .iter()
-        .map(|&[lo, hi]| u16::from_le_bytes([lo, hi]))
-        .collect();
-
-    units
-        .split(|unit| *unit == 0)
-        .filter(|part| !part.is_empty())
-        .map(String::from_utf16_lossy)
-        .collect()
-}
-
-fn expand_environment(input: &str) -> String {
-    if !input.contains('%') {
-        return input.to_string();
-    }
-
-    let source = to_wide(input);
-    // SAFETY: `source` is null-terminated. A null destination asks the API for
-    // the required buffer length.
-    let needed = unsafe { ExpandEnvironmentStringsW(PCWSTR(source.as_ptr()), None) };
-    if needed == 0 {
-        return input.to_string();
-    }
-
-    let mut destination = vec![0u16; needed as usize];
-    // SAFETY: `destination` is exactly the size reported by the previous call.
-    let written = unsafe {
-        ExpandEnvironmentStringsW(PCWSTR(source.as_ptr()), Some(destination.as_mut_slice()))
-    };
-
-    if written == 0 || written > needed {
-        return input.to_string();
-    }
-
-    let length = (written as usize - 1).min(destination.len());
-    String::from_utf16_lossy(&destination[..length])
-}
-
 fn to_wide(value: &str) -> Vec<u16> {
     value.encode_utf16().chain(std::iter::once(0)).collect()
 }
@@ -524,31 +451,7 @@ impl Drop for OwnedHkey {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn decodes_string_and_trims_terminator() {
-        let mut bytes = Vec::new();
-        for unit in "Hello".encode_utf16().chain(std::iter::once(0)) {
-            bytes.extend_from_slice(&unit.to_le_bytes());
-        }
-        assert_eq!(utf16_string(&bytes), "Hello");
-    }
-
-    #[test]
-    fn decodes_multi_string() {
-        let mut bytes = Vec::new();
-        for unit in "one\0two\0\0".encode_utf16() {
-            bytes.extend_from_slice(&unit.to_le_bytes());
-        }
-        assert_eq!(multi_string(&bytes), vec!["one", "two"]);
-    }
-
-    #[test]
-    fn unknown_value_type_becomes_binary() {
-        let (kind, data) = decode_value_slice(REG_NONE, &[1, 2, 3]);
-        assert_eq!(kind, RegistryValueKind::Other);
-        assert_eq!(data, RegistryData::Binary(vec![1, 2, 3]));
-    }
+    use windows::Win32::System::Registry::REG_SZ;
 
     #[test]
     fn splits_only_direct_child_paths() {
@@ -569,6 +472,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "reads the live host registry; run explicitly on Windows"]
     fn reads_real_registry_value() {
         let reader = Win32Registry::new();
         let key = RegistryKey::new(
@@ -609,6 +513,7 @@ mod tests {
     /// removal aborted after a successful backup. Uses a scratch key in the
     /// current user's hive and removes everything it creates.
     #[test]
+    #[ignore = "mutates the host registry; run explicitly in an isolated environment"]
     fn delete_tree_removes_a_populated_key_with_values_and_a_subkey() {
         let writer = Win32RegistryWriter::new();
         let reader = Win32Registry::new();

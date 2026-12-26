@@ -212,8 +212,8 @@ fn registry_guid(value: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ports::RegistryHive;
-    use crate::test_support::{dword_value, string_value as value, MockRegistry};
+    use crate::ports::{RegistryData, RegistryHive, RegistryValueKind, REG_EXPAND_SZ};
+    use crate::test_support::{dword_value, string_value as value, EnvGuard, MockRegistry};
 
     fn root() -> RegistryKey {
         RegistryKey::new(RegistryHive::Hklm, RegistryView::Native64, UNINSTALL_ROOT)
@@ -282,6 +282,61 @@ mod tests {
             apps[0].install_location.as_deref(),
             Some(std::path::Path::new(r"C:\Expanded\Demo"))
         );
+    }
+
+    #[test]
+    fn expand_string_consumers_still_see_expanded_strings() {
+        let variable = "RBU_TEST_REG_EXPAND_CONSUMER";
+        let env = EnvGuard::set(variable, r"C:\Program Files\Acme");
+        let raw_uninstall = expand_raw_bytes(&format!("\"%{variable}%\\uninstall.exe\" /S"));
+        let raw_location = expand_raw_bytes(&format!("%{variable}%"));
+        let raw_icon = expand_raw_bytes(&format!("%{variable}%\\app.exe,0"));
+        let app_key = root().child("Demo");
+        let registry = MockRegistry::new().with_key(
+            app_key,
+            vec![
+                value("DisplayName", "Demo"),
+                RegistryValue::from_raw("InstallLocation", REG_EXPAND_SZ, &raw_location),
+                RegistryValue::from_raw("UninstallString", REG_EXPAND_SZ, &raw_uninstall),
+                RegistryValue::from_raw("QuietUninstallString", REG_EXPAND_SZ, &raw_uninstall),
+                RegistryValue::from_raw("DisplayIcon", REG_EXPAND_SZ, &raw_icon),
+            ],
+        );
+        let apps = provider(registry).discover().unwrap();
+        let app = &apps[0];
+        assert_eq!(
+            app.install_location.as_deref(),
+            Some(std::path::Path::new(r"C:\Program Files\Acme"))
+        );
+        assert_eq!(
+            app.uninstall_string.as_deref(),
+            Some(r#""C:\Program Files\Acme\uninstall.exe" /S"#)
+        );
+        assert_eq!(
+            app.quiet_uninstall_string.as_deref(),
+            Some(r#""C:\Program Files\Acme\uninstall.exe" /S"#)
+        );
+        assert_eq!(
+            app.display_icon.as_deref(),
+            Some(r"C:\Program Files\Acme\app.exe,0")
+        );
+
+        let raw = RegistryValue::from_raw("Path", REG_EXPAND_SZ, &raw_location);
+        drop(env);
+        assert_eq!(raw.kind, RegistryValueKind::ExpandString);
+        assert_eq!(
+            raw.data,
+            RegistryData::String(r"C:\Program Files\Acme".into())
+        );
+        assert_eq!(raw.raw_bytes, raw_location);
+    }
+
+    fn expand_raw_bytes(text: &str) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        for unit in text.encode_utf16().chain(std::iter::once(0)) {
+            bytes.extend_from_slice(&unit.to_le_bytes());
+        }
+        bytes
     }
 
     #[test]
