@@ -247,6 +247,20 @@ fn app_path_drive(path: &std::path::Path) -> Option<char> {
         .flatten()
 }
 
+/// Result of a full discovery run.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DiscoveryReport {
+    pub apps: Vec<AppEntry>,
+    pub failures: Vec<ProviderFailure>,
+}
+
+/// A provider that failed without aborting the rest of discovery.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProviderFailure {
+    pub provider: String,
+    pub message: String,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -363,18 +377,4 @@ mod tests {
         relative.install_location = Some(r"Apps\Local".into());
         assert_eq!(relative.install_drive(), None);
     }
-}
-
-/// Result of a full discovery run.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct DiscoveryReport {
-    pub apps: Vec<AppEntry>,
-    pub failures: Vec<ProviderFailure>,
-}
-
-/// A provider that failed without aborting the rest of discovery.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ProviderFailure {
-    pub provider: String,
-    pub message: String,
 }
