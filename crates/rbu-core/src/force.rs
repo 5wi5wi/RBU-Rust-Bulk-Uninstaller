@@ -1,7 +1,7 @@
 //! Force-uninstall eligibility and cancellable removal orchestration.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::sync::{Arc, Mutex};
@@ -153,6 +153,7 @@ pub struct ForceDeps {
 /// uninstaller; hooks and removal stages are still cooperatively cancellable.
 pub struct ForceQueue {
     apps: Vec<AppEntry>,
+    installed_apps: Vec<AppEntry>,
     options: ForceOptions,
     deps: ForceDeps,
     control_rx: Receiver<QueueControl>,
@@ -162,9 +163,17 @@ pub struct ForceQueue {
 impl ForceQueue {
     pub fn new(
         apps: Vec<AppEntry>,
+        mut installed_apps: Vec<AppEntry>,
         mut options: ForceOptions,
         deps: ForceDeps,
     ) -> (Self, QueueEvents) {
+        // Queued targets always count as installed until they are actually
+        // removed, even if a caller's inventory snapshot omitted them.
+        for app in &apps {
+            if !installed_apps.iter().any(|other| other.id == app.id) {
+                installed_apps.push(app.clone());
+            }
+        }
         if options.backup_root.is_none() {
             options.backup_root = deps.paths.local_appdata.as_ref().map(|root| {
                 crate::footprint::backups_root_in(root).join(format!(
@@ -178,6 +187,7 @@ impl ForceQueue {
         (
             Self {
                 apps,
+                installed_apps,
                 options,
                 deps,
                 control_rx,
@@ -193,6 +203,7 @@ impl ForceQueue {
     pub fn run(self) -> QueueSummary {
         let Self {
             apps,
+            installed_apps,
             options,
             deps,
             control_rx,
@@ -217,15 +228,10 @@ impl ForceQueue {
 
         if shared.options.dry_run {
             for (index, app) in apps.iter().enumerate() {
-                let mut result = if let Err(reason) =
-                    force_eligibility(app, shared.options.protected_ids.contains(&app.id))
+                let mut result = if let Some(reason) =
+                    force_preflight_block(app, &installed_apps, &shared.options, &shared.deps)
                 {
-                    result_for(
-                        app,
-                        QueueItemStatus::Skipped,
-                        0,
-                        Some(format!("Force Uninstall blocked: {}", reason.label())),
-                    )
+                    result_for(app, QueueItemStatus::Skipped, 0, Some(reason))
                 } else {
                     result_for(app, QueueItemStatus::DryRun, 0, None)
                 };
@@ -254,7 +260,7 @@ impl ForceQueue {
                 finish_force_result(&shared, index, result);
                 continue;
             }
-            run_force_one(&shared, index, &apps);
+            run_force_one(&shared, index, &apps, &installed_apps);
         }
         let aborted = shared.aborted();
         shared.finish(&apps, aborted)
@@ -301,10 +307,15 @@ fn stage_stop(check: ForceCheck) -> Option<ForceStageOutcome> {
     }
 }
 
-fn run_force_one(shared: &Arc<ForceShared>, index: usize, apps: &[AppEntry]) {
+fn run_force_one(
+    shared: &Arc<ForceShared>,
+    index: usize,
+    apps: &[AppEntry],
+    installed_apps: &[AppEntry],
+) {
     let app = &apps[index];
     let token = shared.register_token(&app.id);
-    let result = force_one_result(shared, app, apps, &token);
+    let result = force_one_result(shared, app, installed_apps, &token);
     shared.unregister_token(&app.id);
     finish_force_result(shared, index, result);
 }
@@ -312,16 +323,12 @@ fn run_force_one(shared: &Arc<ForceShared>, index: usize, apps: &[AppEntry]) {
 fn force_one_result(
     shared: &Arc<ForceShared>,
     app: &AppEntry,
-    apps: &[AppEntry],
+    installed_apps: &[AppEntry],
     token: &CancellationToken,
 ) -> QueueResult {
-    if let Err(reason) = force_eligibility(app, shared.options.protected_ids.contains(&app.id)) {
-        return result_for(
-            app,
-            QueueItemStatus::Skipped,
-            0,
-            Some(format!("Force Uninstall blocked: {}", reason.label())),
-        );
+    if let Some(reason) = force_preflight_block(app, installed_apps, &shared.options, &shared.deps)
+    {
+        return result_for(app, QueueItemStatus::Skipped, 0, Some(reason));
     }
 
     shared.emit(QueueEvent::AppStarted {
@@ -348,7 +355,7 @@ fn force_one_result(
         return result_for(app, QueueItemStatus::Failed, 1, Some(message));
     }
 
-    match force_remove_stages(shared, app, apps, token) {
+    match force_remove_stages(shared, app, installed_apps, token) {
         ForceStageOutcome::Removed { mut messages } => {
             run_force_post_hook(shared, app, token, &mut messages);
             result_for(
@@ -452,35 +459,21 @@ fn run_force_post_hook(
 fn force_remove_stages(
     shared: &ForceShared,
     app: &AppEntry,
-    apps: &[AppEntry],
+    installed_apps: &[AppEntry],
     token: &CancellationToken,
 ) -> ForceStageOutcome {
     if let Some(stop) = stage_stop(check_force(shared, token, &app.id)) {
         return stop;
     }
+    // Re-run the read-only assessment after the pre-hook and immediately
+    // before any registry backup or removal, so mid-queue state changes win.
+    if let Some(reason) = force_preflight_block(app, installed_apps, &shared.options, &shared.deps)
+    {
+        return ForceStageOutcome::Failed(reason);
+    }
     let Some(location) = app.install_location.as_deref() else {
         return ForceStageOutcome::Failed("no install location is known".into());
     };
-    let remaining: Vec<AppEntry> = apps
-        .iter()
-        .filter(|other| other.id != app.id)
-        .cloned()
-        .collect();
-    let safety = SafetyEngine::new(shared.deps.fs.as_ref(), &shared.deps.paths, &remaining);
-    let assessment = safety.assess_path(app, location, &PathRole::InstallDirectory);
-    if assessment.hard_blocked {
-        return ForceStageOutcome::Failed(format!(
-            "safety blocked: {}",
-            assessment.reasons.join("; ")
-        ));
-    }
-    if assessment.level < ConfidenceLevel::Good {
-        return ForceStageOutcome::Failed(format!(
-            "safety confidence {} below good: {}",
-            assessment.level.label(),
-            assessment.reasons.join("; ")
-        ));
-    }
     let mut messages = Vec::new();
 
     let mut registry_keys = Vec::new();
@@ -590,12 +583,17 @@ fn force_remove_stages(
         return stop;
     }
     if let Some(manager) = shared.deps.startup.as_ref() {
-        let needle = location.to_string_lossy().to_ascii_lowercase();
         let owned: Vec<_> = manager
             .list()
             .entries
             .into_iter()
-            .filter(|entry| entry.command.to_ascii_lowercase().contains(&needle))
+            .filter(|entry| {
+                startup_command_targets_install_dir(
+                    &entry.command,
+                    location,
+                    shared.deps.fs.as_ref(),
+                )
+            })
             .collect();
         for entry in owned {
             if let Some(stop) = stage_stop(check_force(shared, token, &app.id)) {
@@ -611,6 +609,97 @@ fn force_remove_stages(
         }
     }
     ForceStageOutcome::Removed { messages }
+}
+
+/// Read-only preflight shared by dry-run preview and real execution. The
+/// returned reason is the exact message both modes report when blocked.
+fn force_preflight_block(
+    app: &AppEntry,
+    installed_apps: &[AppEntry],
+    options: &ForceOptions,
+    deps: &ForceDeps,
+) -> Option<String> {
+    if let Err(reason) = force_eligibility(app, options.protected_ids.contains(&app.id)) {
+        return Some(format!("Force Uninstall blocked: {}", reason.label()));
+    }
+    let Some(location) = app.install_location.as_deref() else {
+        return Some(format!(
+            "Force Uninstall blocked: {}",
+            ForceIneligibility::NoInstallLocation.label()
+        ));
+    };
+    let remaining: Vec<AppEntry> = installed_apps
+        .iter()
+        .filter(|other| other.id != app.id)
+        .cloned()
+        .collect();
+    let safety = SafetyEngine::new(deps.fs.as_ref(), &deps.paths, &remaining);
+    let assessment = safety.assess_path(app, location, &PathRole::InstallDirectory);
+    if assessment.hard_blocked {
+        return Some(format!("safety blocked: {}", assessment.reasons.join("; ")));
+    }
+    if assessment.level < ConfidenceLevel::Good {
+        return Some(format!(
+            "safety confidence {} below good: {}",
+            assessment.level.label(),
+            assessment.reasons.join("; ")
+        ));
+    }
+    None
+}
+
+/// Only a startup command whose executable target (argv[0]) is strictly inside
+/// the removed install directory belongs to that app. Arguments never count.
+fn startup_command_targets_install_dir(
+    command: &str,
+    install_dir: &Path,
+    fs: &dyn FileSystem,
+) -> bool {
+    let program = crate::command::parse_command(command, fs).program;
+    if program.as_os_str().is_empty() {
+        return false;
+    }
+    let exe_text = canonical_startup_path(&program.to_string_lossy().replace('/', "\\"));
+    if !is_absolute_startup_program(&exe_text) {
+        return false;
+    }
+    let exe_key = crate::util::normalize_path_key(Path::new(&exe_text));
+    let dir_key = crate::util::normalize_path_key(install_dir);
+    if dir_key.is_empty() || exe_key == dir_key {
+        return false;
+    }
+    crate::util::path_is_within(&exe_key, &dir_key)
+}
+
+fn canonical_startup_path(text: &str) -> String {
+    if text.len() > 8
+        && (text.starts_with(r"\\?\") || text.starts_with(r"\\.\"))
+        && text.as_bytes()[4..8].eq_ignore_ascii_case(b"unc\\")
+    {
+        return format!(r"\\?\UNC\{}", &text[8..]);
+    }
+    text.to_owned()
+}
+
+fn is_absolute_startup_program(program: &str) -> bool {
+    let trimmed = program.trim_matches('"').trim();
+    if crate::util::extract_drive_letter(trimmed).is_some() {
+        return true;
+    }
+    if let Some(rest) = trimmed
+        .strip_prefix(r"\\?\")
+        .or_else(|| trimmed.strip_prefix(r"\\.\"))
+    {
+        if rest
+            .as_bytes()
+            .get(..4)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"UNC\\"))
+        {
+            return true;
+        }
+        return crate::util::extract_drive_letter(rest).is_some();
+    }
+    trimmed.starts_with(r"\\")
 }
 
 fn finish_force_result(shared: &ForceShared, index: usize, result: QueueResult) {
@@ -752,7 +841,16 @@ fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::AtomicUsize;
+
+    use crate::command::CommandSpec;
     use crate::model::Architecture;
+    use crate::ports::{RegistryError, RegistryKey, RegistryValue, RemoveError, RemoveOutcome};
+    use crate::runner::{LockingProcess, ProcessOutcome, RunnerError, RunningProcess};
+    use crate::startup::{
+        StartupEntry, StartupError, StartupListing, StartupScope, StartupSource, StartupStore,
+    };
+    use crate::test_support::InMemoryFileSystem;
 
     fn app(source: AppSource, installer: InstallerType, location: Option<&str>) -> AppEntry {
         let mut app = AppEntry::new("test:1", "Test App", source);
@@ -969,5 +1067,463 @@ mod tests {
         );
         assert_eq!(entry.architecture, Architecture::Neutral);
         assert_eq!(force_eligibility(&entry, false), Ok(()));
+    }
+
+    struct UnexpectedLauncher;
+
+    impl ProcessLauncher for UnexpectedLauncher {
+        fn launch(&self, _command: &CommandSpec) -> Result<Box<dyn RunningProcess>, RunnerError> {
+            Err(RunnerError::Message("unexpected launch".into()))
+        }
+    }
+
+    struct ExitingLauncher {
+        on_launch: Option<Box<dyn Fn() + Send + Sync>>,
+    }
+
+    struct ExitingProcess;
+
+    impl RunningProcess for ExitingProcess {
+        fn id(&self) -> u32 {
+            1
+        }
+
+        fn wait(&mut self, _timeout: Duration) -> Result<ProcessOutcome, RunnerError> {
+            Ok(ProcessOutcome::Exited(0))
+        }
+
+        fn terminate(&mut self) -> Result<(), RunnerError> {
+            Ok(())
+        }
+    }
+
+    impl ProcessLauncher for ExitingLauncher {
+        fn launch(&self, _command: &CommandSpec) -> Result<Box<dyn RunningProcess>, RunnerError> {
+            if let Some(on_launch) = &self.on_launch {
+                on_launch();
+            }
+            Ok(Box::new(ExitingProcess))
+        }
+    }
+
+    struct NoProcessControl;
+
+    impl ProcessControl for NoProcessControl {
+        fn find_locking(&self, _path: &Path) -> Result<Vec<LockingProcess>, RunnerError> {
+            Ok(Vec::new())
+        }
+
+        fn terminate(&self, _pid: u32) -> Result<(), RunnerError> {
+            Ok(())
+        }
+    }
+
+    struct NoRegistry;
+
+    impl RegistryReader for NoRegistry {
+        fn subkeys(&self, _key: &RegistryKey) -> Result<Vec<String>, RegistryError> {
+            Err(RegistryError::new(2, "key not found"))
+        }
+
+        fn values(&self, _key: &RegistryKey) -> Result<Vec<RegistryValue>, RegistryError> {
+            Ok(Vec::new())
+        }
+    }
+
+    #[derive(Default)]
+    struct RecordingWriter {
+        deleted: Mutex<Vec<RegistryKey>>,
+    }
+
+    impl RegistryWriter for RecordingWriter {
+        fn delete_tree(&self, key: &RegistryKey) -> Result<(), RegistryError> {
+            self.deleted.lock().unwrap().push(key.clone());
+            Ok(())
+        }
+    }
+
+    #[derive(Default)]
+    struct RecordingRemover {
+        calls: Mutex<Vec<PathBuf>>,
+    }
+
+    impl FileRemover for RecordingRemover {
+        fn remove(&self, path: &Path, _mode: DeleteMode) -> Result<RemoveOutcome, RemoveError> {
+            self.calls.lock().unwrap().push(path.to_path_buf());
+            Ok(RemoveOutcome::Recycled)
+        }
+    }
+
+    struct NoopWriter;
+
+    impl FileWriter for NoopWriter {
+        fn create_dir_all(&self, _path: &Path) -> std::io::Result<()> {
+            Ok(())
+        }
+
+        fn write(&self, _path: &Path, _bytes: &[u8]) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[derive(Clone, Default)]
+    struct MemoryStartupStore {
+        entries: Arc<Mutex<Vec<StartupEntry>>>,
+        deletes: Arc<Mutex<Vec<String>>>,
+    }
+
+    impl MemoryStartupStore {
+        fn with_entries(entries: Vec<StartupEntry>) -> Self {
+            Self {
+                entries: Arc::new(Mutex::new(entries)),
+                deletes: Arc::new(Mutex::new(Vec::new())),
+            }
+        }
+
+        fn deleted(&self) -> Vec<String> {
+            self.deletes.lock().unwrap().clone()
+        }
+    }
+
+    impl StartupStore for MemoryStartupStore {
+        fn entries(&self) -> StartupListing {
+            StartupListing {
+                entries: self.entries.lock().unwrap().clone(),
+                failures: Vec::new(),
+            }
+        }
+
+        fn set_enabled(&self, _entry: &StartupEntry, _enabled: bool) -> Result<(), StartupError> {
+            Ok(())
+        }
+
+        fn delete(&self, entry: &StartupEntry) -> Result<(), StartupError> {
+            self.deletes.lock().unwrap().push(entry.name.clone());
+            Ok(())
+        }
+    }
+
+    fn hermetic_deps(
+        root: &Path,
+        fs: Arc<dyn FileSystem>,
+        launcher: Arc<dyn ProcessLauncher>,
+        remover: Arc<RecordingRemover>,
+        registry_writer: Arc<RecordingWriter>,
+        startup: Option<StartupManager>,
+    ) -> ForceDeps {
+        ForceDeps {
+            launcher,
+            process_control: Arc::new(NoProcessControl),
+            registry: Arc::new(NoRegistry),
+            registry_writer,
+            fs,
+            remover,
+            writer: Arc::new(NoopWriter),
+            startup,
+            paths: SystemPaths::for_test(root),
+        }
+    }
+
+    fn hermetic_options(dry_run: bool) -> ForceOptions {
+        ForceOptions {
+            dry_run,
+            backup_root: Some(PathBuf::from(r"X:\RBU\backups")),
+            timeout: Duration::from_secs(30),
+            ..ForceOptions::default()
+        }
+    }
+
+    fn target_app(id: &str, name: &str, location: &str) -> AppEntry {
+        let mut app = AppEntry::new(id, name, AppSource::Registry);
+        app.install_location = Some(PathBuf::from(location));
+        app
+    }
+
+    #[test]
+    fn startup_matching_uses_only_normalized_argv0_inside_install_dir() {
+        let fs = InMemoryFileSystem::new();
+        let dir = Path::new(r"D:\Apps\Acme");
+        for command in [
+            r"D:\Apps\Acme\app.exe",
+            r#""D:\Apps\Acme\sub\app.exe" --flag"#,
+            r"d:/apps/acme/sub/app.exe --flag",
+            r"\\?\D:\Apps\Acme\app.exe",
+            r"D:\APPS\ACME\APP.EXE",
+        ] {
+            assert!(
+                startup_command_targets_install_dir(command, dir, &fs),
+                "{command}"
+            );
+        }
+        assert!(startup_command_targets_install_dir(
+            r"D:/Apps/Acme/sub/app.exe",
+            Path::new(r"D:\Apps\Acme\"),
+            &fs
+        ));
+        assert!(startup_command_targets_install_dir(
+            r"D:\Apps\Acme\app.exe",
+            Path::new(r"\\?\d:\apps\acme"),
+            &fs
+        ));
+        assert!(startup_command_targets_install_dir(
+            r"//?/D:/Apps/Acme/app.exe",
+            dir,
+            &fs
+        ));
+        assert!(startup_command_targets_install_dir(
+            r"//server/share/Acme/sub/app.exe --flag",
+            Path::new(r"\\server\share\Acme"),
+            &fs
+        ));
+        assert!(startup_command_targets_install_dir(
+            r"\\?\unc\server\share\Acme\app.exe",
+            Path::new(r"\\server\share\Acme"),
+            &fs
+        ));
+        for command in [
+            r"D:\Apps\AcmeTools\tray.exe",
+            r"C:\Windows\System32\cmd.exe /c D:\Apps\Acme\foo.bat",
+            r"notepad.exe D:\Apps\Acme\readme.txt",
+            r"D:\Apps\Acme",
+            r"D:Acme\app.exe",
+            r"Acme\app.exe",
+        ] {
+            assert!(
+                !startup_command_targets_install_dir(command, dir, &fs),
+                "{command}"
+            );
+        }
+    }
+
+    #[test]
+    fn force_cleanup_deletes_only_startup_entries_inside_the_install_dir() {
+        let root = Path::new(r"X:\RBU");
+        let fs: Arc<dyn FileSystem> = Arc::new(
+            InMemoryFileSystem::new()
+                .with_file(r"X:\Apps\Acme\app.exe", b"MZ".to_vec())
+                .with_file(r"X:\Apps\AcmeTools\tray.exe", b"MZ".to_vec()),
+        );
+        let store = MemoryStartupStore::with_entries(vec![
+            StartupEntry::new(
+                "Owned",
+                r#""X:\Apps\Acme\app.exe" --minimized"#,
+                StartupSource::Run,
+                StartupScope::User,
+                true,
+                "Run",
+            ),
+            StartupEntry::new(
+                "Sibling",
+                r"X:\Apps\AcmeTools\tray.exe",
+                StartupSource::Run,
+                StartupScope::User,
+                true,
+                "Run",
+            ),
+            StartupEntry::new(
+                "Argument",
+                r"notepad.exe X:\Apps\Acme\readme.txt",
+                StartupSource::Run,
+                StartupScope::User,
+                true,
+                "Run",
+            ),
+            StartupEntry::new(
+                "Child",
+                r#""X:\Apps\Acme\sub\app.exe" --flag"#,
+                StartupSource::Run,
+                StartupScope::User,
+                true,
+                "Run",
+            ),
+        ]);
+        let entry = target_app("acme", "Acme", r"X:\Apps\Acme");
+        let remover = Arc::new(RecordingRemover::default());
+        let registry_writer = Arc::new(RecordingWriter::default());
+        let deps = hermetic_deps(
+            root,
+            fs,
+            Arc::new(UnexpectedLauncher),
+            remover.clone(),
+            registry_writer.clone(),
+            Some(StartupManager::new(Arc::new(store.clone()))),
+        );
+        let (queue, _events) = ForceQueue::new(
+            vec![entry.clone()],
+            vec![entry],
+            hermetic_options(false),
+            deps,
+        );
+        let summary = queue.run();
+
+        assert_eq!(
+            summary.results[0].status,
+            QueueItemStatus::Succeeded,
+            "{:?}",
+            summary.results[0].message
+        );
+        assert_eq!(
+            store.deleted(),
+            vec!["Child".to_owned(), "Owned".to_owned()]
+        );
+        assert_eq!(remover.calls.lock().unwrap().len(), 1);
+        assert!(registry_writer.deleted.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn dry_run_and_execution_block_unselected_child_overlap_with_same_reason() {
+        let root = Path::new(r"X:\RBU");
+        let fs: Arc<dyn FileSystem> = Arc::new(
+            InMemoryFileSystem::new()
+                .with_file(r"X:\Apps\Acme\app.exe", b"MZ".to_vec())
+                .with_file(r"X:\Apps\Acme\Child\child.exe", b"MZ".to_vec()),
+        );
+        let parent = target_app("parent", "Acme", r"X:\Apps\Acme");
+        let child = target_app("child", "Acme Child", r"X:\Apps\Acme\Child");
+        let inventory = vec![parent.clone(), child];
+        let mut messages = Vec::new();
+
+        for dry_run in [true, false] {
+            let remover = Arc::new(RecordingRemover::default());
+            let registry_writer = Arc::new(RecordingWriter::default());
+            let deps = hermetic_deps(
+                root,
+                fs.clone(),
+                Arc::new(UnexpectedLauncher),
+                remover.clone(),
+                registry_writer.clone(),
+                None,
+            );
+            let (queue, _events) = ForceQueue::new(
+                vec![parent.clone()],
+                inventory.clone(),
+                hermetic_options(dry_run),
+                deps,
+            );
+            let summary = queue.run();
+            let result = &summary.results[0];
+
+            assert_eq!(
+                result.status,
+                QueueItemStatus::Skipped,
+                "dry_run={dry_run}: {:?}",
+                result.message
+            );
+            assert!(remover.calls.lock().unwrap().is_empty());
+            assert!(registry_writer.deleted.lock().unwrap().is_empty());
+            messages.push(result.message.clone().unwrap_or_default());
+        }
+
+        assert_eq!(messages[0], messages[1]);
+        assert!(
+            messages[0].contains("path overlaps still-installed application Acme Child"),
+            "{}",
+            messages[0]
+        );
+    }
+
+    #[test]
+    fn dry_run_and_execution_block_low_confidence_directory_with_same_reason() {
+        let root = Path::new(r"X:\RBU");
+        let fs: Arc<dyn FileSystem> = Arc::new(
+            InMemoryFileSystem::new()
+                .with_file(r"X:\Apps\Acme\app.exe", b"MZ".to_vec())
+                .with_file(r"X:\Apps\Acme\notes.pdf", b"pdf".to_vec()),
+        );
+        let entry = target_app("acme", "Acme", r"X:\Apps\Acme");
+        let inventory = vec![entry.clone()];
+        let mut messages = Vec::new();
+
+        for dry_run in [true, false] {
+            let remover = Arc::new(RecordingRemover::default());
+            let registry_writer = Arc::new(RecordingWriter::default());
+            let deps = hermetic_deps(
+                root,
+                fs.clone(),
+                Arc::new(UnexpectedLauncher),
+                remover.clone(),
+                registry_writer.clone(),
+                None,
+            );
+            let (queue, _events) = ForceQueue::new(
+                vec![entry.clone()],
+                inventory.clone(),
+                hermetic_options(dry_run),
+                deps,
+            );
+            let summary = queue.run();
+            let result = &summary.results[0];
+
+            assert_eq!(
+                result.status,
+                QueueItemStatus::Skipped,
+                "dry_run={dry_run}: {:?}",
+                result.message
+            );
+            assert!(remover.calls.lock().unwrap().is_empty());
+            assert!(registry_writer.deleted.lock().unwrap().is_empty());
+            messages.push(result.message.clone().unwrap_or_default());
+        }
+
+        assert_eq!(messages[0], messages[1]);
+        assert!(
+            messages[0].contains("safety confidence questionable below good"),
+            "{}",
+            messages[0]
+        );
+    }
+
+    #[test]
+    fn execution_rechecks_assessment_after_pre_hook_before_removal() {
+        let root = Path::new(r"X:\RBU");
+        let fs = InMemoryFileSystem::new().with_file(r"X:\Apps\Acme\app.exe", b"MZ".to_vec());
+        let fs_for_hook = fs.clone();
+        let launches = Arc::new(AtomicUsize::new(0));
+        let launches_for_hook = launches.clone();
+        let launcher = Arc::new(ExitingLauncher {
+            on_launch: Some(Box::new(move || {
+                launches_for_hook.fetch_add(1, Ordering::SeqCst);
+                let _ = fs_for_hook
+                    .clone()
+                    .with_file(r"X:\Apps\Acme\notes.pdf", b"pdf".to_vec());
+            })),
+        });
+        let entry = target_app("acme", "Acme", r"X:\Apps\Acme");
+        let remover = Arc::new(RecordingRemover::default());
+        let registry_writer = Arc::new(RecordingWriter::default());
+        let deps = hermetic_deps(
+            root,
+            Arc::new(fs),
+            launcher,
+            remover.clone(),
+            registry_writer.clone(),
+            None,
+        );
+        let mut options = hermetic_options(false);
+        options.hooks = HookConfig {
+            pre_uninstall: Some("hook.exe".into()),
+            post_uninstall: Some("post.exe".into()),
+        };
+        let (queue, _events) = ForceQueue::new(vec![entry.clone()], vec![entry], options, deps);
+        let summary = queue.run();
+
+        assert_eq!(launches.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            summary.results[0].status,
+            QueueItemStatus::Failed,
+            "{:?}",
+            summary.results[0].message
+        );
+        assert!(
+            summary.results[0]
+                .message
+                .as_deref()
+                .unwrap_or_default()
+                .contains("safety confidence questionable below good"),
+            "{:?}",
+            summary.results[0].message
+        );
+        assert!(remover.calls.lock().unwrap().is_empty());
+        assert!(registry_writer.deleted.lock().unwrap().is_empty());
     }
 }
