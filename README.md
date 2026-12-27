@@ -35,7 +35,7 @@ RBU is an independent, clean-room Rust rewrite of [Bulk Crap Uninstaller (BCU)](
 
 | Dark | Light |
 | --- | --- |
-| ![RBU v0.7.0 Dark Theme](assets/screenshot-dark.png) | ![RBU v0.7.0 Light Theme](assets/screenshot-light.png) |
+| ![RBU v0.7.1 Dark Theme](assets/screenshot-dark.png) | ![RBU v0.7.1 Light Theme](assets/screenshot-light.png) |
 
 ### RBU vs BCU comparison
 

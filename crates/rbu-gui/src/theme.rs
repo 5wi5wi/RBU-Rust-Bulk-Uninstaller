@@ -1,6 +1,6 @@
 use std::fs;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use egui::{
     Color32, Context, CornerRadius, FontData, FontDefinitions, FontFamily, FontId, Margin,
@@ -774,7 +774,7 @@ pub fn tokens_for(dark: bool) -> &'static Tokens {
 pub fn semibold_family() -> FontFamily {
     // Called for every visible row and pill, so the name must not be rebuilt:
     // `Arc::from("semibold")` allocates a fresh string on each call.
-    static SEMIBOLD: std::sync::OnceLock<FontFamily> = std::sync::OnceLock::new();
+    static SEMIBOLD: OnceLock<FontFamily> = OnceLock::new();
     SEMIBOLD
         .get_or_init(|| FontFamily::Name(Arc::from("semibold")))
         .clone()
@@ -882,22 +882,48 @@ pub fn apply_to_frame(
     changed
 }
 
-/// Loads Segoe UI and a monospace face once, at startup.
-///
-/// Missing files are not fatal: egui's bundled fonts stay in each family as
-/// fallback, including non-Latin coverage for headings.
-pub fn install_fonts(ctx: &Context) {
+#[derive(Clone, Default)]
+struct LoadedFonts {
+    regular: Option<Arc<FontData>>,
+    semibold: Option<Arc<FontData>>,
+    mono: Option<Arc<FontData>>,
+    cjk: Option<Arc<FontData>>,
+    cjk_semibold: Option<Arc<FontData>>,
+}
+
+fn loaded_fonts() -> &'static LoadedFonts {
+    static FONTS: OnceLock<LoadedFonts> = OnceLock::new();
+    FONTS.get_or_init(|| LoadedFonts {
+        regular: load_font(&["segoeui.ttf"]),
+        semibold: load_font(&["seguisb.ttf", "segoeuib.ttf"]),
+        mono: load_font(&["CascadiaMono.ttf", "consola.ttf"]),
+        cjk: load_font(&[
+            "msyh.ttc",
+            "msyh.ttf",
+            "NotoSansSC-VF.ttf",
+            "simhei.ttf",
+            "simsun.ttc",
+            "NotoSansCJK-Regular.ttc",
+            "YuGothR.ttc",
+            "malgun.ttf",
+        ]),
+        cjk_semibold: load_font(&["msyhbd.ttc", "msyhbd.ttf", "simhei.ttf"]),
+    })
+}
+
+fn load_font(names: &[&str]) -> Option<Arc<FontData>> {
+    load_first(names).map(|data| Arc::new(FontData::from_owned(data)))
+}
+
+/// Builds the font definitions from already-loaded faces. Pure so tests do not
+/// depend on which fonts are installed on the runner.
+fn build_font_definitions(loaded: &LoadedFonts) -> FontDefinitions {
     let mut fonts = FontDefinitions::default();
 
-    let regular = load_first(&["segoeui.ttf"]);
-    let semibold = load_first(&["seguisb.ttf", "segoeuib.ttf"]);
-    let mono = load_first(&["CascadiaMono.ttf", "consola.ttf"]);
-
-    if let Some(data) = regular {
-        fonts.font_data.insert(
-            "rbu-segoe-ui".to_owned(),
-            Arc::new(FontData::from_owned(data)),
-        );
+    if let Some(data) = &loaded.regular {
+        fonts
+            .font_data
+            .insert("rbu-segoe-ui".to_owned(), Arc::clone(data));
         fonts
             .families
             .entry(FontFamily::Proportional)
@@ -905,15 +931,40 @@ pub fn install_fonts(ctx: &Context) {
             .insert(0, "rbu-segoe-ui".to_owned());
     }
 
-    if let Some(data) = mono {
+    if let Some(data) = &loaded.mono {
         fonts
             .font_data
-            .insert("rbu-mono".to_owned(), Arc::new(FontData::from_owned(data)));
+            .insert("rbu-mono".to_owned(), Arc::clone(data));
         fonts
             .families
             .entry(FontFamily::Monospace)
             .or_default()
             .insert(0, "rbu-mono".to_owned());
+    }
+
+    if let Some(data) = &loaded.cjk {
+        fonts
+            .font_data
+            .insert("rbu-cjk".to_owned(), Arc::clone(data));
+        // Place right before egui's bundled emoji/icon fallbacks (or at end).
+        let prop = fonts.families.entry(FontFamily::Proportional).or_default();
+        if let Some(pos) = prop.iter().position(|name| name.contains("Emoji")) {
+            prop.insert(pos, "rbu-cjk".to_owned());
+        } else {
+            prop.push("rbu-cjk".to_owned());
+        }
+        let mono_fam = fonts.families.entry(FontFamily::Monospace).or_default();
+        if let Some(pos) = mono_fam.iter().position(|name| name.contains("Emoji")) {
+            mono_fam.insert(pos, "rbu-cjk".to_owned());
+        } else {
+            mono_fam.push("rbu-cjk".to_owned());
+        }
+    }
+
+    if let Some(data) = &loaded.cjk_semibold {
+        fonts
+            .font_data
+            .insert("rbu-cjk-semibold".to_owned(), Arc::clone(data));
     }
 
     let fallback = fonts
@@ -922,20 +973,31 @@ pub fn install_fonts(ctx: &Context) {
         .cloned()
         .unwrap_or_default();
     let mut semibold_chain = Vec::new();
-    if let Some(data) = semibold {
-        fonts.font_data.insert(
-            "rbu-segoe-ui-semibold".to_owned(),
-            Arc::new(FontData::from_owned(data)),
-        );
+    if let Some(data) = &loaded.semibold {
+        fonts
+            .font_data
+            .insert("rbu-segoe-ui-semibold".to_owned(), Arc::clone(data));
         semibold_chain.push("rbu-segoe-ui-semibold".to_owned());
     }
     if fonts.font_data.contains_key("rbu-segoe-ui") {
         semibold_chain.push("rbu-segoe-ui".to_owned());
     }
+    if fonts.font_data.contains_key("rbu-cjk-semibold") {
+        semibold_chain.push("rbu-cjk-semibold".to_owned());
+    }
     semibold_chain.extend(fallback);
     fonts.families.insert(semibold_family(), semibold_chain);
 
-    ctx.set_fonts(fonts);
+    fonts
+}
+
+/// Installs Segoe UI, a monospace face, and CJK fallback faces into `ctx`.
+///
+/// Font files are read at most once per process; every call shares the cached
+/// `Arc<FontData>`s. Missing files are not fatal: egui's bundled fonts stay in
+/// each family as fallback, including non-Latin coverage for headings.
+pub fn install_fonts(ctx: &Context) {
+    ctx.set_fonts(build_font_definitions(loaded_fonts()));
 }
 
 fn load_first(names: &[&str]) -> Option<Vec<u8>> {
@@ -953,7 +1015,8 @@ fn load_first(names: &[&str]) -> Option<Vec<u8>> {
 
 fn font_directories() -> Vec<PathBuf> {
     let mut directories = Vec::new();
-    if let Some(windir) = std::env::var_os("WINDIR") {
+    let windows_dir = std::env::var_os("WINDIR").or_else(|| std::env::var_os("SystemRoot"));
+    if let Some(windir) = windows_dir {
         directories.push(PathBuf::from(windir).join("Fonts"));
     } else {
         directories.push(PathBuf::from(r"C:\Windows\Fonts"));
@@ -1171,6 +1234,12 @@ mod tests {
         );
         assert_contrast(LIGHT.success, LIGHT.success_soft, 4.5, "light success");
         assert_contrast(LIGHT.warning, LIGHT.warning_soft, 4.5, "light warning");
+        assert_contrast(
+            LIGHT.warning,
+            LIGHT.surface,
+            4.5,
+            "light warning on surface",
+        );
         assert_contrast(LIGHT.danger, LIGHT.danger_soft, 4.5, "light danger");
         assert_contrast(LIGHT.focus, LIGHT.canvas, 3.0, "light focus");
         // WCAG 1.4.11: control outlines stay perceivable on both elevations.
@@ -1205,6 +1274,7 @@ mod tests {
         );
         assert_contrast(DARK.success, DARK.success_soft, 4.5, "dark success");
         assert_contrast(DARK.warning, DARK.warning_soft, 4.5, "dark warning");
+        assert_contrast(DARK.warning, DARK.surface, 4.5, "dark warning on surface");
         assert_contrast(DARK.danger, DARK.danger_soft, 4.5, "dark danger");
         assert_contrast(DARK.focus, DARK.canvas, 3.0, "dark focus");
         for background in [DARK.surface, DARK.canvas] {
@@ -2199,6 +2269,138 @@ mod tests {
                 palette.drive_pill.border, palette.drive_pill.fill,
                 "{label} Drive pill border"
             );
+        }
+    }
+
+    fn fake_font(tag: u8) -> Arc<FontData> {
+        Arc::new(FontData::from_owned(vec![tag]))
+    }
+
+    fn all_fonts_loaded() -> LoadedFonts {
+        LoadedFonts {
+            regular: Some(fake_font(1)),
+            semibold: Some(fake_font(2)),
+            mono: Some(fake_font(3)),
+            cjk: Some(fake_font(4)),
+            cjk_semibold: Some(fake_font(5)),
+        }
+    }
+
+    #[test]
+    fn font_definitions_preserve_fallback_order() {
+        let fonts = build_font_definitions(&all_fonts_loaded());
+        let prop = fonts
+            .families
+            .get(&FontFamily::Proportional)
+            .expect("proportional family");
+        let mono = fonts
+            .families
+            .get(&FontFamily::Monospace)
+            .expect("monospace family");
+        assert_eq!(prop[0], "rbu-segoe-ui");
+        assert_eq!(mono[0], "rbu-mono");
+        for family in [prop, mono] {
+            let cjk = family
+                .iter()
+                .position(|name| name == "rbu-cjk")
+                .expect("rbu-cjk present");
+            let emoji = family
+                .iter()
+                .position(|name| name.contains("Emoji"))
+                .expect("bundled Emoji fallback present");
+            assert_eq!(
+                cjk + 1,
+                emoji,
+                "rbu-cjk must sit right before Emoji: {family:?}"
+            );
+        }
+        let semibold = fonts
+            .families
+            .get(&semibold_family())
+            .expect("semibold family");
+        assert_eq!(
+            &semibold[..3],
+            ["rbu-segoe-ui-semibold", "rbu-segoe-ui", "rbu-cjk-semibold"]
+        );
+        assert_eq!(&semibold[3..], prop.as_slice());
+    }
+
+    #[test]
+    fn font_definitions_handle_missing_cjk_fonts() {
+        let loaded = LoadedFonts {
+            cjk: None,
+            cjk_semibold: None,
+            ..all_fonts_loaded()
+        };
+        let fonts = build_font_definitions(&loaded);
+        assert!(!fonts.font_data.contains_key("rbu-cjk"));
+        assert!(!fonts.font_data.contains_key("rbu-cjk-semibold"));
+        let prop = fonts
+            .families
+            .get(&FontFamily::Proportional)
+            .expect("proportional family");
+        let mono = fonts
+            .families
+            .get(&FontFamily::Monospace)
+            .expect("monospace family");
+        assert_eq!(prop[0], "rbu-segoe-ui");
+        assert_eq!(mono[0], "rbu-mono");
+        for family in [prop, mono] {
+            assert!(family.iter().all(|name| !name.starts_with("rbu-cjk")));
+        }
+        let semibold = fonts
+            .families
+            .get(&semibold_family())
+            .expect("semibold family");
+        assert_eq!(&semibold[..2], ["rbu-segoe-ui-semibold", "rbu-segoe-ui"]);
+        assert_eq!(&semibold[2..], prop.as_slice());
+
+        // No system fonts at all must still yield egui's bundled families.
+        let bundled = build_font_definitions(&LoadedFonts::default());
+        let defaults = FontDefinitions::default();
+        assert_eq!(
+            bundled.families.get(&FontFamily::Proportional),
+            defaults.families.get(&FontFamily::Proportional)
+        );
+        assert_eq!(
+            bundled.families.get(&FontFamily::Monospace),
+            defaults.families.get(&FontFamily::Monospace)
+        );
+    }
+
+    #[test]
+    fn loaded_font_bytes_are_cached_and_shared() {
+        let first = loaded_fonts();
+        let second = loaded_fonts();
+        assert!(std::ptr::eq(first, second));
+        let a = build_font_definitions(first);
+        let b = build_font_definitions(second);
+        for name in [
+            "rbu-segoe-ui",
+            "rbu-segoe-ui-semibold",
+            "rbu-mono",
+            "rbu-cjk",
+            "rbu-cjk-semibold",
+        ] {
+            if let (Some(a), Some(b)) = (a.font_data.get(name), b.font_data.get(name)) {
+                assert!(Arc::ptr_eq(a, b), "{name} bytes must be shared");
+            }
+        }
+        // Unconditional check with injected faces: building never deep-copies.
+        let fake = all_fonts_loaded();
+        let a = build_font_definitions(&fake);
+        let b = build_font_definitions(&fake);
+        for name in [
+            "rbu-segoe-ui",
+            "rbu-segoe-ui-semibold",
+            "rbu-mono",
+            "rbu-cjk",
+            "rbu-cjk-semibold",
+        ] {
+            assert!(Arc::ptr_eq(
+                a.font_data.get(name).expect("injected font present"),
+                b.font_data.get(name).expect("injected font present")
+            ));
         }
     }
 }

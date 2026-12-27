@@ -124,12 +124,22 @@ pub fn dedupe(apps: Vec<AppEntry>) -> Vec<AppEntry> {
 
 fn merge_group(mut group: Vec<AppEntry>) -> AppEntry {
     group.sort_by(|a, b| {
-        source_priority(b.source)
-            .cmp(&source_priority(a.source))
+        // A visible, user-facing entry is the app's primary identity. Hidden
+        // SystemComponent/update registrations only enrich it with metadata.
+        a.is_system_component
+            .cmp(&b.is_system_component)
+            .then_with(|| source_priority(b.source).cmp(&source_priority(a.source)))
             .then_with(|| a.id.cmp(&b.id))
     });
 
     let all_orphaned = group.iter().all(|app| app.is_orphaned);
+    let all_system_components = group.iter().all(|app| app.is_system_component);
+    let group_has_msi_registration = group.iter().any(|app| {
+        app.msi_registered
+            || app.source == AppSource::Msi
+            || app.installer_type == InstallerType::Msi
+    });
+    let visible_winner = !all_system_components;
     let mut merged = group[0].clone();
     // The MSI provider falls back to the raw `{GUID}` product code when the
     // Windows Installer API reports no name; another member of the group (a
@@ -145,18 +155,15 @@ fn merge_group(mut group: Vec<AppEntry>) -> AppEntry {
     }
 
     for other in group.iter().skip(1) {
+        // Behavior-bearing fields of a hidden SystemComponent correlate must
+        // never replace the visible winner's uninstaller or safety class.
+        let hidden_system_correlate = visible_winner && other.is_system_component;
+
         fill(&mut merged.publisher, &other.publisher);
         fill(&mut merged.version, &other.version);
         fill(&mut merged.install_date, &other.install_date);
         fill(&mut merged.install_location, &other.install_location);
-        fill(&mut merged.uninstall_string, &other.uninstall_string);
-        fill(
-            &mut merged.quiet_uninstall_string,
-            &other.quiet_uninstall_string,
-        );
-        merge_quiet_support(&mut merged.quiet_support, other.quiet_support);
         fill(&mut merged.display_icon, &other.display_icon);
-        fill(&mut merged.registry_key, &other.registry_key);
         fill(&mut merged.custom_note, &other.custom_note);
 
         merged.estimated_size_bytes =
@@ -164,21 +171,33 @@ fn merge_group(mut group: Vec<AppEntry>) -> AppEntry {
                 (Some(a), Some(b)) => Some(a.max(b)),
                 (None, size) | (size, None) => size,
             };
-        merged.is_system_component |= other.is_system_component;
-
-        if installer_priority(other.installer_type) > installer_priority(merged.installer_type) {
-            merged.installer_type = other.installer_type;
-        }
         if merged.architecture == Architecture::Neutral
             && other.architecture != Architecture::Neutral
         {
             merged.architecture = other.architecture;
         }
-        if merged.certificate_status == CertificateStatus::Unchecked {
-            merged.certificate_status = other.certificate_status;
+
+        if !hidden_system_correlate {
+            fill(&mut merged.uninstall_string, &other.uninstall_string);
+            fill(
+                &mut merged.quiet_uninstall_string,
+                &other.quiet_uninstall_string,
+            );
+            merge_quiet_support(&mut merged.quiet_support, other.quiet_support);
+            fill(&mut merged.registry_key, &other.registry_key);
+
+            if installer_priority(other.installer_type) > installer_priority(merged.installer_type)
+            {
+                merged.installer_type = other.installer_type;
+            }
+            if merged.certificate_status == CertificateStatus::Unchecked {
+                merged.certificate_status = other.certificate_status;
+            }
         }
     }
 
+    merged.is_system_component = all_system_components;
+    merged.msi_registered = group_has_msi_registration;
     merged.is_orphaned = all_orphaned;
 
     // Keep the launcher identity when a game provider also discovered this
@@ -197,6 +216,7 @@ fn merge_group(mut group: Vec<AppEntry>) -> AppEntry {
     {
         if let Some(command) = group
             .iter()
+            .filter(|app| !app.is_system_component || !visible_winner)
             .filter_map(|app| app.uninstall_string.as_deref())
             .find(|command| !crate::util::is_launcher_protocol(command))
         {
@@ -323,6 +343,7 @@ fn msi_product_code(app: &AppEntry) -> Option<String> {
     app.uninstall_string
         .iter()
         .chain(app.quiet_uninstall_string.iter())
+        .filter(|command| command.to_ascii_lowercase().contains("msiexec"))
         .find_map(|command| find_braced_guid(command))
 }
 
@@ -422,11 +443,11 @@ mod tests {
 
         let merged = dedupe(vec![steam, registry]);
         assert_eq!(merged.len(), 1);
-        assert_eq!(merged[0].id, "reg:1");
+        assert_eq!(merged[0].id, "steam:10");
         assert_eq!(merged[0].publisher.as_deref(), Some("Demo Corp"));
         assert_eq!(merged[0].version.as_deref(), Some("1.2.3"));
         assert_eq!(merged[0].estimated_size_bytes, Some(1024));
-        assert!(merged[0].is_system_component);
+        assert!(!merged[0].is_system_component);
     }
 
     #[test]
@@ -593,5 +614,137 @@ mod tests {
     fn rejects_generic_install_locations() {
         assert!(mergeable_location(Path::new(r"C:\Program Files")).is_none());
         assert!(mergeable_location(Path::new(r"C:\Program Files\Demo")).is_some());
+    }
+
+    const BURN_COMMAND: &str = r#""C:\Users\alice\AppData\Local\Package Cache\{30059be3-c3e7-498c-86cb-425573924f5b}\Acme-1.11.0-windows-x64-setup.exe" /uninstall"#;
+    const SYSTEM_COMMAND: &str = r"MsiExec.exe /I{E33E268B-6001-3A58-AECE-9C28D330C361}";
+
+    fn visible_burn_app() -> AppEntry {
+        let mut visible = app("reg:hkcu-burn", "Acme", AppSource::Registry);
+        visible.publisher = Some("Acme Corp".into());
+        visible.version = Some("1.11.1055".into());
+        visible.uninstall_string = Some(BURN_COMMAND.into());
+        visible.installer_type = InstallerType::Burn;
+        visible.registry_key = Some(crate::ports::RegistryKey::new(
+            crate::ports::RegistryHive::Hkcu,
+            crate::ports::RegistryView::Native64,
+            r"Software\Microsoft\Windows\CurrentVersion\Uninstall\{30059be3-c3e7-498c-86cb-425573924f5b}",
+        ));
+        visible
+    }
+
+    fn hidden_system_component_app() -> AppEntry {
+        let mut hidden = app("reg:hklm-system", "Acme", AppSource::Registry);
+        hidden.publisher = Some("Acme Corp".into());
+        hidden.version = Some("1.11.1055".into());
+        hidden.install_location = Some(r"C:\Users\alice\AppData\Local\Acme\".into());
+        hidden.uninstall_string = Some(SYSTEM_COMMAND.into());
+        hidden.estimated_size_bytes = Some(4096);
+        hidden.display_icon = Some(r"C:\Users\alice\AppData\Local\Acme\acme.exe,0".into());
+        hidden.installer_type = InstallerType::Msi;
+        hidden.is_system_component = true;
+        hidden.registry_key = Some(crate::ports::RegistryKey::new(
+            crate::ports::RegistryHive::Hklm,
+            crate::ports::RegistryView::Native64,
+            r"Software\Microsoft\Windows\CurrentVersion\Uninstall\{E33E268B-6001-3A58-AECE-9C28D330C361}",
+        ));
+        hidden
+    }
+
+    #[test]
+    fn visible_entry_wins_and_is_enriched_for_both_input_orders() {
+        let visible = visible_burn_app();
+        let hidden = hidden_system_component_app();
+        for input in [
+            vec![visible.clone(), hidden.clone()],
+            vec![hidden.clone(), visible.clone()],
+        ] {
+            let merged = dedupe(input);
+            assert_eq!(merged.len(), 1);
+            let app = &merged[0];
+            assert_eq!(app.id, "reg:hkcu-burn");
+            assert!(!app.is_system_component);
+            assert_eq!(app.uninstall_string.as_deref(), Some(BURN_COMMAND));
+            assert_eq!(app.quiet_uninstall_string, None);
+            assert_eq!(app.installer_type, InstallerType::Burn);
+            assert_eq!(
+                app.install_location.as_deref(),
+                Some(Path::new(r"C:\Users\alice\AppData\Local\Acme\"))
+            );
+            assert_eq!(app.publisher.as_deref(), Some("Acme Corp"));
+            assert_eq!(app.estimated_size_bytes, Some(4096));
+            assert_eq!(
+                app.display_icon.as_deref(),
+                Some(r"C:\Users\alice\AppData\Local\Acme\acme.exe,0")
+            );
+            assert_eq!(app.registry_key, visible.registry_key);
+            assert_eq!(
+                crate::force::force_eligibility(app, false),
+                Err(crate::force::ForceIneligibility::MsiRegistration)
+            );
+        }
+    }
+
+    #[test]
+    fn standalone_system_component_stays_hidden() {
+        let merged = dedupe(vec![hidden_system_component_app()]);
+        assert_eq!(merged.len(), 1);
+        assert!(merged[0].is_system_component);
+        assert_eq!(merged[0].uninstall_string.as_deref(), Some(SYSTEM_COMMAND));
+        assert_eq!(
+            crate::force::force_eligibility(&merged[0], false),
+            Err(crate::force::ForceIneligibility::SystemComponent)
+        );
+    }
+
+    #[test]
+    fn installed_system_msi_does_not_replace_visible_burn_command() {
+        let visible = visible_burn_app();
+        let hidden = hidden_system_component_app();
+        let mut msi = app(
+            "msi:{E33E268B-6001-3A58-AECE-9C28D330C361}",
+            "{E33E268B-6001-3A58-AECE-9C28D330C361}",
+            AppSource::Msi,
+        );
+        msi.uninstall_string = Some("msiexec.exe /x {E33E268B-6001-3A58-AECE-9C28D330C361}".into());
+        msi.quiet_uninstall_string =
+            Some("msiexec.exe /x {E33E268B-6001-3A58-AECE-9C28D330C361} /qn /norestart".into());
+        msi.installer_type = InstallerType::Msi;
+        msi.is_system_component = true;
+
+        for input in [
+            vec![msi.clone(), visible.clone(), hidden.clone()],
+            vec![hidden.clone(), msi.clone(), visible.clone()],
+        ] {
+            let merged = dedupe(input);
+            assert_eq!(merged.len(), 1);
+            assert!(!merged[0].is_system_component);
+            assert_eq!(merged[0].id, "reg:hkcu-burn");
+            assert_eq!(merged[0].uninstall_string.as_deref(), Some(BURN_COMMAND));
+            assert_eq!(
+                merged[0].install_location.as_deref(),
+                Some(Path::new(r"C:\Users\alice\AppData\Local\Acme\"))
+            );
+            assert_eq!(
+                crate::force::force_eligibility(&merged[0], false),
+                Err(crate::force::ForceIneligibility::MsiRegistration)
+            );
+        }
+    }
+
+    #[test]
+    fn package_cache_guid_is_not_treated_as_an_msi_product_code() {
+        let visible = visible_burn_app();
+        let mut msi = app(
+            "msi:{30059BE3-C3E7-498C-86CB-425573924F5B}",
+            "Unrelated MSI",
+            AppSource::Msi,
+        );
+        msi.publisher = Some("Other".into());
+        msi.version = Some("9.9".into());
+        msi.uninstall_string = Some("msiexec.exe /x {30059BE3-C3E7-498C-86CB-425573924F5B}".into());
+
+        let merged = dedupe(vec![visible, msi]);
+        assert_eq!(merged.len(), 2);
     }
 }

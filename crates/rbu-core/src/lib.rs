@@ -76,8 +76,8 @@ pub use ports::{
     ShortcutError, ShortcutResolver, SignatureVerifier, WindowsUpdateInfo, WindowsUpdateSource,
 };
 pub use presets::{
-    parse_preset_json, resolve_preset, PresetApp, PresetFilters, PresetResolution, RbulPreset,
-    RBUL_VERSION,
+    parse_preset_json, resolve_preset, AmbiguousPresetMatch, PresetApp, PresetFilters,
+    PresetResolution, RbulPreset, RBUL_VERSION,
 };
 pub use program_files::{
     ProgramFilesCandidate, ProgramFilesDeletion, ProgramFilesFailure, ProgramFilesReport,

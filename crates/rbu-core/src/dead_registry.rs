@@ -389,11 +389,11 @@ mod tests {
         );
         let registry = MockRegistry::new().with_key(
             key.clone(),
-            vec![RegistryValue {
-                name: "DisplayName".into(),
-                kind: crate::ports::RegistryValueKind::String,
-                data: crate::ports::RegistryData::String("Ghost".into()),
-            }],
+            vec![RegistryValue::new(
+                "DisplayName",
+                crate::ports::RegistryValueKind::String,
+                crate::ports::RegistryData::String("Ghost".into()),
+            )],
         );
         let writer = RecordingWriter::default();
         let results = remove_dead_registry_entries(

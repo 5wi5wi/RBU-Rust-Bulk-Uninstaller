@@ -276,7 +276,8 @@ fn build_discovery_engine(
             paths.windows_dir.clone(),
         )));
     }
-    let orphan = OrphanScanner::new_with_custom_dirs(fs.clone(), paths, custom_folders.to_vec());
+    let orphan = OrphanScanner::new_with_custom_dirs(fs.clone(), paths, custom_folders.to_vec())
+        .with_services(registry.clone());
     let signatures = SignatureVerification::new(fs.clone(), signature_verifier.clone());
     let heuristics = InstallerHeuristics::new(fs.clone());
     DiscoveryEngine::new(providers, Some(orphan), Some(signatures), options)
