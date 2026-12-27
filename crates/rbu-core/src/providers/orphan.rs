@@ -9,7 +9,8 @@ use crate::model::{AppEntry, AppSource, InstallerType};
 use crate::paths::SystemPaths;
 use crate::ports::{FileSystem, RegistryHive, RegistryKey, RegistryReader, RegistryView};
 use crate::util::{
-    exe_path_from_command, normalize_name_key, normalize_path_key, path_is_within, stable_id,
+    exe_path_from_command, expand_env_vars_with, normalize_name_key, normalize_path_key,
+    path_is_within, stable_id, strip_win32_namespace_borrowed,
 };
 
 const GENERIC_DIRECTORIES: &[&str] = &[
@@ -51,6 +52,15 @@ pub(crate) fn service_folders(
     registry: Option<&dyn RegistryReader>,
     roots: &[String],
 ) -> Result<HashSet<String>, crate::ports::RegistryError> {
+    service_folders_with(fs, registry, roots, |variable| std::env::var_os(variable))
+}
+
+pub(crate) fn service_folders_with(
+    fs: &dyn FileSystem,
+    registry: Option<&dyn RegistryReader>,
+    roots: &[String],
+    lookup: impl Fn(&str) -> Option<std::ffi::OsString>,
+) -> Result<HashSet<String>, crate::ports::RegistryError> {
     let Some(registry) = registry else {
         return Ok(HashSet::new());
     };
@@ -59,27 +69,124 @@ pub(crate) fn service_folders(
         RegistryView::Native64,
         r"SYSTEM\CurrentControlSet\Services",
     );
-    Ok(registry
-        .subkeys(&services)?
-        .into_iter()
-        .filter_map(|name| {
-            let command = registry.string_value(&services.child(&name), "ImagePath")?;
-            let exe = exe_path_from_command(&command).or_else(|| {
-                let path = crate::util::expand_env_vars(command.trim());
-                path.to_ascii_lowercase()
-                    .ends_with(".sys")
-                    .then(|| PathBuf::from(path))
-            })?;
-            let path = exe.to_str()?;
-            let exe = Path::new(path.strip_prefix(r"\??\").unwrap_or(path));
-            let directory = normalize_path_key(exe.parent()?);
-            roots.iter().find_map(|root| {
-                let tail = directory.strip_prefix(root)?.strip_prefix('\\')?;
-                let child = tail.split('\\').next().filter(|part| !part.is_empty())?;
-                (fs.may_exist(exe) && !fs.is_dir(exe)).then(|| format!("{root}\\{child}"))
-            })
+    let mut claimed = HashSet::new();
+    for name in registry.subkeys(&services)? {
+        let Some(command) = registry.try_string_value(&services.child(&name), "ImagePath")? else {
+            continue;
+        };
+        for executable in service_image_candidates(&command, &lookup) {
+            let executable_key = normalize_path_key(&executable);
+            let Some(directory) = Path::new(&executable_key).parent() else {
+                continue;
+            };
+            let directory = directory.to_string_lossy();
+            for root in roots {
+                let root = root.trim_end_matches('\\');
+                if root.is_empty() {
+                    continue;
+                }
+                let Some(tail) = directory
+                    .strip_prefix(root)
+                    .and_then(|tail| tail.strip_prefix('\\'))
+                else {
+                    continue;
+                };
+                let Some(child) = tail.split('\\').next().filter(|part| !part.is_empty()) else {
+                    break;
+                };
+                if fs.may_exist(&executable) && !fs.is_dir(&executable) {
+                    claimed.insert(format!("{root}\\{child}"));
+                }
+                break;
+            }
+        }
+    }
+    Ok(claimed)
+}
+
+/// Extract candidate executable or driver paths from a service `ImagePath`.
+///
+/// Service commands may be quoted or unquoted, carry arguments, use `\??\`
+/// or Win32 namespace prefixes, contain forward slashes, and reference
+/// `%VAR%` values even when stored as `REG_SZ`. Unquoted commands produce
+/// every `.exe`/`.sys` boundary (switch-preferred first) so callers can pick
+/// the one that exists instead of misparsing directory segments or positional
+/// arguments.
+fn service_image_candidates(
+    command: &str,
+    lookup: &impl Fn(&str) -> Option<std::ffi::OsString>,
+) -> Vec<PathBuf> {
+    let trimmed_command = command.trim();
+    let expanded = if trimmed_command.contains('%') {
+        std::borrow::Cow::Owned(expand_env_vars_with(trimmed_command, lookup))
+    } else {
+        std::borrow::Cow::Borrowed(trimmed_command)
+    };
+    let trimmed = expanded.trim();
+    if trimmed.is_empty() {
+        return Vec::new();
+    }
+
+    let mut raws = Vec::new();
+    if let Some(rest) = trimmed.strip_prefix('"') {
+        let end = rest.find('"').unwrap_or(rest.len());
+        let raw = rest[..end].trim();
+        if !raw.is_empty() {
+            raws.push(raw);
+        }
+    } else {
+        let mut preferred = Vec::new();
+        let mut fallback = Vec::new();
+        let bytes = trimmed.as_bytes();
+        for index in 0..bytes.len() {
+            let suffix_len = if bytes[index] == b'.' && index + 4 <= bytes.len() {
+                let suffix = &bytes[index + 1..index + 4];
+                if suffix.eq_ignore_ascii_case(b"exe") || suffix.eq_ignore_ascii_case(b"sys") {
+                    4
+                } else {
+                    continue;
+                }
+            } else {
+                continue;
+            };
+            let end = index + suffix_len;
+            let boundary = trimmed[end..]
+                .chars()
+                .next()
+                .is_none_or(|character| character.is_whitespace() || character == '"');
+            if !boundary {
+                continue;
+            }
+            let rest = trimmed[end..].trim_start();
+            if rest.is_empty() || rest.starts_with('-') || rest.starts_with('/') {
+                preferred.push(end);
+            } else {
+                fallback.push(end);
+            }
+        }
+        for end in preferred.into_iter().chain(fallback) {
+            let raw = trimmed[..end].trim();
+            if !raw.is_empty() && !raws.contains(&raw) {
+                raws.push(raw);
+            }
+        }
+    }
+    raws.into_iter()
+        .filter_map(|raw| {
+            let raw = raw.trim_end_matches('\0').trim();
+            if raw.is_empty() {
+                return None;
+            }
+            let path = if raw.contains('/') {
+                std::borrow::Cow::Owned(raw.replace('/', "\\"))
+            } else {
+                std::borrow::Cow::Borrowed(raw)
+            };
+            let path = strip_win32_namespace_borrowed(&path);
+            let path = path.trim();
+            (!path.is_empty()).then(|| PathBuf::from(path))
         })
-        .collect())
+        .collect()
 }
 
 /// Finds install directories that no provider claimed as installed software.
@@ -173,11 +280,15 @@ impl OrphanScanner {
 
     /// Scan after the provider pass so claimed install locations can be excluded.
     pub fn discover(&self, known: &[AppEntry]) -> Result<Vec<AppEntry>, ProviderError> {
-        let normalized_roots: Vec<String> = self
+        let mut normalized_roots: Vec<String> = self
             .roots
             .iter()
+            .chain(&self.custom_roots)
             .map(|root| normalize_path_key(root))
+            .filter(|root| !root.is_empty())
             .collect();
+        normalized_roots.sort_unstable();
+        normalized_roots.dedup();
         let mut claimed: Vec<String> = known
             .iter()
             .filter_map(|app| app.install_location.as_deref())
@@ -483,6 +594,7 @@ fn is_claimed_path(candidate: &str, claimed: &HashSet<String>, claimed_sorted: &
 mod tests {
     use super::*;
     use crate::ports::RealFileSystem;
+    use crate::test_support::{string_value, InMemoryFileSystem, MockRegistry};
     use tempfile::TempDir;
 
     fn touch_exe(root: &Path, relative: &str) {
@@ -493,6 +605,305 @@ mod tests {
 
     fn scanner(root: &Path) -> OrphanScanner {
         OrphanScanner::with_roots(Arc::new(RealFileSystem), vec![root.join("Program Files")])
+    }
+
+    fn service_registry(entries: &[(&str, crate::ports::RegistryValue)]) -> MockRegistry {
+        let mut registry = MockRegistry::new();
+        for (name, value) in entries {
+            let key = RegistryKey::new(
+                RegistryHive::Hklm,
+                RegistryView::Native64,
+                format!(r"SYSTEM\CurrentControlSet\Services\{name}"),
+            );
+            registry = registry.with_key(key, vec![value.clone()]);
+        }
+        registry
+    }
+
+    fn program_files_key() -> String {
+        normalize_path_key(Path::new(r"C:\Program Files"))
+    }
+
+    fn utf16_bytes(text: &str) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        for unit in text.encode_utf16().chain(std::iter::once(0)) {
+            bytes.extend_from_slice(&unit.to_le_bytes());
+        }
+        bytes
+    }
+
+    #[test]
+    fn image_path_variants_under_program_files_are_protected() {
+        let fs = InMemoryFileSystem::new()
+            .with_file(r"C:\Program Files\Vendor Quoted Sys\drv.sys", b"x")
+            .with_file(r"C:\Program Files\Vendor Quoted Sys\tool.exe", b"x")
+            .with_file(r"C:\Program Files\Vendor Unquoted Sys\drv.sys", b"x")
+            .with_file(r"C:\Program Files\Vendor Unquoted Sys\tool.exe", b"x")
+            .with_file(r"C:\Program Files\Vendor Sys Args\drv.sys", b"x")
+            .with_file(r"C:\Program Files\Vendor Sys Args\tool.exe", b"x")
+            .with_file(r"C:\Program Files\Vendor App\bin\svc.exe", b"x")
+            .with_file(r"C:\Program Files\Vendor App\svc.exe", b"x")
+            .with_file(r"C:\Program Files\Vendor App\tool.exe", b"x")
+            .with_file(r"C:\Program Files\Foo.exe Suite\service.exe", b"x")
+            .with_file(r"C:\Program Files\Foo.exe Suite\tool.exe", b"x")
+            .with_file(r"C:\Program Files\Vendor Args\svc.exe", b"x")
+            .with_file(r"C:\Program Files\Vendor Args\helper.exe", b"x")
+            .with_file(r"C:\Program Files\Vendor Neighbor\app.exe", b"x");
+        let registry = service_registry(&[
+            (
+                "QuotedSys",
+                string_value(
+                    "ImagePath",
+                    r#""\??\C:\Program Files\Vendor Quoted Sys\drv.sys""#,
+                ),
+            ),
+            (
+                "UnquotedSys",
+                string_value(
+                    "ImagePath",
+                    r"\??\C:\Program Files\Vendor Unquoted Sys\drv.sys",
+                ),
+            ),
+            (
+                "UnquotedSysArgs",
+                string_value(
+                    "ImagePath",
+                    r"C:\Program Files\Vendor Sys Args\drv.sys --flag",
+                ),
+            ),
+            (
+                "QuotedExeArgs",
+                string_value(
+                    "ImagePath",
+                    r#""C:\Program Files\Vendor App\bin\svc.exe" --service"#,
+                ),
+            ),
+            (
+                "PrefixedExeArgs",
+                string_value(
+                    "ImagePath",
+                    r#""\??\C:\Program Files\Vendor App\bin\svc.exe" --service"#,
+                ),
+            ),
+            (
+                "UnquotedExeArgs",
+                string_value(
+                    "ImagePath",
+                    r"C:\Program Files\Vendor App\svc.exe -k netsvcs",
+                ),
+            ),
+            (
+                "DotExeDirectory",
+                string_value(
+                    "ImagePath",
+                    r"C:\Program Files\Foo.exe Suite\service.exe -arg",
+                ),
+            ),
+            (
+                "PositionalExeArgument",
+                string_value(
+                    "ImagePath",
+                    r"C:\Program Files\Vendor Args\svc.exe helper.exe",
+                ),
+            ),
+            (
+                "Missing",
+                string_value("ImagePath", r"C:\Program Files\Missing Vendor\gone.sys"),
+            ),
+        ]);
+
+        let claimed = service_folders_with(&fs, Some(&registry), &[program_files_key()], |_| None)
+            .expect("read service folders");
+        assert_eq!(
+            claimed,
+            HashSet::from([
+                r"c:\program files\vendor quoted sys".to_string(),
+                r"c:\program files\vendor unquoted sys".to_string(),
+                r"c:\program files\vendor sys args".to_string(),
+                r"c:\program files\vendor app".to_string(),
+                r"c:\program files\foo.exe suite".to_string(),
+                r"c:\program files\vendor args".to_string(),
+            ])
+        );
+
+        let scanner =
+            OrphanScanner::with_roots(Arc::new(fs), vec![PathBuf::from(r"C:\Program Files")])
+                .with_services(Arc::new(registry));
+        let orphans = scanner.discover(&[]).expect("discover orphans");
+        let names: HashSet<&str> = orphans
+            .iter()
+            .map(|app| app.display_name.as_str())
+            .collect();
+        assert_eq!(names, HashSet::from(["Vendor Neighbor"]));
+    }
+
+    #[test]
+    fn unreadable_child_service_key_fails_closed() {
+        use crate::ports::RegistryError;
+
+        let fs =
+            InMemoryFileSystem::new().with_file(r"C:\Program Files\Vendor Protected\svc.exe", b"x");
+        let root = RegistryKey::new(
+            RegistryHive::Hklm,
+            RegistryView::Native64,
+            r"SYSTEM\CurrentControlSet\Services",
+        );
+        let child = root.child("Broken");
+        let registry = MockRegistry::new()
+            .with_key(child.clone(), Vec::new())
+            .with_failure(child, RegistryError::new(5, "access denied"));
+
+        let result = service_folders_with(&fs, Some(&registry), &[program_files_key()], |_| None);
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn env_var_image_paths_are_protected_without_process_env() {
+        use crate::ports::{RegistryValue, REG_EXPAND_SZ};
+
+        let fs = InMemoryFileSystem::new()
+            .with_file(r"C:\Program Files\Vendor Expand\svc.exe", b"x")
+            .with_file(r"C:\Program Files\Vendor Plain\svc.exe", b"x");
+        let lookup = |variable: &str| {
+            (variable == "RBU_TEST_PROGRAM_FILES")
+                .then(|| std::ffi::OsString::from(r"C:\Program Files"))
+        };
+        let expand_raw = utf16_bytes(r"%RBU_TEST_PROGRAM_FILES%\Vendor Expand\svc.exe");
+        let expand_value =
+            RegistryValue::from_raw_with("ImagePath", REG_EXPAND_SZ, &expand_raw, lookup);
+        assert_eq!(
+            expand_value.as_str(),
+            Some(r"C:\Program Files\Vendor Expand\svc.exe")
+        );
+        assert_eq!(expand_value.raw_bytes, expand_raw);
+        let registry = service_registry(&[
+            ("ExpandSz", expand_value),
+            (
+                "PlainSz",
+                string_value(
+                    "ImagePath",
+                    r#""%RBU_TEST_PROGRAM_FILES%\Vendor Plain\svc.exe" --arg"#,
+                ),
+            ),
+        ]);
+
+        let claimed = service_folders_with(&fs, Some(&registry), &[program_files_key()], lookup)
+            .expect("read service folders");
+        assert_eq!(
+            claimed,
+            HashSet::from([
+                r"c:\program files\vendor expand".to_string(),
+                r"c:\program files\vendor plain".to_string(),
+            ])
+        );
+    }
+
+    #[test]
+    fn case_and_separator_variants_are_normalized_for_service_protection() {
+        let fs = InMemoryFileSystem::new()
+            .with_file(r"C:\Program Files\Vendor Slash\svc.exe", b"x")
+            .with_canonical_alias(
+                r"C:\PROGRAM FILES\Vendor Slash\SVC.EXE",
+                r"C:\Program Files\Vendor Slash\svc.exe",
+            );
+        let registry = service_registry(&[
+            (
+                "Slash",
+                string_value(
+                    "ImagePath",
+                    r"C:/PROGRAM FILES/Vendor Slash/SVC.EXE --service",
+                ),
+            ),
+            (
+                "QuotedSlash",
+                string_value(
+                    "ImagePath",
+                    r#""C:/PROGRAM FILES/Vendor Slash/SVC.EXE" --service"#,
+                ),
+            ),
+        ]);
+
+        let claimed = service_folders_with(&fs, Some(&registry), &[program_files_key()], |_| None)
+            .expect("read service folders");
+        assert_eq!(
+            claimed,
+            HashSet::from([r"c:\program files\vendor slash".to_string()])
+        );
+    }
+
+    #[test]
+    fn service_folder_protection_respects_component_boundaries() {
+        let fs = InMemoryFileSystem::new()
+            .with_file(r"C:\Program Files\Example Privileged\app.exe", b"x")
+            .with_file(r"C:\Program Files\Example Privileged Old\app.exe", b"x")
+            .with_file(r"C:\Program Files (x86)\Example Privileged\app.exe", b"x")
+            .with_file(
+                r"C:\Program Files (x86)\Example Privileged\bin\svc.exe",
+                b"x",
+            );
+        let registry = service_registry(&[(
+            "ExamplePrivileged",
+            string_value(
+                "ImagePath",
+                r"C:\Program Files (x86)\Example Privileged\bin\svc.exe",
+            ),
+        )]);
+        let roots = vec![
+            normalize_path_key(Path::new(r"C:\Program Files")),
+            normalize_path_key(Path::new(r"C:\Program Files (x86)")),
+        ];
+        let claimed = service_folders_with(&fs, Some(&registry), &roots, |_| None)
+            .expect("read service folders");
+        assert_eq!(
+            claimed,
+            HashSet::from([r"c:\program files (x86)\example privileged".to_string()])
+        );
+
+        let scanner = OrphanScanner::with_roots(
+            Arc::new(fs),
+            vec![
+                PathBuf::from(r"C:\Program Files"),
+                PathBuf::from(r"C:\Program Files (x86)"),
+            ],
+        )
+        .with_services(Arc::new(registry));
+        let orphans = scanner.discover(&[]).expect("discover orphans");
+        let locations: HashSet<String> = orphans
+            .iter()
+            .filter_map(|app| app.install_location.as_ref())
+            .map(|path| normalize_path_key(path))
+            .collect();
+        assert_eq!(
+            locations,
+            HashSet::from([
+                r"c:\program files\example privileged".to_string(),
+                r"c:\program files\example privileged old".to_string(),
+            ])
+        );
+    }
+
+    #[test]
+    fn custom_root_service_folders_are_protected() {
+        let fs = InMemoryFileSystem::new()
+            .with_file(r"C:\Portable\Portable Service\svc.exe", b"x")
+            .with_file(r"C:\Portable\Loose Exe\app.exe", b"x");
+        let registry = service_registry(&[(
+            "PortableService",
+            string_value("ImagePath", r"C:\Portable\Portable Service\svc.exe"),
+        )]);
+        let scanner = OrphanScanner::new_with_custom_dirs(
+            Arc::new(fs),
+            &SystemPaths::default(),
+            vec![PathBuf::from(r"C:\Portable")],
+        )
+        .with_services(Arc::new(registry));
+
+        let orphans = scanner.discover(&[]).expect("discover orphans");
+        let names: HashSet<&str> = orphans
+            .iter()
+            .map(|app| app.display_name.as_str())
+            .collect();
+        assert_eq!(names, HashSet::from(["Loose Exe"]));
     }
 
     #[test]

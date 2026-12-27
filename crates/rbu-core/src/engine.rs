@@ -730,4 +730,54 @@ mod tests {
             Err(crate::force::ForceIneligibility::MsiRegistration)
         );
     }
+
+    struct StaticProvider;
+
+    impl AppProvider for StaticProvider {
+        fn name(&self) -> &'static str {
+            "static"
+        }
+
+        fn discover(&self) -> Result<Vec<AppEntry>, ProviderError> {
+            Ok(vec![AppEntry::new(
+                "static:1",
+                "Normal App",
+                crate::model::AppSource::Registry,
+            )])
+        }
+    }
+
+    #[test]
+    fn orphan_service_failure_preserves_normal_provider_apps() {
+        use crate::ports::{RegistryError, RegistryHive, RegistryKey, RegistryView};
+
+        let services_key = RegistryKey::new(
+            RegistryHive::Hklm,
+            RegistryView::Native64,
+            r"SYSTEM\CurrentControlSet\Services",
+        );
+        let registry = Arc::new(
+            MockRegistry::new().with_failure(services_key, RegistryError::new(5, "access denied")),
+        );
+        let fs = Arc::new(InMemoryFileSystem::new());
+        let orphan = OrphanScanner::with_roots(fs, vec![PathBuf::from(r"C:\Program Files")])
+            .with_services(registry);
+        let engine = DiscoveryEngine::new(
+            vec![Box::new(StaticProvider)],
+            Some(orphan),
+            None,
+            DiscoveryOptions {
+                verify_signatures: false,
+                scan_orphans: true,
+                ..DiscoveryOptions::default()
+            },
+        );
+
+        let report = engine.discover();
+        assert_eq!(report.apps.len(), 1);
+        assert_eq!(report.apps[0].display_name, "Normal App");
+        assert_eq!(report.failures.len(), 1);
+        assert_eq!(report.failures[0].provider, "services");
+        assert!(report.failures[0].message.contains("access denied"));
+    }
 }

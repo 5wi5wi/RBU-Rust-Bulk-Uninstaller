@@ -145,10 +145,27 @@ impl RegistryReader for Win32Registry {
     fn string_value(&self, key: &RegistryKey, name: &str) -> Option<String> {
         let handle = open_key(key).ok()?;
         let value = read_raw_value_from(handle.0, name).ok()??;
-        match decode_value_slice(value.kind, &value.bytes).1 {
-            RegistryData::String(s) => Some(s),
-            _ => None,
-        }
+        RegistryValue::from_raw(name, value.kind.0, &value.bytes)
+            .as_str()
+            .map(str::to_owned)
+    }
+
+    fn try_string_value(
+        &self,
+        key: &RegistryKey,
+        name: &str,
+    ) -> Result<Option<String>, RegistryError> {
+        let handle = match open_key(key) {
+            Ok(handle) => handle,
+            Err(error) if error.code == 2 || error.code == 3 => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        let Some(value) = read_raw_value_from(handle.0, name)? else {
+            return Ok(None);
+        };
+        Ok(RegistryValue::from_raw(name, value.kind.0, &value.bytes)
+            .as_str()
+            .map(str::to_owned))
     }
 
     fn key_exists(&self, key: &RegistryKey) -> Result<bool, RegistryError> {
@@ -442,8 +459,9 @@ struct OwnedHkey(HKEY);
 
 impl Drop for OwnedHkey {
     fn drop(&mut self) {
-        // SAFETY: this handle was returned by `RegOpenKeyExW` and is owned by
-        // this guard, so it is closed exactly once.
+        // SAFETY: this handle was returned by `RegOpenKeyExW` or
+        // `RegCreateKeyExW` after checking `ERROR_SUCCESS` and is owned by this
+        // guard, so it is closed exactly once and is never used afterwards.
         unsafe {
             let _ = RegCloseKey(self.0);
         }

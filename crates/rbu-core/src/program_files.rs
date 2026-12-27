@@ -757,7 +757,9 @@ mod tests {
             .with_failure(key, RegistryError::new(5, "access denied"));
         let scanner = ProgramFilesScanner::with_roots(fs, &paths, vec![root])
             .with_services(Arc::new(registry));
-        assert_eq!(scanner.scan(&[]).failures.len(), 1);
+        let report = scanner.scan(&[]);
+        assert_eq!(report.failures.len(), 1);
+        assert!(report.candidates.is_empty());
         let remover = RecordingRemover::new(Ok(RemoveOutcome::Recycled));
         let results = scanner.delete(&[target], &[], &remover, DeleteMode::RecycleBin);
         assert!(results[0].error.is_some());
