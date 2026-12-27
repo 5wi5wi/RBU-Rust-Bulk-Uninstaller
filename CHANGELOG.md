@@ -1,3 +1,19 @@
+## [0.7.2] - 2026-12-28
+
+### Added
+
+- **Individual leftover review, name finder & startup backups (PR #5, thanks `@winters27`):** Expandable file/folder leftover tree with mixed selections (uncheck specific files/subfolders to keep), sticky selection toolbar/actions while scrolling, and TOCTOU snapshot rechecks before recycling. New **Tools → Find leftovers…** name-based search for apps already removed outside RBU, plus review-only cleanup for stale `RegisteredApplications` values, empty app/protocol registry keys, and empty Task Scheduler folders (with `.reg` backup required and abort-on-failure). Automatic startup recovery backups under `%LOCALAPPDATA%\rbu\startup-backups` before removing any Run/RunOnce, Startup folder, or Scheduled Task entry (removal aborts if backup fails; preserved by `self-clean --cache-only`, removed by `self-clean --all`), improved startup missing-target warnings, and unambiguous-owner **Uninstall app…** action from Startup Manager. Single-app elapsed uninstall timer, clearer "Clean up registry leftovers" wording, and wizard double-click / Enter-carryover guards. Safety hardening: handle-scoped Startup folder/registry deletion, `empty_key_removal_allowed` guard, pre-delete ownership rechecks, and fsynced backups.
+- **Background private disk usage & shared space accounting (PR #6, thanks `@winters27`):** Dedicated bounded background storage worker measures private allocated disk usage (`Program / other`, `Likely cache`, `Likely app data`) separately from `Shared` space, deduplicating hard links and excluding nested app folders. Immediate provider estimates (`~`) smoothly upgrade to measured values (and `≥` for partial scans) without shifting rows under the pointer while hovering the table or treemap, with full breakdown in the Inspector and row hover tooltips.
+- **Recent grouping, Windows dates, high-DPI icons & treemap artwork (PR #7, thanks `@winters27`):** New **New programs** (`GroupBy::Recent`) grouping option (today + previous 7 local calendar days, separating desktop installs from Store updates) while keeping flat A–Z (`None`) and Classic BCU row tinting OFF as first-run defaults. Improved Windows install-date parsing (numeric `InstallDate` DWORDs, separated year-first dates, zero-dependency native Win32 local-time conversion with historical DST via `SystemTimeToTzSpecificLocalTimeEx`), clearly marking fallback timestamps with `~` and omitting estimates from CSV exports. Cached application icons painted inside the **Disk Footprint** treemap (`160px` default height), high-DPI 80px icons and Store PNG logo loading with dark/light monochrome contrast backdrops, per-monitor DPI-aware window restoration (`GetDpiForMonitor`), scaled `Source` column for Windows features/updates, and collapsed-group-aware `Ctrl+A`.
+
+### Changed
+
+- **CLI `--remove-junk` safety:** `rbu uninstall --remove-junk` now preserves `AppData` folders by default; pass `--include-app-data` after reviewing `--dry-run` to opt into removing matching application data.
+
+### Security / CI
+
+- **CI / Tests:** Fixed 8.3 short `%TEMP%` path handling in `rbu-win32` verbatim icon junction tests.
+
 ## [0.7.1] - 2026-12-27
 
 ### Added
