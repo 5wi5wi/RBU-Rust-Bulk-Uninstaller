@@ -259,6 +259,10 @@ fn multi_string(bytes: &[u8]) -> Vec<String> {
 /// [`RegistryValue::raw_type`] and [`RegistryValue::raw_bytes`] keep the
 /// original type code and unexpanded bytes.
 pub trait RegistryReader: Send + Sync {
+    fn last_write_date(&self, _key: &RegistryKey) -> Option<time::Date> {
+        None
+    }
+
     fn subkeys(&self, key: &RegistryKey) -> Result<Vec<String>, RegistryError>;
     fn values(&self, key: &RegistryKey) -> Result<Vec<RegistryValue>, RegistryError>;
 
@@ -332,6 +336,10 @@ impl RegistryError {
 
 /// Minimal filesystem seam used by every provider and the orphan scanner.
 pub trait FileSystem: Send + Sync {
+    fn created_date(&self, _path: &Path) -> Option<time::Date> {
+        None
+    }
+
     fn read_dir(&self, path: &Path) -> io::Result<Vec<DirEntryInfo>>;
     fn read_to_string(&self, path: &Path) -> io::Result<String>;
     /// Read at most `limit` bytes from the start of a file. Used for bounded
@@ -402,6 +410,16 @@ pub struct DirEntryMeta {
 pub struct RealFileSystem;
 
 impl FileSystem for RealFileSystem {
+    /// UTC fallback; Windows runtime composition uses `Win32FileSystem` for
+    /// local calendar dates.
+    fn created_date(&self, path: &Path) -> Option<time::Date> {
+        let timestamp = std::fs::symlink_metadata(path).ok()?.created().ok()?;
+        if timestamp <= std::time::UNIX_EPOCH || timestamp > std::time::SystemTime::now() {
+            return None;
+        }
+        Some(time::OffsetDateTime::from(timestamp).date())
+    }
+
     fn read_dir(&self, path: &Path) -> io::Result<Vec<DirEntryInfo>> {
         let mut entries = Vec::new();
         for entry in std::fs::read_dir(path)? {
@@ -714,6 +732,7 @@ pub struct MsiProduct {
     pub version: Option<String>,
     pub install_location: Option<PathBuf>,
     pub install_date: Option<time::Date>,
+    pub display_icon: Option<String>,
     /// Product installation state from `INSTALLPROPERTY_PRODUCTSTATE`.
     pub state: Option<i32>,
     /// Cached package path (`INSTALLPROPERTY_LOCALPACKAGE`), when reported.
@@ -743,6 +762,8 @@ pub struct AppxPackageInfo {
     pub version: String,
     pub architecture: Architecture,
     pub install_location: Option<PathBuf>,
+    pub install_date: Option<time::Date>,
+    pub display_icon: Option<String>,
     pub is_framework: bool,
     pub is_resource_package: bool,
     pub is_bundle: bool,

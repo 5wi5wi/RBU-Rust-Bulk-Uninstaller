@@ -4,9 +4,9 @@ use std::sync::{Arc, OnceLock};
 
 use rbu_core::junk::JunkScanner;
 use rbu_core::ports::{
-    FileRemover, FileSystem, FileWriter, KnownFolder, KnownFolderError, RealFileSystem,
-    RealFileWriter, RebootDeleter, RegistryReader, RegistryWriter, RestorePointService,
-    ShortcutResolver, SignatureVerifier,
+    FileRemover, FileSystem, FileWriter, KnownFolder, KnownFolderError, RealFileWriter,
+    RebootDeleter, RegistryReader, RegistryWriter, RestorePointService, ShortcutResolver,
+    SignatureVerifier,
 };
 use rbu_core::runner::{ProcessControl, ProcessLauncher, Sleeper, SystemSleeper};
 use rbu_core::{
@@ -45,7 +45,7 @@ impl Context {
         let mut paths = SystemPaths::detect_with_registry(registry.as_ref());
         let known_folder_failures = paths.apply_known_folders(&Win32KnownFolders::new());
 
-        let fs: Arc<dyn FileSystem> = Arc::new(RealFileSystem);
+        let fs: Arc<dyn FileSystem> = Arc::new(rbu_win32::Win32FileSystem);
         let registry: Arc<dyn RegistryReader> = registry;
         let shortcuts: Arc<dyn ShortcutResolver> = Arc::new(Win32ShortcutResolver::new());
         let registry_writer: Arc<dyn RegistryWriter> = Arc::new(Win32RegistryWriter::new());

@@ -570,6 +570,9 @@ fn body(
         );
     }
     field(ui, "Installed", &format_date(app.install_date), true);
+    if app.install_date_estimated {
+        ui.weak("Installation date estimated from Windows metadata.");
+    }
     field(ui, "Source", source_label(app.source), false);
     field(ui, "Installer", installer_label(app.installer_type), false);
     field(

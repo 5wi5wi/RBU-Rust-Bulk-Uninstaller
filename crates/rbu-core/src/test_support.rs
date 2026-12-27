@@ -13,6 +13,7 @@ use crate::ports::{
 pub struct MockRegistry {
     values: Arc<Mutex<HashMap<RegistryKey, Vec<RegistryValue>>>>,
     keys: Arc<Mutex<HashSet<RegistryKey>>>,
+    last_write_dates: Arc<Mutex<HashMap<RegistryKey, time::Date>>>,
     failures: Arc<Mutex<HashMap<RegistryKey, RegistryError>>>,
 }
 
@@ -24,6 +25,11 @@ impl MockRegistry {
     pub fn with_key(self, key: RegistryKey, values: Vec<RegistryValue>) -> Self {
         self.keys.lock().unwrap().insert(key.clone());
         self.values.lock().unwrap().insert(key, values);
+        self
+    }
+
+    pub fn with_last_write_date(self, key: RegistryKey, date: time::Date) -> Self {
+        self.last_write_dates.lock().unwrap().insert(key, date);
         self
     }
 
@@ -74,6 +80,10 @@ impl RegistryReader for MockRegistry {
             return Err(error.clone());
         }
         Ok(self.keys.lock().unwrap().contains(key))
+    }
+
+    fn last_write_date(&self, key: &RegistryKey) -> Option<time::Date> {
+        self.last_write_dates.lock().unwrap().get(key).copied()
     }
 }
 

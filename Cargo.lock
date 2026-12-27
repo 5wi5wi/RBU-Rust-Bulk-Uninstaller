@@ -2728,10 +2728,12 @@ dependencies = [
 name = "rbu-win32"
 version = "0.7.1"
 dependencies = [
+ "image",
  "rayon",
  "rbu-core",
  "tempfile",
  "thiserror 2.0.21",
+ "time",
  "tracing",
  "windows",
 ]

@@ -161,9 +161,16 @@ fn merge_group(mut group: Vec<AppEntry>) -> AppEntry {
 
         fill(&mut merged.publisher, &other.publisher);
         fill(&mut merged.version, &other.version);
-        fill(&mut merged.install_date, &other.install_date);
+        if other.install_date.is_some()
+            && (merged.install_date.is_none()
+                || (merged.install_date_estimated && !other.install_date_estimated))
+        {
+            merged.install_date = other.install_date;
+            merged.install_date_estimated = other.install_date_estimated;
+        }
         fill(&mut merged.install_location, &other.install_location);
         fill(&mut merged.display_icon, &other.display_icon);
+        fill(&mut merged.provider_icon, &other.provider_icon);
         fill(&mut merged.custom_note, &other.custom_note);
 
         merged.estimated_size_bytes =
@@ -406,6 +413,37 @@ mod tests {
 
     fn app(id: &str, name: &str, source: AppSource) -> AppEntry {
         AppEntry::new(id, name, source)
+    }
+
+    #[test]
+    fn declared_install_date_wins_over_estimate_in_either_order() {
+        let mut declared = AppEntry::new("a", "Example", AppSource::Registry);
+        declared.install_date = crate::util::parse_install_date("20241001");
+        let mut estimated = AppEntry::new("b", "Example", AppSource::Msi);
+        estimated.install_date = crate::util::parse_install_date("20250101");
+        estimated.install_date_estimated = true;
+        for (a, b) in [
+            (declared.clone(), estimated.clone()),
+            (estimated, declared.clone()),
+        ] {
+            let merged = super::merge_group(vec![a, b]);
+            assert_eq!(merged.install_date, declared.install_date);
+            assert!(!merged.install_date_estimated);
+        }
+    }
+
+    #[test]
+    fn merges_provider_icon_metadata() {
+        let first = app("reg:1", "Example", AppSource::Registry);
+        let mut second = app("msi:1", "Example", AppSource::Msi);
+        second.provider_icon = Some(r"C:\Windows\Installer\example.ico".into());
+
+        let merged = super::merge_group(vec![first, second]);
+
+        assert_eq!(
+            merged.provider_icon.as_deref(),
+            Some(r"C:\Windows\Installer\example.ico")
+        );
     }
 
     #[test]
