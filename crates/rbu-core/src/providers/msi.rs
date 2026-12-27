@@ -32,6 +32,9 @@ impl AppProvider for MsiAppProvider {
 /// name; [`crate::dedupe`] later prefers a human-readable Registry
 /// `DisplayName` for the same product code.
 fn product_to_entry(product: MsiProduct) -> Option<AppEntry> {
+    if !product.is_installed() {
+        return None;
+    }
     let code = normalize_product_code(&product.product_code)?;
     let mut app = AppEntry::new(
         format!("msi:{code}"),
@@ -41,6 +44,7 @@ fn product_to_entry(product: MsiProduct) -> Option<AppEntry> {
     app.publisher = product.publisher;
     app.version = product.version;
     app.install_date = product.install_date;
+    app.provider_icon = product.display_icon;
     app.install_location = product.install_location;
     app.uninstall_string = Some(format!("msiexec.exe /x {code}"));
     app.quiet_uninstall_string = Some(format!("msiexec.exe /x {code} /qn /norestart"));
@@ -85,9 +89,19 @@ mod tests {
                 version: Some("1.2.3".into()),
                 install_location: Some(PathBuf::from(r"C:\Program Files\Demo")),
                 install_date: parse_install_date("2024-01-31"),
+                display_icon: Some(r"C:\Windows\Installer\Demo\demo.ico".into()),
+                state: Some(crate::ports::MSI_INSTALLSTATE_DEFAULT),
+                local_package: Some(PathBuf::from(r"C:\Windows\Installer\demo.msi")),
                 is_system_component: false,
             }
         }
+    }
+
+    fn with_state(state: Option<i32>, local_package: Option<&str>) -> MsiProduct {
+        let mut product = MsiProduct::demo();
+        product.state = state;
+        product.local_package = local_package.map(PathBuf::from);
+        product
     }
 
     #[test]
@@ -98,8 +112,13 @@ mod tests {
         let app = &apps[0];
         assert_eq!(app.id, "msi:{AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE}");
         assert_eq!(app.display_name, "Demo MSI");
+        assert_eq!(
+            app.provider_icon.as_deref(),
+            Some(r"C:\Windows\Installer\Demo\demo.ico")
+        );
         assert_eq!(app.publisher.as_deref(), Some("Demo Corp"));
         assert_eq!(app.version.as_deref(), Some("1.2.3"));
+        assert!(app.display_icon.is_none());
         assert_eq!(app.installer_type, InstallerType::Msi);
         assert_eq!(
             app.uninstall_string.as_deref(),
@@ -128,5 +147,25 @@ mod tests {
         product.product_code = "  ".into();
         let provider = MsiAppProvider::new(Arc::new(FakeProducts(vec![product])));
         assert!(provider.discover().unwrap().is_empty());
+    }
+
+    #[test]
+    fn only_emits_installed_msi_products() {
+        let products = vec![
+            with_state(
+                Some(crate::ports::MSI_INSTALLSTATE_ADVERTISED),
+                Some(r"C:\Windows\Installer\advertised.msi"),
+            ),
+            with_state(Some(crate::ports::MSI_INSTALLSTATE_ADVERTISED), None),
+            with_state(Some(crate::ports::MSI_INSTALLSTATE_ABSENT), None),
+            with_state(Some(crate::ports::MSI_INSTALLSTATE_BROKEN), None),
+            with_state(Some(crate::ports::MSI_INSTALLSTATE_UNKNOWN), None),
+            with_state(None, None),
+            with_state(Some(crate::ports::MSI_INSTALLSTATE_DEFAULT), None),
+        ];
+        let provider = MsiAppProvider::new(Arc::new(FakeProducts(products)));
+        let apps = provider.discover().unwrap();
+        assert_eq!(apps.len(), 1);
+        assert_eq!(apps[0].display_name, "Demo MSI");
     }
 }

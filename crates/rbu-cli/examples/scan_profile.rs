@@ -13,7 +13,7 @@ use std::time::Instant;
 use rbu_core::dedupe::dedupe;
 use rbu_core::engine::{DiscoveryEngine, DiscoveryOptions, DiscoverySources};
 use rbu_core::heuristics::InstallerHeuristics;
-use rbu_core::ports::{AppProvider, FileSystem, RealFileSystem, RegistryReader, SignatureVerifier};
+use rbu_core::ports::{AppProvider, FileSystem, RegistryReader, SignatureVerifier};
 use rbu_core::providers::{
     AppxAppProvider, ChocolateyAppProvider, EaAppProvider, EpicAppProvider, GogAppProvider,
     MsiAppProvider, OrphanScanner, RegistryAppProvider, ScoopAppProvider, SteamAppProvider,
@@ -22,7 +22,7 @@ use rbu_core::providers::{
 use rbu_core::signature::SignatureVerification;
 use rbu_core::SystemPaths;
 use rbu_win32::{
-    Win32AppxPackages, Win32MsiProducts, Win32OptionalFeatures, Win32Registry,
+    Win32AppxPackages, Win32FileSystem, Win32MsiProducts, Win32OptionalFeatures, Win32Registry,
     Win32SignatureVerifier, Win32WindowsUpdates,
 };
 
@@ -126,7 +126,7 @@ fn build_providers(
 fn engine_for(mode: &str) -> DiscoveryEngine {
     let registry = Arc::new(Win32Registry::new());
     let paths = SystemPaths::detect_with_registry(registry.as_ref());
-    let fs: Arc<dyn FileSystem> = Arc::new(RealFileSystem);
+    let fs: Arc<dyn FileSystem> = Arc::new(Win32FileSystem);
     let registry: Arc<dyn RegistryReader> = registry;
     let options = match mode {
         "old-default" => DiscoveryOptions {
@@ -161,7 +161,7 @@ fn engine_for(mode: &str) -> DiscoveryEngine {
 fn one(name: &str) {
     let registry = Arc::new(Win32Registry::new());
     let paths = SystemPaths::detect_with_registry(registry.as_ref());
-    let fs: Arc<dyn FileSystem> = Arc::new(RealFileSystem);
+    let fs: Arc<dyn FileSystem> = Arc::new(Win32FileSystem);
     let registry: Arc<dyn RegistryReader> = registry;
     let entries = build_providers(&fs, &registry, &paths);
     let entry = entries
@@ -180,7 +180,7 @@ fn one(name: &str) {
 fn stages() {
     let registry = Arc::new(Win32Registry::new());
     let paths = SystemPaths::detect_with_registry(registry.as_ref());
-    let fs: Arc<dyn FileSystem> = Arc::new(RealFileSystem);
+    let fs: Arc<dyn FileSystem> = Arc::new(Win32FileSystem);
     let registry: Arc<dyn RegistryReader> = registry;
     let entries = build_providers(&fs, &registry, &paths);
     let mut all = Vec::new();
@@ -216,7 +216,7 @@ fn stages() {
         start.elapsed().as_secs_f64() * 1000.0
     );
 
-    let orphan = OrphanScanner::new(fs.clone(), &paths);
+    let orphan = OrphanScanner::new(fs.clone(), &paths).with_services(registry.clone());
     let start = Instant::now();
     let orphans = orphan.discover(&deduped);
     println!(

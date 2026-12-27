@@ -105,6 +105,9 @@ impl TaskStartup {
             }
             drop(refreshed);
             drop(current);
+            // Task Scheduler only deletes by folder and name.
+            // shortcut: a task replaced between the refresh above and this
+            // name-based delete is removed without a matching backup.
             folder_delete_task(&folder, &task_name)?;
             let fresh = connect()?;
             let lookup = service_get_folder(&fresh, &folder_path)

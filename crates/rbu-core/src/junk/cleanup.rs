@@ -523,6 +523,7 @@ impl CleanupEngine {
                         self.registry.as_ref(),
                         self.registry_writer.as_ref(),
                         self.tasks.as_deref(),
+                        remaining,
                     ) {
                         Ok(()) => cleaned(candidate, "Removed and verified"),
                         Err(message) => failed(candidate, message),

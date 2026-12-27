@@ -75,7 +75,14 @@ impl AppProvider for RegistryAppProvider {
                     .filter_map(|subkey| {
                         let key = root.child(subkey);
                         match self.registry.values(&key) {
-                            Ok(values) => entry_from_values(&key, &values, hive_tag, view_tag),
+                            Ok(values) => {
+                                let mut app = entry_from_values(&key, &values, hive_tag, view_tag)?;
+                                if app.install_date.is_none() {
+                                    app.install_date = self.registry.last_write_date(&key);
+                                    app.install_date_estimated = app.install_date.is_some();
+                                }
+                                Some(app)
+                            }
                             Err(error) if error.is_access_denied() => {
                                 tracing::debug!(path = %key.path, "skipping access-denied uninstall key");
                                 None
@@ -106,10 +113,23 @@ fn entry_from_values(
     view_tag: &str,
 ) -> Option<AppEntry> {
     let display_name = string_value(values, "DisplayName")?;
-    let install_date =
-        string_value(values, "InstallDate").and_then(|date| parse_install_date(&date));
+    let install_date = values
+        .iter()
+        .find(|v| v.name.eq_ignore_ascii_case("InstallDate"))
+        .and_then(|v| {
+            v.as_str()
+                .and_then(parse_install_date)
+                .or_else(|| parse_install_date(&v.as_u64()?.to_string()))
+        });
     let install_location = string_value(values, "InstallLocation")
-        .map(|location| expand_env_vars(&location))
+        .map(|location| {
+            let path = location.trim();
+            let path = path
+                .strip_prefix('"')
+                .and_then(|s| s.strip_suffix('"'))
+                .unwrap_or(path);
+            expand_env_vars(path)
+        })
         .filter(|location| !location.is_empty())
         .map(PathBuf::from);
     let estimated_size_bytes = values
@@ -132,6 +152,14 @@ fn entry_from_values(
             uninstall_string = Some(format!("msiexec.exe /x {code}"));
         }
     }
+    let quiet_uninstall_string = string_value(values, "QuietUninstallString");
+    let command_is_msi = [
+        uninstall_string.as_deref(),
+        quiet_uninstall_string.as_deref(),
+    ]
+    .into_iter()
+    .flatten()
+    .any(|command| command.to_ascii_lowercase().contains("msiexec"));
 
     let id = stable_id("reg", &[hive_tag, view_tag, &key.path]);
     let mut app = AppEntry::new(id, display_name, AppSource::Registry);
@@ -140,9 +168,9 @@ fn entry_from_values(
     app.install_date = install_date;
     app.install_location = install_location;
     app.uninstall_string = uninstall_string;
-    app.quiet_uninstall_string = string_value(values, "QuietUninstallString");
+    app.quiet_uninstall_string = quiet_uninstall_string;
     app.estimated_size_bytes = estimated_size_bytes;
-    app.installer_type = if windows_installer || product_code.is_some() {
+    app.installer_type = if windows_installer || command_is_msi {
         crate::model::InstallerType::Msi
     } else {
         crate::model::InstallerType::Unknown
@@ -151,7 +179,7 @@ fn entry_from_values(
         RegistryView::Native64 => Architecture::X64,
         RegistryView::Native32 => Architecture::X86,
     };
-    app.is_system_component = is_system_component(values);
+    app.is_system_component = is_hidden_uninstall_entry(values);
     app.display_icon = string_value(values, "DisplayIcon");
     app.registry_key = Some(key.clone());
     Some(app)
@@ -167,7 +195,11 @@ fn string_value(values: &[RegistryValue], name: &str) -> Option<String> {
         .map(ToOwned::to_owned)
 }
 
-fn is_system_component(values: &[RegistryValue]) -> bool {
+/// Whether an Uninstall key represents a hidden component or servicing update.
+///
+/// Shared with the Win32 MSI adapter so registry and MSI discovery agree on
+/// system-component visibility before dedupe merges them.
+pub fn is_hidden_uninstall_entry(values: &[RegistryValue]) -> bool {
     let flag = values
         .iter()
         .find(|value| value.name.eq_ignore_ascii_case("SystemComponent"))
@@ -212,8 +244,8 @@ fn registry_guid(value: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ports::RegistryHive;
-    use crate::test_support::{dword_value, string_value as value, MockRegistry};
+    use crate::ports::{RegistryData, RegistryHive, RegistryValueKind, REG_EXPAND_SZ};
+    use crate::test_support::{dword_value, string_value as value, EnvGuard, MockRegistry};
 
     fn root() -> RegistryKey {
         RegistryKey::new(RegistryHive::Hklm, RegistryView::Native64, UNINSTALL_ROOT)
@@ -221,6 +253,32 @@ mod tests {
 
     fn provider(registry: MockRegistry) -> RegistryAppProvider {
         RegistryAppProvider::new(Arc::new(registry))
+    }
+
+    #[test]
+    fn numeric_install_date_is_a_calendar_date() {
+        let registry = MockRegistry::new().with_key(
+            root().child("app"),
+            vec![
+                value("DisplayName", "App"),
+                dword_value("InstallDate", 20240229),
+            ],
+        );
+        let apps = provider(registry).discover().unwrap();
+        assert_eq!(apps[0].install_date, parse_install_date("20240229"));
+        assert!(!apps[0].install_date_estimated);
+    }
+
+    #[test]
+    fn missing_declared_date_falls_back_to_estimated_last_write_date() {
+        let key = root().child("NoDate");
+        let expected = parse_install_date("20240506").unwrap();
+        let registry = MockRegistry::new()
+            .with_key(key.clone(), vec![value("DisplayName", "No Date")])
+            .with_last_write_date(key, expected);
+        let apps = provider(registry).discover().unwrap();
+        assert_eq!(apps[0].install_date, Some(expected));
+        assert!(apps[0].install_date_estimated);
     }
 
     #[test]
@@ -267,6 +325,22 @@ mod tests {
     }
 
     #[test]
+    fn strips_install_location_quotes_before_filesystem_checks() {
+        let registry = MockRegistry::new().with_key(
+            root().child("Widget"),
+            vec![
+                value("DisplayName", "Widget"),
+                value("InstallLocation", r#""C:\Program Files\Widget""#),
+            ],
+        );
+        let apps = provider(registry).discover().unwrap();
+        assert_eq!(
+            apps[0].install_location,
+            Some(PathBuf::from(r"C:\Program Files\Widget"))
+        );
+    }
+
+    #[test]
     fn expands_install_location() {
         std::env::set_var("RBU_TEST_INSTALL_DIR", r"C:\Expanded");
         let app_key = root().child("Demo");
@@ -282,6 +356,61 @@ mod tests {
             apps[0].install_location.as_deref(),
             Some(std::path::Path::new(r"C:\Expanded\Demo"))
         );
+    }
+
+    #[test]
+    fn expand_string_consumers_still_see_expanded_strings() {
+        let variable = "RBU_TEST_REG_EXPAND_CONSUMER";
+        let env = EnvGuard::set(variable, r"C:\Program Files\Acme");
+        let raw_uninstall = expand_raw_bytes(&format!("\"%{variable}%\\uninstall.exe\" /S"));
+        let raw_location = expand_raw_bytes(&format!("%{variable}%"));
+        let raw_icon = expand_raw_bytes(&format!("%{variable}%\\app.exe,0"));
+        let app_key = root().child("Demo");
+        let registry = MockRegistry::new().with_key(
+            app_key,
+            vec![
+                value("DisplayName", "Demo"),
+                RegistryValue::from_raw("InstallLocation", REG_EXPAND_SZ, &raw_location),
+                RegistryValue::from_raw("UninstallString", REG_EXPAND_SZ, &raw_uninstall),
+                RegistryValue::from_raw("QuietUninstallString", REG_EXPAND_SZ, &raw_uninstall),
+                RegistryValue::from_raw("DisplayIcon", REG_EXPAND_SZ, &raw_icon),
+            ],
+        );
+        let apps = provider(registry).discover().unwrap();
+        let app = &apps[0];
+        assert_eq!(
+            app.install_location.as_deref(),
+            Some(std::path::Path::new(r"C:\Program Files\Acme"))
+        );
+        assert_eq!(
+            app.uninstall_string.as_deref(),
+            Some(r#""C:\Program Files\Acme\uninstall.exe" /S"#)
+        );
+        assert_eq!(
+            app.quiet_uninstall_string.as_deref(),
+            Some(r#""C:\Program Files\Acme\uninstall.exe" /S"#)
+        );
+        assert_eq!(
+            app.display_icon.as_deref(),
+            Some(r"C:\Program Files\Acme\app.exe,0")
+        );
+
+        let raw = RegistryValue::from_raw("Path", REG_EXPAND_SZ, &raw_location);
+        drop(env);
+        assert_eq!(raw.kind, RegistryValueKind::ExpandString);
+        assert_eq!(
+            raw.data,
+            RegistryData::String(r"C:\Program Files\Acme".into())
+        );
+        assert_eq!(raw.raw_bytes, raw_location);
+    }
+
+    fn expand_raw_bytes(text: &str) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        for unit in text.encode_utf16().chain(std::iter::once(0)) {
+            bytes.extend_from_slice(&unit.to_le_bytes());
+        }
+        bytes
     }
 
     #[test]
@@ -380,5 +509,47 @@ mod tests {
             Some("{11111111-2222-3333-4444-555555555555}")
         );
         assert!(registry_guid("not-a-guid").is_none());
+    }
+
+    #[test]
+    fn does_not_classify_burn_bundle_as_msi_from_guid_key_name() {
+        let key = RegistryKey::new(RegistryHive::Hkcu, RegistryView::Native64, UNINSTALL_ROOT)
+            .child("{30059be3-c3e7-498c-86cb-425573924f5b}");
+        let command = r#""C:\Users\alice\AppData\Local\Package Cache\{30059be3-c3e7-498c-86cb-425573924f5b}\Acme-1.11.0-windows-x64-setup.exe" /uninstall"#;
+        let registry = MockRegistry::new().with_key(
+            key,
+            vec![
+                value("DisplayName", "Acme"),
+                value("Publisher", "Acme Corp"),
+                value("DisplayVersion", "1.11.1055"),
+                value("UninstallString", command),
+            ],
+        );
+        let apps = provider(registry).discover().unwrap();
+        assert_eq!(apps.len(), 1);
+        let app = &apps[0];
+        assert_eq!(app.uninstall_string.as_deref(), Some(command));
+        assert_eq!(app.install_location, None);
+        assert!(!app.is_system_component);
+        assert_eq!(app.installer_type, crate::model::InstallerType::Unknown);
+    }
+
+    #[test]
+    fn quiet_only_msiexec_command_still_classifies_as_msi() {
+        let key = root().child("QuietOnly");
+        let command = r"MsiExec.exe /X{11111111-2222-3333-4444-555555555555}";
+        let registry = MockRegistry::new().with_key(
+            key,
+            vec![
+                value("DisplayName", "Quiet MSI"),
+                value("QuietUninstallString", command),
+            ],
+        );
+        let apps = provider(registry).discover().unwrap();
+        assert_eq!(apps.len(), 1);
+        let app = &apps[0];
+        assert_eq!(app.uninstall_string, None);
+        assert_eq!(app.quiet_uninstall_string.as_deref(), Some(command));
+        assert_eq!(app.installer_type, crate::model::InstallerType::Msi);
     }
 }

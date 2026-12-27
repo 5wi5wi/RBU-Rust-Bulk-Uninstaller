@@ -119,7 +119,7 @@ impl DiscoveryEngine {
             )),
             Box::new(GogAppProvider::new(sources.registry.clone())),
             Box::new(EaAppProvider::new(sources.registry.clone())),
-            Box::new(UbisoftAppProvider::new(sources.registry)),
+            Box::new(UbisoftAppProvider::new(sources.registry.clone())),
         ];
         if options.include_windows_features {
             providers.push(Box::new(WindowsFeatureProvider::new(
@@ -134,7 +134,7 @@ impl DiscoveryEngine {
             )));
         }
 
-        let orphan = OrphanScanner::new(sources.fs.clone(), paths);
+        let orphan = OrphanScanner::new(sources.fs.clone(), paths).with_services(sources.registry);
         let signatures = SignatureVerification::new(sources.fs.clone(), sources.signature_verifier);
         let heuristics = InstallerHeuristics::new(sources.fs);
         Self::new(providers, Some(orphan), Some(signatures), options).with_heuristics(heuristics)
@@ -226,7 +226,7 @@ mod tests {
     use crate::error::ProviderError;
     use crate::model::CertificateStatus;
     use crate::ports::{AppxPackageInfo, MsiProduct, OptionalFeatureInfo, WindowsUpdateInfo};
-    use crate::test_support::{InMemoryFileSystem, MockRegistry};
+    use crate::test_support::{dword_value, string_value, InMemoryFileSystem, MockRegistry};
 
     struct StubMsiProducts;
 
@@ -458,5 +458,329 @@ mod tests {
             .quiet_uninstall_string
             .as_deref()
             .is_some_and(|c| { c.contains(r"\System32\wusa.exe") }));
+    }
+
+    struct FixtureMsiProducts(Vec<MsiProduct>);
+
+    impl MsiProductSource for FixtureMsiProducts {
+        fn products(&self) -> Result<Vec<MsiProduct>, ProviderError> {
+            Ok(self.0.clone())
+        }
+    }
+
+    fn issue16_registry() -> MockRegistry {
+        let hklm_key = crate::ports::RegistryKey::new(
+            crate::ports::RegistryHive::Hklm,
+            crate::ports::RegistryView::Native64,
+            r"Software\Microsoft\Windows\CurrentVersion\Uninstall\{E33E268B-6001-3A58-AECE-9C28D330C361}",
+        );
+        let hkcu_key = crate::ports::RegistryKey::new(
+            crate::ports::RegistryHive::Hkcu,
+            crate::ports::RegistryView::Native64,
+            r"Software\Microsoft\Windows\CurrentVersion\Uninstall\{30059be3-c3e7-498c-86cb-425573924f5b}",
+        );
+        MockRegistry::new()
+            .with_key(
+                hklm_key,
+                vec![
+                    string_value("DisplayName", "Acme"),
+                    string_value("Publisher", "Acme Corp"),
+                    string_value("DisplayVersion", "1.11.1055"),
+                    string_value("InstallLocation", r"C:\Users\alice\AppData\Local\Acme\"),
+                    string_value(
+                        "UninstallString",
+                        r"MsiExec.exe /I{E33E268B-6001-3A58-AECE-9C28D330C361}",
+                    ),
+                    dword_value("SystemComponent", 1),
+                ],
+            )
+            .with_key(
+                hkcu_key,
+                vec![
+                    string_value("DisplayName", "Acme"),
+                    string_value("Publisher", "Acme Corp"),
+                    string_value("DisplayVersion", "1.11.1055"),
+                    string_value(
+                        "UninstallString",
+                        r#""C:\Users\alice\AppData\Local\Package Cache\{30059be3-c3e7-498c-86cb-425573924f5b}\Acme-1.11.0-windows-x64-setup.exe" /uninstall"#,
+                    ),
+                ],
+            )
+    }
+
+    fn issue16_orphan_msi_products() -> Vec<MsiProduct> {
+        vec![
+            MsiProduct {
+                product_code: "{E33E268B-6001-3A58-AECE-9C28D330C361}".into(),
+                name: Some("Acme".into()),
+                publisher: Some("Acme Corp".into()),
+                version: Some("17301534".into()),
+                install_location: None,
+                install_date: None,
+                display_icon: None,
+                state: Some(crate::ports::MSI_INSTALLSTATE_ADVERTISED),
+                local_package: None,
+                is_system_component: true,
+            },
+            MsiProduct {
+                product_code: "{11111111-2222-3333-4444-555555555555}".into(),
+                name: Some("Acme".into()),
+                publisher: Some("Acme Corp".into()),
+                version: Some("17433618".into()),
+                install_location: None,
+                install_date: None,
+                display_icon: None,
+                state: Some(crate::ports::MSI_INSTALLSTATE_ADVERTISED),
+                local_package: None,
+                is_system_component: false,
+            },
+            MsiProduct {
+                product_code: "{66666666-7777-8888-9999-AAAAAAAAAAAA}".into(),
+                name: Some("Acme".into()),
+                publisher: Some("Acme Corp".into()),
+                version: Some("17433611".into()),
+                install_location: None,
+                install_date: None,
+                display_icon: None,
+                state: Some(crate::ports::MSI_INSTALLSTATE_ADVERTISED),
+                local_package: None,
+                is_system_component: false,
+            },
+        ]
+    }
+
+    #[test]
+    fn issue16_advertised_msi_entries_do_not_hide_visible_hkcu_burn_app() {
+        const BURN_COMMAND: &str = r#""C:\Users\alice\AppData\Local\Package Cache\{30059be3-c3e7-498c-86cb-425573924f5b}\Acme-1.11.0-windows-x64-setup.exe" /uninstall"#;
+
+        for reverse in [false, true] {
+            let mut orphans = issue16_orphan_msi_products();
+            if reverse {
+                orphans.reverse();
+            }
+            let registry = Arc::new(issue16_registry());
+            let msi = Arc::new(FixtureMsiProducts(orphans));
+            let registry_provider: Box<dyn AppProvider> =
+                Box::new(crate::providers::RegistryAppProvider::new(registry));
+            let msi_provider: Box<dyn AppProvider> =
+                Box::new(crate::providers::MsiAppProvider::new(msi));
+            let providers = if reverse {
+                vec![msi_provider, registry_provider]
+            } else {
+                vec![registry_provider, msi_provider]
+            };
+            let engine = DiscoveryEngine::new(
+                providers,
+                None,
+                None,
+                DiscoveryOptions {
+                    verify_signatures: false,
+                    scan_orphans: false,
+                    ..DiscoveryOptions::default()
+                },
+            );
+            let report = engine.discover();
+            assert!(report.failures.is_empty());
+            assert_eq!(report.apps.len(), 1);
+            let app = &report.apps[0];
+            assert!(!app.is_system_component);
+            assert_eq!(app.uninstall_string.as_deref(), Some(BURN_COMMAND));
+            assert_eq!(app.uninstaller_command(), Some(BURN_COMMAND));
+            assert_eq!(
+                app.install_location.as_deref(),
+                Some(Path::new(r"C:\Users\alice\AppData\Local\Acme\"))
+            );
+            assert_eq!(
+                crate::force::force_eligibility(app, false),
+                Err(crate::force::ForceIneligibility::MsiRegistration)
+            );
+        }
+    }
+
+    #[test]
+    fn issue16_standalone_system_component_registry_entry_stays_hidden() {
+        let hklm_key = crate::ports::RegistryKey::new(
+            crate::ports::RegistryHive::Hklm,
+            crate::ports::RegistryView::Native64,
+            r"Software\Microsoft\Windows\CurrentVersion\Uninstall\{E33E268B-6001-3A58-AECE-9C28D330C361}",
+        );
+        let registry = Arc::new(MockRegistry::new().with_key(
+            hklm_key,
+            vec![
+                string_value("DisplayName", "Acme"),
+                string_value("Publisher", "Acme Corp"),
+                string_value("DisplayVersion", "1.11.1055"),
+                string_value(
+                    "UninstallString",
+                    r"MsiExec.exe /I{E33E268B-6001-3A58-AECE-9C28D330C361}",
+                ),
+                dword_value("SystemComponent", 1),
+            ],
+        ));
+        let engine = DiscoveryEngine::new(
+            vec![Box::new(crate::providers::RegistryAppProvider::new(
+                registry,
+            ))],
+            None,
+            None,
+            DiscoveryOptions {
+                verify_signatures: false,
+                scan_orphans: false,
+                ..DiscoveryOptions::default()
+            },
+        );
+        let report = engine.discover();
+        assert_eq!(report.apps.len(), 1);
+        assert!(report.apps[0].is_system_component);
+        assert_eq!(
+            report.apps[0].uninstall_string.as_deref(),
+            Some(r"MsiExec.exe /I{E33E268B-6001-3A58-AECE-9C28D330C361}")
+        );
+        assert_eq!(
+            crate::force::force_eligibility(&report.apps[0], false),
+            Err(crate::force::ForceIneligibility::SystemComponent)
+        );
+    }
+
+    #[test]
+    fn issue16_real_installed_msi_still_collapses_to_one_visible_entry() {
+        for reverse in [false, true] {
+            let mut products = issue16_orphan_msi_products();
+            products[0].state = Some(crate::ports::MSI_INSTALLSTATE_DEFAULT);
+            products[0].local_package = Some(PathBuf::from(r"C:\Windows\Installer\acme.msi"));
+            if reverse {
+                products.reverse();
+            }
+            let registry = Arc::new(issue16_registry());
+            let msi = Arc::new(FixtureMsiProducts(products));
+            let mut providers: Vec<Box<dyn AppProvider>> = vec![
+                Box::new(crate::providers::RegistryAppProvider::new(registry)),
+                Box::new(crate::providers::MsiAppProvider::new(msi)),
+            ];
+            if reverse {
+                providers.reverse();
+            }
+            let engine = DiscoveryEngine::new(
+                providers,
+                None,
+                None,
+                DiscoveryOptions {
+                    verify_signatures: false,
+                    scan_orphans: false,
+                    ..DiscoveryOptions::default()
+                },
+            );
+            let report = engine.discover();
+            assert_eq!(report.apps.len(), 1);
+            assert!(!report.apps[0].is_system_component);
+            assert_eq!(
+                report.apps[0].uninstall_string.as_deref(),
+                Some(
+                    r#""C:\Users\alice\AppData\Local\Package Cache\{30059be3-c3e7-498c-86cb-425573924f5b}\Acme-1.11.0-windows-x64-setup.exe" /uninstall"#
+                )
+            );
+            assert_eq!(
+                report.apps[0].install_location.as_deref(),
+                Some(Path::new(r"C:\Users\alice\AppData\Local\Acme\"))
+            );
+            assert_eq!(
+                crate::force::force_eligibility(&report.apps[0], false),
+                Err(crate::force::ForceIneligibility::MsiRegistration)
+            );
+        }
+    }
+
+    #[test]
+    fn issue16_burn_bundle_keeps_burn_quiet_flags_and_force_block() {
+        let bundle = r"C:\Users\alice\AppData\Local\Package Cache\{30059be3-c3e7-498c-86cb-425573924f5b}\Acme-1.11.0-windows-x64-setup.exe";
+        let fs = Arc::new(InMemoryFileSystem::new().with_file(bundle, b"MZ....WixBundle".to_vec()));
+        let registry = Arc::new(issue16_registry());
+        let msi = Arc::new(FixtureMsiProducts(issue16_orphan_msi_products()));
+        let engine = DiscoveryEngine::new(
+            vec![
+                Box::new(crate::providers::RegistryAppProvider::new(registry)),
+                Box::new(crate::providers::MsiAppProvider::new(msi)),
+            ],
+            None,
+            None,
+            DiscoveryOptions {
+                verify_signatures: false,
+                scan_orphans: false,
+                ..DiscoveryOptions::default()
+            },
+        )
+        .with_heuristics(InstallerHeuristics::new(fs));
+
+        let report = engine.discover();
+        assert_eq!(report.apps.len(), 1);
+        let app = &report.apps[0];
+        assert!(!app.is_system_component);
+        assert_eq!(app.installer_type, crate::model::InstallerType::Burn);
+        assert_eq!(
+            app.uninstall_string.as_deref(),
+            Some(
+                r#""C:\Users\alice\AppData\Local\Package Cache\{30059be3-c3e7-498c-86cb-425573924f5b}\Acme-1.11.0-windows-x64-setup.exe" /uninstall"#
+            )
+        );
+        let quiet = app.quiet_uninstall_string.as_deref().unwrap();
+        assert!(quiet.contains("/uninstall"));
+        assert!(quiet.contains("/quiet"));
+        assert!(quiet.contains("/norestart"));
+        assert!(!quiet.contains("/qn"));
+        assert!(!quiet.to_ascii_lowercase().contains("msiexec"));
+        assert_eq!(
+            crate::force::force_eligibility(app, false),
+            Err(crate::force::ForceIneligibility::MsiRegistration)
+        );
+    }
+
+    struct StaticProvider;
+
+    impl AppProvider for StaticProvider {
+        fn name(&self) -> &'static str {
+            "static"
+        }
+
+        fn discover(&self) -> Result<Vec<AppEntry>, ProviderError> {
+            Ok(vec![AppEntry::new(
+                "static:1",
+                "Normal App",
+                crate::model::AppSource::Registry,
+            )])
+        }
+    }
+
+    #[test]
+    fn orphan_service_failure_preserves_normal_provider_apps() {
+        use crate::ports::{RegistryError, RegistryHive, RegistryKey, RegistryView};
+
+        let services_key = RegistryKey::new(
+            RegistryHive::Hklm,
+            RegistryView::Native64,
+            r"SYSTEM\CurrentControlSet\Services",
+        );
+        let registry = Arc::new(
+            MockRegistry::new().with_failure(services_key, RegistryError::new(5, "access denied")),
+        );
+        let fs = Arc::new(InMemoryFileSystem::new());
+        let orphan = OrphanScanner::with_roots(fs, vec![PathBuf::from(r"C:\Program Files")])
+            .with_services(registry);
+        let engine = DiscoveryEngine::new(
+            vec![Box::new(StaticProvider)],
+            Some(orphan),
+            None,
+            DiscoveryOptions {
+                verify_signatures: false,
+                scan_orphans: true,
+                ..DiscoveryOptions::default()
+            },
+        );
+
+        let report = engine.discover();
+        assert_eq!(report.apps.len(), 1);
+        assert_eq!(report.apps[0].display_name, "Normal App");
+        assert_eq!(report.failures.len(), 1);
+        assert_eq!(report.failures[0].provider, "services");
+        assert!(report.failures[0].message.contains("access denied"));
     }
 }

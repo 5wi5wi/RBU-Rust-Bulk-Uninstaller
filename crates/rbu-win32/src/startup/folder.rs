@@ -1,12 +1,14 @@
 //! Startup-folder entries and their reversible rename convention.
 
 use std::fs;
+use std::os::windows::fs::MetadataExt;
 use std::path::{Component, Path, PathBuf};
 
 use rbu_core::ports::ShortcutResolver;
 use rbu_core::{
     StartupEntry, StartupError, StartupFailure, StartupListing, StartupScope, StartupSource,
 };
+use windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
 
 use crate::shortcut::Win32ShortcutResolver;
 
@@ -169,27 +171,41 @@ impl StartupFolders {
         } else {
             root.join(format!("{name}{DISABLED_SUFFIX}"))
         };
-        use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+        use std::os::windows::fs::OpenOptionsExt;
+        use std::os::windows::io::AsRawHandle;
+        use windows::Win32::Foundation::{GENERIC_READ, HANDLE};
         use windows::Win32::Storage::FileSystem::{
-            FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ,
+            FileDispositionInfo, SetFileInformationByHandle, DELETE, FILE_DISPOSITION_INFO,
+            FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_DELETE, FILE_SHARE_READ,
         };
-        {
-            let file = fs::File::options()
-                .read(true)
-                .share_mode(FILE_SHARE_READ.0)
-                .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0)
-                .open(&path)
-                .map_err(io_error)?;
-            let meta = file.metadata().map_err(io_error)?;
-            if !meta.is_file() || meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0 {
-                return Err(StartupError::new(
-                    0,
-                    "Cannot back up a redirected Startup item.",
-                ));
-            }
-            super::backup::save(backup_root, entry, "item.bin", file).map_err(io_error)?;
+        let file = fs::File::options()
+            .access_mode(GENERIC_READ.0 | DELETE.0)
+            .share_mode(FILE_SHARE_READ.0 | FILE_SHARE_DELETE.0)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0)
+            .open(&path)
+            .map_err(io_error)?;
+        let meta = file.metadata().map_err(io_error)?;
+        if !meta.is_file() || meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0 {
+            return Err(StartupError::new(
+                0,
+                "Cannot back up a redirected Startup item.",
+            ));
         }
-        fs::remove_file(&path).map_err(io_error)?;
+        super::backup::save(backup_root, entry, "item.bin", &file).map_err(io_error)?;
+        let disposition = FILE_DISPOSITION_INFO { DeleteFile: true };
+        // SAFETY: `file` is an open handle with DELETE access and the disposition
+        // lives through this call. Marking it for deletion on close removes the
+        // exact file object that was just backed up, not a later path occupant.
+        unsafe {
+            SetFileInformationByHandle(
+                HANDLE(file.as_raw_handle()),
+                FileDispositionInfo,
+                &disposition as *const FILE_DISPOSITION_INFO as *const std::ffi::c_void,
+                std::mem::size_of::<FILE_DISPOSITION_INFO>() as u32,
+            )
+        }
+        .map_err(|error| StartupError::new(error.code().0, format!("startup folder: {error}")))?;
+        drop(file);
         match fs::symlink_metadata(&path) {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
             Err(error) => Err(io_error(error)),
@@ -223,6 +239,18 @@ impl StartupFolders {
                 -1,
                 format!("startup folder location mismatch: {}", entry.location),
             ));
+        }
+        // shortcut: this root/ancestor check is path-based, so a same-user swap
+        // between the check and the later open is not closed; use handle-relative
+        // opens if untrusted AppData writers are in scope.
+        for ancestor in root.ancestors() {
+            let meta = fs::symlink_metadata(ancestor).map_err(io_error)?;
+            if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0 {
+                return Err(StartupError::new(
+                    0,
+                    "Cannot use a redirected Startup folder.",
+                ));
+            }
         }
         Ok(root)
     }
@@ -258,7 +286,7 @@ fn validate_name(name: &str) -> Result<&str, StartupError> {
     let mut components = Path::new(name).components();
     let valid = matches!(components.next(), Some(Component::Normal(_)))
         && components.next().is_none()
-        && !name.contains(['\\', '/', ':']);
+        && crate::local_file::is_safe_component(name);
     if !valid {
         return Err(StartupError::new(
             -1,
@@ -408,5 +436,25 @@ mod tests {
             temp.path().to_string_lossy(),
         );
         assert!(store.delete(&entry, temp.path()).is_err());
+    }
+
+    #[test]
+    fn rejects_reserved_device_names() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = folders(temp.path());
+        for name in ["CON", "con.txt", "LPT1", "COM¹.png", "NUL"] {
+            let entry = StartupEntry::new(
+                name,
+                "",
+                StartupSource::StartupFolder,
+                StartupScope::User,
+                true,
+                temp.path().to_string_lossy(),
+            );
+            assert!(
+                store.delete(&entry, temp.path()).is_err(),
+                "{name} must be rejected"
+            );
+        }
     }
 }

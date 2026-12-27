@@ -261,7 +261,11 @@ impl Registration {
         reader: &dyn RegistryReader,
         writer: &dyn RegistryWriter,
         tasks: Option<&dyn TaskFolders>,
+        remaining: &[AppEntry],
     ) -> Result<(), String> {
+        if still_installed(&self.1, remaining) {
+            return Err("Application is installed again. Scan again.".into());
+        }
         if !self.current(reader, tasks)? {
             return Err("Registration changed. Scan again.".into());
         }
@@ -362,5 +366,49 @@ impl JunkScanner {
             let registration = Registration(target, name.to_owned());
             self.offer_registration(registration, tasks, app, report);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::AppSource;
+    use crate::ports::RegistryError;
+
+    struct EmptyRegistry;
+    impl RegistryReader for EmptyRegistry {
+        fn subkeys(&self, _: &RegistryKey) -> Result<Vec<String>, RegistryError> {
+            Ok(Vec::new())
+        }
+        fn values(&self, _: &RegistryKey) -> Result<Vec<RegistryValue>, RegistryError> {
+            Ok(Vec::new())
+        }
+    }
+
+    struct NoWriter;
+    impl RegistryWriter for NoWriter {
+        fn delete_tree(&self, _: &RegistryKey) -> Result<(), RegistryError> {
+            panic!("a reinstalled application must be refused before any delete")
+        }
+    }
+
+    struct NoTasks;
+    impl TaskFolders for NoTasks {
+        fn is_empty(&self, _: &str) -> Result<bool, String> {
+            panic!("a reinstalled application must be refused before any task check")
+        }
+        fn remove_empty(&self, _: &str) -> Result<(), String> {
+            panic!("a reinstalled application must be refused before any task delete")
+        }
+    }
+
+    #[test]
+    fn remove_refuses_a_reinstalled_application() {
+        let registration = Registration(Target::Folder("Demo".into()), "Demo".into());
+        let app = AppEntry::new("id", "Demo", AppSource::Orphaned);
+        let error = registration
+            .remove(&EmptyRegistry, &NoWriter, Some(&NoTasks), &[app])
+            .unwrap_err();
+        assert!(error.contains("installed again"), "{error}");
     }
 }

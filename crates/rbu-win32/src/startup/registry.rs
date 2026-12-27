@@ -1,11 +1,16 @@
 //! Run and RunOnce startup entries stored in the registry.
 
-use rbu_core::ports::{RegistryError, RegistryHive, RegistryKey, RegistryReader, RegistryView};
+use rbu_core::ports::{
+    RegistryError, RegistryHive, RegistryKey, RegistryReader, RegistryValue, RegistryView,
+    RegistryWriter,
+};
 use rbu_core::{
     StartupEntry, StartupError, StartupFailure, StartupListing, StartupScope, StartupSource,
 };
 
-use crate::registry::{delete_raw_value, read_raw_value, write_raw_value, Win32Registry};
+use crate::registry::{
+    delete_raw_value, read_raw_value, write_raw_value, Win32Registry, Win32RegistryWriter,
+};
 
 #[derive(Debug, Default, Clone, Copy)]
 pub(super) struct RegistryStartup;
@@ -176,8 +181,8 @@ impl RegistryStartup {
                 .ok_or_else(|| StartupError::new(0, "Startup value no longer exists."))
         };
         let raw = read()?;
-        let (_, data) = crate::registry::decode_value_slice(raw.kind, &raw.bytes);
-        if !matches!(data, rbu_core::ports::RegistryData::String(ref text) if text==&entry.command)
+        let value = RegistryValue::from_raw("", raw.kind.0, &raw.bytes);
+        if value.as_str() != Some(entry.command.as_str())
             || entry.name.chars().any(char::is_control)
         {
             return Err(StartupError::new(
@@ -214,14 +219,13 @@ impl RegistryStartup {
             super::backup::utf16(&text).as_slice(),
         )
         .map_err(|err| StartupError::new(0, format!("Startup backup failed: {err}")))?;
-        let current = read()?;
-        if current.kind != raw.kind || current.bytes != raw.bytes {
-            return Err(StartupError::new(
-                0,
-                "Startup value changed during backup. Rescan before removing it.",
-            ));
-        }
-        delete_raw_value(location.hive, location.view, path, &entry.name).map_err(startup_error)?;
+        // Re-read and delete on the same key handle so the value must still
+        // match the backed-up raw type and bytes at the point of removal.
+        let value = RegistryValue::from_raw(entry.name.clone(), raw.kind.0, &raw.bytes);
+        let key = RegistryKey::new(location.hive, location.view, path);
+        Win32RegistryWriter::new()
+            .delete_matching_value(&key, &value)
+            .map_err(startup_error)?;
         if read_raw_value(location.hive, location.view, path, &entry.name)
             .map_err(startup_error)?
             .is_some()

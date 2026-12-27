@@ -498,8 +498,12 @@ pub(super) fn show(
             "If a selected leftover is locked by a running process, register it for deletion at the next reboot.",
         )
     } else if elevated {
-        reboot_response
-            .on_disabled_hover_text("Only available for complete selections after uninstall.")
+        let message = if wizard.finder_name.is_some() || wizard.startup_review.is_some() {
+            "Only available during leftover review after an uninstall."
+        } else {
+            "Only available for complete selections after uninstall."
+        };
+        reboot_response.on_disabled_hover_text(message)
     } else {
         reboot_response.on_disabled_hover_text("Requires Administrator privileges")
     };

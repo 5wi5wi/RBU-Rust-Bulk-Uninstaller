@@ -985,11 +985,11 @@ fn empty_publisher_folder_is_reported() {
 
 #[test]
 fn registry_value_kinds_are_untouched_by_mock() {
-    let value = RegistryValue {
-        name: "Path".into(),
-        kind: RegistryValueKind::String,
-        data: RegistryData::String("x".into()),
-    };
+    let value = RegistryValue::new(
+        "Path",
+        RegistryValueKind::String,
+        RegistryData::String("x".into()),
+    );
     assert_eq!(value.as_str(), Some("x"));
 }
 
@@ -1256,11 +1256,11 @@ fn user_key(path: &str) -> RegistryKey {
 }
 
 fn reg_string(name: &str, path: &str) -> RegistryValue {
-    RegistryValue {
-        name: name.into(),
-        kind: RegistryValueKind::String,
-        data: RegistryData::String(path.into()),
-    }
+    RegistryValue::new(
+        name,
+        RegistryValueKind::String,
+        RegistryData::String(path.into()),
+    )
 }
 
 #[test]
@@ -1269,8 +1269,11 @@ fn registrations_are_product_specific_empty_or_provably_stale() {
     let scanner = JunkScanner::new(fs, reg.clone(), shortcuts, paths);
     let registered = user_key(r"Software\RegisteredApplications");
     let package = r"Software\Classes\Local Settings\Software\Microsoft\Windows\CurrentVersion\AppModel\Repository\Packages\Vendor.Demo_1.2.3.4_x64__vendor\Demo\Capabilities";
-    let mut expanded = reg_string("expanded", package);
-    expanded.kind = RegistryValueKind::ExpandString;
+    let expanded = RegistryValue::new(
+        "expanded",
+        RegistryValueKind::ExpandString,
+        RegistryData::String(package.into()),
+    );
     reg.entries.lock().unwrap().insert(
         registered,
         vec![

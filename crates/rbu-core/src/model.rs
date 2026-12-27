@@ -111,6 +111,27 @@ impl AppSource {
     }
 }
 
+/// Read-only metadata for one scan. Shared files do not contribute to
+/// the private footprint. Category labels are hints, never deletion rules.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct DiskUsage {
+    pub program: u64,
+    pub cache: u64,
+    pub data: u64,
+    pub shared: u64,
+    pub logical: u64,
+    pub files: u64,
+    pub partial: bool,
+}
+
+impl DiskUsage {
+    pub fn private(self) -> u64 {
+        self.program
+            .saturating_add(self.data)
+            .saturating_add(self.cache)
+    }
+}
+
 /// A single installed application discovered from one or more sources.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AppEntry {
@@ -120,23 +141,46 @@ pub struct AppEntry {
     pub publisher: Option<String>,
     pub version: Option<String>,
     pub install_date: Option<Date>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub install_date_estimated: bool,
     pub install_location: Option<PathBuf>,
     pub uninstall_string: Option<String>,
     pub quiet_uninstall_string: Option<String>,
     pub quiet_support: QuietSupport,
     pub estimated_size_bytes: Option<u64>,
+    #[serde(skip)]
+    pub disk_usage: Option<DiskUsage>,
     pub installer_type: InstallerType,
     pub architecture: Architecture,
     pub is_system_component: bool,
+    /// True when any deduplicated member was an MSI registration. Keeps Force
+    /// Uninstall blocked even when a visible Burn bundle wins the merge.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub msi_registered: bool,
     pub is_orphaned: bool,
     pub certificate_status: CertificateStatus,
     pub source: AppSource,
     pub display_icon: Option<String>,
+    /// Artwork only. Unlike DisplayIcon, this never claims a folder for cleanup.
+    #[serde(skip)]
+    pub provider_icon: Option<String>,
     pub registry_key: Option<RegistryKey>,
     pub custom_note: Option<String>,
 }
 
 impl AppEntry {
+    /// Measured private allocation when available. Preserve the provider's
+    /// estimate separately for comparison and as an immediate fallback.
+    pub fn footprint_bytes(&self) -> Option<u64> {
+        match self.disk_usage {
+            Some(usage) if usage.partial => {
+                Some(usage.private().max(self.estimated_size_bytes.unwrap_or(0)))
+            }
+            Some(usage) => Some(usage.private()),
+            None => self.estimated_size_bytes,
+        }
+    }
+
     /// Create an entry with neutral defaults. Providers fill in what they know.
     pub fn new(id: impl Into<String>, display_name: impl Into<String>, source: AppSource) -> Self {
         Self {
@@ -145,18 +189,22 @@ impl AppEntry {
             publisher: None,
             version: None,
             install_date: None,
+            install_date_estimated: false,
             install_location: None,
             uninstall_string: None,
             quiet_uninstall_string: None,
             quiet_support: QuietSupport::Unknown,
             estimated_size_bytes: None,
+            disk_usage: None,
             installer_type: InstallerType::Unknown,
             architecture: Architecture::Neutral,
             is_system_component: false,
+            msi_registered: false,
             is_orphaned: false,
             certificate_status: CertificateStatus::Unchecked,
             source,
             display_icon: None,
+            provider_icon: None,
             registry_key: None,
             custom_note: None,
         }
@@ -214,6 +262,10 @@ impl AppEntry {
     }
 }
 
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
 fn display_icon_path(icon: &str) -> Option<std::path::PathBuf> {
     let trimmed = icon.trim();
     if trimmed.is_empty() {
@@ -245,6 +297,20 @@ fn app_path_drive(path: &std::path::Path) -> Option<char> {
     (!is_system_binary)
         .then(|| extract_drive_letter(&raw))
         .flatten()
+}
+
+/// Result of a full discovery run.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DiscoveryReport {
+    pub apps: Vec<AppEntry>,
+    pub failures: Vec<ProviderFailure>,
+}
+
+/// A provider that failed without aborting the rest of discovery.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProviderFailure {
+    pub provider: String,
+    pub message: String,
 }
 
 #[cfg(test)]
@@ -363,18 +429,4 @@ mod tests {
         relative.install_location = Some(r"Apps\Local".into());
         assert_eq!(relative.install_drive(), None);
     }
-}
-
-/// Result of a full discovery run.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct DiscoveryReport {
-    pub apps: Vec<AppEntry>,
-    pub failures: Vec<ProviderFailure>,
-}
-
-/// A provider that failed without aborting the rest of discovery.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ProviderFailure {
-    pub provider: String,
-    pub message: String,
 }

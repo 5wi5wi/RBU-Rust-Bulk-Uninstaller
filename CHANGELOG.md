@@ -1,3 +1,22 @@
+## [0.7.1] - 2026-12-27
+
+### Added
+
+- **Windows CJK fallback fonts (PR #17, thanks `@jameingh`):** Load Windows system CJK fallback fonts (`msyh`, `NotoSansSC`, `simhei`, `simsun`, `YuGothR`, `malgun`, etc.) into Proportional, Monospace, and Semibold font chains with process-wide `OnceLock` caching so CJK app names and labels render cleanly instead of tofu boxes.
+
+### Fixed
+
+- **Service & driver folder protection (PR #4, thanks `@winters27`):** Protect registered Windows service and kernel driver folders under Program Files and custom portable roots during orphan discovery and unclaimed Program Files cleanup, with fail-closed service enumeration, hardened `ImagePath` parsing, and pre-deletion rechecks.
+- **Discovery & deduplication (`#16`):** Filter advertised/non-installed MSI records (`State != INSTALLSTATE_DEFAULT`), rank visible HKCU/Burn entries ahead of hidden `SystemComponent=1` correlates while backfilling descriptive metadata like `InstallLocation`, and stop misclassifying GUID-keyed WiX Burn `Package Cache` entries as MSI.
+- **Force Uninstall safety (`#8`, `#9`, `#13`):** Harden startup matching, full-inventory overlap checks, and `--dry-run` preflight parity.
+- **Lossless `.reg` backups (`#11`):** Preserve unexpanded `REG_EXPAND_SZ` strings and exact raw `REG_*` value types when exporting registry backups.
+- **`.rbul` presets & CLI exit codes (`#10`, `#14`):** Block ambiguous non-ID fallback matches with deterministic sorted `candidate_ids` (exit `1` in CLI, surfaced in GUI Presets modal) and return exit code `3` on partially resolved presets while preserving failure/partial/reboot precedence.
+- **Inno Setup installer `PATH` safety (`#12`):** Track `OwnedPathEntry` per install hive (`HKCU`/`HKLM`) so pre-existing or legacy `PATH` entries are never altered or removed, preserve `REG_EXPAND_SZ`/`REG_SZ` types, refuse ambiguous duplicates, and clean up empty `Software\RBU` keys.
+
+### Security / CI
+
+- **Build / CI:** Fix Rust `1.101.0` Clippy `items_after_test_module` lints and Inno Setup version detection in the release workflow.
+
 ## [0.7.0] - 2026-12-24
 
 ### Added

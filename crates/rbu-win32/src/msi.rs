@@ -9,12 +9,14 @@ use crate::registry::Win32Registry;
 use rbu_core::error::ProviderError;
 use rbu_core::ports::{
     MsiProduct, MsiProductSource, RegistryHive, RegistryKey, RegistryReader, RegistryView,
+    MSI_INSTALLSTATE_DEFAULT,
 };
 use rbu_core::util::parse_install_date;
 use windows::core::{w, PCWSTR, PWSTR};
 use windows::Win32::Foundation::{ERROR_MORE_DATA, ERROR_NO_MORE_ITEMS, ERROR_SUCCESS};
 use windows::Win32::System::ApplicationInstallationAndServicing::{
-    MsiEnumProductsExW, MsiGetProductInfoExW, MSIINSTALLCONTEXT, MSIINSTALLCONTEXT_ALL,
+    MsiEnumProductsExW, MsiGetProductInfoExW, INSTALLPROPERTY_LOCALPACKAGE,
+    INSTALLPROPERTY_PRODUCTSTATE, MSIINSTALLCONTEXT, MSIINSTALLCONTEXT_ALL,
 };
 
 /// MSI adapter backed by `MsiEnumProductsExW`.
@@ -38,8 +40,11 @@ impl MsiProductSource for Win32MsiProducts {
             let mut context = MSIINSTALLCONTEXT::default();
             let mut sid_length = sid.len() as u32;
 
-            // SAFETY: output buffers are correctly sized for the documented
-            // limits, and null input filters mean "all visible products".
+            // SAFETY: `product_code` is the documented 39 UTF-16 unit GUID
+            // buffer, `sid` holds `sid_length` writable units, and null input
+            // filters enumerate the current user's plus per-machine products.
+            // All output pointers reference live stack/vector storage for the
+            // call, and every call is made from this single thread.
             let result = unsafe {
                 MsiEnumProductsExW(
                     PCWSTR::null(),
@@ -55,6 +60,13 @@ impl MsiProductSource for Win32MsiProducts {
 
             if result == ERROR_NO_MORE_ITEMS.0 {
                 break;
+            }
+            if result == ERROR_MORE_DATA.0 {
+                let needed = (sid_length as usize).saturating_add(1);
+                if needed > sid.len() && needed <= MAX_SID_UNITS {
+                    sid.resize(needed, 0);
+                    continue;
+                }
             }
             if result != ERROR_SUCCESS.0 {
                 return Err(ProviderError::new(
@@ -81,7 +93,9 @@ impl MsiProductSource for Win32MsiProducts {
         let system_components = SystemComponentProducts::capture(&registry);
         let products = raw_products
             .par_iter()
-            .map(|(code, sid, context)| read_product(code, sid, *context, &system_components))
+            .filter_map(|(code, sid, context)| {
+                read_product(code, sid, *context, &system_components)
+            })
             .collect();
 
         Ok(products)
@@ -93,13 +107,23 @@ fn read_product(
     user_sid: &str,
     context: MSIINSTALLCONTEXT,
     system_components: &SystemComponentProducts,
-) -> MsiProduct {
+) -> Option<MsiProduct> {
     let code_wide = to_wide(product_code);
     let sid_wide = (!user_sid.is_empty()).then(|| to_wide(user_sid));
     let code_ptr = PCWSTR(code_wide.as_ptr());
     let sid_ptr = sid_wide
         .as_ref()
         .map_or(PCWSTR::null(), |sid| PCWSTR(sid.as_ptr()));
+
+    // MsiEnumProductsExW also enumerates advertised products. Query the
+    // lightweight product state first and skip anything that is not actually
+    // installed before fetching the remaining properties.
+    let state = parse_product_state(
+        product_info(code_ptr, sid_ptr, context, INSTALLPROPERTY_PRODUCTSTATE).as_deref(),
+    );
+    if state != Some(MSI_INSTALLSTATE_DEFAULT) {
+        return None;
+    }
 
     let name = product_info(code_ptr, sid_ptr, context, w!("InstalledProductName"))
         .or_else(|| product_info(code_ptr, sid_ptr, context, w!("ProductName")));
@@ -111,19 +135,32 @@ fn read_product(
         .map(PathBuf::from);
     let install_date = product_info(code_ptr, sid_ptr, context, w!("InstallDate"))
         .and_then(|date| parse_install_date(&date));
+    let display_icon = product_info(code_ptr, sid_ptr, context, w!("ProductIcon"));
+    let local_package = product_info(code_ptr, sid_ptr, context, INSTALLPROPERTY_LOCALPACKAGE)
+        .map(|package| package.trim().trim_matches('"').to_string())
+        .filter(|package| !package.is_empty())
+        .map(PathBuf::from);
 
-    MsiProduct {
+    Some(MsiProduct {
         product_code: product_code.to_string(),
         name: name.clone(),
         publisher,
         version,
         install_location,
         install_date,
+        display_icon,
+        state,
+        local_package,
         is_system_component: name.is_none() || system_components.contains(product_code),
-    }
+    })
 }
 
-/// Product codes whose Uninstall key carries a non-zero `SystemComponent`.
+fn parse_product_state(raw: Option<&str>) -> Option<i32> {
+    raw.and_then(|value| value.trim().parse::<i32>().ok())
+}
+
+/// Product codes whose Uninstall key marks the product as hidden
+/// (`SystemComponent`, `ParentKeyName`, or a servicing `ReleaseType`).
 ///
 /// Captured once per discovery pass; the previous implementation opened up to
 /// four registry keys for every MSI product.
@@ -146,7 +183,7 @@ impl SystemComponentProducts {
                 };
                 for child in children {
                     let key = root.child(&child);
-                    if is_system_component_value(registry.query_dword(&key, "SystemComponent")) {
+                    if registry.is_hidden_uninstall_key(&key) {
                         codes.insert(normalize_product_code(&child));
                     }
                 }
@@ -167,12 +204,6 @@ fn normalize_product_code(code: &str) -> String {
     format!("{{{}}}", trimmed.to_ascii_uppercase())
 }
 
-/// `SystemComponent` is a DWORD flag: any non-zero value hides the product,
-/// matching `providers/registry.rs`.
-fn is_system_component_value(value: Option<u32>) -> bool {
-    value.is_some_and(|value| value != 0)
-}
-
 fn product_info(
     code: PCWSTR,
     sid: PCWSTR,
@@ -182,8 +213,10 @@ fn product_info(
     let mut stack_buf = [0u16; 256];
     let mut written = stack_buf.len() as u32;
 
-    // SAFETY: `code` and `sid` are null-terminated; `stack_buf` has `written`
-    // writable UTF-16 elements.
+    // SAFETY: `code` and `property` are null-terminated, `sid` is either null
+    // or null-terminated; `stack_buf` has `written` writable UTF-16 elements.
+    // `written` is passed by pointer so the API may report the required
+    // capacity on ERROR_MORE_DATA.
     let result = unsafe {
         MsiGetProductInfoExW(
             code,
@@ -205,8 +238,11 @@ fn product_info(
         return None;
     }
 
-    let mut capacity = written.max(1) + 1;
+    let mut capacity = written.max(1).saturating_add(1);
     for _ in 0..2 {
+        if capacity > MAX_PRODUCT_INFO_UNITS {
+            return None;
+        }
         let mut value = vec![0u16; capacity as usize];
         let mut written = capacity;
         // SAFETY: `value` has `capacity` writable UTF-16 elements, matching the
@@ -223,7 +259,7 @@ fn product_info(
         };
 
         if result == ERROR_MORE_DATA.0 {
-            capacity = written + 1;
+            capacity = written.saturating_add(1);
             continue;
         }
         if result != ERROR_SUCCESS.0 {
@@ -250,16 +286,41 @@ fn to_wide(value: &str) -> Vec<u16> {
     value.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
+const MAX_SID_UNITS: usize = 1024;
+const MAX_PRODUCT_INFO_UNITS: u32 = 65_536;
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn any_nonzero_system_component_dword_hides_the_product() {
-        assert!(is_system_component_value(Some(1)));
-        assert!(is_system_component_value(Some(2)));
-        assert!(!is_system_component_value(Some(0)));
-        assert!(!is_system_component_value(None));
+        use rbu_core::ports::{RegistryData, RegistryValue, RegistryValueKind};
+        use rbu_core::providers::registry::is_hidden_uninstall_entry;
+
+        let value = |name: &str, value| {
+            RegistryValue::new(name, RegistryValueKind::Dword, RegistryData::Dword(value))
+        };
+        let text = |name: &str, value: &str| {
+            RegistryValue::new(
+                name,
+                RegistryValueKind::String,
+                RegistryData::String(value.to_string()),
+            )
+        };
+        assert!(is_hidden_uninstall_entry(&[value("SystemComponent", 1)]));
+        assert!(is_hidden_uninstall_entry(&[value("SystemComponent", 2)]));
+        assert!(!is_hidden_uninstall_entry(&[value("SystemComponent", 0)]));
+        assert!(!is_hidden_uninstall_entry(&[]));
+        assert!(is_hidden_uninstall_entry(&[text(
+            "ParentKeyName",
+            "Parent"
+        )]));
+        assert!(is_hidden_uninstall_entry(&[text(
+            "ReleaseType",
+            "Security Update"
+        )]));
+        assert!(!is_hidden_uninstall_entry(&[text("ReleaseType", "Major")]));
     }
 
     #[test]
@@ -272,5 +333,14 @@ mod tests {
         assert!(products.contains("{AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE}"));
         assert!(products.contains("aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"));
         assert!(!products.contains("{00000000-0000-0000-0000-000000000000}"));
+    }
+
+    #[test]
+    fn parses_msi_product_state_values() {
+        assert_eq!(parse_product_state(Some("1")), Some(1));
+        assert_eq!(parse_product_state(Some(" 5 ")), Some(5));
+        assert_eq!(parse_product_state(Some("-1")), Some(-1));
+        assert_eq!(parse_product_state(Some("not-a-state")), None);
+        assert_eq!(parse_product_state(None), None);
     }
 }

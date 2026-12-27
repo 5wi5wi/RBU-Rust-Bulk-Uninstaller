@@ -57,6 +57,14 @@ pub struct PresetApp {
     pub source: Option<String>,
 }
 
+/// A preset entry whose non-exact fallback matched more than one installed app.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AmbiguousPresetMatch {
+    pub reference: PresetApp,
+    /// Matching installed app ids, sorted so inventory order cannot affect output.
+    pub candidate_ids: Vec<String>,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct PresetResolution {
     /// Indices into the supplied app list matched by explicit references.
@@ -65,6 +73,8 @@ pub struct PresetResolution {
     pub matched: Vec<usize>,
     /// Explicit references that no installed app matched.
     pub missing: Vec<String>,
+    /// Explicit references whose fallback matched multiple installed apps.
+    pub ambiguous: Vec<AmbiguousPresetMatch>,
     /// Final selection: explicit matches followed by filter matches, deduped.
     pub selected: Vec<usize>,
 }
@@ -159,14 +169,6 @@ fn matches_filters(filters: &PresetFilters, app: &AppEntry) -> bool {
 }
 
 fn explicit_matches(reference: &PresetApp, app: &AppEntry) -> bool {
-    if !reference.id.trim().is_empty() {
-        if reference.id == app.id {
-            return true;
-        }
-        if reference.id.eq_ignore_ascii_case(&app.id) {
-            return true;
-        }
-    }
     if compact(&reference.name).is_empty() || compact(&reference.name) != compact(&app.display_name)
     {
         return false;
@@ -190,36 +192,70 @@ fn explicit_matches(reference: &PresetApp, app: &AppEntry) -> bool {
     true
 }
 
+fn explicit_candidates(reference: &PresetApp, apps: &[AppEntry]) -> Vec<usize> {
+    let exact: Vec<usize> = apps
+        .iter()
+        .enumerate()
+        .filter(|(_, app)| app.id == reference.id)
+        .map(|(index, _)| index)
+        .collect();
+    if !exact.is_empty() {
+        return exact;
+    }
+    let case_insensitive: Vec<usize> = apps
+        .iter()
+        .enumerate()
+        .filter(|(_, app)| app.id.eq_ignore_ascii_case(&reference.id))
+        .map(|(index, _)| index)
+        .collect();
+    if !case_insensitive.is_empty() {
+        return case_insensitive;
+    }
+    apps.iter()
+        .enumerate()
+        .filter(|(_, app)| explicit_matches(reference, app))
+        .map(|(index, _)| index)
+        .collect()
+}
+
 /// Resolve explicit app references and filter rules against installed apps.
 ///
 /// Explicit refs match by stable id first, then by normalized name plus any
-/// supplied publisher/source. Filter-derived matches only contribute when there
-/// are no explicit apps. Missing refs are reported; nothing is deleted or run.
+/// supplied publisher/source. A fallback must match exactly one installed app;
+/// multiple matches are reported as ambiguous and never selected. Filter-derived
+/// matches only contribute when there are no explicit apps. Missing refs are
+/// reported; nothing is deleted or run.
 pub fn resolve_preset(preset: &RbulPreset, apps: &[AppEntry]) -> PresetResolution {
     let mut resolution = PresetResolution::default();
     if !preset.apps.is_empty() {
         for reference in &preset.apps {
-            let found = apps
-                .iter()
-                .position(|app| app.id == reference.id)
-                .or_else(|| {
-                    apps.iter()
-                        .position(|app| app.id.eq_ignore_ascii_case(&reference.id))
-                })
-                .or_else(|| apps.iter().position(|app| explicit_matches(reference, app)));
-            match found {
-                Some(index) => {
-                    if !resolution.explicit.contains(&index) {
-                        resolution.explicit.push(index);
-                    }
-                }
-                None => resolution
+            let candidates = explicit_candidates(reference, apps);
+            match candidates.as_slice() {
+                [] => resolution
                     .missing
                     .push(if reference.name.trim().is_empty() {
                         reference.id.clone()
                     } else {
                         reference.name.clone()
                     }),
+                [index] => {
+                    if !resolution.explicit.contains(index) {
+                        resolution.explicit.push(*index);
+                    }
+                }
+                _ => {
+                    let mut candidate_ids: Vec<String> = candidates
+                        .iter()
+                        .filter_map(|index| apps.get(*index))
+                        .map(|app| app.id.clone())
+                        .collect();
+                    candidate_ids.sort();
+                    candidate_ids.dedup();
+                    resolution.ambiguous.push(AmbiguousPresetMatch {
+                        reference: reference.clone(),
+                        candidate_ids,
+                    });
+                }
             }
         }
         resolution.selected = resolution.explicit.clone();
@@ -379,5 +415,42 @@ mod tests {
             Vec::<usize>::new()
         );
         assert_eq!(resolve_preset(&preset, &apps()).missing.len(), 1);
+    }
+
+    #[test]
+    fn ambiguous_fallback_is_order_independent_and_selects_nothing() {
+        let a = app("a", "Acme Editor", "Acme", AppSource::Registry);
+        let b = app("b", "Acme Editor", "Acme", AppSource::Registry);
+        let preset =
+            parse_preset_json(r#"{"version":1,"apps":[{"id":"old","name":"Acme Editor"}]}"#)
+                .unwrap();
+
+        let forward = resolve_preset(&preset, &[a.clone(), b.clone()]);
+        let reversed = resolve_preset(&preset, &[b, a]);
+
+        assert_eq!(forward, reversed);
+        assert!(forward.selected.is_empty());
+        assert!(forward.explicit.is_empty());
+        assert!(forward.missing.is_empty());
+        assert_eq!(forward.ambiguous.len(), 1);
+        assert_eq!(forward.ambiguous[0].reference.id, "old");
+        assert_eq!(forward.ambiguous[0].reference.name, "Acme Editor");
+        assert_eq!(forward.ambiguous[0].candidate_ids, vec!["a", "b"]);
+    }
+
+    #[test]
+    fn exact_id_match_beats_a_shared_display_name() {
+        let a = app("a", "Acme Editor", "Acme", AppSource::Registry);
+        let b = app("b", "Acme Editor", "Acme", AppSource::Registry);
+        let preset =
+            parse_preset_json(r#"{"version":1,"apps":[{"id":"a","name":"Acme Editor"}]}"#).unwrap();
+
+        for apps in [[a.clone(), b.clone()], [b, a]] {
+            let resolution = resolve_preset(&preset, &apps);
+            assert_eq!(resolution.selected.len(), 1);
+            assert_eq!(apps[resolution.selected[0]].id, "a");
+            assert!(resolution.ambiguous.is_empty());
+            assert!(resolution.missing.is_empty());
+        }
     }
 }

@@ -7,6 +7,7 @@ mod score;
 pub(crate) use score::inspect_directory_tree;
 mod shared;
 pub(crate) use paths::shared_data_name;
+pub use registry::empty_key_removal_allowed;
 
 use std::path::{Path, PathBuf};
 
