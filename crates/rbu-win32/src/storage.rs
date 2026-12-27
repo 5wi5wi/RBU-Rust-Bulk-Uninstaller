@@ -67,7 +67,8 @@ fn fixed_drive(letter: u8) -> bool {
     let drive = [letter as u16, b':' as u16, 0];
     let mut target = [0u16; 512];
     // SAFETY: drive is NUL-terminated and target is a live output buffer.
-    if unsafe { QueryDosDeviceW(PCWSTR(drive.as_ptr()), Some(&mut target)) } == 0 {
+    let written = unsafe { QueryDosDeviceW(PCWSTR(drive.as_ptr()), Some(&mut target)) };
+    if written == 0 || written as usize >= target.len() {
         return false;
     }
     // Reject redirected and SUBST drives before probing the root, including
@@ -184,13 +185,18 @@ struct BasicStat {
     id: [u8; 16],
 }
 const _: () = assert!(size_of::<BasicStat>() == 104);
+const _: () = assert!(align_of::<BasicStat>() == 8);
+// winbase.h: FILE_INFO_BY_NAME_CLASS::FileStatBasicByNameInfo == 3.
+const FILE_STAT_BASIC_BY_NAME_INFO: i32 = 3;
 
 fn by_name(path: &Path) -> Option<FileUsage> {
     use std::os::windows::ffi::OsStrExt;
     use std::sync::OnceLock;
     use windows::core::{s, w};
     use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
+    // BOOL is an int; zero reports failure.
     type Query = unsafe extern "system" fn(PCWSTR, i32, *mut BasicStat, u32) -> i32;
+    disk_path(path)?;
     static QUERY: OnceLock<Option<Query>> = OnceLock::new();
     // SAFETY: kernel32 stays loaded for the lifetime of the process.
     // Query uses the documented GetFileInformationByName ABI.
@@ -209,7 +215,7 @@ fn by_name(path: &Path) -> Option<FileUsage> {
     let ok = unsafe {
         query(
             PCWSTR(wide.as_ptr()),
-            3,
+            FILE_STAT_BASIC_BY_NAME_INFO,
             &mut stat,
             size_of::<BasicStat>() as u32,
         )

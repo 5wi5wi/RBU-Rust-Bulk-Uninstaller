@@ -88,15 +88,17 @@ impl Counter {
     }
 
     fn count(&mut self, file: FileUsage, kind: Kind, shared: bool) {
-        self.usage.files += 1;
-        self.usage.logical += file.logical;
+        self.usage.files = self.usage.files.saturating_add(1);
+        self.usage.logical = self.usage.logical.saturating_add(file.logical);
         if shared {
-            self.usage.shared += file.allocated;
+            self.usage.shared = self.usage.shared.saturating_add(file.allocated);
         } else {
             match kind {
-                Kind::Program => self.usage.program += file.allocated,
-                Kind::Cache => self.usage.cache += file.allocated,
-                Kind::Data => self.usage.data += file.allocated,
+                Kind::Program => {
+                    self.usage.program = self.usage.program.saturating_add(file.allocated)
+                }
+                Kind::Cache => self.usage.cache = self.usage.cache.saturating_add(file.allocated),
+                Kind::Data => self.usage.data = self.usage.data.saturating_add(file.allocated),
             }
         }
     }

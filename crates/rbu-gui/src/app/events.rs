@@ -1052,6 +1052,52 @@ mod tests {
     }
 
     #[test]
+    fn deferred_storage_applies_after_view_switch_or_treemap_close() {
+        let ctx = egui::Context::default();
+        let (mut app, _tx) = test_app(&ctx);
+        let mut a = AppEntry::new("a", "A", AppSource::Registry);
+        a.estimated_size_bytes = Some(1);
+        app.model.sort.key = SortKey::Size;
+        app.model.set_apps(vec![a]);
+        app.pending_storage.push((
+            "a".into(),
+            rbu_core::model::DiskUsage {
+                program: 10,
+                ..Default::default()
+            },
+        ));
+        let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(100., 100.));
+        app.storage_table_rect = Some(rect);
+        app.storage_map_rect = Some(rect);
+        let _ = ctx.run_ui(
+            egui::RawInput {
+                events: vec![egui::Event::PointerMoved(egui::pos2(10., 10.))],
+                ..Default::default()
+            },
+            |_| app.flush_storage(&ctx),
+        );
+        assert!(!app.pending_storage.is_empty());
+        assert_eq!(
+            app.model.app("a").unwrap().footprint_bytes(),
+            Some(1),
+            "the batch waits while the pointer hovers the table"
+        );
+        // draw() clears both rects before rendering the next view; a tab
+        // switch or a closed treemap therefore lets the held batch apply.
+        app.storage_table_rect = None;
+        app.storage_map_rect = None;
+        let _ = ctx.run_ui(
+            egui::RawInput {
+                events: vec![egui::Event::PointerMoved(egui::pos2(10., 10.))],
+                ..Default::default()
+            },
+            |_| app.flush_storage(&ctx),
+        );
+        assert!(app.pending_storage.is_empty());
+        assert_eq!(app.model.app("a").unwrap().footprint_bytes(), Some(10));
+    }
+
+    #[test]
     fn stale_enrichment_events_are_ignored_and_current_generation_applies() {
         let ctx = egui::Context::default();
         let (mut app, event_tx) = test_app(&ctx);

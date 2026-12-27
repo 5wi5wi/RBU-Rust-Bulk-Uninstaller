@@ -110,15 +110,22 @@ impl EnrichmentHandle {
                             thread::sleep(Duration::from_millis(50));
                         }
                         if !cancelled() {
-                            super::storage::scan(&apps, cancelled, |sizes| {
-                                if !cancelled() {
-                                    emit(
-                                        &out,
-                                        &repaint,
-                                        GuiEvent::EnrichmentSizes { generation, sizes },
-                                    );
-                                }
-                            });
+                            let outcome =
+                                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                    let cancelled = || stale(&active, &stopping, generation);
+                                    super::storage::scan(&apps, cancelled, |sizes| {
+                                        if !cancelled() {
+                                            emit(
+                                                &out,
+                                                &repaint,
+                                                GuiEvent::EnrichmentSizes { generation, sizes },
+                                            );
+                                        }
+                                    });
+                                }));
+                            if outcome.is_err() {
+                                tracing::warn!(generation, "background storage scan panicked");
+                            }
                         }
                         finish_job(&waiting, &active, &stopping, &out, &repaint, generation);
                     }
@@ -284,7 +291,7 @@ fn worker_loop(
         if app.certificate_status == CertificateStatus::Unchecked
             && !stale(&current_generation, &shutdown, generation)
         {
-            {
+            let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 let event = match uninstaller_executable(&app, fs.as_ref()) {
                     Some(path) => {
                         let status = verifier.verify(&path);
@@ -307,6 +314,9 @@ fn worker_loop(
                 if let Some(event) = event {
                     emit(&event_tx, &ctx, event);
                 }
+            }));
+            if outcome.is_err() {
+                tracing::warn!(generation, "background enrichment job panicked");
             }
         }
 
@@ -432,6 +442,14 @@ mod tests {
     impl SignatureVerifier for StaticVerifier {
         fn verify(&self, _path: &Path) -> CertificateStatus {
             self.0
+        }
+    }
+
+    struct PanickingVerifier;
+
+    impl SignatureVerifier for PanickingVerifier {
+        fn verify(&self, _path: &Path) -> CertificateStatus {
+            panic!("simulated verifier failure");
         }
     }
 
@@ -707,6 +725,36 @@ mod tests {
             matches!(event, GuiEvent::EnrichmentFinished { .. })
         });
         assert!(events.iter().any(|e|matches!(e,GuiEvent::EnrichmentSizes{generation:1,sizes} if sizes[0].1.logical==16384 && sizes[0].1.private()>0)));
+    }
+
+    #[test]
+    fn panicking_signature_job_still_finishes_the_generation() {
+        let (event_tx, event_rx) = mpsc::channel();
+        let handle = EnrichmentHandle::spawn(
+            event_tx,
+            Context::default(),
+            Arc::new(PanickingVerifier),
+            Arc::new(MockFs::base(
+                r"C:\Apps\Panic\uninstall.exe",
+                r"C:\Apps\Panic",
+                10,
+                Duration::ZERO,
+            )),
+        );
+        handle.schedule_scan(
+            1,
+            &[pending_app(
+                "panic",
+                r"C:\Apps\Panic\uninstall.exe",
+                r"C:\Apps\Panic",
+            )],
+        );
+        let events = receive_until(&event_rx, Duration::from_secs(2), |event| {
+            matches!(event, GuiEvent::EnrichmentFinished { generation: 1 })
+        });
+        assert!(events
+            .iter()
+            .any(|event| matches!(event, GuiEvent::EnrichmentFinished { generation: 1 })));
     }
 
     #[test]
