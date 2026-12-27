@@ -10,8 +10,7 @@ use std::time::{Duration, Instant};
 
 use egui::Context;
 use rbu_core::{
-    estimate_directory_size, uninstaller_executable, AppEntry, CertificateStatus, FileSystem,
-    SignatureVerifier, SizeLimits,
+    uninstaller_executable, AppEntry, CertificateStatus, FileSystem, SignatureVerifier,
 };
 
 use super::GuiEvent;
@@ -45,6 +44,7 @@ struct Pending {
 /// Owns the enrichment worker threads for one engine worker.
 pub struct EnrichmentHandle {
     job_tx: Sender<EnrichJob>,
+    storage_tx: Sender<(u64, Vec<AppEntry>)>,
     current_generation: Arc<AtomicU64>,
     shutdown: Arc<AtomicBool>,
     pending: Arc<Mutex<Pending>>,
@@ -85,7 +85,55 @@ impl EnrichmentHandle {
                 .expect("enrichment worker thread starts");
             handles.push(handle);
         }
+        // Keep file I/O on one dedicated lane. A large game cannot queue
+        // behind or starve signature checks. A rescan supersedes old work.
+        let (storage_tx, rx) = mpsc::channel::<(u64, Vec<AppEntry>)>();
+        let active = current_generation.clone();
+        let stopping = shutdown.clone();
+        let waiting = pending.clone();
+        let out = event_tx.clone();
+        let repaint = ctx.clone();
+        handles.push(
+            thread::Builder::new()
+                .name("rbu-storage".into())
+                .spawn(move || {
+                    while let Ok((generation, apps)) = rx.recv() {
+                        if stopping.load(Ordering::Acquire) {
+                            break;
+                        }
+                        let cancelled = || stale(&active, &stopping, generation);
+                        // Give the initial inventory and its icons a head start.
+                        for _ in 0..15 {
+                            if cancelled() {
+                                break;
+                            }
+                            thread::sleep(Duration::from_millis(50));
+                        }
+                        if !cancelled() {
+                            let outcome =
+                                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                    let cancelled = || stale(&active, &stopping, generation);
+                                    super::storage::scan(&apps, cancelled, |sizes| {
+                                        if !cancelled() {
+                                            emit(
+                                                &out,
+                                                &repaint,
+                                                GuiEvent::EnrichmentSizes { generation, sizes },
+                                            );
+                                        }
+                                    });
+                                }));
+                            if outcome.is_err() {
+                                tracing::warn!(generation, "background storage scan panicked");
+                            }
+                        }
+                        finish_job(&waiting, &active, &stopping, &out, &repaint, generation);
+                    }
+                })
+                .expect("storage worker starts"),
+        );
         Self {
+            storage_tx,
             job_tx,
             current_generation,
             shutdown,
@@ -105,21 +153,22 @@ impl EnrichmentHandle {
             return;
         }
         self.current_generation.store(generation, Ordering::Release);
-        let snapshot: Arc<Vec<AppEntry>> = Arc::new(apps.to_vec());
+        let measure = apps.iter().any(|a| {
+            !a.is_system_component
+                && (a.install_location.is_some()
+                    || a.display_icon.is_some()
+                    || a.uninstall_string.is_some())
+        });
         let mut jobs = Vec::new();
-        for app in snapshot.iter() {
-            let needs_signature = app.certificate_status == CertificateStatus::Unchecked;
-            let needs_size = app.estimated_size_bytes.is_none()
-                && app.install_location.is_some()
-                && !app.is_system_component;
-            if needs_signature || needs_size {
+        for app in apps {
+            if app.certificate_status == CertificateStatus::Unchecked {
                 jobs.push(EnrichJob {
                     generation,
                     app: Some(Arc::new(app.clone())),
                 });
             }
         }
-        let queued = jobs.len();
+        let queued = jobs.len() + usize::from(measure);
         {
             let mut state = lock(&self.pending);
             *state = Pending {
@@ -135,7 +184,8 @@ impl EnrichmentHandle {
             );
             return;
         }
-        let mut sent = 0;
+        let mut sent =
+            usize::from(measure && self.storage_tx.send((generation, apps.to_vec())).is_ok());
         for job in jobs {
             if self.job_tx.send(job).is_err() {
                 break;
@@ -172,6 +222,7 @@ impl EnrichmentHandle {
 impl Drop for EnrichmentHandle {
     fn drop(&mut self) {
         self.shutdown.store(true, Ordering::Release);
+        let _ = self.storage_tx.send((0, Vec::new()));
         self.current_generation.fetch_add(1, Ordering::AcqRel);
         for _ in 0..ENRICHMENT_WORKERS {
             let _ = self.job_tx.send(EnrichJob::wake());
@@ -240,7 +291,7 @@ fn worker_loop(
         if app.certificate_status == CertificateStatus::Unchecked
             && !stale(&current_generation, &shutdown, generation)
         {
-            {
+            let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 let event = match uninstaller_executable(&app, fs.as_ref()) {
                     Some(path) => {
                         let status = verifier.verify(&path);
@@ -263,29 +314,9 @@ fn worker_loop(
                 if let Some(event) = event {
                     emit(&event_tx, &ctx, event);
                 }
-            }
-        }
-
-        if app.estimated_size_bytes.is_none()
-            && !app.is_system_component
-            && !stale(&current_generation, &shutdown, generation)
-        {
-            if let Some(location) = app.install_location.as_deref() {
-                let estimated =
-                    estimate_directory_size(fs.as_ref(), location, SizeLimits::default());
-                if let Some(bytes) = estimated {
-                    if !stale(&current_generation, &shutdown, generation) {
-                        emit(
-                            &event_tx,
-                            &ctx,
-                            GuiEvent::EnrichmentSize {
-                                app_id: app.id.clone(),
-                                generation,
-                                bytes,
-                            },
-                        );
-                    }
-                }
+            }));
+            if outcome.is_err() {
+                tracing::warn!(generation, "background enrichment job panicked");
             }
         }
 
@@ -411,6 +442,14 @@ mod tests {
     impl SignatureVerifier for StaticVerifier {
         fn verify(&self, _path: &Path) -> CertificateStatus {
             self.0
+        }
+    }
+
+    struct PanickingVerifier;
+
+    impl SignatureVerifier for PanickingVerifier {
+        fn verify(&self, _path: &Path) -> CertificateStatus {
+            panic!("simulated verifier failure");
         }
     }
 
@@ -542,8 +581,8 @@ mod tests {
         );
         assert_eq!(
             handle.pending_jobs(),
-            1,
-            "only the slow job remains pending"
+            2,
+            "signature and deferred storage jobs are pending"
         );
 
         gate.release();
@@ -551,7 +590,6 @@ mod tests {
             matches!(event, GuiEvent::EnrichmentFinished { generation: 1 })
         });
         let mut saw_signature = false;
-        let mut saw_size = false;
         let mut saw_finished = false;
         for event in &events {
             match event {
@@ -566,16 +604,6 @@ mod tests {
                     assert_eq!(*status, CertificateStatus::Valid);
                     saw_signature = true;
                 }
-                GuiEvent::EnrichmentSize {
-                    app_id,
-                    generation,
-                    bytes,
-                } => {
-                    assert_eq!(app_id, "pending");
-                    assert_eq!(*generation, 1);
-                    assert_eq!(*bytes, 4096);
-                    saw_size = true;
-                }
                 GuiEvent::EnrichmentFinished { generation } => {
                     assert_eq!(*generation, 1);
                     saw_finished = true;
@@ -584,7 +612,6 @@ mod tests {
             }
         }
         assert!(saw_signature, "signature event was not emitted");
-        assert!(saw_size, "size event was not emitted");
         assert!(saw_finished, "finished event was not emitted");
         assert!(event_rx.try_recv().is_err(), "no duplicate events expected");
     }
@@ -634,7 +661,7 @@ mod tests {
             events.iter().all(|event| !matches!(
                 event,
                 GuiEvent::EnrichmentSignature { generation: 1, .. }
-                    | GuiEvent::EnrichmentSize { generation: 1, .. }
+                    | GuiEvent::EnrichmentSizes { generation: 1, .. }
                     | GuiEvent::EnrichmentSignatureFailed { generation: 1, .. }
             )),
             "stale generation results must be dropped"
@@ -672,9 +699,62 @@ mod tests {
         assert!(
             !events
                 .iter()
-                .any(|event| matches!(event, GuiEvent::EnrichmentSize { .. })),
+                .any(|event| matches!(event, GuiEvent::EnrichmentSizes { .. })),
             "an unavailable size root must not emit a zero estimate"
         );
+    }
+
+    #[test]
+    fn measured_size_replaces_an_installer_estimate_after_the_initial_list() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("test.bin"), vec![1u8; 16384]).unwrap();
+        let (tx, rx) = mpsc::channel();
+        let handle = EnrichmentHandle::spawn(
+            tx,
+            Context::default(),
+            Arc::new(StaticVerifier(CertificateStatus::Valid)),
+            Arc::new(MockFs::default()),
+        );
+        let mut app = AppEntry::new("test", "TestFixtureStorage", AppSource::Registry);
+        app.certificate_status = CertificateStatus::Valid;
+        app.estimated_size_bytes = Some(1);
+        app.install_location = Some(dir.path().to_path_buf());
+        handle.schedule_scan(1, &[app]);
+        assert!(rx.recv_timeout(Duration::from_millis(100)).is_err());
+        let events = receive_until(&rx, Duration::from_secs(8), |event| {
+            matches!(event, GuiEvent::EnrichmentFinished { .. })
+        });
+        assert!(events.iter().any(|e|matches!(e,GuiEvent::EnrichmentSizes{generation:1,sizes} if sizes[0].1.logical==16384 && sizes[0].1.private()>0)));
+    }
+
+    #[test]
+    fn panicking_signature_job_still_finishes_the_generation() {
+        let (event_tx, event_rx) = mpsc::channel();
+        let handle = EnrichmentHandle::spawn(
+            event_tx,
+            Context::default(),
+            Arc::new(PanickingVerifier),
+            Arc::new(MockFs::base(
+                r"C:\Apps\Panic\uninstall.exe",
+                r"C:\Apps\Panic",
+                10,
+                Duration::ZERO,
+            )),
+        );
+        handle.schedule_scan(
+            1,
+            &[pending_app(
+                "panic",
+                r"C:\Apps\Panic\uninstall.exe",
+                r"C:\Apps\Panic",
+            )],
+        );
+        let events = receive_until(&event_rx, Duration::from_secs(2), |event| {
+            matches!(event, GuiEvent::EnrichmentFinished { generation: 1 })
+        });
+        assert!(events
+            .iter()
+            .any(|event| matches!(event, GuiEvent::EnrichmentFinished { generation: 1 })));
     }
 
     #[test]

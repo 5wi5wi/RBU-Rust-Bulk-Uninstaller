@@ -30,6 +30,7 @@ pub mod restore;
 pub mod shortcut;
 pub mod signature;
 pub mod startup;
+pub mod storage;
 pub mod update;
 pub mod windows_update;
 
