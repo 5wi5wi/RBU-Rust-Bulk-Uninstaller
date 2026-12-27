@@ -520,7 +520,15 @@ mod tests {
         let resolved = local_icon_file(&link).unwrap();
         assert_eq!(resolved, local_icon_file(&logo).unwrap());
         let verbatim = logo.canonicalize().unwrap();
-        assert_eq!(local_icon_file(&verbatim), Some(resolved));
+        let resolved_verbatim = local_icon_file(&verbatim).unwrap();
+        assert_eq!(
+            resolved_verbatim.canonicalize().unwrap(),
+            resolved.canonicalize().unwrap()
+        );
+        assert_eq!(
+            local_icon_file(&PathBuf::from(format!(r"\\?\{}", resolved.display()))),
+            Some(resolved.clone())
+        );
         let icon = Win32IconExtractor::new()
             .extract_display_icon(link.to_str().unwrap())
             .unwrap();
