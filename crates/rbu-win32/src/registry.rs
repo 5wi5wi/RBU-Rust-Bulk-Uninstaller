@@ -4,6 +4,7 @@ use rbu_core::ports::{
     RegistryError, RegistryHive, RegistryKey, RegistryReader, RegistryValue, RegistryView,
     RegistryWriter,
 };
+use rbu_core::providers::registry::is_hidden_uninstall_entry;
 use windows::core::{PCWSTR, PWSTR};
 use windows::Win32::Foundation::{
     ERROR_FILE_NOT_FOUND, ERROR_MORE_DATA, ERROR_NO_MORE_ITEMS, ERROR_SUCCESS,
@@ -13,7 +14,7 @@ use windows::Win32::System::Registry::{
     RegCloseKey, RegCreateKeyExW, RegDeleteKeyExW, RegDeleteTreeW, RegDeleteValueW, RegEnumKeyExW,
     RegEnumValueW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW, HKEY, HKEY_CURRENT_USER,
     HKEY_LOCAL_MACHINE, KEY_CREATE_SUB_KEY, KEY_ENUMERATE_SUB_KEYS, KEY_QUERY_VALUE, KEY_READ,
-    KEY_SET_VALUE, KEY_WOW64_32KEY, KEY_WOW64_64KEY, REG_DWORD, REG_NONE, REG_OPTION_NON_VOLATILE,
+    KEY_SET_VALUE, KEY_WOW64_32KEY, KEY_WOW64_64KEY, REG_NONE, REG_OPTION_NON_VOLATILE,
     REG_SAM_FLAGS, REG_VALUE_TYPE,
 };
 
@@ -28,28 +29,20 @@ impl Win32Registry {
         Self
     }
 
-    pub(crate) fn query_dword(&self, key: &RegistryKey, name: &str) -> Option<u32> {
-        let hkey = open_key(key).ok()?;
-        let name_wide = to_wide(name);
-        let mut value_type = REG_NONE;
-        let mut buf = [0u8; 4];
-        let mut size = 4u32;
-        // SAFETY: `name_wide` is null-terminated and `buf` holds 4 bytes.
-        let result = unsafe {
-            RegQueryValueExW(
-                hkey.0,
-                PCWSTR(name_wide.as_ptr()),
-                None,
-                Some(&mut value_type as *mut REG_VALUE_TYPE),
-                Some(buf.as_mut_ptr()),
-                Some(&mut size as *mut u32),
-            )
+    /// Lightweight hidden-entry probe: opens the key once and reads only the
+    /// three values that can mark an Uninstall entry hidden.
+    pub(crate) fn is_hidden_uninstall_key(&self, key: &RegistryKey) -> bool {
+        let Ok(hkey) = open_key(key) else {
+            return false;
         };
-        if result == ERROR_SUCCESS && value_type == REG_DWORD && size == 4 {
-            Some(u32::from_le_bytes(buf))
-        } else {
-            None
+        let mut values = Vec::with_capacity(3);
+        for name in ["SystemComponent", "ParentKeyName", "ReleaseType"] {
+            let Ok(Some(raw)) = read_raw_value_from(hkey.0, name) else {
+                continue;
+            };
+            values.push(RegistryValue::from_raw(name, raw.kind.0, &raw.bytes));
         }
+        is_hidden_uninstall_entry(&values)
     }
 }
 
@@ -451,7 +444,7 @@ impl Drop for OwnedHkey {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use windows::Win32::System::Registry::REG_SZ;
+    use windows::Win32::System::Registry::{REG_DWORD, REG_SZ};
 
     #[test]
     fn splits_only_direct_child_paths() {

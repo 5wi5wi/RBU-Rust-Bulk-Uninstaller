@@ -660,6 +660,15 @@ pub trait SignatureVerifier: Send + Sync {
     fn verify(&self, path: &Path) -> CertificateStatus;
 }
 
+/// Windows Installer product states (`INSTALLSTATE_*`). Only
+/// [`MSI_INSTALLSTATE_DEFAULT`] means the product is actually installed;
+/// advertised products have no cached package to uninstall.
+pub const MSI_INSTALLSTATE_BROKEN: i32 = 0;
+pub const MSI_INSTALLSTATE_ADVERTISED: i32 = 1;
+pub const MSI_INSTALLSTATE_ABSENT: i32 = 2;
+pub const MSI_INSTALLSTATE_DEFAULT: i32 = 5;
+pub const MSI_INSTALLSTATE_UNKNOWN: i32 = -1;
+
 /// One product reported by the Windows Installer API.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MsiProduct {
@@ -669,7 +678,18 @@ pub struct MsiProduct {
     pub version: Option<String>,
     pub install_location: Option<PathBuf>,
     pub install_date: Option<time::Date>,
+    /// Product installation state from `INSTALLPROPERTY_PRODUCTSTATE`.
+    pub state: Option<i32>,
+    /// Cached package path (`INSTALLPROPERTY_LOCALPACKAGE`), when reported.
+    pub local_package: Option<PathBuf>,
     pub is_system_component: bool,
+}
+
+impl MsiProduct {
+    /// Whether Windows Installer reports the product as installed.
+    pub fn is_installed(&self) -> bool {
+        self.state == Some(MSI_INSTALLSTATE_DEFAULT)
+    }
 }
 
 pub trait MsiProductSource: Send + Sync {

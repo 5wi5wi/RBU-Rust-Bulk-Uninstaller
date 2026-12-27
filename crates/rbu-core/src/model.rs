@@ -128,6 +128,10 @@ pub struct AppEntry {
     pub installer_type: InstallerType,
     pub architecture: Architecture,
     pub is_system_component: bool,
+    /// True when any deduplicated member was an MSI registration. Keeps Force
+    /// Uninstall blocked even when a visible Burn bundle wins the merge.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub msi_registered: bool,
     pub is_orphaned: bool,
     pub certificate_status: CertificateStatus,
     pub source: AppSource,
@@ -153,6 +157,7 @@ impl AppEntry {
             installer_type: InstallerType::Unknown,
             architecture: Architecture::Neutral,
             is_system_component: false,
+            msi_registered: false,
             is_orphaned: false,
             certificate_status: CertificateStatus::Unchecked,
             source,
@@ -212,6 +217,10 @@ impl AppEntry {
             .as_deref()
             .and_then(app_path_drive)
     }
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 fn display_icon_path(icon: &str) -> Option<std::path::PathBuf> {

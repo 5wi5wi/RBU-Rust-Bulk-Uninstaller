@@ -132,6 +132,14 @@ fn entry_from_values(
             uninstall_string = Some(format!("msiexec.exe /x {code}"));
         }
     }
+    let quiet_uninstall_string = string_value(values, "QuietUninstallString");
+    let command_is_msi = [
+        uninstall_string.as_deref(),
+        quiet_uninstall_string.as_deref(),
+    ]
+    .into_iter()
+    .flatten()
+    .any(|command| command.to_ascii_lowercase().contains("msiexec"));
 
     let id = stable_id("reg", &[hive_tag, view_tag, &key.path]);
     let mut app = AppEntry::new(id, display_name, AppSource::Registry);
@@ -140,9 +148,9 @@ fn entry_from_values(
     app.install_date = install_date;
     app.install_location = install_location;
     app.uninstall_string = uninstall_string;
-    app.quiet_uninstall_string = string_value(values, "QuietUninstallString");
+    app.quiet_uninstall_string = quiet_uninstall_string;
     app.estimated_size_bytes = estimated_size_bytes;
-    app.installer_type = if windows_installer || product_code.is_some() {
+    app.installer_type = if windows_installer || command_is_msi {
         crate::model::InstallerType::Msi
     } else {
         crate::model::InstallerType::Unknown
@@ -151,7 +159,7 @@ fn entry_from_values(
         RegistryView::Native64 => Architecture::X64,
         RegistryView::Native32 => Architecture::X86,
     };
-    app.is_system_component = is_system_component(values);
+    app.is_system_component = is_hidden_uninstall_entry(values);
     app.display_icon = string_value(values, "DisplayIcon");
     app.registry_key = Some(key.clone());
     Some(app)
@@ -167,7 +175,11 @@ fn string_value(values: &[RegistryValue], name: &str) -> Option<String> {
         .map(ToOwned::to_owned)
 }
 
-fn is_system_component(values: &[RegistryValue]) -> bool {
+/// Whether an Uninstall key represents a hidden component or servicing update.
+///
+/// Shared with the Win32 MSI adapter so registry and MSI discovery agree on
+/// system-component visibility before dedupe merges them.
+pub fn is_hidden_uninstall_entry(values: &[RegistryValue]) -> bool {
     let flag = values
         .iter()
         .find(|value| value.name.eq_ignore_ascii_case("SystemComponent"))
@@ -435,5 +447,47 @@ mod tests {
             Some("{11111111-2222-3333-4444-555555555555}")
         );
         assert!(registry_guid("not-a-guid").is_none());
+    }
+
+    #[test]
+    fn does_not_classify_burn_bundle_as_msi_from_guid_key_name() {
+        let key = RegistryKey::new(RegistryHive::Hkcu, RegistryView::Native64, UNINSTALL_ROOT)
+            .child("{30059be3-c3e7-498c-86cb-425573924f5b}");
+        let command = r#""C:\Users\alice\AppData\Local\Package Cache\{30059be3-c3e7-498c-86cb-425573924f5b}\Acme-1.11.0-windows-x64-setup.exe" /uninstall"#;
+        let registry = MockRegistry::new().with_key(
+            key,
+            vec![
+                value("DisplayName", "Acme"),
+                value("Publisher", "Acme Corp"),
+                value("DisplayVersion", "1.11.1055"),
+                value("UninstallString", command),
+            ],
+        );
+        let apps = provider(registry).discover().unwrap();
+        assert_eq!(apps.len(), 1);
+        let app = &apps[0];
+        assert_eq!(app.uninstall_string.as_deref(), Some(command));
+        assert_eq!(app.install_location, None);
+        assert!(!app.is_system_component);
+        assert_eq!(app.installer_type, crate::model::InstallerType::Unknown);
+    }
+
+    #[test]
+    fn quiet_only_msiexec_command_still_classifies_as_msi() {
+        let key = root().child("QuietOnly");
+        let command = r"MsiExec.exe /X{11111111-2222-3333-4444-555555555555}";
+        let registry = MockRegistry::new().with_key(
+            key,
+            vec![
+                value("DisplayName", "Quiet MSI"),
+                value("QuietUninstallString", command),
+            ],
+        );
+        let apps = provider(registry).discover().unwrap();
+        assert_eq!(apps.len(), 1);
+        let app = &apps[0];
+        assert_eq!(app.uninstall_string, None);
+        assert_eq!(app.quiet_uninstall_string.as_deref(), Some(command));
+        assert_eq!(app.installer_type, crate::model::InstallerType::Msi);
     }
 }

@@ -74,7 +74,10 @@ pub fn force_eligibility(app: &AppEntry, is_protected: bool) -> Result<(), Force
     if app.source.is_game() {
         return Err(ForceIneligibility::LauncherGame);
     }
-    if app.installer_type == InstallerType::Msi || app.source == AppSource::Msi {
+    if app.msi_registered
+        || app.installer_type == InstallerType::Msi
+        || app.source == AppSource::Msi
+    {
         return Err(ForceIneligibility::MsiRegistration);
     }
     if app
