@@ -1171,6 +1171,12 @@ mod tests {
         );
         assert_contrast(LIGHT.success, LIGHT.success_soft, 4.5, "light success");
         assert_contrast(LIGHT.warning, LIGHT.warning_soft, 4.5, "light warning");
+        assert_contrast(
+            LIGHT.warning,
+            LIGHT.surface,
+            4.5,
+            "light warning on surface",
+        );
         assert_contrast(LIGHT.danger, LIGHT.danger_soft, 4.5, "light danger");
         assert_contrast(LIGHT.focus, LIGHT.canvas, 3.0, "light focus");
         // WCAG 1.4.11: control outlines stay perceivable on both elevations.
@@ -1205,6 +1211,7 @@ mod tests {
         );
         assert_contrast(DARK.success, DARK.success_soft, 4.5, "dark success");
         assert_contrast(DARK.warning, DARK.warning_soft, 4.5, "dark warning");
+        assert_contrast(DARK.warning, DARK.surface, 4.5, "dark warning on surface");
         assert_contrast(DARK.danger, DARK.danger_soft, 4.5, "dark danger");
         assert_contrast(DARK.focus, DARK.canvas, 3.0, "dark focus");
         for background in [DARK.surface, DARK.canvas] {

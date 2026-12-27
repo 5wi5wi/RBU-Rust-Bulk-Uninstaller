@@ -23,6 +23,8 @@ struct UninstallOutput {
     preset: Option<PresetOutput>,
     #[serde(skip_serializing_if = "Option::is_none")]
     quirks: Option<Vec<QuirkOutput>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    error: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -45,9 +47,21 @@ struct PresetOutput {
     format: &'static str,
     matched: usize,
     missing: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    ambiguous: Vec<rbu_core::AmbiguousPresetMatch>,
     unmatched_rules: Vec<String>,
     ignored_rules: Vec<rbu_core::BculIgnoredRule>,
     ignored_count: usize,
+}
+
+const AMBIGUOUS_PRESET_ERROR: &str =
+    "preset contains ambiguous app references; no uninstall was started";
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct PresetResolutionSummary {
+    matched: usize,
+    missing: usize,
+    ambiguous: usize,
 }
 
 pub fn run(args: UninstallArgs, context: &Context) -> Result<ExitStatus, CommandError> {
@@ -78,6 +92,7 @@ pub fn run(args: UninstallArgs, context: &Context) -> Result<ExitStatus, Command
     }
 
     let mut preset_output = None;
+    let mut preset_status = PresetResolutionSummary::default();
     let mut selected = if let Some(path) = args.preset.as_deref() {
         let loaded = load_preset_selection(path, &discovered.apps, args.json)?;
         if loaded.format == "bcul" {
@@ -108,16 +123,18 @@ pub fn run(args: UninstallArgs, context: &Context) -> Result<ExitStatus, Command
                 loaded.missing.join(", ")
             );
         }
-        let ignored_count = loaded.ignored_rules.len();
-        preset_output = Some(PresetOutput {
-            name: loaded.name,
-            format: loaded.format,
-            matched: loaded.selected.len(),
-            missing: loaded.missing,
-            unmatched_rules: loaded.unmatched_rules,
-            ignored_rules: loaded.ignored_rules,
-            ignored_count,
-        });
+        let ambiguous = !loaded.ambiguous.is_empty();
+        if ambiguous && !args.json {
+            print_ambiguous_preset(&loaded.ambiguous);
+        }
+        preset_status = loaded.resolution_summary();
+        if ambiguous {
+            if args.json {
+                output::print_json(&blocked_preset_output(&loaded), true)?;
+            }
+            return Ok(ExitStatus::Failure);
+        }
+        preset_output = Some(loaded.output());
         loaded.selected
     } else {
         let target_ids = target_ids.expect("explicit targets resolved above");
@@ -205,7 +222,12 @@ pub fn run(args: UninstallArgs, context: &Context) -> Result<ExitStatus, Command
     let junk = cleanup.as_ref().map(|(_, report)| report.clone());
     let cleanup_report = cleanup.map(|(cleanup, _)| cleanup);
 
-    let status = status_for(&summary, cleanup_report.as_ref(), args.dry_run);
+    let status = status_for(
+        &summary,
+        cleanup_report.as_ref(),
+        args.dry_run,
+        preset_status,
+    );
 
     if args.json {
         output::print_json(
@@ -218,6 +240,7 @@ pub fn run(args: UninstallArgs, context: &Context) -> Result<ExitStatus, Command
                 junk,
                 preset: preset_output,
                 quirks: dry_run_quirks,
+                error: None,
             },
             true,
         )?;
@@ -225,6 +248,44 @@ pub fn run(args: UninstallArgs, context: &Context) -> Result<ExitStatus, Command
         print_text_summary(&summary, cleanup_report.as_ref(), dry_run_quirks.as_deref())?;
     }
     Ok(status)
+}
+
+fn ambiguous_preset_lines(ambiguous: &[rbu_core::AmbiguousPresetMatch]) -> Vec<String> {
+    ambiguous
+        .iter()
+        .map(|item| {
+            let label = if item.reference.name.trim().is_empty() {
+                item.reference.id.as_str()
+            } else {
+                item.reference.name.as_str()
+            };
+            format!(
+                "{} (preset id {:?}) matches multiple installed apps: {}",
+                output::cell(label),
+                item.reference.id,
+                item.candidate_ids.join(", ")
+            )
+        })
+        .collect()
+}
+
+fn print_ambiguous_preset(ambiguous: &[rbu_core::AmbiguousPresetMatch]) {
+    eprintln!("error: {AMBIGUOUS_PRESET_ERROR}:");
+    for line in ambiguous_preset_lines(ambiguous) {
+        eprintln!("  - {line}");
+    }
+    eprintln!("Resolve each ambiguous entry with an exact installed app id and try again.");
+}
+
+fn blocked_preset_output(loaded: &LoadedPresetSelection) -> UninstallOutput {
+    UninstallOutput {
+        uninstall: QueueSummary::default(),
+        cleanup: None,
+        junk: None,
+        preset: Some(loaded.output()),
+        quirks: None,
+        error: Some(AMBIGUOUS_PRESET_ERROR.to_owned()),
+    }
 }
 
 fn quirk_outputs(apps: &[rbu_core::AppEntry]) -> Vec<QuirkOutput> {
@@ -374,7 +435,7 @@ fn can_run_noninteractive(app: &rbu_core::AppEntry) -> bool {
 fn select_preset_apps(
     preset: &rbu_core::RbulPreset,
     apps: &[rbu_core::AppEntry],
-) -> (Vec<rbu_core::AppEntry>, Vec<String>) {
+) -> (Vec<rbu_core::AppEntry>, rbu_core::PresetResolution) {
     let resolution = rbu_core::resolve_preset(preset, apps);
     let selected = resolution
         .selected
@@ -382,7 +443,7 @@ fn select_preset_apps(
         .filter_map(|index| apps.get(*index))
         .cloned()
         .collect();
-    (selected, resolution.missing)
+    (selected, resolution)
 }
 
 struct LoadedPresetSelection {
@@ -390,8 +451,32 @@ struct LoadedPresetSelection {
     format: &'static str,
     selected: Vec<rbu_core::AppEntry>,
     missing: Vec<String>,
+    ambiguous: Vec<rbu_core::AmbiguousPresetMatch>,
     unmatched_rules: Vec<String>,
     ignored_rules: Vec<rbu_core::BculIgnoredRule>,
+}
+
+impl LoadedPresetSelection {
+    fn output(&self) -> PresetOutput {
+        PresetOutput {
+            name: self.name.clone(),
+            format: self.format,
+            matched: self.selected.len(),
+            missing: self.missing.clone(),
+            ambiguous: self.ambiguous.clone(),
+            unmatched_rules: self.unmatched_rules.clone(),
+            ignored_rules: self.ignored_rules.clone(),
+            ignored_count: self.ignored_rules.len(),
+        }
+    }
+
+    fn resolution_summary(&self) -> PresetResolutionSummary {
+        PresetResolutionSummary {
+            matched: self.selected.len(),
+            missing: self.missing.len(),
+            ambiguous: self.ambiguous.len(),
+        }
+    }
 }
 
 fn load_preset_selection(
@@ -448,6 +533,7 @@ fn load_preset_selection(
             format: "bcul",
             selected,
             missing: Vec::new(),
+            ambiguous: Vec::new(),
             unmatched_rules: result.unmatched_rules,
             ignored_rules: result.ignored_rules,
         });
@@ -460,8 +546,8 @@ fn load_preset_selection(
     })?;
     let preset =
         rbu_core::parse_preset_json(&text).map_err(|error| CommandError::fatal(error, json))?;
-    let (selected, missing) = select_preset_apps(&preset, apps);
-    if selected.is_empty() {
+    let (selected, resolution) = select_preset_apps(&preset, apps);
+    if selected.is_empty() && resolution.ambiguous.is_empty() {
         return Err(CommandError::fatal(
             "preset matched no installed applications",
             json,
@@ -471,7 +557,8 @@ fn load_preset_selection(
         name: preset.name,
         format: "rbul",
         selected,
-        missing,
+        missing: resolution.missing,
+        ambiguous: resolution.ambiguous,
         unmatched_rules: Vec::new(),
         ignored_rules: Vec::new(),
     })
@@ -674,29 +761,44 @@ fn status_for(
     summary: &QueueSummary,
     cleanup: Option<&CleanupReport>,
     dry_run: bool,
+    preset: PresetResolutionSummary,
 ) -> ExitStatus {
+    let cleanup_aborted = cleanup.is_some_and(|report| report.aborted);
+    let cleanup_item_failed = cleanup.is_some_and(|report| {
+        report
+            .results
+            .iter()
+            .any(|result| result.status == rbu_core::CleanupStatus::Failed)
+    });
+    if preset.ambiguous > 0 || summary.aborted || cleanup_aborted {
+        return ExitStatus::Failure;
+    }
+    if preset.missing > 0 && preset.matched == 0 {
+        return ExitStatus::Failure;
+    }
+    let completed_some = summary.succeeded() > 0 || summary.reboot_required() > 0;
+    if summary.failed() > 0 && !completed_some {
+        return ExitStatus::Failure;
+    }
+    if (summary.failed() > 0 && completed_some) || cleanup_item_failed {
+        return ExitStatus::Partial;
+    }
+    if !dry_run {
+        // Nothing failed, but the machine is not clean until Windows restarts.
+        if cleanup.is_some_and(rbu_core::CleanupReport::reboot_recommended)
+            || summary.reboot_required() > 0
+        {
+            return ExitStatus::Reboot;
+        }
+    }
+    if preset.missing > 0 {
+        return ExitStatus::Partial;
+    }
     if dry_run {
         return ExitStatus::Success;
     }
-    if summary.aborted {
-        return ExitStatus::Failure;
-    }
-    let cleanup_failed = cleanup.is_some_and(|report| {
-        report.aborted
-            || report
-                .results
-                .iter()
-                .any(|result| result.status == rbu_core::CleanupStatus::Failed)
-    });
-    if summary.failed() > 0 || summary.skipped() > 0 || cleanup_failed {
+    if summary.skipped() > 0 {
         return ExitStatus::Partial;
-    }
-    // Nothing failed, but the machine is not clean until Windows restarts.
-    if cleanup.is_some_and(rbu_core::CleanupReport::reboot_recommended) {
-        return ExitStatus::Reboot;
-    }
-    if summary.reboot_required() > 0 {
-        return ExitStatus::Reboot;
     }
     ExitStatus::Success
 }
@@ -773,6 +875,23 @@ mod tests {
         QueueResult::new(id, id, rbu_core::InstallerType::Unknown, status)
     }
 
+    fn preset(refs: &[(&str, &str)]) -> rbu_core::RbulPreset {
+        rbu_core::RbulPreset {
+            version: 1,
+            name: None,
+            filters: rbu_core::PresetFilters::default(),
+            apps: refs
+                .iter()
+                .map(|(id, name)| rbu_core::PresetApp {
+                    id: (*id).into(),
+                    name: (*name).into(),
+                    publisher: None,
+                    source: None,
+                })
+                .collect(),
+        }
+    }
+
     #[test]
     fn junk_partition_keeps_only_completed_uninstalls() {
         let apps = vec![app("ok"), app("reboot"), app("failed"), app("skipped")];
@@ -847,6 +966,7 @@ mod tests {
             junk: None,
             preset: None,
             quirks: Some(quirks),
+            error: None,
         })
         .unwrap();
         assert_eq!(json["quirks"][0]["app_id"], "inno-demo");
@@ -866,7 +986,10 @@ mod tests {
             results: vec![result("skipped", QueueItemStatus::Skipped)],
             aborted: false,
         };
-        assert_eq!(status_for(&summary, None, false), ExitStatus::Partial);
+        assert_eq!(
+            status_for(&summary, None, false, PresetResolutionSummary::default()),
+            ExitStatus::Partial
+        );
     }
 
     #[test]
@@ -967,10 +1090,10 @@ mod tests {
                 },
             ],
         };
-        let (selected, missing) = select_preset_apps(&preset, &apps);
+        let (selected, resolution) = select_preset_apps(&preset, &apps);
         assert_eq!(selected.len(), 1);
         assert_eq!(selected[0].id, "app-2");
-        assert_eq!(missing, vec!["Missing App".to_string()]);
+        assert_eq!(resolution.missing, vec!["Missing App".to_string()]);
     }
 
     #[test]
@@ -1030,6 +1153,207 @@ mod tests {
         assert!(load_preset_selection(&path, &apps, true).is_err());
         assert!(load_preset_selection(&dir.join("missing.rbul"), &apps, true).is_err());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ambiguous_preset_blocks_execution_and_json_lists_both_candidates_in_both_orders() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "rbu-ambiguous-preset-cli-test-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::SeqCst)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut apps = vec![
+            AppEntry::new("a", "Acme Editor", rbu_core::AppSource::Registry),
+            AppEntry::new("b", "Acme Editor", rbu_core::AppSource::Registry),
+        ];
+        let path = dir.join("ambiguous.rbul");
+        std::fs::write(
+            &path,
+            r#"{"version":1,"apps":[{"id":"old","name":"Acme Editor"}]}"#,
+        )
+        .unwrap();
+
+        let forward = load_preset_selection(&path, &apps, true).unwrap();
+        apps.reverse();
+        let reversed = load_preset_selection(&path, &apps, true).unwrap();
+
+        assert!(forward.selected.is_empty());
+        assert!(forward.missing.is_empty());
+        assert_eq!(forward.ambiguous.len(), 1);
+        assert_eq!(forward.ambiguous[0].reference.id, "old");
+        assert_eq!(forward.ambiguous[0].reference.name, "Acme Editor");
+        assert_eq!(forward.ambiguous[0].candidate_ids, vec!["a", "b"]);
+        assert_eq!(forward.ambiguous, reversed.ambiguous);
+        let human = ambiguous_preset_lines(&forward.ambiguous).join("\n");
+        assert!(human.contains("Acme Editor"));
+        assert!(human.contains("a, b"));
+
+        let status = status_for(
+            &QueueSummary::default(),
+            None,
+            false,
+            forward.resolution_summary(),
+        );
+        assert_eq!(status, ExitStatus::Failure);
+        assert_eq!(status.code(), 1);
+
+        let json = serde_json::to_value(blocked_preset_output(&forward)).unwrap();
+        assert_eq!(
+            json["preset"]["ambiguous"][0]["candidate_ids"],
+            serde_json::json!(["a", "b"])
+        );
+        assert_eq!(json["preset"]["ambiguous"][0]["reference"]["id"], "old");
+        assert_eq!(
+            json["preset"]["ambiguous"][0]["reference"]["name"],
+            "Acme Editor"
+        );
+        assert_eq!(json["uninstall"]["results"].as_array().unwrap().len(), 0);
+        assert!(json["error"].as_str().unwrap().contains("ambiguous"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn partial_preset_exit_codes_cover_dry_run_success_and_precedence() {
+        let apps = vec![app("app-1")];
+        let mixed = preset(&[("app-1", "app-1"), ("gone", "gone")]);
+        let complete = preset(&[("app-1", "app-1")]);
+        let (mixed_selected, mixed_resolution) = select_preset_apps(&mixed, &apps);
+        let (complete_selected, complete_resolution) = select_preset_apps(&complete, &apps);
+        assert_eq!(mixed_selected.len(), 1);
+        assert_eq!(mixed_resolution.missing, vec!["gone".to_string()]);
+        let mixed_status = PresetResolutionSummary {
+            matched: mixed_selected.len(),
+            missing: mixed_resolution.missing.len(),
+            ambiguous: mixed_resolution.ambiguous.len(),
+        };
+        let complete_status = PresetResolutionSummary {
+            matched: complete_selected.len(),
+            missing: complete_resolution.missing.len(),
+            ambiguous: complete_resolution.ambiguous.len(),
+        };
+
+        let dry_run = QueueSummary {
+            results: vec![result("app-1", QueueItemStatus::DryRun)],
+            aborted: false,
+        };
+        assert_eq!(
+            status_for(&dry_run, None, true, complete_status),
+            ExitStatus::Success
+        );
+        assert_eq!(
+            status_for(&dry_run, None, true, mixed_status),
+            ExitStatus::Partial
+        );
+
+        let success = QueueSummary {
+            results: vec![result("app-1", QueueItemStatus::Succeeded)],
+            aborted: false,
+        };
+        assert_eq!(
+            status_for(&success, None, false, complete_status),
+            ExitStatus::Success
+        );
+        assert_eq!(
+            status_for(&success, None, false, mixed_status),
+            ExitStatus::Partial
+        );
+
+        let failure = QueueSummary {
+            results: vec![result("app-1", QueueItemStatus::Failed)],
+            aborted: false,
+        };
+        assert_eq!(
+            status_for(&failure, None, false, mixed_status),
+            ExitStatus::Failure
+        );
+        assert_eq!(status_for(&failure, None, false, mixed_status).code(), 1);
+        let aborted = QueueSummary {
+            results: vec![result("app-1", QueueItemStatus::Cancelled)],
+            aborted: true,
+        };
+        assert_eq!(
+            status_for(&aborted, None, false, mixed_status),
+            ExitStatus::Failure
+        );
+
+        let reboot = QueueSummary {
+            results: vec![result("app-1", QueueItemStatus::RebootRequired)],
+            aborted: false,
+        };
+        assert_eq!(
+            status_for(&reboot, None, false, mixed_status),
+            ExitStatus::Reboot
+        );
+        assert_eq!(status_for(&reboot, None, false, mixed_status).code(), 4);
+
+        let failure_and_reboot = QueueSummary {
+            results: vec![
+                result("app-1", QueueItemStatus::Failed),
+                result("app-2", QueueItemStatus::RebootRequired),
+            ],
+            aborted: false,
+        };
+        assert_eq!(
+            status_for(&failure_and_reboot, None, false, mixed_status),
+            ExitStatus::Partial
+        );
+        assert_eq!(
+            status_for(&failure_and_reboot, None, false, mixed_status).code(),
+            3
+        );
+        let ambiguous = PresetResolutionSummary {
+            ambiguous: 1,
+            ..mixed_status
+        };
+        assert_eq!(
+            status_for(&reboot, None, false, ambiguous),
+            ExitStatus::Failure
+        );
+    }
+
+    #[test]
+    fn all_missing_preset_targets_never_return_success() {
+        let apps = vec![app("app-1")];
+        let missing_preset = preset(&[("gone", "Gone App")]);
+        let (selected, resolution) = select_preset_apps(&missing_preset, &apps);
+        assert!(selected.is_empty());
+        assert_eq!(resolution.missing, vec!["Gone App".to_string()]);
+        let status = PresetResolutionSummary {
+            matched: selected.len(),
+            missing: resolution.missing.len(),
+            ambiguous: resolution.ambiguous.len(),
+        };
+        for dry_run in [true, false] {
+            let exit = status_for(&QueueSummary::default(), None, dry_run, status);
+            assert_eq!(exit, ExitStatus::Failure);
+            assert_ne!(exit.code(), 0);
+        }
+    }
+
+    #[test]
+    fn non_ambiguous_preset_json_keeps_existing_fields_without_new_keys() {
+        let loaded = LoadedPresetSelection {
+            name: Some("Demo".into()),
+            format: "rbul",
+            selected: vec![app("app-1")],
+            missing: vec!["Gone".into()],
+            ambiguous: Vec::new(),
+            unmatched_rules: Vec::new(),
+            ignored_rules: Vec::new(),
+        };
+        let value = serde_json::to_value(loaded.output()).unwrap();
+        assert_eq!(value["name"], "Demo");
+        assert_eq!(value["format"], "rbul");
+        assert_eq!(value["matched"], 1);
+        assert_eq!(value["missing"][0], "Gone");
+        assert_eq!(value["unmatched_rules"], serde_json::json!([]));
+        assert_eq!(value["ignored_rules"], serde_json::json!([]));
+        assert_eq!(value["ignored_count"], 0);
+        assert!(value.get("ambiguous").is_none());
     }
 
     #[test]
@@ -1114,9 +1438,116 @@ mod tests {
             paths.len()
         );
         assert_eq!(
-            status_for(&QueueSummary::default(), Some(&view.report), false),
+            status_for(
+                &QueueSummary::default(),
+                Some(&view.report),
+                false,
+                PresetResolutionSummary::default()
+            ),
             ExitStatus::Reboot
         );
+    }
+
+    #[test]
+    fn cleanup_failure_precedence_over_partial_preset_missing() {
+        let partial_preset = PresetResolutionSummary {
+            matched: 1,
+            missing: 1,
+            ambiguous: 0,
+        };
+        let failed = CleanupReport {
+            results: vec![rbu_core::CleanupResult {
+                candidate_id: "junk:failed".into(),
+                kind: rbu_core::JunkKind::InstallDirectory,
+                display: r"C:\Program Files\Demo".into(),
+                status: rbu_core::CleanupStatus::Failed,
+                message: "cleanup failed".into(),
+            }],
+            ..CleanupReport::default()
+        };
+        assert_eq!(
+            status_for(
+                &QueueSummary::default(),
+                Some(&failed),
+                false,
+                partial_preset
+            ),
+            ExitStatus::Partial
+        );
+        let aborted = CleanupReport {
+            aborted: true,
+            ..CleanupReport::default()
+        };
+        assert_eq!(
+            status_for(
+                &QueueSummary::default(),
+                Some(&aborted),
+                false,
+                partial_preset
+            ),
+            ExitStatus::Failure
+        );
+    }
+
+    #[test]
+    fn status_for_separates_partial_and_total_uninstall_failures() {
+        let complete = PresetResolutionSummary::default();
+
+        let total_failure = QueueSummary {
+            results: vec![result("app-1", QueueItemStatus::Failed)],
+            aborted: false,
+        };
+        let exit = status_for(&total_failure, None, false, complete);
+        assert_eq!(exit, ExitStatus::Failure);
+        assert_eq!(exit.code(), 1);
+
+        let mixed_success = QueueSummary {
+            results: vec![
+                result("app-1", QueueItemStatus::Succeeded),
+                result("app-2", QueueItemStatus::Failed),
+            ],
+            aborted: false,
+        };
+        let exit = status_for(&mixed_success, None, false, complete);
+        assert_eq!(exit, ExitStatus::Partial);
+        assert_eq!(exit.code(), 3);
+
+        let mixed_reboot = QueueSummary {
+            results: vec![
+                result("app-1", QueueItemStatus::RebootRequired),
+                result("app-2", QueueItemStatus::Failed),
+            ],
+            aborted: false,
+        };
+        let exit = status_for(&mixed_reboot, None, false, complete);
+        assert_eq!(exit, ExitStatus::Partial);
+        assert_eq!(exit.code(), 3);
+
+        let succeeded = QueueSummary {
+            results: vec![result("app-1", QueueItemStatus::Succeeded)],
+            aborted: false,
+        };
+        let cleanup_item_failed = CleanupReport {
+            results: vec![rbu_core::CleanupResult {
+                candidate_id: "junk:failed".into(),
+                kind: rbu_core::JunkKind::InstallDirectory,
+                display: r"C:\Program Files\Demo".into(),
+                status: rbu_core::CleanupStatus::Failed,
+                message: "cleanup failed".into(),
+            }],
+            ..CleanupReport::default()
+        };
+        let exit = status_for(&succeeded, Some(&cleanup_item_failed), false, complete);
+        assert_eq!(exit, ExitStatus::Partial);
+        assert_eq!(exit.code(), 3);
+
+        let cleanup_aborted = CleanupReport {
+            aborted: true,
+            ..CleanupReport::default()
+        };
+        let exit = status_for(&succeeded, Some(&cleanup_aborted), false, complete);
+        assert_eq!(exit, ExitStatus::Failure);
+        assert_eq!(exit.code(), 1);
     }
 
     fn plain_uninstall_args() -> UninstallArgs {

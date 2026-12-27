@@ -246,7 +246,7 @@ pub enum GuiEvent {
     /// Native save dialog result: `Ok(Some(path))` saved, `Ok(None)` cancelled.
     PresetSaveFinished(Result<Option<String>, String>),
     /// Native open dialog + parse/resolve result: `Ok(None)` cancelled.
-    PresetLoadFinished(Result<Option<crate::ui::presets_modal::LoadedPreset>, String>),
+    PresetLoadFinished(Result<Option<Box<crate::ui::presets_modal::LoadedPreset>>, String>),
     ProgramFilesReady(ProgramFilesReport),
     ProgramFilesFailed(String),
     ProgramFilesDeleted {
@@ -819,7 +819,9 @@ fn run_worker(ctx: Context, commands: Receiver<GuiCommand>, events: Sender<GuiEv
             }
             GuiCommand::LoadPreset => {
                 let result = match rbu_win32::file_dialog::pick_rbul_preset_file() {
-                    Ok(Some(path)) => load_import_file(&path, &last_apps).map(Some),
+                    Ok(Some(path)) => {
+                        load_import_file(&path, &last_apps).map(|loaded| Some(Box::new(loaded)))
+                    }
                     Ok(None) => Ok(None),
                     Err(error) => Err(format!("Could not open the preset open dialog: {error}")),
                 };
