@@ -216,7 +216,7 @@ fn stages() {
         start.elapsed().as_secs_f64() * 1000.0
     );
 
-    let orphan = OrphanScanner::new(fs.clone(), &paths);
+    let orphan = OrphanScanner::new(fs.clone(), &paths).with_services(registry.clone());
     let start = Instant::now();
     let orphans = orphan.discover(&deduped);
     println!(

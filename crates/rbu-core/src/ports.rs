@@ -262,6 +262,30 @@ pub trait RegistryReader: Send + Sync {
     fn subkeys(&self, key: &RegistryKey) -> Result<Vec<String>, RegistryError>;
     fn values(&self, key: &RegistryKey) -> Result<Vec<RegistryValue>, RegistryError>;
 
+    /// Fallible string lookup for callers that must not treat an unreadable
+    /// key or value as an absent one.
+    fn try_string_value(
+        &self,
+        key: &RegistryKey,
+        name: &str,
+    ) -> Result<Option<String>, RegistryError> {
+        Ok(self
+            .values(key)?
+            .iter()
+            .find(|value| value.name.eq_ignore_ascii_case(name))
+            .and_then(RegistryValue::as_str)
+            .map(str::to_owned))
+    }
+
+    fn string_value(&self, key: &RegistryKey, name: &str) -> Option<String> {
+        self.values(key)
+            .ok()?
+            .iter()
+            .find(|value| value.name.eq_ignore_ascii_case(name))?
+            .as_str()
+            .map(str::to_owned)
+    }
+
     /// Whether a key exists. Implementations should distinguish "not found"
     /// from access denied instead of treating both as missing.
     fn key_exists(&self, key: &RegistryKey) -> Result<bool, RegistryError> {
@@ -314,6 +338,10 @@ pub trait FileSystem: Send + Sync {
     /// PE string scans without loading multi-gigabyte installers.
     fn read_prefix(&self, path: &Path, limit: usize) -> io::Result<Vec<u8>>;
     fn exists(&self, path: &Path) -> bool;
+    /// A service folder is safe to release only if the image is known to be absent.
+    fn may_exist(&self, path: &Path) -> bool {
+        self.exists(path)
+    }
     fn is_dir(&self, path: &Path) -> bool;
     fn file_size(&self, path: &Path) -> Option<u64>;
 
@@ -404,6 +432,10 @@ impl FileSystem for RealFileSystem {
         path.exists()
     }
 
+    fn may_exist(&self, path: &Path) -> bool {
+        may_exist_from_result(path.try_exists())
+    }
+
     fn is_dir(&self, path: &Path) -> bool {
         path.is_dir()
     }
@@ -461,6 +493,10 @@ impl FileSystem for RealFileSystem {
         }
         Ok(entries)
     }
+}
+
+fn may_exist_from_result(result: io::Result<bool>) -> bool {
+    result.unwrap_or(true)
 }
 
 fn strip_verbatim_prefix(path: PathBuf) -> PathBuf {
@@ -919,5 +955,15 @@ mod tests {
                 "code {code:#010x} must not be a sharing violation"
             );
         }
+    }
+
+    #[test]
+    fn may_exist_is_fail_closed_when_an_existence_check_errors() {
+        assert!(!may_exist_from_result(Ok(false)));
+        assert!(may_exist_from_result(Ok(true)));
+        assert!(may_exist_from_result(Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "access denied"
+        ))));
     }
 }

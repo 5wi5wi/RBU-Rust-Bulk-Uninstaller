@@ -119,7 +119,7 @@ impl DiscoveryEngine {
             )),
             Box::new(GogAppProvider::new(sources.registry.clone())),
             Box::new(EaAppProvider::new(sources.registry.clone())),
-            Box::new(UbisoftAppProvider::new(sources.registry)),
+            Box::new(UbisoftAppProvider::new(sources.registry.clone())),
         ];
         if options.include_windows_features {
             providers.push(Box::new(WindowsFeatureProvider::new(
@@ -134,7 +134,7 @@ impl DiscoveryEngine {
             )));
         }
 
-        let orphan = OrphanScanner::new(sources.fs.clone(), paths);
+        let orphan = OrphanScanner::new(sources.fs.clone(), paths).with_services(sources.registry);
         let signatures = SignatureVerification::new(sources.fs.clone(), sources.signature_verifier);
         let heuristics = InstallerHeuristics::new(sources.fs);
         Self::new(providers, Some(orphan), Some(signatures), options).with_heuristics(heuristics)
@@ -729,5 +729,55 @@ mod tests {
             crate::force::force_eligibility(app, false),
             Err(crate::force::ForceIneligibility::MsiRegistration)
         );
+    }
+
+    struct StaticProvider;
+
+    impl AppProvider for StaticProvider {
+        fn name(&self) -> &'static str {
+            "static"
+        }
+
+        fn discover(&self) -> Result<Vec<AppEntry>, ProviderError> {
+            Ok(vec![AppEntry::new(
+                "static:1",
+                "Normal App",
+                crate::model::AppSource::Registry,
+            )])
+        }
+    }
+
+    #[test]
+    fn orphan_service_failure_preserves_normal_provider_apps() {
+        use crate::ports::{RegistryError, RegistryHive, RegistryKey, RegistryView};
+
+        let services_key = RegistryKey::new(
+            RegistryHive::Hklm,
+            RegistryView::Native64,
+            r"SYSTEM\CurrentControlSet\Services",
+        );
+        let registry = Arc::new(
+            MockRegistry::new().with_failure(services_key, RegistryError::new(5, "access denied")),
+        );
+        let fs = Arc::new(InMemoryFileSystem::new());
+        let orphan = OrphanScanner::with_roots(fs, vec![PathBuf::from(r"C:\Program Files")])
+            .with_services(registry);
+        let engine = DiscoveryEngine::new(
+            vec![Box::new(StaticProvider)],
+            Some(orphan),
+            None,
+            DiscoveryOptions {
+                verify_signatures: false,
+                scan_orphans: true,
+                ..DiscoveryOptions::default()
+            },
+        );
+
+        let report = engine.discover();
+        assert_eq!(report.apps.len(), 1);
+        assert_eq!(report.apps[0].display_name, "Normal App");
+        assert_eq!(report.failures.len(), 1);
+        assert_eq!(report.failures[0].provider, "services");
+        assert!(report.failures[0].message.contains("access denied"));
     }
 }
