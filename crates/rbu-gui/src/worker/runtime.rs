@@ -7,8 +7,8 @@ use std::sync::Arc;
 use rbu_core::junk::JunkScanner;
 use rbu_core::ports::{
     ElevationService, FileRemover, FileSystem, FileWriter, KnownFolder, KnownFolderError,
-    RealFileSystem, RealFileWriter, RebootDeleter, RegistryReader, RegistryWriter,
-    RestorePointService, ShortcutResolver, SignatureVerifier,
+    RealFileWriter, RebootDeleter, RegistryReader, RegistryWriter, RestorePointService,
+    ShortcutResolver, SignatureVerifier,
 };
 use rbu_core::providers::{
     AppxAppProvider, ChocolateyAppProvider, EaAppProvider, EpicAppProvider, GogAppProvider,
@@ -60,7 +60,7 @@ impl GuiRuntime {
         let mut paths = SystemPaths::detect_with_registry(registry.as_ref());
         let known_folder_failures = paths.apply_known_folders(&Win32KnownFolders::new());
 
-        let fs: Arc<dyn FileSystem> = Arc::new(RealFileSystem);
+        let fs: Arc<dyn FileSystem> = Arc::new(rbu_win32::Win32FileSystem);
         let registry: Arc<dyn RegistryReader> = registry;
         let shortcuts: Arc<dyn ShortcutResolver> = Arc::new(Win32ShortcutResolver::new());
         let registry_writer: Arc<dyn RegistryWriter> = Arc::new(Win32RegistryWriter::new());
@@ -276,7 +276,8 @@ fn build_discovery_engine(
             paths.windows_dir.clone(),
         )));
     }
-    let orphan = OrphanScanner::new_with_custom_dirs(fs.clone(), paths, custom_folders.to_vec());
+    let orphan = OrphanScanner::new_with_custom_dirs(fs.clone(), paths, custom_folders.to_vec())
+        .with_services(registry.clone());
     let signatures = SignatureVerification::new(fs.clone(), signature_verifier.clone());
     let heuristics = InstallerHeuristics::new(fs.clone());
     DiscoveryEngine::new(providers, Some(orphan), Some(signatures), options)
@@ -309,7 +310,7 @@ mod tests {
     fn startup_engine_skips_components_unless_requested() {
         let paths = SystemPaths::default();
         let registry: Arc<dyn RegistryReader> = Arc::new(Win32Registry::new());
-        let fs: Arc<dyn FileSystem> = Arc::new(RealFileSystem);
+        let fs: Arc<dyn FileSystem> = Arc::new(rbu_win32::Win32FileSystem);
         let verifier: Arc<dyn SignatureVerifier> = Arc::new(Win32SignatureVerifier::new());
         let off = build_discovery_engine(&fs, &registry, &verifier, &paths, &[], false, false);
         let names = off.provider_names();
@@ -333,7 +334,7 @@ mod tests {
     fn opting_in_builds_only_the_requested_component_provider() {
         let paths = SystemPaths::default();
         let registry: Arc<dyn RegistryReader> = Arc::new(Win32Registry::new());
-        let fs: Arc<dyn FileSystem> = Arc::new(RealFileSystem);
+        let fs: Arc<dyn FileSystem> = Arc::new(rbu_win32::Win32FileSystem);
         let verifier: Arc<dyn SignatureVerifier> = Arc::new(Win32SignatureVerifier::new());
         let features = build_discovery_engine(&fs, &registry, &verifier, &paths, &[], true, false);
         let names = features.provider_names();

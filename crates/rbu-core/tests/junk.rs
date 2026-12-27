@@ -539,11 +539,11 @@ fn empty_publisher_folder_is_reported() {
 
 #[test]
 fn registry_value_kinds_are_untouched_by_mock() {
-    let value = RegistryValue {
-        name: "Path".into(),
-        kind: RegistryValueKind::String,
-        data: RegistryData::String("x".into()),
-    };
+    let value = RegistryValue::new(
+        "Path",
+        RegistryValueKind::String,
+        RegistryData::String("x".into()),
+    );
     assert_eq!(value.as_str(), Some("x"));
 }
 

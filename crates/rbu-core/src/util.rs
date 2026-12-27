@@ -26,10 +26,10 @@ pub fn is_launcher_protocol(command: &str) -> bool {
 /// Case- and separator-insensitive key for a Windows path.
 ///
 /// The key is a *lexical* identity, so it must not be fooled by alternate
-/// spellings of the same path: Win32 namespace prefixes (`\\?\`, `\\.\`,
-/// `\\?\UNC\`), forward slashes, repeated separators, `.`/`..` segments, and
-/// the trailing dots or spaces that Win32 strips from each component are all
-/// normalized away without touching the filesystem.
+/// spellings of the same path: Win32 and NT namespace prefixes (`\\?\`,
+/// `\\.\`, `\??\`, `\\?\UNC\`), forward slashes, repeated separators,
+/// `.`/`..` segments, and the trailing dots or spaces that Win32 strips from
+/// each component are all normalized away without touching the filesystem.
 pub fn normalize_path_key(path: &Path) -> String {
     let raw = path.to_string_lossy();
     let raw: Cow<'_, str> = if raw.contains('/') {
@@ -46,19 +46,20 @@ pub fn normalize_path_key(path: &Path) -> String {
 
 /// Remove a Win32 namespace prefix when it names the same file as a normal path.
 ///
-/// `\\?\C:\x` and `\\.\C:\x` are both `C:\x`; `\\?\UNC\server\share` is
-/// `\\server\share`. Device paths such as `\\?\Volume{...}` have no normal-path
-/// equivalent and are left intact so callers can recognize and reject them.
+/// `\\?\C:\x`, `\\.\C:\x` and `\??\C:\x` are all `C:\x`;
+/// `\\?\UNC\server\share` is `\\server\share`. Device paths such as
+/// `\\?\Volume{...}` or `\??\Volume{...}` have no normal-path equivalent and
+/// are left intact so callers can recognize and reject them.
 pub(crate) fn strip_win32_namespace(path: &str) -> String {
     strip_win32_namespace_borrowed(path).into_owned()
 }
 
 /// Borrowing form of [`strip_win32_namespace`]: the common case allocates nothing.
-fn strip_win32_namespace_borrowed(path: &str) -> Cow<'_, str> {
+pub(crate) fn strip_win32_namespace_borrowed(path: &str) -> Cow<'_, str> {
     if let Some(rest) = path.strip_prefix(r"\\?\UNC\") {
         return Cow::Owned(format!(r"\\{rest}"));
     }
-    for prefix in [r"\\?\", r"\\.\"] {
+    for prefix in [r"\\?\", r"\\.\", r"\??\"] {
         if let Some(rest) = path.strip_prefix(prefix) {
             let bytes = rest.as_bytes();
             if bytes.len() >= 2 && bytes[1] == b':' && bytes[0].is_ascii_alphabetic() {
@@ -351,6 +352,13 @@ pub fn stable_path_id(prefix: &str, parts: &[&str]) -> String {
 
 /// Expand `%VAR%` references, leaving unknown variables untouched.
 pub fn expand_env_vars(input: &str) -> String {
+    expand_env_vars_with(input, |variable| std::env::var_os(variable))
+}
+
+pub(crate) fn expand_env_vars_with(
+    input: &str,
+    lookup: impl Fn(&str) -> Option<std::ffi::OsString>,
+) -> String {
     let mut output = String::with_capacity(input.len());
     let mut rest = input;
 
@@ -360,7 +368,7 @@ pub fn expand_env_vars(input: &str) -> String {
         match after.find('%') {
             Some(end) if end > 0 => {
                 let variable = &after[..end];
-                match std::env::var_os(variable) {
+                match lookup(variable) {
                     Some(value) => output.push_str(&value.to_string_lossy()),
                     None => {
                         output.push('%');
@@ -481,7 +489,7 @@ const GENERIC_ROOT_NAMES: [&str; 7] = [
 /// A drive root (`c:\\`), a bare UNC share, and the well-known shared containers
 /// above are rejected; anything narrower is kept, so `d:\\games` still owns the
 /// games installed underneath it.
-pub(crate) fn is_specific_install_root(key: &str) -> bool {
+pub fn is_specific_install_root(key: &str) -> bool {
     let parts: Vec<&str> = key.split('\\').filter(|part| !part.is_empty()).collect();
     match parts.last() {
         Some(name) if parts.len() > 1 => !GENERIC_ROOT_NAMES.contains(name),
@@ -618,6 +626,10 @@ mod tests {
         // A verbatim prefix must not disguise a protected path.
         assert_eq!(
             normalize_path_key(Path::new(r"\\?\C:\Windows\System32")),
+            r"c:\windows\system32"
+        );
+        assert_eq!(
+            normalize_path_key(Path::new(r"\??\C:\Windows\System32")),
             r"c:\windows\system32"
         );
         assert_eq!(

@@ -7,7 +7,8 @@ use serde::Serialize;
 
 use crate::ports::{
     FileWriter, RegistryData, RegistryError, RegistryHive, RegistryKey, RegistryReader,
-    RegistryValue, RegistryValueKind, RegistryView,
+    RegistryValue, RegistryValueKind, RegistryView, REG_BINARY, REG_DWORD, REG_EXPAND_SZ,
+    REG_MULTI_SZ, REG_QWORD, REG_SZ,
 };
 use crate::util::stable_path_id;
 
@@ -65,7 +66,8 @@ impl RegistryBackup {
                 view: key.view,
                 key: key.path.clone(),
                 file: name,
-                note: "REG_EXPAND_SZ values are exported already expanded".into(),
+                note: "Registry values are exported with their original type codes and unexpanded data"
+                    .into(),
             });
         }
         let manifest = BackupManifest {
@@ -131,31 +133,37 @@ fn write_value(output: &mut String, value: &RegistryValue) {
         output.push('"');
     }
     output.push('=');
-    match &value.data {
-        RegistryData::String(text) => {
-            if value.kind == RegistryValueKind::ExpandString {
-                output.push_str("hex(2):");
-                output.push_str(&hex_utf16(text, true));
-            } else {
-                output.push('"');
-                output.push_str(&escape_string(text));
-                output.push('"');
-            }
+    match (value.raw_type, &value.data) {
+        (REG_SZ, RegistryData::String(text))
+            if value.kind == RegistryValueKind::String
+                && value.raw_bytes == utf16_null_terminated(text) =>
+        {
+            output.push('"');
+            output.push_str(&escape_string(text));
+            output.push('"');
         }
-        RegistryData::Dword(number) => {
+        (REG_EXPAND_SZ, _) => {
+            output.push_str("hex(2):");
+            output.push_str(&hex_bytes(&value.raw_bytes));
+        }
+        (REG_DWORD, RegistryData::Dword(number)) if value.raw_bytes.len() == 4 => {
             output.push_str(&format!("dword:{number:08x}"));
         }
-        RegistryData::Qword(number) => {
+        (REG_QWORD, RegistryData::Qword(_)) => {
             output.push_str("hex(b):");
-            output.push_str(&hex_bytes(&number.to_le_bytes()));
+            output.push_str(&hex_bytes(&value.raw_bytes));
         }
-        RegistryData::MultiString(values) => {
+        (REG_MULTI_SZ, RegistryData::MultiString(_)) => {
             output.push_str("hex(7):");
-            output.push_str(&hex_utf16_multi(values));
+            output.push_str(&hex_bytes(&value.raw_bytes));
         }
-        RegistryData::Binary(bytes) => {
+        (REG_BINARY, _) => {
             output.push_str("hex:");
-            output.push_str(&hex_bytes(bytes));
+            output.push_str(&hex_bytes(&value.raw_bytes));
+        }
+        (type_code, _) => {
+            output.push_str(&format!("hex({type_code:x}):"));
+            output.push_str(&hex_bytes(&value.raw_bytes));
         }
     }
     output.push_str("\r\n");
@@ -168,36 +176,16 @@ fn escape_string(text: &str) -> String {
         .replace('\n', "\\n")
 }
 
+fn utf16_null_terminated(text: &str) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    for unit in text.encode_utf16().chain(std::iter::once(0)) {
+        bytes.extend_from_slice(&unit.to_le_bytes());
+    }
+    bytes
+}
+
 fn hex_bytes(bytes: &[u8]) -> String {
     let parts: Vec<String> = bytes.iter().map(|byte| format!("{byte:02x}")).collect();
-    wrap_hex(&parts)
-}
-
-fn hex_utf16(text: &str, null_terminated: bool) -> String {
-    let mut units: Vec<u16> = text.encode_utf16().collect();
-    if null_terminated {
-        units.push(0);
-    }
-    let parts: Vec<String> = units
-        .iter()
-        .flat_map(|unit| unit.to_le_bytes())
-        .map(|byte| format!("{byte:02x}"))
-        .collect();
-    wrap_hex(&parts)
-}
-
-fn hex_utf16_multi(values: &[String]) -> String {
-    let mut units: Vec<u16> = Vec::new();
-    for value in values {
-        units.extend(value.encode_utf16());
-        units.push(0);
-    }
-    units.push(0);
-    let parts: Vec<String> = units
-        .iter()
-        .flat_map(|unit| unit.to_le_bytes())
-        .map(|byte| format!("{byte:02x}"))
-        .collect();
     wrap_hex(&parts)
 }
 
@@ -261,6 +249,7 @@ fn view_tag(view: RegistryView) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ports::REG_NONE;
     use crate::test_support::{dword_value, string_value, MockRegistry};
     use std::sync::{Arc, Mutex};
 
@@ -297,11 +286,11 @@ mod tests {
                 vec![
                     string_value("DisplayName", "Acme \"App\""),
                     dword_value("Flag", 7),
-                    RegistryValue {
-                        name: String::new(),
-                        kind: RegistryValueKind::String,
-                        data: RegistryData::String("default".into()),
-                    },
+                    RegistryValue::new(
+                        String::new(),
+                        RegistryValueKind::String,
+                        RegistryData::String("default".into()),
+                    ),
                 ],
             )
             .with_key(child, vec![]);
@@ -345,6 +334,25 @@ mod tests {
         let writer = MemoryWriter::default();
         let error =
             RegistryBackup::build(&registry, &writer, Path::new(r"C:\Backup"), &[key]).unwrap_err();
+        assert_eq!(error.code, 5);
+        assert!(writer.files.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn read_failure_on_later_key_aborts_before_any_writes() {
+        let first = RegistryKey::new(RegistryHive::Hkcu, RegistryView::Native64, r"Software\Acme");
+        let second = first.child("Bad");
+        let registry = MockRegistry::new()
+            .with_key(first.clone(), vec![string_value("Name", "Acme")])
+            .with_failure(second.clone(), RegistryError::new(5, "access denied"));
+        let writer = MemoryWriter::default();
+        let error = RegistryBackup::build(
+            &registry,
+            &writer,
+            Path::new(r"C:\Backup"),
+            &[first, second],
+        )
+        .unwrap_err();
         assert_eq!(error.code, 5);
         assert!(writer.files.lock().unwrap().is_empty());
     }
@@ -400,34 +408,121 @@ mod tests {
     }
 
     #[test]
-    fn expand_string_is_exported_as_hex_two() {
+    fn expand_string_round_trips_unexpanded_bytes_across_temp_changes() {
         let key = RegistryKey::new(RegistryHive::Hkcu, RegistryView::Native64, r"Software\Acme");
-        let registry = MockRegistry::new().with_key(
-            key.clone(),
-            vec![RegistryValue {
-                name: "Path".into(),
-                kind: RegistryValueKind::ExpandString,
-                data: RegistryData::String(r"C:\Expanded".into()),
-            }],
+        let raw_text = "%TEMP%\\Acme";
+        let raw_bytes = utf16_bytes(raw_text);
+
+        let first = RegistryValue::from_raw_with("Path", REG_EXPAND_SZ, &raw_bytes, |variable| {
+            (variable == "TEMP").then(|| std::ffi::OsString::from(r"C:\TempOne"))
+        });
+        assert_eq!(first.raw_type, REG_EXPAND_SZ);
+        assert_eq!(first.raw_bytes, raw_bytes);
+        assert_eq!(first.as_str(), Some(r"C:\TempOne\Acme"));
+        let first_reg = single_backup(&key, first);
+        assert!(!first_reg.contains(r"C:\TempOne"));
+
+        let second = RegistryValue::from_raw_with("Path", REG_EXPAND_SZ, &raw_bytes, |variable| {
+            (variable == "TEMP").then(|| std::ffi::OsString::from(r"D:\TempTwo"))
+        });
+        assert_eq!(second.as_str(), Some(r"D:\TempTwo\Acme"));
+        let second_reg = single_backup(&key, second);
+
+        assert_eq!(first_reg, second_reg);
+        let decoded = decode_hex_payload(&first_reg, "Path", "hex(2):");
+        assert_eq!(decoded, raw_bytes);
+        assert_eq!(decode_utf16(&decoded), raw_text);
+    }
+
+    #[test]
+    fn reg_none_and_unrecognized_types_keep_type_code() {
+        let key = RegistryKey::new(RegistryHive::Hkcu, RegistryView::Native64, r"Software\Acme");
+        let text = single_backup(&key, RegistryValue::from_raw("None", REG_NONE, &[1, 2, 3]));
+        assert!(text.contains("\"None\"=hex(0):01,02,03\r\n"), "{text}");
+    }
+
+    #[test]
+    fn unrecognized_type_codes_use_lowercase_hex_type() {
+        let key = RegistryKey::new(RegistryHive::Hkcu, RegistryView::Native64, r"Software\Acme");
+        for (type_code, name) in [
+            (5u32, "DwordBigEndian"),
+            (6, "Link"),
+            (8, "ResourceList"),
+            (9, "FullResourceDescriptor"),
+            (10, "Reqs"),
+            (0x1234_abcd, "High"),
+        ] {
+            let text = single_backup(
+                &key,
+                RegistryValue::from_raw(name, type_code, &[0xde, 0xad]),
+            );
+            let expected = format!("\"{name}\"=hex({type_code:x}):de,ad\r\n");
+            assert!(text.contains(&expected), "{text}");
+        }
+    }
+
+    #[test]
+    fn noncanonical_reg_sz_falls_back_to_exact_raw_bytes() {
+        let key = RegistryKey::new(RegistryHive::Hkcu, RegistryView::Native64, r"Software\Acme");
+        let text = single_backup(
+            &key,
+            RegistryValue::from_raw("Raw", REG_SZ, &[0x41, 0x00, 0x42]),
         );
-        let writer = MemoryWriter::default();
-        RegistryBackup::build(&registry, &writer, Path::new(r"C:\Backup"), &[key]).unwrap();
-        let files = writer.files.lock().unwrap();
-        let reg = files
-            .iter()
-            .find(|(path, _)| path.extension().is_some_and(|ext| ext == "reg"))
-            .map(|(_, bytes)| bytes)
-            .unwrap();
-        let text = String::from_utf16(
-            &reg[2..]
-                .as_chunks::<2>()
-                .0
+        assert!(text.contains("\"Raw\"=hex(1):41,00,42\r\n"), "{text}");
+    }
+
+    #[test]
+    fn empty_unrecognized_payload_emits_empty_hex_value() {
+        let key = RegistryKey::new(RegistryHive::Hkcu, RegistryView::Native64, r"Software\Acme");
+        let text = single_backup(&key, RegistryValue::from_raw("Empty", REG_NONE, &[]));
+        assert!(text.contains("\"Empty\"=hex(0):\r\n"), "{text}");
+    }
+
+    #[test]
+    fn malformed_dword_falls_back_to_exact_raw_bytes() {
+        let key = RegistryKey::new(RegistryHive::Hkcu, RegistryView::Native64, r"Software\Acme");
+        let text = single_backup(
+            &key,
+            RegistryValue::from_raw("Wide", REG_DWORD, &[1, 2, 3, 4, 5]),
+        );
+        assert!(
+            text.contains("\"Wide\"=hex(4):01,02,03,04,05\r\n"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn expand_string_keeps_odd_and_unterminated_bytes_verbatim() {
+        let key = RegistryKey::new(RegistryHive::Hkcu, RegistryView::Native64, r"Software\Acme");
+        for (name, bytes) in [
+            ("Odd", vec![0x25, 0x00, 0x05]),
+            ("Unterminated", vec![0x41, 0x00]),
+        ] {
+            let text = single_backup(&key, RegistryValue::from_raw(name, REG_EXPAND_SZ, &bytes));
+            let expected: String = bytes
                 .iter()
-                .map(|&[lo, hi]| u16::from_le_bytes([lo, hi]))
-                .collect::<Vec<_>>(),
-        )
-        .unwrap();
-        assert!(text.contains("\"Path\"=hex(2):"));
+                .map(|byte| format!("{byte:02x}"))
+                .collect::<Vec<_>>()
+                .join(",");
+            assert!(
+                text.contains(&format!("\"{name}\"=hex(2):{expected}\r\n")),
+                "{text}"
+            );
+        }
+    }
+
+    #[test]
+    fn long_hex_values_wrap_and_decode_back_to_raw_bytes() {
+        let key = RegistryKey::new(RegistryHive::Hkcu, RegistryView::Native64, r"Software\Acme");
+        let raw = utf16_bytes("%TEMP%\\Acme\\a-long-path-that-wraps-past-twenty-five-bytes");
+        let text = single_backup(&key, RegistryValue::from_raw("Path", REG_EXPAND_SZ, &raw));
+        assert!(text.contains(",\\\r\n  "), "{text}");
+        let decoded = decode_hex_payload(&text, "Path", "hex(2):");
+        assert_eq!(decoded, raw);
+        assert_eq!(
+            decode_utf16(&decoded),
+            "%TEMP%\\Acme\\a-long-path-that-wraps-past-twenty-five-bytes"
+        );
     }
 
     #[test]
@@ -435,11 +530,11 @@ mod tests {
         let key = RegistryKey::new(RegistryHive::Hkcu, RegistryView::Native64, r"Software\Acme");
         let registry = MockRegistry::new().with_key(
             key.clone(),
-            vec![RegistryValue {
-                name: "Big".into(),
-                kind: RegistryValueKind::Qword,
-                data: RegistryData::Qword(7),
-            }],
+            vec![RegistryValue::new(
+                "Big",
+                RegistryValueKind::Qword,
+                RegistryData::Qword(7),
+            )],
         );
         let writer = MemoryWriter::default();
         RegistryBackup::build(&registry, &writer, Path::new(r"C:\Backup"), &[key]).unwrap();
@@ -459,5 +554,64 @@ mod tests {
         )
         .unwrap();
         assert!(text.contains("\"Big\"=hex(b):07,00,00,00,00,00,00,00"));
+    }
+
+    fn single_backup(key: &RegistryKey, value: RegistryValue) -> String {
+        let registry = MockRegistry::new().with_key(key.clone(), vec![value]);
+        let writer = MemoryWriter::default();
+        let backup = RegistryBackup::build(
+            &registry,
+            &writer,
+            Path::new(r"C:\Backup"),
+            std::slice::from_ref(key),
+        )
+        .unwrap();
+        assert!(!backup.entries[0].note.contains("already expanded"));
+        let files = writer.files.lock().unwrap();
+        reg_text(&files)
+    }
+
+    fn utf16_bytes(text: &str) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        for unit in text.encode_utf16().chain(std::iter::once(0)) {
+            bytes.extend_from_slice(&unit.to_le_bytes());
+        }
+        bytes
+    }
+
+    fn decode_hex_payload(text: &str, name: &str, prefix: &str) -> Vec<u8> {
+        let marker = format!("\"{name}\"={prefix}");
+        let rest = text.split(&marker).nth(1).expect("value marker");
+        let mut payload = String::new();
+        for line in rest.split("\r\n") {
+            if line.starts_with('"') || line.starts_with('[') || line.starts_with('@') {
+                break;
+            }
+            let line = line.strip_suffix('\\').unwrap_or(line);
+            let line = if payload.is_empty() {
+                line
+            } else {
+                line.strip_prefix("  ").unwrap_or(line)
+            };
+            payload.push_str(line);
+        }
+        payload
+            .split(',')
+            .filter(|part| !part.is_empty())
+            .map(|byte| u8::from_str_radix(byte, 16).expect("hex byte"))
+            .collect()
+    }
+
+    fn decode_utf16(bytes: &[u8]) -> String {
+        let mut units: Vec<u16> = bytes
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&[lo, hi]| u16::from_le_bytes([lo, hi]))
+            .collect();
+        while units.last() == Some(&0) {
+            units.pop();
+        }
+        String::from_utf16(&units).unwrap()
     }
 }

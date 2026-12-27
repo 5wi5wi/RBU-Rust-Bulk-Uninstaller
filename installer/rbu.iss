@@ -6,7 +6,7 @@
 ; Build with scripts/build-installer.ps1, or pass the defines to ISCC directly.
 
 #ifndef AppVersion
-  #define AppVersion "0.7.0"
+  #define AppVersion "0.7.1"
 #endif
 #ifndef Arch
   #define Arch "x64"
@@ -79,6 +79,8 @@ Type: dirifempty; Name: "{app}"
 const
   EnvironmentKeyHKCU = 'Environment';
   EnvironmentKeyHKLM = 'SYSTEM\CurrentControlSet\Control\Session Manager\Environment';
+  RbuRegistryKey = 'Software\RBU';
+  OwnedPathValueName = 'OwnedPathEntry';
   SignatureCacheFile = 'sig-cache.v1';
   UpdateTempPrefix = 'rbu-update-';
   ReparsePointAttribute = $400;
@@ -132,22 +134,85 @@ begin
 end;
 
 function AddPathEntry(const Value, Entry: String): String;
+var
+  Rest, Item: String;
+  Separator: Integer;
 begin
   if PathContains(Value, Entry) then
-    Result := Value
-  else if Value = '' then
-    Result := Entry
-  else if Value[Length(Value)] = ';' then
-    Result := Value + Entry
-  else
-    Result := Value + ';' + Entry;
+  begin
+    Result := Value;
+    Exit;
+  end;
+
+  Result := '';
+  Rest := Value;
+  while True do
+  begin
+    Separator := Pos(';', Rest);
+    if Separator > 0 then
+    begin
+      Item := Copy(Rest, 1, Separator - 1);
+      Delete(Rest, 1, Separator);
+    end
+    else
+    begin
+      Item := Rest;
+      Rest := '';
+    end;
+    if Item <> '' then
+    begin
+      if Result <> '' then
+        Result := Result + ';';
+      Result := Result + Item;
+    end;
+    if Separator = 0 then
+      Break;
+  end;
+  if Result <> '' then
+    Result := Result + ';';
+  Result := Result + Entry;
 end;
 
 function RemovePathEntry(const Value, Entry: String): String;
 var
   Rest, Item: String;
-  Separator: Integer;
+  Separator, Matches: Integer;
 begin
+  if Trim(Entry) = '' then
+  begin
+    Result := Value;
+    Exit;
+  end;
+
+  Rest := Value;
+  Matches := 0;
+  while True do
+  begin
+    Separator := Pos(';', Rest);
+    if Separator > 0 then
+    begin
+      Item := Copy(Rest, 1, Separator - 1);
+      Delete(Rest, 1, Separator);
+    end
+    else
+    begin
+      Item := Rest;
+      Rest := '';
+    end;
+    if SamePathEntry(Item, Entry) then
+      Inc(Matches);
+    if Separator = 0 then
+      Break;
+  end;
+
+  if Matches <> 1 then
+  begin
+    if Matches > 1 then
+      Log('Refusing to remove ambiguous PATH entry: ' + Entry);
+    Result := Value;
+    Exit;
+  end;
+
   Rest := Value;
   Result := '';
   while True do
@@ -164,11 +229,14 @@ begin
       Rest := '';
     end;
 
-    if (Item <> '') and (not SamePathEntry(Item, Entry)) then
+    if Item <> '' then
     begin
-      if Result <> '' then
-        Result := Result + ';';
-      Result := Result + Item;
+      if not SamePathEntry(Item, Entry) then
+      begin
+        if Result <> '' then
+          Result := Result + ';';
+        Result := Result + Item;
+      end;
     end;
 
     if Separator = 0 then
@@ -176,64 +244,168 @@ begin
   end;
 end;
 
-procedure UpdatePath(const RootKey: Integer; const SubKey: String; const Entry: String; const Add: Boolean);
+function ReadOwnedPathEntry(const RootKey: Integer): String;
 var
-  Value, NewValue: String;
+  Value: String;
 begin
-  if not RegQueryStringValue(RootKey, SubKey, 'Path', Value) then
-    Value := '';
+  Result := '';
+  if RegQueryStringValue(RootKey, RbuRegistryKey, OwnedPathValueName, Value) then
+    Result := Value;
+end;
 
-  if Add then
-    NewValue := AddPathEntry(Value, Entry)
-  else
-    NewValue := RemovePathEntry(Value, Entry);
-
-  if NewValue = Value then
-    Exit;
-
-  if NewValue = '' then
+function WriteOwnedPathEntry(const RootKey: Integer; const Entry: String): Boolean;
+begin
+  if Entry = '' then
   begin
-    if RootKey = HKCU then
-      RegDeleteValue(HKCU, SubKey, 'Path')
-    else if not RegWriteExpandStringValue(HKLM, SubKey, 'Path', '') then
-      Log('Could not clear PATH under ' + SubKey);
-    Exit;
-  end;
+    if RegValueExists(RootKey, RbuRegistryKey, OwnedPathValueName) then
+      Result := RegDeleteValue(RootKey, RbuRegistryKey, OwnedPathValueName)
+    else
+      Result := True;
+    if Result then
+      RegDeleteKeyIfEmpty(RootKey, RbuRegistryKey);
+  end
+  else
+    Result := RegWriteStringValue(RootKey, RbuRegistryKey, OwnedPathValueName, Entry);
+  if not Result then
+    Log('Could not update PATH ownership under ' + RbuRegistryKey);
+end;
 
-  if not RegWriteExpandStringValue(RootKey, SubKey, 'Path', NewValue) then
+function ReadPathValue(const RootKey: Integer; const SubKey: String; var Value: String;
+  var Exists: Boolean): Boolean;
+begin
+  Result := True;
+  Exists := RegQueryStringValue(RootKey, SubKey, 'Path', Value);
+  if not Exists then
+  begin
+    Value := '';
+    if RegValueExists(RootKey, SubKey, 'Path') then
+    begin
+      Log('Refusing to modify non-string PATH under ' + SubKey);
+      Result := False;
+    end;
+  end;
+end;
+
+function WritePathValue(const RootKey: Integer; const SubKey, Value: String;
+  const Existed: Boolean): Boolean;
+begin
+  if Value = '' then
+  begin
+    if (RootKey = HKCU) and Existed then
+      Result := RegDeleteValue(HKCU, SubKey, 'Path')
+    else if Existed then
+      Result := RegWriteStringValue(RootKey, SubKey, 'Path', '')
+    else
+      Result := True;
+  end
+  else if Existed then
+    // RegWriteStringValue keeps an existing REG_EXPAND_SZ value's type.
+    Result := RegWriteStringValue(RootKey, SubKey, 'Path', Value)
+  else
+    Result := RegWriteExpandStringValue(RootKey, SubKey, 'Path', Value);
+  if not Result then
     Log('Could not update PATH under ' + SubKey);
 end;
 
-procedure CurStepChanged(CurStep: TSetupStep);
+function RestorePathValue(const RootKey: Integer; const SubKey, Value: String;
+  const Existed: Boolean): Boolean;
+begin
+  if Existed then
+    Result := RegWriteStringValue(RootKey, SubKey, 'Path', Value)
+  else if RegValueExists(RootKey, SubKey, 'Path') then
+    Result := RegDeleteValue(RootKey, SubKey, 'Path')
+  else
+    Result := True;
+end;
+
+procedure ReconcilePath(const RootKey: Integer; const SubKey: String; const AddToPath: Boolean);
 var
-  Entry: String;
+  Entry, OwnedEntry, NewOwnedEntry, Value, NewValue: String;
+  Existed: Boolean;
+begin
+  if not ReadPathValue(RootKey, SubKey, Value, Existed) then
+    Exit;
+
+  Entry := ExpandConstant('{app}');
+  OwnedEntry := ReadOwnedPathEntry(RootKey);
+  NewValue := Value;
+  NewOwnedEntry := OwnedEntry;
+
+  if not AddToPath then
+  begin
+    if Trim(OwnedEntry) = '' then
+    begin
+      if RegValueExists(RootKey, RbuRegistryKey, OwnedPathValueName) then
+        WriteOwnedPathEntry(RootKey, '');
+      Exit;
+    end;
+    NewOwnedEntry := '';
+    if PathContains(NewValue, OwnedEntry) then
+      NewValue := RemovePathEntry(NewValue, OwnedEntry);
+  end
+  else
+  begin
+    if Trim(OwnedEntry) = '' then
+    begin
+      NewOwnedEntry := '';
+    end
+    else if not SamePathEntry(OwnedEntry, Entry) then
+    begin
+      if PathContains(NewValue, OwnedEntry) then
+        NewValue := RemovePathEntry(NewValue, OwnedEntry);
+      NewOwnedEntry := '';
+    end;
+
+    if not PathContains(NewValue, Entry) then
+    begin
+      NewValue := AddPathEntry(NewValue, Entry);
+      NewOwnedEntry := Entry;
+    end
+    else if Trim(OwnedEntry) = '' then
+      NewOwnedEntry := '';
+  end;
+
+  if NewOwnedEntry = '' then
+  begin
+    if OwnedEntry <> '' then
+    begin
+      // Drop ownership before touching PATH so a failed write cannot leave a
+      // stale marker that later removes a user re-adding the same path.
+      if not WriteOwnedPathEntry(RootKey, '') then
+        Exit;
+      if NewValue <> Value then
+        if not WritePathValue(RootKey, SubKey, NewValue, Existed) then
+        begin
+          WriteOwnedPathEntry(RootKey, OwnedEntry);
+          Exit;
+        end;
+    end
+    else if RegValueExists(RootKey, RbuRegistryKey, OwnedPathValueName) then
+      WriteOwnedPathEntry(RootKey, '');
+  end
+  else
+  begin
+    if NewValue <> Value then
+      if not WritePathValue(RootKey, SubKey, NewValue, Existed) then
+        Exit;
+    if NewOwnedEntry <> OwnedEntry then
+      if not WriteOwnedPathEntry(RootKey, NewOwnedEntry) then
+      begin
+        if NewValue <> Value then
+          RestorePathValue(RootKey, SubKey, Value, Existed);
+      end;
+  end;
+end;
+
+procedure CurStepChanged(CurStep: TSetupStep);
 begin
   if CurStep <> ssPostInstall then
     Exit;
 
-  Entry := ExpandConstant('{app}');
-  if WizardIsTaskSelected('addtopath') then
-  begin
-    if IsAdminInstallMode then
-    begin
-      UpdatePath(HKLM, EnvironmentKeyHKLM, Entry, True);
-      UpdatePath(HKCU, EnvironmentKeyHKCU, Entry, False);
-    end
-    else
-    begin
-      UpdatePath(HKCU, EnvironmentKeyHKCU, Entry, True);
-    end;
-  end
+  if IsAdminInstallMode then
+    ReconcilePath(HKLM, EnvironmentKeyHKLM, WizardIsTaskSelected('addtopath'))
   else
-  begin
-    if IsAdminInstallMode then
-    begin
-      UpdatePath(HKLM, EnvironmentKeyHKLM, Entry, False);
-      UpdatePath(HKCU, EnvironmentKeyHKCU, Entry, False);
-    end
-    else
-      UpdatePath(HKCU, EnvironmentKeyHKCU, Entry, False);
-  end;
+    ReconcilePath(HKCU, EnvironmentKeyHKCU, WizardIsTaskSelected('addtopath'));
 end;
 
 function RbuLocalRoot: String;
@@ -419,17 +591,16 @@ end;
 
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
 var
-  Entry, LocalRoot, RoamingRoot: String;
+  LocalRoot, RoamingRoot: String;
   PurgeData: Boolean;
 begin
   if CurUninstallStep <> usUninstall then
     Exit;
 
-  Entry := ExpandConstant('{app}');
   if IsAdminInstallMode then
-    UpdatePath(HKLM, EnvironmentKeyHKLM, Entry, False)
+    ReconcilePath(HKLM, EnvironmentKeyHKLM, False)
   else
-    UpdatePath(HKCU, EnvironmentKeyHKCU, Entry, False);
+    ReconcilePath(HKCU, EnvironmentKeyHKCU, False);
 
   CleanupLegacyTempUpdaters;
 

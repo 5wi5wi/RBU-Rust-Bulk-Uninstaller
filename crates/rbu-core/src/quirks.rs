@@ -669,11 +669,7 @@ fn command_exe_name(raw: &str) -> Option<String> {
 }
 
 fn has_msi_text(text: &str) -> bool {
-    text.contains("msiexec") || text.contains("windowsinstaller") || contains_msi_guid(text)
-}
-
-pub(crate) fn contains_msi_guid(text: &str) -> bool {
-    extract_guid(text).is_some()
+    text.contains("msiexec") || text.contains("windowsinstaller")
 }
 
 pub(crate) fn extract_guid(text: &str) -> Option<String> {
@@ -1276,5 +1272,19 @@ mod tests {
             Some("{AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE}")
         );
         assert_eq!(extract_guid(r#"setup.exe "{not-a-guid}""#), None);
+    }
+
+    #[test]
+    fn package_cache_guid_does_not_force_msi_classification() {
+        let entry = app(
+            "Acme",
+            AppSource::Registry,
+            r#""C:\Users\alice\AppData\Local\Package Cache\{30059be3-c3e7-498c-86cb-425573924f5b}\Acme-1.11.0-windows-x64-setup.exe" /uninstall"#,
+        );
+        assert_ne!(infer_installer_type(&entry), InstallerType::Msi);
+        assert_eq!(
+            infer_installer_type_with_markers(&entry, &["WixBundle"]),
+            InstallerType::Burn
+        );
     }
 }

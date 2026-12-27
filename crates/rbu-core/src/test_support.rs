@@ -13,6 +13,7 @@ use crate::ports::{
 pub struct MockRegistry {
     values: Arc<Mutex<HashMap<RegistryKey, Vec<RegistryValue>>>>,
     keys: Arc<Mutex<HashSet<RegistryKey>>>,
+    last_write_dates: Arc<Mutex<HashMap<RegistryKey, time::Date>>>,
     failures: Arc<Mutex<HashMap<RegistryKey, RegistryError>>>,
 }
 
@@ -24,6 +25,11 @@ impl MockRegistry {
     pub fn with_key(self, key: RegistryKey, values: Vec<RegistryValue>) -> Self {
         self.keys.lock().unwrap().insert(key.clone());
         self.values.lock().unwrap().insert(key, values);
+        self
+    }
+
+    pub fn with_last_write_date(self, key: RegistryKey, date: time::Date) -> Self {
+        self.last_write_dates.lock().unwrap().insert(key, date);
         self
     }
 
@@ -75,14 +81,18 @@ impl RegistryReader for MockRegistry {
         }
         Ok(self.keys.lock().unwrap().contains(key))
     }
+
+    fn last_write_date(&self, key: &RegistryKey) -> Option<time::Date> {
+        self.last_write_dates.lock().unwrap().get(key).copied()
+    }
 }
 
 pub fn string_value(name: &str, value: &str) -> RegistryValue {
-    RegistryValue {
-        name: name.to_string(),
-        kind: RegistryValueKind::String,
-        data: RegistryData::String(value.to_string()),
-    }
+    RegistryValue::new(
+        name,
+        RegistryValueKind::String,
+        RegistryData::String(value.to_string()),
+    )
 }
 
 /// In-memory shell-known folder resolver.
@@ -123,10 +133,29 @@ impl KnownFolders for MockKnownFolders {
 }
 
 pub fn dword_value(name: &str, value: u32) -> RegistryValue {
-    RegistryValue {
-        name: name.to_string(),
-        kind: RegistryValueKind::Dword,
-        data: RegistryData::Dword(value),
+    RegistryValue::new(name, RegistryValueKind::Dword, RegistryData::Dword(value))
+}
+
+/// Sets an environment variable and restores it when dropped.
+pub struct EnvGuard {
+    key: &'static str,
+    previous: Option<std::ffi::OsString>,
+}
+
+impl EnvGuard {
+    pub fn set(key: &'static str, value: &str) -> Self {
+        let previous = std::env::var_os(key);
+        std::env::set_var(key, value);
+        Self { key, previous }
+    }
+}
+
+impl Drop for EnvGuard {
+    fn drop(&mut self) {
+        match &self.previous {
+            Some(value) => std::env::set_var(self.key, value),
+            None => std::env::remove_var(self.key),
+        }
     }
 }
 

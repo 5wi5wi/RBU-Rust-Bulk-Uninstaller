@@ -461,11 +461,7 @@ pub fn load_state(path: &Path) -> LoadOutcome {
             },
         },
         Err(error) if error.kind() == io::ErrorKind::NotFound => LoadOutcome {
-            state: PersistedState {
-                group_by: GroupBy::Recent,
-                classic_bcu_row_tint: true,
-                ..Default::default()
-            },
+            state: PersistedState::default(),
             warning: None,
         },
         Err(error) => LoadOutcome {
@@ -1055,14 +1051,9 @@ mod tests {
     fn missing_file_uses_defaults() {
         let dir = tempfile::tempdir().unwrap();
         let loaded = load_state(&dir.path().join("missing.json"));
-        assert_eq!(
-            loaded.state,
-            PersistedState {
-                group_by: GroupBy::Recent,
-                classic_bcu_row_tint: true,
-                ..Default::default()
-            }
-        );
+        assert_eq!(loaded.state, PersistedState::default());
+        assert_eq!(loaded.state.group_by, GroupBy::None);
+        assert!(!loaded.state.classic_bcu_row_tint);
         assert!(loaded.state.show_treemap);
         assert!(loaded.warning.is_none());
     }
@@ -1118,19 +1109,26 @@ mod tests {
     }
 
     #[test]
-    fn recent_is_the_first_run_default_but_explicit_none_is_preserved() {
+    fn flat_grouping_is_the_first_run_default_and_saved_choices_are_preserved() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("gui-state.json");
         let fresh = load_state(&path).state;
-        assert_eq!(fresh.group_by, GroupBy::Recent);
+        assert_eq!(fresh.group_by, GroupBy::None);
         assert_eq!(fresh.sort.key, crate::state::sort::SortKey::Name);
         assert!(fresh.sort.ascending && fresh.filters.hide_system);
         assert!(!fresh.filters.show_windows_features && !fresh.filters.show_windows_updates);
-        assert!(fresh.classic_bcu_row_tint);
+        assert!(!fresh.classic_bcu_row_tint);
+        let recent = PersistedState {
+            group_by: GroupBy::Recent,
+            classic_bcu_row_tint: true,
+            ..fresh
+        };
+        save_state(&path, &recent).unwrap();
+        assert_eq!(load_state(&path).state, recent);
         let custom = PersistedState {
             group_by: GroupBy::InstallDate,
             classic_bcu_row_tint: false,
-            ..fresh
+            ..PersistedState::default()
         };
         save_state(&path, &custom).unwrap();
         assert_eq!(load_state(&path).state, custom);

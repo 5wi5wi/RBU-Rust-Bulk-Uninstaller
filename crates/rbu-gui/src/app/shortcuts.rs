@@ -226,6 +226,9 @@ mod tests {
             flat_rows: crate::state::grouping::FlatRowsCache::default(),
             enrichment_active: false,
             enrichment_generation: 0,
+            pending_storage: Vec::new(),
+            storage_table_rect: None,
+            storage_map_rect: None,
             windows_features_loading: false,
             windows_updates_loading: false,
             windows_features_loaded: false,
@@ -646,11 +649,7 @@ mod tests {
         let ctx = egui::Context::default();
         let mut app = test_app(&ctx);
         let mut recent = AppEntry::new("new", "New", rbu_core::AppSource::Registry);
-        recent.install_date = Some(
-            time::OffsetDateTime::now_local()
-                .unwrap_or_else(|_| time::OffsetDateTime::now_utc())
-                .date(),
-        );
+        recent.install_date = Some(rbu_win32::local_today());
         app.model.set_apps(vec![
             recent,
             AppEntry::new("old", "Old", rbu_core::AppSource::Msi),

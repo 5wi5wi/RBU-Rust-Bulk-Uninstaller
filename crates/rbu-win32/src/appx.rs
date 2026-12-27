@@ -94,9 +94,10 @@ fn package_logo(root: &std::path::Path, scheme: &str, path: &str) -> Option<Stri
     let mut parts = logo.components();
     if !matches!(parts.next(), Some(Component::Prefix(p)) if matches!(p.kind(), Prefix::Disk(_)))
         || parts.next() != Some(Component::RootDir)
-        || !parts.all(
-            |c| matches!(c, Component::Normal(n) if !n.to_string_lossy().contains([':', '\0'])),
-        )
+        || !parts.all(|c| match c {
+            Component::Normal(n) => crate::local_file::is_safe_component(&n.to_string_lossy()),
+            _ => false,
+        })
         || !logo.extension()?.eq_ignore_ascii_case("png")
     {
         return None;
@@ -168,7 +169,7 @@ fn package_info(package: &Package, include_frameworks: bool) -> Option<AppxPacka
     let install_date = package
         .InstalledDate()
         .ok()
-        .and_then(|stamp| crate::local_install_date(stamp.UniversalTime));
+        .and_then(|stamp| crate::local_date_from_filetime(stamp.UniversalTime));
     let display_icon = install_location.as_ref().and_then(|root| {
         let logo = package.Logo().ok()?;
         let scheme = logo.SchemeName().ok()?.to_string();
@@ -232,6 +233,8 @@ mod logo_tests {
             "/C:/a/../x.png",
             "C:relative.png",
             "/C:/exe.dll",
+            "/C:/CON.png",
+            "/C:/folder/final. ",
         ] {
             assert!(package_logo(root, "file", path).is_none(), "{path}");
         }

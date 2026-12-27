@@ -13,11 +13,13 @@ mod com;
 pub mod elevation;
 pub mod error;
 pub mod file_dialog;
+pub mod file_system;
 pub mod http;
 pub mod icon;
 pub mod job;
 pub mod known_folders;
 mod local_file;
+mod local_time;
 pub mod monitor;
 pub mod msi;
 pub mod optional_features;
@@ -31,20 +33,11 @@ pub mod restore;
 pub mod shortcut;
 pub mod signature;
 pub mod startup;
+pub mod storage;
 pub mod update;
 pub mod windows_update;
 
 mod winrt;
-
-fn local_install_date(ticks: i64) -> Option<time::Date> {
-    let seconds = ticks.div_euclid(10_000_000) - 11_644_473_600;
-    let instant = time::OffsetDateTime::from_unix_timestamp(seconds).ok()?;
-    if seconds <= 0 || instant > time::OffsetDateTime::now_utc() {
-        return None;
-    }
-    let offset = time::UtcOffset::local_offset_at(instant).unwrap_or(time::UtcOffset::UTC);
-    Some(instant.to_offset(offset).date())
-}
 
 mod notify {
     use windows::Win32::Foundation::HWND;
@@ -264,8 +257,10 @@ pub use appx_remover::Win32AppxRemover;
 pub use elevation::Win32Elevation;
 pub use error::Win32Error;
 pub use file_dialog::{save_export_file, ExportFileFormat};
+pub use file_system::Win32FileSystem;
 pub use icon::{IconImage, Win32IconExtractor};
 pub use known_folders::{desktop_directory, Win32KnownFolders};
+pub use local_time::{local_date_from_filetime, local_date_from_system_time, local_today};
 pub use monitor::{centered_position, primary_work_area, rect_is_on_any_monitor, ScreenRect};
 pub use msi::Win32MsiProducts;
 pub use optional_features::Win32OptionalFeatures;

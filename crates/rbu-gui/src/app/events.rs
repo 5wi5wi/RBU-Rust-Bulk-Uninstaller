@@ -55,6 +55,7 @@ impl RbuApp {
                 Err(std::sync::mpsc::TryRecvError::Empty) => break,
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => {
                     self.enrichment_active = false;
+                    self.pending_storage.clear();
                     self.windows_features_loading = false;
                     self.windows_updates_loading = false;
                     if self.scanning
@@ -109,6 +110,7 @@ impl RbuApp {
                 GuiEvent::ScanStarted => {
                     self.scanning = true;
                     self.enrichment_active = false;
+                    self.pending_storage.clear();
                 }
                 GuiEvent::AppsLoaded(report) => {
                     let count = report.apps.len();
@@ -212,6 +214,7 @@ impl RbuApp {
                 }
                 GuiEvent::EnrichmentStarted { generation } => {
                     self.enrichment_active = true;
+                    self.pending_storage.clear();
                     self.enrichment_generation = generation;
                     ctx.request_repaint();
                 }
@@ -229,16 +232,9 @@ impl RbuApp {
                 }
                 // Diagnostic only: no toast spam, and stale generations are ignored.
                 GuiEvent::EnrichmentSignatureFailed { .. } => {}
-                GuiEvent::EnrichmentSize {
-                    app_id,
-                    generation,
-                    bytes,
-                } => {
-                    if self.enrichment_active
-                        && generation == self.enrichment_generation
-                        && self.model.apply_estimated_size(&app_id, bytes)
-                    {
-                        ctx.request_repaint();
+                GuiEvent::EnrichmentSizes { generation, sizes } => {
+                    if self.enrichment_active && generation == self.enrichment_generation {
+                        self.pending_storage.extend(sizes);
                     }
                 }
                 GuiEvent::EnrichmentFinished { generation } => {
@@ -400,7 +396,7 @@ impl RbuApp {
                     self.preset_dialog_open = false;
                     match result {
                         Ok(Some(loaded)) => {
-                            self.preset_modal.open_loaded(loaded);
+                            self.preset_modal.open_loaded(*loaded);
                         }
                         Ok(None) => self.set_status("Preset load cancelled"),
                         Err(message) => self.set_error(message),
@@ -565,8 +561,44 @@ impl RbuApp {
                 }
             }
         }
+        self.flush_storage(ctx);
         if self.engine_ready && self.scanning {
             ctx.request_repaint_after(Duration::from_millis(100));
+        }
+    }
+
+    fn flush_storage(&mut self, ctx: &egui::Context) {
+        if self.pending_storage.is_empty() {
+            return;
+        }
+        // Don't let a measurement move a row under a pending click. When
+        // size determines the order, apply the scan as a single change.
+        let changes_order = self.model.sort.key == crate::state::sort::SortKey::Size
+            || self.group_by == crate::state::table_prefs::GroupBy::Size;
+        let map_active = ctx.input(|i| {
+            i.pointer.any_down()
+                || i.pointer
+                    .hover_pos()
+                    .is_some_and(|pos| self.storage_map_rect.is_some_and(|rect| rect.contains(pos)))
+        });
+        if map_active
+            || changes_order
+                && (self.enrichment_active
+                    || ctx.input(|i| {
+                        i.pointer.any_down()
+                            || i.pointer.hover_pos().is_some_and(|pos| {
+                                self.storage_table_rect
+                                    .is_some_and(|rect| rect.contains(pos))
+                            })
+                    }))
+        {
+            return;
+        }
+        if self
+            .model
+            .apply_storage(std::mem::take(&mut self.pending_storage))
+        {
+            ctx.request_repaint();
         }
     }
 
@@ -669,6 +701,9 @@ mod tests {
             flat_rows: crate::state::grouping::FlatRowsCache::default(),
             enrichment_active: false,
             enrichment_generation: 0,
+            pending_storage: Vec::new(),
+            storage_table_rect: None,
+            storage_map_rect: None,
             windows_features_loading: false,
             windows_updates_loading: false,
             windows_features_loaded: false,
@@ -970,6 +1005,99 @@ mod tests {
     }
 
     #[test]
+    fn size_order_changes_once_after_scan_and_pointer_leaves_table() {
+        let ctx = egui::Context::default();
+        let (mut app, _tx) = test_app(&ctx);
+        let mut a = AppEntry::new("a", "A", AppSource::Registry);
+        a.estimated_size_bytes = Some(1);
+        let mut b = AppEntry::new("b", "B", AppSource::Registry);
+        b.estimated_size_bytes = Some(2);
+        app.model.sort.key = SortKey::Size;
+        app.model.sort.ascending = true;
+        app.model.set_apps(vec![a, b]);
+        app.model.toggle_selection("a");
+        app.enrichment_active = true;
+        app.pending_storage.push((
+            "a".into(),
+            rbu_core::model::DiskUsage {
+                program: 10,
+                ..Default::default()
+            },
+        ));
+        app.flush_storage(&ctx);
+        assert_eq!(app.model.filtered_indices, vec![0, 1]);
+        app.enrichment_active = false;
+        app.storage_table_rect = Some(egui::Rect::from_min_size(
+            egui::Pos2::ZERO,
+            egui::vec2(100., 100.),
+        ));
+        let _ = ctx.run_ui(
+            egui::RawInput {
+                events: vec![egui::Event::PointerMoved(egui::pos2(10., 10.))],
+                ..Default::default()
+            },
+            |_| app.flush_storage(&ctx),
+        );
+        assert_eq!(app.model.filtered_indices, vec![0, 1]);
+        let _ = ctx.run_ui(
+            egui::RawInput {
+                events: vec![egui::Event::PointerMoved(egui::pos2(120., 120.))],
+                ..Default::default()
+            },
+            |_| app.flush_storage(&ctx),
+        );
+        assert_eq!(app.model.filtered_indices, vec![1, 0]);
+        assert!(app.model.selected.contains("a"));
+        assert!(app.pending_storage.is_empty());
+    }
+
+    #[test]
+    fn deferred_storage_applies_after_view_switch_or_treemap_close() {
+        let ctx = egui::Context::default();
+        let (mut app, _tx) = test_app(&ctx);
+        let mut a = AppEntry::new("a", "A", AppSource::Registry);
+        a.estimated_size_bytes = Some(1);
+        app.model.sort.key = SortKey::Size;
+        app.model.set_apps(vec![a]);
+        app.pending_storage.push((
+            "a".into(),
+            rbu_core::model::DiskUsage {
+                program: 10,
+                ..Default::default()
+            },
+        ));
+        let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(100., 100.));
+        app.storage_table_rect = Some(rect);
+        app.storage_map_rect = Some(rect);
+        let _ = ctx.run_ui(
+            egui::RawInput {
+                events: vec![egui::Event::PointerMoved(egui::pos2(10., 10.))],
+                ..Default::default()
+            },
+            |_| app.flush_storage(&ctx),
+        );
+        assert!(!app.pending_storage.is_empty());
+        assert_eq!(
+            app.model.app("a").unwrap().footprint_bytes(),
+            Some(1),
+            "the batch waits while the pointer hovers the table"
+        );
+        // draw() clears both rects before rendering the next view; a tab
+        // switch or a closed treemap therefore lets the held batch apply.
+        app.storage_table_rect = None;
+        app.storage_map_rect = None;
+        let _ = ctx.run_ui(
+            egui::RawInput {
+                events: vec![egui::Event::PointerMoved(egui::pos2(10., 10.))],
+                ..Default::default()
+            },
+            |_| app.flush_storage(&ctx),
+        );
+        assert!(app.pending_storage.is_empty());
+        assert_eq!(app.model.app("a").unwrap().footprint_bytes(), Some(10));
+    }
+
+    #[test]
     fn stale_enrichment_events_are_ignored_and_current_generation_applies() {
         let ctx = egui::Context::default();
         let (mut app, event_tx) = test_app(&ctx);
@@ -996,10 +1124,15 @@ mod tests {
             })
             .unwrap();
         event_tx
-            .send(GuiEvent::EnrichmentSize {
-                app_id: "alpha".to_owned(),
+            .send(GuiEvent::EnrichmentSizes {
                 generation: 3,
-                bytes: 9_999,
+                sizes: vec![(
+                    "alpha".to_owned(),
+                    rbu_core::model::DiskUsage {
+                        program: 9_999,
+                        ..Default::default()
+                    },
+                )],
             })
             .unwrap();
         app.drain_events(&ctx);
@@ -1007,7 +1140,7 @@ mod tests {
             app.model.app("alpha").unwrap().certificate_status,
             rbu_core::CertificateStatus::Unchecked
         );
-        assert_eq!(app.model.app("alpha").unwrap().estimated_size_bytes, None);
+        assert_eq!(app.model.app("alpha").unwrap().footprint_bytes(), None);
         assert_eq!(app.model.visible_total_bytes(), 0);
 
         // Matching-generation results apply incrementally.
@@ -1019,10 +1152,15 @@ mod tests {
             })
             .unwrap();
         event_tx
-            .send(GuiEvent::EnrichmentSize {
-                app_id: "alpha".to_owned(),
+            .send(GuiEvent::EnrichmentSizes {
                 generation: 4,
-                bytes: 4_096,
+                sizes: vec![(
+                    "alpha".to_owned(),
+                    rbu_core::model::DiskUsage {
+                        program: 4_096,
+                        ..Default::default()
+                    },
+                )],
             })
             .unwrap();
         event_tx
@@ -1038,7 +1176,7 @@ mod tests {
             rbu_core::CertificateStatus::Valid
         );
         assert_eq!(
-            app.model.app("alpha").unwrap().estimated_size_bytes,
+            app.model.app("alpha").unwrap().footprint_bytes(),
             Some(4_096)
         );
         assert_eq!(app.model.visible_total_bytes(), 4_096);
@@ -1666,7 +1804,7 @@ mod tests {
         let (mut app, event_tx, command_rx) = test_app_with_commands(&ctx);
         app.preset_dialog_open = true;
         event_tx
-            .send(GuiEvent::PresetLoadFinished(Ok(Some(
+            .send(GuiEvent::PresetLoadFinished(Ok(Some(Box::new(
                 crate::ui::presets_modal::LoadedPreset::from_rbul(
                     rbu_core::RbulPreset {
                         version: 1,
@@ -1683,10 +1821,11 @@ mod tests {
                         explicit: vec![0],
                         matched: Vec::new(),
                         missing: Vec::new(),
+                        ambiguous: Vec::new(),
                         selected: vec![0],
                     },
                 ),
-            ))))
+            )))))
             .unwrap();
         app.drain_events(&ctx);
         assert!(!app.preset_dialog_open);
@@ -1695,6 +1834,67 @@ mod tests {
             !app.wizard.open,
             "loading a preset must never start uninstalling"
         );
+        assert!(command_rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn applying_preset_selects_only_unambiguous_matches_and_warns_about_ambiguity() {
+        let ctx = egui::Context::default();
+        let (mut app, _event_tx, command_rx) = test_app_with_commands(&ctx);
+        app.model.set_apps(vec![
+            AppEntry::new("a", "Acme Editor", AppSource::Registry),
+            AppEntry::new("b", "Acme Editor", AppSource::Registry),
+            AppEntry::new("c", "Unique App", AppSource::Registry),
+        ]);
+        let reference = |id: &str, name: &str| rbu_core::PresetApp {
+            id: id.into(),
+            name: name.into(),
+            publisher: None,
+            source: None,
+        };
+        let mixed = rbu_core::RbulPreset {
+            version: 1,
+            name: None,
+            filters: rbu_core::PresetFilters::default(),
+            apps: vec![
+                reference("old", "Acme Editor"),
+                reference("c", "Unique App"),
+            ],
+        };
+        let resolution = rbu_core::resolve_preset(&mixed, &app.model.apps);
+        app.apply_loaded_preset(crate::ui::presets_modal::LoadedPreset::from_rbul(
+            mixed, resolution,
+        ));
+        assert_eq!(
+            app.model.selected,
+            std::collections::BTreeSet::from(["c".to_string()])
+        );
+        assert_eq!(
+            app.status.as_ref().expect("apply status").text,
+            "Preset applied: 1 matched app(s) selected; 1 ambiguous reference(s) left unselected"
+        );
+        assert!(!app.wizard.open);
+        assert!(command_rx.try_recv().is_err());
+
+        app.model.selected.clear();
+        app.status = None;
+        let ambiguous_only = rbu_core::RbulPreset {
+            version: 1,
+            name: None,
+            filters: rbu_core::PresetFilters::default(),
+            apps: vec![reference("old", "Acme Editor")],
+        };
+        let resolution = rbu_core::resolve_preset(&ambiguous_only, &app.model.apps);
+        app.apply_loaded_preset(crate::ui::presets_modal::LoadedPreset::from_rbul(
+            ambiguous_only,
+            resolution,
+        ));
+        assert!(app.model.selected.is_empty());
+        assert_eq!(
+            app.status.as_ref().expect("blocked apply status").text,
+            "Preset not applied: 1 ambiguous reference(s) need an exact installed app id"
+        );
+        assert!(!app.wizard.open);
         assert!(command_rx.try_recv().is_err());
     }
 
