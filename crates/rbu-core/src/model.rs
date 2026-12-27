@@ -128,6 +128,10 @@ pub struct AppEntry {
     pub installer_type: InstallerType,
     pub architecture: Architecture,
     pub is_system_component: bool,
+    /// True when any deduplicated member was an MSI registration. Keeps Force
+    /// Uninstall blocked even when a visible Burn bundle wins the merge.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub msi_registered: bool,
     pub is_orphaned: bool,
     pub certificate_status: CertificateStatus,
     pub source: AppSource,
@@ -153,6 +157,7 @@ impl AppEntry {
             installer_type: InstallerType::Unknown,
             architecture: Architecture::Neutral,
             is_system_component: false,
+            msi_registered: false,
             is_orphaned: false,
             certificate_status: CertificateStatus::Unchecked,
             source,
@@ -214,6 +219,10 @@ impl AppEntry {
     }
 }
 
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
 fn display_icon_path(icon: &str) -> Option<std::path::PathBuf> {
     let trimmed = icon.trim();
     if trimmed.is_empty() {
@@ -245,6 +254,20 @@ fn app_path_drive(path: &std::path::Path) -> Option<char> {
     (!is_system_binary)
         .then(|| extract_drive_letter(&raw))
         .flatten()
+}
+
+/// Result of a full discovery run.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DiscoveryReport {
+    pub apps: Vec<AppEntry>,
+    pub failures: Vec<ProviderFailure>,
+}
+
+/// A provider that failed without aborting the rest of discovery.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProviderFailure {
+    pub provider: String,
+    pub message: String,
 }
 
 #[cfg(test)]
@@ -363,18 +386,4 @@ mod tests {
         relative.install_location = Some(r"Apps\Local".into());
         assert_eq!(relative.install_drive(), None);
     }
-}
-
-/// Result of a full discovery run.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct DiscoveryReport {
-    pub apps: Vec<AppEntry>,
-    pub failures: Vec<ProviderFailure>,
-}
-
-/// A provider that failed without aborting the rest of discovery.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ProviderFailure {
-    pub provider: String,
-    pub message: String,
 }

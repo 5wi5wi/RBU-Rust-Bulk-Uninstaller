@@ -48,6 +48,7 @@ impl LoadedPreset {
             explicit: selected.clone(),
             matched: Vec::new(),
             missing: result.unmatched_rules,
+            ambiguous: Vec::new(),
             selected,
         };
         let preset = RbulPreset {
@@ -108,6 +109,7 @@ pub fn show(ctx: &Context, state: &mut PresetModalState, apps: &[AppEntry]) -> P
             .collect()
     };
     let has_matches = !resolution.selected.is_empty();
+    let ambiguous_count = resolution.ambiguous.len();
 
     let keys = modal::show_with_keys(
         ctx,
@@ -133,6 +135,13 @@ pub fn show(ctx: &Context, state: &mut PresetModalState, apps: &[AppEntry]) -> P
                     resolution.selected.len(),
                     resolution.missing.len()
                 )
+            } else if ambiguous_count > 0 {
+                format!(
+                    "{} app reference(s) in preset \u{00b7} {} matched installed app(s) \u{00b7} {} ambiguous",
+                    preset.apps.len(),
+                    resolution.selected.len(),
+                    ambiguous_count
+                )
             } else {
                 format!(
                     "{} app reference(s) in preset \u{00b7} {} matched installed app(s)",
@@ -152,6 +161,17 @@ pub fn show(ctx: &Context, state: &mut PresetModalState, apps: &[AppEntry]) -> P
                     ),
                 );
             }
+            if !resolution.ambiguous.is_empty() {
+                ui.add_space(8.0);
+                notice(
+                    ui,
+                    Tone::Warning,
+                    &format!(
+                        "{} preset app reference(s) matched multiple installed apps. They were left unselected; use an exact installed app id in the preset to choose one.",
+                        ambiguous_count
+                    ),
+                );
+            }
             ui.add_space(8.0);
             if has_matches {
                 section_title(ui, "Matched apps");
@@ -164,29 +184,55 @@ pub fn show(ctx: &Context, state: &mut PresetModalState, apps: &[AppEntry]) -> P
                         }
                     });
             } else {
-                notice(
-                    ui,
-                    Tone::Warning,
-                    "No installed apps match this preset. Nothing will be selected.",
-                );
+                let no_match = if ambiguous_count > 0 {
+                    "No uniquely matched installed apps. Resolve the ambiguous references to select apps."
+                } else {
+                    "No installed apps match this preset. Nothing will be selected."
+                };
+                notice(ui, Tone::Warning, no_match);
             }
-            if !resolution.missing.is_empty() {
+            if !resolution.missing.is_empty() || ambiguous_count > 0 {
                 ui.add_space(8.0);
-                section_title(
-                    ui,
-                    if is_bcul {
-                        "Unmatched rules"
-                    } else {
-                        "Missing from this PC"
-                    },
-                );
-                ui.add_space(4.0);
                 egui::ScrollArea::vertical()
                     .id_salt("preset-missing-apps")
                     .max_height(180.0)
                     .show(ui, |ui| {
-                        for name in &resolution.missing {
-                            ui.label(RichText::new(name).size(11.5).color(tokens.warning));
+                        if !resolution.ambiguous.is_empty() {
+                            section_title(ui, "Ambiguous references");
+                            ui.add_space(4.0);
+                            for ambiguous in &resolution.ambiguous {
+                                let name = ambiguous.reference.name.trim();
+                                let label = if name.is_empty() {
+                                    ambiguous.reference.id.clone()
+                                } else {
+                                    format!("{} (preset id {})", name, ambiguous.reference.id)
+                                };
+                                ui.label(
+                                    RichText::new(format!(
+                                        "{label}: {}",
+                                        ambiguous.candidate_ids.join(", ")
+                                    ))
+                                    .size(11.5)
+                                    .color(tokens.warning),
+                                );
+                            }
+                            if !resolution.missing.is_empty() {
+                                ui.add_space(8.0);
+                            }
+                        }
+                        if !resolution.missing.is_empty() {
+                            section_title(
+                                ui,
+                                if is_bcul {
+                                    "Unmatched rules"
+                                } else {
+                                    "Missing from this PC"
+                                },
+                            );
+                            ui.add_space(4.0);
+                            for name in &resolution.missing {
+                                ui.label(RichText::new(name).size(11.5).color(tokens.warning));
+                            }
                         }
                     });
             }
@@ -206,7 +252,11 @@ pub fn show(ctx: &Context, state: &mut PresetModalState, apps: &[AppEntry]) -> P
                     let apply_button = if has_matches {
                         apply_button
                     } else {
-                        apply_button.on_disabled_hover_text("No installed apps match this preset")
+                        apply_button.on_disabled_hover_text(if ambiguous_count > 0 {
+                            "Resolve ambiguous preset entries before applying"
+                        } else {
+                            "No installed apps match this preset"
+                        })
                     };
                     if apply_button.clicked() {
                         apply = true;
@@ -269,6 +319,7 @@ mod tests {
                 explicit: vec![0],
                 matched: Vec::new(),
                 missing: vec!["Missing App".into()],
+                ambiguous: Vec::new(),
                 selected: vec![0],
             },
             is_bcul: false,
@@ -326,6 +377,132 @@ mod tests {
         });
         assert!(out.apply.is_none(), "opening the modal must not apply");
         assert!(state.open);
+    }
+
+    #[test]
+    fn ambiguous_preset_lists_candidates_in_both_themes_and_layouts() {
+        use crate::test_support::{paint, texts, THEMES};
+        use rbu_core::{AmbiguousPresetMatch, AppSource as TestSource};
+
+        for (width, height) in [(960.0, 600.0), (1280.0, 800.0)] {
+            for theme in THEMES {
+                let apps = vec![
+                    AppEntry::new("a", "Acme Editor", TestSource::Registry),
+                    AppEntry::new("b", "Acme Editor", TestSource::Registry),
+                ];
+                let reference = PresetApp {
+                    id: "old".into(),
+                    name: "Acme Editor".into(),
+                    publisher: None,
+                    source: None,
+                };
+                let mut state = PresetModalState {
+                    open: true,
+                    loaded: Some(LoadedPreset {
+                        preset: RbulPreset {
+                            version: 1,
+                            name: Some("Ambiguous preset".into()),
+                            filters: PresetFilters::default(),
+                            apps: vec![reference.clone()],
+                        },
+                        resolution: PresetResolution {
+                            explicit: Vec::new(),
+                            matched: Vec::new(),
+                            missing: Vec::new(),
+                            ambiguous: vec![AmbiguousPresetMatch {
+                                reference,
+                                candidate_ids: vec!["a".into(), "b".into()],
+                            }],
+                            selected: Vec::new(),
+                        },
+                        is_bcul: false,
+                        ignored_rules: Vec::new(),
+                    }),
+                };
+                let shapes = paint(width, height, theme, |ui| {
+                    let _ = show(ui.ctx(), &mut state, &apps);
+                });
+                let labels = texts(&shapes);
+                let all = labels
+                    .iter()
+                    .map(|(text, _)| text.as_str())
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                for expected in [
+                    "1 ambiguous",
+                    "Ambiguous references",
+                    "Acme Editor (preset id old): a, b",
+                    "Apply preset",
+                    "Cancel",
+                ] {
+                    assert!(
+                        all.contains(expected),
+                        "{theme:?} {width}x{height}: missing {expected:?} in {all:?}"
+                    );
+                }
+                for expected in ["Apply preset", "Cancel"] {
+                    let (_, rect) = labels
+                        .iter()
+                        .find(|(text, _)| text == expected)
+                        .unwrap_or_else(|| {
+                            panic!("{theme:?} {width}x{height}: missing footer button {expected:?}")
+                        });
+                    assert!(
+                        rect.left() >= 0.0
+                            && rect.top() >= 0.0
+                            && rect.right() <= width
+                            && rect.bottom() <= height,
+                        "{theme:?} {width}x{height}: {expected} escaped the viewport: {rect:?}"
+                    );
+                }
+
+                // Stress the bounded body with matches, missing refs and ambiguities all present.
+                let loaded = state.loaded.as_mut().expect("loaded preset");
+                loaded.preset.apps = (0..20)
+                    .map(|index| PresetApp {
+                        id: format!("old-{index:02}"),
+                        name: "Acme Editor".into(),
+                        publisher: None,
+                        source: None,
+                    })
+                    .collect();
+                loaded.resolution.selected = vec![0];
+                loaded.resolution.explicit = vec![0];
+                loaded.resolution.missing = (0..40)
+                    .map(|index| format!("Missing Application With A Long Vendor Name {index:02}"))
+                    .collect();
+                loaded.resolution.ambiguous = (0..20)
+                    .map(|index| AmbiguousPresetMatch {
+                        reference: PresetApp {
+                            id: format!("old-{index:02}"),
+                            name: "Acme Editor".into(),
+                            publisher: None,
+                            source: None,
+                        },
+                        candidate_ids: vec!["a".into(), "b".into()],
+                    })
+                    .collect();
+                let shapes = paint(width, height, theme, |ui| {
+                    let _ = show(ui.ctx(), &mut state, &apps);
+                });
+                let labels = texts(&shapes);
+                for expected in ["Apply preset", "Cancel"] {
+                    let (_, rect) = labels
+                        .iter()
+                        .find(|(text, _)| text == expected)
+                        .unwrap_or_else(|| {
+                            panic!("{theme:?} {width}x{height}: missing footer button {expected:?}")
+                        });
+                    assert!(
+                        rect.left() >= 0.0
+                            && rect.top() >= 0.0
+                            && rect.right() <= width
+                            && rect.bottom() <= height,
+                        "{theme:?} {width}x{height}: {expected} escaped the viewport: {rect:?}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]

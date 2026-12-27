@@ -266,14 +266,14 @@ mod tests {
         let registry = MockRegistry::new()
             .with_key(
                 service.clone(),
-                vec![RegistryValue {
-                    name: "ImagePath".into(),
-                    kind: RegistryValueKind::ExpandString,
-                    data: crate::ports::RegistryData::String(format!(
+                vec![RegistryValue::new(
+                    "ImagePath",
+                    RegistryValueKind::ExpandString,
+                    crate::ports::RegistryData::String(format!(
                         "\"{}\\acme.exe\" /service",
                         install.display()
                     )),
-                }],
+                )],
             )
             .with_key(root, vec![]);
         let mut failures = Vec::new();

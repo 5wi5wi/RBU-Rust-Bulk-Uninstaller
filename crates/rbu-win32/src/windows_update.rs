@@ -320,19 +320,15 @@ mod tests {
     use rbu_core::ports::{RegistryData, RegistryValueKind};
 
     fn text(name: &str, value: &str) -> RegistryValue {
-        RegistryValue {
-            name: name.into(),
-            kind: RegistryValueKind::String,
-            data: RegistryData::String(value.into()),
-        }
+        RegistryValue::new(
+            name,
+            RegistryValueKind::String,
+            RegistryData::String(value.into()),
+        )
     }
 
     fn dword(name: &str, value: u32) -> RegistryValue {
-        RegistryValue {
-            name: name.into(),
-            kind: RegistryValueKind::Dword,
-            data: RegistryData::Dword(value),
-        }
+        RegistryValue::new(name, RegistryValueKind::Dword, RegistryData::Dword(value))
     }
 
     #[test]

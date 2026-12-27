@@ -273,6 +273,7 @@ impl RbuApp {
     }
 
     pub(super) fn apply_loaded_preset(&mut self, loaded: ui::presets_modal::LoadedPreset) {
+        let ambiguous_count = loaded.resolution.ambiguous.len();
         let ids: Vec<String> = loaded
             .resolution
             .selected
@@ -281,7 +282,13 @@ impl RbuApp {
             .map(|app| app.id.clone())
             .collect();
         if ids.is_empty() {
-            self.set_status("Preset has no installed apps to select");
+            if ambiguous_count > 0 {
+                self.set_status(format!(
+                    "Preset not applied: {ambiguous_count} ambiguous reference(s) need an exact installed app id"
+                ));
+            } else {
+                self.set_status("Preset has no installed apps to select");
+            }
             return;
         }
         if self.tab != Tab::Applications {
@@ -295,10 +302,18 @@ impl RbuApp {
         if let Some(first) = ids.first() {
             self.scroll_to_focused = Some(ScrollRequest::centered(first.clone()));
         }
-        self.set_status(format!(
-            "Preset applied: {} matched app(s) selected",
-            ids.len()
-        ));
+        if ambiguous_count > 0 {
+            self.set_status(format!(
+                "Preset applied: {} matched app(s) selected; {} ambiguous reference(s) left unselected",
+                ids.len(),
+                ambiguous_count
+            ));
+        } else {
+            self.set_status(format!(
+                "Preset applied: {} matched app(s) selected",
+                ids.len()
+            ));
+        }
     }
 
     pub(super) fn apply_hide(&mut self, ids: Vec<String>) {

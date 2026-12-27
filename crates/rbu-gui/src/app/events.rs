@@ -400,7 +400,7 @@ impl RbuApp {
                     self.preset_dialog_open = false;
                     match result {
                         Ok(Some(loaded)) => {
-                            self.preset_modal.open_loaded(loaded);
+                            self.preset_modal.open_loaded(*loaded);
                         }
                         Ok(None) => self.set_status("Preset load cancelled"),
                         Err(message) => self.set_error(message),
@@ -1666,7 +1666,7 @@ mod tests {
         let (mut app, event_tx, command_rx) = test_app_with_commands(&ctx);
         app.preset_dialog_open = true;
         event_tx
-            .send(GuiEvent::PresetLoadFinished(Ok(Some(
+            .send(GuiEvent::PresetLoadFinished(Ok(Some(Box::new(
                 crate::ui::presets_modal::LoadedPreset::from_rbul(
                     rbu_core::RbulPreset {
                         version: 1,
@@ -1683,10 +1683,11 @@ mod tests {
                         explicit: vec![0],
                         matched: Vec::new(),
                         missing: Vec::new(),
+                        ambiguous: Vec::new(),
                         selected: vec![0],
                     },
                 ),
-            ))))
+            )))))
             .unwrap();
         app.drain_events(&ctx);
         assert!(!app.preset_dialog_open);
@@ -1695,6 +1696,67 @@ mod tests {
             !app.wizard.open,
             "loading a preset must never start uninstalling"
         );
+        assert!(command_rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn applying_preset_selects_only_unambiguous_matches_and_warns_about_ambiguity() {
+        let ctx = egui::Context::default();
+        let (mut app, _event_tx, command_rx) = test_app_with_commands(&ctx);
+        app.model.set_apps(vec![
+            AppEntry::new("a", "Acme Editor", AppSource::Registry),
+            AppEntry::new("b", "Acme Editor", AppSource::Registry),
+            AppEntry::new("c", "Unique App", AppSource::Registry),
+        ]);
+        let reference = |id: &str, name: &str| rbu_core::PresetApp {
+            id: id.into(),
+            name: name.into(),
+            publisher: None,
+            source: None,
+        };
+        let mixed = rbu_core::RbulPreset {
+            version: 1,
+            name: None,
+            filters: rbu_core::PresetFilters::default(),
+            apps: vec![
+                reference("old", "Acme Editor"),
+                reference("c", "Unique App"),
+            ],
+        };
+        let resolution = rbu_core::resolve_preset(&mixed, &app.model.apps);
+        app.apply_loaded_preset(crate::ui::presets_modal::LoadedPreset::from_rbul(
+            mixed, resolution,
+        ));
+        assert_eq!(
+            app.model.selected,
+            std::collections::BTreeSet::from(["c".to_string()])
+        );
+        assert_eq!(
+            app.status.as_ref().expect("apply status").text,
+            "Preset applied: 1 matched app(s) selected; 1 ambiguous reference(s) left unselected"
+        );
+        assert!(!app.wizard.open);
+        assert!(command_rx.try_recv().is_err());
+
+        app.model.selected.clear();
+        app.status = None;
+        let ambiguous_only = rbu_core::RbulPreset {
+            version: 1,
+            name: None,
+            filters: rbu_core::PresetFilters::default(),
+            apps: vec![reference("old", "Acme Editor")],
+        };
+        let resolution = rbu_core::resolve_preset(&ambiguous_only, &app.model.apps);
+        app.apply_loaded_preset(crate::ui::presets_modal::LoadedPreset::from_rbul(
+            ambiguous_only,
+            resolution,
+        ));
+        assert!(app.model.selected.is_empty());
+        assert_eq!(
+            app.status.as_ref().expect("blocked apply status").text,
+            "Preset not applied: 1 ambiguous reference(s) need an exact installed app id"
+        );
+        assert!(!app.wizard.open);
         assert!(command_rx.try_recv().is_err());
     }
 

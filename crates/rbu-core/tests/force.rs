@@ -356,7 +356,7 @@ fn abort_before_force_pre_hook_skips_hook_removal_and_post_hook() {
         writer.clone(),
         remover.clone(),
     );
-    let (queue, events) = ForceQueue::new(vec![app], force_options(root), deps);
+    let (queue, events) = ForceQueue::new(vec![app.clone()], vec![app], force_options(root), deps);
     events.control.send(QueueControl::Abort).unwrap();
     let summary = queue.run();
     assert!(summary.aborted, "message: {:?}", summary.results[0].message);
@@ -389,7 +389,12 @@ fn abort_during_force_pre_hook_terminates_hook_and_stops_queue() {
         writer.clone(),
         remover.clone(),
     );
-    let (queue, events) = ForceQueue::new(vec![alpha, beta], force_options(root), deps);
+    let (queue, events) = ForceQueue::new(
+        vec![alpha.clone(), beta.clone()],
+        vec![alpha, beta],
+        force_options(root),
+        deps,
+    );
     let handle = std::thread::spawn(move || queue.run());
     loop {
         match events.events.recv_timeout(Duration::from_secs(5)).unwrap() {
@@ -443,7 +448,7 @@ fn terminate_hung_during_force_pre_hook_fails_cleanly_without_hanging() {
         writer.clone(),
         remover.clone(),
     );
-    let (queue, events) = ForceQueue::new(vec![app], force_options(root), deps);
+    let (queue, events) = ForceQueue::new(vec![app.clone()], vec![app], force_options(root), deps);
     let handle = std::thread::spawn(move || queue.run());
     loop {
         match events.events.recv_timeout(Duration::from_secs(5)).unwrap() {
@@ -505,6 +510,7 @@ fn abort_midway_through_force_stages_skips_removal_and_post_hook() {
     let control = FakeControl::with_process(42);
     let (queue, events) = ForceQueue::new(
         vec![alpha.clone(), beta],
+        vec![alpha.clone()],
         options,
         force_deps(
             root,
@@ -567,7 +573,7 @@ fn force_removal_runs_stages_backs_up_registry_and_runs_post_hook() {
     );
     let mut options = force_options(root);
     options.auto_kill_locking_processes = true;
-    let (queue, _events) = ForceQueue::new(vec![app.clone()], options, deps);
+    let (queue, _events) = ForceQueue::new(vec![app.clone()], vec![app.clone()], options, deps);
     let summary = queue.run();
     assert!(
         !summary.aborted,
@@ -620,7 +626,12 @@ fn force_removal_accepts_an_8_3_short_path_install_location() {
             canonical: root.to_path_buf(),
         }),
     );
-    let (queue, _events) = ForceQueue::new(vec![app.clone()], force_options(root), deps);
+    let (queue, _events) = ForceQueue::new(
+        vec![app.clone()],
+        vec![app.clone()],
+        force_options(root),
+        deps,
+    );
 
     let summary = queue.run();
 
