@@ -18,6 +18,8 @@ const PROTECTED_PREFIXES: &[&str] = &[
     r"software\microsoft\windows",
     r"software\microsoft\windows nt",
     r"software\classes",
+    r"software\registeredapplications",
+    r"software\wow6432node\registeredapplications",
     r"software\policies",
     r"software\microsoft\windows\currentversion\run",
     r"software\wow6432node\microsoft",
@@ -88,6 +90,40 @@ fn normalize_registry_path(path: &str) -> String {
     path.replace('/', "\\").trim_matches('\\').to_lowercase()
 }
 
+/// Whether a reviewed, empty key may be removed without risking a shared root.
+///
+/// Empty-key cleanup only targets a direct `Software\<app>` child or one
+/// scheme under `UrlAssociations`. Everything else, including protected
+/// subtrees and registry roots, is refused.
+pub fn empty_key_removal_allowed(path: &str) -> bool {
+    let path = normalize_registry_path(path);
+    let clean_leaf = |leaf: &str| {
+        !leaf.is_empty()
+            && leaf != "."
+            && leaf != ".."
+            && !leaf.ends_with(['.', ' '])
+            && !leaf.contains(['\\', '/', ':', '\0'])
+            && !leaf.chars().any(char::is_control)
+    };
+    if let Some(leaf) = path.strip_prefix(r"software\") {
+        if !leaf.contains('\\') {
+            return clean_leaf(leaf)
+                && !matches!(
+                    leaf,
+                    "microsoft"
+                        | "windows"
+                        | "classes"
+                        | "registeredapplications"
+                        | "policies"
+                        | "wow6432node"
+                        | "clients"
+                );
+        }
+    }
+    path.strip_prefix(r"software\microsoft\windows\shell\associations\urlassociations\")
+        .is_some_and(|scheme| clean_leaf(scheme) && !scheme.contains('\\'))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -102,6 +138,45 @@ mod tests {
             r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\{11111111-1111-1111-1111-111111111111}",
         ));
         app
+    }
+
+    #[test]
+    fn empty_key_removal_only_allows_reviewed_leaves() {
+        for allowed in [
+            r"Software\Demo",
+            r"Software\Demo-Production",
+            r"Software\Microsoft\Windows\Shell\Associations\UrlAssociations\demo",
+            r"SOFTWARE\Microsoft\Windows\Shell\Associations\UrlAssociations\com.demo+app",
+        ] {
+            assert!(
+                empty_key_removal_allowed(allowed),
+                "{allowed} must be allowed"
+            );
+        }
+        for refused in [
+            "",
+            r"Software",
+            r"Software\",
+            r"Software\Microsoft",
+            r"Software\Windows",
+            r"Software\Classes",
+            r"Software\Policies",
+            r"Software\RegisteredApplications",
+            r"Software\WOW6432Node",
+            r"Software\Clients",
+            r"Software\Demo\Nested",
+            r"System\CurrentControlSet",
+            r"Software\Microsoft\Windows\Shell\Associations\UrlAssociations",
+            r"Software\Microsoft\Windows\Shell\Associations\UrlAssociations\..\demo",
+            r"Software\Microsoft\Windows\Shell\Associations\UrlAssociations\a\b",
+            r"Software\Demo.",
+            r"Software\Demo ",
+        ] {
+            assert!(
+                !empty_key_removal_allowed(refused),
+                "{refused} must be refused"
+            );
+        }
     }
 
     #[test]

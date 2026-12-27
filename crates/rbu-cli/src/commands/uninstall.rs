@@ -212,6 +212,7 @@ pub fn run(args: UninstallArgs, context: &Context) -> Result<ExitStatus, Command
             level,
             args.dry_run,
             args.delete_on_reboot,
+            args.include_app_data,
             &discovered.apps,
             &summary,
             context,
@@ -719,6 +720,7 @@ fn run_cleanup(
     level: ConfidenceLevel,
     dry_run: bool,
     delete_on_reboot: bool,
+    include_app_data: bool,
     apps: &[rbu_core::AppEntry],
     summary: &QueueSummary,
     context: &Context,
@@ -739,6 +741,7 @@ fn run_cleanup(
         allow_questionable: level <= ConfidenceLevel::Questionable,
         delete_mode: DeleteMode::RecycleBin,
         delete_on_reboot,
+        include_app_data,
         backup_root,
         dry_run,
         ..CleanupOptions::default()
@@ -848,6 +851,14 @@ fn render_text_summary(
                 output::cell(&result.display),
                 output::cell(&result.message),
             ));
+        }
+        let kept = cleanup
+            .results
+            .iter()
+            .filter(|item| item.message == "application data requires explicit selection")
+            .count();
+        if kept > 0 {
+            text.push_str(&format!("Kept {kept} application data folder(s). Review their contents before using --include-app-data.\n"));
         }
         if cleanup.reboot_recommended() {
             text.push_str(&format!(
@@ -1038,6 +1049,7 @@ mod tests {
             source: None,
             quiet: false,
             remove_junk: None,
+            include_app_data: false,
             restore_point: false,
             kill_locking: false,
             delete_on_reboot: false,
@@ -1058,6 +1070,7 @@ mod tests {
             source: None,
             quiet: false,
             remove_junk: None,
+            include_app_data: false,
             restore_point: false,
             kill_locking: false,
             delete_on_reboot: false,
@@ -1557,6 +1570,7 @@ mod tests {
             source: None,
             quiet: false,
             remove_junk: None,
+            include_app_data: false,
             restore_point: false,
             kill_locking: false,
             delete_on_reboot: false,

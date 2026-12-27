@@ -285,3 +285,9 @@ pub use update::{
     spawn_portable_update, InstallerLaunch, StagingGuard, UpdateLaunchError,
 };
 pub use windows_update::Win32WindowsUpdates;
+
+pub fn double_click_interval() -> std::time::Duration {
+    // SAFETY: GetDoubleClickTime only reads the current Windows mouse setting.
+    let ms = unsafe { windows::Win32::UI::Input::KeyboardAndMouse::GetDoubleClickTime() };
+    std::time::Duration::from_millis(u64::from(ms))
+}

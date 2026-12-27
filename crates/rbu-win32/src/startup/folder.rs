@@ -1,16 +1,24 @@
 //! Startup-folder entries and their reversible rename convention.
 
 use std::fs;
+use std::os::windows::fs::MetadataExt;
 use std::path::{Component, Path, PathBuf};
 
 use rbu_core::ports::ShortcutResolver;
 use rbu_core::{
     StartupEntry, StartupError, StartupFailure, StartupListing, StartupScope, StartupSource,
 };
+use windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
 
 use crate::shortcut::Win32ShortcutResolver;
 
 const DISABLED_SUFFIX: &str = ".rbu-disabled";
+
+/// Display path for the file removed by a Startup folder deletion.
+pub fn startup_file(entry: &StartupEntry) -> PathBuf {
+    let suffix = if entry.enabled { "" } else { DISABLED_SUFFIX };
+    PathBuf::from(&entry.location).join(format!("{}{suffix}", entry.name))
+}
 
 #[derive(Debug, Clone)]
 pub(super) struct StartupFolders {
@@ -81,14 +89,34 @@ impl StartupFolders {
                     original_path.to_string_lossy().into_owned()
                 };
 
-                listing.entries.push(StartupEntry::new(
+                let mut entry = StartupEntry::new(
                     name,
                     command,
                     StartupSource::StartupFolder,
                     scope,
                     enabled,
                     root.to_string_lossy().into_owned(),
-                ));
+                );
+                if !enabled {
+                    // The registration keeps its original name across toggles.
+                    // Inspect the renamed file, never the now-absent original.
+                    let actual = item.path();
+                    let target = if original_path
+                        .extension()
+                        .is_some_and(|ext| ext.eq_ignore_ascii_case("lnk"))
+                    {
+                        Win32ShortcutResolver::new().resolve(&actual).ok()
+                    } else {
+                        Some(actual)
+                    };
+                    if let Some(target) = target {
+                        super::targets::resolve_folder_target(&mut entry, target);
+                    }
+                } else {
+                    let target = PathBuf::from(&entry.command);
+                    super::targets::resolve_folder_target(&mut entry, target);
+                }
+                listing.entries.push(entry);
             }
         }
         listing
@@ -131,7 +159,11 @@ impl StartupFolders {
         fs::rename(from, to).map_err(io_error)
     }
 
-    pub(super) fn delete(&self, entry: &StartupEntry) -> Result<(), StartupError> {
+    pub(super) fn delete(
+        &self,
+        entry: &StartupEntry,
+        backup_root: &std::path::Path,
+    ) -> Result<(), StartupError> {
         let root = self.root_for(entry)?;
         let name = validate_name(&entry.name)?;
         let path = if entry.enabled {
@@ -139,7 +171,49 @@ impl StartupFolders {
         } else {
             root.join(format!("{name}{DISABLED_SUFFIX}"))
         };
-        fs::remove_file(&path).map_err(io_error)
+        use std::os::windows::fs::OpenOptionsExt;
+        use std::os::windows::io::AsRawHandle;
+        use windows::Win32::Foundation::{GENERIC_READ, HANDLE};
+        use windows::Win32::Storage::FileSystem::{
+            FileDispositionInfo, SetFileInformationByHandle, DELETE, FILE_DISPOSITION_INFO,
+            FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_DELETE, FILE_SHARE_READ,
+        };
+        let file = fs::File::options()
+            .access_mode(GENERIC_READ.0 | DELETE.0)
+            .share_mode(FILE_SHARE_READ.0 | FILE_SHARE_DELETE.0)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0)
+            .open(&path)
+            .map_err(io_error)?;
+        let meta = file.metadata().map_err(io_error)?;
+        if !meta.is_file() || meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0 {
+            return Err(StartupError::new(
+                0,
+                "Cannot back up a redirected Startup item.",
+            ));
+        }
+        super::backup::save(backup_root, entry, "item.bin", &file).map_err(io_error)?;
+        let disposition = FILE_DISPOSITION_INFO { DeleteFile: true };
+        // SAFETY: `file` is an open handle with DELETE access and the disposition
+        // lives through this call. Marking it for deletion on close removes the
+        // exact file object that was just backed up, not a later path occupant.
+        unsafe {
+            SetFileInformationByHandle(
+                HANDLE(file.as_raw_handle()),
+                FileDispositionInfo,
+                &disposition as *const FILE_DISPOSITION_INFO as *const std::ffi::c_void,
+                std::mem::size_of::<FILE_DISPOSITION_INFO>() as u32,
+            )
+        }
+        .map_err(|error| StartupError::new(error.code().0, format!("startup folder: {error}")))?;
+        drop(file);
+        match fs::symlink_metadata(&path) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(io_error(error)),
+            Ok(_) => Err(StartupError::new(
+                0,
+                "Windows still reports this Startup file.",
+            )),
+        }
     }
 
     fn roots(&self) -> [(Option<&Path>, StartupScope); 2] {
@@ -165,6 +239,18 @@ impl StartupFolders {
                 -1,
                 format!("startup folder location mismatch: {}", entry.location),
             ));
+        }
+        // shortcut: this root/ancestor check is path-based, so a same-user swap
+        // between the check and the later open is not closed; use handle-relative
+        // opens if untrusted AppData writers are in scope.
+        for ancestor in root.ancestors() {
+            let meta = fs::symlink_metadata(ancestor).map_err(io_error)?;
+            if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0 {
+                return Err(StartupError::new(
+                    0,
+                    "Cannot use a redirected Startup folder.",
+                ));
+            }
         }
         Ok(root)
     }
@@ -200,7 +286,7 @@ fn validate_name(name: &str) -> Result<&str, StartupError> {
     let mut components = Path::new(name).components();
     let valid = matches!(components.next(), Some(Component::Normal(_)))
         && components.next().is_none()
-        && !name.contains(['\\', '/', ':']);
+        && crate::local_file::is_safe_component(name);
     if !valid {
         return Err(StartupError::new(
             -1,
@@ -275,6 +361,31 @@ mod tests {
     }
 
     #[test]
+    fn disabled_files_do_not_probe_the_absent_original_name() {
+        for name in ["Example.exe", "Example.bat", "Unreadable.lnk"] {
+            let temp = tempfile::tempdir().unwrap();
+            let store = folders(temp.path());
+            let original = temp.path().join(name);
+            std::fs::write(&original, b"").unwrap();
+            let initial = store.entries().entries.remove(0);
+            store.set_enabled(&initial, false).unwrap();
+            let disabled = store.entries().entries.remove(0);
+            assert!(!disabled.enabled);
+            assert_eq!(initial.id, disabled.id);
+            assert_eq!(disabled.command, original.to_string_lossy());
+            assert_eq!(disabled.missing_target, None);
+            if name.ends_with(".lnk") {
+                assert_eq!(disabled.launch_path, None);
+            } else {
+                assert_eq!(
+                    disabled.launch_path,
+                    Some(temp.path().join(format!("{name}{DISABLED_SUFFIX}")))
+                );
+            }
+        }
+    }
+
+    #[test]
     fn disable_enable_and_delete_round_trip() {
         let temp = tempfile::tempdir().unwrap();
         let path = temp.path().join("alpha.exe");
@@ -297,7 +408,18 @@ mod tests {
         assert!(path.exists());
         assert!(!temp.path().join("alpha.exe.rbu-disabled").exists());
 
-        store.delete(&entry).unwrap();
+        assert!(store.delete(&entry, &path).is_err());
+        assert!(path.exists());
+        let backups = temp.path().join("backups");
+        let bytes = fs::read(&path).unwrap();
+        store.delete(&entry, &backups).unwrap();
+        let saved = fs::read_dir(backups)
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        assert_eq!(fs::read(saved.join("item.bin")).unwrap(), bytes);
         assert!(!path.exists());
     }
 
@@ -313,6 +435,26 @@ mod tests {
             true,
             temp.path().to_string_lossy(),
         );
-        assert!(store.delete(&entry).is_err());
+        assert!(store.delete(&entry, temp.path()).is_err());
+    }
+
+    #[test]
+    fn rejects_reserved_device_names() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = folders(temp.path());
+        for name in ["CON", "con.txt", "LPT1", "COM¹.png", "NUL"] {
+            let entry = StartupEntry::new(
+                name,
+                "",
+                StartupSource::StartupFolder,
+                StartupScope::User,
+                true,
+                temp.path().to_string_lossy(),
+            );
+            assert!(
+                store.delete(&entry, temp.path()).is_err(),
+                "{name} must be rejected"
+            );
+        }
     }
 }

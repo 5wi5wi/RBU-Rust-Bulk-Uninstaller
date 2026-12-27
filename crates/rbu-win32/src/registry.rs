@@ -290,16 +290,57 @@ impl RegistryWriter for Win32RegistryWriter {
             return Err(registry_error(result));
         }
         drop(target);
+        delete_leaf(key, parent_path, leaf)
+    }
 
-        let parent = RegistryKey::new(key.hive, key.view, parent_path);
-        let parent = open_key_with_access(&parent, delete_key_parent_access())?;
+    fn delete_empty_key(&self, key: &RegistryKey) -> Result<(), RegistryError> {
+        if !rbu_core::safety::empty_key_removal_allowed(&key.path) {
+            return Err(RegistryError::new(
+                -1,
+                "Refusing to delete a shared or protected registry key",
+            ));
+        }
+        let (parent, leaf) =
+            split_key_path(&key.path).ok_or_else(|| RegistryError::new(-1, "Invalid key"))?;
+        let reader = Win32Registry::new();
+        let handle = open_key(key)?;
+        let parent = open_key_with_access(
+            &RegistryKey::new(key.hive, key.view, parent),
+            delete_key_parent_access(),
+        )?;
         let leaf = to_wide(leaf);
-        // SAFETY: `parent` is an open ancestor handle, `leaf` is a
-        // null-terminated direct child name, and the explicit view is passed so
-        // 32/64-bit redirection matches the handle used above. `RegDeleteKeyExW`
-        // opens that child itself with DELETE, so the parent handle's rights do
-        // not take part in the deletion.
-        let result = unsafe {
+        let (mut children, mut values) = (0, 0);
+        // SAFETY: both out parameters belong to this call. Query both counts
+        // on the same live handle, including the unnamed default value.
+        let status = unsafe {
+            windows::Win32::System::Registry::RegQueryInfoKeyW(
+                handle.0,
+                None,
+                None,
+                None,
+                Some(&mut children),
+                None,
+                None,
+                Some(&mut values),
+                None,
+                None,
+                None,
+                None,
+            )
+        };
+        if status != ERROR_SUCCESS {
+            return Err(registry_error(status));
+        }
+        if children != 0 || values != 0 {
+            return Err(RegistryError::new(-1, "Registry key is no longer empty"));
+        }
+        // RegDeleteKeyExW fails while any handle to the child is still open.
+        drop(handle);
+        // SAFETY: only the reviewed direct child is addressed. No recursion: a
+        // subkey created after the count check makes this call fail.
+        // shortcut: a value added between the count check and this call is
+        // deleted with the key; registry deletion has no atomic empty check.
+        let status = unsafe {
             RegDeleteKeyExW(
                 parent.0,
                 PCWSTR(leaf.as_ptr()),
@@ -307,11 +348,63 @@ impl RegistryWriter for Win32RegistryWriter {
                 None,
             )
         };
-        if result != ERROR_SUCCESS {
-            return Err(registry_error(result));
+        if status != ERROR_SUCCESS {
+            return Err(registry_error(status));
+        }
+        if reader.key_exists(key)? {
+            return Err(RegistryError::new(-1, "Registry key is still present"));
         }
         Ok(())
     }
+
+    fn delete_matching_value(
+        &self,
+        key: &RegistryKey,
+        value: &RegistryValue,
+    ) -> Result<(), RegistryError> {
+        if value.name.is_empty() || value.name.chars().any(char::is_control) {
+            return Err(RegistryError::new(-1, "Invalid registry value name"));
+        }
+        let handle = open_key_with_access(key, KEY_QUERY_VALUE | KEY_SET_VALUE)?;
+        let raw = read_raw_value_from(handle.0, &value.name)?
+            .ok_or_else(|| RegistryError::new(-1, "Value is gone"))?;
+        if raw.kind.0 != value.raw_type || raw.bytes != value.raw_bytes {
+            return Err(RegistryError::new(-1, "Registration changed"));
+        }
+        let name = to_wide(&value.name);
+        // SAFETY: the exact value was checked on this handle. The name stays live.
+        let result = unsafe { RegDeleteValueW(handle.0, PCWSTR(name.as_ptr())) };
+        if result != ERROR_SUCCESS {
+            return Err(registry_error(result));
+        }
+        if read_raw_value_from(handle.0, &value.name)?.is_some() {
+            return Err(RegistryError::new(-1, "Registry value is still present"));
+        }
+        Ok(())
+    }
+}
+
+fn delete_leaf(key: &RegistryKey, parent_path: &str, leaf: &str) -> Result<(), RegistryError> {
+    let parent = RegistryKey::new(key.hive, key.view, parent_path);
+    let parent = open_key_with_access(&parent, delete_key_parent_access())?;
+    let leaf = to_wide(leaf);
+    // SAFETY: `parent` is an open ancestor handle, `leaf` is a
+    // null-terminated direct child name, and the explicit view is passed so
+    // 32/64-bit redirection matches the handle used above. `RegDeleteKeyExW`
+    // opens that child itself with DELETE, so the parent handle's rights do
+    // not take part in the deletion.
+    let result = unsafe {
+        RegDeleteKeyExW(
+            parent.0,
+            PCWSTR(leaf.as_ptr()),
+            view_flags(key.view).0,
+            None,
+        )
+    };
+    if result != ERROR_SUCCESS {
+        return Err(registry_error(result));
+    }
+    Ok(())
 }
 
 fn split_key_path(path: &str) -> Option<(&str, &str)> {
@@ -516,6 +609,23 @@ mod tests {
         let writer = Win32RegistryWriter::new();
         let key = RegistryKey::new(RegistryHive::Hkcu, RegistryView::Native64, "");
         assert!(writer.delete_tree(&key).is_err());
+    }
+
+    #[test]
+    fn empty_key_delete_refuses_shared_roots_without_touching_the_host() {
+        let writer = Win32RegistryWriter::new();
+        for path in [
+            r"Software",
+            r"Software\Microsoft",
+            r"Software\RegisteredApplications",
+            r"Software\Microsoft\Windows\Shell\Associations\UrlAssociations",
+        ] {
+            let key = RegistryKey::new(RegistryHive::Hkcu, RegistryView::Native64, path);
+            assert!(
+                writer.delete_empty_key(&key).is_err(),
+                "{path} must be refused"
+            );
+        }
     }
 
     #[test]
