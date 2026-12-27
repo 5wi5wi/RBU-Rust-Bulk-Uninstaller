@@ -246,7 +246,7 @@ pub enum GuiEvent {
     /// Native save dialog result: `Ok(Some(path))` saved, `Ok(None)` cancelled.
     PresetSaveFinished(Result<Option<String>, String>),
     /// Native open dialog + parse/resolve result: `Ok(None)` cancelled.
-    PresetLoadFinished(Result<Option<crate::ui::presets_modal::LoadedPreset>, String>),
+    PresetLoadFinished(Result<Option<Box<crate::ui::presets_modal::LoadedPreset>>, String>),
     ProgramFilesReady(ProgramFilesReport),
     ProgramFilesFailed(String),
     ProgramFilesDeleted {
@@ -681,7 +681,8 @@ fn run_worker(ctx: Context, commands: Receiver<GuiCommand>, events: Sender<GuiEv
                     // Force Uninstall never launches a native uninstaller, but
                     // it runs through its own cancellable queue so Abort and
                     // Terminate Hung stay live during Force hooks and removal.
-                    let (eligible, skipped) = force_preflight(&apps, &protected_ids);
+                    let (eligible, installed_apps, skipped) =
+                        force_queue_inputs(&apps, &last_apps, &protected_ids);
                     if eligible.is_empty() {
                         let details = skipped
                             .iter()
@@ -731,7 +732,7 @@ fn run_worker(ctx: Context, commands: Receiver<GuiCommand>, events: Sender<GuiEv
                         paths: runtime.paths.clone(),
                     };
                     let (queue, queue_events) =
-                        ForceQueue::new(eligible, force_options, force_deps);
+                        ForceQueue::new(eligible, installed_apps, force_options, force_deps);
                     let handle = thread::spawn(move || queue.run());
                     active = Some(ActiveQueue {
                         events: queue_events,
@@ -818,7 +819,9 @@ fn run_worker(ctx: Context, commands: Receiver<GuiCommand>, events: Sender<GuiEv
             }
             GuiCommand::LoadPreset => {
                 let result = match rbu_win32::file_dialog::pick_rbul_preset_file() {
-                    Ok(Some(path)) => load_import_file(&path, &last_apps).map(Some),
+                    Ok(Some(path)) => {
+                        load_import_file(&path, &last_apps).map(|loaded| Some(Box::new(loaded)))
+                    }
                     Ok(None) => Ok(None),
                     Err(error) => Err(format!("Could not open the preset open dialog: {error}")),
                 };
@@ -1553,6 +1556,21 @@ fn force_preflight(
         }
     }
     (eligible, skipped)
+}
+
+/// Production Force queue inputs: eligible selected targets stay separate from
+/// the full installed inventory used by overlap checks.
+fn force_queue_inputs(
+    selected: &[AppEntry],
+    installed: &[AppEntry],
+    protected_ids: &BTreeSet<String>,
+) -> (
+    Vec<AppEntry>,
+    Vec<AppEntry>,
+    Vec<(String, ForceIneligibility)>,
+) {
+    let (eligible, skipped) = force_preflight(selected, protected_ids);
+    (eligible, installed.to_vec(), skipped)
 }
 
 /// Every installed app that was not force-uninstalled stays in the junk
@@ -2466,6 +2484,206 @@ mod tests {
         );
         let ids: Vec<&str> = remaining.iter().map(|app| app.id.as_str()).collect();
         assert_eq!(ids, vec!["unrelated", "skipped-msi"]);
+    }
+
+    struct ForceTestFs;
+
+    impl rbu_core::ports::FileSystem for ForceTestFs {
+        fn read_dir(&self, _path: &Path) -> std::io::Result<Vec<rbu_core::ports::DirEntryInfo>> {
+            Ok(Vec::new())
+        }
+
+        fn read_to_string(&self, _path: &Path) -> std::io::Result<String> {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                "not found",
+            ))
+        }
+
+        fn read_prefix(&self, _path: &Path, _limit: usize) -> std::io::Result<Vec<u8>> {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                "not found",
+            ))
+        }
+
+        fn exists(&self, _path: &Path) -> bool {
+            false
+        }
+
+        fn is_dir(&self, _path: &Path) -> bool {
+            false
+        }
+
+        fn file_size(&self, _path: &Path) -> Option<u64> {
+            None
+        }
+    }
+
+    struct ForceTestLauncher;
+
+    impl rbu_core::ProcessLauncher for ForceTestLauncher {
+        fn launch(
+            &self,
+            _command: &rbu_core::CommandSpec,
+        ) -> Result<Box<dyn rbu_core::RunningProcess>, rbu_core::RunnerError> {
+            Err(rbu_core::RunnerError::Message("unexpected launch".into()))
+        }
+    }
+
+    struct ForceTestControl;
+
+    impl rbu_core::ProcessControl for ForceTestControl {
+        fn find_locking(
+            &self,
+            _path: &Path,
+        ) -> Result<Vec<rbu_core::LockingProcess>, rbu_core::RunnerError> {
+            Ok(Vec::new())
+        }
+
+        fn terminate(&self, _pid: u32) -> Result<(), rbu_core::RunnerError> {
+            Ok(())
+        }
+    }
+
+    struct ForceTestRegistry;
+
+    impl rbu_core::ports::RegistryReader for ForceTestRegistry {
+        fn subkeys(
+            &self,
+            _key: &rbu_core::RegistryKey,
+        ) -> Result<Vec<String>, rbu_core::ports::RegistryError> {
+            Err(rbu_core::ports::RegistryError::new(2, "key not found"))
+        }
+
+        fn values(
+            &self,
+            _key: &rbu_core::RegistryKey,
+        ) -> Result<Vec<rbu_core::ports::RegistryValue>, rbu_core::ports::RegistryError> {
+            Ok(Vec::new())
+        }
+    }
+
+    struct ForceTestRegistryWriter {
+        deleted: Arc<Mutex<Vec<rbu_core::RegistryKey>>>,
+    }
+
+    impl rbu_core::ports::RegistryWriter for ForceTestRegistryWriter {
+        fn delete_tree(
+            &self,
+            key: &rbu_core::RegistryKey,
+        ) -> Result<(), rbu_core::ports::RegistryError> {
+            self.deleted.lock().unwrap().push(key.clone());
+            Ok(())
+        }
+    }
+
+    struct ForceTestRemover {
+        calls: Arc<Mutex<Vec<PathBuf>>>,
+    }
+
+    impl rbu_core::ports::FileRemover for ForceTestRemover {
+        fn remove(
+            &self,
+            path: &Path,
+            _mode: rbu_core::DeleteMode,
+        ) -> Result<rbu_core::RemoveOutcome, rbu_core::ports::RemoveError> {
+            self.calls.lock().unwrap().push(path.to_path_buf());
+            Ok(rbu_core::RemoveOutcome::Recycled)
+        }
+    }
+
+    struct ForceTestWriter;
+
+    impl rbu_core::ports::FileWriter for ForceTestWriter {
+        fn create_dir_all(&self, _path: &Path) -> std::io::Result<()> {
+            Ok(())
+        }
+
+        fn write(&self, _path: &Path, _bytes: &[u8]) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn gui_force_queue_blocks_parent_with_unselected_child_in_inventory() {
+        let parent = force_test_app(
+            "parent",
+            rbu_core::AppSource::Registry,
+            rbu_core::InstallerType::Unknown,
+            Some(r"X:\Apps\Acme"),
+        );
+        let child = force_test_app(
+            "child",
+            rbu_core::AppSource::Registry,
+            rbu_core::InstallerType::Unknown,
+            Some(r"X:\Apps\Acme\Child"),
+        );
+        let all_apps = vec![parent.clone(), child];
+        let selected = vec![parent];
+        let protected = BTreeSet::new();
+        let (eligible, inventory, skipped) = force_queue_inputs(&selected, &all_apps, &protected);
+
+        assert_eq!(
+            eligible
+                .iter()
+                .map(|app| app.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["parent"]
+        );
+        assert_eq!(
+            inventory
+                .iter()
+                .map(|app| app.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["parent", "child"]
+        );
+        assert!(skipped.is_empty());
+
+        let removed = Arc::new(Mutex::new(Vec::new()));
+        let deleted = Arc::new(Mutex::new(Vec::new()));
+        let deps = ForceDeps {
+            launcher: Arc::new(ForceTestLauncher),
+            process_control: Arc::new(ForceTestControl),
+            registry: Arc::new(ForceTestRegistry),
+            registry_writer: Arc::new(ForceTestRegistryWriter {
+                deleted: deleted.clone(),
+            }),
+            fs: Arc::new(ForceTestFs),
+            remover: Arc::new(ForceTestRemover {
+                calls: removed.clone(),
+            }),
+            writer: Arc::new(ForceTestWriter),
+            startup: None,
+            paths: rbu_core::SystemPaths::for_test(Path::new(r"X:\RBU")),
+        };
+        let options = ForceOptions {
+            dry_run: false,
+            hooks: rbu_core::HookConfig::default(),
+            backup_root: Some(PathBuf::from(r"X:\RBU\backups")),
+            ..ForceOptions::default()
+        };
+        let (queue, _events) = ForceQueue::new(eligible, inventory, options, deps);
+        let summary = queue.run();
+        let result = &summary.results[0];
+
+        assert_eq!(
+            result.status,
+            rbu_core::QueueItemStatus::Skipped,
+            "{:?}",
+            result.message
+        );
+        assert!(
+            result
+                .message
+                .as_deref()
+                .unwrap_or_default()
+                .contains("path overlaps still-installed application child"),
+            "{:?}",
+            result.message
+        );
+        assert!(removed.lock().unwrap().is_empty());
+        assert!(deleted.lock().unwrap().is_empty());
     }
 
     #[test]

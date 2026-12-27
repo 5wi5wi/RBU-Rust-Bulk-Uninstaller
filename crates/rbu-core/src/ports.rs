@@ -7,6 +7,16 @@ use thiserror::Error;
 
 use crate::error::ProviderError;
 use crate::model::{AppEntry, Architecture, CertificateStatus};
+use crate::util::expand_env_vars_with;
+
+/// Win32 registry value type codes (`REG_*`).
+pub const REG_NONE: u32 = 0;
+pub const REG_SZ: u32 = 1;
+pub const REG_EXPAND_SZ: u32 = 2;
+pub const REG_BINARY: u32 = 3;
+pub const REG_DWORD: u32 = 4;
+pub const REG_MULTI_SZ: u32 = 7;
+pub const REG_QWORD: u32 = 11;
 
 /// Registry hive containing an application entry.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -60,6 +70,20 @@ pub enum RegistryValueKind {
     Other,
 }
 
+impl RegistryValueKind {
+    fn canonical_type(self) -> u32 {
+        match self {
+            RegistryValueKind::String => REG_SZ,
+            RegistryValueKind::ExpandString => REG_EXPAND_SZ,
+            RegistryValueKind::Dword => REG_DWORD,
+            RegistryValueKind::Qword => REG_QWORD,
+            RegistryValueKind::MultiString => REG_MULTI_SZ,
+            RegistryValueKind::Binary => REG_BINARY,
+            RegistryValueKind::Other => REG_NONE,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RegistryData {
     String(String),
@@ -74,9 +98,52 @@ pub struct RegistryValue {
     pub name: String,
     pub kind: RegistryValueKind,
     pub data: RegistryData,
+    /// Exact Win32 `REG_*` type code stored by the registry.
+    pub raw_type: u32,
+    /// Raw value bytes as stored by the registry, unexpanded and untrimmed.
+    pub raw_bytes: Vec<u8>,
 }
 
 impl RegistryValue {
+    /// Build a value from its decoded view, deriving canonical raw bytes.
+    pub fn new(name: impl Into<String>, kind: RegistryValueKind, data: RegistryData) -> Self {
+        let raw_type = kind.canonical_type();
+        let raw_bytes = encode_raw_value(&data);
+        Self {
+            name: name.into(),
+            kind,
+            data,
+            raw_type,
+            raw_bytes,
+        }
+    }
+
+    /// Decode registry bytes while retaining the original type and raw bytes.
+    ///
+    /// `REG_EXPAND_SZ` is expanded only in the convenience [`Self::data`] view;
+    /// [`Self::raw_bytes`] keeps the unexpanded UTF-16LE bytes for backups.
+    pub fn from_raw(name: impl Into<String>, raw_type: u32, raw_bytes: &[u8]) -> Self {
+        Self::from_raw_with(name, raw_type, raw_bytes, |variable| {
+            std::env::var_os(variable)
+        })
+    }
+
+    pub(crate) fn from_raw_with(
+        name: impl Into<String>,
+        raw_type: u32,
+        raw_bytes: &[u8],
+        lookup: impl Fn(&str) -> Option<std::ffi::OsString>,
+    ) -> Self {
+        let (kind, data) = decode_value(raw_type, raw_bytes, &lookup);
+        Self {
+            name: name.into(),
+            kind,
+            data,
+            raw_type,
+            raw_bytes: raw_bytes.to_vec(),
+        }
+    }
+
     pub fn as_str(&self) -> Option<&str> {
         match &self.data {
             RegistryData::String(value) => Some(value),
@@ -93,8 +160,104 @@ impl RegistryValue {
     }
 }
 
-/// Read-only registry access. The Windows implementation expands
-/// `REG_EXPAND_SZ` values and strips trailing NUL characters.
+fn encode_raw_value(data: &RegistryData) -> Vec<u8> {
+    match data {
+        RegistryData::String(text) => utf16_bytes(text, true),
+        RegistryData::Dword(value) => value.to_le_bytes().to_vec(),
+        RegistryData::Qword(value) => value.to_le_bytes().to_vec(),
+        RegistryData::MultiString(values) => {
+            let mut bytes = Vec::new();
+            for value in values {
+                bytes.extend_from_slice(&utf16_bytes(value, true));
+            }
+            bytes.extend_from_slice(&[0, 0]);
+            bytes
+        }
+        RegistryData::Binary(bytes) => bytes.clone(),
+    }
+}
+
+fn decode_value(
+    type_code: u32,
+    bytes: &[u8],
+    lookup: &dyn Fn(&str) -> Option<std::ffi::OsString>,
+) -> (RegistryValueKind, RegistryData) {
+    match type_code {
+        REG_SZ => (
+            RegistryValueKind::String,
+            RegistryData::String(utf16_string(bytes)),
+        ),
+        REG_EXPAND_SZ => (
+            RegistryValueKind::ExpandString,
+            RegistryData::String(expand_env_vars_with(&utf16_string(bytes), lookup)),
+        ),
+        REG_DWORD if bytes.len() >= 4 => (
+            RegistryValueKind::Dword,
+            RegistryData::Dword(u32::from_le_bytes(
+                bytes[..4].try_into().expect("length checked"),
+            )),
+        ),
+        REG_QWORD if bytes.len() >= 8 => (
+            RegistryValueKind::Qword,
+            RegistryData::Qword(u64::from_le_bytes(
+                bytes[..8].try_into().expect("length checked"),
+            )),
+        ),
+        REG_MULTI_SZ => (
+            RegistryValueKind::MultiString,
+            RegistryData::MultiString(multi_string(bytes)),
+        ),
+        _ => (
+            if type_code == REG_BINARY {
+                RegistryValueKind::Binary
+            } else {
+                RegistryValueKind::Other
+            },
+            RegistryData::Binary(bytes.to_vec()),
+        ),
+    }
+}
+
+fn utf16_bytes(text: &str, null_terminated: bool) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    for unit in text.encode_utf16().chain(null_terminated.then_some(0)) {
+        bytes.extend_from_slice(&unit.to_le_bytes());
+    }
+    bytes
+}
+
+fn utf16_string(bytes: &[u8]) -> String {
+    let mut units: Vec<u16> = bytes
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|&[lo, hi]| u16::from_le_bytes([lo, hi]))
+        .collect();
+    while units.last() == Some(&0) {
+        units.pop();
+    }
+    String::from_utf16_lossy(&units)
+}
+
+fn multi_string(bytes: &[u8]) -> Vec<String> {
+    let units: Vec<u16> = bytes
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|&[lo, hi]| u16::from_le_bytes([lo, hi]))
+        .collect();
+
+    units
+        .split(|unit| *unit == 0)
+        .filter(|part| !part.is_empty())
+        .map(String::from_utf16_lossy)
+        .collect()
+}
+
+/// Read-only registry access. Decoded [`RegistryValue::data`] exposes
+/// `REG_EXPAND_SZ` expanded and strings without trailing NUL characters, while
+/// [`RegistryValue::raw_type`] and [`RegistryValue::raw_bytes`] keep the
+/// original type code and unexpanded bytes.
 pub trait RegistryReader: Send + Sync {
     fn subkeys(&self, key: &RegistryKey) -> Result<Vec<String>, RegistryError>;
     fn values(&self, key: &RegistryKey) -> Result<Vec<RegistryValue>, RegistryError>;
@@ -497,6 +660,15 @@ pub trait SignatureVerifier: Send + Sync {
     fn verify(&self, path: &Path) -> CertificateStatus;
 }
 
+/// Windows Installer product states (`INSTALLSTATE_*`). Only
+/// [`MSI_INSTALLSTATE_DEFAULT`] means the product is actually installed;
+/// advertised products have no cached package to uninstall.
+pub const MSI_INSTALLSTATE_BROKEN: i32 = 0;
+pub const MSI_INSTALLSTATE_ADVERTISED: i32 = 1;
+pub const MSI_INSTALLSTATE_ABSENT: i32 = 2;
+pub const MSI_INSTALLSTATE_DEFAULT: i32 = 5;
+pub const MSI_INSTALLSTATE_UNKNOWN: i32 = -1;
+
 /// One product reported by the Windows Installer API.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MsiProduct {
@@ -506,7 +678,18 @@ pub struct MsiProduct {
     pub version: Option<String>,
     pub install_location: Option<PathBuf>,
     pub install_date: Option<time::Date>,
+    /// Product installation state from `INSTALLPROPERTY_PRODUCTSTATE`.
+    pub state: Option<i32>,
+    /// Cached package path (`INSTALLPROPERTY_LOCALPACKAGE`), when reported.
+    pub local_package: Option<PathBuf>,
     pub is_system_component: bool,
+}
+
+impl MsiProduct {
+    /// Whether Windows Installer reports the product as installed.
+    pub fn is_installed(&self) -> bool {
+        self.state == Some(MSI_INSTALLSTATE_DEFAULT)
+    }
 }
 
 pub trait MsiProductSource: Send + Sync {
@@ -644,6 +827,70 @@ pub trait AppProvider: Send + Sync {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn decodes_string_and_multi_string_but_preserves_raw_bytes() {
+        let bytes = utf16_bytes("Hello", true);
+        let value = RegistryValue::from_raw("Greeting", REG_SZ, &bytes);
+        assert_eq!(value.kind, RegistryValueKind::String);
+        assert_eq!(value.as_str(), Some("Hello"));
+        assert_eq!(value.raw_bytes, bytes);
+
+        let multi = {
+            let mut bytes = utf16_bytes("one", true);
+            bytes.extend_from_slice(&utf16_bytes("two", true));
+            bytes.extend_from_slice(&[0, 0]);
+            bytes
+        };
+        let value = RegistryValue::from_raw("List", REG_MULTI_SZ, &multi);
+        assert_eq!(
+            value.data,
+            RegistryData::MultiString(vec!["one".into(), "two".into()])
+        );
+        assert_eq!(value.raw_type, REG_MULTI_SZ);
+        assert_eq!(value.raw_bytes, multi);
+    }
+
+    #[test]
+    fn unrecognized_type_keeps_exact_code_and_odd_length_bytes() {
+        let value = RegistryValue::from_raw("Blob", REG_NONE, &[1, 2, 3]);
+        assert_eq!(value.kind, RegistryValueKind::Other);
+        assert_eq!(value.data, RegistryData::Binary(vec![1, 2, 3]));
+        assert_eq!(value.raw_type, REG_NONE);
+        assert_eq!(value.raw_bytes, vec![1, 2, 3]);
+
+        let odd = [0x41, 0x00, 0x42];
+        let value = RegistryValue::from_raw("Odd", 10, &odd);
+        assert_eq!(value.kind, RegistryValueKind::Other);
+        assert_eq!(value.data, RegistryData::Binary(odd.to_vec()));
+        assert_eq!(value.raw_type, 10);
+        assert_eq!(value.raw_bytes, odd);
+    }
+
+    #[test]
+    fn expand_string_expands_only_the_decoded_view() {
+        let raw = utf16_bytes("%TEMP%\\Acme", true);
+        let value = RegistryValue::from_raw_with("Path", REG_EXPAND_SZ, &raw, |variable| {
+            (variable == "TEMP").then(|| std::ffi::OsString::from(r"C:\Expanded"))
+        });
+        assert_eq!(value.kind, RegistryValueKind::ExpandString);
+        assert_eq!(value.as_str(), Some(r"C:\Expanded\Acme"));
+        assert_eq!(value.raw_type, REG_EXPAND_SZ);
+        assert_eq!(value.raw_bytes, raw);
+        assert_eq!(decode_utf16(&value.raw_bytes), r"%TEMP%\Acme");
+    }
+
+    fn decode_utf16(bytes: &[u8]) -> String {
+        let units: Vec<u16> = bytes
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&[lo, hi]| u16::from_le_bytes([lo, hi]))
+            .collect();
+        String::from_utf16_lossy(&units)
+            .trim_end_matches('\0')
+            .to_string()
+    }
 
     #[test]
     fn remove_error_classifies_bare_and_hresult_sharing_violations() {

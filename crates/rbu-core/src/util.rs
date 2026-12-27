@@ -351,6 +351,13 @@ pub fn stable_path_id(prefix: &str, parts: &[&str]) -> String {
 
 /// Expand `%VAR%` references, leaving unknown variables untouched.
 pub fn expand_env_vars(input: &str) -> String {
+    expand_env_vars_with(input, |variable| std::env::var_os(variable))
+}
+
+pub(crate) fn expand_env_vars_with(
+    input: &str,
+    lookup: impl Fn(&str) -> Option<std::ffi::OsString>,
+) -> String {
     let mut output = String::with_capacity(input.len());
     let mut rest = input;
 
@@ -360,7 +367,7 @@ pub fn expand_env_vars(input: &str) -> String {
         match after.find('%') {
             Some(end) if end > 0 => {
                 let variable = &after[..end];
-                match std::env::var_os(variable) {
+                match lookup(variable) {
                     Some(value) => output.push_str(&value.to_string_lossy()),
                     None => {
                         output.push('%');
