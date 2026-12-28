@@ -29,6 +29,7 @@ const INSET: f32 = 1.5;
 const RADIUS: f32 = 4.0;
 const MIN_PROJECTED_AREA: f64 = 480.0;
 const MIN_PROJECTED_WIDTH: f64 = 8.0;
+const MAX_BALANCED_TILE_SHARE: f64 = 0.45;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct OtherGroup {
@@ -211,6 +212,27 @@ fn weight(bytes: u64, scale: TreemapScale) -> f64 {
     }
 }
 
+/// Stop one dominant app from consuming the whole Balanced strip.
+fn cap_dominant_weight(weights: &mut [f64]) {
+    let total: f64 = weights.iter().filter(|w| w.is_finite() && **w > 0.0).sum();
+    let Some((index, largest)) = weights
+        .iter()
+        .copied()
+        .enumerate()
+        .filter(|(_, weight)| weight.is_finite() && *weight > 0.0)
+        .max_by(|a, b| a.1.total_cmp(&b.1))
+    else {
+        return;
+    };
+    if largest <= total * MAX_BALANCED_TILE_SHARE {
+        return;
+    }
+    let rest = total - largest;
+    if rest > 0.0 {
+        weights[index] = rest * MAX_BALANCED_TILE_SHARE / (1.0 - MAX_BALANCED_TILE_SHARE);
+    }
+}
+
 fn build(
     model: &AppListModel,
     bounds: Rect,
@@ -233,7 +255,11 @@ fn build(
     if apps.is_empty() {
         return Vec::new();
     }
-    let total_weight: f64 = apps.iter().map(|item| weight(item.bytes, scale)).sum();
+    let mut all_weights: Vec<f64> = apps.iter().map(|item| weight(item.bytes, scale)).collect();
+    if scale == TreemapScale::Balanced {
+        cap_dominant_weight(&mut all_weights);
+    }
+    let total_weight: f64 = all_weights.iter().sum();
     if total_weight <= 0.0 {
         return Vec::new();
     }
@@ -241,8 +267,8 @@ fn build(
     let area = f64::from(bounds.width()) * f64::from(bounds.height());
     let strip_height = f64::from(bounds.height()).max(1.0);
     let mut keep = 0usize;
-    for (index, item) in apps.iter().enumerate() {
-        let projected = weight(item.bytes, scale) / total_weight * area;
+    for (index, _) in apps.iter().enumerate() {
+        let projected = all_weights[index] / total_weight * area;
         if index >= MAX_TILES
             || projected < MIN_PROJECTED_AREA
             || projected / strip_height < MIN_PROJECTED_WIDTH
@@ -270,12 +296,12 @@ fn build(
         });
     }
 
-    let mut weights: Vec<f64> = apps[..keep]
-        .iter()
-        .map(|item| weight(item.bytes, scale))
-        .collect();
+    let mut weights: Vec<f64> = all_weights[..keep].to_vec();
     if let Some(group) = &other {
         weights.push(weight(group.bytes, scale));
+    }
+    if scale == TreemapScale::Balanced {
+        cap_dominant_weight(&mut weights);
     }
     let rects = squarify(&weights, bounds);
 
@@ -1048,6 +1074,22 @@ mod tests {
         model
     }
 
+    fn model_with_named(entries: Vec<(String, u64)>) -> AppListModel {
+        let mut model = AppListModel::default();
+        model.set_apps(
+            entries
+                .into_iter()
+                .enumerate()
+                .map(|(index, (name, size))| {
+                    let mut app = AppEntry::new(format!("app-{index}"), name, AppSource::Registry);
+                    app.estimated_size_bytes = Some(size);
+                    app
+                })
+                .collect(),
+        );
+        model
+    }
+
     #[test]
     fn squarify_handles_degenerate_inputs() {
         assert!(squarify(&[], bounds()).is_empty());
@@ -1320,6 +1362,169 @@ mod tests {
                 assert_eq!(tile.bytes, expected[index], "tile bytes stay linear");
             }
         }
+    }
+
+    #[test]
+    fn balanced_scale_keeps_extreme_skew_readable() {
+        let mut sizes = vec![100_000_000u64; 30];
+        sizes.insert(0, 12_000_000_000_000);
+        let model = model_with(&sizes);
+        let strip = vec2(1000.0, STRIP_HEIGHT);
+        let mut cache = TreemapCache::default();
+        let tiles = cache
+            .tiles(test_ctx(), &model, strip, TreemapScale::Balanced, false)
+            .to_vec();
+
+        let total_area = strip.x * strip.y;
+        let largest = tiles
+            .iter()
+            .map(|tile| f64::from(tile.rect.width()) * f64::from(tile.rect.height()))
+            .fold(0.0_f64, f64::max);
+        assert!(
+            largest <= f64::from(total_area) * 0.56,
+            "dominant tile used {largest} of {total_area} px^2"
+        );
+        assert!(
+            tiles.iter().filter(|tile| tile.other.is_none()).count() >= 20,
+            "small apps stayed readable instead of collapsing"
+        );
+        assert!(tiles.iter().any(|tile| tile.other.is_some()));
+        assert!(
+            tiles
+                .iter()
+                .all(|tile| tile.rect.width() >= 8.0 && tile.rect.height() >= 8.0),
+            "every emitted tile must have a usable hit target"
+        );
+    }
+
+    fn tile_fraction(tiles: &[TreemapTile], label: &str, area: f64) -> f64 {
+        let tile = tiles
+            .iter()
+            .find(|tile| tile.label == label)
+            .unwrap_or_else(|| panic!("missing {label} tile"));
+        f64::from(tile.rect.width()) * f64::from(tile.rect.height()) / area
+    }
+
+    fn realistic_entries() -> (Vec<(String, u64)>, f64, f64) {
+        const MB: u64 = 1_000_000;
+        let mut entries = vec![("BO3".to_owned(), 113_700 * MB)];
+        let mut mids = vec![12_000, 9_700, 9_500, 9_400];
+        mids.extend([8_800; 16]);
+        for (index, size) in mids.into_iter().enumerate() {
+            entries.push((format!("Mid {index}"), size * MB));
+        }
+        for index in 0..180 {
+            entries.push((format!("Small {index}"), 155 * MB));
+        }
+        (entries, 113.7, 27.9)
+    }
+
+    #[test]
+    fn realistic_other_uses_aggregate_weight_in_both_modes() {
+        let (entries, bo3_gb, other_gb) = realistic_entries();
+        let model = model_with_named(entries);
+        let strip = vec2(1920.0, STRIP_HEIGHT);
+        let area = f64::from(strip.x) * f64::from(strip.y);
+
+        let mut linear_cache = TreemapCache::default();
+        let linear = linear_cache
+            .tiles(test_ctx(), &model, strip, TreemapScale::Linear, false)
+            .to_vec();
+        let other = linear.iter().find(|tile| tile.label == "Other").unwrap();
+        assert_eq!(other.other.as_ref().unwrap().count, 180);
+        assert_eq!(other.bytes, 27_900_000_000);
+        let linear_bo3 = tile_fraction(&linear, "BO3", area);
+        let linear_other = tile_fraction(&linear, "Other", area);
+        assert!((linear_bo3 - bo3_gb / 323.0).abs() < 0.002);
+        assert!((linear_other - other_gb / 323.0).abs() < 0.002);
+        assert!(linear_bo3 > linear_other * 4.0);
+
+        let mut balanced_cache = TreemapCache::default();
+        let balanced = balanced_cache
+            .tiles(test_ctx(), &model, strip, TreemapScale::Balanced, false)
+            .to_vec();
+        let other = balanced.iter().find(|tile| tile.label == "Other").unwrap();
+        assert_eq!(other.other.as_ref().unwrap().count, 180);
+        let mid_weights: f64 = [12_000, 9_700, 9_500, 9_400]
+            .into_iter()
+            .chain([8_800; 16])
+            .map(|mb: u64| ((mb * 1_000_000) as f64).powf(0.4))
+            .sum();
+        let bo3_weight = (113_700_000_000_f64).powf(0.4);
+        let other_weight = (27_900_000_000_f64).powf(0.4);
+        let balanced_total = bo3_weight + mid_weights + other_weight;
+        let balanced_bo3 = tile_fraction(&balanced, "BO3", area);
+        let balanced_other = tile_fraction(&balanced, "Other", area);
+        assert!((balanced_bo3 - bo3_weight / balanced_total).abs() < 0.003);
+        assert!((balanced_other - other_weight / balanced_total).abs() < 0.003);
+        assert!(balanced_bo3 > balanced_other);
+        assert_eq!(
+            balanced
+                .iter()
+                .filter(|tile| tile.label.starts_with("Mid "))
+                .count(),
+            20
+        );
+        let largest_mid = balanced
+            .iter()
+            .filter(|tile| tile.label.starts_with("Mid "))
+            .map(|tile| f64::from(tile.rect.width()) * f64::from(tile.rect.height()))
+            .fold(0.0, f64::max);
+        assert!(
+            largest_mid >= 480.0,
+            "mid-size Balanced tiles must stay readable"
+        );
+        assert!(balanced.iter().all(|tile| tile.label == "BO3"
+            || f64::from(tile.rect.width()) * f64::from(tile.rect.height()) < balanced_bo3 * area));
+    }
+
+    #[test]
+    fn extreme_skew_ratios_are_exact_in_both_modes() {
+        const GB: u64 = 1_000_000_000;
+        let mut entries = vec![("Outlier".to_owned(), 10_000 * GB)];
+        for index in 0..30 {
+            entries.push((format!("Normal {index}"), 100_000_000));
+        }
+        let model = model_with_named(entries);
+        let strip = vec2(1000.0, STRIP_HEIGHT);
+        let area = f64::from(strip.x) * f64::from(strip.y);
+
+        let mut linear_cache = TreemapCache::default();
+        let linear = linear_cache
+            .tiles(test_ctx(), &model, strip, TreemapScale::Linear, false)
+            .to_vec();
+        let linear_total = 10_003_000_000_000_f64;
+        let linear_outlier = tile_fraction(&linear, "Outlier", area);
+        let linear_other = tile_fraction(&linear, "Other", area);
+        assert!((linear_outlier - 10_000_000_000_000_f64 / linear_total).abs() < 0.0001);
+        assert!((linear_other - 3_000_000_000_f64 / linear_total).abs() < 0.0001);
+
+        let mut balanced_cache = TreemapCache::default();
+        let balanced = balanced_cache
+            .tiles(test_ctx(), &model, strip, TreemapScale::Balanced, false)
+            .to_vec();
+        let normal_weight = 100_000_000_f64.powf(0.4);
+        let all_total = 30.0 * normal_weight;
+        let first_capped_outlier = all_total * 0.45 / 0.55;
+        let outlier_fraction = tile_fraction(&balanced, "Outlier", area);
+        let other_fraction = tile_fraction(&balanced, "Other", area);
+        assert!((outlier_fraction - 0.45).abs() < 0.004);
+        let other = balanced.iter().find(|tile| tile.label == "Other").unwrap();
+        let expected_other = other.bytes as f64;
+        let expected_other_weight = expected_other.powf(0.4);
+        let expected_final_outlier = (23.0 * normal_weight + expected_other_weight) * 0.45 / 0.55;
+        assert!((first_capped_outlier / normal_weight - 30.0 * 0.45 / 0.55).abs() < 1e-6);
+        let expected_final_total =
+            expected_final_outlier + 23.0 * normal_weight + expected_other_weight;
+        assert!(
+            (other_fraction - expected_other_weight / expected_final_total).abs() < 0.004,
+            "other={other_fraction:.4} expected={:.4}",
+            expected_other_weight / expected_final_total
+        );
+        assert!(outlier_fraction <= 0.455);
+        assert!(balanced
+            .iter()
+            .all(|tile| tile.rect.width() >= 8.0 && tile.rect.height() >= 8.0));
     }
 
     #[test]

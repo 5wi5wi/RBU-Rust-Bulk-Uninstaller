@@ -771,6 +771,49 @@ pub fn tokens_for(dark: bool) -> &'static Tokens {
     }
 }
 
+/// Solid scrollbar with a dedicated right gutter: 3px inner margin, 6px pill,
+/// and 3px outer margin separating it from the window edge or splitter.
+pub fn gutter_scroll_style() -> egui::style::ScrollStyle {
+    let mut scroll = egui::style::ScrollStyle::solid();
+    scroll.bar_width = 6.0;
+    scroll.bar_inner_margin = 3.0;
+    scroll.bar_outer_margin = 3.0;
+    scroll.handle_min_length = 24.0;
+    scroll.foreground_color = true;
+    scroll
+}
+
+/// Opaque raised surface and crisp 1px outline for a ComboBox button.
+pub fn style_combo_button(ui: &mut Ui, tokens: Tokens) {
+    let border = Stroke::new(1.0, tokens.control_border_hover);
+    let widgets = &mut ui.visuals_mut().widgets;
+    widgets.inactive.weak_bg_fill = tokens.raised;
+    widgets.inactive.bg_stroke = border;
+    widgets.hovered.weak_bg_fill = tokens.hover;
+    widgets.hovered.bg_stroke = border;
+    widgets.active.weak_bg_fill = tokens.pressed;
+    widgets.active.bg_stroke = border;
+    widgets.open.weak_bg_fill = tokens.raised;
+    widgets.open.bg_stroke = border;
+}
+
+/// Opaque raised ComboBox popup frame with a crisp 1px outline and calm rows.
+pub fn style_combo_popup(style: &mut egui::Style, tokens: Tokens) {
+    style.visuals.window_fill = tokens.raised;
+    style.visuals.window_stroke = Stroke::new(1.0, tokens.control_border_hover);
+    style.visuals.menu_corner_radius = CornerRadius::same(6);
+    let widgets = &mut style.visuals.widgets;
+    widgets.inactive.weak_bg_fill = Color32::TRANSPARENT;
+    widgets.inactive.bg_stroke = Stroke::NONE;
+    widgets.inactive.fg_stroke.color = tokens.text;
+    widgets.hovered.weak_bg_fill = tokens.hover;
+    widgets.hovered.bg_stroke = Stroke::NONE;
+    widgets.active.weak_bg_fill = tokens.pressed;
+    widgets.active.bg_stroke = Stroke::NONE;
+    widgets.noninteractive.weak_bg_fill = Color32::TRANSPARENT;
+    widgets.noninteractive.fg_stroke.color = tokens.text;
+}
+
 pub fn semibold_family() -> FontFamily {
     // Called for every visible row and pill, so the name must not be rebuilt:
     // `Arc::from("semibold")` allocates a fresh string on each call.
@@ -2401,6 +2444,42 @@ mod tests {
                 a.font_data.get(name).expect("injected font present"),
                 b.font_data.get(name).expect("injected font present")
             ));
+        }
+    }
+
+    #[test]
+    fn scrollbar_gutter_and_combo_popup_surfaces_meet_contrast_targets() {
+        for dark in [false, true] {
+            let palette = tokens_for(dark);
+            let scroll = gutter_scroll_style();
+            assert!(!scroll.floating);
+            assert!(scroll.foreground_color);
+            assert_eq!(scroll.allocated_width(), 12.0);
+            assert_contrast(
+                palette.text,
+                palette.sunken,
+                4.5,
+                "scrollbar handle on track",
+            );
+
+            let mut style = egui::Style::default();
+            style_combo_popup(&mut style, *palette);
+            assert_eq!(style.visuals.window_fill, palette.raised);
+            assert_eq!(style.visuals.window_fill.a(), 255);
+            assert_eq!(style.visuals.window_stroke.width, 1.0);
+            assert_eq!(
+                style.visuals.window_stroke.color,
+                palette.control_border_hover
+            );
+            for text in [palette.text, palette.text_muted, palette.text_faint] {
+                assert_contrast(text, palette.raised, 4.5, "text on popup");
+            }
+            assert_contrast(
+                palette.control_border_hover,
+                palette.raised,
+                3.0,
+                "popup border",
+            );
         }
     }
 }

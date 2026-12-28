@@ -44,6 +44,37 @@ fn toggle_row(ui: &mut Ui, checked: &mut bool, label: &str, tooltip: &str) -> bo
     clicked
 }
 
+/// New egui areas fade in from transparent; keep dialog popups solid while
+/// rendering the Settings content, then restore the active animation time.
+struct AreaFadeGuard {
+    ctx: Context,
+    restore: Option<f32>,
+}
+
+impl AreaFadeGuard {
+    fn new(ctx: Context) -> Self {
+        let animation_time = ctx.global_style().animation_time;
+        if animation_time > 0.0 {
+            ctx.global_style_mut(|style| style.animation_time = 0.0);
+            Self {
+                ctx,
+                restore: Some(animation_time),
+            }
+        } else {
+            Self { ctx, restore: None }
+        }
+    }
+}
+
+impl Drop for AreaFadeGuard {
+    fn drop(&mut self) {
+        if let Some(animation_time) = self.restore {
+            self.ctx
+                .global_style_mut(|style| style.animation_time = animation_time);
+        }
+    }
+}
+
 struct SettingsDraft {
     theme: ThemeSetting,
     preferences: WizardPreferences,
@@ -81,6 +112,7 @@ fn show_left_column(
     folders_changed: &mut bool,
     tokens: &crate::theme::Tokens,
 ) {
+    let palette = *tokens;
     section_title(ui, "Uninstall defaults");
     ui.add_space(4.0);
     if toggle_row(
@@ -125,14 +157,20 @@ fn show_left_column(
     ui.label(RichText::new("Theme").size(12.0).color(tokens.text));
     ui.add_space(2.0);
     let mut selected_theme = draft.theme;
-    egui::ComboBox::from_id_salt("settings-theme")
-        .selected_text(theme_label(selected_theme))
-        .width(ui.available_width().clamp(140.0, 240.0))
-        .show_ui(ui, |ui| {
-            ui.selectable_value(&mut selected_theme, ThemeSetting::System, "System");
-            ui.selectable_value(&mut selected_theme, ThemeSetting::Light, "Light");
-            ui.selectable_value(&mut selected_theme, ThemeSetting::Dark, "Dark");
-        });
+    ui.scope(|ui| {
+        theme::style_combo_button(ui, palette);
+        egui::ComboBox::from_id_salt("settings-theme")
+            .selected_text(theme_label(selected_theme))
+            .width(ui.available_width().clamp(140.0, 240.0))
+            .popup_style(egui::style::StyleModifier::new(move |style| {
+                theme::style_combo_popup(style, palette)
+            }))
+            .show_ui(ui, |ui| {
+                ui.selectable_value(&mut selected_theme, ThemeSetting::System, "System");
+                ui.selectable_value(&mut selected_theme, ThemeSetting::Light, "Light");
+                ui.selectable_value(&mut selected_theme, ThemeSetting::Dark, "Dark");
+            });
+    });
     if selected_theme != draft.theme {
         draft.theme = selected_theme;
         *dirty = true;
@@ -162,23 +200,29 @@ fn show_left_column(
             .color(tokens.text),
     );
     ui.add_space(2.0);
-    egui::ComboBox::from_id_salt("settings-web-search-engine")
-        .selected_text(draft.search_engine.label())
-        .width(ui.available_width().clamp(140.0, 240.0))
-        .show_ui(ui, |ui| {
-            for engine in SearchEngine::ALL {
-                if ui
-                    .selectable_label(draft.search_engine == engine, engine.label())
-                    .clicked()
-                {
-                    if draft.search_engine != engine {
-                        draft.search_engine = engine;
-                        *dirty = true;
+    ui.scope(|ui| {
+        theme::style_combo_button(ui, palette);
+        egui::ComboBox::from_id_salt("settings-web-search-engine")
+            .selected_text(draft.search_engine.label())
+            .width(ui.available_width().clamp(140.0, 240.0))
+            .popup_style(egui::style::StyleModifier::new(move |style| {
+                theme::style_combo_popup(style, palette)
+            }))
+            .show_ui(ui, |ui| {
+                for engine in SearchEngine::ALL {
+                    if ui
+                        .selectable_label(draft.search_engine == engine, engine.label())
+                        .clicked()
+                    {
+                        if draft.search_engine != engine {
+                            draft.search_engine = engine;
+                            *dirty = true;
+                        }
+                        ui.close();
                     }
-                    ui.close();
                 }
-            }
-        });
+            });
+    });
     ui.label(
         RichText::new(
             "Auto uses your default browser's own search, with a Google fallback. Explicit engines open their encoded search URL.",
@@ -417,6 +461,7 @@ pub fn show(
         SETTINGS_MODAL_WIDTH,
         |_ui| {},
         |ui| {
+            let _fade_guard = AreaFadeGuard::new(ui.ctx().clone());
             let tokens = *theme::tokens(ui);
             let wide = ui.available_width() >= 500.0;
             if wide {
@@ -1395,5 +1440,172 @@ mod tests {
         assert_eq!(pre, command);
         assert_eq!(post, String::new());
         assert!(rbu_core::validate_hook(Some(&pre), &rbu_core::RealFileSystem).is_ok());
+    }
+
+    #[test]
+    fn combo_popup_is_an_opaque_raised_surface_in_both_themes() {
+        fn collect_rects(shape: &egui::Shape, out: &mut Vec<egui::epaint::RectShape>) {
+            match shape {
+                egui::Shape::Rect(rect) => out.push(rect.clone()),
+                egui::Shape::Vec(shapes) => {
+                    for shape in shapes {
+                        collect_rects(shape, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        for theme_setting in THEMES {
+            let ctx = Context::default();
+            crate::theme::install_fonts(&ctx);
+            let mut applied_theme = None;
+            let mut applied_dark = None;
+            crate::theme::apply(&ctx, theme_setting, &mut applied_theme, &mut applied_dark);
+            ctx.all_styles_mut(|style| style.animation_time = 0.2);
+
+            let mut open = true;
+            let mut prefs = WizardPreferences::default();
+            let mut tint = false;
+            let mut engine = SearchEngine::default();
+            let mut folders = Vec::new();
+            let mut time = 0.0_f64;
+            let mut run = |events: Vec<egui::Event>| {
+                time += 0.05;
+                let mut parallel = 1;
+                let mut pre = String::new();
+                let mut post = String::new();
+                let mut flash = true;
+                let mut chime = false;
+                ctx.run_ui(
+                    egui::RawInput {
+                        screen_rect: Some(egui::Rect::from_min_size(
+                            egui::Pos2::ZERO,
+                            egui::vec2(960.0, 720.0),
+                        )),
+                        time: Some(time),
+                        events,
+                        ..Default::default()
+                    },
+                    |ui| {
+                        let _ = show(
+                            ui.ctx(),
+                            &mut open,
+                            &mut prefs,
+                            &mut tint,
+                            &mut engine,
+                            &mut folders,
+                            false,
+                            &mut parallel,
+                            &mut pre,
+                            &mut post,
+                            &mut flash,
+                            &mut chime,
+                            theme_setting,
+                        );
+                    },
+                )
+                .shapes
+            };
+
+            let mut settled = Vec::new();
+            for _ in 0..6 {
+                settled = run(Vec::new());
+            }
+            let combo = texts(&settled)
+                .into_iter()
+                .find(|(text, _)| text == SearchEngine::default().label())
+                .map(|(_, rect)| rect.center())
+                .expect("settings search-engine combo paints");
+            let _ = run(vec![egui::Event::PointerMoved(combo)]);
+            let _ = run(vec![egui::Event::PointerButton {
+                pos: combo,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            }]);
+            let release = run(vec![egui::Event::PointerButton {
+                pos: combo,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            }]);
+            let opened = run(Vec::new());
+            let painted = texts(&opened);
+            painted
+                .iter()
+                .find(|(text, _)| text == "Google")
+                .unwrap_or_else(|| {
+                    panic!(
+                        "{theme_setting:?}: popup did not paint: {:?}",
+                        painted.iter().map(|(text, _)| text).collect::<Vec<_>>()
+                    )
+                });
+            for option in ["Google", "DuckDuckGo", "Brave", "Bing"] {
+                assert!(
+                    painted.iter().any(|(text, _)| text == option),
+                    "{theme_setting:?}: missing {option:?}"
+                );
+            }
+
+            let tokens = crate::theme::tokens_for(theme_setting == ThemeSetting::Dark);
+            let mut closed_rects = Vec::new();
+            for clipped in &settled {
+                collect_rects(&clipped.shape, &mut closed_rects);
+            }
+            let combo_surface = closed_rects
+                .into_iter()
+                .filter(|rect| {
+                    rect.rect.contains(combo)
+                        && rect.corner_radius.nw == 4
+                        && rect.rect.width() <= 300.0
+                        && rect.rect.height() <= 40.0
+                })
+                .max_by(|a, b| a.rect.width().total_cmp(&b.rect.width()))
+                .expect("combo button surface");
+            assert_eq!(combo_surface.fill, tokens.raised, "{theme_setting:?}");
+            assert_eq!(combo_surface.fill.a(), 255, "{theme_setting:?}");
+            assert_eq!(combo_surface.stroke.width, 1.0, "{theme_setting:?}");
+            assert_eq!(
+                combo_surface.stroke.color, tokens.control_border_hover,
+                "{theme_setting:?}"
+            );
+
+            let mut saw_popup = false;
+            for (frame, shapes) in [("release", &release), ("opened", &opened)] {
+                let frame_texts = texts(shapes);
+                let Some(google) = frame_texts
+                    .iter()
+                    .find(|(text, _)| text == "Google")
+                    .map(|(_, rect)| *rect)
+                else {
+                    continue;
+                };
+                let mut rects = Vec::new();
+                for clipped in shapes {
+                    collect_rects(&clipped.shape, &mut rects);
+                }
+                let popup = rects
+                    .into_iter()
+                    .filter(|rect| {
+                        rect.rect.contains(google.center())
+                            && rect.corner_radius.nw == 6
+                            && rect.rect.width() <= 300.0
+                            && rect.rect.height() >= 100.0
+                            && rect.stroke.width > 0.0
+                    })
+                    .max_by(|a, b| a.rect.width().total_cmp(&b.rect.width()))
+                    .unwrap_or_else(|| panic!("{theme_setting:?}: {frame} popup surface"));
+                assert_eq!(popup.fill, tokens.raised, "{theme_setting:?} {frame}");
+                assert_eq!(popup.fill.a(), 255, "{theme_setting:?} {frame}");
+                assert_eq!(popup.stroke.width, 1.0, "{theme_setting:?} {frame}");
+                assert_eq!(
+                    popup.stroke.color, tokens.control_border_hover,
+                    "{theme_setting:?} {frame}"
+                );
+                saw_popup = true;
+            }
+            assert!(saw_popup, "{theme_setting:?}: popup never painted");
+        }
     }
 }

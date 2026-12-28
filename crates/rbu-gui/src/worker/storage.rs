@@ -4,6 +4,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+use rbu_core::size::{plausible_bytes, MAX_PLAUSIBLE_BYTES};
 use rbu_core::util::{
     exe_path_from_command, is_specific_install_root, normalize_path_key, path_is_within,
 };
@@ -67,6 +68,10 @@ struct Counter {
 
 impl Counter {
     fn add(&mut self, file: FileUsage, kind: Kind, shared_root: bool) {
+        if plausible_bytes(file.allocated).is_none() || plausible_bytes(file.logical).is_none() {
+            self.usage.partial = true;
+            return;
+        }
         if file.links == 1 {
             self.count(file, kind, shared_root);
             return;
@@ -88,17 +93,26 @@ impl Counter {
     }
 
     fn count(&mut self, file: FileUsage, kind: Kind, shared: bool) {
+        let (Some(allocated), Some(logical)) = (
+            plausible_bytes(file.allocated),
+            plausible_bytes(file.logical),
+        ) else {
+            self.usage.partial = true;
+            return;
+        };
         self.usage.files = self.usage.files.saturating_add(1);
-        self.usage.logical = self.usage.logical.saturating_add(file.logical);
+        add_bounded(&mut self.usage.logical, logical, &mut self.usage.partial);
         if shared {
-            self.usage.shared = self.usage.shared.saturating_add(file.allocated);
+            add_bounded(&mut self.usage.shared, allocated, &mut self.usage.partial);
         } else {
             match kind {
                 Kind::Program => {
-                    self.usage.program = self.usage.program.saturating_add(file.allocated)
+                    add_bounded(&mut self.usage.program, allocated, &mut self.usage.partial)
                 }
-                Kind::Cache => self.usage.cache = self.usage.cache.saturating_add(file.allocated),
-                Kind::Data => self.usage.data = self.usage.data.saturating_add(file.allocated),
+                Kind::Cache => {
+                    add_bounded(&mut self.usage.cache, allocated, &mut self.usage.partial)
+                }
+                Kind::Data => add_bounded(&mut self.usage.data, allocated, &mut self.usage.partial),
             }
         }
     }
@@ -108,6 +122,16 @@ impl Counter {
             self.count(file, kind, shared || seen != file.links);
         }
         self.usage
+    }
+}
+
+fn add_bounded(total: &mut u64, value: u64, partial: &mut bool) {
+    let next = total.saturating_add(value);
+    if next > MAX_PLAUSIBLE_BYTES {
+        *total = MAX_PLAUSIBLE_BYTES;
+        *partial = true;
+    } else {
+        *total = next;
     }
 }
 
@@ -638,5 +662,46 @@ mod tests {
         .unwrap();
         assert_eq!(d.private(), 0);
         assert!(d.shared > 0);
+    }
+
+    #[test]
+    fn multi_gigabyte_files_keep_full_precision() {
+        let mut c = Counter::default();
+        let mut large = file(1, 1);
+        large.allocated = 9_048_948_736;
+        large.logical = 9_048_948_736;
+        c.add(large, Kind::Program, false);
+        let d = c.finish();
+        assert_eq!(d.program, 9_048_948_736);
+        assert_eq!(d.logical, 9_048_948_736);
+        assert!(!d.partial);
+    }
+
+    #[test]
+    fn corrupt_allocation_is_never_counted() {
+        let mut c = Counter::default();
+        let mut corrupt = file(1, 1);
+        corrupt.allocated = 3_900_244_152_489_963_379;
+        corrupt.logical = 204;
+        c.add(corrupt, Kind::Program, false);
+        let d = c.finish();
+        assert_eq!(d.private(), 0);
+        assert_eq!(d.files, 0);
+        assert!(d.partial);
+    }
+
+    #[test]
+    fn cumulative_usage_is_capped_and_marked_partial() {
+        let mut c = Counter::default();
+        for id in 1..=2 {
+            let mut huge = file(id, 1);
+            huge.allocated = 10 * 1024 * 1024 * 1024 * 1024;
+            huge.logical = huge.allocated;
+            c.add(huge, Kind::Program, false);
+        }
+        let d = c.finish();
+        assert_eq!(d.program, MAX_PLAUSIBLE_BYTES);
+        assert_eq!(d.private(), MAX_PLAUSIBLE_BYTES);
+        assert!(d.partial);
     }
 }

@@ -8,6 +8,21 @@ use std::path::{Path, PathBuf};
 
 use crate::ports::FileSystem;
 
+/// Physical sanity ceiling for a single file or measured application footprint.
+///
+/// Sixteen tebibytes is far beyond any consumer Windows install while still
+/// rejecting corrupt or nonsensical 64-bit metadata.
+pub const MAX_PLAUSIBLE_BYTES: u64 = 16 * 1024 * 1024 * 1024 * 1024;
+
+/// Return `bytes` when it is within the physical sanity ceiling.
+pub const fn plausible_bytes(bytes: u64) -> Option<u64> {
+    if bytes <= MAX_PLAUSIBLE_BYTES {
+        Some(bytes)
+    } else {
+        None
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SizeLimits {
     pub max_entries: usize,
@@ -27,9 +42,10 @@ impl Default for SizeLimits {
 ///
 /// Returns `Some(bytes)` only when the walk completes within `limits`.
 /// Returns `None` for a missing, non-directory or reparse-point root, an
-/// unreadable root, or when an entry/depth cap is exceeded. Unreadable
-/// subdirectories are skipped after their already-counted siblings, keeping
-/// the partial total rather than failing the whole estimate.
+/// unreadable root, when an entry/depth cap is exceeded, or when a file size
+/// or aggregate exceeds the plausible ceiling. Unreadable subdirectories are
+/// skipped after their already-counted siblings, keeping the partial total
+/// rather than failing the whole estimate.
 pub fn estimate_directory_size(
     fs: &dyn FileSystem,
     root: &Path,
@@ -64,7 +80,9 @@ pub fn estimate_directory_size(
                 }
                 stack.push((entry.path, child_depth, false));
             } else if entry.is_file {
-                total = total.saturating_add(entry.file_size);
+                let size = plausible_bytes(entry.file_size)?;
+                let next = total.checked_add(size).and_then(plausible_bytes)?;
+                total = next;
             }
         }
     }
@@ -198,20 +216,47 @@ mod tests {
     }
 
     #[test]
-    fn nested_directories_sum_files_and_saturate() {
+    fn nested_directories_sum_files_within_the_plausible_ceiling() {
         let mut fs = MockFs::default();
         fs.dir(r"X:\Games");
         fs.file(r"X:\Games", "a.bin", 100);
         fs.subdir(r"X:\Games", "DLC");
         fs.file(r"X:\Games\DLC", "b.bin", 250);
         fs.subdir(r"X:\Games", "Empty");
-        fs.file(r"X:\Games", "huge.bin", u64::MAX);
         let root = Path::new(r"X:\Games");
         assert_eq!(
             estimate_directory_size(&fs, root, SizeLimits::default()),
-            Some(u64::MAX),
-            "saturating add must not wrap or panic"
+            Some(350)
         );
+    }
+
+    #[test]
+    fn implausible_and_overflowing_file_sizes_are_rejected() {
+        for size in [MAX_PLAUSIBLE_BYTES + 1, u64::MAX] {
+            let mut fs = MockFs::default();
+            fs.dir(r"X:\Games");
+            fs.file(r"X:\Games", "corrupt.bin", size);
+            assert_eq!(
+                estimate_directory_size(&fs, Path::new(r"X:\Games"), SizeLimits::default()),
+                None,
+                "{size} bytes must not poison the estimate"
+            );
+        }
+
+        let mut overflow = MockFs::default();
+        overflow.dir(r"X:\Games");
+        overflow.file(r"X:\Games", "a.bin", MAX_PLAUSIBLE_BYTES);
+        overflow.file(r"X:\Games", "b.bin", 1);
+        assert_eq!(
+            estimate_directory_size(&overflow, Path::new(r"X:\Games"), SizeLimits::default()),
+            None,
+            "the total must stay within the ceiling too"
+        );
+        assert_eq!(
+            plausible_bytes(MAX_PLAUSIBLE_BYTES),
+            Some(MAX_PLAUSIBLE_BYTES)
+        );
+        assert_eq!(plausible_bytes(MAX_PLAUSIBLE_BYTES + 1), None);
     }
 
     #[test]

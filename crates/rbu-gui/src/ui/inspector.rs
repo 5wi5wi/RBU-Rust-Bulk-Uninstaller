@@ -99,10 +99,11 @@ pub fn show(
         .inner_margin(Margin::same(14));
     card.show(ui, |ui| {
         ui.set_min_width(ui.available_width());
+        ui.spacing_mut().scroll = theme::gutter_scroll_style();
         // A vertical `ScrollArea` hands its content an unbounded width, so a
         // `horizontal_wrapped` row would never wrap and the last action buttons
         // would be culled past the panel edge. Pin the content width to the card.
-        let content_width = ui.available_width();
+        let content_width = (ui.available_width() - ui.spacing().scroll.allocated_width()).max(0.0);
         let scroll_height = (ui.available_height() - FOOTER_HEIGHT).max(120.0);
         egui::ScrollArea::vertical()
             .auto_shrink([false, false])
@@ -1785,5 +1786,105 @@ mod tests {
         ctx.all_styles_mut(|style| style.animation_time = 0.0);
         assert_eq!(super::reveal_progress(&ctx, true), 1.0);
         assert_eq!(super::reveal_progress(&ctx, false), 0.0);
+    }
+
+    #[test]
+    fn inspector_scrollbar_uses_its_own_gutter_in_both_themes() {
+        use crate::test_support::paint_at_scale;
+
+        let app = sample_app();
+        let mut model = AppListModel::default();
+        model.set_apps(vec![app.clone()]);
+
+        for theme_setting in THEMES {
+            let tokens = theme::tokens_for(theme_setting == ThemeSetting::Dark);
+            for height in [600.0, 800.0] {
+                let mut icons = IconCache::default();
+                let (requests, _service) = mpsc::channel::<IconRequest>();
+                let mut edit = super::QuietEdit::default();
+                let mut actions = Vec::new();
+                let shapes = paint_at_scale(DEFAULT_WIDTH, height, theme_setting, 1.0, |ui| {
+                    egui::Frame::new()
+                        .inner_margin(egui::Margin::same(12))
+                        .show(ui, |ui| {
+                            show_inspector(
+                                ui,
+                                &app,
+                                &model,
+                                &mut edit,
+                                &mut icons,
+                                &requests,
+                                &mut actions,
+                            );
+                        });
+                });
+
+                let card = shapes
+                    .iter()
+                    .filter_map(|clipped| match &clipped.shape {
+                        egui::Shape::Rect(rect)
+                            if rect.fill == tokens.surface
+                                && rect.corner_radius.nw == 8
+                                && rect.rect.width() > DEFAULT_WIDTH - 40.0 =>
+                        {
+                            Some(rect.rect)
+                        }
+                        _ => None,
+                    })
+                    .max_by(|a, b| a.width().total_cmp(&b.width()))
+                    .expect("inspector card");
+                let tracks: Vec<_> = shapes
+                    .iter()
+                    .filter_map(|clipped| match &clipped.shape {
+                        egui::Shape::Rect(rect)
+                            if rect.fill == tokens.sunken
+                                && (rect.rect.width() - 6.0).abs() < 0.01
+                                && rect.rect.height() > 20.0 =>
+                        {
+                            Some(rect.rect)
+                        }
+                        _ => None,
+                    })
+                    .collect();
+                let track = tracks
+                    .first()
+                    .copied()
+                    .unwrap_or_else(|| panic!("inspector scrollbar missing at {height}"));
+                assert!(
+                    track.left() >= card.left() + card.width() * 0.7,
+                    "inspector scrollbar is not in the right gutter: {track:?} in {card:?}"
+                );
+                assert!(card.right() - track.right() >= 2.0);
+                let (max_text_right, max_text_label) = shapes
+                    .iter()
+                    .filter_map(|clipped| {
+                        let egui::Shape::Text(text) = &clipped.shape else {
+                            return None;
+                        };
+                        let size = text.galley.size();
+                        let raw = match text.galley.job.halign {
+                            egui::Align::Min => egui::Rect::from_min_size(text.pos, size),
+                            egui::Align::Center => egui::Rect::from_center_size(text.pos, size),
+                            egui::Align::Max => egui::Rect::from_min_size(
+                                egui::pos2(text.pos.x - size.x, text.pos.y),
+                                size,
+                            ),
+                        };
+                        let rect = raw.intersect(clipped.clip_rect);
+                        (rect.width() > 0.0
+                            && rect.height() > 0.0
+                            && rect.center().y >= track.top()
+                            && rect.center().y <= track.bottom())
+                        .then_some((rect.right(), text.galley.text().to_owned()))
+                    })
+                    .max_by(|a, b| a.0.total_cmp(&b.0))
+                    .unwrap_or((f32::MIN, String::new()));
+                assert!(
+                    max_text_right <= track.left() - 1.0,
+                    "inspector text overlapped its scrollbar at {theme_setting:?} {height}: \
+                     text={max_text_label:?} right={max_text_right}, track={track:?}, card={card:?}"
+                );
+            }
+        }
     }
 }

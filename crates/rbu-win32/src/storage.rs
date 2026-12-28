@@ -2,19 +2,23 @@
 
 use std::fs::{File, OpenOptions};
 use std::io;
+use std::mem::{align_of, offset_of, size_of};
 use std::os::windows::fs::OpenOptionsExt;
 use std::os::windows::io::AsRawHandle;
 use std::path::{Path, PathBuf};
 
+use rbu_core::size::plausible_bytes;
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::HANDLE;
 use windows::Win32::Storage::FileSystem::{
     FileAttributeTagInfo, FileIdInfo, FileStandardInfo, GetDriveTypeW, GetFileAttributesW,
-    GetFileInformationByHandleEx, QueryDosDeviceW, FILE_ATTRIBUTE_DEVICE, FILE_ATTRIBUTE_DIRECTORY,
-    FILE_ATTRIBUTE_OFFLINE, FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS, FILE_ATTRIBUTE_RECALL_ON_OPEN,
-    FILE_ATTRIBUTE_REPARSE_POINT, FILE_ATTRIBUTE_TAG_INFO, FILE_FLAG_BACKUP_SEMANTICS,
-    FILE_FLAG_OPEN_NO_RECALL, FILE_FLAG_OPEN_REPARSE_POINT, FILE_ID_INFO, FILE_READ_ATTRIBUTES,
-    FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_STANDARD_INFO,
+    GetFileInformationByHandleEx, QueryDosDeviceW, FILE_ATTRIBUTE_COMPRESSED,
+    FILE_ATTRIBUTE_DEVICE, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_OFFLINE,
+    FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS, FILE_ATTRIBUTE_RECALL_ON_OPEN,
+    FILE_ATTRIBUTE_REPARSE_POINT, FILE_ATTRIBUTE_SPARSE_FILE, FILE_ATTRIBUTE_TAG_INFO,
+    FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_NO_RECALL, FILE_FLAG_OPEN_REPARSE_POINT,
+    FILE_ID_INFO, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+    FILE_STANDARD_INFO,
 };
 use windows::Win32::System::WindowsProgramming::DRIVE_FIXED;
 
@@ -184,10 +188,49 @@ struct BasicStat {
     volume: u64,
     id: [u8; 16],
 }
-const _: () = assert!(size_of::<BasicStat>() == 104);
-const _: () = assert!(align_of::<BasicStat>() == 8);
+const _: () = {
+    assert!(size_of::<BasicStat>() == 104);
+    assert!(align_of::<BasicStat>() == 8);
+    assert!(offset_of!(BasicStat, allocation) == 40);
+    assert!(offset_of!(BasicStat, length) == 48);
+    assert!(offset_of!(BasicStat, attributes) == 56);
+    assert!(offset_of!(BasicStat, reparse_tag) == 60);
+    assert!(offset_of!(BasicStat, links) == 64);
+    assert!(offset_of!(BasicStat, volume) == 80);
+    assert!(offset_of!(BasicStat, id) == 88);
+};
 // winbase.h: FILE_INFO_BY_NAME_CLASS::FileStatBasicByNameInfo == 3.
 const FILE_STAT_BASIC_BY_NAME_INFO: i32 = 3;
+
+impl BasicStat {
+    /// Validate a `FileStatBasicByNameInfo` result before trusting it.
+    fn fast_path_usage(&self) -> Option<FileUsage> {
+        // Sparse/compressed files have been observed returning arbitrary bytes
+        // in AllocationSize through the by-name class; use the handle fallback.
+        if !allowed_attributes(self.attributes, false)
+            || self.attributes & (FILE_ATTRIBUTE_SPARSE_FILE | FILE_ATTRIBUTE_COMPRESSED).0 != 0
+            || self.reparse_tag != 0
+            || self.volume == 0
+            || self.links == 0
+        {
+            return None;
+        }
+        let id = u128::from_le_bytes(self.id);
+        if id == 0 {
+            return None;
+        }
+        let allocated = u64::try_from(self.allocation)
+            .ok()
+            .and_then(plausible_bytes)?;
+        let logical = u64::try_from(self.length).ok().and_then(plausible_bytes)?;
+        Some(FileUsage {
+            id: (self.volume, id),
+            allocated,
+            logical,
+            links: self.links,
+        })
+    }
+}
 
 fn by_name(path: &Path) -> Option<FileUsage> {
     use std::os::windows::ffi::OsStrExt;
@@ -220,21 +263,11 @@ fn by_name(path: &Path) -> Option<FileUsage> {
             size_of::<BasicStat>() as u32,
         )
     };
-    let id = u128::from_le_bytes(stat.id);
-    (ok != 0
-        && allowed_attributes(stat.attributes, false)
-        && stat.reparse_tag == 0
-        && stat.volume != 0
-        && id != 0
-        && stat.links > 0
-        && stat.allocation >= 0
-        && stat.length >= 0)
-        .then_some(FileUsage {
-            id: (stat.volume, id),
-            allocated: stat.allocation as u64,
-            logical: stat.length as u64,
-            links: stat.links,
-        })
+    if ok == 0 {
+        None
+    } else {
+        stat.fast_path_usage()
+    }
 }
 
 /// Only for ordinary directory entries under a validated parent. Windows
@@ -283,20 +316,27 @@ pub fn file_usage(path: &Path) -> io::Result<FileUsage> {
         )?;
     }
     let id = u128::from_le_bytes(identity.FileId.Identifier);
+    let allocated = u64::try_from(standard.AllocationSize)
+        .ok()
+        .and_then(plausible_bytes);
+    let logical = u64::try_from(standard.EndOfFile)
+        .ok()
+        .and_then(plausible_bytes);
     if id == 0
         || identity.VolumeSerialNumber == 0
         || standard.NumberOfLinks == 0
         || standard.DeletePending
         || standard.Directory
-        || standard.AllocationSize < 0
-        || standard.EndOfFile < 0
     {
         return Err(io::ErrorKind::InvalidData.into());
     }
+    let (Some(allocated), Some(logical)) = (allocated, logical) else {
+        return Err(io::ErrorKind::InvalidData.into());
+    };
     Ok(FileUsage {
         id: (identity.VolumeSerialNumber, id),
-        allocated: standard.AllocationSize as u64,
-        logical: standard.EndOfFile as u64,
+        allocated,
+        logical,
         links: standard.NumberOfLinks,
     })
 }
@@ -305,6 +345,57 @@ pub fn file_usage(path: &Path) -> io::Result<FileUsage> {
 mod tests {
     use super::*;
     use std::fs;
+    use windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_ARCHIVE;
+
+    fn basic_stat(allocation: i64, length: i64, attributes: u32) -> BasicStat {
+        BasicStat {
+            allocation,
+            length,
+            attributes,
+            links: 1,
+            volume: 7,
+            id: [1; 16],
+            ..BasicStat::default()
+        }
+    }
+
+    #[test]
+    fn basic_stat_layout_and_corrupt_metadata_are_rejected() {
+        assert_eq!(FILE_STAT_BASIC_BY_NAME_INFO, 3);
+        const CORRUPT: i64 = 3_900_244_152_489_963_379;
+        for (allocation, length, attributes) in [
+            (
+                CORRUPT,
+                204,
+                (FILE_ATTRIBUTE_ARCHIVE | FILE_ATTRIBUTE_SPARSE_FILE).0,
+            ),
+            (CORRUPT, 204, FILE_ATTRIBUTE_ARCHIVE.0),
+            (-1, 204, FILE_ATTRIBUTE_ARCHIVE.0),
+            (208, -1, FILE_ATTRIBUTE_ARCHIVE.0),
+            (i64::MAX, 204, FILE_ATTRIBUTE_ARCHIVE.0),
+            (208, i64::MAX, FILE_ATTRIBUTE_ARCHIVE.0),
+            (
+                208,
+                204,
+                (FILE_ATTRIBUTE_ARCHIVE | FILE_ATTRIBUTE_COMPRESSED).0,
+            ),
+        ] {
+            assert!(
+                basic_stat(allocation, length, attributes)
+                    .fast_path_usage()
+                    .is_none(),
+                "{allocation}/{length}/{attributes:#x} must not pass the fast path"
+            );
+        }
+
+        let large = 9_048_948_736i64;
+        let usage = basic_stat(large, large, FILE_ATTRIBUTE_ARCHIVE.0)
+            .fast_path_usage()
+            .unwrap();
+        assert_eq!(usage.allocated, 9_048_948_736);
+        assert_eq!(usage.logical, 9_048_948_736);
+        assert_eq!(usage.links, 1);
+    }
 
     #[test]
     fn hard_links_share_identity_and_report_allocation() {

@@ -327,9 +327,20 @@ fn table(
         .inner_margin(Margin::ZERO)
         .show(ui, |ui| {
             ui.spacing_mut().item_spacing = Vec2::new(gap, 0.0);
+            ui.spacing_mut().scroll = theme::gutter_scroll_style();
             ui.style_mut().interaction.selectable_labels = false;
 
             let card = ui.max_rect();
+            let content_width = (card.width() - ui.spacing().scroll.allocated_width()).max(0.0);
+            let content_rect = Rect::from_min_max(
+                card.min,
+                egui::pos2(
+                    (card.right() - ui.spacing().scroll.allocated_width()).max(card.left()),
+                    card.bottom(),
+                ),
+            );
+            let app_width =
+                (content_width - date - source - reclaimed - outcome - gap * 4.0).max(0.0);
             let band = Rect::from_min_size(card.min, Vec2::new(card.width(), HEADER_HEIGHT));
             ui.painter().rect_filled(
                 band,
@@ -351,7 +362,7 @@ fn table(
                 .sense(egui::Sense::click())
                 .cell_layout(Layout::left_to_right(Align::Center))
                 .column(Column::exact(date))
-                .column(Column::remainder().clip(true))
+                .column(Column::exact(app_width).clip(true))
                 .column(Column::exact(source))
                 .column(Column::exact(reclaimed))
                 .column(Column::exact(outcome))
@@ -375,7 +386,7 @@ fn table(
                         row.set_selected(state.selected == Some(index));
                         let entry = &history.entries()[index];
                         row.col(|ui| {
-                            row_divider(ui, card, tokens);
+                            row_divider(ui, content_rect, tokens);
                             ui.add_space(CELL_INSET);
                             ui.label(
                                 RichText::new(view.timestamp(index))
@@ -1319,5 +1330,66 @@ mod tests {
         let _ = paint_modal(ThemeSetting::Light, &mut history, &mut state);
         assert_eq!(state.selected, None);
         assert!(!state.preselected);
+    }
+
+    #[test]
+    fn history_scrollbar_uses_a_dedicated_right_gutter() {
+        for theme_setting in THEMES {
+            let dir = tempfile::tempdir().unwrap();
+            let mut history = empty(dir.path());
+            let entries: Vec<_> = (0..40)
+                .map(|index| {
+                    entry(
+                        &format!("App {index}"),
+                        1_700_000_000 + index * 3600,
+                        4096,
+                        RemovalOutcome::Uninstalled,
+                    )
+                })
+                .collect();
+            history.record(entries).unwrap();
+            let mut state = HistoryUiState {
+                open: true,
+                ..HistoryUiState::default()
+            };
+            let shapes = paint_modal(theme_setting, &mut history, &mut state);
+            let tokens = theme::tokens_for(theme_setting == ThemeSetting::Dark);
+            let card = shapes
+                .iter()
+                .filter_map(|clipped| match &clipped.shape {
+                    egui::Shape::Rect(rect)
+                        if rect.fill == tokens.surface
+                            && rect.corner_radius.nw == 8
+                            && rect.rect.width() > 300.0 =>
+                    {
+                        Some(rect.rect)
+                    }
+                    _ => None,
+                })
+                .max_by(|a, b| a.width().total_cmp(&b.width()))
+                .expect("history table card");
+            let tracks: Vec<_> = shapes
+                .iter()
+                .filter_map(|clipped| match &clipped.shape {
+                    egui::Shape::Rect(rect)
+                        if rect.fill == tokens.sunken
+                            && (rect.rect.width() - 6.0).abs() < 0.01
+                            && rect.rect.height() > 20.0 =>
+                    {
+                        Some(rect.rect)
+                    }
+                    _ => None,
+                })
+                .collect();
+            let track = tracks
+                .first()
+                .copied()
+                .unwrap_or_else(|| panic!("history scrollbar missing for {theme_setting:?}"));
+            assert!(
+                track.left() >= card.left() + card.width() * 0.7,
+                "history scrollbar is not in the right gutter: {track:?} in {card:?}"
+            );
+            assert!(card.right() - track.right() >= 2.0);
+        }
     }
 }

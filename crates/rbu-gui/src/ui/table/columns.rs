@@ -12,33 +12,39 @@ pub(super) const ROW_HEIGHT: f32 = 34.0;
 pub(super) const CHECKBOX_WIDTH: f32 = 42.0;
 pub(super) const ICON_WIDTH: f32 = 26.0;
 pub(super) const NAME_MIN: f32 = 160.0;
-pub(super) const PUBLISHER_MIN: f32 = 104.0;
-pub(super) const PUBLISHER_MAX: f32 = 360.0;
-pub(super) const VERSION_MIN: f32 = 104.0;
-pub(super) const VERSION_MAX: f32 = 176.0;
-pub(super) const SIZE_MIN: f32 = 84.0;
+/// Name's drag floor/ceiling. Auto-fill still uses `NAME_MIN`; a manual drag
+/// can shrink below it and widen well past the default share.
+pub(super) const NAME_RESIZE_MIN: f32 = 120.0;
+pub(super) const NAME_RESIZE_MAX: f32 = 800.0;
+/// Interactive resize floor, kept below the layout minimum so the user can
+/// shrink a column even when its default width is close to the layout floor.
+pub(super) const RESIZE_MIN: f32 = 64.0;
+pub(super) const PUBLISHER_MIN: f32 = 64.0;
+pub(super) const PUBLISHER_MAX: f32 = 480.0;
+pub(super) const VERSION_MIN: f32 = 64.0;
+pub(super) const VERSION_MAX: f32 = 480.0;
+pub(super) const SIZE_MIN: f32 = 64.0;
 pub(super) const SIZE_INITIAL: f32 = 90.0;
-pub(super) const SIZE_MAX: f32 = 160.0;
+pub(super) const SIZE_MAX: f32 = 480.0;
 /// Right-hand gutter between the right-aligned Size and the Install date cell.
 /// Shared with the history table so both size columns line up.
 pub(crate) const SIZE_GUTTER: f32 = 18.0;
-pub(super) const INSTALL_DATE_MIN: f32 = 84.0;
+pub(super) const INSTALL_DATE_MIN: f32 = 64.0;
 pub(super) const INSTALL_DATE_INITIAL: f32 = 88.0;
-pub(super) const INSTALL_DATE_MAX: f32 = 160.0;
+pub(super) const INSTALL_DATE_MAX: f32 = 480.0;
 /// Wide enough for `Windows feature` plus pill padding and cell air.
 pub(super) const SOURCE_MIN: f32 = 120.0;
-pub(super) const SOURCE_INITIAL: f32 = 128.0;
-pub(super) const SOURCE_MAX: f32 = 220.0;
+pub(super) const SOURCE_MAX: f32 = 480.0;
 pub(super) const CERTIFICATE_MIN: f32 = 82.0;
 pub(super) const CERTIFICATE_INITIAL: f32 = 86.0;
-pub(super) const CERTIFICATE_MAX: f32 = 160.0;
+pub(super) const CERTIFICATE_MAX: f32 = 480.0;
 pub(super) const QUIET_MIN: f32 = 80.0;
 pub(super) const QUIET_INITIAL: f32 = 84.0;
-pub(super) const QUIET_MAX: f32 = 160.0;
+pub(super) const QUIET_MAX: f32 = 480.0;
 /// Compact Boot pill: `On` / `On (12)` / `Off` / `None` all share one origin.
-pub(super) const BOOT_MIN: f32 = 68.0;
+pub(super) const BOOT_MIN: f32 = 64.0;
 pub(super) const BOOT_INITIAL: f32 = 72.0;
-pub(super) const BOOT_MAX: f32 = 120.0;
+pub(super) const BOOT_MAX: f32 = 360.0;
 /// Extra breathing room required while the docked Inspector is open, so the
 /// lowest-priority columns auto-hide a little earlier on narrow windows.
 pub(super) const INSPECTOR_COMPACT_RESERVE: f32 = 96.0;
@@ -186,7 +192,7 @@ pub(super) fn column_widths(table_width: f32) -> ColumnWidths {
         version: (VERSION_MIN + slack * 0.10).min(VERSION_MAX),
         size: (SIZE_MIN + slack * 0.03).min(SIZE_INITIAL),
         install_date: (INSTALL_DATE_MIN + slack * 0.02).min(INSTALL_DATE_INITIAL),
-        source: (SOURCE_INITIAL + slack * 0.06).min(SOURCE_MAX),
+        source: (SOURCE_MIN + slack * 0.06).min(SOURCE_MAX),
         certificate: (CERTIFICATE_MIN + slack * 0.02).min(CERTIFICATE_INITIAL),
         quiet: (QUIET_MIN + slack * 0.02).min(QUIET_INITIAL),
         boot: (BOOT_MIN + slack * 0.04).min(BOOT_INITIAL),

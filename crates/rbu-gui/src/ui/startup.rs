@@ -42,20 +42,24 @@ const SELECT_WIDTH: f32 = 42.0;
 const ICON_WIDTH: f32 = 26.0;
 const ICON_SIZE: f32 = 20.0;
 const COLUMN_GAP: f32 = 8.0;
-const NAME_MIN: f32 = 132.0;
+const NAME_MIN: f32 = 64.0;
 /// Name is bounded so Command absorbs the window's extra width instead of
 /// leaving a wide empty gulf after short app names.
-const NAME_MAX: f32 = 260.0;
+const NAME_MAX: f32 = 480.0;
 const COMMAND_MIN: f32 = 132.0;
+/// Command is the flex column; its drag floor is below the auto-fill floor and
+/// its ceiling leaves room for long command lines.
+const COMMAND_RESIZE_MIN: f32 = 120.0;
+const COMMAND_MAX: f32 = 800.0;
 /// Owning application, shown when a startup command resolves into an install.
-const APP_MIN: f32 = 72.0;
-const APP_MAX: f32 = 220.0;
+const APP_MIN: f32 = 64.0;
+const APP_MAX: f32 = 360.0;
 const SOURCE_MIN: f32 = 64.0;
-const SOURCE_MAX: f32 = 180.0;
+const SOURCE_MAX: f32 = 360.0;
 const SCOPE_MIN: f32 = 64.0;
-const SCOPE_MAX: f32 = 160.0;
+const SCOPE_MAX: f32 = 360.0;
 const STATUS_MIN: f32 = 82.0;
-const STATUS_MAX: f32 = 140.0;
+const STATUS_MAX: f32 = 360.0;
 /// Narrowest table this layout needs with every column shown, inter-column gaps
 /// included. Fits the 936px central panel at the 960px minimum window.
 pub const MIN_TABLE_WIDTH: f32 = SELECT_WIDTH
@@ -1708,7 +1712,7 @@ mod tests {
     }
 
     #[test]
-    fn startup_source_drag_resizes_only_source_and_preserves_scope_width() {
+    fn startup_source_drag_resizes_source_without_crushing_scope() {
         let mut harness = Harness::new(state(), ThemeSetting::Light, false);
         let _ = harness.run(Vec::new(), 1280.0, 600.0);
         let output = harness.run(Vec::new(), 1280.0, 600.0);
@@ -1766,13 +1770,25 @@ mod tests {
         let dragged = harness.run(Vec::new(), 1280.0, 600.0);
         let after_source = header_left(&dragged, "Scope") - header_left(&dragged, "Source");
         let after_scope = header_left(&dragged, "Status") - header_left(&dragged, "Scope");
+        let scope_after = crate::test_support::texts(&dragged.shapes)
+            .into_iter()
+            .find(|(text, _)| text == "Scope")
+            .expect("dragged Scope header")
+            .1
+            .left();
         assert!(
             after_source > before_source + 35.0,
             "Startup Source did not follow the drag: {before_source:.1} -> {after_source:.1}"
         );
+        let source_growth = after_source - before_source;
+        let divider_shift = scope_after - scope.left();
         assert!(
-            (after_scope - before_scope).abs() <= 0.75 && after_scope >= super::SCOPE_MIN,
-            "Startup Source drag shifted Scope: {before_scope:.1} -> {after_scope:.1}"
+            (divider_shift - source_growth).abs() <= 0.75,
+            "Startup Source divider shift {divider_shift:.1} disagrees with growth {source_growth:.1}"
+        );
+        assert!(
+            after_scope <= before_scope + 0.75 && after_scope >= super::SCOPE_MIN - 0.5,
+            "Startup Source drag crushed Scope: {before_scope:.1} -> {after_scope:.1}"
         );
     }
 
@@ -2611,6 +2627,258 @@ mod tests {
                     .iter()
                     .any(|label| label == "Scheduled task: Timed out"),
                 "{theme_setting:?}: second warning detail expands"
+            );
+        }
+    }
+
+    fn drag_startup_column_case(
+        width: f32,
+        height: f32,
+        target: &'static str,
+        next: &'static str,
+        preceding: &[&'static str],
+    ) {
+        let entries: Vec<StartupEntry> = (0..120)
+            .map(|index| {
+                StartupEntry::new(
+                    format!("Acme Updater {index}"),
+                    format!(r"C:\Program Files\Acme\updater{index}.exe"),
+                    StartupSource::Run,
+                    StartupScope::User,
+                    true,
+                    format!(r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run\Updater{index}"),
+                )
+            })
+            .collect();
+        let mut state = StartupUiState::default();
+        state.set_listing(StartupListing {
+            entries,
+            failures: Vec::new(),
+        });
+        let mut harness = Harness::new(state, ThemeSetting::Light, false);
+        let _ = harness.run(Vec::new(), width, height);
+        let _ = harness.run(Vec::new(), width, height);
+        let before = harness.run(Vec::new(), width, height);
+        let header = |output: &egui::FullOutput, label: &str| {
+            crate::test_support::texts(&output.shapes)
+                .into_iter()
+                .find(|(text, _)| text == label)
+                .map(|(_, rect)| rect)
+                .unwrap_or_else(|| panic!("the Startup table paints the {label:?} header"))
+        };
+        let next_rect = header(&before, next);
+        let y = next_rect.center().y;
+        let find_divider = |harness: &mut Harness, next_left: f32| -> f32 {
+            (1..=24)
+                .map(|offset| next_left - offset as f32)
+                .find(|&x| {
+                    harness
+                        .run(
+                            vec![egui::Event::PointerMoved(egui::pos2(x, y))],
+                            width,
+                            height,
+                        )
+                        .platform_output
+                        .cursor_icon
+                        == egui::CursorIcon::ResizeHorizontal
+                })
+                .unwrap_or_else(|| panic!("{target} Startup resize handle at {width}x{height}"))
+        };
+        let separator = find_divider(&mut harness, next_rect.left());
+        let column_id = match target {
+            "Name" => "name",
+            "Command" => "command",
+            "App" => "app",
+            "Source" => "source",
+            "Scope" => "scope",
+            other => panic!("unexpected Startup resize target {other}"),
+        };
+        let resize_min = match target {
+            "Name" => super::NAME_MIN,
+            "Command" => super::COMMAND_RESIZE_MIN,
+            "App" => super::APP_MIN,
+            "Source" => super::SOURCE_MIN,
+            "Scope" => super::SCOPE_MIN,
+            other => panic!("unexpected Startup resize target {other}"),
+        };
+        let drag = |harness: &mut Harness, start_x: f32, delta: f32| {
+            let start = egui::pos2(start_x, y);
+            let end = egui::pos2(start_x + delta, y);
+            for events in [
+                vec![egui::Event::PointerMoved(start)],
+                vec![egui::Event::PointerButton {
+                    pos: start,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                }],
+                vec![egui::Event::PointerMoved(end)],
+                vec![egui::Event::PointerMoved(end)],
+                vec![egui::Event::PointerButton {
+                    pos: end,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                }],
+                Vec::new(),
+                Vec::new(),
+            ] {
+                let _ = harness.run(events, width, height);
+            }
+        };
+        // A tiny widening drag anchors the actual rendered width without
+        // depending on header text padding, which differs between button and
+        // plain labels in the Startup header.
+        drag(&mut harness, separator, 8.0);
+        let anchored = harness.run(Vec::new(), width, height);
+        let baseline = crate::ui::column_resize::stored_width(&harness.ctx, "startup", column_id)
+            .unwrap_or_else(|| panic!("{target} baseline missing at {width}x{height}"));
+        let narrow_target = (baseline - 80.0).max(resize_min);
+        let separator = find_divider(&mut harness, header(&anchored, next).left());
+        drag(&mut harness, separator, -80.0);
+        let after_narrow = harness.run(Vec::new(), width, height);
+        let stored_narrow =
+            crate::ui::column_resize::stored_width(&harness.ctx, "startup", column_id)
+                .unwrap_or_else(|| {
+                    panic!("{target} narrow width did not persist at {width}x{height}")
+                });
+        assert!(
+            (stored_narrow - narrow_target).abs() <= 1.5,
+            "{width}x{height} {target}: expected narrow {narrow_target:.2}, got {stored_narrow:.2}"
+        );
+        assert!(
+            stored_narrow < baseline,
+            "{width}x{height} {target}: drag did not narrow"
+        );
+        let separator = find_divider(&mut harness, header(&after_narrow, next).left());
+        drag(&mut harness, separator, 120.0);
+        let after = harness.run(Vec::new(), width, height);
+        let stored = crate::ui::column_resize::stored_width(&harness.ctx, "startup", column_id)
+            .unwrap_or_else(|| panic!("{target} width did not persist at {width}x{height}"));
+        assert!(
+            (stored - (stored_narrow + 120.0)).abs() <= 1.5,
+            "{width}x{height} {target}: expected +120 from {stored_narrow:.2}, got {stored:.2}"
+        );
+        for label in preceding {
+            assert!(
+                (header(&after, label).left() - header(&before, label).left()).abs() <= 0.75,
+                "{label} moved while dragging {target} at {width}x{height}"
+            );
+        }
+
+        let tokens = theme::tokens_for(false);
+        let card = after
+            .shapes
+            .iter()
+            .filter_map(|clipped| match &clipped.shape {
+                egui::Shape::Rect(rect)
+                    if rect.fill == tokens.surface
+                        && rect.corner_radius.nw == 8
+                        && rect.rect.width() > width * 0.6 =>
+                {
+                    Some(rect.rect)
+                }
+                _ => None,
+            })
+            .max_by(|a, b| a.width().total_cmp(&b.width()))
+            .expect("Startup table card");
+        let tracks: Vec<_> = after
+            .shapes
+            .iter()
+            .filter_map(|clipped| match &clipped.shape {
+                egui::Shape::Rect(rect)
+                    if rect.fill == tokens.sunken
+                        && (rect.rect.width() - 6.0).abs() < 0.01
+                        && rect.rect.height() > 40.0 =>
+                {
+                    Some(rect.rect)
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            tracks.len(),
+            1,
+            "{target} drag at {width}x{height}: scrollbar gutter lost"
+        );
+        let gutter = theme::gutter_scroll_style().allocated_width();
+        let content_right = card.right() - 1.0 - gutter;
+        let track = tracks[0];
+        assert!(
+            track.left() >= content_right + 2.0 && track.left() <= content_right + 4.0,
+            "{target} drag at {width}x{height}: track {track:?} vs content {content_right}"
+        );
+        assert!(card.right() - track.right() >= 2.0);
+        let default_horizontal_tracks = before
+            .shapes
+            .iter()
+            .filter(|clipped| match &clipped.shape {
+                egui::Shape::Rect(rect) => {
+                    rect.fill == tokens.sunken
+                        && (rect.rect.height() - 6.0).abs() < 0.01
+                        && rect.rect.width() > 40.0
+                }
+                _ => false,
+            })
+            .count();
+        assert_eq!(
+            default_horizontal_tracks, 0,
+            "{width}x{height}: default Startup widths must not need a horizontal scrollbar"
+        );
+        let horizontal_tracks = after
+            .shapes
+            .iter()
+            .filter(|clipped| match &clipped.shape {
+                egui::Shape::Rect(rect) => {
+                    rect.fill == tokens.sunken
+                        && (rect.rect.height() - 6.0).abs() < 0.01
+                        && rect.rect.width() > 40.0
+                }
+                _ => false,
+            })
+            .count();
+        assert!(
+            horizontal_tracks >= 1,
+            "{target} drag at {width}x{height}: horizontal overflow scrollbar missing"
+        );
+        let max_clip_right = after
+            .shapes
+            .iter()
+            .filter_map(|clipped| match &clipped.shape {
+                egui::Shape::Text(text) => {
+                    let rect = egui::Rect::from_min_size(text.pos, text.galley.size());
+                    (rect.top() >= card.top() && rect.bottom() <= card.bottom())
+                        .then_some(clipped.clip_rect.right())
+                }
+                _ => None,
+            })
+            .fold(f32::MIN, f32::max);
+        assert!(
+            max_clip_right <= track.left() - 1.0,
+            "{target} drag at {width}x{height}: content clip {max_clip_right} crossed gutter {}",
+            track.left()
+        );
+    }
+
+    #[test]
+    fn every_non_trailing_startup_column_drags_both_ways_at_both_viewports() {
+        for (width, height) in [(1280.0, 800.0), (960.0, 600.0)] {
+            drag_startup_column_case(width, height, "Name", "Command", &[]);
+            drag_startup_column_case(width, height, "Command", "App", &["Name"]);
+            drag_startup_column_case(width, height, "App", "Source", &["Name", "Command"]);
+            drag_startup_column_case(
+                width,
+                height,
+                "Source",
+                "Scope",
+                &["Name", "Command", "App"],
+            );
+            drag_startup_column_case(
+                width,
+                height,
+                "Scope",
+                "Status",
+                &["Name", "Command", "App", "Source"],
             );
         }
     }

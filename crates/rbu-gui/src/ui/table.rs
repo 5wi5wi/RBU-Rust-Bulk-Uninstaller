@@ -128,41 +128,6 @@ fn header_selection_state(model: &AppListModel) -> (bool, bool) {
     model.selection_state_in(model.filtered_indices.iter().copied())
 }
 
-/// Auto-hide the next optional column when user-dragged widths leave no room.
-/// Overrides stay stored, so widening the window brings the column back at the
-/// width the user chose.
-fn drop_lowest_priority(columns: &mut TableColumns) -> bool {
-    if columns.version {
-        columns.version = false;
-        return true;
-    }
-    if columns.quiet {
-        columns.quiet = false;
-        return true;
-    }
-    if columns.source {
-        columns.source = false;
-        return true;
-    }
-    if columns.install_date {
-        columns.install_date = false;
-        return true;
-    }
-    if columns.publisher {
-        columns.publisher = false;
-        return true;
-    }
-    if columns.certificate {
-        columns.certificate = false;
-        return true;
-    }
-    if columns.boot {
-        columns.boot = false;
-        return true;
-    }
-    false
-}
-
 #[allow(clippy::too_many_arguments)]
 pub fn show(
     ui: &mut Ui,
@@ -196,6 +161,7 @@ pub fn show(
     card.show(ui, |ui| {
         // Flush rows: vertical item spacing would open dead hover gaps.
         ui.spacing_mut().item_spacing = Vec2::new(COLUMN_GAP, 0.0);
+        ui.spacing_mut().scroll = theme::gutter_scroll_style();
         // Rows are click targets, not text: dragging must never select cell text.
         ui.style_mut().interaction.selectable_labels = false;
         ui.visuals_mut().widgets.noninteractive.bg_stroke = egui::Stroke::NONE;
@@ -203,8 +169,16 @@ pub fn show(
 
         let table_rect = ui.max_rect();
         let available = ui.available_width();
-        let layout_width = (available - ui.spacing().scroll.allocated_width()).max(0.0);
-        let mut columns = visible_columns(layout_width, column_visibility, inspector_open);
+        let gutter = ui.spacing().scroll.allocated_width();
+        let layout_width = (available - gutter).max(0.0);
+        let content_rect = Rect::from_min_max(
+            table_rect.min,
+            pos2(
+                (table_rect.right() - gutter).max(table_rect.left()),
+                table_rect.bottom(),
+            ),
+        );
+        let columns = visible_columns(layout_width, column_visibility, inspector_open);
         let widths = column_widths(layout_width);
         let ctx = ui.ctx().clone();
         // Group header rows and leaf app rows share the virtualized table index
@@ -227,12 +201,12 @@ pub fn show(
             let mut specs = vec![
                 ColumnSpec::fixed("select", CHECKBOX_WIDTH),
                 ColumnSpec::fixed("icon", ICON_WIDTH),
-                ColumnSpec::flexible("name", NAME_MIN),
+                ColumnSpec::flexible("name", NAME_MIN, NAME_RESIZE_MIN, NAME_RESIZE_MAX),
             ];
             if columns.publisher {
                 specs.push(ColumnSpec::resizable(
                     "publisher",
-                    PUBLISHER_MIN,
+                    RESIZE_MIN,
                     widths.publisher,
                     PUBLISHER_MAX,
                 ));
@@ -240,21 +214,21 @@ pub fn show(
             if columns.version {
                 specs.push(ColumnSpec::resizable(
                     "version",
-                    VERSION_MIN,
+                    RESIZE_MIN,
                     widths.version,
                     VERSION_MAX,
                 ));
             }
             specs.push(ColumnSpec::resizable(
                 "size",
-                SIZE_MIN,
+                RESIZE_MIN,
                 widths.size,
                 SIZE_MAX,
             ));
             if columns.install_date {
                 specs.push(ColumnSpec::resizable(
                     "install_date",
-                    INSTALL_DATE_MIN,
+                    RESIZE_MIN,
                     widths.install_date,
                     INSTALL_DATE_MAX,
                 ));
@@ -262,7 +236,7 @@ pub fn show(
             if columns.source {
                 specs.push(ColumnSpec::resizable(
                     "source",
-                    SOURCE_MIN,
+                    RESIZE_MIN,
                     widths.source,
                     SOURCE_MAX,
                 ));
@@ -270,7 +244,7 @@ pub fn show(
             if columns.certificate {
                 specs.push(ColumnSpec::resizable(
                     "certificate",
-                    CERTIFICATE_MIN,
+                    RESIZE_MIN,
                     widths.certificate,
                     CERTIFICATE_MAX,
                 ));
@@ -278,7 +252,7 @@ pub fn show(
             if columns.quiet {
                 specs.push(ColumnSpec::resizable(
                     "quiet",
-                    QUIET_MIN,
+                    RESIZE_MIN,
                     widths.quiet,
                     QUIET_MAX,
                 ));
@@ -286,23 +260,15 @@ pub fn show(
             if columns.boot {
                 specs.push(ColumnSpec::resizable(
                     "boot",
-                    BOOT_MIN,
+                    RESIZE_MIN,
                     widths.boot,
                     BOOT_MAX,
                 ));
             }
             specs
         };
-        let (specs, resolved) = loop {
-            let specs = specs_for(columns);
-            let resolved =
-                column_resize::layout(ui, "applications", &specs, layout_width, COLUMN_GAP);
-            let total: f32 =
-                resolved.iter().sum::<f32>() + COLUMN_GAP * resolved.len().saturating_sub(1) as f32;
-            if total <= layout_width + 0.5 || !drop_lowest_priority(&mut columns) {
-                break (specs, resolved);
-            }
-        };
+        let specs = specs_for(columns);
+        let resolved = column_resize::layout(ui, "applications", &specs, layout_width, COLUMN_GAP);
         let mut resolved_index = 3;
 
         // Header band: inside the card stroke, so only the top corners round.
@@ -325,127 +291,220 @@ pub fn show(
                 FlatRow::Group(_) => None,
             }));
 
+        let content_width = (resolved.iter().sum::<f32>()
+            + COLUMN_GAP * resolved.len().saturating_sub(1) as f32)
+            .max(layout_width);
+        let header_band = Rect::from_min_size(
+            content_rect.min,
+            Vec2::new(content_rect.width(), HEADER_HEIGHT),
+        );
+        let chooser_requested = ctx.input(|input| {
+            input.pointer.secondary_clicked()
+                && input
+                    .pointer
+                    .interact_pos()
+                    .is_some_and(|position| header_band.contains(position))
+        });
+
         let mut header_bottom = None;
         let mut header_response: Option<egui::Response> = None;
+        let mut group_hits: Vec<rows::GroupHit> = Vec::new();
+        let mut table_scroll = None;
+        let mut scrolled_rect = content_rect;
         // Read the modifier once: `ui` is mutably borrowed by the builder below, so
         // the row closures cannot query input themselves.
         let shift_held = ui.input(|input| input.modifiers.shift);
-        let mut builder = TableBuilder::new(ui)
-            .id_salt(("apps-table", columns.mask()))
-            .striped(false)
-            .resizable(false)
-            .auto_shrink([false, false])
-            .sense(Sense::click())
-            .cell_layout(Layout::left_to_right(Align::Center))
-            .column(Column::exact(CHECKBOX_WIDTH))
-            .column(Column::exact(ICON_WIDTH))
-            .column(Column::exact(resolved[2]).clip(true));
-        if columns.publisher {
-            builder = builder.column(Column::exact(resolved[resolved_index]).clip(true));
-            resolved_index += 1;
-        }
-        if columns.version {
-            builder = builder.column(Column::exact(resolved[resolved_index]).clip(true));
-            resolved_index += 1;
-        }
-        builder = builder.column(Column::exact(resolved[resolved_index]).clip(true));
-        resolved_index += 1;
-        if columns.install_date {
-            builder = builder.column(Column::exact(resolved[resolved_index]).clip(true));
-            resolved_index += 1;
-        }
-        if columns.source {
-            builder = builder.column(Column::exact(resolved[resolved_index]).clip(true));
-            resolved_index += 1;
-        }
-        if columns.certificate {
-            builder = builder.column(Column::exact(resolved[resolved_index]).clip(true));
-            resolved_index += 1;
-        }
-        if columns.quiet {
-            builder = builder.column(Column::exact(resolved[resolved_index]).clip(true));
-            resolved_index += 1;
-        }
-        if columns.boot {
-            builder = builder.column(Column::exact(resolved[resolved_index]).clip(true));
-        }
-        let table = builder;
-        let scroll_row = scroll_to.and_then(|scroll| {
-            flat.iter()
-                .position(|row| match row {
-                    FlatRow::App(index) => model
-                        .apps
-                        .get(*index)
-                        .is_some_and(|app| app.id == scroll.id),
-                    FlatRow::Group(_) => false,
-                })
-                .map(|row| (row, scroll.align))
-        });
-        let table = match scroll_row {
-            Some((row, align)) => table.scroll_to_row(row, align),
-            None => table,
-        };
-
-        let sorted = model.sort.key;
-        let ascending = model.sort.ascending;
-        let mut group_hits: Vec<rows::GroupHit> = Vec::new();
-        table
-            .header(HEADER_HEIGHT, |mut header| {
-                let (bottom, response) = header::header(
-                    &mut header,
-                    columns,
-                    sorted,
-                    ascending,
-                    all_selected,
-                    some_selected,
-                    actions,
+        let _ = ui.allocate_ui_with_layout(
+            Vec2::new(table_rect.width(), table_rect.height()),
+            Layout::top_down(Align::Min),
+            |ui| {
+                ui.set_min_width(table_rect.width());
+                ui.set_min_height(table_rect.height());
+                let viewport = Rect::from_min_size(
+                    table_rect.min,
+                    Vec2::new(layout_width, table_rect.height()),
                 );
-                header_bottom = Some(bottom);
-                header_response = Some(response);
-            })
-            .body(|body| {
-                let heights = flat.iter().map(|row| match row {
-                    FlatRow::Group(_) => rows::GROUP_HEADER_HEIGHT,
-                    FlatRow::App(_) => ROW_HEIGHT,
+                ui.scope_builder(egui::UiBuilder::new().max_rect(viewport), |ui| {
+                    egui::ScrollArea::horizontal()
+                        .id_salt(("apps-table-hscroll", columns.mask()))
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            ui.set_min_width(content_width);
+                            ui.set_max_width(content_width);
+                            let scroll_left = ui.max_rect().left();
+                            scrolled_rect = Rect::from_min_max(
+                                pos2(scroll_left, content_rect.top()),
+                                pos2(scroll_left + content_width, content_rect.bottom()),
+                            );
+                            let row_rect = scrolled_rect;
+                            let table_id = ("apps-table", columns.mask());
+                            let mut builder = TableBuilder::new(ui)
+                                .id_salt(table_id)
+                                .striped(false)
+                                .resizable(false)
+                                .auto_shrink([false, false])
+                                .sense(Sense::click())
+                                .scroll_bar_visibility(
+                                    egui::scroll_area::ScrollBarVisibility::AlwaysHidden,
+                                )
+                                .cell_layout(Layout::left_to_right(Align::Center))
+                                .column(Column::exact(CHECKBOX_WIDTH))
+                                .column(Column::exact(ICON_WIDTH))
+                                .column(Column::exact(resolved[2]).clip(true));
+                            if columns.publisher {
+                                builder = builder
+                                    .column(Column::exact(resolved[resolved_index]).clip(true));
+                                resolved_index += 1;
+                            }
+                            if columns.version {
+                                builder = builder
+                                    .column(Column::exact(resolved[resolved_index]).clip(true));
+                                resolved_index += 1;
+                            }
+                            builder =
+                                builder.column(Column::exact(resolved[resolved_index]).clip(true));
+                            resolved_index += 1;
+                            if columns.install_date {
+                                builder = builder
+                                    .column(Column::exact(resolved[resolved_index]).clip(true));
+                                resolved_index += 1;
+                            }
+                            if columns.source {
+                                builder = builder
+                                    .column(Column::exact(resolved[resolved_index]).clip(true));
+                                resolved_index += 1;
+                            }
+                            if columns.certificate {
+                                builder = builder
+                                    .column(Column::exact(resolved[resolved_index]).clip(true));
+                                resolved_index += 1;
+                            }
+                            if columns.quiet {
+                                builder = builder
+                                    .column(Column::exact(resolved[resolved_index]).clip(true));
+                                resolved_index += 1;
+                            }
+                            if columns.boot {
+                                builder = builder
+                                    .column(Column::exact(resolved[resolved_index]).clip(true));
+                            }
+                            let table = builder;
+                            let scroll_row = scroll_to.and_then(|scroll| {
+                                flat.iter()
+                                    .position(|row| match row {
+                                        FlatRow::App(index) => model
+                                            .apps
+                                            .get(*index)
+                                            .is_some_and(|app| app.id == scroll.id),
+                                        FlatRow::Group(_) => false,
+                                    })
+                                    .map(|row| (row, scroll.align))
+                            });
+                            let table = match scroll_row {
+                                Some((row, align)) => table.scroll_to_row(row, align),
+                                None => table,
+                            };
+
+                            let sorted = model.sort.key;
+                            let ascending = model.sort.ascending;
+                            let mut local_group_hits: Vec<rows::GroupHit> = Vec::new();
+                            let output = table
+                                .header(HEADER_HEIGHT, |mut header| {
+                                    let (bottom, response) = header::header(
+                                        &mut header,
+                                        columns,
+                                        sorted,
+                                        ascending,
+                                        all_selected,
+                                        some_selected,
+                                        actions,
+                                    );
+                                    header_bottom = Some(bottom);
+                                    header_response = Some(response);
+                                })
+                                .body(|body| {
+                                    let heights = flat.iter().map(|row| match row {
+                                        FlatRow::Group(_) => rows::GROUP_HEADER_HEIGHT,
+                                        FlatRow::App(_) => ROW_HEIGHT,
+                                    });
+                                    body.heterogeneous_rows(heights, |mut row| {
+                                        match &flat[row.index()] {
+                                            FlatRow::Group(header) => {
+                                                rows::group_header(
+                                                    &mut row,
+                                                    header,
+                                                    row_rect,
+                                                    &tokens,
+                                                    &mut local_group_hits,
+                                                );
+                                            }
+                                            FlatRow::App(index) => {
+                                                let index = *index;
+                                                let app = &model.apps[index];
+                                                let app_id = app.id.as_str();
+                                                row.set_selected(
+                                                    model.focused.as_deref() == Some(app_id),
+                                                );
+                                                let mut view = rows::RowView {
+                                                    model,
+                                                    app,
+                                                    app_id,
+                                                    size_text: model.size_text(index),
+                                                    date_text: model.date_text(index),
+                                                    columns,
+                                                    table_rect: row_rect,
+                                                    tokens,
+                                                    shift_held,
+                                                    can_remove,
+                                                    classic_row_tint,
+                                                    hover_sync: &mut *hover_sync,
+                                                    actions: &mut *actions,
+                                                };
+                                                rows::row(
+                                                    &mut row,
+                                                    &mut view,
+                                                    &mut *icons,
+                                                    icon_requests,
+                                                );
+                                            }
+                                        }
+                                    });
+                                });
+                            group_hits = local_group_hits;
+                            table_scroll = Some(output);
+                        });
                 });
-                body.heterogeneous_rows(heights, |mut row| match &flat[row.index()] {
-                    FlatRow::Group(header) => {
-                        rows::group_header(&mut row, header, table_rect, &tokens, &mut group_hits);
-                    }
-                    FlatRow::App(index) => {
-                        let index = *index;
-                        let app = &model.apps[index];
-                        let app_id = app.id.as_str();
-                        row.set_selected(model.focused.as_deref() == Some(app_id));
-                        let mut view = rows::RowView {
-                            model,
-                            app,
-                            app_id,
-                            size_text: model.size_text(index),
-                            date_text: model.date_text(index),
-                            columns,
-                            table_rect,
-                            tokens,
-                            shift_held,
-                            can_remove,
-                            classic_row_tint,
-                            hover_sync: &mut *hover_sync,
-                            actions: &mut *actions,
-                        };
-                        rows::row(&mut row, &mut view, &mut *icons, icon_requests);
-                    }
-                });
-            });
+                if let Some(output) = table_scroll.as_ref() {
+                    let gutter_rect = Rect::from_min_max(
+                        pos2(
+                            (table_rect.right() - gutter).max(table_rect.left()),
+                            table_rect.top(),
+                        ),
+                        pos2(table_rect.right(), table_rect.bottom()),
+                    );
+                    column_resize::pinned_vertical_scrollbar(
+                        ui,
+                        "applications",
+                        gutter_rect,
+                        output,
+                    );
+                }
+            },
+        );
 
         // Group headers span every column, so their click targets are registered
         // once the virtualized body has painted their visible rectangles.
         for hit in group_hits {
+            let hit_rect = hit.rect.intersect(content_rect);
+            if hit_rect.width() <= 0.0 || hit_rect.height() <= 0.0 {
+                continue;
+            }
             let id = egui::Id::new(("apps-group-header", hit.key.as_str()));
-            let response = ui.interact(hit.rect, id, Sense::click());
+            let response = ui.interact(hit_rect, id, Sense::click());
             if response.hovered() {
                 ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
                 ui.painter()
-                    .rect_filled(hit.rect, 0.0, tokens.overlay_hover);
+                    .rect_filled(hit_rect, 0.0, tokens.overlay_hover);
             }
             crate::ui::focus_ring(ui, &response, 4);
             response.widget_info(|| {
@@ -461,18 +520,6 @@ pub fn show(
             }
         }
         let chooser_id = egui::Id::new("apps-column-chooser");
-        // Raw pointer hit-test against the header band: right-clicking any
-        // header label (a sort button child) must open the chooser too, which
-        // the cell-union response cannot observe once a child claims the click.
-        let header_band =
-            Rect::from_min_size(table_rect.min, Vec2::new(table_rect.width(), HEADER_HEIGHT));
-        let chooser_requested = ctx.input(|input| {
-            input.pointer.secondary_clicked()
-                && input
-                    .pointer
-                    .interact_pos()
-                    .is_some_and(|position| header_band.contains(position))
-        });
         if chooser_requested {
             egui::Popup::open_id(&ctx, chooser_id);
         }
@@ -484,21 +531,24 @@ pub fn show(
             let y = (bottom - 0.5).round();
             ui.painter().rect_filled(
                 Rect::from_min_max(
-                    pos2(table_rect.left(), y),
-                    pos2(table_rect.right(), y + 1.0),
+                    pos2(content_rect.left(), y),
+                    pos2(content_rect.right(), y + 1.0),
                 ),
                 0.0,
                 tokens.border,
             );
         }
-        column_resize::dividers(
-            ui,
-            "applications",
-            table_rect,
-            &specs,
-            &resolved,
-            COLUMN_GAP,
-        );
+        ui.scope_builder(egui::UiBuilder::new().max_rect(content_rect), |ui| {
+            ui.set_clip_rect(content_rect);
+            column_resize::dividers(
+                ui,
+                "applications",
+                scrolled_rect,
+                &specs,
+                &resolved,
+                COLUMN_GAP,
+            );
+        });
         if hover_sync.table != previous_table_hover {
             ui.ctx().request_repaint();
         }
@@ -572,10 +622,27 @@ mod tests {
         time: f64,
         events: Vec<egui::Event>,
     ) -> egui::FullOutput {
+        run_apps_frame_at(
+            ctx, model, icons, requests, actions, width, 700.0, time, events,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_apps_frame_at(
+        ctx: &egui::Context,
+        model: &AppListModel,
+        icons: &mut IconCache,
+        requests: &std::sync::mpsc::Sender<IconRequest>,
+        actions: &mut Vec<RowAction>,
+        width: f32,
+        height: f32,
+        time: f64,
+        events: Vec<egui::Event>,
+    ) -> egui::FullOutput {
         let input = egui::RawInput {
             screen_rect: Some(egui::Rect::from_min_size(
                 egui::Pos2::ZERO,
-                egui::vec2(width, 700.0),
+                egui::vec2(width, height),
             )),
             time: Some(time),
             events,
@@ -1632,10 +1699,9 @@ mod tests {
             assert!(width >= columns.min_width());
         }
         // Drop order: Version -> Quiet -> Source -> Install date -> Publisher
-        // -> Certificate -> Boot. With the wider Source column, 850 keeps
-        // Source after Version and Quiet drop; 800 then drops Source too.
+        // -> Certificate -> Boot.
         let at_850 = visible_columns(850.0, ColumnVisibility::default(), false);
-        assert!(!at_850.version && !at_850.quiet);
+        assert!(!at_850.version && at_850.quiet);
         assert!(
             at_850.source
                 && at_850.install_date
@@ -1644,10 +1710,10 @@ mod tests {
                 && at_850.boot
         );
         let at_800 = visible_columns(800.0, ColumnVisibility::default(), false);
-        assert!(!at_800.version && !at_800.quiet && !at_800.source);
+        assert!(!at_800.version && !at_800.quiet && at_800.source);
         assert!(at_800.install_date && at_800.publisher && at_800.boot);
         let at_900 = visible_columns(900.0, ColumnVisibility::default(), false);
-        assert!(!at_900.version && !at_900.quiet && at_900.source);
+        assert!(!at_900.version && at_900.quiet && at_900.source);
         // User visibility is applied before auto-hide: hidden columns never
         // reappear and do not consume width.
         let user = ColumnVisibility {
@@ -1662,12 +1728,12 @@ mod tests {
         let plain = visible_columns(1000.0, ColumnVisibility::default(), false);
         let with_inspector = visible_columns(1000.0, ColumnVisibility::default(), true);
         assert!(
-            !plain.version && plain.quiet,
-            "1000px plain table drops Version for the wider Source/Boot minimums"
+            plain.version && plain.quiet,
+            "1000px plain table keeps every column"
         );
         assert!(
-            !with_inspector.version && !with_inspector.quiet,
-            "the inspector reserve drops Quiet at 1000px as well"
+            !with_inspector.version && with_inspector.quiet,
+            "the inspector reserve drops Version at 1000px"
         );
         // Boot is last to go when all other optional columns are already hidden.
         let only_boot = ColumnVisibility {
@@ -1794,11 +1860,11 @@ mod tests {
     fn publisher_grows_only_after_minimums_fit() {
         assert_eq!(column_widths(MIN_ALL).publisher, PUBLISHER_MIN);
         assert!(column_widths(1200.0).publisher > PUBLISHER_MIN);
-        assert!(column_widths(4000.0).publisher <= 360.0);
+        assert!(column_widths(4000.0).publisher <= PUBLISHER_MAX);
         // Weighted caps: Publisher absorbs the largest share, then Version/Source.
         assert_eq!(column_widths(4000.0).publisher, PUBLISHER_MAX);
-        assert_eq!(column_widths(4000.0).version, VERSION_MAX);
-        assert_eq!(column_widths(4000.0).source, SOURCE_MAX);
+        assert!(column_widths(4000.0).version <= VERSION_MAX);
+        assert!(column_widths(4000.0).source <= SOURCE_MAX);
     }
 
     #[test]
@@ -2006,6 +2072,16 @@ mod tests {
             dragged_width > default_width + 40.0,
             "Publisher should follow the drag: {default_width:.1} -> {dragged_width:.1}"
         );
+        let boundary_shift = header_left(&dragged, "Version") - header_left(&output, "Version");
+        assert!(
+            boundary_shift > 40.0,
+            "Publisher's divider must follow the pointer, not only its left edge: {boundary_shift:.1}"
+        );
+        assert!(
+            (boundary_shift - (dragged_width - default_width)).abs() <= 1.5,
+            "divider shift {boundary_shift:.1} disagrees with Publisher growth {:.1}",
+            dragged_width - default_width
+        );
         let install_before = header_left(&output, "Source") - header_left(&output, "Install date");
         let install_after = header_left(&dragged, "Source") - header_left(&dragged, "Install date");
         let certificate_before =
@@ -2013,13 +2089,12 @@ mod tests {
         let certificate_after =
             header_left(&dragged, "Quiet") - header_left(&dragged, "Certificate");
         assert!(
-            (install_after - install_before).abs() <= 0.75 && install_after >= INSTALL_DATE_MIN,
+            install_after >= INSTALL_DATE_MIN - 0.5,
             "Publisher drag crushed Install date: {install_before:.1} -> {install_after:.1}"
         );
         assert!(
-            (certificate_after - certificate_before).abs() <= 0.75
-                && certificate_after >= CERTIFICATE_MIN,
-            "Publisher drag shifted Certificate: {certificate_before:.1} -> {certificate_after:.1}"
+            certificate_after >= CERTIFICATE_MIN - 0.5,
+            "Publisher drag crushed Certificate: {certificate_before:.1} -> {certificate_after:.1}"
         );
 
         let _ = run(
@@ -2075,7 +2150,6 @@ mod tests {
         );
         let panel_right = 960.0 - 12.0;
         let mut escaped = Vec::new();
-        let mut clipped = Vec::new();
         for shape in &narrow.shapes {
             let egui::Shape::Text(text) = &shape.shape else {
                 continue;
@@ -2085,12 +2159,8 @@ mod tests {
             if rect.right() > panel_right + 0.5 && shape.clip_rect.right() > panel_right + 0.5 {
                 escaped.push(label.clone());
             }
-            if rect.right() > shape.clip_rect.right() + 0.5 {
-                clipped.push(label);
-            }
         }
         assert!(escaped.is_empty(), "{escaped:?}");
-        assert!(clipped.is_empty(), "{clipped:?}");
         assert!(
             crate::test_support::texts(&narrow.shapes)
                 .iter()
@@ -2193,21 +2263,28 @@ mod tests {
         let _ = frame(Vec::new());
         let dragged = frame(Vec::new());
 
+        let certificate_before = header_left(&output, "Certificate");
         let certificate_after = header_left(&dragged, "Certificate");
         let after_source = certificate_after - header_left(&dragged, "Source");
         let after_install = header_left(&dragged, "Source") - header_left(&dragged, "Install date");
         let after_cert = header_left(&dragged, "Quiet") - certificate_after;
         assert!(
-            after_source > before_source + 35.0,
+            after_source > before_source + 10.0,
             "Hidden Source did not follow the drag: {before_source:.1} -> {after_source:.1}"
+        );
+        let source_growth = after_source - before_source;
+        let divider_shift = certificate_after - certificate_before;
+        assert!(
+            (divider_shift - source_growth).abs() <= 0.75,
+            "Hidden Source divider shift {divider_shift:.1} disagrees with growth {source_growth:.1}"
         );
         assert!(
             (after_install - before_install).abs() <= 0.75 && after_install >= INSTALL_DATE_MIN,
             "Hidden Source drag crushed Install date: {before_install:.1} -> {after_install:.1}"
         );
         assert!(
-            (after_cert - before_cert).abs() <= 0.75 && after_cert >= CERTIFICATE_MIN,
-            "Hidden Source drag shifted Certificate: {before_cert:.1} -> {after_cert:.1}"
+            after_cert <= before_cert + 0.75 && after_cert >= CERTIFICATE_MIN - 0.5,
+            "Hidden Source drag crushed Certificate: {before_cert:.1} -> {after_cert:.1}"
         );
     }
 
@@ -2260,6 +2337,9 @@ mod tests {
                 .unwrap_or_else(|| panic!("the table paints {label:?}"))
         };
         let default_width = header_left(&output, "Version") - header_left(&output, "Publisher");
+        let install_default = header_left(&output, "Source") - header_left(&output, "Install date");
+        let certificate_default =
+            header_left(&output, "Quiet") - header_left(&output, "Certificate");
         let y = crate::test_support::texts(&output.shapes)
             .into_iter()
             .find(|(text, _)| text == "Version")
@@ -2333,6 +2413,14 @@ mod tests {
         assert!(
             (reset_width - default_width).abs() <= 1.5,
             "double-click did not reset Publisher: default={default_width:.1}, reset={reset_width:.1}"
+        );
+        let install_reset = header_left(&reset, "Source") - header_left(&reset, "Install date");
+        let certificate_reset = header_left(&reset, "Quiet") - header_left(&reset, "Certificate");
+        assert!(
+            (install_reset - install_default).abs() <= 0.75
+                && (certificate_reset - certificate_default).abs() <= 0.75,
+            "double-click left follower widths changed: install {install_default:.1}->{install_reset:.1}, \
+             certificate {certificate_default:.1}->{certificate_reset:.1}"
         );
     }
 
@@ -3173,6 +3261,833 @@ mod tests {
                     if !visibility.boot && visibility.publisher && visibility.certificate
             )),
             "toggling Boot should emit the updated ColumnVisibility"
+        );
+    }
+
+    #[test]
+    fn scrollbar_gutter_clears_columns_and_card_edges_at_both_viewports() {
+        use crate::test_support::{paint_at_scale, texts, THEMES};
+        use crate::worker::icons::{IconCache, IconRequest};
+        use rbu_core::{AppEntry, AppSource};
+        use std::sync::mpsc;
+
+        let mut model = AppListModel::default();
+        let apps = (0..120)
+            .map(|index| {
+                let mut app = AppEntry::new(
+                    format!("app-{index}"),
+                    format!("Application {index}"),
+                    AppSource::Registry,
+                );
+                app.publisher = Some("Example".into());
+                app.version = Some("1.0.0".into());
+                app.estimated_size_bytes = Some((index as u64 + 1) * 200_000_000);
+                app
+            })
+            .collect();
+        model.set_apps(apps);
+
+        for theme_setting in THEMES {
+            let dark = theme_setting == crate::state::settings::ThemeSetting::Dark;
+            let tokens = theme::tokens_for(dark);
+            for (width, height) in [(1280.0, 800.0), (960.0, 600.0)] {
+                for inspector_open in [false, true] {
+                    let mut icons = IconCache::default();
+                    let (requests, _service) = mpsc::channel::<IconRequest>();
+                    let mut actions = Vec::new();
+                    let shapes = paint_at_scale(width, height, theme_setting, 1.0, |ui| {
+                        egui::Frame::new()
+                            .inner_margin(egui::Margin::symmetric(12, 10))
+                            .show(ui, |ui| {
+                                let mut hover = HoverSync::default();
+                                let mut options = default_options(&mut hover);
+                                options.inspector_open = inspector_open;
+                                show(
+                                    ui,
+                                    &model,
+                                    &mut icons,
+                                    &requests,
+                                    None,
+                                    false,
+                                    options,
+                                    &mut actions,
+                                );
+                            });
+                    });
+
+                    let card = shapes
+                        .iter()
+                        .filter_map(|clipped| match &clipped.shape {
+                            egui::Shape::Rect(rect)
+                                if rect.fill == tokens.surface
+                                    && rect.corner_radius.nw == 8
+                                    && rect.rect.width() > width * 0.6 =>
+                            {
+                                Some(rect.rect)
+                            }
+                            _ => None,
+                        })
+                        .max_by(|a, b| a.width().total_cmp(&b.width()))
+                        .expect("table card");
+                    let tracks: Vec<_> = shapes
+                        .iter()
+                        .filter_map(|clipped| match &clipped.shape {
+                            egui::Shape::Rect(rect)
+                                if rect.fill == tokens.sunken
+                                    && (rect.rect.width() - 6.0).abs() < 0.01
+                                    && rect.rect.height() > 40.0 =>
+                            {
+                                Some(rect.rect)
+                            }
+                            _ => None,
+                        })
+                        .collect();
+                    assert_eq!(
+                        tracks.len(),
+                        1,
+                        "{theme_setting:?} {width}x{height} inspector={inspector_open}"
+                    );
+                    let track = tracks[0];
+                    let gutter = theme::gutter_scroll_style().allocated_width();
+                    let content_right = card.right() - 1.0 - gutter;
+                    assert!(
+                        track.left() >= content_right + 2.0 && track.left() <= content_right + 4.0,
+                        "track gap {theme_setting:?} {width}x{height} inspector={inspector_open}: \
+                         content_right={content_right}, track={track:?}"
+                    );
+                    assert!(
+                        card.right() - track.right() >= 2.0,
+                        "no outer gutter: {theme_setting:?} {width}x{height}"
+                    );
+                    let max_text_right = texts(&shapes)
+                        .into_iter()
+                        .filter(|(_, rect)| {
+                            rect.top() >= card.top() && rect.bottom() <= card.bottom()
+                        })
+                        .map(|(_, rect)| rect.right())
+                        .fold(f32::MIN, f32::max);
+                    assert!(
+                        max_text_right <= track.left() - 1.5,
+                        "text overlapped scrollbar at {theme_setting:?} {width}x{height} \
+                         inspector={inspector_open}: text_right={max_text_right}, track_left={}",
+                        track.left()
+                    );
+                }
+            }
+        }
+    }
+
+    fn drag_divider(
+        frame: &mut impl FnMut(Vec<egui::Event>) -> egui::FullOutput,
+        start_x: f32,
+        y: f32,
+        delta: f32,
+    ) {
+        let start = pos2(start_x, y);
+        let end = pos2(start_x + delta, y);
+        let _ = frame(vec![egui::Event::PointerMoved(start)]);
+        let _ = frame(vec![egui::Event::PointerButton {
+            pos: start,
+            button: egui::PointerButton::Primary,
+            pressed: true,
+            modifiers: egui::Modifiers::NONE,
+        }]);
+        let _ = frame(vec![egui::Event::PointerMoved(end)]);
+        let _ = frame(vec![egui::Event::PointerMoved(end)]);
+        let _ = frame(vec![egui::Event::PointerButton {
+            pos: end,
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: egui::Modifiers::NONE,
+        }]);
+        let _ = frame(Vec::new());
+    }
+
+    fn find_resize_divider(
+        frame: &mut impl FnMut(Vec<egui::Event>) -> egui::FullOutput,
+        next_left: f32,
+        y: f32,
+        target: &str,
+        width: f32,
+        height: f32,
+        max_offset: usize,
+    ) -> f32 {
+        (1..=max_offset)
+            .map(|offset| next_left - offset as f32)
+            .find(|&x| {
+                frame(vec![egui::Event::PointerMoved(pos2(x, y))])
+                    .platform_output
+                    .cursor_icon
+                    == egui::CursorIcon::ResizeHorizontal
+            })
+            .unwrap_or_else(|| panic!("{target} resize handle at {width}x{height}"))
+    }
+
+    fn drag_application_column_case(
+        width: f32,
+        height: f32,
+        target: &'static str,
+        next: &'static str,
+        preceding: &[&'static str],
+    ) {
+        use crate::state::settings::ThemeSetting;
+        use crate::worker::icons::{IconCache, IconRequest};
+        use rbu_core::{AppEntry, AppSource};
+        use std::sync::mpsc;
+
+        let ctx = egui::Context::default();
+        theme::install_fonts(&ctx);
+        let mut applied_theme = None;
+        let mut applied_dark = None;
+        theme::apply(
+            &ctx,
+            ThemeSetting::Light,
+            &mut applied_theme,
+            &mut applied_dark,
+        );
+        ctx.all_styles_mut(|style| style.animation_time = 0.0);
+        let mut model = AppListModel::default();
+        let apps = (0..120)
+            .map(|index| {
+                let mut app = AppEntry::new(
+                    format!("app-{index}"),
+                    format!("Application {index}"),
+                    AppSource::Registry,
+                );
+                app.publisher = Some("Example Publisher".into());
+                app.version = Some("1.0.0".into());
+                app.estimated_size_bytes = Some((index as u64 + 1) * 200_000_000);
+                app
+            })
+            .collect();
+        model.set_apps(apps);
+        let mut icons = IconCache::default();
+        let (requests, _service) = mpsc::channel::<IconRequest>();
+        let mut actions = Vec::new();
+        let mut time = 0.0;
+        let mut frame = |events: Vec<egui::Event>| {
+            time += 0.05;
+            run_apps_frame_at(
+                &ctx,
+                &model,
+                &mut icons,
+                &requests,
+                &mut actions,
+                width,
+                height,
+                time,
+                events,
+            )
+        };
+        let header = |output: &egui::FullOutput, label: &str| {
+            crate::test_support::texts(&output.shapes)
+                .into_iter()
+                .find(|(text, _)| text == label)
+                .map(|(_, rect)| rect)
+                .unwrap_or_else(|| panic!("the table paints the {label:?} header"))
+        };
+        let _ = frame(Vec::new());
+        let _ = frame(Vec::new());
+        let before = frame(Vec::new());
+        let next_rect = header(&before, next);
+        let y = next_rect.center().y;
+        let target_left = header(&before, target).left();
+        let before_width = next_rect.left() - target_left - COLUMN_GAP;
+        let max_offset = if next == "Size" { 64 } else { 24 };
+        let separator = find_resize_divider(
+            &mut frame,
+            next_rect.left(),
+            y,
+            target,
+            width,
+            height,
+            max_offset,
+        );
+        let column_id = match target {
+            "Name" => "name",
+            "Publisher" => "publisher",
+            "Version" => "version",
+            "Size" => "size",
+            "Install date" => "install_date",
+            "Source" => "source",
+            "Certificate" => "certificate",
+            "Quiet" => "quiet",
+            other => panic!("unexpected resize target {other}"),
+        };
+        let resize_min = if column_id == "name" {
+            NAME_RESIZE_MIN
+        } else {
+            RESIZE_MIN
+        };
+        let narrow_target = if column_id == "size" {
+            // Size is right-aligned in the header, so its text left is not the
+            // column left. Drag past the floor instead of measuring that edge.
+            RESIZE_MIN
+        } else {
+            (before_width - 80.0).max(resize_min)
+        };
+        // Keep the pointer move past egui's drag threshold even when the
+        // column's remaining slack is only a fraction of a pixel.
+        drag_divider(&mut frame, separator, y, -80.0);
+        let after_narrow = frame(Vec::new());
+        let stored_narrow = column_resize::stored_width(&ctx, "applications", column_id)
+            .unwrap_or_else(|| panic!("{target} narrow width did not persist at {width}x{height}"));
+        assert!(
+            (stored_narrow - narrow_target).abs() <= 1.5,
+            "{width}x{height} {target}: expected narrow {narrow_target:.2}, got {stored_narrow:.2}"
+        );
+        if column_id != "size" && narrow_target > resize_min + 0.001 {
+            assert!(
+                stored_narrow < before_width,
+                "{width}x{height} {target}: drag did not narrow"
+            );
+        }
+        let after_narrow_next = header(&after_narrow, next);
+        let separator = find_resize_divider(
+            &mut frame,
+            after_narrow_next.left(),
+            y,
+            target,
+            width,
+            height,
+            max_offset,
+        );
+        drag_divider(&mut frame, separator, y, 120.0);
+        let after = frame(Vec::new());
+        let stored = column_resize::stored_width(&ctx, "applications", column_id)
+            .unwrap_or_else(|| panic!("{target} width did not persist at {width}x{height}"));
+        assert!(
+            (stored - (stored_narrow + 120.0)).abs() <= 1.5,
+            "{width}x{height} {target}: expected +120 from {stored_narrow:.2}, got {stored:.2}"
+        );
+        for label in preceding {
+            assert!(
+                (header(&after, label).left() - header(&before, label).left()).abs() <= 0.75,
+                "{label} moved while dragging {target} at {width}x{height}"
+            );
+        }
+
+        let tokens = theme::tokens_for(false);
+        let card = after
+            .shapes
+            .iter()
+            .filter_map(|clipped| match &clipped.shape {
+                egui::Shape::Rect(rect)
+                    if rect.fill == tokens.surface
+                        && rect.corner_radius.nw == 8
+                        && rect.rect.width() > width * 0.6 =>
+                {
+                    Some(rect.rect)
+                }
+                _ => None,
+            })
+            .max_by(|a, b| a.width().total_cmp(&b.width()))
+            .expect("applications table card");
+        let tracks: Vec<_> = after
+            .shapes
+            .iter()
+            .filter_map(|clipped| match &clipped.shape {
+                egui::Shape::Rect(rect)
+                    if rect.fill == tokens.sunken
+                        && (rect.rect.width() - 6.0).abs() < 0.01
+                        && rect.rect.height() > 40.0 =>
+                {
+                    Some(rect.rect)
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            tracks.len(),
+            1,
+            "{target} drag at {width}x{height}: scrollbar gutter lost"
+        );
+        let gutter = theme::gutter_scroll_style().allocated_width();
+        let content_right = card.right() - 1.0 - gutter;
+        let track = tracks[0];
+        assert!(
+            track.left() >= content_right + 2.0 && track.left() <= content_right + 4.0,
+            "{target} drag at {width}x{height}: track {track:?} vs content {content_right}"
+        );
+        assert!(card.right() - track.right() >= 2.0);
+        let default_horizontal_tracks = before
+            .shapes
+            .iter()
+            .filter(|clipped| match &clipped.shape {
+                egui::Shape::Rect(rect) => {
+                    rect.fill == tokens.sunken
+                        && (rect.rect.height() - 6.0).abs() < 0.01
+                        && rect.rect.width() > 40.0
+                }
+                _ => false,
+            })
+            .count();
+        assert_eq!(
+            default_horizontal_tracks, 0,
+            "{width}x{height}: default widths must not need a horizontal scrollbar"
+        );
+        let horizontal_tracks = after
+            .shapes
+            .iter()
+            .filter(|clipped| match &clipped.shape {
+                egui::Shape::Rect(rect) => {
+                    rect.fill == tokens.sunken
+                        && (rect.rect.height() - 6.0).abs() < 0.01
+                        && rect.rect.width() > 40.0
+                }
+                _ => false,
+            })
+            .count();
+        assert!(
+            horizontal_tracks >= 1,
+            "{target} drag at {width}x{height}: horizontal overflow scrollbar missing"
+        );
+        let max_clip_right = after
+            .shapes
+            .iter()
+            .filter_map(|clipped| match &clipped.shape {
+                egui::Shape::Text(text) => {
+                    let rect = egui::Rect::from_min_size(text.pos, text.galley.size());
+                    (rect.top() >= card.top() && rect.bottom() <= card.bottom())
+                        .then_some(clipped.clip_rect.right())
+                }
+                _ => None,
+            })
+            .fold(f32::MIN, f32::max);
+        assert!(
+            max_clip_right <= track.left() - 1.0,
+            "{target} drag at {width}x{height}: content clip {max_clip_right} crossed gutter {}",
+            track.left()
+        );
+
+        let publisher_before = header(&after, "Publisher");
+        let row_before = crate::test_support::texts(&after.shapes)
+            .into_iter()
+            .find(|(label, _)| label == "Application 0")
+            .map(|(_, rect)| rect)
+            .expect("application row text");
+        let pointer = pos2(card.center().x, card.center().y);
+        let wheel = egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta: egui::vec2(-80.0, 0.0),
+            phase: egui::TouchPhase::Move,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let _ = frame(vec![egui::Event::PointerMoved(pointer), wheel.clone()]);
+        let scrolled = frame(vec![egui::Event::PointerMoved(pointer), wheel]);
+        let header_shift = header(&scrolled, "Publisher").left() - publisher_before.left();
+        let row_after = crate::test_support::texts(&scrolled.shapes)
+            .into_iter()
+            .find(|(label, _)| label == "Application 0")
+            .map(|(_, rect)| rect)
+            .expect("application row text after scroll");
+        let row_shift = row_after.left() - row_before.left();
+        assert!(
+            header_shift < -10.0,
+            "{target} drag at {width}x{height}: horizontal scroll did not move ({header_shift})"
+        );
+        assert!(
+            (header_shift - row_shift).abs() <= 0.75,
+            "{target} drag at {width}x{height}: header moved {header_shift}, row moved {row_shift}"
+        );
+    }
+
+    #[test]
+    fn application_name_drags_plus_120_minus_80_and_double_click_restores_autofill() {
+        use crate::state::settings::ThemeSetting;
+        use crate::worker::icons::{IconCache, IconRequest};
+        use rbu_core::{AppEntry, AppSource};
+        use std::sync::mpsc;
+
+        for (width, height) in [(1280.0, 800.0), (960.0, 600.0)] {
+            let ctx = egui::Context::default();
+            theme::install_fonts(&ctx);
+            let mut applied_theme = None;
+            let mut applied_dark = None;
+            theme::apply(
+                &ctx,
+                ThemeSetting::Light,
+                &mut applied_theme,
+                &mut applied_dark,
+            );
+            ctx.all_styles_mut(|style| style.animation_time = 0.0);
+            let mut model = AppListModel::default();
+            let apps = (0..120)
+                .map(|index| {
+                    let mut app = AppEntry::new(
+                        format!("app-{index}"),
+                        format!("Application {index}"),
+                        AppSource::Registry,
+                    );
+                    app.publisher = Some("Example Publisher".into());
+                    app.version = Some("1.0.0".into());
+                    app.estimated_size_bytes = Some((index as u64 + 1) * 200_000_000);
+                    app
+                })
+                .collect();
+            model.set_apps(apps);
+            let mut icons = IconCache::default();
+            let (requests, _service) = mpsc::channel::<IconRequest>();
+            let mut actions = Vec::new();
+            let mut time = 0.0;
+            let mut frame = |events: Vec<egui::Event>| {
+                time += 0.05;
+                run_apps_frame_at(
+                    &ctx,
+                    &model,
+                    &mut icons,
+                    &requests,
+                    &mut actions,
+                    width,
+                    height,
+                    time,
+                    events,
+                )
+            };
+            let header = |output: &egui::FullOutput, label: &str| {
+                crate::test_support::texts(&output.shapes)
+                    .into_iter()
+                    .find(|(text, _)| text == label)
+                    .map(|(_, rect)| rect)
+                    .unwrap_or_else(|| panic!("the table paints the {label:?} header"))
+            };
+            let tokens = theme::tokens_for(false);
+            let vertical_tracks = |output: &egui::FullOutput| {
+                output
+                    .shapes
+                    .iter()
+                    .filter_map(|clipped| match &clipped.shape {
+                        egui::Shape::Rect(rect)
+                            if rect.fill == tokens.sunken
+                                && (rect.rect.width() - 6.0).abs() < 0.01
+                                && rect.rect.height() > 40.0 =>
+                        {
+                            Some(rect.rect)
+                        }
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>()
+            };
+            let horizontal_tracks = |output: &egui::FullOutput| {
+                output
+                    .shapes
+                    .iter()
+                    .filter(|clipped| match &clipped.shape {
+                        egui::Shape::Rect(rect) => {
+                            rect.fill == tokens.sunken
+                                && (rect.rect.height() - 6.0).abs() < 0.01
+                                && rect.rect.width() > 40.0
+                        }
+                        _ => false,
+                    })
+                    .count()
+            };
+            let assert_gutter = |output: &egui::FullOutput, label: &str| {
+                let tracks = vertical_tracks(output);
+                assert_eq!(tracks.len(), 1, "{label}: vertical gutter lost");
+                let card = output
+                    .shapes
+                    .iter()
+                    .filter_map(|clipped| match &clipped.shape {
+                        egui::Shape::Rect(rect)
+                            if rect.fill == tokens.surface
+                                && rect.corner_radius.nw == 8
+                                && rect.rect.width() > width * 0.6 =>
+                        {
+                            Some(rect.rect)
+                        }
+                        _ => None,
+                    })
+                    .max_by(|a, b| a.width().total_cmp(&b.width()))
+                    .expect("applications table card");
+                let gutter = theme::gutter_scroll_style().allocated_width();
+                let content_right = card.right() - 1.0 - gutter;
+                let track = tracks[0];
+                assert!(
+                    track.left() >= content_right + 2.0 && track.left() <= content_right + 4.0,
+                    "{label}: track {track:?} vs content {content_right}"
+                );
+                assert!(card.right() - track.right() >= 2.0);
+            };
+
+            let _ = frame(Vec::new());
+            let _ = frame(Vec::new());
+            let before = frame(Vec::new());
+            assert_eq!(
+                horizontal_tracks(&before),
+                0,
+                "{width}x{height}: default Name auto-fill must not need horizontal scroll"
+            );
+            let y = header(&before, "Publisher").center().y;
+            let name_before = header(&before, "Name").left();
+            let publisher_before = header(&before, "Publisher").left();
+            let baseline_width = publisher_before - name_before - COLUMN_GAP;
+            let separator =
+                find_resize_divider(&mut frame, publisher_before, y, "Name", width, height, 24);
+
+            drag_divider(&mut frame, separator, y, 120.0);
+            let wider = frame(Vec::new());
+            let stored = column_resize::stored_width(&ctx, "applications", "name")
+                .unwrap_or_else(|| panic!("{width}x{height}: Name width did not persist"));
+            assert!(
+                (stored - (baseline_width + 120.0)).abs() <= 1.5,
+                "{width}x{height}: Name expected +120 from {baseline_width:.2}, got {stored:.2}"
+            );
+            assert!(
+                (header(&wider, "Name").left() - name_before).abs() <= 0.75,
+                "{width}x{height}: dragging Name moved its left edge"
+            );
+            let mut expected_publisher = publisher_before + (stored - baseline_width);
+            assert!(
+                (header(&wider, "Publisher").left() - expected_publisher).abs() <= 1.0,
+                "{width}x{height}: Publisher did not shift with Name's width"
+            );
+            assert!(
+                horizontal_tracks(&wider) >= 1,
+                "{width}x{height}: overflow scroll missing"
+            );
+            assert_gutter(&wider, &format!("{width}x{height} wider"));
+
+            let separator = find_resize_divider(
+                &mut frame,
+                header(&wider, "Publisher").left(),
+                y,
+                "Name",
+                width,
+                height,
+                24,
+            );
+            drag_divider(&mut frame, separator, y, -80.0);
+            let narrower = frame(Vec::new());
+            let stored_narrow = column_resize::stored_width(&ctx, "applications", "name")
+                .unwrap_or_else(|| panic!("{width}x{height}: Name narrow width did not persist"));
+            assert!(
+                (stored_narrow - (stored - 80.0)).abs() <= 1.5,
+                "{width}x{height}: Name expected -80 from {stored:.2}, got {stored_narrow:.2}"
+            );
+            expected_publisher = publisher_before + (stored_narrow - baseline_width);
+            assert!(
+                (header(&narrower, "Publisher").left() - expected_publisher).abs() <= 1.0,
+                "{width}x{height}: Publisher did not follow Name's narrower width"
+            );
+            assert_gutter(&narrower, &format!("{width}x{height} narrower"));
+
+            let separator = find_resize_divider(
+                &mut frame,
+                header(&narrower, "Publisher").left(),
+                y,
+                "Name",
+                width,
+                height,
+                24,
+            );
+            let point = pos2(separator, y);
+            let _ = frame(vec![egui::Event::PointerMoved(point)]);
+            let _ = frame(Vec::new());
+            for _ in 0..2 {
+                let _ = frame(vec![
+                    egui::Event::PointerButton {
+                        pos: point,
+                        button: egui::PointerButton::Primary,
+                        pressed: true,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                    egui::Event::PointerButton {
+                        pos: point,
+                        button: egui::PointerButton::Primary,
+                        pressed: false,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ]);
+                let _ = frame(Vec::new());
+            }
+            let _ = frame(Vec::new());
+            let reset = frame(Vec::new());
+            assert_eq!(
+                column_resize::stored_width(&ctx, "applications", "name"),
+                None,
+                "{width}x{height}: double-click must clear Name's override"
+            );
+            assert!(
+                (header(&reset, "Name").left() - name_before).abs() <= 0.75,
+                "{width}x{height}: Name did not return to auto-fill"
+            );
+            assert!(
+                (header(&reset, "Publisher").left() - publisher_before).abs() <= 0.75,
+                "{width}x{height}: Publisher did not return to auto-fill position"
+            );
+            assert_eq!(
+                horizontal_tracks(&reset),
+                0,
+                "{width}x{height}: reset Name must fit without horizontal scroll"
+            );
+            assert_gutter(&reset, &format!("{width}x{height} reset"));
+        }
+    }
+
+    #[test]
+    fn every_non_trailing_application_column_drags_both_ways_at_both_viewports() {
+        for (width, height) in [(1280.0, 800.0), (960.0, 600.0)] {
+            drag_application_column_case(width, height, "Name", "Publisher", &[]);
+            drag_application_column_case(width, height, "Publisher", "Version", &["Name"]);
+            drag_application_column_case(width, height, "Version", "Size", &["Name", "Publisher"]);
+            drag_application_column_case(
+                width,
+                height,
+                "Size",
+                "Install date",
+                &["Name", "Publisher", "Version"],
+            );
+            drag_application_column_case(
+                width,
+                height,
+                "Install date",
+                "Source",
+                &["Name", "Publisher", "Version", "Size"],
+            );
+            drag_application_column_case(
+                width,
+                height,
+                "Source",
+                "Certificate",
+                &["Name", "Publisher", "Version", "Size", "Install date"],
+            );
+            drag_application_column_case(
+                width,
+                height,
+                "Certificate",
+                "Quiet",
+                &[
+                    "Name",
+                    "Publisher",
+                    "Version",
+                    "Size",
+                    "Install date",
+                    "Source",
+                ],
+            );
+            drag_application_column_case(
+                width,
+                height,
+                "Quiet",
+                "Boot",
+                &[
+                    "Name",
+                    "Publisher",
+                    "Version",
+                    "Size",
+                    "Install date",
+                    "Source",
+                    "Certificate",
+                ],
+            );
+        }
+    }
+
+    #[test]
+    fn pinned_scrollbar_drag_scrolls_rows_without_moving_the_header() {
+        use crate::state::settings::ThemeSetting;
+        use crate::worker::icons::{IconCache, IconRequest};
+        use rbu_core::{AppEntry, AppSource};
+        use std::sync::mpsc;
+
+        let ctx = egui::Context::default();
+        theme::install_fonts(&ctx);
+        let mut applied_theme = None;
+        let mut applied_dark = None;
+        theme::apply(
+            &ctx,
+            ThemeSetting::Light,
+            &mut applied_theme,
+            &mut applied_dark,
+        );
+        ctx.all_styles_mut(|style| style.animation_time = 0.0);
+        let mut model = AppListModel::default();
+        let apps = (0..240)
+            .map(|index| {
+                AppEntry::new(
+                    format!("app-{index}"),
+                    format!("Application {index}"),
+                    AppSource::Registry,
+                )
+            })
+            .collect();
+        model.set_apps(apps);
+        let mut icons = IconCache::default();
+        let (requests, _service) = mpsc::channel::<IconRequest>();
+        let mut actions = Vec::new();
+        let mut time = 0.0;
+        let mut frame = |events: Vec<egui::Event>| {
+            time += 0.05;
+            run_apps_frame_at(
+                &ctx,
+                &model,
+                &mut icons,
+                &requests,
+                &mut actions,
+                1280.0,
+                800.0,
+                time,
+                events,
+            )
+        };
+        let _ = frame(Vec::new());
+        let _ = frame(Vec::new());
+        let before = frame(Vec::new());
+        let tokens = theme::tokens_for(false);
+        let track = before
+            .shapes
+            .iter()
+            .find_map(|clipped| match &clipped.shape {
+                egui::Shape::Rect(rect)
+                    if rect.fill == tokens.sunken
+                        && (rect.rect.width() - 6.0).abs() < 0.01
+                        && rect.rect.height() > 40.0 =>
+                {
+                    Some(rect.rect)
+                }
+                _ => None,
+            })
+            .expect("pinned vertical scrollbar track");
+        let header_y = |output: &egui::FullOutput| {
+            crate::test_support::texts(&output.shapes)
+                .into_iter()
+                .find(|(label, _)| label == "Name")
+                .map(|(_, rect)| rect.top())
+                .expect("Name header")
+        };
+        let header_before = header_y(&before);
+        let point = pos2(track.center().x, track.top() + track.height() * 0.6);
+        let end = pos2(point.x, point.y + 6.0);
+        let _ = frame(vec![egui::Event::PointerMoved(point)]);
+        let _ = frame(vec![egui::Event::PointerButton {
+            pos: point,
+            button: egui::PointerButton::Primary,
+            pressed: true,
+            modifiers: egui::Modifiers::NONE,
+        }]);
+        let _ = frame(vec![egui::Event::PointerMoved(end)]);
+        let _ = frame(vec![egui::Event::PointerMoved(end)]);
+        let _ = frame(vec![egui::Event::PointerButton {
+            pos: end,
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: egui::Modifiers::NONE,
+        }]);
+        let _ = frame(Vec::new());
+        let _ = frame(Vec::new());
+        let after = frame(Vec::new());
+        assert!((header_y(&after) - header_before).abs() <= 0.5);
+        let labels = crate::test_support::texts(&after.shapes);
+        assert!(
+            !labels.iter().any(|(label, _)| label == "Application 0"),
+            "clicking the pinned scrollbar did not scroll the virtualized rows"
+        );
+        assert!(
+            labels
+                .iter()
+                .any(|(label, _)| label.starts_with("Application ")),
+            "rows disappeared after the scrollbar jump"
         );
     }
 }

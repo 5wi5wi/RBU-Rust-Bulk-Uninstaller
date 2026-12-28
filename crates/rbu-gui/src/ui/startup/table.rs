@@ -140,26 +140,6 @@ fn column_widths(available: f32, columns: Columns) -> ColumnWidths {
     }
 }
 
-fn drop_lowest_priority(columns: &mut Columns) -> bool {
-    if columns.app {
-        columns.app = false;
-        return true;
-    }
-    if columns.scope {
-        columns.scope = false;
-        return true;
-    }
-    if columns.source {
-        columns.source = false;
-        return true;
-    }
-    if columns.status {
-        columns.status = false;
-        return true;
-    }
-    false
-}
-
 pub(super) fn table(
     ui: &mut Ui,
     view: TableView<'_>,
@@ -204,21 +184,35 @@ pub(super) fn table(
     card.show(ui, |ui| {
         // Flush rows: the 34px cell height is the whole row pitch.
         ui.spacing_mut().item_spacing = Vec2::new(COLUMN_GAP, 0.0);
+        ui.spacing_mut().scroll = theme::gutter_scroll_style();
         ui.visuals_mut().widgets.noninteractive.bg_stroke = egui::Stroke::NONE;
         ui.visuals_mut().selection.stroke = egui::Stroke::new(1.0, tokens.text);
         // Content rect, already 1px inside the card stroke: the header band and
         // every divider stay off the rounded border.
         let table_rect = ui.max_rect();
         let available = ui.available_width();
-        let layout_width = (available - ui.spacing().scroll.allocated_width()).max(0.0);
-        let mut columns = visible_columns(layout_width);
+        let gutter = ui.spacing().scroll.allocated_width();
+        let layout_width = (available - gutter).max(0.0);
+        let content_rect = Rect::from_min_max(
+            table_rect.min,
+            egui::pos2(
+                (table_rect.right() - gutter).max(table_rect.left()),
+                table_rect.bottom(),
+            ),
+        );
+        let columns = visible_columns(layout_width);
         let widths = column_widths(layout_width, columns);
         let specs_for = |columns: Columns| {
             let mut specs = vec![
                 ColumnSpec::fixed("select", SELECT_WIDTH),
                 ColumnSpec::fixed("icon", ICON_WIDTH),
                 ColumnSpec::resizable("name", NAME_MIN, widths.name, NAME_MAX),
-                ColumnSpec::flexible("command", COMMAND_MIN),
+                ColumnSpec::flexible(
+                    "command",
+                    COMMAND_MIN,
+                    COMMAND_RESIZE_MIN,
+                    COMMAND_MAX,
+                ),
             ];
             if columns.app {
                 specs.push(ColumnSpec::resizable("app", APP_MIN, widths.app, APP_MAX));
@@ -249,15 +243,8 @@ pub(super) fn table(
             }
             specs
         };
-        let (specs, resolved) = loop {
-            let specs = specs_for(columns);
-            let resolved = column_resize::layout(ui, "startup", &specs, layout_width, COLUMN_GAP);
-            let total: f32 =
-                resolved.iter().sum::<f32>() + COLUMN_GAP * resolved.len().saturating_sub(1) as f32;
-            if total <= layout_width + 0.5 || !drop_lowest_priority(&mut columns) {
-                break (specs, resolved);
-            }
-        };
+        let specs = specs_for(columns);
+        let resolved = column_resize::layout(ui, "startup", &specs, layout_width, COLUMN_GAP);
         let mut resolved_index = 4;
         // Header band sits inside the card stroke; only its top corners round.
         ui.painter().rect_filled(
@@ -271,356 +258,418 @@ pub(super) fn table(
             tokens.surface_subtle,
         );
 
-        let scroll_row =
-            scroll_to.and_then(|id| indices.iter().position(|index| entries[*index].id == id));
-        let mut builder = TableBuilder::new(ui)
-            .id_salt(("startup-table", columns.mask()))
-            .striped(false)
-            .resizable(false)
-            .auto_shrink([false, false])
-            .sense(Sense::click())
-            .cell_layout(Layout::left_to_right(Align::Center))
-            .column(Column::exact(resolved[0]))
-            .column(Column::exact(resolved[1]))
-            .column(Column::exact(resolved[2]).clip(true))
-            .column(Column::exact(resolved[3]).clip(true));
-        if columns.app {
-            builder = builder.column(Column::exact(resolved[resolved_index]).clip(true));
-            resolved_index += 1;
-        }
-        if columns.source {
-            builder = builder.column(Column::exact(resolved[resolved_index]).clip(true));
-            resolved_index += 1;
-        }
-        if columns.scope {
-            builder = builder.column(Column::exact(resolved[resolved_index]).clip(true));
-            resolved_index += 1;
-        }
-        if columns.status {
-            builder = builder.column(Column::exact(resolved[resolved_index]).clip(true));
-        }
-        // `None` keeps a keyboard step from re-centering the view; only an
-        // off-screen row scrolls.
-        if let Some(row) = scroll_row {
-            builder = builder.scroll_to_row(row, None);
-        }
-        builder
-            .header(HEADER_HEIGHT, |mut header| {
-                header.col(|ui| {
-                    divider(ui, table_rect, &tokens);
-                    pad_checkbox(ui);
-                    let label = if all_selected {
-                        "Clear selection"
-                    } else {
-                        "Select all shown startup entries"
-                    };
-                    if fluent_checkbox(ui, all_selected, some_selected, label).clicked() {
-                        if all_selected {
-                            outcome.clear_selection = true;
+        let content_width = (resolved.iter().sum::<f32>()
+            + COLUMN_GAP * resolved.len().saturating_sub(1) as f32)
+            .max(layout_width);
+        let mut table_scroll = None;
+        let mut scrolled_rect = content_rect;
+        let _ = ui.allocate_ui_with_layout(
+            Vec2::new(table_rect.width(), table_rect.height()),
+            Layout::top_down(Align::Min),
+            |ui| {
+                ui.set_min_width(table_rect.width());
+                ui.set_min_height(table_rect.height());
+                let viewport = Rect::from_min_size(
+                    table_rect.min,
+                    Vec2::new(layout_width, table_rect.height()),
+                );
+                ui.scope_builder(egui::UiBuilder::new().max_rect(viewport), |ui| {
+                    egui::ScrollArea::horizontal()
+                        .id_salt(("startup-table-hscroll", columns.mask()))
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            ui.set_min_width(content_width);
+                            ui.set_max_width(content_width);
+                            let scroll_left = ui.max_rect().left();
+                            scrolled_rect = Rect::from_min_max(
+                                egui::pos2(scroll_left, content_rect.top()),
+                                egui::pos2(scroll_left + content_width, content_rect.bottom()),
+                            );
+                            let row_rect = scrolled_rect;
+                            let table_id = ("startup-table", columns.mask());
+            let scroll_row =
+                scroll_to.and_then(|id| indices.iter().position(|index| entries[*index].id == id));
+            let mut builder = TableBuilder::new(ui)
+                .id_salt(table_id)
+                .striped(false)
+                .resizable(false)
+                .auto_shrink([false, false])
+                .scroll_bar_visibility(
+                    egui::scroll_area::ScrollBarVisibility::AlwaysHidden,
+                )
+                .sense(Sense::click())
+                .cell_layout(Layout::left_to_right(Align::Center))
+                .column(Column::exact(resolved[0]))
+                .column(Column::exact(resolved[1]))
+                .column(Column::exact(resolved[2]).clip(true))
+                .column(Column::exact(resolved[3]).clip(true));
+            if columns.app {
+                builder = builder.column(Column::exact(resolved[resolved_index]).clip(true));
+                resolved_index += 1;
+            }
+            if columns.source {
+                builder = builder.column(Column::exact(resolved[resolved_index]).clip(true));
+                resolved_index += 1;
+            }
+            if columns.scope {
+                builder = builder.column(Column::exact(resolved[resolved_index]).clip(true));
+                resolved_index += 1;
+            }
+            if columns.status {
+                builder = builder.column(Column::exact(resolved[resolved_index]).clip(true));
+            }
+            // `None` keeps a keyboard step from re-centering the view; only an
+            // off-screen row scrolls.
+            if let Some(row) = scroll_row {
+                builder = builder.scroll_to_row(row, None);
+            }
+            let output = builder
+                .header(HEADER_HEIGHT, |mut header| {
+                    header.col(|ui| {
+                        divider(ui, row_rect, &tokens);
+                        pad_checkbox(ui);
+                        let label = if all_selected {
+                            "Clear selection"
                         } else {
-                            outcome.select_all = true;
-                        }
-                    }
-                });
-                header.col(|_ui| {});
-                for column in [StartupSortColumn::Name, StartupSortColumn::Command] {
-                    header.col(|ui| {
-                        if sortable_header(ui, column, sort) {
-                            outcome.sort = Some(column);
+                            "Select all shown startup entries"
+                        };
+                        if fluent_checkbox(ui, all_selected, some_selected, label).clicked() {
+                            if all_selected {
+                                outcome.clear_selection = true;
+                            } else {
+                                outcome.select_all = true;
+                            }
                         }
                     });
-                }
-                if columns.app {
-                    header.col(|ui| {
-                        ui.label(
-                            RichText::new("App")
-                                .font(egui::FontId::new(11.0, theme::semibold_family()))
-                                .color(tokens.text_muted),
-                        )
-                        .on_hover_text("Application whose install folder contains this command");
-                    });
-                }
-                for column in [StartupSortColumn::Source, StartupSortColumn::Scope] {
-                    let visible = match column {
-                        StartupSortColumn::Source => columns.source,
-                        _ => columns.scope,
-                    };
-                    if visible {
+                    header.col(|_ui| {});
+                    for column in [StartupSortColumn::Name, StartupSortColumn::Command] {
                         header.col(|ui| {
                             if sortable_header(ui, column, sort) {
                                 outcome.sort = Some(column);
                             }
                         });
                     }
-                }
-                if columns.status {
-                    header.col(|ui| {
-                        if sortable_header(ui, StartupSortColumn::Enabled, sort) {
-                            outcome.sort = Some(StartupSortColumn::Enabled);
-                        }
-                    });
-                }
-                header_bottom = Some(header.response().rect.bottom());
-            })
-            .body(|body| {
-                body.rows(ROW_HEIGHT, indices.len(), |mut row| {
-                    let entry = &entries[indices[row.index()]];
-                    let id = entry.id.as_str();
-                    let dim = !entry.enabled;
-                    let owner = model.startup_links().owner_for_entry(id);
-                    let owner_app = owner.and_then(|(app_id, _)| model.app(app_id));
-                    // The focused row renders with the same selection fill the
-                    // Applications table uses, so Up/Down has a visible target.
-                    row.set_selected(focused == Some(id));
-
-                    row.col(|ui| {
-                        let rect = ui.max_rect();
-                        let clip = ui.clip_rect();
-                        let viewport = Rect::from_min_max(
-                            egui::pos2(table_rect.left(), clip.top()),
-                            egui::pos2(table_rect.right(), clip.bottom()),
-                        );
-                        let row_painter = ui
-                            .ctx()
-                            .layer_painter(ui.layer_id())
-                            .with_clip_rect(viewport);
-                        let warning = warnings.contains(id);
-                        if entry.enabled {
-                            let tint = if warning {
-                                tokens.warning_soft
-                            } else {
-                                tokens.success_soft
-                            };
-                            row_painter.rect_filled(
-                                Rect::from_min_max(
-                                    egui::pos2(table_rect.left(), rect.top()),
-                                    egui::pos2(table_rect.right(), rect.bottom()),
-                                ),
-                                0.0,
-                                tint,
-                            );
-                        }
-                        divider(ui, table_rect, &tokens);
-                        if let Some(color) = startup_rail_color(entry, warning, &tokens) {
-                            row_painter.rect_filled(
-                                Rect::from_min_size(
-                                    egui::pos2(table_rect.left(), rect.top()),
-                                    Vec2::new(3.0, rect.height()),
-                                ),
-                                CornerRadius::ZERO,
-                                color,
-                            );
-                        }
-                        let is_selected = selection.contains(id);
-                        if is_selected {
-                            // Inset 5px beside the 3px status rail, matching
-                            // the Applications selection rail geometry.
-                            row_painter.rect_filled(
-                                Rect::from_min_size(
-                                    egui::pos2(table_rect.left() + 3.0 + 2.0, rect.top()),
-                                    Vec2::new(3.0, rect.height()),
-                                ),
-                                CornerRadius::ZERO,
-                                tokens.accent_text,
-                            );
-                        }
-                        pad_checkbox(ui);
-                        let response =
-                            fluent_checkbox(ui, is_selected, false, "Select startup entry");
-                        if response.clicked() {
-                            outcome.select = Some((id.to_owned(), shift_held));
-                        }
-                    });
-                    row.col(|ui| {
-                        startup_icon(ui, entry, owner_app, ICON_SIZE, icons, requests, dim);
-                    });
-                    row.col(|ui| {
-                        // Disabled rows drop weight and colour rather than the
-                        // tile, which keeps the row scannable.
-                        let text = if dim {
-                            RichText::new(&entry.name)
-                                .size(12.5)
-                                .color(tokens.text_muted)
-                        } else {
-                            theme::semibold(&entry.name, 12.5)
-                        };
-                        if let Some(path) = &entry.missing_target {
-                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                ui.label(
-                                    RichText::new("Target missing")
-                                        .size(11.0)
-                                        .color(tokens.warning),
-                                )
-                                .on_hover_text(path.display().to_string());
-                                ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                                    ui.add(egui::Label::new(text).truncate())
-                                        .on_hover_text(&entry.name);
-                                });
-                            });
-                            return;
-                        }
-                        ui.add(egui::Label::new(text).truncate()).on_hover_ui(|ui| {
-                            ui.set_max_width(ui.spacing().tooltip_width);
-                            ui.add(egui::Label::new(name_tooltip(
-                                entry,
-                                owner.map(|(_, name)| name),
-                            )));
-                        });
-                    });
-                    row.col(|ui| {
-                        ui.add(
-                            egui::Label::new(
-                                RichText::new(&entry.command)
-                                    .font(egui::FontId::monospace(11.5))
+                    if columns.app {
+                        header.col(|ui| {
+                            ui.label(
+                                RichText::new("App")
+                                    .font(egui::FontId::new(11.0, theme::semibold_family()))
                                     .color(tokens.text_muted),
                             )
-                            .wrap_mode(egui::TextWrapMode::Truncate),
-                        )
-                        .on_hover_ui(|ui| {
-                            ui.set_max_width(ui.spacing().tooltip_width);
-                            ui.add(egui::Label::new(entry.command.as_str()));
+                            .on_hover_text("Application whose install folder contains this command");
                         });
-                    });
-                    if columns.app {
-                        row.col(|ui| match owner {
-                            Some((app_id, name)) => {
-                                if owner_cell(ui, name, dim) {
-                                    outcome.go_to_app = Some(app_id.to_owned());
+                    }
+                    for column in [StartupSortColumn::Source, StartupSortColumn::Scope] {
+                        let visible = match column {
+                            StartupSortColumn::Source => columns.source,
+                            _ => columns.scope,
+                        };
+                        if visible {
+                            header.col(|ui| {
+                                if sortable_header(ui, column, sort) {
+                                    outcome.sort = Some(column);
                                 }
-                            }
-                            None => {
-                                ui.label(RichText::new("—").size(12.0).color(tokens.text_faint))
-                                    .on_hover_text("No installed app could be matched");
-                            }
-                        });
-                    }
-                    if columns.source {
-                        row.col(|ui| {
-                            crate::ui::table_pill_colored(
-                                ui,
-                                source_label(entry.source),
-                                tokens.startup_source_pill(entry.source),
-                                &format!("Startup source: {}", entry.source.label()),
-                            );
-                        });
-                    }
-                    if columns.scope {
-                        row.col(|ui| {
-                            crate::ui::table_pill_colored(
-                                ui,
-                                scope_label(entry.scope),
-                                tokens.startup_scope_pill(entry.scope),
-                                if entry.scope == StartupScope::Machine {
-                                    "Applies to every user"
-                                } else {
-                                    "Applies to this user"
-                                },
-                            );
-                        });
+                            });
+                        }
                     }
                     if columns.status {
-                        row.col(|ui| {
-                            if status_cell(ui, entry, busy, elevated).clicked() {
-                                outcome.toggle = Some((id.to_owned(), !entry.enabled));
+                        header.col(|ui| {
+                            if sortable_header(ui, StartupSortColumn::Enabled, sort) {
+                                outcome.sort = Some(StartupSortColumn::Enabled);
                             }
                         });
                     }
+                    header_bottom = Some(header.response().rect.bottom());
+                })
+                .body(|body| {
+                    body.rows(ROW_HEIGHT, indices.len(), |mut row| {
+                        let entry = &entries[indices[row.index()]];
+                        let id = entry.id.as_str();
+                        let dim = !entry.enabled;
+                        let owner = model.startup_links().owner_for_entry(id);
+                        let owner_app = owner.and_then(|(app_id, _)| model.app(app_id));
+                        // The focused row renders with the same selection fill the
+                        // Applications table uses, so Up/Down has a visible target.
+                        row.set_selected(focused == Some(id));
 
-                    let response = row.response();
-                    if response.clicked() {
-                        // A Shift+Click anywhere on the row extends the selection
-                        // from the anchor, like the Applications table; a plain
-                        // click seats the keyboard focus there, so the arrows
-                        // continue from what the user last touched.
-                        if shift_held {
-                            outcome.select = Some((id.to_owned(), true));
-                        }
-                        outcome.focus = Some(id.to_owned());
-                    }
-                    response.context_menu(|ui| {
-                        let block = edit_block_reason(entry, elevated);
-                        let editable = block.is_none();
-                        let label = if entry.enabled { "Disable" } else { "Enable" };
-                        let toggle = ui.add_enabled(!busy && editable, egui::Button::new(label));
-                        let toggle = match block {
-                            Some(reason) => toggle.on_disabled_hover_text(reason),
-                            None => toggle,
-                        };
-                        if toggle.clicked() {
-                            outcome.toggle = Some((id.to_owned(), !entry.enabled));
-                            ui.close();
-                        }
-                        ui.menu_button("Copy", |ui| {
-                            copy_item(ui, "Name", "name", Some(&entry.name), actions);
-                            copy_item(ui, "Command", "command", Some(&entry.command), actions);
-                            copy_item(
-                                ui,
-                                "Location / Key",
-                                "location",
-                                Some(&entry.location),
-                                actions,
+                        row.col(|ui| {
+                            let rect = ui.max_rect();
+                            let clip = ui.clip_rect();
+                            let viewport = Rect::from_min_max(
+                                egui::pos2(row_rect.left(), clip.top()),
+                                egui::pos2(row_rect.right(), clip.bottom()),
                             );
+                            let row_painter = ui
+                                .ctx()
+                                .layer_painter(ui.layer_id())
+                                .with_clip_rect(viewport);
+                            let warning = warnings.contains(id);
+                            if entry.enabled {
+                                let tint = if warning {
+                                    tokens.warning_soft
+                                } else {
+                                    tokens.success_soft
+                                };
+                                row_painter.rect_filled(
+                                    Rect::from_min_max(
+                                        egui::pos2(row_rect.left(), rect.top()),
+                                        egui::pos2(row_rect.right(), rect.bottom()),
+                                    ),
+                                    0.0,
+                                    tint,
+                                );
+                            }
+                            divider(ui, row_rect, &tokens);
+                            if let Some(color) = startup_rail_color(entry, warning, &tokens) {
+                                row_painter.rect_filled(
+                                    Rect::from_min_size(
+                                        egui::pos2(row_rect.left(), rect.top()),
+                                        Vec2::new(3.0, rect.height()),
+                                    ),
+                                    CornerRadius::ZERO,
+                                    color,
+                                );
+                            }
+                            let is_selected = selection.contains(id);
+                            if is_selected {
+                                // Inset 5px beside the 3px status rail, matching
+                                // the Applications selection rail geometry.
+                                row_painter.rect_filled(
+                                    Rect::from_min_size(
+                                        egui::pos2(row_rect.left() + 3.0 + 2.0, rect.top()),
+                                        Vec2::new(3.0, rect.height()),
+                                    ),
+                                    CornerRadius::ZERO,
+                                    tokens.accent_text,
+                                );
+                            }
+                            pad_checkbox(ui);
+                            let response =
+                                fluent_checkbox(ui, is_selected, false, "Select startup entry");
+                            if response.clicked() {
+                                outcome.select = Some((id.to_owned(), shift_held));
+                            }
                         });
-                        if ui.button("Open file location").clicked() {
-                            actions.push(StartupAction::OpenLocation {
-                                command: entry.location_command(),
+                        row.col(|ui| {
+                            startup_icon(ui, entry, owner_app, ICON_SIZE, icons, requests, dim);
+                        });
+                        row.col(|ui| {
+                            // Disabled rows drop weight and colour rather than the
+                            // tile, which keeps the row scannable.
+                            let text = if dim {
+                                RichText::new(&entry.name)
+                                    .size(12.5)
+                                    .color(tokens.text_muted)
+                            } else {
+                                theme::semibold(&entry.name, 12.5)
+                            };
+                            if let Some(path) = &entry.missing_target {
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    ui.label(
+                                        RichText::new("Target missing")
+                                            .size(11.0)
+                                            .color(tokens.warning),
+                                    )
+                                    .on_hover_text(path.display().to_string());
+                                    ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                                        ui.add(egui::Label::new(text).truncate())
+                                            .on_hover_text(&entry.name);
+                                    });
+                                });
+                                return;
+                            }
+                            ui.add(egui::Label::new(text).truncate()).on_hover_ui(|ui| {
+                                ui.set_max_width(ui.spacing().tooltip_width);
+                                ui.add(egui::Label::new(name_tooltip(
+                                    entry,
+                                    owner.map(|(_, name)| name),
+                                )));
                             });
-                            ui.close();
+                        });
+                        row.col(|ui| {
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(&entry.command)
+                                        .font(egui::FontId::monospace(11.5))
+                                        .color(tokens.text_muted),
+                                )
+                                .wrap_mode(egui::TextWrapMode::Truncate),
+                            )
+                            .on_hover_ui(|ui| {
+                                ui.set_max_width(ui.spacing().tooltip_width);
+                                ui.add(egui::Label::new(entry.command.as_str()));
+                            });
+                        });
+                        if columns.app {
+                            row.col(|ui| match owner {
+                                Some((app_id, name)) => {
+                                    if owner_cell(ui, name, dim) {
+                                        outcome.go_to_app = Some(app_id.to_owned());
+                                    }
+                                }
+                                None => {
+                                    ui.label(RichText::new("—").size(12.0).color(tokens.text_faint))
+                                        .on_hover_text("No installed app could be matched");
+                                }
+                            });
                         }
-                        if let Some((app_id, name)) = owner {
-                            if ui.button(format!("Go to app: {name}")).clicked() {
-                                outcome.go_to_app = Some(app_id.to_owned());
+                        if columns.source {
+                            row.col(|ui| {
+                                crate::ui::table_pill_colored(
+                                    ui,
+                                    source_label(entry.source),
+                                    tokens.startup_source_pill(entry.source),
+                                    &format!("Startup source: {}", entry.source.label()),
+                                );
+                            });
+                        }
+                        if columns.scope {
+                            row.col(|ui| {
+                                crate::ui::table_pill_colored(
+                                    ui,
+                                    scope_label(entry.scope),
+                                    tokens.startup_scope_pill(entry.scope),
+                                    if entry.scope == StartupScope::Machine {
+                                        "Applies to every user"
+                                    } else {
+                                        "Applies to this user"
+                                    },
+                                );
+                            });
+                        }
+                        if columns.status {
+                            row.col(|ui| {
+                                if status_cell(ui, entry, busy, elevated).clicked() {
+                                    outcome.toggle = Some((id.to_owned(), !entry.enabled));
+                                }
+                            });
+                        }
+
+                        let response = row.response();
+                        if response.clicked() {
+                            // A Shift+Click anywhere on the row extends the selection
+                            // from the anchor, like the Applications table; a plain
+                            // click seats the keyboard focus there, so the arrows
+                            // continue from what the user last touched.
+                            if shift_held {
+                                outcome.select = Some((id.to_owned(), true));
+                            }
+                            outcome.focus = Some(id.to_owned());
+                        }
+                        response.context_menu(|ui| {
+                            let block = edit_block_reason(entry, elevated);
+                            let editable = block.is_none();
+                            let label = if entry.enabled { "Disable" } else { "Enable" };
+                            let toggle = ui.add_enabled(!busy && editable, egui::Button::new(label));
+                            let toggle = match block {
+                                Some(reason) => toggle.on_disabled_hover_text(reason),
+                                None => toggle,
+                            };
+                            if toggle.clicked() {
+                                outcome.toggle = Some((id.to_owned(), !entry.enabled));
                                 ui.close();
                             }
-                        }
-                        if let Some(app) = uninstall_owner(entry, model) {
-                            if ui
-                                .add_enabled(
-                                    !busy,
-                                    egui::Button::new(format!("Uninstall {}…", app.display_name)),
-                                )
-                                .on_hover_text(format!("Review uninstalling {}", app.display_name))
-                                .clicked()
-                            {
-                                actions.push(StartupAction::UninstallApp {
-                                    app_id: app.id.clone(),
+                            ui.menu_button("Copy", |ui| {
+                                copy_item(ui, "Name", "name", Some(&entry.name), actions);
+                                copy_item(ui, "Command", "command", Some(&entry.command), actions);
+                                copy_item(
+                                    ui,
+                                    "Location / Key",
+                                    "location",
+                                    Some(&entry.location),
+                                    actions,
+                                );
+                            });
+                            if ui.button("Open file location").clicked() {
+                                actions.push(StartupAction::OpenLocation {
+                                    command: entry.location_command(),
                                 });
                                 ui.close();
                             }
-                        }
-                        if ui.button("Reload list").clicked() {
-                            outcome.refresh = true;
-                            ui.close();
-                        }
-                        ui.separator();
-                        let delete = ui.add_enabled(
-                            !busy && editable,
-                            egui::Button::new("Remove startup entry…"),
-                        );
-                        let delete = match block {
-                            Some(reason) => delete.on_disabled_hover_text(reason),
-                            None => delete,
-                        };
-                        if delete.clicked() {
-                            outcome.delete.push(id.to_owned());
-                            ui.close();
-                        }
+                            if let Some((app_id, name)) = owner {
+                                if ui.button(format!("Go to app: {name}")).clicked() {
+                                    outcome.go_to_app = Some(app_id.to_owned());
+                                    ui.close();
+                                }
+                            }
+                            if let Some(app) = uninstall_owner(entry, model) {
+                                if ui
+                                    .add_enabled(
+                                        !busy,
+                                        egui::Button::new(format!("Uninstall {}…", app.display_name)),
+                                    )
+                                    .on_hover_text(format!("Review uninstalling {}", app.display_name))
+                                    .clicked()
+                                {
+                                    actions.push(StartupAction::UninstallApp {
+                                        app_id: app.id.clone(),
+                                    });
+                                    ui.close();
+                                }
+                            }
+                            if ui.button("Reload list").clicked() {
+                                outcome.refresh = true;
+                                ui.close();
+                            }
+                            ui.separator();
+                            let delete = ui.add_enabled(
+                                !busy && editable,
+                                egui::Button::new("Remove startup entry…"),
+                            );
+                            let delete = match block {
+                                Some(reason) => delete.on_disabled_hover_text(reason),
+                                None => delete,
+                            };
+                            if delete.clicked() {
+                                outcome.delete.push(id.to_owned());
+                                ui.close();
+                            }
+                        });
                     });
                 });
-            });
+                            table_scroll = Some(output);
+                        });
+                });
+                if let Some(output) = table_scroll.as_ref() {
+                    let gutter_rect = Rect::from_min_max(
+                        egui::pos2(
+                            (table_rect.right() - gutter).max(table_rect.left()),
+                            table_rect.top(),
+                        ),
+                        egui::pos2(table_rect.right(), table_rect.bottom()),
+                    );
+                    column_resize::pinned_vertical_scrollbar(
+                        ui,
+                        "startup",
+                        gutter_rect,
+                        output,
+                    );
+                }
+            },
+        );
 
         if let Some(bottom) = header_bottom {
             let y = (bottom - 0.5).round();
             ui.painter().rect_filled(
                 Rect::from_min_max(
-                    egui::pos2(table_rect.left(), y),
-                    egui::pos2(table_rect.right(), y + 1.0),
+                    egui::pos2(content_rect.left(), y),
+                    egui::pos2(content_rect.right(), y + 1.0),
                 ),
                 0.0,
                 tokens.border,
             );
         }
-        column_resize::dividers(ui, "startup", table_rect, &specs, &resolved, COLUMN_GAP);
+        ui.scope_builder(egui::UiBuilder::new().max_rect(content_rect), |ui| {
+            ui.set_clip_rect(content_rect);
+            column_resize::dividers(
+                ui,
+                "startup",
+                scrolled_rect,
+                &specs,
+                &resolved,
+                COLUMN_GAP,
+            );
+        });
     });
 
     outcome
@@ -1003,21 +1052,68 @@ mod tests {
         assert_eq!(visible_columns(Columns::all().min_width()), Columns::all());
         // Narrower widths drop App, Scope, Source, then Status; Name and Command
         // are always visible.
-        let at_600 = visible_columns(600.0);
-        assert!(!at_600.app && at_600.scope && at_600.source && at_600.status);
-        let at_530 = visible_columns(530.0);
-        assert!(!at_530.app && !at_530.scope && at_530.source && at_530.status);
-        let at_480 = visible_columns(480.0);
-        assert!(!at_480.app && !at_480.scope && !at_480.source && at_480.status);
-        let at_400 = visible_columns(400.0);
-        assert!(!at_400.app && !at_400.scope && !at_400.source && !at_400.status);
-        for width in [936.0, 600.0, 530.0, 480.0, 400.0, 356.0] {
+        let all_min = Columns::all().min_width();
+        let below_all = visible_columns(all_min - 1.0);
+        assert!(!below_all.app && below_all.scope && below_all.source && below_all.status);
+        let without_app = Columns {
+            app: false,
+            ..Columns::all()
+        };
+        let without_app = visible_columns(without_app.min_width());
+        assert!(!without_app.app && without_app.scope && without_app.source && without_app.status);
+        let without_scope_spec = Columns {
+            scope: false,
+            ..Columns {
+                app: false,
+                ..Columns::all()
+            }
+        };
+        let without_scope = visible_columns(without_scope_spec.min_width());
+        assert!(
+            !without_scope.app
+                && !without_scope.scope
+                && without_scope.source
+                && without_scope.status
+        );
+        let without_source_spec = Columns {
+            source: false,
+            ..without_scope_spec
+        };
+        let without_source = visible_columns(without_source_spec.min_width());
+        assert!(
+            !without_source.app
+                && !without_source.scope
+                && !without_source.source
+                && without_source.status
+        );
+        let without_status_spec = Columns {
+            status: false,
+            ..without_source_spec
+        };
+        let without_status = visible_columns(without_status_spec.min_width());
+        assert!(
+            !without_status.app
+                && !without_status.scope
+                && !without_status.source
+                && !without_status.status
+        );
+        for width in [
+            936.0,
+            all_min,
+            without_app.min_width(),
+            without_scope.min_width(),
+            without_source.min_width(),
+            without_status.min_width(),
+        ] {
             assert!(
                 visible_columns(width).min_width() <= width,
                 "columns do not fit {width}"
             );
         }
-        assert_eq!(visible_columns(356.0).min_width(), 356.0);
+        assert_eq!(
+            visible_columns(without_status_spec.min_width()).min_width(),
+            without_status_spec.min_width()
+        );
     }
 
     #[test]
@@ -1390,6 +1486,114 @@ mod tests {
                 Some("app:owner"),
                 "{theme_setting:?}: disabled App link stays clickable"
             );
+        }
+    }
+
+    #[test]
+    fn scrollbar_gutter_clears_startup_columns_at_both_viewports() {
+        use crate::state::settings::ThemeSetting;
+        use crate::test_support::{paint_at_scale, texts, THEMES};
+        use crate::worker::icons::{IconCache, IconRequest};
+        use std::sync::mpsc;
+
+        let entries: Vec<StartupEntry> = (0..120)
+            .map(|index| {
+                StartupEntry::new(
+                    format!("Acme Updater {index}"),
+                    format!(r"C:\Program Files\Acme\updater{index}.exe"),
+                    StartupSource::Run,
+                    StartupScope::User,
+                    true,
+                    format!(r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run\Updater{index}"),
+                )
+            })
+            .collect();
+        let indices: Vec<usize> = (0..entries.len()).collect();
+
+        for theme_setting in THEMES {
+            let dark = theme_setting == ThemeSetting::Dark;
+            let tokens = theme::tokens_for(dark);
+            for (width, height) in [(1280.0, 800.0), (960.0, 600.0)] {
+                let mut model = AppListModel::default();
+                let selection = StartupSelection::default();
+                let mut actions = Vec::new();
+                let mut icons = IconCache::default();
+                let (requests, _service) = mpsc::channel::<IconRequest>();
+                let mut warnings = BTreeSet::new();
+                let shapes = paint_at_scale(width, height, theme_setting, 1.0, |ui| {
+                    egui::Frame::new()
+                        .inner_margin(egui::Margin::symmetric(12, 10))
+                        .show(ui, |ui| {
+                            let _ = table(
+                                ui,
+                                TableView {
+                                    model: &mut model,
+                                    indices: &indices,
+                                    entries: &entries,
+                                    sort: StartupSort::default(),
+                                    busy: false,
+                                    elevated: false,
+                                    selection: &selection,
+                                    focused: None,
+                                    scroll_to: None,
+                                    warnings: &mut warnings,
+                                },
+                                &mut icons,
+                                &requests,
+                                &mut actions,
+                            );
+                        });
+                });
+
+                let card = shapes
+                    .iter()
+                    .filter_map(|clipped| match &clipped.shape {
+                        egui::Shape::Rect(rect)
+                            if rect.fill == tokens.surface
+                                && rect.corner_radius.nw == 8
+                                && rect.rect.width() > width * 0.6 =>
+                        {
+                            Some(rect.rect)
+                        }
+                        _ => None,
+                    })
+                    .max_by(|a, b| a.width().total_cmp(&b.width()))
+                    .expect("startup table card");
+                let tracks: Vec<_> = shapes
+                    .iter()
+                    .filter_map(|clipped| match &clipped.shape {
+                        egui::Shape::Rect(rect)
+                            if rect.fill == tokens.sunken
+                                && (rect.rect.width() - 6.0).abs() < 0.01
+                                && rect.rect.height() > 40.0 =>
+                        {
+                            Some(rect.rect)
+                        }
+                        _ => None,
+                    })
+                    .collect();
+                assert_eq!(tracks.len(), 1, "{theme_setting:?} {width}x{height}");
+                let track = tracks[0];
+                let gutter = theme::gutter_scroll_style().allocated_width();
+                let content_right = card.right() - 1.0 - gutter;
+                assert!(
+                    track.left() >= content_right + 2.0 && track.left() <= content_right + 4.0,
+                    "track gap {theme_setting:?} {width}x{height}: \
+                     content_right={content_right}, track={track:?}"
+                );
+                assert!(card.right() - track.right() >= 2.0);
+                let max_text_right = texts(&shapes)
+                    .into_iter()
+                    .filter(|(_, rect)| rect.top() >= card.top() && rect.bottom() <= card.bottom())
+                    .map(|(_, rect)| rect.right())
+                    .fold(f32::MIN, f32::max);
+                assert!(
+                    max_text_right <= track.left() - 1.5,
+                    "text overlapped scrollbar at {theme_setting:?} {width}x{height}: \
+                     text_right={max_text_right}, track_left={}",
+                    track.left()
+                );
+            }
         }
     }
 }

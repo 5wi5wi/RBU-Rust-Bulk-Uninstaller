@@ -129,6 +129,7 @@ impl DiskUsage {
         self.program
             .saturating_add(self.data)
             .saturating_add(self.cache)
+            .min(crate::size::MAX_PLAUSIBLE_BYTES)
     }
 }
 
@@ -172,12 +173,13 @@ impl AppEntry {
     /// Measured private allocation when available. Preserve the provider's
     /// estimate separately for comparison and as an immediate fallback.
     pub fn footprint_bytes(&self) -> Option<u64> {
+        let estimated = self
+            .estimated_size_bytes
+            .and_then(crate::size::plausible_bytes);
         match self.disk_usage {
-            Some(usage) if usage.partial => {
-                Some(usage.private().max(self.estimated_size_bytes.unwrap_or(0)))
-            }
+            Some(usage) if usage.partial => Some(usage.private().max(estimated.unwrap_or(0))),
             Some(usage) => Some(usage.private()),
-            None => self.estimated_size_bytes,
+            None => estimated,
         }
     }
 
@@ -428,5 +430,49 @@ mod tests {
         let mut relative = AppEntry::new("relative", "Relative", AppSource::Registry);
         relative.install_location = Some(r"Apps\Local".into());
         assert_eq!(relative.install_drive(), None);
+    }
+
+    #[test]
+    fn implausible_sizes_never_poison_app_footprints() {
+        const CORRUPT: u64 = 3_900_244_274_592_532_899;
+        const CEILING: u64 = crate::size::MAX_PLAUSIBLE_BYTES;
+
+        let mut app = AppEntry::new("reg:bo3", "Call of Duty: Black Ops III", AppSource::Steam);
+        app.estimated_size_bytes = Some(CORRUPT);
+        assert_eq!(app.footprint_bytes(), None);
+
+        app.estimated_size_bytes = Some(CEILING);
+        assert_eq!(app.footprint_bytes(), Some(CEILING));
+
+        app.disk_usage = Some(DiskUsage {
+            program: CORRUPT,
+            ..DiskUsage::default()
+        });
+        assert_eq!(app.disk_usage.unwrap().private(), CEILING);
+        assert_eq!(app.footprint_bytes(), Some(CEILING));
+
+        app.disk_usage = Some(DiskUsage {
+            program: 120,
+            cache: 80,
+            data: 100,
+            partial: true,
+            ..DiskUsage::default()
+        });
+        app.estimated_size_bytes = Some(CORRUPT);
+        assert_eq!(app.footprint_bytes(), Some(300));
+    }
+
+    #[test]
+    fn measured_disk_usage_stays_out_of_serialized_json() {
+        let mut app = AppEntry::new("reg:bo3", "Call of Duty: Black Ops III", AppSource::Steam);
+        app.estimated_size_bytes = Some(120_202_633_974);
+        app.disk_usage = Some(DiskUsage {
+            program: 3_900_244_274_592_532_899,
+            ..DiskUsage::default()
+        });
+
+        let value = serde_json::to_value(&app).unwrap();
+        assert!(value.get("disk_usage").is_none());
+        assert_eq!(value["estimated_size_bytes"], 120_202_633_974u64);
     }
 }
