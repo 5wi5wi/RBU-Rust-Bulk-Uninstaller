@@ -40,6 +40,7 @@ impl RbuApp {
             completion_chime: self.completion_chime,
             onboarding_completed: self.onboarding_completed,
             app_tags: self.model.app_tags_map().clone(),
+            context_menu_enabled: self.context_menu_enabled,
         }
     }
 

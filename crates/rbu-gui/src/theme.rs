@@ -44,6 +44,9 @@ pub struct Tokens {
     pub accent_text: Color32,
     pub accent_soft: Color32,
     pub accent_border: Color32,
+    /// Subtle search-match highlight behind Name/Publisher text; both text
+    /// tokens clear WCAG AA (4.5:1) on it in Dark and Light.
+    pub search_highlight: Color32,
     pub selection: Color32,
     pub focus: Color32,
     pub chip_on_bg: Color32,
@@ -196,6 +199,7 @@ pub const LIGHT: Tokens = Tokens {
     accent_text: Color32::from_rgb(0, 95, 184),
     accent_soft: Color32::from_rgb(221, 235, 250),
     accent_border: Color32::from_rgb(47, 127, 191),
+    search_highlight: Color32::from_rgb(254, 240, 171),
     selection: Color32::from_rgb(222, 235, 250),
     focus: Color32::from_rgb(15, 108, 189),
     chip_on_bg: Color32::from_rgb(255, 255, 255),
@@ -383,6 +387,7 @@ pub const DARK: Tokens = Tokens {
     accent_text: Color32::from_rgb(128, 183, 255),
     accent_soft: Color32::from_rgb(25, 45, 71),
     accent_border: Color32::from_rgb(54, 96, 150),
+    search_highlight: Color32::from_rgb(70, 58, 22),
     selection: Color32::from_rgb(29, 51, 78),
     focus: Color32::from_rgb(107, 173, 255),
     chip_on_bg: Color32::from_rgb(35, 44, 57),
@@ -1300,6 +1305,14 @@ mod tests {
         for background in [LIGHT.sunken, LIGHT.well] {
             assert_contrast(LIGHT.text_faint, background, 4.5, "light faint recessed");
         }
+        for foreground in [LIGHT.text, LIGHT.text_muted] {
+            assert_contrast(
+                foreground,
+                LIGHT.search_highlight,
+                4.5,
+                "light search highlight",
+            );
+        }
     }
 
     #[test]
@@ -1327,6 +1340,14 @@ mod tests {
         }
         for background in [DARK.sunken, DARK.well] {
             assert_contrast(DARK.text_faint, background, 4.5, "dark faint recessed");
+        }
+        for foreground in [DARK.text, DARK.text_muted] {
+            assert_contrast(
+                foreground,
+                DARK.search_highlight,
+                4.5,
+                "dark search highlight",
+            );
         }
     }
 

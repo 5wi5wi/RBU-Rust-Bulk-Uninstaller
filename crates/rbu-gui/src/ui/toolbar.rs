@@ -53,11 +53,12 @@ pub struct ToolbarOutput {
     pub selected_popover_rect: Option<Rect>,
 }
 
-/// Sunken search field with a painted magnifier and the `Ctrl+F` keycap hint.
+/// Sunken search field with a painted magnifier, the `Ctrl+F` keycap hint and
+/// an inline `×` clear button when non-empty.
 ///
 /// Shared by the sidebar search, Startup chrome and filter modals so the field
-/// reads the same everywhere. Callers react to `changed()` and to "Clear"
-/// themselves.
+/// reads the same everywhere. Callers react to `changed()`; the inline `×`
+/// clears the text itself and marks the response changed.
 pub fn search_field(
     ui: &mut Ui,
     id: egui::Id,
@@ -66,7 +67,7 @@ pub fn search_field(
     focus: &mut bool,
 ) -> Response {
     let width = field_width(ui.available_width());
-    field(ui, id, text, hint, width, Some(focus), true, true)
+    field(ui, id, text, hint, width, Some(focus), true, true, None)
 }
 
 /// Full-width search field for the sidebar.
@@ -80,36 +81,37 @@ pub fn sidebar_search_field(
     text: &mut String,
     hint: &str,
     focus: &mut bool,
+    counts: Option<(usize, usize)>,
 ) -> Response {
     sidebar_search_field_with(
         ui,
         id,
         text,
-        hint,
-        "Search apps, publishers…",
-        "Search apps…",
+        [hint, "Search apps, publishers…", "Search apps…"],
         focus,
+        counts,
     )
 }
 
 /// [`sidebar_search_field`] with caller-provided narrow-width fallbacks so a
 /// tab-specific placeholder never reverts to the Applications wording.
+///
+/// `hints` are the full, medium, and short placeholders in that order.
 pub fn sidebar_search_field_with(
     ui: &mut Ui,
     id: egui::Id,
     text: &mut String,
-    full_hint: &str,
-    medium_hint: &str,
-    short_hint: &str,
+    hints: [&str; 3],
     focus: &mut bool,
+    counts: Option<(usize, usize)>,
 ) -> Response {
     let width = ui.available_width().max(24.0);
     let hint = if width >= 202.0 {
-        full_hint
+        hints[0]
     } else if width >= 165.0 {
-        medium_hint
+        hints[1]
     } else {
-        short_hint
+        hints[2]
     };
     let show_keycap = width >= 246.0;
     ui.scope(|ui| {
@@ -117,7 +119,17 @@ pub fn sidebar_search_field_with(
             TextStyle::Body,
             FontId::new(12.0, egui::FontFamily::Proportional),
         );
-        field(ui, id, text, hint, width, Some(focus), show_keycap, true)
+        field(
+            ui,
+            id,
+            text,
+            hint,
+            width,
+            Some(focus),
+            show_keycap,
+            true,
+            counts,
+        )
     })
     .inner
 }
@@ -125,13 +137,13 @@ pub fn sidebar_search_field_with(
 /// The same field inside a modal, where no global shortcut focuses it.
 pub fn filter_field(ui: &mut Ui, id: egui::Id, text: &mut String, hint: &str) -> Response {
     let width = field_width(ui.available_width());
-    field(ui, id, text, hint, width, None, false, true)
+    field(ui, id, text, hint, width, None, false, true, None)
 }
 
 /// The same outline without the magnifier, filling the available width.
 pub fn path_field(ui: &mut Ui, id: egui::Id, text: &mut String, hint: &str) -> Response {
     let width = ui.available_width().max(160.0);
-    field(ui, id, text, hint, width, None, false, false)
+    field(ui, id, text, hint, width, None, false, false, None)
 }
 
 /// 300px when the bar has room, 240px when stacked or narrow.
@@ -150,9 +162,26 @@ fn field(
     focus: Option<&mut bool>,
     keycap: bool,
     glyph: bool,
+    counts: Option<(usize, usize)>,
 ) -> Response {
     let tokens = *theme::tokens(ui);
     let left_inset = if glyph { 24 } else { 10 };
+    let indicator = (!text.is_empty())
+        .then_some(counts)
+        .flatten()
+        .map(|(shown, total)| format!("{shown} / {total}"));
+    let indicator_galley = indicator.as_ref().map(|label| {
+        ui.painter()
+            .layout_no_wrap(label.clone(), FontId::proportional(10.0), tokens.text_faint)
+    });
+    let indicator_width = indicator_galley
+        .as_ref()
+        .map_or(0.0, |galley| galley.size().x + 6.0);
+    let right_inset = if text.is_empty() {
+        8
+    } else {
+        ((26.0 + indicator_width).round() as i8).min(100)
+    };
     let response = ui
         .scope(|ui| {
             let widgets = &mut ui.style_mut().visuals.widgets;
@@ -172,7 +201,7 @@ fn field(
                     .background_color(tokens.input_bg)
                     .margin(Margin {
                         left: left_inset,
-                        right: 8,
+                        right: right_inset,
                         top: 6,
                         bottom: 6,
                     })
@@ -180,6 +209,7 @@ fn field(
             )
         })
         .inner;
+    let mut response = response;
 
     if let Some(focus) = focus {
         if *focus {
@@ -244,6 +274,54 @@ fn field(
             galley,
             tokens.text_faint,
         );
+    }
+
+    if !text.is_empty() {
+        if let Some(galley) = indicator_galley {
+            let width = galley.size().x;
+            ui.painter().galley(
+                pos2(
+                    rect.right() - 28.0 - width,
+                    rect.center().y - galley.size().y / 2.0,
+                ),
+                galley,
+                tokens.text_faint,
+            );
+        }
+        let clear_rect = egui::Rect::from_center_size(
+            pos2(rect.right() - 16.0, rect.center().y),
+            Vec2::splat(16.0),
+        );
+        let clear = ui.interact(clear_rect, id.with("rbu-search-clear"), Sense::click());
+        if clear.hovered() {
+            ui.painter()
+                .rect_filled(clear_rect, 4.0, tokens.overlay_hover);
+        }
+        let stroke = Stroke::new(
+            1.3,
+            if clear.hovered() {
+                tokens.text
+            } else {
+                tokens.text_muted
+            },
+        );
+        let center = clear_rect.center();
+        let arm = 3.5;
+        ui.painter().line_segment(
+            [center + Vec2::new(-arm, -arm), center + Vec2::new(arm, arm)],
+            stroke,
+        );
+        ui.painter().line_segment(
+            [center + Vec2::new(-arm, arm), center + Vec2::new(arm, -arm)],
+            stroke,
+        );
+        clear.widget_info(|| {
+            WidgetInfo::labeled(WidgetType::Button, ui.is_enabled(), "Clear search")
+        });
+        if clear.clicked() {
+            text.clear();
+            response.mark_changed();
+        }
     }
 
     response
@@ -1215,5 +1293,96 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn search_field_paints_shown_total_indicator_and_inline_clear() {
+        let ctx = Context::default();
+        crate::theme::install_fonts(&ctx);
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(320.0, 90.0));
+        let mut text = "alpha".to_owned();
+        let mut focus = false;
+        let mut rect = None;
+        let mut changed = false;
+        let output = ctx.run_ui(
+            RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ui| {
+                let response = super::sidebar_search_field(
+                    ui,
+                    egui::Id::new("indicator-search"),
+                    &mut text,
+                    "Search apps…",
+                    &mut focus,
+                    Some((3, 10)),
+                );
+                rect = Some(response.rect);
+                changed = response.changed();
+            },
+        );
+        assert!(
+            painted_labels(&output.shapes)
+                .iter()
+                .any(|label| label == "3 / 10"),
+            "match indicator missing: {:?}",
+            painted_labels(&output.shapes)
+        );
+        let rect = rect.expect("search field rect");
+        let clear_pos = egui::pos2(rect.right() - 16.0, rect.center().y);
+        let click = |pressed: bool| egui::Event::PointerButton {
+            pos: clear_pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        for events in [
+            vec![egui::Event::PointerMoved(clear_pos)],
+            vec![click(true)],
+            vec![click(false)],
+        ] {
+            let _ = ctx.run_ui(
+                RawInput {
+                    screen_rect: Some(screen),
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    let response = super::sidebar_search_field(
+                        ui,
+                        egui::Id::new("indicator-search"),
+                        &mut text,
+                        "Search apps…",
+                        &mut focus,
+                        Some((3, 10)),
+                    );
+                    changed = response.changed();
+                },
+            );
+        }
+        assert!(text.is_empty(), "inline × must clear the search text");
+        assert!(changed, "clearing must report the field as changed");
+
+        // Empty field paints no indicator.
+        let empty = ctx.run_ui(
+            RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ui| {
+                let _ = super::sidebar_search_field(
+                    ui,
+                    egui::Id::new("indicator-search-empty"),
+                    &mut text,
+                    "Search apps…",
+                    &mut focus,
+                    Some((3, 10)),
+                );
+            },
+        );
+        assert!(!painted_labels(&empty.shapes)
+            .iter()
+            .any(|label| label == "3 / 10"));
     }
 }

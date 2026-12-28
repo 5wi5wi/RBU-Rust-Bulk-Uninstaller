@@ -82,6 +82,8 @@ impl RbuApp {
             self.apply_loaded_preset(loaded);
         }
         ui::update::show(ctx, &mut self.update_ui, &self.command_tx);
+        let previous_context_menu = self.context_menu_enabled;
+        let mut requested_context_menu = previous_context_menu;
         let settings = ui::settings_modal::show(
             ctx,
             &mut self.settings_modal_open,
@@ -95,6 +97,7 @@ impl RbuApp {
             &mut self.post_uninstall_command,
             &mut self.flash_taskbar,
             &mut self.completion_chime,
+            &mut requested_context_menu,
             self.pending_theme.unwrap_or(self.theme),
         );
         if settings.dirty {
@@ -106,6 +109,29 @@ impl RbuApp {
             self.post_uninstall_command = settings.post_uninstall_command;
             self.flash_taskbar = settings.flash_taskbar;
             self.completion_chime = settings.completion_chime;
+            if settings.context_menu_enabled != previous_context_menu {
+                let result = apply_context_menu_state(
+                    &mut self.context_menu_enabled,
+                    settings.context_menu_enabled,
+                    |enabled| {
+                        let exe = std::env::current_exe()
+                            .map_err(|error| format!("Could not resolve rbu-gui.exe: {error}"))?;
+                        rbu_win32::set_context_menu(&exe, enabled)
+                    },
+                );
+                match result {
+                    Ok(()) => {
+                        self.set_status(if settings.context_menu_enabled {
+                            "Explorer context menu enabled for this user"
+                        } else {
+                            "Explorer context menu removed"
+                        });
+                    }
+                    Err(error) => self.set_error(format!(
+                        "Could not update the Explorer context menu: {error}"
+                    )),
+                }
+            }
             self.settings_dirty = true;
             if settings.theme != self.pending_theme.unwrap_or(self.theme) {
                 self.pending_theme = Some(settings.theme);
@@ -162,5 +188,56 @@ impl RbuApp {
         }
         let drop_hover = ctx.input(|input| !input.raw.hovered_files.is_empty());
         ui::target_picker::show(ctx, self.target_drag_active, drop_hover);
+    }
+}
+
+/// Commits the context-menu state only after the Win32 update succeeds.
+fn apply_context_menu_state(
+    current: &mut bool,
+    requested: bool,
+    apply: impl FnOnce(bool) -> Result<(), String>,
+) -> Result<(), String> {
+    if requested == *current {
+        return Ok(());
+    }
+    apply(requested)?;
+    *current = requested;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::apply_context_menu_state;
+
+    #[test]
+    fn context_menu_toggle_commits_only_after_set_succeeds() {
+        let mut current = false;
+        let mut calls = Vec::new();
+        let result = apply_context_menu_state(&mut current, true, |requested| {
+            calls.push(requested);
+            Err("denied".into())
+        });
+        assert_eq!(result.unwrap_err(), "denied");
+        assert_eq!(calls, vec![true]);
+        assert!(!current, "failed toggle must restore the prior state");
+
+        let result = apply_context_menu_state(&mut current, true, |requested| {
+            calls.push(requested);
+            Ok(())
+        });
+        assert!(result.is_ok());
+        assert_eq!(calls, vec![true, true]);
+        assert!(current, "successful toggle commits the requested state");
+
+        assert!(apply_context_menu_state(&mut current, true, |requested| {
+            calls.push(requested);
+            Ok(())
+        })
+        .is_ok());
+        assert_eq!(
+            calls.len(),
+            2,
+            "unchanged state must not call set_context_menu"
+        );
     }
 }

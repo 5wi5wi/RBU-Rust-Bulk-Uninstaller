@@ -1,30 +1,41 @@
 //! UTF-16 `.reg` export written before any registry deletion.
 
 use std::fmt::Write as _;
-use std::path::{Path, PathBuf};
+use std::fs;
+use std::path::{Component, Path, PathBuf};
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use crate::ports::{
     FileWriter, RegistryData, RegistryError, RegistryHive, RegistryKey, RegistryReader,
     RegistryValue, RegistryValueKind, RegistryView, REG_BINARY, REG_DWORD, REG_EXPAND_SZ,
     REG_MULTI_SZ, REG_QWORD, REG_SZ,
 };
+use crate::update::sha256_bytes;
 use crate::util::stable_path_id;
 
 const MAX_KEYS: usize = 20_000;
+pub const BACKUP_MANIFEST_VERSION: u32 = 2;
+pub const BACKUP_MANIFEST_FILE: &str = "manifest.json";
+pub const MAX_BACKUP_FILES: usize = 512;
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct BackupEntry {
     pub hive: RegistryHive,
     pub view: RegistryView,
     pub key: String,
     pub file: String,
     pub note: String,
+    #[serde(alias = "size")]
+    pub bytes: u64,
+    pub sha256: String,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct BackupManifest {
+    pub version: u32,
     pub created_unix: i64,
     pub entries: Vec<BackupEntry>,
 }
@@ -33,6 +44,32 @@ pub struct BackupManifest {
 pub struct RegistryBackup {
     pub directory: PathBuf,
     pub entries: Vec<BackupEntry>,
+}
+
+/// One `.reg` file whose length and SHA-256 match the v2 manifest.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VerifiedBackupFile {
+    pub file: String,
+    pub path: PathBuf,
+    pub bytes: u64,
+    pub sha256: String,
+}
+
+/// A backup folder whose manifest and every `.reg` file passed verification.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VerifiedBackup {
+    pub directory: PathBuf,
+    pub created_unix: i64,
+    pub entries: Vec<BackupEntry>,
+    pub files: Vec<VerifiedBackupFile>,
+}
+
+/// Trust classification shown before a restore is allowed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BackupHealth {
+    Verified,
+    LegacyUnverified,
+    Invalid(String),
 }
 
 impl RegistryBackup {
@@ -55,6 +92,7 @@ impl RegistryBackup {
         registrations: &[(&RegistryKey, Option<&RegistryValue>)],
     ) -> Result<Self, RegistryError> {
         let created_unix = time::OffsetDateTime::now_utc().unix_timestamp();
+        validate_write_root(backup_root).map_err(|error| RegistryError::new(-2, error))?;
         let mut files = Vec::new();
         let mut entries = Vec::new();
         for key in keys {
@@ -70,7 +108,8 @@ impl RegistryBackup {
                     &[&key.path, hive_tag(key.hive), view_tag(key.view)]
                 )
             );
-            files.push((backup_root.join(&name), encode_reg(&lines)));
+            let bytes = encode_reg(&lines);
+            files.push((name.clone(), bytes.clone()));
             entries.push(BackupEntry {
                 hive: key.hive,
                 view: key.view,
@@ -78,6 +117,8 @@ impl RegistryBackup {
                 file: name,
                 note: "Registry values are exported with their original type codes and unexpanded data"
                     .into(),
+                bytes: bytes.len() as u64,
+                sha256: sha256_bytes(&bytes),
             });
         }
         // Never export an entire shared key for one broken value. These
@@ -96,7 +137,8 @@ impl RegistryBackup {
                 "{}.reg",
                 stable_path_id("registration", &[hive_tag(key.hive), &key.path, leaf])
             );
-            files.push((backup_root.join(&name), encode_reg(&lines)));
+            let bytes = encode_reg(&lines);
+            files.push((name.clone(), bytes.clone()));
             entries.push(BackupEntry {
                 hive: key.hive,
                 view: key.view,
@@ -106,9 +148,12 @@ impl RegistryBackup {
                     || "Empty app key".to_string(),
                     |_| format!("Only value {leaf}"),
                 ),
+                bytes: bytes.len() as u64,
+                sha256: sha256_bytes(&bytes),
             });
         }
         let manifest = BackupManifest {
+            version: BACKUP_MANIFEST_VERSION,
             created_unix,
             entries: entries.clone(),
         };
@@ -118,13 +163,15 @@ impl RegistryBackup {
         writer
             .create_dir_all(backup_root)
             .map_err(|error| RegistryError::new(-2, error.to_string()))?;
-        for (path, bytes) in files {
+        reject_reparse_chain(backup_root).map_err(|error| RegistryError::new(-2, error))?;
+        for (name, bytes) in &files {
+            validate_manifest_file_name(name).map_err(|error| RegistryError::new(-3, error))?;
             writer
-                .write(&path, &bytes)
+                .write(&backup_root.join(name), bytes)
                 .map_err(|error| RegistryError::new(-3, error.to_string()))?;
         }
         writer
-            .write(&backup_root.join("manifest.json"), &manifest_bytes)
+            .write(&backup_root.join(BACKUP_MANIFEST_FILE), &manifest_bytes)
             .map_err(|error| RegistryError::new(-4, error.to_string()))?;
 
         Ok(Self {
@@ -132,6 +179,369 @@ impl RegistryBackup {
             entries,
         })
     }
+}
+
+/// Lexical checks shared by backup writes and restore verification.
+pub fn validate_backup_root_path(directory: &Path) -> Result<(), String> {
+    if directory
+        .components()
+        .any(|component| matches!(component, Component::ParentDir))
+    {
+        return Err("backup directory must not contain '..'".into());
+    }
+    if directory.as_os_str().is_empty()
+        || directory
+            .to_string_lossy()
+            .chars()
+            .any(|ch| ch.is_control() || ch == '"')
+    {
+        return Err("backup directory contains invalid characters".into());
+    }
+    Ok(())
+}
+
+fn validate_write_root(directory: &Path) -> Result<(), String> {
+    validate_backup_root_path(directory)?;
+    reject_reparse_chain(directory)?;
+    if let Ok(metadata) = fs::symlink_metadata(directory) {
+        if is_reparse(&metadata) || !metadata.is_dir() {
+            return Err("backup root is not a plain directory".into());
+        }
+    }
+    Ok(())
+}
+
+/// A manifest entry must be a plain base `.reg` file name, never a path.
+pub fn validate_manifest_file_name(name: &str) -> Result<(), String> {
+    if name.is_empty()
+        || name == "."
+        || name == ".."
+        || name.eq_ignore_ascii_case(BACKUP_MANIFEST_FILE)
+        || name.contains(['/', '\\', ':', '"'])
+        || name.chars().any(char::is_control)
+        || Path::new(name)
+            .components()
+            .any(|component| !matches!(component, Component::Normal(_)))
+        || Path::new(name).file_name().and_then(|part| part.to_str()) != Some(name)
+    {
+        return Err(format!(
+            "manifest file name is not a canonical base name: {name:?}"
+        ));
+    }
+    if !name
+        .rsplit_once('.')
+        .is_some_and(|(stem, extension)| !stem.is_empty() && extension.eq_ignore_ascii_case("reg"))
+    {
+        return Err(format!("manifest entry is not a .reg file: {name:?}"));
+    }
+    Ok(())
+}
+
+pub fn is_lowercase_sha256_hex(value: &str) -> bool {
+    value.len() == 64
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+}
+
+fn is_reparse(metadata: &fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        metadata.file_attributes() & 0x400 != 0
+    }
+    #[cfg(not(windows))]
+    {
+        metadata.file_type().is_symlink()
+    }
+}
+
+/// Reject symlinks/junctions on `path` and every existing ancestor.
+fn reject_reparse_chain(path: &Path) -> Result<(), String> {
+    let mut current = Some(path);
+    while let Some(candidate) = current {
+        if candidate.as_os_str().is_empty() {
+            break;
+        }
+        match fs::symlink_metadata(candidate) {
+            Ok(metadata) if is_reparse(&metadata) => {
+                return Err(format!(
+                    "refusing reparse point in backup path: {}",
+                    candidate.display()
+                ));
+            }
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => {
+                return Err(format!(
+                    "could not inspect {}: {error}",
+                    candidate.display()
+                ))
+            }
+        }
+        current = candidate.parent();
+    }
+    Ok(())
+}
+
+fn normalize_canonical(path: PathBuf) -> PathBuf {
+    #[cfg(windows)]
+    {
+        if let Some(text) = path.to_str() {
+            if let Some(rest) = text.strip_prefix(r"\\?\") {
+                if rest.as_bytes().get(1) == Some(&b':') {
+                    return PathBuf::from(rest);
+                }
+            }
+        }
+    }
+    path
+}
+
+fn canonical_backup_root(directory: &Path) -> Result<PathBuf, String> {
+    if !directory.is_absolute() {
+        return Err("backup directory must be an absolute path".into());
+    }
+    validate_backup_root_path(directory)?;
+    reject_reparse_chain(directory)?;
+    let metadata = fs::symlink_metadata(directory).map_err(|error| {
+        format!(
+            "backup folder {} is unavailable: {error}",
+            directory.display()
+        )
+    })?;
+    if is_reparse(&metadata) || !metadata.is_dir() {
+        return Err(format!(
+            "backup folder {} is not a plain directory",
+            directory.display()
+        ));
+    }
+    let root = normalize_canonical(
+        fs::canonicalize(directory)
+            .map_err(|error| format!("could not canonicalize {}: {error}", directory.display()))?,
+    );
+    Ok(root)
+}
+
+fn read_plain_file(root: &Path, path: &Path) -> Result<Vec<u8>, String> {
+    let metadata = fs::symlink_metadata(path)
+        .map_err(|error| format!("could not inspect {}: {error}", path.display()))?;
+    if is_reparse(&metadata) || !metadata.is_file() {
+        return Err(format!("{} is not a plain file", path.display()));
+    }
+    let canonical = normalize_canonical(
+        fs::canonicalize(path)
+            .map_err(|error| format!("could not canonicalize {}: {error}", path.display()))?,
+    );
+    if canonical.parent() != Some(root) {
+        return Err(format!("{} escapes the backup folder", path.display()));
+    }
+    fs::read(&canonical).map_err(|error| format!("could not read {}: {error}", path.display()))
+}
+
+fn parse_v2_manifest(bytes: &[u8]) -> Result<BackupManifest, String> {
+    let manifest: BackupManifest = serde_json::from_slice(bytes)
+        .map_err(|error| format!("malformed backup manifest: {error}"))?;
+    if manifest.version != BACKUP_MANIFEST_VERSION {
+        return Err(format!(
+            "unsupported backup manifest version {}",
+            manifest.version
+        ));
+    }
+    let mut seen = std::collections::BTreeSet::new();
+    for entry in &manifest.entries {
+        validate_manifest_file_name(&entry.file)?;
+        if !seen.insert(entry.file.to_ascii_lowercase()) {
+            return Err(format!("duplicate manifest entry: {}", entry.file));
+        }
+        if !is_lowercase_sha256_hex(&entry.sha256) {
+            return Err(format!("invalid SHA-256 for {}", entry.file));
+        }
+    }
+    Ok(manifest)
+}
+
+/// Verify a backup folder: manifest v2, exact file membership, byte lengths
+/// and lowercase SHA-256 digests, with every reparse point and escape refused.
+/// Reads each `.reg` from one handle; returns the verified files in order.
+pub fn verify_backup_directory(directory: &Path) -> Result<VerifiedBackup, String> {
+    let root = canonical_backup_root(directory)?;
+    let manifest_path = root.join(BACKUP_MANIFEST_FILE);
+    let manifest_bytes = read_plain_file(&root, &manifest_path)
+        .map_err(|error| format!("backup manifest unavailable: {error}"))?;
+    let manifest = parse_v2_manifest(&manifest_bytes)?;
+
+    let mut actual = std::collections::BTreeMap::new();
+    let read_dir = fs::read_dir(&root)
+        .map_err(|error| format!("could not list {}: {error}", root.display()))?;
+    for entry in read_dir {
+        let entry = entry.map_err(|error| format!("could not list backup folder: {error}"))?;
+        let metadata = fs::symlink_metadata(entry.path())
+            .map_err(|error| format!("could not inspect backup entry: {error}"))?;
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if is_reparse(&metadata) && name.to_ascii_lowercase().ends_with(".reg") {
+            return Err(format!("refusing reparse point in backup folder: {name}"));
+        }
+        if name.eq_ignore_ascii_case(BACKUP_MANIFEST_FILE) {
+            continue;
+        }
+        if name.to_ascii_lowercase().ends_with(".reg") {
+            if !metadata.is_file() {
+                return Err(format!("backup entry {name} is not a file"));
+            }
+            actual.insert(name, entry.path());
+        }
+    }
+
+    let expected: std::collections::BTreeSet<String> = manifest
+        .entries
+        .iter()
+        .map(|entry| entry.file.clone())
+        .collect();
+    for entry in &manifest.entries {
+        if !actual.contains_key(&entry.file) {
+            return Err(format!(
+                "manifest entry {} is missing from the backup folder",
+                entry.file
+            ));
+        }
+    }
+    for name in actual.keys() {
+        if !expected.contains(name) {
+            return Err(format!("extra .reg file not listed in manifest: {name}"));
+        }
+    }
+
+    let mut files = Vec::with_capacity(manifest.entries.len());
+    for entry in &manifest.entries {
+        let path = actual
+            .get(&entry.file)
+            .ok_or_else(|| format!("missing backup file {}", entry.file))?;
+        let bytes = read_plain_file(&root, path)?;
+        if bytes.len() as u64 != entry.bytes {
+            return Err(format!(
+                "byte length mismatch for {}: expected {}, got {}",
+                entry.file,
+                entry.bytes,
+                bytes.len()
+            ));
+        }
+        let digest = sha256_bytes(&bytes);
+        if digest != entry.sha256 {
+            return Err(format!(
+                "SHA-256 mismatch for {}: expected {}, got {digest}",
+                entry.file, entry.sha256
+            ));
+        }
+        files.push(VerifiedBackupFile {
+            file: entry.file.clone(),
+            path: root.join(&entry.file),
+            bytes: entry.bytes,
+            sha256: entry.sha256.clone(),
+        });
+    }
+    Ok(VerifiedBackup {
+        directory: root,
+        created_unix: manifest.created_unix,
+        entries: manifest.entries,
+        files,
+    })
+}
+
+/// Legacy backup folders (v1 or no manifest) are never trusted as verified.
+pub fn inspect_backup_directory(directory: &Path) -> BackupHealth {
+    let root = match canonical_backup_root(directory) {
+        Ok(root) => root,
+        Err(error) => return BackupHealth::Invalid(error),
+    };
+    let manifest_path = root.join(BACKUP_MANIFEST_FILE);
+    let manifest_bytes = match fs::symlink_metadata(&manifest_path) {
+        Ok(metadata) if is_reparse(&metadata) || !metadata.is_file() => {
+            return BackupHealth::Invalid("backup manifest is not a plain file".into())
+        }
+        Ok(_) => match read_plain_file(&root, &manifest_path) {
+            Ok(bytes) => Some(bytes),
+            Err(error) => return BackupHealth::Invalid(error),
+        },
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(error) => return BackupHealth::Invalid(error.to_string()),
+    };
+    let has_reg = fs::read_dir(&root).ok().is_some_and(|entries| {
+        entries.flatten().any(|entry| {
+            entry
+                .file_name()
+                .to_string_lossy()
+                .to_ascii_lowercase()
+                .ends_with(".reg")
+        })
+    });
+    if !has_reg {
+        return BackupHealth::Invalid("no .reg backups in folder".into());
+    }
+    let Some(manifest_bytes) = manifest_bytes else {
+        return BackupHealth::LegacyUnverified;
+    };
+    let manifest_value: serde_json::Value = match serde_json::from_slice(&manifest_bytes) {
+        Ok(value) => value,
+        Err(_) => return BackupHealth::Invalid("malformed backup manifest".into()),
+    };
+    let version = manifest_value
+        .get("version")
+        .and_then(|value| value.as_u64());
+    match version {
+        Some(2) => match verify_backup_directory(directory) {
+            Ok(_) => BackupHealth::Verified,
+            Err(error) => BackupHealth::Invalid(error),
+        },
+        Some(version) if version < 2 => BackupHealth::LegacyUnverified,
+        None if manifest_value
+            .get("entries")
+            .is_some_and(|entries| entries.is_array()) =>
+        {
+            // Pre-v2 manifests carried no version field and no hashes.
+            BackupHealth::LegacyUnverified
+        }
+        _ => BackupHealth::Invalid("unsupported or malformed backup manifest".into()),
+    }
+}
+
+/// Canonical `.reg` files of an unhashed legacy folder, with reparse and
+/// traversal refusal. Used only after an explicit unverified confirmation.
+pub fn legacy_backup_files(directory: &Path) -> Result<(PathBuf, Vec<PathBuf>), String> {
+    let root = canonical_backup_root(directory)?;
+    let mut files = Vec::new();
+    let read_dir = fs::read_dir(&root)
+        .map_err(|error| format!("could not list {}: {error}", root.display()))?;
+    for entry in read_dir {
+        let entry = entry.map_err(|error| format!("could not list backup folder: {error}"))?;
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if !name.to_ascii_lowercase().ends_with(".reg") {
+            continue;
+        }
+        validate_manifest_file_name(&name)?;
+        let path = root.join(&name);
+        let metadata = fs::symlink_metadata(&path)
+            .map_err(|error| format!("could not inspect {}: {error}", path.display()))?;
+        if is_reparse(&metadata) || !metadata.is_file() {
+            return Err(format!("refusing reparse or non-file entry {name}"));
+        }
+        let canonical = normalize_canonical(
+            fs::canonicalize(&path)
+                .map_err(|error| format!("could not canonicalize {}: {error}", path.display()))?,
+        );
+        if canonical.parent() != Some(root.as_path()) {
+            return Err(format!("{name} escapes the backup folder"));
+        }
+        files.push(canonical);
+    }
+    files.sort();
+    if files.len() > MAX_BACKUP_FILES {
+        files.truncate(MAX_BACKUP_FILES);
+    }
+    if files.is_empty() {
+        return Err("no .reg backups were found".into());
+    }
+    Ok((root, files))
 }
 
 fn export_tree(
@@ -651,5 +1061,227 @@ mod tests {
             units.pop();
         }
         String::from_utf16(&units).unwrap()
+    }
+
+    fn build_real_backup(dir: &std::path::Path) -> (PathBuf, String) {
+        let key = RegistryKey::new(RegistryHive::Hkcu, RegistryView::Native64, r"Software\Acme");
+        let registry =
+            MockRegistry::new().with_key(key.clone(), vec![string_value("Name", "Acme")]);
+        let backup_root = dir.join("run-backup");
+        RegistryBackup::build(
+            &registry,
+            &crate::ports::RealFileWriter,
+            &backup_root,
+            std::slice::from_ref(&key),
+        )
+        .unwrap();
+        let reg_name = std::fs::read_dir(&backup_root)
+            .unwrap()
+            .flatten()
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .find(|name| name.ends_with(".reg"))
+            .expect("reg file written");
+        (backup_root, reg_name)
+    }
+
+    #[test]
+    fn v2_manifest_binds_file_size_and_lowercase_sha256_and_verifies() {
+        let dir = tempfile::tempdir().unwrap();
+        let (root, reg_name) = build_real_backup(dir.path());
+        let manifest: BackupManifest =
+            serde_json::from_slice(&std::fs::read(root.join(BACKUP_MANIFEST_FILE)).unwrap())
+                .unwrap();
+        assert_eq!(manifest.version, BACKUP_MANIFEST_VERSION);
+        let entry = &manifest.entries[0];
+        assert_eq!(entry.file, reg_name);
+        let bytes = std::fs::read(root.join(&reg_name)).unwrap();
+        assert_eq!(entry.bytes, bytes.len() as u64);
+        assert_eq!(entry.sha256, sha256_bytes(&bytes));
+        assert!(is_lowercase_sha256_hex(&entry.sha256));
+
+        let verified = verify_backup_directory(&root).unwrap();
+        assert_eq!(verified.files.len(), 1);
+        assert_eq!(verified.files[0].sha256, entry.sha256);
+        assert_eq!(inspect_backup_directory(&root), BackupHealth::Verified);
+    }
+
+    #[test]
+    fn tampered_reg_file_is_refused_before_import() {
+        let dir = tempfile::tempdir().unwrap();
+        let (root, reg_name) = build_real_backup(dir.path());
+        let path = root.join(&reg_name);
+        let mut bytes = std::fs::read(&path).unwrap();
+        let last = bytes.len() - 1;
+        bytes[last] ^= 0x01;
+        std::fs::write(&path, bytes).unwrap();
+        let error = verify_backup_directory(&root).unwrap_err();
+        assert!(error.contains("SHA-256 mismatch"), "{error}");
+    }
+
+    #[test]
+    fn missing_and_extra_manifest_entries_are_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let (root, reg_name) = build_real_backup(dir.path());
+        let reg_path = root.join(&reg_name);
+        let saved = std::fs::read(&reg_path).unwrap();
+        std::fs::remove_file(&reg_path).unwrap();
+        assert!(verify_backup_directory(&root)
+            .unwrap_err()
+            .contains("missing"));
+        std::fs::write(&reg_path, &saved).unwrap();
+
+        std::fs::write(root.join("extra.reg"), b"extra").unwrap();
+        assert!(verify_backup_directory(&root)
+            .unwrap_err()
+            .contains("extra"));
+
+        // Removing a manifest entry leaves an extra file; editing in a
+        // nonexistent entry leaves a missing file.
+        let manifest_path = root.join(BACKUP_MANIFEST_FILE);
+        let mut manifest: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&manifest_path).unwrap()).unwrap();
+        manifest["entries"].as_array_mut().unwrap().clear();
+        std::fs::write(&manifest_path, serde_json::to_vec(&manifest).unwrap()).unwrap();
+        assert!(verify_backup_directory(&root).is_err());
+    }
+
+    #[test]
+    fn manifest_rejects_traversal_absolute_separator_duplicate_and_unknown_fields() {
+        for bad in [
+            "../evil.reg",
+            r"..\evil.reg",
+            r"C:\evil.reg",
+            "sub/a.reg",
+            r"sub\a.reg",
+            "manifest.json",
+            "",
+            ".reg",
+        ] {
+            assert!(
+                validate_manifest_file_name(bad).is_err(),
+                "accepted {bad:?}"
+            );
+        }
+        assert!(validate_manifest_file_name("run-abc.reg").is_ok());
+
+        let dir = tempfile::tempdir().unwrap();
+        let (root, _reg_name) = build_real_backup(dir.path());
+        let manifest_path = root.join(BACKUP_MANIFEST_FILE);
+        let original: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&manifest_path).unwrap()).unwrap();
+
+        let mut traversal = original.clone();
+        traversal["entries"][0]["file"] = serde_json::json!(r"..\evil.reg");
+        std::fs::write(&manifest_path, serde_json::to_vec(&traversal).unwrap()).unwrap();
+        assert!(verify_backup_directory(&root)
+            .unwrap_err()
+            .contains("canonical base name"));
+
+        let mut absolute = original.clone();
+        absolute["entries"][0]["file"] = serde_json::json!(r"C:\evil.reg");
+        std::fs::write(&manifest_path, serde_json::to_vec(&absolute).unwrap()).unwrap();
+        assert!(verify_backup_directory(&root).is_err());
+
+        let mut unknown = original.clone();
+        unknown["unexpected"] = serde_json::json!(true);
+        std::fs::write(&manifest_path, serde_json::to_vec(&unknown).unwrap()).unwrap();
+        assert!(verify_backup_directory(&root)
+            .unwrap_err()
+            .contains("malformed backup manifest"));
+
+        let mut duplicate_entry = original.clone();
+        let first = duplicate_entry["entries"][0].clone();
+        duplicate_entry["entries"]
+            .as_array_mut()
+            .unwrap()
+            .push(first);
+        std::fs::write(
+            &manifest_path,
+            serde_json::to_vec(&duplicate_entry).unwrap(),
+        )
+        .unwrap();
+        assert!(verify_backup_directory(&root)
+            .unwrap_err()
+            .contains("duplicate manifest entry"));
+    }
+
+    #[test]
+    fn legacy_unhashed_backups_are_flagged_unverified_not_verified() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("old.reg"), b"x").unwrap();
+        assert_eq!(
+            inspect_backup_directory(dir.path()),
+            BackupHealth::LegacyUnverified
+        );
+        let (root, files) = legacy_backup_files(dir.path()).unwrap();
+        assert_eq!(root, dir.path());
+        assert_eq!(files.len(), 1);
+
+        // Malformed v2 is invalid, never silently legacy-verified.
+        std::fs::write(dir.path().join(BACKUP_MANIFEST_FILE), b"{not json").unwrap();
+        assert!(matches!(
+            inspect_backup_directory(dir.path()),
+            BackupHealth::Invalid(_)
+        ));
+        // Old versioned manifest without hashes is still legacy-unverified.
+        std::fs::write(
+            dir.path().join(BACKUP_MANIFEST_FILE),
+            br#"{"version":1,"created_unix":1,"entries":[{"file":"old.reg"}]}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            inspect_backup_directory(dir.path()),
+            BackupHealth::LegacyUnverified
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn symlinked_reg_file_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let (root, reg_name) = build_real_backup(dir.path());
+        let outside = dir.path().join("outside.reg");
+        std::fs::write(&outside, b"outside").unwrap();
+        let link = root.join("link.reg");
+        if std::os::windows::fs::symlink_file(&outside, &link).is_err() {
+            // Creating symlinks needs Developer Mode or elevation on some hosts.
+            return;
+        }
+        let manifest_path = root.join(BACKUP_MANIFEST_FILE);
+        let mut manifest: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&manifest_path).unwrap()).unwrap();
+        let bytes = std::fs::read(&outside).unwrap();
+        let mut link_entry = manifest["entries"][0].clone();
+        link_entry["file"] = serde_json::json!("link.reg");
+        link_entry["bytes"] = serde_json::json!(bytes.len());
+        link_entry["sha256"] = serde_json::json!(sha256_bytes(&bytes));
+        manifest["entries"].as_array_mut().unwrap().push(link_entry);
+        std::fs::write(&manifest_path, serde_json::to_vec(&manifest).unwrap()).unwrap();
+        assert!(
+            verify_backup_directory(&root)
+                .unwrap_err()
+                .contains("reparse"),
+            "symlinked .reg must be refused (existing {reg_name})"
+        );
+    }
+
+    #[test]
+    fn real_writer_replaces_atomically_without_leaving_temp_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("manifest.json");
+        let writer = crate::ports::RealFileWriter;
+        crate::ports::FileWriter::write(&writer, &target, b"first").unwrap();
+        crate::ports::FileWriter::write(&writer, &target, b"second").unwrap();
+        assert_eq!(std::fs::read(&target).unwrap(), b"second");
+        let leftovers: Vec<String> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .flatten()
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.contains(".tmp-"))
+            .collect();
+        assert!(
+            leftovers.is_empty(),
+            "temp files left behind: {leftovers:?}"
+        );
     }
 }

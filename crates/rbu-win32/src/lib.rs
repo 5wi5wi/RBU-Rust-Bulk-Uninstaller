@@ -10,6 +10,7 @@ pub mod appx;
 pub mod appx_remover;
 pub mod browser;
 mod com;
+pub mod context_menu;
 pub mod elevation;
 pub mod error;
 pub mod file_dialog;
@@ -254,6 +255,10 @@ pub use notify::{
 
 pub use appx::Win32AppxPackages;
 pub use appx_remover::Win32AppxRemover;
+pub use context_menu::{
+    canonical_gui_exe_path, context_menu_command_for, context_menu_enabled,
+    remove_rbu_context_menu, set_context_menu,
+};
 pub use elevation::Win32Elevation;
 pub use error::Win32Error;
 pub use file_dialog::{save_export_file, ExportFileFormat};
@@ -271,12 +276,13 @@ pub use process::{
 pub use reboot::Win32RebootDeleter;
 pub use recycle::Win32FileRemover;
 pub use regedit::{
-    import_registry_backups, open_regedit_at, RegistryImport, RegistryImportFailure,
+    import_registry_backups, import_verified_backup, import_verified_registry_backup,
+    open_regedit_at, verify_backup_file_for_import, RegistryImport, RegistryImportFailure,
 };
 pub use registry::{Win32Registry, Win32RegistryWriter};
 pub use restart_manager::Win32ProcessControl;
 pub use restore::Win32RestorePoint;
-pub use shortcut::Win32ShortcutResolver;
+pub use shortcut::{resolve_shortcut_target, Win32ShortcutResolver};
 pub use signature::Win32SignatureVerifier;
 pub use startup::{scheduled_task_location, scheduled_task_scope, Win32StartupStore};
 pub use update::{

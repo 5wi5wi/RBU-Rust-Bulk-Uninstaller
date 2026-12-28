@@ -88,20 +88,27 @@ pub fn menu(
     }
     let open = egui::Popup::is_id_open(ui.ctx(), popup_id);
     let lit = response.hovered() || open;
-    if lit {
-        let fill = if open {
-            tokens.overlay_pressed
-        } else {
-            tokens.overlay_hover
-        };
-        ui.painter().rect_filled(rect, 6.0, fill);
-        ui.painter().rect_stroke(
-            rect,
-            6.0,
-            Stroke::new(1.0, tokens.border),
-            egui::StrokeKind::Inside,
-        );
-    }
+    // Always draw the outlined menu-button shell (fill + hairline) so Tools
+    // reads as a utility menu distinct from the three view navigation tabs.
+    let (fill, border) = if open {
+        (
+            tokens.overlay_pressed,
+            Stroke::new(1.0, tokens.control_border_hover),
+        )
+    } else if lit {
+        (
+            tokens.overlay_hover,
+            Stroke::new(1.0, tokens.control_border_hover),
+        )
+    } else {
+        (
+            tokens.surface_subtle,
+            Stroke::new(1.0, tokens.border_strong),
+        )
+    };
+    ui.painter().rect_filled(rect, 6.0, fill);
+    ui.painter()
+        .rect_stroke(rect, 6.0, border, egui::StrokeKind::Inside);
 
     let text_color = if lit { tokens.text } else { tokens.text_muted };
     let galley = ui
@@ -1097,5 +1104,57 @@ mod tests {
             sent.try_iter().collect::<Vec<_>>().is_empty(),
             "Enter must not create a second restore point while busy"
         );
+    }
+
+    #[test]
+    fn tools_trigger_reads_as_an_outlined_menu_button_not_a_tab() {
+        use crate::state::settings::ThemeSetting;
+        use crate::test_support::{paint, texts, THEMES};
+
+        for theme in THEMES {
+            let tokens = crate::theme::tokens_for(theme == ThemeSetting::Dark);
+            let (commands, _events) = std::sync::mpsc::channel();
+            let shapes = paint(400.0, 300.0, theme, |ui| {
+                let mut tools = ToolsState::default();
+                let _ = menu(
+                    ui,
+                    &mut tools,
+                    &mut HistoryUiState::default(),
+                    MenuContext {
+                        commands: &commands,
+                        wizard_open: false,
+                        can_scan: true,
+                        history_ready: true,
+                        selected: 0,
+                    },
+                );
+            });
+            let label = texts(&shapes)
+                .into_iter()
+                .find(|(text, _)| text == "Tools")
+                .map(|(_, rect)| rect)
+                .expect("Tools label painted");
+            let outlined = shapes.iter().any(|clipped| match &clipped.shape {
+                egui::Shape::Rect(rect) => {
+                    rect.corner_radius.nw == 6
+                        && rect.stroke.width == 1.0
+                        && rect.stroke.color == tokens.border_strong
+                        && rect.rect.contains(label.center())
+                }
+                _ => false,
+            });
+            assert!(
+                outlined,
+                "{theme:?}: Tools trigger must carry its own outlined menu-button shell"
+            );
+            let chevron = shapes.iter().any(|clipped| {
+                matches!(
+                    &clipped.shape,
+                    egui::Shape::LineSegment { stroke, .. }
+                        if (stroke.width - 1.5).abs() < f32::EPSILON
+                )
+            });
+            assert!(chevron, "{theme:?}: Tools menu chevron missing");
+        }
     }
 }

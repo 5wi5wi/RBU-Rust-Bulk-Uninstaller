@@ -26,9 +26,11 @@ pub(crate) fn show(
         .inner_margin(Margin::same(14));
     card.show(ui, |ui| {
         ui.set_min_width(ui.available_width());
+        ui.spacing_mut().scroll = theme::gutter_scroll_style();
         // A vertical `ScrollArea` hands its content an unbounded width, so a
-        // `horizontal_wrapped` row would never wrap. Pin the content width.
-        let content_width = ui.available_width();
+        // `horizontal_wrapped` row would never wrap. Pin the content width,
+        // subtracting the solid 12px scrollbar gutter so content never overlaps it.
+        let content_width = (ui.available_width() - ui.spacing().scroll.allocated_width()).max(0.0);
         let scroll_height = (ui.available_height() - FOOTER_HEIGHT).max(120.0);
 
         let mut close = false;
@@ -593,6 +595,143 @@ mod tests {
                 focused,
                 "{theme_setting:?}: Tab focus paints no 1.5px ring in the Inspector"
             );
+        }
+    }
+
+    #[test]
+    fn startup_inspector_uses_the_solid_12px_gutter_at_1280_and_960() {
+        use crate::state::settings::ThemeSetting;
+        use crate::test_support::{paint, THEMES};
+
+        assert_eq!(
+            theme::gutter_scroll_style().allocated_width(),
+            12.0,
+            "shared Inspector gutter must be 12px"
+        );
+        let entry = user_entry();
+        for theme_setting in THEMES {
+            let tokens = crate::theme::tokens_for(theme_setting == ThemeSetting::Dark);
+            // 480px height keeps the Location field painted while forcing the
+            // scroll area to overflow so the 12px gutter track is actually drawn.
+            for (viewport_w, viewport_h) in [(1280.0_f32, 480.0_f32), (960.0, 480.0)] {
+                let mut panel = Panel::new(theme_setting, entry.clone(), true);
+                let shapes = paint(viewport_w, viewport_h, theme_setting, |ui| {
+                    let Panel {
+                        entry,
+                        model,
+                        state,
+                        icons,
+                        requests,
+                        commands,
+                        actions,
+                        elevated,
+                        ..
+                    } = &mut panel;
+                    let owner = model.startup_links().owner_for_entry(&entry.id);
+                    egui::Panel::right("startup-inspector-test-panel")
+                        .resizable(false)
+                        .exact_size(WIDTH)
+                        .frame(egui::Frame::new().inner_margin(Margin {
+                            left: 0,
+                            right: 12,
+                            top: 8,
+                            bottom: 8,
+                        }))
+                        .show_separator_line(false)
+                        .show(ui, |ui| {
+                            let mut context = StartupContext {
+                                elevated: *elevated,
+                                model,
+                                icons,
+                                requests,
+                                commands,
+                                sidebar_collapsed: false,
+                            };
+                            show(ui, entry, owner, state, &mut context, actions);
+                        });
+                });
+                let card = shapes
+                    .iter()
+                    .filter_map(|clipped| match &clipped.shape {
+                        egui::Shape::Rect(rect)
+                            if rect.corner_radius.nw == 8
+                                && rect.rect.width() > 250.0
+                                && rect.rect.height() > 200.0 =>
+                        {
+                            Some(rect.rect)
+                        }
+                        _ => None,
+                    })
+                    .max_by(|a, b| a.width().total_cmp(&b.width()))
+                    .expect("startup inspector card");
+                let gutter = theme::gutter_scroll_style().allocated_width();
+                let content_right = card.right() - 14.0 - gutter;
+                assert!(
+                    (card.right() - (viewport_w - 12.0)).abs() <= 1.0,
+                    "{theme_setting:?} @ {viewport_w}x{viewport_h}: inspector card not docked: {card:?}"
+                );
+                let tracks: Vec<_> = shapes
+                    .iter()
+                    .filter_map(|clipped| match &clipped.shape {
+                        egui::Shape::Rect(rect)
+                            if rect.fill == tokens.sunken
+                                && (rect.rect.width() - 6.0).abs() < 0.01
+                                && rect.rect.height() > 20.0
+                                && rect.rect.left() >= card.left() + card.width() * 0.7 =>
+                        {
+                            Some(rect.rect)
+                        }
+                        _ => None,
+                    })
+                    .collect();
+                assert!(
+                    !tracks.is_empty(),
+                    "{theme_setting:?} @ {viewport_w}x{viewport_h}: no scrollbar track painted"
+                );
+                for track in &tracks {
+                    assert!(
+                        track.right() <= card.right() + 0.5,
+                        "{theme_setting:?} @ {viewport_w}x{viewport_h}: scrollbar escaped the card: {track:?} in {card:?}"
+                    );
+                }
+                let max_text_right = shapes
+                    .iter()
+                    .filter_map(|clipped| {
+                        let egui::Shape::Text(text) = &clipped.shape else {
+                            return None;
+                        };
+                        let size = text.galley.size();
+                        let rect = match text.galley.job.halign {
+                            egui::Align::Min => egui::Rect::from_min_size(text.pos, size),
+                            egui::Align::Center => egui::Rect::from_center_size(text.pos, size),
+                            egui::Align::Max => egui::Rect::from_min_size(
+                                egui::pos2(text.pos.x - size.x, text.pos.y),
+                                size,
+                            ),
+                        };
+                        let effective_right = rect.right().min(clipped.clip_rect.right());
+                        (rect.intersects(card))
+                            .then_some((effective_right, text.galley.text().to_owned()))
+                    })
+                    .max_by(|a, b| a.0.total_cmp(&b.0));
+                let (right, label) = max_text_right.unwrap_or_else(|| {
+                    panic!(
+                        "{theme_setting:?} @ {viewport_w}x{viewport_h}: no text painted inside the inspector card"
+                    )
+                });
+                assert!(
+                    right <= content_right,
+                    "{theme_setting:?} @ {viewport_w}x{viewport_h}: text {label:?} escapes the card padding / scrollbar gutter: right={right}, content_right={content_right}, card={card:?}"
+                );
+                let painted: Vec<String> =
+                    texts(&shapes).into_iter().map(|(text, _)| text).collect();
+                for expected in ["Command", "Location / Registry key", "Remove startup entry"] {
+                    assert!(
+                        painted.iter().any(|text| text == expected),
+                        "{theme_setting:?} @ {viewport_w}x{viewport_h}: missing {expected:?}"
+                    );
+                }
+            }
         }
     }
 

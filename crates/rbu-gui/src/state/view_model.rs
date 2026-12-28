@@ -354,6 +354,24 @@ impl AppListModel {
         self.recompute();
     }
 
+    /// Whether a compiled non-empty query is filtering the table.
+    pub fn search_active(&self) -> bool {
+        self.compiled_search
+            .as_ref()
+            .is_some_and(SearchQuery::is_filtering)
+    }
+
+    /// Highlight byte ranges for a Name/Publisher cell; empty when idle.
+    pub fn highlight_ranges(
+        &self,
+        field: crate::state::search_query::SearchField,
+        text: &str,
+    ) -> Vec<std::ops::Range<usize>> {
+        self.compiled_search
+            .as_ref()
+            .map_or_else(Vec::new, |query| query.highlight_ranges(field, text))
+    }
+
     pub fn set_search_options(&mut self, options: SearchOptions) {
         if self.search_options != options {
             self.search_options = options;

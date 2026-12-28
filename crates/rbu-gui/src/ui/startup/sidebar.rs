@@ -38,19 +38,20 @@ pub(crate) fn show_panel(
         |ui, tokens, row_width| {
             ui.scope(|ui| {
                 ui.set_width(row_width);
-                let response = crate::ui::toolbar::sidebar_search_field_with(
+                let total = state.entries().len();
+                let shown = state.row_count();
+                let _ = crate::ui::toolbar::sidebar_search_field_with(
                     ui,
                     egui::Id::new("rbu-startup-search"),
                     &mut state.query,
-                    "Search startup entries…",
-                    "Search startup entries…",
-                    "Search startup…",
+                    [
+                        "Search startup entries…",
+                        "Search startup entries…",
+                        "Search startup…",
+                    ],
                     &mut state.focus_search,
+                    Some((shown, total)),
                 );
-                if !state.query.is_empty() && ghost_button(ui, "Clear").clicked() {
-                    state.query.clear();
-                }
-                let _ = response;
             });
             ui.add_space(6.0);
             egui::ScrollArea::vertical()

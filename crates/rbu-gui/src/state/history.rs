@@ -136,6 +136,41 @@ pub fn history_path() -> PathBuf {
     rbu_core::footprint::uninstall_history_path()
 }
 
+/// One cached backup folder: canonical files plus its manifest trust state.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BackupFolder {
+    pub directory: PathBuf,
+    pub files: Vec<PathBuf>,
+    pub health: rbu_core::junk::BackupHealth,
+}
+
+/// Inspect a backup folder without touching the UI thread. Returns `None` for
+/// a missing, malformed, reparse-point or empty folder so it offers no action.
+pub fn inspect_backup_folder(directory: &Path) -> Option<BackupFolder> {
+    use rbu_core::junk::{
+        inspect_backup_directory, legacy_backup_files, verify_backup_directory, BackupHealth,
+    };
+    match inspect_backup_directory(directory) {
+        BackupHealth::Verified => {
+            let verified = verify_backup_directory(directory).ok()?;
+            (!verified.files.is_empty()).then(|| BackupFolder {
+                directory: verified.directory,
+                files: verified.files.into_iter().map(|file| file.path).collect(),
+                health: BackupHealth::Verified,
+            })
+        }
+        BackupHealth::LegacyUnverified => {
+            let (root, files) = legacy_backup_files(directory).ok()?;
+            Some(BackupFolder {
+                directory: root,
+                files,
+                health: BackupHealth::LegacyUnverified,
+            })
+        }
+        BackupHealth::Invalid(_) => None,
+    }
+}
+
 /// `.reg` files under `directory`, sorted by file name and capped at
 /// [`BACKUP_FILE_LIMIT`].
 ///

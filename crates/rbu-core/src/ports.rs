@@ -726,13 +726,101 @@ impl FileWriter for RealFileWriter {
         std::fs::create_dir_all(path)
     }
 
+    /// Write through a same-directory exclusive temp file, fsync it, then
+    /// atomically replace the target. A failed write cleans only the temp file
+    /// and never deletes an existing target.
     fn write(&self, path: &Path, bytes: &[u8]) -> io::Result<()> {
-        use std::io::Write;
+        use std::fs::OpenOptions;
+        use std::io::Write as _;
+        use std::sync::atomic::{AtomicU64, Ordering};
 
-        let mut file = std::fs::File::create(path)?;
-        file.write_all(bytes)?;
-        file.sync_all()
+        static TEMP_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+
+        let file_name = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .filter(|name| {
+                !name.is_empty()
+                    && !name.contains(['/', '\\', '"'])
+                    && !name.chars().any(char::is_control)
+            })
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "invalid file name"))?;
+        if path
+            .components()
+            .any(|component| matches!(component, std::path::Component::ParentDir))
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "refusing path with '..'",
+            ));
+        }
+        let parent = path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        reject_reparse_path(parent)?;
+        if let Ok(metadata) = std::fs::symlink_metadata(path) {
+            if is_reparse_metadata(&metadata) || metadata.is_dir() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "refusing to replace a directory or reparse point",
+                ));
+            }
+        }
+        let sequence = TEMP_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+        let temp = parent.join(format!(
+            ".{file_name}.tmp-{}-{sequence}",
+            std::process::id()
+        ));
+        let mut options = OpenOptions::new();
+        options.write(true).create_new(true);
+        let mut file = options.open(&temp)?;
+        let result = (|| {
+            file.write_all(bytes)?;
+            file.sync_all()?;
+            drop(file);
+            std::fs::rename(&temp, path)
+        })();
+        if result.is_err() {
+            let _ = std::fs::remove_file(&temp);
+        }
+        result
     }
+}
+
+fn is_reparse_metadata(metadata: &std::fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        metadata.file_attributes() & 0x400 != 0
+    }
+    #[cfg(not(windows))]
+    {
+        metadata.file_type().is_symlink()
+    }
+}
+
+/// Reject a path when it or any existing ancestor is a symlink/junction.
+fn reject_reparse_path(path: &Path) -> io::Result<()> {
+    let mut current = Some(path);
+    while let Some(candidate) = current {
+        if candidate.as_os_str().is_empty() {
+            break;
+        }
+        match std::fs::symlink_metadata(candidate) {
+            Ok(metadata) if is_reparse_metadata(&metadata) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("refusing reparse point {}", candidate.display()),
+                ));
+            }
+            Ok(_) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
+        current = candidate.parent();
+    }
+    Ok(())
 }
 
 /// Verifies the Authenticode signature of an executable.

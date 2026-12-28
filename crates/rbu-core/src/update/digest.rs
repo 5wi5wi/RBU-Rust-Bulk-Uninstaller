@@ -27,6 +27,13 @@ impl Sha256Digest {
     }
 }
 
+/// Lower-case hex SHA-256 of an in-memory byte slice.
+pub fn sha256_bytes(bytes: &[u8]) -> String {
+    let mut hasher = Sha256Digest::new();
+    hasher.update(bytes);
+    hasher.finish_hex()
+}
+
 /// Digest a file in fixed-size chunks; never loads the whole archive.
 pub fn sha256_file(path: &Path) -> io::Result<String> {
     let mut file = File::open(path)?;

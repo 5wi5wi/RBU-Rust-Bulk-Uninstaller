@@ -10,6 +10,97 @@ use std::path::{Component, Path, PathBuf};
 
 use serde::Serialize;
 
+use crate::ports::{RegistryHive, RegistryKey, RegistryReader, RegistryView, RegistryWriter};
+
+pub const CONTEXT_MENU_KEY_NAME: &str = "RBUUninstall";
+/// Per-user `HKCU\Software\Classes` verb subkeys RBU may own and remove.
+pub const CONTEXT_MENU_VERB_PATHS: [&str; 3] = [
+    r"*\shell\RBUUninstall",
+    r"Directory\shell\RBUUninstall",
+    r"lnkfile\shell\RBUUninstall",
+];
+
+/// Exact quoted command written by RBU's opt-in HKCU context menu.
+pub fn context_menu_command(exe: &Path) -> Option<String> {
+    let text = exe.to_str()?;
+    let file_name = exe.file_name()?.to_str()?;
+    if !exe.is_absolute()
+        || !file_name.eq_ignore_ascii_case("rbu-gui.exe")
+        || text.contains('"')
+        || text.chars().any(char::is_control)
+        || exe
+            .components()
+            .any(|component| matches!(component, Component::ParentDir))
+    {
+        return None;
+    }
+    Some(format!("\"{text}\" --target-path \"%1\""))
+}
+
+/// Whether a stored command is in RBU's exact expected HKCU context-menu form.
+pub fn is_rbu_context_menu_command(command: &str) -> bool {
+    let Some(rest) = command.strip_prefix('"') else {
+        return false;
+    };
+    let Some((exe, suffix)) = rest.split_once("\" --target-path \"%1\"") else {
+        return false;
+    };
+    if !suffix.is_empty() || exe.contains('"') || exe.chars().any(char::is_control) {
+        return false;
+    }
+    let path = Path::new(exe);
+    let Some(file_name) = path.file_name().and_then(|name| name.to_str()) else {
+        return false;
+    };
+    path.is_absolute()
+        && file_name.eq_ignore_ascii_case("rbu-gui.exe")
+        && !path
+            .components()
+            .any(|component| matches!(component, Component::ParentDir))
+        && context_menu_command(path).as_deref() == Some(command)
+}
+
+/// Remove only RBU's three context-menu verbs whose command still matches
+/// RBU's exact quoted format. Returns how many verbs were removed.
+pub fn remove_rbu_context_menu_verbs(
+    registry: &dyn RegistryReader,
+    writer: &dyn RegistryWriter,
+) -> Result<usize, String> {
+    let mut removed = 0;
+    for verb in CONTEXT_MENU_VERB_PATHS {
+        let Some(verb_key) = context_menu_verb_key(verb) else {
+            continue;
+        };
+        let command = registry
+            .try_string_value(&verb_key.child("command"), "")
+            .map_err(|error| error.message)?;
+        let Some(command) = command else {
+            continue;
+        };
+        if !is_rbu_context_menu_command(&command) {
+            continue;
+        }
+        writer
+            .delete_tree(&verb_key)
+            .map_err(|error| error.message)?;
+        removed += 1;
+    }
+    Ok(removed)
+}
+
+pub fn context_menu_verb_key(verb: &str) -> Option<RegistryKey> {
+    CONTEXT_MENU_VERB_PATHS
+        .iter()
+        .any(|candidate| candidate.eq_ignore_ascii_case(verb))
+        .then(|| {
+            RegistryKey::new(
+                RegistryHive::Hkcu,
+                RegistryView::Native64,
+                format!(r"Software\Classes\{verb}"),
+            )
+        })
+}
+
 /// Directory name RBU owns under `%APPDATA%`, `%LOCALAPPDATA%`, and `%TEMP%`.
 pub const APP_DIR_NAME: &str = "rbu";
 pub const GUI_STATE_FILE: &str = "gui-state.json";
@@ -223,6 +314,18 @@ impl CleanupRoots {
     ///
     /// A dry run previews the same target list without changing the filesystem.
     pub fn cleanup(&self, mode: CleanupMode, dry_run: bool) -> SelfCleanReport {
+        self.cleanup_with_registry(mode, dry_run, None, None)
+    }
+
+    /// Like [`Self::cleanup`], also removing RBU's opt-in HKCU context-menu
+    /// verbs in `--all` mode when they still carry RBU's exact command format.
+    pub fn cleanup_with_registry(
+        &self,
+        mode: CleanupMode,
+        dry_run: bool,
+        registry: Option<&dyn RegistryReader>,
+        writer: Option<&dyn RegistryWriter>,
+    ) -> SelfCleanReport {
         let roaming_root = roaming_root_in(&self.appdata);
         let local_root = local_root_in(&self.local_appdata);
         let mut entries = Vec::new();
@@ -280,6 +383,9 @@ impl CleanupRoots {
                     &mut entries,
                 );
                 clean_legacy_temp_entries(&self.temp, dry_run, &mut entries);
+                if let (Some(registry), Some(writer)) = (registry, writer) {
+                    clean_context_menu_verbs(registry, writer, dry_run, &mut entries);
+                }
             }
         }
 
@@ -292,6 +398,44 @@ impl CleanupRoots {
             removed,
             failed,
         }
+    }
+}
+
+/// Remove only exact RBU-owned context-menu verbs whose command still matches
+/// RBU's expected quoted format. Parent `shell`, `*`, `Directory`, `lnkfile`
+/// and unrelated subkeys are never touched.
+fn clean_context_menu_verbs(
+    registry: &dyn RegistryReader,
+    writer: &dyn RegistryWriter,
+    dry_run: bool,
+    entries: &mut Vec<CleanupEntry>,
+) {
+    for verb in CONTEXT_MENU_VERB_PATHS {
+        let Some(verb_key) = context_menu_verb_key(verb) else {
+            continue;
+        };
+        let command_key = verb_key.child("command");
+        let command = match registry.try_string_value(&command_key, "") {
+            Ok(Some(command)) => command,
+            Ok(None) => continue,
+            Err(_) => continue,
+        };
+        if !is_rbu_context_menu_command(&command) {
+            continue;
+        }
+        let display = PathBuf::from(format!(r"HKCU\Software\Classes\{verb}"));
+        let result = if dry_run {
+            Ok(())
+        } else {
+            writer.delete_tree(&verb_key).map_err(|error| error.message)
+        };
+        entries.push(CleanupEntry {
+            path: display,
+            category: FootprintCategory::UserData,
+            existed: true,
+            removed: !dry_run && result.is_ok(),
+            error: result.err(),
+        });
     }
 }
 
@@ -822,5 +966,112 @@ mod tests {
         assert_eq!(entries.len(), 1);
         assert!(entries[0].error.is_some());
         assert!(outside.exists());
+    }
+
+    #[test]
+    fn context_menu_command_requires_quoted_absolute_rbu_gui() {
+        let exe = Path::new(r"C:\Program Files\RBU\rbu-gui.exe");
+        let command = context_menu_command(exe).unwrap();
+        assert_eq!(
+            command,
+            r#""C:\Program Files\RBU\rbu-gui.exe" --target-path "%1""#
+        );
+        assert!(is_rbu_context_menu_command(&command));
+        assert!(context_menu_command(Path::new("rbu-gui.exe")).is_none());
+        assert!(context_menu_command(Path::new(r"C:\RBU\other.exe")).is_none());
+        assert!(context_menu_command(Path::new(r"C:\RBU\a\..\rbu-gui.exe")).is_none());
+        assert!(!is_rbu_context_menu_command("cmd.exe /c calc"));
+        assert!(!is_rbu_context_menu_command(r#""C:\RBU\rbu-gui.exe" %1"#));
+    }
+
+    #[test]
+    fn self_clean_all_removes_only_rbu_owned_context_menu_verbs() {
+        use crate::ports::{RegistryError, RegistryWriter};
+        use crate::test_support::{string_value, MockRegistry};
+
+        #[derive(Default)]
+        struct RecordingWriter(std::sync::Mutex<Vec<RegistryKey>>);
+        impl RegistryWriter for RecordingWriter {
+            fn delete_tree(&self, key: &RegistryKey) -> Result<(), RegistryError> {
+                self.0.lock().unwrap().push(key.clone());
+                Ok(())
+            }
+        }
+
+        let owned = r"C:\RBU\rbu-gui.exe";
+        let owned_command = format!("\"{owned}\" --target-path \"%1\"");
+        let owned_key = RegistryKey::new(
+            RegistryHive::Hkcu,
+            RegistryView::Native64,
+            r"Software\Classes\*\shell\RBUUninstall\command",
+        );
+        let mismatched_key = RegistryKey::new(
+            RegistryHive::Hkcu,
+            RegistryView::Native64,
+            r"Software\Classes\Directory\shell\RBUUninstall\command",
+        );
+        let unrelated_key = RegistryKey::new(
+            RegistryHive::Hkcu,
+            RegistryView::Native64,
+            r"Software\Other\RBUUninstall\command",
+        );
+        let registry = MockRegistry::new()
+            .with_key(owned_key, vec![string_value("", &owned_command)])
+            .with_key(
+                mismatched_key.clone(),
+                vec![string_value(
+                    "",
+                    r#""C:\Other\other.exe" --target-path "%1""#,
+                )],
+            )
+            .with_key(unrelated_key, vec![string_value("", &owned_command)]);
+        let roots = roots();
+        let writer = RecordingWriter::default();
+        let dry = roots.roots.cleanup_with_registry(
+            CleanupMode::All,
+            true,
+            Some(&registry),
+            Some(&writer),
+        );
+        assert!(
+            writer.0.lock().unwrap().is_empty(),
+            "dry run must not delete"
+        );
+        assert!(dry.entries.iter().any(|entry| {
+            entry.existed
+                && !entry.removed
+                && entry
+                    .path
+                    .to_string_lossy()
+                    .eq_ignore_ascii_case(r"HKCU\Software\Classes\*\shell\RBUUninstall")
+        }));
+
+        let report = roots.roots.cleanup_with_registry(
+            CleanupMode::All,
+            false,
+            Some(&registry),
+            Some(&writer),
+        );
+        let deleted = writer.0.lock().unwrap();
+        assert_eq!(
+            deleted.len(),
+            1,
+            "only the RBU-owned verb may be deleted: {deleted:?}"
+        );
+        assert_eq!(deleted[0].path, r"Software\Classes\*\shell\RBUUninstall");
+        assert!(deleted[0].path.ends_with("RBUUninstall"));
+        assert!(!deleted[0].path.to_lowercase().ends_with("\\shell"));
+        assert!(!deleted[0].path.to_lowercase().ends_with("\\*"));
+        let removed_entry = report
+            .entries
+            .iter()
+            .find(|entry| {
+                entry
+                    .path
+                    .to_string_lossy()
+                    .contains(r"Software\Classes\*\shell\RBUUninstall")
+            })
+            .expect("owned context menu entry reported");
+        assert!(removed_entry.removed);
     }
 }

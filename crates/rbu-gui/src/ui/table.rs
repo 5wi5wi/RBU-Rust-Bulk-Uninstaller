@@ -1084,7 +1084,6 @@ mod tests {
             for (label, pill_colors) in [
                 ("On (2)", tokens.boot_enabled),
                 ("Off", tokens.boot_disabled),
-                ("None", tokens.boot_none),
             ] {
                 let pill = shapes
                     .iter()
@@ -1159,17 +1158,24 @@ mod tests {
                 1,
                 "{theme_setting:?}: only the unlinked app shows the neutral None pill"
             );
-            let (none, none_clip, none_color) = none_pills[0];
-            assert_eq!(
-                none_color, tokens.boot_none.text,
-                "{theme_setting:?}: unlinked None pill must stay subtle"
-            );
+            let (none, none_clip, _none_color) = none_pills[0];
             assert!(
                 none.left() >= none_clip.left() - 0.5
                     && none.right() <= none_clip.right() + 0.5
                     && none.top() >= none_clip.top() - 0.5
                     && none.bottom() <= none_clip.bottom() + 0.5,
-                "{theme_setting:?}: unlinked None pill clipped: {none:?} in {none_clip:?}"
+                "{theme_setting:?}: unlinked None text clipped: {none:?} in {none_clip:?}"
+            );
+            assert!(
+                !shapes.iter().any(|clipped| match &clipped.shape {
+                    egui::Shape::Rect(rect) => {
+                        rect.fill == tokens.boot_none.fill
+                            && rect.corner_radius.nw == 9
+                            && rect.rect.contains(none.center())
+                    }
+                    _ => false,
+                }),
+                "{theme_setting:?}: Boot None must render as muted text without a pill"
             );
         }
     }
@@ -1546,11 +1552,9 @@ mod tests {
             ("Orphaned", 1),
             ("Signed", 2),
             ("Unsigned", 1),
-            ("Unchecked", 1),
             ("Checking…", 1),
             ("Invalid", 1),
             ("Quiet", 3),
-            ("Unknown", 1),
             ("Maybe", 1),
             ("Interactive", 1),
         ];
@@ -1656,8 +1660,8 @@ mod tests {
             checked += 1;
         }
         assert_eq!(
-            checked, 24,
-            "expected to check every painted Light status/source and Boot None pill"
+            checked, 16,
+            "expected to check every painted Light high-signal status/source pill"
         );
     }
 
@@ -2512,11 +2516,11 @@ mod tests {
         }
 
         let header_band = header_band.expect("header band was painted");
-        // Four pills (Unsigned, Maybe, the Registry Source pill, and the
-        // neutral Boot None pill), each painted as a fill plus an inside stroke.
+        // Three high-signal pills (Unsigned, Maybe, and the Registry Source pill),
+        // each painted as a fill plus an inside stroke. Boot None stays muted text.
         assert_eq!(
             pills.len(),
-            8,
+            6,
             "expected the Unsigned, Maybe, and Source pills"
         );
         for pill in &pills {

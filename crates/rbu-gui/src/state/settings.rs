@@ -345,6 +345,9 @@ pub struct PersistedState {
     /// Local-only per-app safety/bloatware tags.
     #[serde(default)]
     pub app_tags: BTreeMap<String, BTreeSet<AppTag>>,
+    /// Opt-in per-user Explorer "Uninstall with RBU" context menu (HKCU only).
+    #[serde(default)]
+    pub context_menu_enabled: bool,
 }
 
 impl PersistedState {
@@ -421,6 +424,7 @@ impl Default for PersistedState {
             completion_chime: false,
             onboarding_completed: false,
             app_tags: BTreeMap::new(),
+            context_menu_enabled: false,
         }
     }
 }

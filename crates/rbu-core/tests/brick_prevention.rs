@@ -117,14 +117,16 @@ fn hostile_registry_targets_are_refused_for_every_role() {
             );
         }
         assert!(
-            !rbu_core::safety::registry_tree_removal_allowed(path),
+            !rbu_core::safety::registry_tree_removal_allowed(RegistryHive::Hklm, path),
             "{path:?} must never be tree-deleted"
         );
     }
     assert!(!rbu_core::safety::registry_tree_removal_allowed(
+        RegistryHive::Hkcu,
         r"Software\Vendor"
     ));
     assert!(rbu_core::safety::registry_tree_removal_allowed(
+        RegistryHive::Hkcu,
         r"Software\Vendor\Demo"
     ));
 }

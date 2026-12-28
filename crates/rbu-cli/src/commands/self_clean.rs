@@ -7,7 +7,7 @@ use crate::context::Context;
 use crate::exit::{CommandError, ExitStatus};
 use crate::output;
 
-pub fn run(args: SelfCleanArgs, _context: &Context) -> Result<ExitStatus, CommandError> {
+pub fn run(args: SelfCleanArgs, context: &Context) -> Result<ExitStatus, CommandError> {
     let mode = validate(&args)?;
     let Some(roots) = CleanupRoots::detect() else {
         return Err(CommandError::fatal(
@@ -15,7 +15,12 @@ pub fn run(args: SelfCleanArgs, _context: &Context) -> Result<ExitStatus, Comman
             args.json,
         ));
     };
-    let report = roots.cleanup(mode, args.dry_run);
+    let report = roots.cleanup_with_registry(
+        mode,
+        args.dry_run,
+        Some(context.registry.as_ref()),
+        Some(context.registry_writer.as_ref()),
+    );
     render(&report, args.json)?;
     Ok(if report.has_failures() {
         ExitStatus::Partial

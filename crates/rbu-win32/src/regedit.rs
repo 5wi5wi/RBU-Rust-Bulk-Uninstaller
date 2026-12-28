@@ -1,9 +1,14 @@
 //! Open Regedit at a registry key through its LastKey setting, and restore the
 //! `.reg` backups RBU wrote before a registry deletion.
 
+use std::fs::{self, OpenOptions};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+use rbu_core::junk::{
+    is_lowercase_sha256_hex, validate_manifest_file_name, VerifiedBackup, VerifiedBackupFile,
+};
 use rbu_core::{RegistryHive, RegistryKey, RegistryView};
 use windows::Win32::System::Registry::REG_SZ;
 
@@ -104,6 +109,190 @@ pub struct RegistryImport {
     pub failures: Vec<RegistryImportFailure>,
 }
 
+fn is_reparse(metadata: &fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        metadata.file_attributes() & 0x400 != 0
+    }
+    #[cfg(not(windows))]
+    {
+        metadata.file_type().is_symlink()
+    }
+}
+
+fn reject_reparse_chain(path: &Path) -> Result<(), String> {
+    let mut current = Some(path);
+    while let Some(candidate) = current {
+        if candidate.as_os_str().is_empty() {
+            break;
+        }
+        match fs::symlink_metadata(candidate) {
+            Ok(metadata) if is_reparse(&metadata) => {
+                return Err(format!(
+                    "refusing reparse point in backup path: {}",
+                    candidate.display()
+                ));
+            }
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => {
+                return Err(format!(
+                    "could not inspect {}: {error}",
+                    candidate.display()
+                ))
+            }
+        }
+        current = candidate.parent();
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn open_verified_handle(path: &Path) -> std::io::Result<fs::File> {
+    use std::os::windows::fs::OpenOptionsExt;
+    const FILE_SHARE_READ: u32 = 0x0000_0001;
+    const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+    OpenOptions::new()
+        .read(true)
+        // Read-only sharing blocks writers/deleters until importing finishes.
+        .share_mode(FILE_SHARE_READ)
+        // Never follow a reparse point swapped in after validation.
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)
+}
+
+#[cfg(not(windows))]
+fn open_verified_handle(path: &Path) -> std::io::Result<fs::File> {
+    OpenOptions::new().read(true).open(path)
+}
+
+#[derive(Debug)]
+struct VerifiedBackupFileGuard {
+    path: PathBuf,
+    _handle: fs::File,
+}
+
+/// Re-open, read and hash one manifest-listed `.reg` file from a single
+/// read-only handle, refusing reparse points, path escapes and any byte-length
+/// or SHA-256 mismatch. The returned guard keeps a no-write/no-delete handle
+/// open so the verified bytes cannot be swapped before `reg.exe` reads them.
+fn open_verified_backup_file(
+    root: &Path,
+    verified: &VerifiedBackupFile,
+) -> Result<VerifiedBackupFileGuard, String> {
+    validate_manifest_file_name(&verified.file)?;
+    if !is_lowercase_sha256_hex(&verified.sha256) {
+        return Err(format!("invalid SHA-256 for {}", verified.file));
+    }
+    if rbu_core::util::is_non_disk_path(root) {
+        return Err("backup folder must be a local drive path".into());
+    }
+    reject_reparse_chain(root)?;
+    let canonical_root = fs::canonicalize(root)
+        .map_err(|error| format!("backup folder {} is unavailable: {error}", root.display()))?;
+    let root_meta = fs::symlink_metadata(&canonical_root)
+        .map_err(|error| format!("could not inspect backup root: {error}"))?;
+    if is_reparse(&root_meta) || !root_meta.is_dir() {
+        return Err("backup root is not a plain directory".into());
+    }
+    let path = canonical_root.join(&verified.file);
+    let link_meta = fs::symlink_metadata(&path)
+        .map_err(|error| format!("backup file {} is unavailable: {error}", verified.file))?;
+    if is_reparse(&link_meta) || !link_meta.is_file() {
+        return Err(format!("{} is not a plain file", verified.file));
+    }
+    let canonical_path = fs::canonicalize(&path)
+        .map_err(|error| format!("could not canonicalize backup file: {error}"))?;
+    if canonical_path.parent() != Some(canonical_root.as_path()) {
+        return Err(format!("{} escapes the backup folder", verified.file));
+    }
+    let text = canonical_path.to_string_lossy();
+    if text.contains('"') || text.chars().any(char::is_control) {
+        return Err("backup path contains invalid characters".into());
+    }
+
+    let mut handle = open_verified_handle(&canonical_path)
+        .map_err(|error| format!("could not open {}: {error}", verified.file))?;
+    let handle_meta = handle
+        .metadata()
+        .map_err(|error| format!("could not inspect {}: {error}", verified.file))?;
+    if is_reparse(&handle_meta) || !handle_meta.is_file() {
+        return Err(format!("{} is not a plain file", verified.file));
+    }
+    let mut bytes = Vec::new();
+    handle
+        .read_to_end(&mut bytes)
+        .map_err(|error| format!("could not read {}: {error}", verified.file))?;
+    if bytes.len() as u64 != verified.bytes {
+        return Err(format!(
+            "byte length mismatch for {}: expected {}, got {}",
+            verified.file,
+            verified.bytes,
+            bytes.len()
+        ));
+    }
+    let digest = rbu_core::update::sha256_bytes(&bytes);
+    if digest != verified.sha256 {
+        return Err(format!(
+            "SHA-256 mismatch for {}: expected {}, got {digest}",
+            verified.file, verified.sha256
+        ));
+    }
+    Ok(VerifiedBackupFileGuard {
+        path: canonical_path,
+        _handle: handle,
+    })
+}
+
+/// Verify one manifest-listed `.reg` file and return its canonical path.
+pub fn verify_backup_file_for_import(
+    root: &Path,
+    verified: &VerifiedBackupFile,
+) -> Result<PathBuf, String> {
+    open_verified_backup_file(root, verified).map(|guard| guard.path)
+}
+
+/// Import one manifest-verified `.reg` file with a single `reg.exe import`
+/// invocation. Refuses tampered/missing/reparse files before spawning.
+pub fn import_verified_registry_backup(
+    root: &Path,
+    verified: &VerifiedBackupFile,
+) -> Result<(), String> {
+    let guard = open_verified_backup_file(root, verified)?;
+    let program = system32_executable("reg.exe").map_err(|error| error.to_string())?;
+    let status = Command::new(&program)
+        .arg("import")
+        .arg(&guard.path)
+        .creation_flags(CREATE_NO_WINDOW)
+        .status()
+        .map_err(|error| error.to_string())?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(match status.code() {
+            Some(code) => format!("reg.exe exited with code {code}"),
+            None => "reg.exe was terminated".to_owned(),
+        })
+    }
+}
+
+/// Verify a whole backup folder then import each verified file one process at
+/// a time.
+pub fn import_verified_backup(verified: &VerifiedBackup) -> RegistryImport {
+    let mut report = RegistryImport::default();
+    for file in &verified.files {
+        let path = verified.directory.join(&file.file);
+        match import_verified_registry_backup(&verified.directory, file) {
+            Ok(()) => report.imported += 1,
+            Err(message) => report
+                .failures
+                .push(RegistryImportFailure { path, message }),
+        }
+    }
+    report
+}
+
 /// Restore every listed `.reg` backup with `reg.exe import`.
 ///
 /// `reg.exe` is used rather than `regedit.exe /s` because it is the documented
@@ -174,13 +363,18 @@ fn validate_backup_file(path: &Path) -> Result<(), String> {
     if !path.is_absolute() {
         return Err("path is not absolute".to_owned());
     }
+    if rbu_core::util::is_non_disk_path(path) {
+        return Err("path must be a local drive path".to_owned());
+    }
     if !path
         .extension()
         .is_some_and(|extension| extension.eq_ignore_ascii_case("reg"))
     {
         return Err("not a .reg file".to_owned());
     }
-    if !path.is_file() {
+    reject_reparse_chain(path)?;
+    let metadata = fs::symlink_metadata(path).map_err(|_| "file no longer exists".to_owned())?;
+    if is_reparse(&metadata) || !metadata.is_file() {
         return Err("file no longer exists".to_owned());
     }
     Ok(())
@@ -276,6 +470,44 @@ mod tests {
             validate_backup_file(&dir.path().join(r#"quote".reg"#)).unwrap_err(),
             "path contains a double quote"
         );
+        for raw in [r"//server/share/x.reg", r"//?/C:/x.reg"] {
+            assert_eq!(
+                validate_backup_file(Path::new(raw)).unwrap_err(),
+                "path must be a local drive path",
+                "{raw}"
+            );
+        }
+    }
+
+    #[test]
+    fn verified_import_holds_a_no_write_no_delete_handle() {
+        use super::open_verified_backup_file;
+        use rbu_core::junk::VerifiedBackupFile;
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let reg = root.join("run.reg");
+        let original = b"Windows Registry Editor Version 5.00\r\n";
+        std::fs::write(&reg, original).unwrap();
+        let verified = VerifiedBackupFile {
+            file: "run.reg".to_owned(),
+            path: reg.clone(),
+            bytes: original.len() as u64,
+            sha256: rbu_core::update::sha256_bytes(original),
+        };
+        let guard = open_verified_backup_file(root, &verified).expect("verified file opens");
+        assert_eq!(guard.path.file_name().unwrap(), "run.reg");
+        assert!(
+            std::fs::OpenOptions::new().write(true).open(&reg).is_err(),
+            "writer must be blocked while the verified handle is held"
+        );
+        assert!(
+            std::fs::remove_file(&reg).is_err(),
+            "delete must be blocked while the verified handle is held"
+        );
+        let missing_root = Path::new(r"//server/share/backups");
+        let error = open_verified_backup_file(missing_root, &verified).unwrap_err();
+        assert!(error.contains("local drive"), "{error}");
     }
 
     /// A refused list never starts a child process: every entry reports the
@@ -298,5 +530,53 @@ mod tests {
         let report = import_registry_backups(&[]);
         assert_eq!(report.imported, 0);
         assert!(report.failures.is_empty());
+    }
+
+    #[test]
+    fn verified_import_reopens_and_refuses_tampered_missing_or_traversal_files() {
+        use super::{import_verified_registry_backup, verify_backup_file_for_import};
+        use rbu_core::junk::VerifiedBackupFile;
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let reg = root.join("run.reg");
+        let original = b"Windows Registry Editor Version 5.00\r\n";
+        std::fs::write(&reg, original).unwrap();
+        let verified = VerifiedBackupFile {
+            file: "run.reg".to_owned(),
+            path: reg.clone(),
+            bytes: original.len() as u64,
+            sha256: rbu_core::update::sha256_bytes(original),
+        };
+        assert!(verify_backup_file_for_import(root, &verified).is_ok());
+
+        // Same-length tamper is caught by SHA-256 before any reg.exe spawn.
+        let mut tampered = original.to_vec();
+        let last = tampered.len() - 1;
+        tampered[last] ^= 0x01;
+        std::fs::write(&reg, &tampered).unwrap();
+        let error = import_verified_registry_backup(root, &verified).unwrap_err();
+        assert!(error.contains("SHA-256 mismatch"), "{error}");
+
+        std::fs::remove_file(&reg).unwrap();
+        let error = verify_backup_file_for_import(root, &verified).unwrap_err();
+        assert!(error.contains("unavailable"), "{error}");
+
+        let traversal = VerifiedBackupFile {
+            file: r"..\escape.reg".to_owned(),
+            path: root.join(r"..\escape.reg"),
+            bytes: original.len() as u64,
+            sha256: rbu_core::update::sha256_bytes(original),
+        };
+        let error = verify_backup_file_for_import(root, &traversal).unwrap_err();
+        assert!(error.contains("canonical base name"), "{error}");
+
+        let wrong_len = VerifiedBackupFile {
+            file: "run.reg".to_owned(),
+            path: reg,
+            bytes: 1,
+            sha256: verified.sha256.clone(),
+        };
+        assert!(verify_backup_file_for_import(root, &wrong_len).is_err());
     }
 }

@@ -28,9 +28,7 @@ use rbu_core::{
 };
 
 use crate::state::export::ExportFormat;
-use crate::state::history::{
-    backup_reg_files, load_history, UninstallHistory, UninstallHistoryEntry, HISTORY_FILE,
-};
+use crate::state::history::{load_history, UninstallHistory, UninstallHistoryEntry, HISTORY_FILE};
 use crate::state::restart::{self, RestartState};
 use crate::state::settings::{load_state, state_path, SearchEngine};
 use crate::state::startup::BulkAction;
@@ -64,6 +62,10 @@ pub enum GuiCommand {
     /// Resolve dropped `.lnk` shortcuts / folders to installed app ids.
     ResolveDroppedPaths {
         paths: Vec<PathBuf>,
+    },
+    /// Resolve one validated CLI path target (`.lnk`/folder/exe) to its owner.
+    ResolveStartupTarget {
+        path: PathBuf,
     },
     /// Replace the orphan scanner's custom portable folders and rescan.
     UpdatePortableFolders {
@@ -126,6 +128,9 @@ pub enum GuiCommand {
     /// Import every `.reg` file in one run's backup folder.
     RestoreRegistryBackup {
         directory: PathBuf,
+        /// True only after the UI showed and the user confirmed the legacy
+        /// unverified warning for this folder.
+        allow_legacy_unverified: bool,
     },
     /// Write the selected apps to `path` in `format`.
     ExportSelection {
@@ -196,7 +201,7 @@ pub enum GuiEvent {
     /// History log plus the worker-enumerated `.reg` backups per entry index.
     HistoryLoaded {
         history: UninstallHistory,
-        backups: BTreeMap<usize, (PathBuf, Vec<PathBuf>)>,
+        backups: BTreeMap<usize, crate::state::history::BackupFolder>,
     },
     DeadRegistryEntriesRemoved(Vec<DeadRegistryRemovalResult>),
     StartupLoading,
@@ -242,6 +247,12 @@ pub enum GuiEvent {
     DroppedTargetsResolved {
         app_ids: Vec<String>,
         unresolved: Vec<String>,
+    },
+    /// CLI path targeting finished: `Ok(Some(id))` selects/focuses the owner,
+    /// `Ok(None)` is an unowned clean notice, `Err` is a rejected path.
+    StartupTargetResolved {
+        path: String,
+        result: Result<Option<String>, String>,
     },
     PortableFolderPicked(Option<PathBuf>),
     /// One manual-review leftover action (disable task, open Regedit/Services).
@@ -954,6 +965,18 @@ fn run_worker(ctx: Context, commands: Receiver<GuiCommand>, events: Sender<GuiEv
                     },
                 );
             }
+            GuiCommand::ResolveStartupTarget { path } => {
+                let display = path.display().to_string();
+                let result = resolve_cli_target(&last_apps, &path);
+                emit(
+                    &ctx,
+                    &events,
+                    GuiEvent::StartupTargetResolved {
+                        path: display,
+                        result,
+                    },
+                );
+            }
             GuiCommand::UpdatePortableFolders { folders } => {
                 runtime.set_portable_folders(&folders);
                 scan(
@@ -1294,8 +1317,11 @@ fn run_worker(ctx: Context, commands: Receiver<GuiCommand>, events: Sender<GuiEv
                     },
                 );
             }
-            GuiCommand::RestoreRegistryBackup { directory } => {
-                let result = restore_registry_backups(&directory);
+            GuiCommand::RestoreRegistryBackup {
+                directory,
+                allow_legacy_unverified,
+            } => {
+                let result = restore_registry_backups(&directory, allow_legacy_unverified);
                 emit(&ctx, &events, GuiEvent::RegistryBackupRestored(result));
             }
             GuiCommand::ExportSelection {
@@ -1628,18 +1654,17 @@ fn begin_enrichment(
 }
 
 /// Backup folders enumeration for the History modal, done on this thread so
-/// painting never walks the filesystem. Only entries that still have `.reg`
-/// files are cached, keyed by entry index in the loaded log.
+/// painting never walks the filesystem. Only entries that still have usable
+/// `.reg` files are cached, keyed by entry index in the loaded log.
 fn history_backup_cache(
     entries: &[UninstallHistoryEntry],
-) -> BTreeMap<usize, (PathBuf, Vec<PathBuf>)> {
+) -> BTreeMap<usize, crate::state::history::BackupFolder> {
     entries
         .iter()
         .enumerate()
         .filter_map(|(index, entry)| {
             let directory = entry.backup_dir.as_deref()?;
-            let files = backup_reg_files(directory);
-            (!files.is_empty()).then(|| (index, (directory.to_path_buf(), files)))
+            crate::state::history::inspect_backup_folder(directory).map(|folder| (index, folder))
         })
         .collect()
 }
@@ -1831,6 +1856,10 @@ fn busy_rejection(command: GuiCommand, message: &str) -> GuiEvent {
                 .iter()
                 .map(|path| format!("{} ({message})", path.display()))
                 .collect(),
+        },
+        GuiCommand::ResolveStartupTarget { path } => GuiEvent::StartupTargetResolved {
+            path: path.display().to_string(),
+            result: Err(message.to_owned()),
         },
         GuiCommand::RestoreRegistryBackup { .. } => {
             GuiEvent::RegistryBackupRestored(Err(message.to_owned()))
@@ -2031,6 +2060,88 @@ where
     (app_ids, unresolved)
 }
 
+/// Resolve a CLI target: lexical safety, safe `.lnk` parsing, reparse/missing
+/// refusal, then unique install-owner lookup.
+fn resolve_cli_target(apps: &[AppEntry], path: &Path) -> Result<Option<String>, String> {
+    let validate_lexical = |candidate: &Path| -> Result<(), String> {
+        let text = candidate
+            .to_str()
+            .ok_or_else(|| "target path is not valid Unicode".to_owned())?;
+        if candidate.as_os_str().is_empty() {
+            return Err("target path is empty".into());
+        }
+        if !candidate.is_absolute() {
+            return Err("target path must be absolute".into());
+        }
+        if text.contains('"') || text.chars().any(char::is_control) {
+            return Err("target path contains quotes or control characters".into());
+        }
+        if candidate
+            .components()
+            .any(|component| matches!(component, std::path::Component::ParentDir))
+        {
+            return Err("target path must not contain '..'".into());
+        }
+        if rbu_core::util::is_non_disk_path(candidate) {
+            return Err("UNC or device paths are refused".into());
+        }
+        Ok(())
+    };
+    validate_lexical(path)?;
+    let target = if path
+        .extension()
+        .is_some_and(|extension| extension.eq_ignore_ascii_case("lnk"))
+    {
+        let resolved =
+            rbu_win32::resolve_shortcut_target(path).map_err(|error| error.to_string())?;
+        validate_lexical(&resolved)?;
+        resolved
+    } else {
+        path.to_path_buf()
+    };
+    let mut current = Some(target.as_path());
+    while let Some(candidate) = current {
+        if candidate.as_os_str().is_empty() {
+            break;
+        }
+        match std::fs::symlink_metadata(candidate) {
+            Ok(metadata) => {
+                if is_reparse_metadata(&metadata) {
+                    return Err("target path contains a reparse point".into());
+                }
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(format!("could not inspect target: {error}")),
+        }
+        current = candidate.parent();
+    }
+    let metadata = std::fs::symlink_metadata(&target)
+        .map_err(|_| format!("target {} no longer exists", target.display()))?;
+    if is_reparse_metadata(&metadata) {
+        return Err("target is a symlink or reparse point".into());
+    }
+    let owners = InstallOwnerIndex::build(apps.iter().map(|app| {
+        (
+            app.id.clone(),
+            app.display_name.clone(),
+            app.install_location.clone(),
+        )
+    }));
+    Ok(owners.unique_owner_of(&target).map(|(id, _)| id.to_owned()))
+}
+
+fn is_reparse_metadata(metadata: &std::fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        metadata.file_attributes() & 0x400 != 0
+    }
+    #[cfg(not(windows))]
+    {
+        metadata.file_type().is_symlink()
+    }
+}
+
 /// A dropped drive root or shared Windows folder is a container, not an app:
 /// matching its children would silently select unrelated applications.
 fn is_broad_drop_root(normalized_key: &str) -> bool {
@@ -2201,21 +2312,38 @@ fn disable_scheduled_task(runtime: &GuiRuntime, task_file: &Path) -> Result<Stri
 }
 
 /// Import the `.reg` files one run wrote before deleting registry leftovers.
-fn restore_registry_backups(directory: &Path) -> Result<String, String> {
-    if !directory.is_dir() {
-        return Err(format!(
-            "The backup folder {} no longer exists.",
-            directory.display()
-        ));
-    }
-    let files = crate::state::history::backup_reg_files(directory);
-    if files.is_empty() {
-        return Err(format!(
-            "No .reg backups were found in {}.",
-            directory.display()
-        ));
-    }
-    let report = rbu_win32::import_registry_backups(&files);
+///
+/// Verified v2 manifests are re-verified before any `reg.exe` spawn; legacy
+/// unhashed folders are only reachable after the UI's explicit unverified
+/// confirmation, and still get reparse/traversal refusal.
+fn restore_registry_backups(
+    directory: &Path,
+    allow_legacy_unverified: bool,
+) -> Result<String, String> {
+    use rbu_core::junk::{
+        inspect_backup_directory, legacy_backup_files, verify_backup_directory, BackupHealth,
+    };
+    let health = inspect_backup_directory(directory);
+    let total;
+    let report = match health {
+        BackupHealth::Invalid(error) => return Err(error),
+        BackupHealth::Verified => {
+            let verified = verify_backup_directory(directory)?;
+            total = verified.files.len();
+            rbu_win32::import_verified_backup(&verified)
+        }
+        BackupHealth::LegacyUnverified => {
+            if !allow_legacy_unverified {
+                return Err(
+                    "Refusing to restore an unverified legacy backup without explicit confirmation."
+                        .to_owned(),
+                );
+            }
+            let (_root, files) = legacy_backup_files(directory)?;
+            total = files.len();
+            rbu_win32::import_registry_backups(&files)
+        }
+    };
     match report.failures.first() {
         None => Ok(format!(
             "Restored {} registry backup(s) from {}.",
@@ -2225,7 +2353,7 @@ fn restore_registry_backups(directory: &Path) -> Result<String, String> {
         Some(failure) => Err(format!(
             "Restored {} of {} backup(s); {} failed: {}",
             report.imported,
-            files.len(),
+            total,
             failure.path.display(),
             failure.message
         )),
@@ -2438,10 +2566,15 @@ mod tests {
         ];
         let cache = history_backup_cache(&entries);
         assert_eq!(cache.len(), 1);
-        let (directory, files) = &cache[&0];
-        assert_eq!(directory, &backup);
+        let folder = &cache[&0];
+        assert_eq!(folder.directory, backup);
         assert_eq!(
-            files
+            folder.health,
+            rbu_core::junk::BackupHealth::LegacyUnverified
+        );
+        assert_eq!(
+            folder
+                .files
                 .iter()
                 .map(|path| path.file_name().unwrap().to_string_lossy().into_owned())
                 .collect::<Vec<_>>(),
@@ -2466,6 +2599,7 @@ mod tests {
         match busy_rejection(
             GuiCommand::RestoreRegistryBackup {
                 directory: PathBuf::from("backup"),
+                allow_legacy_unverified: false,
             },
             "busy",
         ) {
@@ -3347,5 +3481,66 @@ mod tests {
         let loaded = load_import_file(&rbul, &apps).unwrap();
         assert!(!loaded.is_bcul);
         assert_eq!(loaded.resolution.selected, vec![0]);
+    }
+
+    #[test]
+    fn cli_target_resolves_unique_owner_and_rejects_unsafe_paths() {
+        use rbu_core::AppSource;
+        let dir = tempfile::tempdir().unwrap();
+        let install = dir.path().join("VendorApp");
+        std::fs::create_dir_all(&install).unwrap();
+        let exe = install.join("app.exe");
+        std::fs::write(&exe, b"exe").unwrap();
+        let mut app = AppEntry::new("vendor-app", "Vendor App", AppSource::Registry);
+        app.install_location = Some(install.clone());
+        let apps = vec![app];
+
+        assert_eq!(
+            resolve_cli_target(&apps, &exe).unwrap(),
+            Some("vendor-app".to_owned())
+        );
+        assert_eq!(
+            resolve_cli_target(&apps, &install).unwrap(),
+            Some("vendor-app".to_owned())
+        );
+        let unowned = dir.path().join("Other");
+        std::fs::create_dir_all(&unowned).unwrap();
+        assert_eq!(resolve_cli_target(&apps, &unowned).unwrap(), None);
+
+        assert!(resolve_cli_target(&apps, &dir.path().join("missing.exe")).is_err());
+        assert!(resolve_cli_target(&apps, &dir.path().join("..").join("escape.exe")).is_err());
+        assert!(
+            resolve_cli_target(&apps, std::path::Path::new(r"\\server\share\app.exe")).is_err()
+        );
+        for raw in [r"//server/share/app.exe", r"//?/C:/app.exe"] {
+            let error = resolve_cli_target(&apps, std::path::Path::new(raw)).unwrap_err();
+            assert!(error.contains("UNC or device"), "{raw}: {error}");
+        }
+        assert!(resolve_cli_target(&apps, std::path::Path::new("relative\\app.exe")).is_err());
+        let control = dir.path().join("bad\nname.exe");
+        assert!(resolve_cli_target(&apps, &control).is_err());
+
+        #[cfg(windows)]
+        {
+            let link = dir.path().join("link.exe");
+            if std::os::windows::fs::symlink_file(&exe, &link).is_ok() {
+                assert!(
+                    resolve_cli_target(&apps, &link).is_err(),
+                    "a reparse-point target must be refused"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn legacy_unverified_backup_restore_requires_confirmation() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("a.reg"),
+            b"Windows Registry Editor Version 5.00\r\n",
+        )
+        .unwrap();
+        let error = restore_registry_backups(dir.path(), false).unwrap_err();
+        assert!(error.to_lowercase().contains("unverified"), "{error}");
     }
 }

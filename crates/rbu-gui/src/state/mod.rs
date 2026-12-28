@@ -1,3 +1,4 @@
+pub mod cli_args;
 pub mod dead_registry;
 pub mod export;
 pub mod filters;

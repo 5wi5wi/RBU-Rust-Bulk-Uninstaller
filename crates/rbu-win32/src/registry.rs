@@ -278,7 +278,7 @@ fn delete_key_parent_access() -> REG_SAM_FLAGS {
 
 impl RegistryWriter for Win32RegistryWriter {
     fn delete_tree(&self, key: &RegistryKey) -> Result<(), RegistryError> {
-        if !rbu_core::safety::registry_tree_removal_allowed(&key.path) {
+        if !rbu_core::safety::registry_tree_removal_allowed(key.hive, &key.path) {
             return Err(RegistryError::new(
                 -1,
                 "Refusing to delete a shared, protected, or malformed registry key",

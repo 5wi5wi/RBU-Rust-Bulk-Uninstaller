@@ -46,8 +46,16 @@ fn init_tracing() {
 
 pub fn run() -> eframe::Result {
     init_tracing();
-    let restore = state::restart::restore_path_from_args(std::env::args_os().skip(1))
-        .and_then(|path| state::restart::load_once(&path));
+    let parsed = state::cli_args::parse_cli_args(std::env::args_os().skip(1));
+    let (restore, target, launch_error) = match parsed {
+        Ok(args) => (
+            args.restore_state
+                .and_then(|path| state::restart::load_once(&path)),
+            args.target_path,
+            None,
+        ),
+        Err(error) => (None, None, Some(format!("Ignored command line: {error}"))),
+    };
     // The window is created before the engine worker exists, so its placement is
     // read here and applied to the viewport builder. The rest of the saved UI
     // state is read here too and handed to `RbuApp`, so the first frame already
@@ -85,6 +93,15 @@ pub fn run() -> eframe::Result {
     eframe::run_native(
         "RBU - Rust Bulk Uninstaller",
         options,
-        Box::new(move |cc| Ok(Box::new(RbuApp::new(cc, restore, window, saved)))),
+        Box::new(move |cc| {
+            Ok(Box::new(RbuApp::new(
+                cc,
+                restore,
+                window,
+                saved,
+                target,
+                launch_error,
+            )))
+        }),
     )
 }

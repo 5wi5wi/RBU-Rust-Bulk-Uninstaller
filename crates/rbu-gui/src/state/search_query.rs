@@ -300,6 +300,58 @@ impl SearchQuery {
         !matches!(self.matcher, Matcher::All)
     }
 
+    /// Byte ranges in `text` matched by this query for a Name/Publisher cell.
+    /// Empty when not searching, inverted, or when the query targets another
+    /// field. Contains/Exact/Regex are all supported.
+    pub fn highlight_ranges(&self, field: SearchField, text: &str) -> Vec<Range<usize>> {
+        if !self.is_filtering()
+            || self.options.invert
+            || !matches!(field, SearchField::Name | SearchField::Publisher)
+            || (self.options.field != SearchField::Any && self.options.field != field)
+        {
+            return Vec::new();
+        }
+        let mut ranges: Vec<Range<usize>> = Vec::new();
+        match &self.matcher {
+            Matcher::All => {}
+            Matcher::ContainsAny { terms, .. } => {
+                for term in terms {
+                    find_case_insensitive_all(text, term, &mut ranges);
+                }
+            }
+            Matcher::ContainsField { needle } => {
+                find_case_insensitive_all(text, needle, &mut ranges);
+            }
+            Matcher::ExactAny { needle } | Matcher::ExactField { needle } => {
+                if eq_ignore_case_mapped(text, needle) && !text.is_empty() {
+                    ranges.push(0..text.len());
+                }
+            }
+            Matcher::RegexAny { regex } | Matcher::RegexField { regex } => {
+                for matched in regex.find_iter(text) {
+                    if matched.start() < matched.end() {
+                        ranges.push(matched.start()..matched.end());
+                    }
+                }
+            }
+        }
+        ranges.sort_by_key(|range| (range.start, range.end));
+        let mut merged: Vec<Range<usize>> = Vec::with_capacity(ranges.len());
+        for range in ranges {
+            if range.start >= range.end || range.end > text.len() {
+                continue;
+            }
+            if let Some(last) = merged.last_mut() {
+                if range.start <= last.end {
+                    last.end = last.end.max(range.end);
+                    continue;
+                }
+            }
+            merged.push(range);
+        }
+        merged
+    }
+
     pub(crate) fn matches_prepared(&self, app: &AppEntry, fields: &PreparedSearchFields) -> bool {
         self.match_rank_prepared(app, fields).is_some()
     }
@@ -374,6 +426,55 @@ impl SearchQuery {
         } else {
             matched
         }
+    }
+}
+
+fn eq_ignore_case_mapped(text: &str, needle_lower: &str) -> bool {
+    lowercase_with_byte_map(text).0 == needle_lower
+}
+
+fn lowercase_with_byte_map(text: &str) -> (String, Vec<(usize, usize)>) {
+    let mut lower = String::with_capacity(text.len());
+    let mut map: Vec<(usize, usize)> = Vec::with_capacity(text.len());
+    for (start, ch) in text.char_indices() {
+        let end = start + ch.len_utf8();
+        for lowered in ch.to_lowercase() {
+            let lowered_start = lower.len();
+            lower.push(lowered);
+            for _ in lowered_start..lower.len() {
+                map.push((start, end));
+            }
+        }
+    }
+    (lower, map)
+}
+
+fn find_case_insensitive_all(text: &str, needle_lower: &str, ranges: &mut Vec<Range<usize>>) {
+    if needle_lower.is_empty() || text.is_empty() {
+        return;
+    }
+    if text.is_ascii() && needle_lower.is_ascii() {
+        let haystack = text.to_ascii_lowercase();
+        let mut offset = 0;
+        while let Some(found) = haystack[offset..].find(needle_lower) {
+            let start = offset + found;
+            let end = start + needle_lower.len();
+            ranges.push(start..end);
+            offset = end.max(start + 1);
+        }
+        return;
+    }
+    let (haystack, map) = lowercase_with_byte_map(text);
+    let mut offset = 0;
+    while let Some(found) = haystack[offset..].find(needle_lower) {
+        let start = offset + found;
+        let end = start + needle_lower.len();
+        if let (Some((orig_start, _)), Some((_, orig_end))) =
+            (map.get(start), map.get(end.saturating_sub(1)))
+        {
+            ranges.push(*orig_start..*orig_end);
+        }
+        offset = end.max(start + 1);
     }
 }
 
@@ -975,5 +1076,78 @@ mod tests {
         assert_eq!(rank("vsc"), Some(MatchRank::Subsequence));
         assert!(parse("vsc", SearchField::Any, SearchMode::Contains, false)
             .matches(&entry, None, None, "Registry"));
+    }
+
+    #[test]
+    fn highlight_ranges_cover_contains_exact_and_regex_for_name_and_publisher() {
+        let name = parse("alp", SearchField::Name, SearchMode::Contains, false);
+        assert_eq!(
+            name.highlight_ranges(SearchField::Name, "Alpha App"),
+            vec![0..3]
+        );
+        assert!(name
+            .highlight_ranges(SearchField::Publisher, "Acme")
+            .is_empty());
+        assert_eq!(
+            parse("ALPHA", SearchField::Name, SearchMode::Contains, false)
+                .highlight_ranges(SearchField::Name, "Alpha"),
+            vec![0..5]
+        );
+
+        let any = parse("alp ha", SearchField::Any, SearchMode::Contains, false);
+        assert_eq!(any.highlight_ranges(SearchField::Name, "Alpha"), vec![0..5]);
+
+        let exact = parse("alpha", SearchField::Name, SearchMode::Exact, false);
+        assert_eq!(
+            exact.highlight_ranges(SearchField::Name, "ALPHA"),
+            vec![0..5]
+        );
+        assert!(exact
+            .highlight_ranges(SearchField::Name, "Alpha App")
+            .is_empty());
+
+        let publisher = parse("acme", SearchField::Publisher, SearchMode::Contains, false);
+        assert_eq!(
+            publisher.highlight_ranges(SearchField::Publisher, "Acme Corp"),
+            vec![0..4]
+        );
+        assert!(publisher
+            .highlight_ranges(SearchField::Publisher, "Other")
+            .is_empty());
+
+        let regex = parse(r"al\w+", SearchField::Name, SearchMode::Regex, false);
+        assert_eq!(
+            regex.highlight_ranges(SearchField::Name, "Alpha Beta"),
+            vec![0..5]
+        );
+        let regex_pub = parse("acme", SearchField::Publisher, SearchMode::Regex, false);
+        assert_eq!(
+            regex_pub.highlight_ranges(SearchField::Publisher, "Acme+Inc"),
+            vec![0..4]
+        );
+
+        // Other fields, inversion, and empty queries never highlight.
+        assert!(
+            parse("alpha", SearchField::Path, SearchMode::Contains, false)
+                .highlight_ranges(SearchField::Name, "Alpha")
+                .is_empty()
+        );
+        assert!(
+            parse("alpha", SearchField::Name, SearchMode::Contains, true)
+                .highlight_ranges(SearchField::Name, "Alpha")
+                .is_empty()
+        );
+        assert!(parse("   ", SearchField::Name, SearchMode::Contains, false)
+            .highlight_ranges(SearchField::Name, "Alpha")
+            .is_empty());
+    }
+
+    #[test]
+    fn highlight_ranges_handle_unicode_case_folding() {
+        let query = parse("äp", SearchField::Name, SearchMode::Contains, false);
+        assert_eq!(
+            query.highlight_ranges(SearchField::Name, "Äpfel"),
+            vec![0..3]
+        );
     }
 }

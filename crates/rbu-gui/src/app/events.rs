@@ -147,7 +147,25 @@ impl RbuApp {
                         self.request_startup_load();
                     }
                     self.sync_windows_component_filters();
+                    if let Some(target) = self.pending_target.take() {
+                        if self
+                            .command_tx
+                            .send(GuiCommand::ResolveStartupTarget { path: target })
+                            .is_err()
+                        {
+                            self.set_error("The engine worker is not running.");
+                        }
+                    }
                 }
+                GuiEvent::StartupTargetResolved { path, result } => match result {
+                    Ok(Some(app_id)) => {
+                        self.focus_matched_apps(&[app_id]);
+                    }
+                    Ok(None) => {
+                        self.set_status(format!("No installed app matches {path}"));
+                    }
+                    Err(message) => self.set_error(message),
+                },
                 GuiEvent::WindowsComponentsLoaded { source, report } => {
                     let count = report.apps.len();
                     match source {
@@ -742,6 +760,8 @@ mod tests {
             window_handle: 0,
             queue_dry_run: false,
             completion_notified: false,
+            pending_target: None,
+            context_menu_enabled: false,
         };
         (app, event_tx, command_rx)
     }
@@ -2413,5 +2433,42 @@ mod tests {
         assert!(app.windows_updates_loaded);
         assert_eq!(app.model.apps.len(), 3);
         assert_eq!(app.model.filters, expected_filters);
+    }
+
+    #[test]
+    fn startup_target_event_selects_focuses_and_opens_inspector() {
+        let ctx = egui::Context::default();
+        let (mut app, event_tx) = test_app(&ctx);
+        app.model.set_apps(vec![
+            AppEntry::new("alpha", "Alpha", AppSource::Registry),
+            AppEntry::new("beta", "Beta", AppSource::Registry),
+        ]);
+        event_tx
+            .send(GuiEvent::StartupTargetResolved {
+                path: r"C:\Apps\Alpha\alpha.exe".to_owned(),
+                result: Ok(Some("alpha".to_owned())),
+            })
+            .unwrap();
+        app.drain_events(&ctx);
+        assert_eq!(app.model.focused.as_deref(), Some("alpha"));
+        assert!(app.model.selected.contains("alpha"));
+        assert_eq!(
+            app.model.focused_app().map(|app| app.id.as_str()),
+            Some("alpha")
+        );
+
+        event_tx
+            .send(GuiEvent::StartupTargetResolved {
+                path: r"C:\Other\thing.exe".to_owned(),
+                result: Ok(None),
+            })
+            .unwrap();
+        app.drain_events(&ctx);
+        let status = app
+            .status
+            .as_ref()
+            .expect("unowned target sets a clean notice");
+        assert!(!status.error, "unowned target is a notice, not an error");
+        assert!(status.text.contains("No installed app matches"));
     }
 }

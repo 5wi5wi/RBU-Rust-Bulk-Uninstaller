@@ -302,12 +302,20 @@ pub fn show_panel(
             let mut options_changed = false;
             let _ = ui.scope(|ui| {
                 ui.set_width(row_width);
+                let hidden_installed = model.hidden_count();
+                let total = if model.show_hidden {
+                    hidden_installed
+                } else {
+                    model.apps.len().saturating_sub(hidden_installed)
+                };
+                let shown = model.visible_count();
                 let search_response = crate::ui::toolbar::sidebar_search_field(
                     ui,
                     search_id,
                     &mut model.search,
                     "Search apps, publishers, paths…",
                     focus_search,
+                    Some((shown, total)),
                 );
                 search_changed = search_response.changed();
                 // At 200–240px the picker labels plus their icon/padding chrome
@@ -387,10 +395,6 @@ pub fn show_panel(
                     {
                         model.search_options.invert = !model.search_options.invert;
                         options_changed = true;
-                    }
-                    if !model.search.is_empty() && ghost_button(ui, "Clear").clicked() {
-                        model.search.clear();
-                        search_changed = true;
                     }
                 });
                 if let Some(error) = &model.search_error {

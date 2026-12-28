@@ -1,7 +1,7 @@
 //! Registry denylist with one narrow exception for uninstall keys.
 
 use crate::model::AppEntry;
-use crate::ports::RegistryKey;
+use crate::ports::{RegistryHive, RegistryKey};
 use crate::safety::RegistryRole;
 use crate::util::{app_name_variants, is_publisher_name, normalize_name_key};
 
@@ -135,7 +135,18 @@ fn invalid_registry_path_reason(path: &str) -> Option<String> {
 /// Direct children of the Windows Uninstall roots are the one protected-tree
 /// exception; deletion always removes that specific child, never the shared
 /// Uninstall root or any parent above it.
-pub fn registry_tree_removal_allowed(path: &str) -> bool {
+pub fn registry_tree_removal_allowed(hive: RegistryHive, path: &str) -> bool {
+    // RBU's own per-user Explorer verbs are the one Software\Classes exception;
+    // only the exact three HKCU RBUUninstall subkeys are allowed, never HKLM or
+    // their parents. Checked before generic validation because `*` is otherwise
+    // an unsafe segment.
+    if hive == RegistryHive::Hkcu
+        && crate::footprint::CONTEXT_MENU_VERB_PATHS
+            .iter()
+            .any(|verb| path.eq_ignore_ascii_case(&format!("Software\\Classes\\{verb}")))
+    {
+        return true;
+    }
     if invalid_registry_path_reason(path).is_some() {
         return false;
     }
@@ -408,5 +419,32 @@ mod tests {
                 .is_some(),
             "a top-level publisher root remains blocked"
         );
+    }
+
+    #[test]
+    fn context_menu_allowlist_is_hkcu_only_and_allows_star_verb() {
+        for verb in crate::footprint::CONTEXT_MENU_VERB_PATHS {
+            let path = format!(r"Software\Classes\{verb}");
+            assert!(
+                registry_tree_removal_allowed(RegistryHive::Hkcu, &path),
+                "HKCU {path} must be removable"
+            );
+            assert!(
+                !registry_tree_removal_allowed(RegistryHive::Hklm, &path),
+                "HKLM {path} must be refused"
+            );
+        }
+        assert!(registry_tree_removal_allowed(
+            RegistryHive::Hkcu,
+            r"Software\Classes\*\shell\RBUUninstall"
+        ));
+        assert!(!registry_tree_removal_allowed(
+            RegistryHive::Hkcu,
+            r"Software/Classes/*/shell/RBUUninstall"
+        ));
+        assert!(!registry_tree_removal_allowed(
+            RegistryHive::Hkcu,
+            r"Software\Classes\*\shell\RBUUninstall\child"
+        ));
     }
 }

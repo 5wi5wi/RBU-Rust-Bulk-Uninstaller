@@ -146,6 +146,10 @@ pub struct RbuApp {
     queue_dry_run: bool,
     /// Guards the once-per-finished-queue completion cue.
     completion_notified: bool,
+    /// CLI path target waiting for the initial catalog to load.
+    pending_target: Option<std::path::PathBuf>,
+    /// Opt-in per-user Explorer context menu verb state.
+    context_menu_enabled: bool,
 }
 
 /// The persisted UI state, applied before the first frame so the worker's
@@ -174,6 +178,7 @@ struct SavedUiState {
     flash_taskbar: bool,
     completion_chime: bool,
     onboarding_completed: bool,
+    context_menu_enabled: bool,
 }
 
 impl SavedUiState {
@@ -209,6 +214,7 @@ impl SavedUiState {
             completion_chime,
             onboarding_completed,
             app_tags,
+            context_menu_enabled,
             ..
         } = state;
         let mut model = AppListModel::default();
@@ -245,6 +251,7 @@ impl SavedUiState {
             flash_taskbar,
             completion_chime,
             onboarding_completed,
+            context_menu_enabled,
         }
     }
 }
@@ -255,8 +262,11 @@ impl RbuApp {
         restore: Option<RestartState>,
         window: Option<WindowPlacement>,
         state: PersistedState,
+        target: Option<std::path::PathBuf>,
+        launch_error: Option<String>,
     ) -> Self {
         let saved = SavedUiState::from_persisted(state);
+        let saved_context_menu = saved.context_menu_enabled;
         theme::install_fonts(&cc.egui_ctx);
         let (command_tx, event_rx) = worker::spawn(cc.egui_ctx.clone());
         let icon_service = IconService::spawn(cc.egui_ctx.clone());
@@ -304,7 +314,11 @@ impl RbuApp {
             elevated: false,
             warnings: Vec::new(),
             provider_failures: Vec::new(),
-            status: None,
+            status: launch_error.map(|text| StatusMessage {
+                text,
+                error: true,
+                at: Instant::now(),
+            }),
             startup: StartupUiState::default(),
             wizard: WizardState::default(),
             tools: ToolsState::default(),
@@ -361,6 +375,8 @@ impl RbuApp {
             window_handle: 0,
             queue_dry_run: false,
             completion_notified: false,
+            pending_target: target,
+            context_menu_enabled: saved_context_menu,
         }
     }
 

@@ -251,6 +251,8 @@ mod tests {
             window_handle: 0,
             queue_dry_run: false,
             completion_notified: false,
+            pending_target: None,
+            context_menu_enabled: false,
         }
     }
 

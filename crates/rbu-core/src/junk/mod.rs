@@ -11,7 +11,12 @@ pub use registrations::{Registration, TaskFolders};
 mod selection;
 pub use selection::{CleanupChoice, FolderSelection, Mark};
 
-pub use backup::{BackupEntry, BackupManifest, RegistryBackup};
+pub use backup::{
+    inspect_backup_directory, is_lowercase_sha256_hex, legacy_backup_files,
+    validate_manifest_file_name, verify_backup_directory, BackupEntry, BackupHealth,
+    BackupManifest, RegistryBackup, VerifiedBackup, VerifiedBackupFile, BACKUP_MANIFEST_FILE,
+    BACKUP_MANIFEST_VERSION, MAX_BACKUP_FILES,
+};
 pub use cleanup::{
     CleanupEngine, CleanupOptions, CleanupReport, CleanupResult, CleanupStatus, CleanupSummary,
     ScheduledOnRebootSummary,

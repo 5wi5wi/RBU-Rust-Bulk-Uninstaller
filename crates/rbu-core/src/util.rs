@@ -1,6 +1,6 @@
 use std::borrow::Cow;
 use std::collections::HashMap;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf, Prefix};
 
 use time::{Date, Month};
 
@@ -42,6 +42,21 @@ pub fn normalize_path_key(path: &Path) -> String {
         key.pop();
     }
     key
+}
+
+/// Whether `path` is a UNC, device, verbatim, or other non-disk path.
+///
+/// Also rejects leading `//` spellings so a forward-slash UNC/device path is
+/// refused before any filesystem call.
+pub fn is_non_disk_path(path: &Path) -> bool {
+    let text = path.to_string_lossy();
+    if text.starts_with("//") || text.starts_with(r"\\") {
+        return true;
+    }
+    path.components().any(|component| match component {
+        Component::Prefix(prefix) => !matches!(prefix.kind(), Prefix::Disk(_)),
+        _ => false,
+    })
 }
 
 /// Remove a Win32 namespace prefix when it names the same file as a normal path.

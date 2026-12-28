@@ -17,7 +17,7 @@ pub use assets::{
     AssetKind, InstallMode, InstallScope, PlanError, ReleaseAsset, UpdatePlan, CHECKSUMS_ASSET,
 };
 pub use checksums::{expected_digest, parse_checksums};
-pub use digest::{sha256_file, Sha256Digest};
+pub use digest::{sha256_bytes, sha256_file, Sha256Digest};
 pub use redirect::{is_redirect_status, resolve_redirect, RedirectError, MAX_REDIRECT_HOPS};
 pub use release::{
     parse_latest_release, valid_release_url, UpdateInfo, Version, RELEASES_URL, RELEASE_API_URL,

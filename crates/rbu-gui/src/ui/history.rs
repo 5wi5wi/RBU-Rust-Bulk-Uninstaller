@@ -8,7 +8,9 @@ use std::sync::mpsc::Sender;
 use egui::{Align, CornerRadius, Id, Layout, Margin, Rect, RichText, Stroke, Vec2};
 use egui_extras::{Column, TableBuilder};
 
-use crate::state::history::{HistoryView, RemovalOutcome, UninstallHistory, UninstallHistoryEntry};
+use crate::state::history::{
+    BackupFolder, HistoryView, RemovalOutcome, UninstallHistory, UninstallHistoryEntry,
+};
 use crate::state::view_model::format_size;
 use crate::theme;
 use crate::ui::toolbar::filter_field;
@@ -17,6 +19,7 @@ use crate::ui::{
     secondary_button, Tone,
 };
 use crate::worker::GuiCommand;
+use rbu_core::junk::BackupHealth;
 
 /// Wider than the other modals because the history table needs five columns.
 const MODAL_MAX_WIDTH: f32 = 680.0;
@@ -49,8 +52,8 @@ pub struct HistoryUiState {
     pub restoring: bool,
     /// One-line result of the last restore, kept beside the path it touched.
     notice: Option<String>,
-    /// Backup folder and its `.reg` files, for each entry that has them.
-    backups: BTreeMap<usize, (PathBuf, Vec<PathBuf>)>,
+    /// Backup folder, its `.reg` files, and trust health for each entry.
+    backups: BTreeMap<usize, BackupFolder>,
     /// A worker snapshot has been installed since the last open/clear, so the
     /// modal may preselect from it. Painting never probes folders itself.
     backups_ready: bool,
@@ -95,7 +98,7 @@ impl HistoryUiState {
     ///
     /// Pruning runs here too: a folder the worker no longer finds drops the
     /// selection (and any armed restore) in the same drain that installs it.
-    pub fn install_backups(&mut self, backups: BTreeMap<usize, (PathBuf, Vec<PathBuf>)>) {
+    pub fn install_backups(&mut self, backups: BTreeMap<usize, BackupFolder>) {
         self.backups = backups;
         self.backups_ready = true;
         self.prune_selection();
@@ -134,8 +137,14 @@ impl HistoryUiState {
     /// Folder and `.reg` files of the selected entry.
     pub fn selected_backup(&self) -> Option<(&Path, &[PathBuf])> {
         let index = self.selected?;
-        let (directory, files) = self.backups.get(&index)?;
-        Some((directory.as_path(), files.as_slice()))
+        let folder = self.backups.get(&index)?;
+        Some((folder.directory.as_path(), folder.files.as_slice()))
+    }
+
+    /// Manifest trust state of the selected backup folder.
+    pub fn selected_health(&self) -> Option<&BackupHealth> {
+        let index = self.selected?;
+        Some(&self.backups.get(&index)?.health)
     }
 
     /// Whether the worker's cache found a usable backup for this row.
@@ -487,6 +496,20 @@ fn backup_strip(
     let directory = directory.to_path_buf();
     let path_text = directory.display().to_string();
     let count = files.len();
+    let unverified = matches!(
+        state.selected_health(),
+        Some(BackupHealth::LegacyUnverified)
+    );
+    let restore_label = if unverified {
+        "Restore unverified .reg"
+    } else {
+        "Restore .reg"
+    };
+    let confirm_label = if unverified {
+        "Confirm unverified restore"
+    } else {
+        "Confirm restore"
+    };
 
     egui::Frame::new()
         .fill(tokens.well)
@@ -526,10 +549,10 @@ fn backup_strip(
                         );
                     } else if state.restore_armed {
                         if restore_blocked {
-                            ui.add_enabled_ui(false, |ui| danger_button(ui, "Confirm restore"))
+                            ui.add_enabled_ui(false, |ui| danger_button(ui, confirm_label))
                                 .inner
                                 .on_hover_text("Wait for the current uninstall run to finish");
-                        } else if danger_button(ui, "Confirm restore").clicked() {
+                        } else if danger_button(ui, confirm_label).clicked() {
                             restore = true;
                         }
                         if ghost_button(ui, "Keep").clicked() {
@@ -539,7 +562,7 @@ fn backup_strip(
                         // Reading history and opening the backup folder stay
                         // available mid-run; only the restore is gated, since
                         // the worker rejects it while a queue is active.
-                        ui.add_enabled_ui(false, |ui| secondary_button(ui, "Restore .reg"))
+                        ui.add_enabled_ui(false, |ui| secondary_button(ui, restore_label))
                             .inner
                             .on_hover_text("Wait for the current uninstall run to finish");
                         if secondary_button(ui, "Open backup")
@@ -551,10 +574,12 @@ fn backup_strip(
                             });
                         }
                     } else {
-                        if secondary_button(ui, "Restore .reg")
-                            .on_hover_text(
-                                "Import these registry backups with reg.exe; nothing is deleted",
-                            )
+                        if secondary_button(ui, restore_label)
+                            .on_hover_text(if unverified {
+                                "Unverified legacy backup: no SHA-256 manifest exists; restore requires explicit confirmation"
+                            } else {
+                                "Import manifest-verified registry backups with reg.exe; nothing is deleted"
+                            })
                             .clicked()
                         {
                             state.restore_armed = true;
@@ -572,12 +597,22 @@ fn backup_strip(
                 });
             });
 
+            if unverified {
+                ui.add_space(4.0);
+                notice(
+                    ui,
+                    Tone::Warning,
+                    "Unverified backup: this folder has no SHA-256 manifest. The .reg files cannot be authenticated; confirm explicitly before restoring.",
+                );
+            }
+
             if restore && !restore_blocked {
                 state.restoring = true;
                 state.restore_armed = false;
                 if commands
                     .send(GuiCommand::RestoreRegistryBackup {
                         directory: directory.clone(),
+                        allow_legacy_unverified: unverified,
                     })
                     .is_err()
                 {
@@ -870,12 +905,39 @@ mod tests {
         })
     }
 
-    /// A history whose newest run wrote two `.reg` backups.
+    fn write_manifest(backup: &Path) {
+        let mut entries = Vec::new();
+        for name in ["key-1.reg", "key-2.reg"] {
+            let bytes = std::fs::read(backup.join(name)).unwrap();
+            entries.push(serde_json::json!({
+                "hive": "hkcu",
+                "view": "native64",
+                "key": "Software\\Acme",
+                "file": name,
+                "note": "",
+                "bytes": bytes.len(),
+                "sha256": rbu_core::update::sha256_bytes(&bytes),
+            }));
+        }
+        let manifest = serde_json::json!({
+            "version": 2,
+            "created_unix": 1_700_000_000i64,
+            "entries": entries,
+        });
+        std::fs::write(
+            backup.join("manifest.json"),
+            serde_json::to_vec_pretty(&manifest).unwrap(),
+        )
+        .unwrap();
+    }
+
+    /// A history whose newest run wrote two manifest-verified `.reg` backups.
     fn with_backup(dir: &Path) -> (UninstallHistory, std::path::PathBuf) {
         let backup = dir.join("backups").join("gui-uninstall-1700000000");
         std::fs::create_dir_all(&backup).unwrap();
         std::fs::write(backup.join("key-1.reg"), b"Windows Registry Editor").unwrap();
         std::fs::write(backup.join("key-2.reg"), b"Windows Registry Editor").unwrap();
+        write_manifest(&backup);
         let mut history = UninstallHistory::load(dir.join("uninstall-history.json"));
         // `record` reverses the batch, so the last entry becomes row 0.
         history
@@ -909,8 +971,8 @@ mod tests {
             .enumerate()
             .filter_map(|(index, entry)| {
                 let directory = entry.backup_dir.as_deref()?;
-                let files = crate::state::history::backup_reg_files(directory);
-                (!files.is_empty()).then(|| (index, (directory.to_path_buf(), files)))
+                crate::state::history::inspect_backup_folder(directory)
+                    .map(|folder| (index, folder))
             })
             .collect();
         state.install_backups(backups);
@@ -1207,6 +1269,8 @@ mod tests {
         // With the folder back, arming swaps the pair for a confirmation.
         std::fs::create_dir_all(&backup).unwrap();
         std::fs::write(backup.join("key-1.reg"), b"x").unwrap();
+        std::fs::write(backup.join("key-2.reg"), b"x").unwrap();
+        write_manifest(&backup);
         let mut state = HistoryUiState {
             open: true,
             selected: Some(0),
@@ -1283,6 +1347,47 @@ mod tests {
         assert!(!state.restore_armed);
         assert!(state.selected_backup().is_none());
         assert!(!state.has_backup(0));
+    }
+
+    #[test]
+    fn legacy_unhashed_backup_shows_unverified_warning_and_requires_confirmation() {
+        for theme_setting in THEMES {
+            let dir = tempfile::tempdir().unwrap();
+            let (mut history, backup) = with_backup(dir.path());
+            std::fs::remove_file(backup.join("manifest.json")).unwrap();
+            let mut state = HistoryUiState {
+                open: true,
+                ..HistoryUiState::default()
+            };
+            install_cache(&mut state, &history);
+            let shapes = paint_modal(theme_setting, &mut history, &mut state);
+            assert_eq!(
+                state.selected_health(),
+                Some(&BackupHealth::LegacyUnverified)
+            );
+            let painted = texts(&shapes);
+            let has = |needle: &str| painted.iter().any(|(text, _)| text.contains(needle));
+            assert!(
+                has("Unverified backup"),
+                "{theme_setting:?}: legacy backup missing unverified warning: {painted:?}"
+            );
+            assert!(
+                painted
+                    .iter()
+                    .any(|(text, _)| text == "Restore unverified .reg"),
+                "{theme_setting:?}: legacy restore action must be labelled unverified"
+            );
+
+            state.restore_armed = true;
+            let shapes = paint_modal(theme_setting, &mut history, &mut state);
+            let painted = texts(&shapes);
+            assert!(
+                painted
+                    .iter()
+                    .any(|(text, _)| text == "Confirm unverified restore"),
+                "{theme_setting:?}: unverified restore needs explicit confirmation"
+            );
+        }
     }
 
     #[test]

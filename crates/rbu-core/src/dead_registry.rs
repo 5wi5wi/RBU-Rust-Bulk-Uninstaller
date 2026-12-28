@@ -108,7 +108,7 @@ fn remove_one(
         .registry_key
         .as_ref()
         .expect("dead registry entry has a key");
-    if !crate::safety::registry_tree_removal_allowed(&key.path) {
+    if !crate::safety::registry_tree_removal_allowed(key.hive, &key.path) {
         result.error = Some("registry key path is not safe to delete".into());
         return result;
     }

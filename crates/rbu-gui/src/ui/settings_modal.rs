@@ -27,6 +27,7 @@ pub struct SettingsModalOutput {
     pub post_uninstall_command: String,
     pub flash_taskbar: bool,
     pub completion_chime: bool,
+    pub context_menu_enabled: bool,
     /// "Add folder…" was clicked; the app asks the worker to open the native
     /// folder picker.
     pub add_folder: bool,
@@ -85,6 +86,7 @@ struct SettingsDraft {
     post_uninstall_command: String,
     flash_taskbar: bool,
     completion_chime: bool,
+    context_menu_enabled: bool,
 }
 
 fn hook_error(command: &str) -> Option<String> {
@@ -390,6 +392,23 @@ fn show_right_column(
             .size(11.0)
             .color(tokens.text_faint),
     );
+
+    ui.add_space(12.0);
+    section_title(ui, "Explorer integration");
+    ui.add_space(4.0);
+    if toggle_row(
+        ui,
+        &mut draft.context_menu_enabled,
+        "Uninstall with RBU in Explorer",
+        "Per-user only (HKCU): adds RBU's context-menu verbs for files, folders and shortcuts. Off removes only RBU's own verbs.",
+    ) {
+        *dirty = true;
+    }
+    ui.label(
+        RichText::new("Current user only. No administrator rights; turns off cleanly.")
+            .size(11.0)
+            .color(tokens.text_faint),
+    );
 }
 
 /// Renders the Settings modal while `*open` is true. Esc/backdrop/Done closes it.
@@ -407,6 +426,7 @@ pub fn show(
     post_uninstall_command: &mut String,
     flash_taskbar: &mut bool,
     completion_chime: &mut bool,
+    context_menu_enabled: &mut bool,
     theme: ThemeSetting,
 ) -> SettingsModalOutput {
     let pre_draft_id = Id::new(SETTINGS_MODAL_ID).with("pre-hook-draft");
@@ -427,6 +447,7 @@ pub fn show(
             post_uninstall_command: post_uninstall_command.clone(),
             flash_taskbar: *flash_taskbar,
             completion_chime: *completion_chime,
+            context_menu_enabled: *context_menu_enabled,
             add_folder: false,
             folders_changed: false,
         };
@@ -449,6 +470,7 @@ pub fn show(
         post_uninstall_command: post_draft,
         flash_taskbar: *flash_taskbar,
         completion_chime: *completion_chime,
+        context_menu_enabled: *context_menu_enabled,
     };
     let mut dirty = false;
     let mut add_folder = false;
@@ -535,6 +557,7 @@ pub fn show(
         }
         *flash_taskbar = draft.flash_taskbar;
         *completion_chime = draft.completion_chime;
+        *context_menu_enabled = draft.context_menu_enabled;
     }
     if close_requested || close_clicked {
         *open = false;
@@ -559,6 +582,7 @@ pub fn show(
         post_uninstall_command: post_uninstall_command.clone(),
         flash_taskbar: *flash_taskbar,
         completion_chime: *completion_chime,
+        context_menu_enabled: *context_menu_enabled,
         add_folder,
         folders_changed,
     }
@@ -592,6 +616,7 @@ mod tests {
         let mut post = String::new();
         let mut flash = true;
         let mut chime = false;
+        let mut context_menu = false;
         show(
             ctx,
             open,
@@ -605,6 +630,7 @@ mod tests {
             &mut post,
             &mut flash,
             &mut chime,
+            &mut context_menu,
             ThemeSetting::System,
         )
     }
@@ -928,6 +954,7 @@ mod tests {
                 let mut post = "powershell.exe -File after.ps1".to_string();
                 let mut flash = true;
                 let mut chime = true;
+                let mut context_menu = false;
                 let _ = show(
                     ui.ctx(),
                     &mut open,
@@ -941,6 +968,7 @@ mod tests {
                     &mut post,
                     &mut flash,
                     &mut chime,
+                    &mut context_menu,
                     theme,
                 );
             });
@@ -1060,6 +1088,7 @@ mod tests {
             let mut post = initial_post.clone();
             let mut flash = true;
             let mut chime = false;
+            let mut context_menu = false;
 
             let mut run = |ctx: &Context,
                            events: Vec<Event>|
@@ -1085,6 +1114,7 @@ mod tests {
                             &mut post,
                             &mut flash,
                             &mut chime,
+                            &mut context_menu,
                             ThemeSetting::Light,
                         );
                     },
@@ -1237,6 +1267,7 @@ mod tests {
             let mut post = initial_post.clone();
             let mut flash = true;
             let mut chime = false;
+            let mut context_menu = false;
             let mut run = |ctx: &Context,
                            events: Vec<Event>|
              -> (egui::FullOutput, SettingsModalOutput, bool) {
@@ -1261,6 +1292,7 @@ mod tests {
                             &mut post,
                             &mut flash,
                             &mut chime,
+                            &mut context_menu,
                             ThemeSetting::Light,
                         );
                     },
@@ -1372,6 +1404,7 @@ mod tests {
         let mut post = String::new();
         let mut flash = true;
         let mut chime = false;
+        let mut context_menu = false;
         let mut run =
             |ctx: &Context, events: Vec<Event>| -> (egui::FullOutput, SettingsModalOutput, bool) {
                 let mut output = SettingsModalOutput::default();
@@ -1395,6 +1428,7 @@ mod tests {
                             &mut post,
                             &mut flash,
                             &mut chime,
+                            &mut context_menu,
                             ThemeSetting::Light,
                         );
                     },
@@ -1477,6 +1511,7 @@ mod tests {
                 let mut post = String::new();
                 let mut flash = true;
                 let mut chime = false;
+                let mut context_menu = false;
                 ctx.run_ui(
                     egui::RawInput {
                         screen_rect: Some(egui::Rect::from_min_size(
@@ -1501,6 +1536,7 @@ mod tests {
                             &mut post,
                             &mut flash,
                             &mut chime,
+                            &mut context_menu,
                             theme_setting,
                         );
                     },

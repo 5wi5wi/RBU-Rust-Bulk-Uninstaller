@@ -121,7 +121,9 @@ impl RbuApp {
                         if hidden.clicked() && !self.wizard.open {
                             self.change_tab(Tab::Hidden);
                         }
-                        ui.add_space(6.0);
+                        ui.add_space(4.0);
+                        paint_tools_divider(ui, divider);
+                        ui.add_space(4.0);
                         let menu = ui::tools::menu(
                             ui,
                             &mut self.tools,
@@ -523,6 +525,12 @@ pub(super) fn paint_theme_glyph(ui: &egui::Ui, center: egui::Pos2, theme: ThemeS
     }
 }
 
+/// Subtle 1x16 vertical divider separating view tabs from the Tools menu.
+pub(super) fn paint_tools_divider(ui: &mut egui::Ui, divider: egui::Color32) {
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(1.0, 16.0), egui::Sense::hover());
+    ui.painter().rect_filled(rect, 0.0, divider);
+}
+
 /// Width at which the version label fits next to the full product name.
 pub(super) const FULL_TOP_BAR_WIDTH: f32 = 1180.0;
 /// Width at which the full product name still fits without the version label.
@@ -583,4 +591,39 @@ pub(super) fn top_bar_budget(density: TopBarDensity) -> f32 {
     // Window controls, update/theme/settings triggers, admin control, plus gaps.
     let right_group = 138.0 + 8.0 + 100.0 + 8.0 + 28.0 + 8.0 + 140.0 + 8.0;
     brand + version + chrome + tabs + tools + right_group + update_pill
+}
+
+#[cfg(test)]
+mod tests {
+    use super::paint_tools_divider;
+    use crate::state::settings::ThemeSetting;
+    use crate::test_support::{paint, THEMES};
+
+    #[test]
+    fn tools_divider_is_a_subtle_vertical_rule_between_tabs_and_menu() {
+        for theme_setting in THEMES {
+            let tokens = crate::theme::tokens_for(theme_setting == ThemeSetting::Dark);
+            let shapes = paint(200.0, 60.0, theme_setting, |ui| {
+                ui.horizontal(|ui| {
+                    let _ = ui.label("Hidden");
+                    paint_tools_divider(ui, tokens.divider);
+                    let _ = ui.label("Tools");
+                });
+            });
+            let rule = shapes.iter().find_map(|clipped| match &clipped.shape {
+                egui::Shape::Rect(rect)
+                    if (rect.rect.width() - 1.0).abs() < 0.01
+                        && (rect.rect.height() - 16.0).abs() < 0.01
+                        && rect.fill == tokens.divider =>
+                {
+                    Some(rect.rect)
+                }
+                _ => None,
+            });
+            assert!(
+                rule.is_some(),
+                "{theme_setting:?}: vertical divider between view tabs and Tools missing"
+            );
+        }
+    }
 }

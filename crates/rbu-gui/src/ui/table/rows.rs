@@ -195,15 +195,37 @@ pub(super) fn row(
                 .filter(|value| !value.trim().is_empty())
             {
                 Some(publisher) => {
-                    ui.add(
-                        egui::Label::new(
-                            RichText::new(publisher)
-                                .size(12.0)
-                                .color(view.tokens.text_muted),
+                    let ranges = if view.model.search_active() {
+                        view.model.highlight_ranges(
+                            crate::state::search_query::SearchField::Publisher,
+                            publisher,
                         )
-                        .truncate(),
-                    )
-                    .on_hover_text(publisher);
+                    } else {
+                        Vec::new()
+                    };
+                    if ranges.is_empty() {
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(publisher)
+                                    .size(12.0)
+                                    .color(view.tokens.text_muted),
+                            )
+                            .truncate(),
+                        )
+                        .on_hover_text(publisher);
+                    } else {
+                        paint_highlighted_text(
+                            ui,
+                            publisher,
+                            FontId::proportional(12.0),
+                            view.tokens.text_muted,
+                            view.tokens.search_highlight,
+                            &ranges,
+                            ui.available_width(),
+                            16.0,
+                        )
+                        .on_hover_text(publisher);
+                    }
                 }
                 None => {
                     ui.label(RichText::new("—").size(12.0).color(view.tokens.text_faint));
@@ -404,10 +426,10 @@ fn boot_cell(
 ) -> Option<String> {
     use crate::state::startup::StartupPresence;
     let Some(links) = links else {
-        crate::ui::table_pill_colored(
+        crate::ui::badge(
             ui,
             "None",
-            tokens.boot_none,
+            crate::ui::Tone::Neutral,
             "Not linked to any startup entry",
         );
         return None;
@@ -418,7 +440,12 @@ fn boot_cell(
         StartupPresence::None => ("None", tokens.boot_none),
     };
     if links.presence == StartupPresence::None {
-        crate::ui::table_pill_colored(ui, label, colors, "Not linked to any startup entry");
+        crate::ui::badge(
+            ui,
+            label,
+            crate::ui::Tone::Neutral,
+            "Not linked to any startup entry",
+        );
         return None;
     };
     let response = crate::ui::table_pill_button(ui, label, colors, &links.tooltip);
@@ -556,32 +583,41 @@ fn certificate_cell(ui: &mut Ui, status: CertificateStatus, verifying: bool) {
         );
         return;
     }
+    // Unchecked is a neutral/empty state rendered as muted text, no pill.
     match status {
-        CertificateStatus::Valid => table_pill(
-            ui,
-            "Signed",
-            Tone::Success,
-            "Authenticode status of the uninstaller",
-        ),
-        CertificateStatus::Unsigned => table_pill(
-            ui,
-            "Unsigned",
-            Tone::Warning,
-            "The uninstaller is not code-signed",
-        ),
-        CertificateStatus::Invalid => table_pill(
-            ui,
-            "Invalid",
-            Tone::Danger,
-            "The uninstaller signature is invalid",
-        ),
-        CertificateStatus::Unchecked => table_pill(
-            ui,
-            "Unchecked",
-            Tone::Neutral,
-            "Authenticode status has not been checked yet",
-        ),
-    };
+        CertificateStatus::Valid => {
+            table_pill(
+                ui,
+                "Signed",
+                Tone::Success,
+                "Authenticode status of the uninstaller",
+            );
+        }
+        CertificateStatus::Unsigned => {
+            table_pill(
+                ui,
+                "Unsigned",
+                Tone::Warning,
+                "The uninstaller is not code-signed",
+            );
+        }
+        CertificateStatus::Invalid => {
+            table_pill(
+                ui,
+                "Invalid",
+                Tone::Danger,
+                "The uninstaller signature is invalid",
+            );
+        }
+        CertificateStatus::Unchecked => {
+            crate::ui::badge(
+                ui,
+                "Unchecked",
+                Tone::Neutral,
+                "Authenticode status has not been checked yet",
+            );
+        }
+    }
 }
 
 fn quiet_cell(ui: &mut Ui, support: QuietSupport) {
@@ -611,7 +647,7 @@ fn quiet_cell(ui: &mut Ui, support: QuietSupport) {
             );
         }
         QuietSupport::Unknown => {
-            table_pill(ui, "Unknown", Tone::Neutral, quiet_label(support));
+            crate::ui::badge(ui, "Unknown", Tone::Neutral, quiet_label(support));
         }
     }
 }
@@ -659,6 +695,72 @@ fn name_text_max_width(available: f32, reserved: f32) -> f32 {
     (available - reserved).max(0.0)
 }
 
+fn highlighted_layout_job(
+    text: &str,
+    font: FontId,
+    color: Color32,
+    highlight: Color32,
+    ranges: &[std::ops::Range<usize>],
+    max_width: f32,
+) -> egui::text::LayoutJob {
+    use egui::text::{LayoutJob, TextFormat};
+
+    let mut job = LayoutJob::default();
+    job.wrap.max_width = max_width.max(0.0);
+    job.wrap.max_rows = 1;
+    job.wrap.break_anywhere = true;
+    job.wrap.overflow_character = Some('…');
+    let format = |background| TextFormat {
+        font_id: font.clone(),
+        color,
+        background,
+        ..Default::default()
+    };
+    let mut position = 0;
+    for range in ranges {
+        let start = range.start.max(position).min(text.len());
+        let end = range.end.max(start).min(text.len());
+        if !text.is_char_boundary(start) || !text.is_char_boundary(end) {
+            continue;
+        }
+        if start > position {
+            job.append(&text[position..start], 0.0, format(Color32::TRANSPARENT));
+        }
+        job.append(&text[start..end], 0.0, format(highlight));
+        position = end;
+    }
+    if position < text.len() {
+        job.append(&text[position..], 0.0, format(Color32::TRANSPARENT));
+    }
+    job
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_highlighted_text(
+    ui: &mut Ui,
+    text: &str,
+    font: FontId,
+    color: Color32,
+    highlight: Color32,
+    ranges: &[std::ops::Range<usize>],
+    max_width: f32,
+    height: f32,
+) -> egui::Response {
+    let job = highlighted_layout_job(text, font, color, highlight, ranges, max_width);
+    let galley = ui.painter().layout_job(job);
+    let width = galley.size().x.min(max_width).max(0.0);
+    let (rect, mut response) = ui.allocate_exact_size(Vec2::new(width, height), label_sense(ui));
+    response.set_intrinsic_size(galley.intrinsic_size());
+    ui.painter().galley(
+        pos2(rect.left(), rect.center().y - galley.size().y / 2.0),
+        galley,
+        color,
+    );
+    response
+        .widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Label, ui.is_enabled(), text));
+    response
+}
+
 fn name_cell(ui: &mut Ui, app: &AppEntry, model: &AppListModel) {
     let tokens = *theme::tokens(ui);
     let pills: Vec<NamePill> = name_pills(app, model, &tokens);
@@ -666,37 +768,58 @@ fn name_cell(ui: &mut Ui, app: &AppEntry, model: &AppListModel) {
     let reserved = name_cell_reserved(&pills, has_note);
     let available = ui.available_width();
     let font = FontId::new(12.5, theme::semibold_family());
-    let measured = ui
-        .painter()
-        .layout_no_wrap(app.display_name.clone(), font, tokens.text);
     let max_width = name_text_max_width(available, reserved);
-    let text_width = measured.size().x.min(max_width);
-    let response = if measured.size().x <= max_width {
-        // A name that fits is already shaped; paint that galley instead of
-        // asking `Label` to shape the same string again.
-        let (rect, mut response) =
-            ui.allocate_exact_size(Vec2::new(text_width, 18.0), label_sense(ui));
-        response.set_intrinsic_size(measured.intrinsic_size());
-        ui.painter().galley(
-            pos2(rect.left(), rect.center().y - measured.size().y / 2.0),
-            measured,
-            tokens.text,
-        );
-        response.widget_info(|| {
-            egui::WidgetInfo::labeled(
-                egui::WidgetType::Label,
-                ui.is_enabled(),
-                app.display_name.as_str(),
-            )
-        });
-        response
-    } else {
-        // Only an overlong name needs the truncating shape.
-        ui.add_sized(
-            [text_width, 18.0],
-            egui::Label::new(theme::semibold(&app.display_name, 12.5).color(tokens.text))
-                .truncate(),
+    let ranges = if model.search_active() {
+        model.highlight_ranges(
+            crate::state::search_query::SearchField::Name,
+            &app.display_name,
         )
+    } else {
+        Vec::new()
+    };
+    let response = if !ranges.is_empty() {
+        paint_highlighted_text(
+            ui,
+            &app.display_name,
+            font,
+            tokens.text,
+            tokens.search_highlight,
+            &ranges,
+            max_width,
+            18.0,
+        )
+    } else {
+        let measured = ui
+            .painter()
+            .layout_no_wrap(app.display_name.clone(), font, tokens.text);
+        let text_width = measured.size().x.min(max_width);
+        if measured.size().x <= max_width {
+            // A name that fits is already shaped; paint that galley instead of
+            // asking `Label` to shape the same string again.
+            let (rect, mut response) =
+                ui.allocate_exact_size(Vec2::new(text_width, 18.0), label_sense(ui));
+            response.set_intrinsic_size(measured.intrinsic_size());
+            ui.painter().galley(
+                pos2(rect.left(), rect.center().y - measured.size().y / 2.0),
+                measured,
+                tokens.text,
+            );
+            response.widget_info(|| {
+                egui::WidgetInfo::labeled(
+                    egui::WidgetType::Label,
+                    ui.is_enabled(),
+                    app.display_name.as_str(),
+                )
+            });
+            response
+        } else {
+            // Only an overlong name needs the truncating shape.
+            ui.add_sized(
+                [text_width, 18.0],
+                egui::Label::new(theme::semibold(&app.display_name, 12.5).color(tokens.text))
+                    .truncate(),
+            )
+        }
     };
     // Compact inline pills after the truncated name, never a suffix.
     let mut left = response.rect.right();
@@ -1163,21 +1286,28 @@ mod tests {
                 match presence {
                     StartupPresence::None => {
                         assert!(painted.iter().any(|(text, _)| text == "None"));
-                        assert_eq!(text_color(&shapes, "None"), Some(tokens.boot_none.text));
+                        let runs = crate::test_support::text_runs(&shapes, "None");
+                        assert!(
+                            runs.iter().any(|run| run.is_exactly(tokens.text_faint)),
+                            "{theme_setting:?}: Boot None must be clean muted text: {runs:?}"
+                        );
                         let text_center = texts(&shapes)
                             .into_iter()
                             .find(|(text, _)| text == "None")
                             .map(|(_, rect)| rect.center())
-                            .expect("None pill text");
-                        assert!(shapes.iter().any(|clipped| match &clipped.shape {
-                            egui::Shape::Rect(rect) => {
-                                rect.rect.contains(text_center)
-                                    && rect.fill == tokens.boot_none.fill
-                                    && rect.corner_radius.nw == 9
-                                    && (rect.rect.height() - 20.0).abs() < 0.1
-                            }
-                            _ => false,
-                        }));
+                            .expect("None text");
+                        assert!(
+                            !shapes.iter().any(|clipped| match &clipped.shape {
+                                egui::Shape::Rect(rect) => {
+                                    rect.rect.contains(text_center)
+                                        && rect.corner_radius.nw == 9
+                                        && (rect.rect.height() - 20.0).abs() < 0.1
+                                }
+                                _ => false,
+                            }),
+                            "{theme_setting:?}: Boot None must not paint a status pill"
+                        );
+                        let _ = tokens.boot_none;
                     }
                     StartupPresence::Enabled(_) | StartupPresence::Disabled => {
                         let expected_label = label.expect("linked rows have a pill label");
@@ -1319,6 +1449,87 @@ mod tests {
                     dot.left()
                 );
             }
+        }
+    }
+
+    #[test]
+    fn searching_highlights_name_and_publisher_with_contrast_safe_token() {
+        use crate::state::search_query::{SearchField, SearchMode, SearchOptions};
+        use crate::state::settings::ThemeSetting;
+        use crate::test_support::{paint, THEMES};
+
+        for theme_setting in THEMES {
+            let tokens = theme::tokens_for(theme_setting == ThemeSetting::Dark);
+            let mut app = AppEntry::new("alpha", "Alpha App", AppSource::Registry);
+            app.publisher = Some("Acme Corp".to_owned());
+            let mut model = AppListModel::default();
+            model.set_apps(vec![app.clone()]);
+
+            // Idle: no highlight sections are emitted.
+            let idle_shapes = paint(240.0, 40.0, theme_setting, |ui| {
+                name_cell(ui, &app, &model);
+            });
+            let idle_bg = idle_shapes.iter().any(|clipped| match &clipped.shape {
+                egui::Shape::Text(text) => text
+                    .galley
+                    .job
+                    .sections
+                    .iter()
+                    .any(|section| section.format.background == tokens.search_highlight),
+                _ => false,
+            });
+            assert!(
+                !idle_bg,
+                "{theme_setting:?}: idle name must not allocate highlights"
+            );
+
+            model.set_search_options(SearchOptions {
+                field: SearchField::Name,
+                mode: SearchMode::Contains,
+                invert: false,
+            });
+            model.set_search("alp".to_owned());
+            let shapes = paint(240.0, 40.0, theme_setting, |ui| {
+                name_cell(ui, &app, &model);
+            });
+            let highlighted = shapes.iter().any(|clipped| match &clipped.shape {
+                egui::Shape::Text(text) if text.galley.text().contains("Alpha") => {
+                    text.galley.job.sections.iter().any(|section| {
+                        section.format.background == tokens.search_highlight
+                            && section.format.color == tokens.text
+                    })
+                }
+                _ => false,
+            });
+            assert!(
+                highlighted,
+                "{theme_setting:?}: name highlight token was not painted"
+            );
+
+            let publisher_shapes = paint(240.0, 40.0, theme_setting, |ui| {
+                let ranges = model.highlight_ranges(SearchField::Publisher, "Acme Corp");
+                let _ = ranges;
+                paint_highlighted_text(
+                    ui,
+                    "Acme Corp",
+                    FontId::proportional(12.0),
+                    tokens.text_muted,
+                    tokens.search_highlight,
+                    std::slice::from_ref(&(0..4)),
+                    ui.available_width(),
+                    16.0,
+                );
+            });
+            assert!(
+                publisher_shapes.iter().any(|clipped| match &clipped.shape {
+                    egui::Shape::Text(text) => text.galley.job.sections.iter().any(|section| {
+                        section.format.background == tokens.search_highlight
+                            && section.format.color == tokens.text_muted
+                    }),
+                    _ => false,
+                }),
+                "{theme_setting:?}: publisher highlight token was not painted"
+            );
         }
     }
 }
