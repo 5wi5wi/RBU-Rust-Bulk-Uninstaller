@@ -108,6 +108,8 @@ pub const GUI_STATE_TEMP_FILE: &str = "gui-state.json.tmp";
 pub const UNINSTALL_HISTORY_FILE: &str = "uninstall-history.json";
 pub const UNINSTALL_HISTORY_TEMP_FILE: &str = "uninstall-history.json.tmp";
 pub const SIGNATURE_CACHE_FILE: &str = "sig-cache.v1";
+pub const STORAGE_CACHE_FILE: &str = "storage-cache.json";
+pub const STORAGE_CACHE_TEMP_FILE: &str = "storage-cache.json.tmp";
 pub const STAGING_DIR_NAME: &str = "staging";
 pub const BACKUPS_DIR_NAME: &str = "backups";
 pub const UPDATE_TEMP_PREFIX: &str = "rbu-update-";
@@ -217,6 +219,21 @@ pub fn signature_cache_path_in(local_appdata: &Path) -> PathBuf {
 /// `%LOCALAPPDATA%\rbu\sig-cache.v1`, the optional signature cache.
 pub fn signature_cache_path() -> Option<PathBuf> {
     rbu_local_dir().map(|root| root.join(SIGNATURE_CACHE_FILE))
+}
+
+/// `%LOCALAPPDATA%\rbu\storage-cache.json` for an explicit `%LOCALAPPDATA%` base.
+pub fn storage_cache_path_in(local_appdata: &Path) -> PathBuf {
+    local_root_in(local_appdata).join(STORAGE_CACHE_FILE)
+}
+
+/// `%LOCALAPPDATA%\rbu\storage-cache.json` for the active user.
+pub fn storage_cache_path() -> Option<PathBuf> {
+    rbu_local_dir().map(|root| root.join(STORAGE_CACHE_FILE))
+}
+
+/// Same-directory temp path used by the atomic storage-cache replace.
+pub fn storage_cache_temp_path_in(local_appdata: &Path) -> PathBuf {
+    local_root_in(local_appdata).join(STORAGE_CACHE_TEMP_FILE)
 }
 
 fn has_nonempty_prefix(name: &str, prefix: &str) -> bool {
@@ -347,6 +364,20 @@ impl CleanupRoots {
                     &mut entries,
                 );
                 clean_file(
+                    &storage_cache_path_in(&self.local_appdata),
+                    &local_root,
+                    FootprintCategory::RuntimeCache,
+                    dry_run,
+                    &mut entries,
+                );
+                clean_file(
+                    &storage_cache_temp_path_in(&self.local_appdata),
+                    &local_root,
+                    FootprintCategory::RuntimeCache,
+                    dry_run,
+                    &mut entries,
+                );
+                clean_file(
                     &roaming_root.join(GUI_STATE_TEMP_FILE),
                     &roaming_root,
                     FootprintCategory::RuntimeCache,
@@ -456,6 +487,16 @@ fn clean_file(
         });
         return;
     }
+    if !owner_root_is_plain(owner_root) {
+        entries.push(CleanupEntry {
+            path: path.to_path_buf(),
+            category,
+            existed: false,
+            removed: false,
+            error: Some("refusing cleanup through a reparse point".into()),
+        });
+        return;
+    }
     match fs::symlink_metadata(path) {
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
             entries.push(CleanupEntry {
@@ -516,6 +557,16 @@ fn clean_tree(
             existed: false,
             removed: false,
             error: Some("refusing a path outside RBU's owned directory".into()),
+        });
+        return;
+    }
+    if !owner_root_is_plain(owner_root) {
+        entries.push(CleanupEntry {
+            path: path.to_path_buf(),
+            category,
+            existed: false,
+            removed: false,
+            error: Some("refusing cleanup through a reparse point".into()),
         });
         return;
     }
@@ -645,6 +696,21 @@ fn is_reparse_point(metadata: &fs::Metadata) -> bool {
     }
 }
 
+/// Refuse cleanup when the owned root or any existing ancestor is a reparse
+/// point, so a junctioned `rbu` directory cannot redirect deletion elsewhere.
+fn owner_root_is_plain(owner_root: &Path) -> bool {
+    owner_root.ancestors().all(|candidate| {
+        if candidate.as_os_str().is_empty() {
+            return true;
+        }
+        match fs::symlink_metadata(candidate) {
+            Ok(metadata) => metadata.is_dir() && !is_reparse_point(&metadata),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => true,
+            Err(_) => false,
+        }
+    })
+}
+
 /// Recursively remove `path`, refusing to descend into symlinks or junctions.
 fn remove_tree(path: &Path) -> io::Result<()> {
     let metadata = fs::symlink_metadata(path)?;
@@ -754,6 +820,14 @@ mod tests {
             signature_cache_path_in(local),
             Path::new(r"C:\Users\ana\AppData\Local\rbu\sig-cache.v1")
         );
+        assert_eq!(
+            storage_cache_path_in(local),
+            Path::new(r"C:\Users\ana\AppData\Local\rbu\storage-cache.json")
+        );
+        assert_eq!(
+            storage_cache_temp_path_in(local),
+            Path::new(r"C:\Users\ana\AppData\Local\rbu\storage-cache.json.tmp")
+        );
     }
 
     #[test]
@@ -788,9 +862,14 @@ mod tests {
         let roaming_rbu = roaming_root_in(&roots.roots.appdata);
         let staging = staging_root_in(&roots.roots.local_appdata);
         let sig_cache = signature_cache_path_in(&roots.roots.local_appdata);
+        let storage_cache = storage_cache_path_in(&roots.roots.local_appdata);
+        let storage_cache_tmp = storage_cache_temp_path_in(&roots.roots.local_appdata);
         let backup = backups_root_in(&roots.roots.local_appdata)
             .join("dead-1")
             .join("key.reg");
+        let startup_backup = local_root_in(&roots.roots.local_appdata)
+            .join("startup-backups")
+            .join("startup.reg");
         let state = gui_state_path_in(&roots.roots.appdata);
         let history = uninstall_history_path_in(&roots.roots.appdata);
         let state_tmp = roaming_rbu.join(GUI_STATE_TEMP_FILE);
@@ -802,9 +881,12 @@ mod tests {
         let unrelated_local = roots.roots.local_appdata.join("keep.txt");
 
         write(&sig_cache, "cache");
+        write(&storage_cache, "{}");
+        write(&storage_cache_tmp, "tmp");
         write(&helper, "helper");
         write(&staged, "payload");
         write(&backup, "backup");
+        write(&startup_backup, "startup backup");
         write(&state, "state");
         write(&history, "history");
         write(&state_tmp, "tmp");
@@ -817,11 +899,14 @@ mod tests {
 
         assert_eq!(report.failed, 0, "{report:?}");
         assert!(!sig_cache.exists());
+        assert!(!storage_cache.exists());
+        assert!(!storage_cache_tmp.exists());
         assert!(!helper.exists());
         assert!(!legacy.exists());
         assert!(!state_tmp.exists());
         assert!(!history_tmp.exists());
         assert!(backup.exists(), "backups are user data");
+        assert!(startup_backup.exists(), "startup backups are user data");
         assert!(state.exists(), "settings are user data");
         assert!(history.exists(), "history is user data");
         assert!(unrelated_temp.exists());
@@ -842,6 +927,7 @@ mod tests {
             &signature_cache_path_in(&roots.roots.local_appdata),
             "cache",
         );
+        write(&storage_cache_path_in(&roots.roots.local_appdata), "{}");
         write(&roaming_rbu.join(GUI_STATE_TEMP_FILE), "tmp");
 
         let report = roots.roots.cleanup(CleanupMode::CacheOnly, false);
@@ -872,6 +958,7 @@ mod tests {
             &staging_root_in(&roots.roots.local_appdata).join("restart-1.json"),
             "{}",
         );
+        write(&storage_cache_path_in(&roots.roots.local_appdata), "{}");
         write(
             &roots.roots.temp.join("rbu-update-1").join("payload.exe"),
             "payload",
@@ -901,6 +988,38 @@ mod tests {
         assert!(roots.roots.appdata.exists(), "parent must survive");
         assert!(roots.roots.local_appdata.exists(), "parent must survive");
         assert!(roots.roots.temp.exists(), "parent must survive");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn cleanup_refuses_a_junctioned_rbu_root() {
+        let dir = tempfile::tempdir().unwrap();
+        let local = dir.path().join("Local");
+        let appdata = dir.path().join("Roaming");
+        let temp = dir.path().join("Temp");
+        fs::create_dir_all(&local).unwrap();
+        fs::create_dir_all(&appdata).unwrap();
+        fs::create_dir_all(&temp).unwrap();
+        let target = dir.path().join("Outside");
+        fs::create_dir_all(&target).unwrap();
+        let cache = target.join(STORAGE_CACHE_FILE);
+        write(&cache, "{}");
+        let rbu = local.join(APP_DIR_NAME);
+        let status = std::process::Command::new("cmd")
+            .current_dir(&local)
+            .args(["/D", "/C", "mklink", "/J", "rbu", target.to_str().unwrap()])
+            .status()
+            .unwrap();
+        assert!(status.success(), "junction creation failed");
+        assert!(rbu.exists());
+        let roots = CleanupRoots {
+            appdata,
+            local_appdata: local,
+            temp,
+        };
+        let report = roots.cleanup(CleanupMode::CacheOnly, false);
+        assert!(report.failed > 0, "cache cleanup must refuse the junction");
+        assert!(cache.exists(), "the junction target must be untouched");
     }
 
     #[test]

@@ -3,6 +3,32 @@
 
 use super::*;
 
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(super) struct LaunchWindowPlan {
+    pub(super) position: Option<egui::Pos2>,
+    pub(super) maximized: bool,
+    pub(super) reveal: bool,
+}
+
+pub(super) fn launch_window_plan(
+    saved: Option<WindowPlacement>,
+    pixels_per_point: f32,
+    minimized: bool,
+) -> LaunchWindowPlan {
+    LaunchWindowPlan {
+        position: saved.map(|placement| placement.launch_position(pixels_per_point)),
+        maximized: saved.is_some_and(|placement| placement.maximized),
+        reveal: !minimized,
+    }
+}
+
+pub(super) fn reveal_viewport(ctx: &egui::Context, revealed: &mut bool) {
+    if !*revealed {
+        ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+        *revealed = true;
+    }
+}
+
 impl RbuApp {
     pub(super) fn snapshot(&self) -> PersistedState {
         PersistedState {
@@ -47,19 +73,6 @@ impl RbuApp {
     /// Tracks the live window rectangle so the next launch restores it. Minimized
     /// frames report ~-32000 on Windows, so they never reach the saved rect.
     pub(super) fn track_window(&mut self, ctx: &egui::Context) {
-        // Windows can create the window on a display with a different DPI than the saved one.
-        if ctx.cumulative_frame_nr() == 0 {
-            if let Some(saved) = self.window {
-                ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(
-                    saved.launch_position(ctx.pixels_per_point()),
-                ));
-                if saved.maximized {
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(true));
-                }
-                ctx.request_repaint();
-                return;
-            }
-        }
         let (outer, inner, maximized, minimized) = ctx.input(|input| {
             let viewport = input.viewport();
             (
@@ -69,6 +82,23 @@ impl RbuApp {
                 viewport.minimized.unwrap_or(false),
             )
         });
+        // Windows can create the window on a display with a different DPI than the saved one.
+        if ctx.cumulative_frame_nr() == 0 {
+            let plan = launch_window_plan(self.window, ctx.pixels_per_point(), minimized);
+            if let Some(position) = plan.position {
+                ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(position));
+            }
+            if plan.maximized {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(true));
+            }
+            if plan.reveal {
+                reveal_viewport(ctx, &mut self.revealed);
+            }
+            if self.window.is_some() {
+                ctx.request_repaint();
+                return;
+            }
+        }
         if minimized {
             return;
         }
@@ -272,5 +302,60 @@ mod tests {
         service.save(stale);
         service.save_now(&newest).unwrap();
         assert_eq!(load_state(&path).state, newest);
+    }
+
+    #[test]
+    fn first_frame_reveal_is_idempotent_and_uses_visible_command() {
+        let ctx = egui::Context::default();
+        let mut revealed = false;
+        let output = ctx.run_ui(egui::RawInput::default(), |_| {
+            reveal_viewport(&ctx, &mut revealed)
+        });
+        assert!(revealed);
+        assert!(output.viewport_output[&egui::ViewportId::ROOT]
+            .commands
+            .iter()
+            .any(|command| matches!(command, egui::ViewportCommand::Visible(true))));
+        let output = ctx.run_ui(egui::RawInput::default(), |_| {
+            reveal_viewport(&ctx, &mut revealed)
+        });
+        assert!(
+            !output.viewport_output[&egui::ViewportId::ROOT]
+                .commands
+                .iter()
+                .any(|command| matches!(command, egui::ViewportCommand::Visible(true))),
+            "an already revealed window must not be toggled again"
+        );
+    }
+
+    #[test]
+    fn frame_zero_plan_restores_position_maximized_and_mixed_dpi_layout() {
+        let saved = WindowPlacement {
+            x: -1200.0,
+            y: 80.0,
+            width: 1000.0,
+            height: 680.0,
+            maximized: true,
+            native_scale: Some(1.0),
+        };
+        for pixels_per_point in [1.0, 1.25, 1.5, 2.0] {
+            let plan = launch_window_plan(Some(saved), pixels_per_point, false);
+            assert!(plan.reveal);
+            assert!(plan.maximized);
+            assert_eq!(plan.position, Some(saved.launch_position(pixels_per_point)));
+            let position = plan.position.unwrap();
+            assert_eq!((position.x * pixels_per_point).round() as i32, -1200);
+            assert_eq!((position.y * pixels_per_point).round() as i32, 80);
+        }
+
+        let minimized = launch_window_plan(Some(saved), 1.5, true);
+        assert!(!minimized.reveal, "never force-visible a minimized window");
+        assert!(minimized.maximized);
+        assert!(minimized.position.is_some());
+
+        let unsaved = launch_window_plan(None, 1.5, false);
+        assert_eq!(unsaved.position, None);
+        assert!(!unsaved.maximized);
+        assert!(unsaved.reveal, "an unsaved first launch still reveals");
     }
 }

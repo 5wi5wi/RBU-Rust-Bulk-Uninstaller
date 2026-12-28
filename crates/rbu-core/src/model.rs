@@ -113,7 +113,8 @@ impl AppSource {
 
 /// Read-only metadata for one scan. Shared files do not contribute to
 /// the private footprint. Category labels are hints, never deletion rules.
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct DiskUsage {
     pub program: u64,
     pub cache: u64,

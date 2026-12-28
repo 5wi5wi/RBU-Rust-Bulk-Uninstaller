@@ -55,6 +55,7 @@ impl RbuApp {
                 Err(std::sync::mpsc::TryRecvError::Empty) => break,
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => {
                     self.enrichment_active = false;
+                    self.enrichment_generation = 0;
                     self.pending_storage.clear();
                     self.windows_features_loading = false;
                     self.windows_updates_loading = false;
@@ -110,6 +111,8 @@ impl RbuApp {
                 GuiEvent::ScanStarted => {
                     self.scanning = true;
                     self.enrichment_active = false;
+                    self.enrichment_generation = 0;
+                    self.inspector_partial_requested = None;
                     self.pending_storage.clear();
                 }
                 GuiEvent::AppsLoaded(report) => {
@@ -234,6 +237,7 @@ impl RbuApp {
                     self.enrichment_active = true;
                     self.pending_storage.clear();
                     self.enrichment_generation = generation;
+                    self.inspector_partial_requested = None;
                     ctx.request_repaint();
                 }
                 GuiEvent::EnrichmentSignature {
@@ -253,6 +257,16 @@ impl RbuApp {
                 GuiEvent::EnrichmentSizes { generation, sizes } => {
                     if self.enrichment_active && generation == self.enrichment_generation {
                         self.pending_storage.extend(sizes);
+                    }
+                }
+                GuiEvent::StorageRemeasured {
+                    generation,
+                    app_id,
+                    usage,
+                } => {
+                    if generation == self.enrichment_generation && generation != 0 {
+                        self.pending_storage.push((app_id, usage));
+                        ctx.request_repaint();
                     }
                 }
                 GuiEvent::EnrichmentFinished { generation } => {
@@ -762,6 +776,9 @@ mod tests {
             completion_notified: false,
             pending_target: None,
             context_menu_enabled: false,
+            revealed: true,
+            started_at: Instant::now(),
+            inspector_partial_requested: None,
         };
         (app, event_tx, command_rx)
     }
@@ -2470,5 +2487,84 @@ mod tests {
             .expect("unowned target sets a clean notice");
         assert!(!status.error, "unowned target is a notice, not an error");
         assert!(status.text.contains("No installed app matches"));
+    }
+
+    #[test]
+    fn storage_remeasure_events_respect_generation_and_scan_reset() {
+        let ctx = egui::Context::default();
+        let (mut app, event_tx) = test_app(&ctx);
+        app.model
+            .set_apps(vec![AppEntry::new("alpha", "Alpha", AppSource::Registry)]);
+        event_tx
+            .send(GuiEvent::EnrichmentStarted { generation: 2 })
+            .unwrap();
+        app.drain_events(&ctx);
+        event_tx
+            .send(GuiEvent::StorageRemeasured {
+                generation: 1,
+                app_id: "alpha".into(),
+                usage: rbu_core::model::DiskUsage {
+                    program: 10,
+                    ..Default::default()
+                },
+            })
+            .unwrap();
+        app.drain_events(&ctx);
+        assert_eq!(app.model.app("alpha").unwrap().footprint_bytes(), None);
+
+        event_tx
+            .send(GuiEvent::StorageRemeasured {
+                generation: 2,
+                app_id: "alpha".into(),
+                usage: rbu_core::model::DiskUsage {
+                    program: 20,
+                    ..Default::default()
+                },
+            })
+            .unwrap();
+        app.drain_events(&ctx);
+        assert_eq!(app.model.app("alpha").unwrap().footprint_bytes(), Some(20));
+
+        event_tx.send(GuiEvent::ScanStarted).unwrap();
+        app.drain_events(&ctx);
+        assert_eq!(app.enrichment_generation, 0);
+        event_tx
+            .send(GuiEvent::StorageRemeasured {
+                generation: 2,
+                app_id: "alpha".into(),
+                usage: rbu_core::model::DiskUsage {
+                    program: 99,
+                    ..Default::default()
+                },
+            })
+            .unwrap();
+        app.drain_events(&ctx);
+        assert_eq!(app.model.app("alpha").unwrap().footprint_bytes(), Some(20));
+    }
+
+    #[test]
+    fn inspector_partial_app_requests_deep_remeasure_once() {
+        let ctx = egui::Context::default();
+        crate::theme::install_fonts(&ctx);
+        let (mut app, _event_tx, command_rx) = test_app_with_commands(&ctx);
+        let mut alpha = AppEntry::new("alpha", "Alpha", AppSource::Registry);
+        alpha.disk_usage = Some(rbu_core::model::DiskUsage {
+            program: 10,
+            partial: true,
+            ..Default::default()
+        });
+        app.model.set_apps(vec![alpha]);
+        app.model.focus("alpha");
+        let _ = run_app_frame(&ctx, &mut app, Vec::new());
+        match command_rx.try_recv() {
+            Ok(GuiCommand::RemeasureStorage { app_id }) => assert_eq!(app_id, "alpha"),
+            Ok(_) => panic!("expected a deep remeasure command"),
+            Err(error) => panic!("expected a deep remeasure command: {error:?}"),
+        }
+        let _ = run_app_frame(&ctx, &mut app, Vec::new());
+        assert!(
+            command_rx.try_recv().is_err(),
+            "one request per inspector focus"
+        );
     }
 }

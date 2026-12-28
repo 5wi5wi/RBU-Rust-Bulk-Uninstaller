@@ -47,6 +47,11 @@ pub enum GuiCommand {
     Rescan {
         include_windows_features: bool,
         include_windows_updates: bool,
+        bypass_cache: bool,
+    },
+    /// Re-measure one inspected app with the deeper wall-clock budget.
+    RemeasureStorage {
+        app_id: String,
     },
     /// Lazily discover one opt-in Windows component provider and merge it into
     /// the already-loaded catalog.
@@ -310,6 +315,12 @@ pub enum GuiEvent {
         generation: u64,
         sizes: Vec<(String, rbu_core::model::DiskUsage)>,
     },
+    /// One on-demand measurement for an inspected app.
+    StorageRemeasured {
+        generation: u64,
+        app_id: String,
+        usage: rbu_core::model::DiskUsage,
+    },
     /// Every job of this generation finished (or none was needed).
     EnrichmentFinished {
         generation: u64,
@@ -477,6 +488,7 @@ fn run_worker(ctx: Context, commands: Receiver<GuiCommand>, events: Sender<GuiEv
         &mut cleanup_context,
         &enrichment,
         &mut enrichment_generation,
+        false,
     );
     let _ = discovery_loaded;
 
@@ -801,6 +813,7 @@ fn run_worker(ctx: Context, commands: Receiver<GuiCommand>, events: Sender<GuiEv
             GuiCommand::Rescan {
                 include_windows_features,
                 include_windows_updates,
+                bypass_cache,
             } => {
                 runtime.set_windows_component_filters(
                     include_windows_features,
@@ -814,7 +827,11 @@ fn run_worker(ctx: Context, commands: Receiver<GuiCommand>, events: Sender<GuiEv
                     &mut cleanup_context,
                     &enrichment,
                     &mut enrichment_generation,
+                    bypass_cache,
                 );
+            }
+            GuiCommand::RemeasureStorage { app_id } => {
+                enrichment.remeasure_storage(enrichment_generation, &last_apps, &app_id);
             }
             GuiCommand::LoadWindowsComponent { source } => {
                 let Some(component_report) = runtime.discover_windows_component(source) else {
@@ -987,6 +1004,7 @@ fn run_worker(ctx: Context, commands: Receiver<GuiCommand>, events: Sender<GuiEv
                     &mut cleanup_context,
                     &enrichment,
                     &mut enrichment_generation,
+                    false,
                 );
             }
             GuiCommand::PickPortableFolder => match rbu_win32::file_dialog::pick_folder() {
@@ -1442,6 +1460,7 @@ fn run_worker(ctx: Context, commands: Receiver<GuiCommand>, events: Sender<GuiEv
                         &mut cleanup_context,
                         &enrichment,
                         &mut enrichment_generation,
+                        false,
                     );
                 }
             }
@@ -1597,6 +1616,7 @@ fn scan(
     cleanup_context: &mut Option<CleanupContext>,
     enrichment: &EnrichmentHandle,
     enrichment_generation: &mut u64,
+    bypass_cache: bool,
 ) {
     enrichment.cancel();
     emit(ctx, events, GuiEvent::ScanStarted);
@@ -1606,7 +1626,18 @@ fn scan(
     emit(ctx, events, GuiEvent::AppsLoaded(report));
     // Kick off background signature/size work before any post-scan filesystem
     // checks so it starts immediately with the rendered list.
-    begin_enrichment(ctx, events, enrichment, enrichment_generation, last_apps);
+    if bypass_cache {
+        begin_enrichment_with_options(
+            ctx,
+            events,
+            enrichment,
+            enrichment_generation,
+            last_apps,
+            true,
+        );
+    } else {
+        begin_enrichment(ctx, events, enrichment, enrichment_generation, last_apps);
+    }
     let dead: BTreeMap<String, bool> = last_apps
         .iter()
         .filter(|app| is_dead_registry_entry(app, runtime.fs.as_ref()))
@@ -1641,6 +1672,17 @@ fn begin_enrichment(
     generation: &mut u64,
     apps: &[AppEntry],
 ) {
+    begin_enrichment_with_options(ctx, events, enrichment, generation, apps, false);
+}
+
+fn begin_enrichment_with_options(
+    ctx: &Context,
+    events: &Sender<GuiEvent>,
+    enrichment: &EnrichmentHandle,
+    generation: &mut u64,
+    apps: &[AppEntry],
+    bypass_cache: bool,
+) {
     *generation = generation.wrapping_add(1).max(1);
     let current = *generation;
     emit(
@@ -1650,7 +1692,7 @@ fn begin_enrichment(
             generation: current,
         },
     );
-    enrichment.schedule_scan(current, apps);
+    enrichment.schedule_scan_with_options(current, apps, bypass_cache);
 }
 
 /// Backup folders enumeration for the History modal, done on this thread so
@@ -2626,6 +2668,7 @@ mod tests {
             GuiCommand::Rescan {
                 include_windows_features: false,
                 include_windows_updates: false,
+                bypass_cache: false,
             },
             "busy",
         ) {

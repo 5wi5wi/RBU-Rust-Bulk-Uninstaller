@@ -78,7 +78,7 @@ impl RbuApp {
                 }
                 Tab::Applications | Tab::Hidden => {
                     if !self.scanning {
-                        self.request_rescan();
+                        self.request_rescan(true);
                     }
                 }
             }
@@ -253,6 +253,9 @@ mod tests {
             completion_notified: false,
             pending_target: None,
             context_menu_enabled: false,
+            revealed: true,
+            started_at: Instant::now(),
+            inspector_partial_requested: None,
         }
     }
 
@@ -486,10 +489,12 @@ mod tests {
 
         press_f5(&mut app, &ctx);
         assert!(app.scanning);
-        assert!(
-            matches!(command_rx.try_recv(), Ok(GuiCommand::Rescan { .. })),
-            "F5 on Applications rescans"
-        );
+        match command_rx.try_recv() {
+            Ok(GuiCommand::Rescan { bypass_cache, .. }) => {
+                assert!(bypass_cache, "F5 must bypass the disk-usage cache")
+            }
+            _ => panic!("F5 on Applications rescans"),
+        }
 
         press_f5(&mut app, &ctx);
         assert!(

@@ -24,6 +24,7 @@ mod local_time;
 pub mod monitor;
 pub mod msi;
 pub mod optional_features;
+pub mod plain_file;
 pub mod process;
 pub mod reboot;
 pub mod recycle;

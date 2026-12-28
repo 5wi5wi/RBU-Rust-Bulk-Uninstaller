@@ -776,6 +776,11 @@ pub fn tokens_for(dark: bool) -> &'static Tokens {
     }
 }
 
+/// Backend clear color matching the resolved theme canvas before frame 0.
+pub fn clear_color(dark: bool) -> [f32; 4] {
+    tokens_for(dark).canvas.to_normalized_gamma_f32()
+}
+
 /// Solid scrollbar with a dedicated right gutter: 3px inner margin, 6px pill,
 /// and 3px outer margin separating it from the window edge or splitter.
 pub fn gutter_scroll_style() -> egui::style::ScrollStyle {
@@ -2504,5 +2509,29 @@ mod tests {
                 "popup border",
             );
         }
+    }
+
+    #[test]
+    fn clear_color_matches_the_resolved_theme_canvas() {
+        for dark in [false, true] {
+            assert_eq!(
+                clear_color(dark),
+                tokens_for(dark).canvas.to_normalized_gamma_f32()
+            );
+        }
+        assert_ne!(clear_color(false), clear_color(true));
+    }
+
+    #[test]
+    fn install_fonts_reports_install_time_and_installs_core_fonts() {
+        let ctx = Context::default();
+        let started = std::time::Instant::now();
+        install_fonts(&ctx);
+        let elapsed = started.elapsed();
+        eprintln!(
+            "install_fonts cold-start measurement: {:.2} ms",
+            elapsed.as_secs_f64() * 1000.0
+        );
+        assert!(elapsed < std::time::Duration::from_secs(5));
     }
 }

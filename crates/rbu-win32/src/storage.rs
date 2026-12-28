@@ -1,26 +1,37 @@
 //! Read-only, metadata-only probes for the background storage scan.
 
+use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
 use std::io;
 use std::mem::{align_of, offset_of, size_of};
+use std::os::windows::ffi::OsStrExt;
 use std::os::windows::fs::OpenOptionsExt;
 use std::os::windows::io::AsRawHandle;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
 
 use rbu_core::size::plausible_bytes;
 use windows::core::PCWSTR;
-use windows::Win32::Foundation::HANDLE;
+use windows::Win32::Foundation::{CloseHandle, HANDLE};
 use windows::Win32::Storage::FileSystem::{
-    FileAttributeTagInfo, FileIdInfo, FileStandardInfo, GetDriveTypeW, GetFileAttributesW,
-    GetFileInformationByHandleEx, QueryDosDeviceW, FILE_ATTRIBUTE_COMPRESSED,
-    FILE_ATTRIBUTE_DEVICE, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_OFFLINE,
-    FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS, FILE_ATTRIBUTE_RECALL_ON_OPEN,
+    CreateFileW, FileAttributeTagInfo, FileIdExtdDirectoryInfo, FileIdInfo, FileStandardInfo,
+    GetDriveTypeW, GetFileAttributesW, GetFileInformationByHandleEx, QueryDosDeviceW,
+    FILE_ATTRIBUTE_COMPRESSED, FILE_ATTRIBUTE_DEVICE, FILE_ATTRIBUTE_DIRECTORY,
+    FILE_ATTRIBUTE_OFFLINE, FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS, FILE_ATTRIBUTE_RECALL_ON_OPEN,
     FILE_ATTRIBUTE_REPARSE_POINT, FILE_ATTRIBUTE_SPARSE_FILE, FILE_ATTRIBUTE_TAG_INFO,
-    FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_NO_RECALL, FILE_FLAG_OPEN_REPARSE_POINT,
-    FILE_ID_INFO, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
-    FILE_STANDARD_INFO,
+    FILE_FLAGS_AND_ATTRIBUTES, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_NO_RECALL,
+    FILE_FLAG_OPEN_REPARSE_POINT, FILE_ID_EXTD_DIR_INFO, FILE_ID_INFO, FILE_LIST_DIRECTORY,
+    FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_STANDARD_INFO,
+    OPEN_EXISTING,
+};
+use windows::Win32::System::Ioctl::{
+    PropertyStandardQuery, StorageDeviceSeekPenaltyProperty, DEVICE_SEEK_PENALTY_DESCRIPTOR,
+    IOCTL_STORAGE_QUERY_PROPERTY, STORAGE_PROPERTY_QUERY,
 };
 use windows::Win32::System::WindowsProgramming::DRIVE_FIXED;
+use windows::Win32::System::IO::DeviceIoControl;
+
+const DIR_BUF_WORDS: usize = 8192;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FileUsage {
@@ -31,10 +42,26 @@ pub struct FileUsage {
     pub links: u32,
 }
 
+/// One entry returned by [enumerate_directory].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ListedEntry {
+    Dir(String),
+    File(FileUsage),
+    /// Unsafe attributes/name or a failed fallback; the caller marks partial.
+    Rejected,
+}
+
+/// Directory listing plus whether enumeration stopped before its clean end.
+#[derive(Debug, Default)]
+pub struct DirListing {
+    pub entries: Vec<ListedEntry>,
+    pub partial: bool,
+}
+
 fn ordinary_name(name: &str) -> bool {
     if name.is_empty()
         || name.ends_with(['.', ' '])
-        || name.contains([':', '\0', '*', '?', '"', '<', '>', '|'])
+        || name.contains([':', '\0', '*', '?', '"', '<', '>', '|', '\\', '/'])
     {
         return false;
     }
@@ -124,7 +151,7 @@ fn open_metadata(path: &Path, directory: bool) -> io::Result<File> {
             size_of::<FILE_ATTRIBUTE_TAG_INFO>() as u32,
         )?;
     }
-    if !allowed_attributes(tag.FileAttributes, directory) {
+    if !allowed_attributes(tag.FileAttributes, directory) || tag.ReparseTag != 0 {
         return Err(io::ErrorKind::InvalidData.into());
     }
     Ok(file)
@@ -153,7 +180,6 @@ pub fn safe_local_dir(path: &Path) -> bool {
 }
 
 fn ordinary_directory(p: &Path) -> bool {
-    use std::os::windows::ffi::OsStrExt;
     let wide: Vec<u16> = p.as_os_str().encode_wide().chain([0]).collect();
     // SAFETY: wide holds the NUL-terminated path until the query returns.
     let attributes = unsafe { GetFileAttributesW(PCWSTR(wide.as_ptr())) };
@@ -232,14 +258,11 @@ impl BasicStat {
     }
 }
 
-fn by_name(path: &Path) -> Option<FileUsage> {
-    use std::os::windows::ffi::OsStrExt;
-    use std::sync::OnceLock;
+fn query_basic_stat(wide: &[u16]) -> Option<BasicStat> {
     use windows::core::{s, w};
     use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
     // BOOL is an int; zero reports failure.
     type Query = unsafe extern "system" fn(PCWSTR, i32, *mut BasicStat, u32) -> i32;
-    disk_path(path)?;
     static QUERY: OnceLock<Option<Query>> = OnceLock::new();
     // SAFETY: kernel32 stays loaded for the lifetime of the process.
     // Query uses the documented GetFileInformationByName ABI.
@@ -251,7 +274,6 @@ fn by_name(path: &Path) -> Option<FileUsage> {
             Query,
         >(proc))
     }))?;
-    let wide: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
     let mut stat = BasicStat::default();
     // SAFETY: the path stays NUL terminated and FileStatBasicByNameInfo
     // (3) writes one BasicStat into the supplied buffer.
@@ -263,11 +285,13 @@ fn by_name(path: &Path) -> Option<FileUsage> {
             size_of::<BasicStat>() as u32,
         )
     };
-    if ok == 0 {
-        None
-    } else {
-        stat.fast_path_usage()
-    }
+    (ok != 0).then_some(stat)
+}
+
+fn by_name(path: &Path) -> Option<FileUsage> {
+    disk_path(path)?;
+    let wide: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+    query_basic_stat(&wide)?.fast_path_usage()
 }
 
 /// Only for ordinary directory entries under a validated parent. Windows
@@ -341,6 +365,563 @@ pub fn file_usage(path: &Path) -> io::Result<FileUsage> {
     })
 }
 
+struct RawEntry {
+    name: String,
+    attributes: u32,
+    reparse_tag: u32,
+    file_id: u128,
+    allocation: i64,
+    logical: i64,
+}
+
+enum ParsedEntry {
+    Invalid,
+    Valid(RawEntry),
+}
+
+const _: () = {
+    assert!(DIR_BUF_WORDS * size_of::<u64>() == 64 * 1024);
+    assert!(align_of::<FILE_ID_EXTD_DIR_INFO>() <= align_of::<u64>());
+    assert!(offset_of!(FILE_ID_EXTD_DIR_INFO, FileName) % 2 == 0);
+    assert!(
+        offset_of!(FILE_ID_EXTD_DIR_INFO, FileName) + size_of::<u16>()
+            <= size_of::<FILE_ID_EXTD_DIR_INFO>()
+    );
+    assert!(align_of::<DEVICE_SEEK_PENALTY_DESCRIPTOR>() <= 4);
+    assert!(size_of::<DEVICE_SEEK_PENALTY_DESCRIPTOR>() >= 9);
+    assert!(size_of::<SeekPenaltyDescriptor>() == size_of::<DEVICE_SEEK_PENALTY_DESCRIPTOR>());
+    assert!(align_of::<SeekPenaltyDescriptor>() == align_of::<DEVICE_SEEK_PENALTY_DESCRIPTOR>());
+    assert!(
+        offset_of!(SeekPenaltyDescriptor, version)
+            == offset_of!(DEVICE_SEEK_PENALTY_DESCRIPTOR, Version)
+    );
+    assert!(
+        offset_of!(SeekPenaltyDescriptor, size) == offset_of!(DEVICE_SEEK_PENALTY_DESCRIPTOR, Size)
+    );
+    assert!(
+        offset_of!(SeekPenaltyDescriptor, incurs_seek_penalty)
+            == offset_of!(DEVICE_SEEK_PENALTY_DESCRIPTOR, IncursSeekPenalty)
+    );
+};
+
+// Matches DEVICE_SEEK_PENALTY_DESCRIPTOR layout, but keeps IncursSeekPenalty as
+// raw bytes: a filter driver may write any nonzero BOOLEAN, which is invalid bool.
+#[repr(C)]
+#[derive(Default)]
+struct SeekPenaltyDescriptor {
+    version: u32,
+    size: u32,
+    incurs_seek_penalty: u8,
+}
+
+// Parse one FileIdExtdDirectoryInfo buffer without ever forming &FILE_ID_EXTD_DIR_INFO.
+// Buffer is zero-initialized by the caller and filled by the kernel before this call.
+fn parse_extd_batch(buf: &[u64]) -> Result<Vec<ParsedEntry>, ()> {
+    let bytes_len = buf.len().checked_mul(size_of::<u64>()).ok_or(())?;
+    // SAFETY: buf is a live slice of initialized u64 values; viewing it as bytes
+    // for exactly its byte length is valid because u8 has alignment 1 and reads
+    // stay within the same allocation.
+    let bytes = unsafe { std::slice::from_raw_parts(buf.as_ptr().cast::<u8>(), bytes_len) };
+    let align = align_of::<FILE_ID_EXTD_DIR_INFO>();
+    let name_offset = offset_of!(FILE_ID_EXTD_DIR_INFO, FileName);
+    let header = offset_of!(FILE_ID_EXTD_DIR_INFO, FileName);
+    let mut offset = 0usize;
+    let mut entries = Vec::new();
+    loop {
+        if !offset.is_multiple_of(align) {
+            return Err(());
+        }
+        let remaining = bytes_len.checked_sub(offset).ok_or(())?;
+        if remaining < header {
+            return Err(());
+        }
+        let read_u32 = |field: usize| -> Option<u32> {
+            let pos = offset.checked_add(field)?;
+            let slice = bytes.get(pos..pos.checked_add(4)?)?;
+            Some(u32::from_le_bytes(slice.try_into().ok()?))
+        };
+        let read_i64 = |field: usize| -> Option<i64> {
+            let pos = offset.checked_add(field)?;
+            let slice = bytes.get(pos..pos.checked_add(8)?)?;
+            Some(i64::from_le_bytes(slice.try_into().ok()?))
+        };
+        let next = read_u32(offset_of!(FILE_ID_EXTD_DIR_INFO, NextEntryOffset)).ok_or(())?;
+        let attributes = read_u32(offset_of!(FILE_ID_EXTD_DIR_INFO, FileAttributes)).ok_or(())?;
+        let name_bytes = read_u32(offset_of!(FILE_ID_EXTD_DIR_INFO, FileNameLength)).ok_or(())?;
+        let reparse_tag = read_u32(offset_of!(FILE_ID_EXTD_DIR_INFO, ReparsePointTag)).ok_or(())?;
+        let allocation = read_i64(offset_of!(FILE_ID_EXTD_DIR_INFO, AllocationSize)).ok_or(())?;
+        let logical = read_i64(offset_of!(FILE_ID_EXTD_DIR_INFO, EndOfFile)).ok_or(())?;
+        let id_pos = offset
+            .checked_add(offset_of!(FILE_ID_EXTD_DIR_INFO, FileId))
+            .ok_or(())?;
+        let id_slice = bytes
+            .get(id_pos..id_pos.checked_add(16).ok_or(())?)
+            .ok_or(())?;
+        let file_id = u128::from_le_bytes(id_slice.try_into().map_err(|_| ())?);
+        if name_bytes == 0 || !name_bytes.is_multiple_of(2) {
+            return Err(());
+        }
+        let name_len = usize::try_from(name_bytes).map_err(|_| ())?;
+        let name_start = offset.checked_add(name_offset).ok_or(())?;
+        let name_end = name_start.checked_add(name_len).ok_or(())?;
+        if name_end > bytes_len {
+            return Err(());
+        }
+        let mut units = Vec::with_capacity(name_len / 2);
+        for unit in bytes[name_start..name_end].as_chunks::<2>().0 {
+            units.push(u16::from_le_bytes(*unit));
+        }
+        let entry = match String::from_utf16(&units) {
+            Ok(name) if name == "." || name == ".." => None,
+            Ok(name) if ordinary_name(&name) => Some(ParsedEntry::Valid(RawEntry {
+                name,
+                attributes,
+                reparse_tag,
+                file_id,
+                allocation,
+                logical,
+            })),
+            _ => Some(ParsedEntry::Invalid),
+        };
+        if let Some(entry) = entry {
+            entries.push(entry);
+        }
+        if next == 0 {
+            break;
+        }
+        let next = next as usize;
+        if !next.is_multiple_of(align) {
+            return Err(());
+        }
+        let entry_end = name_end.max(
+            offset
+                .checked_add(size_of::<FILE_ID_EXTD_DIR_INFO>())
+                .ok_or(())?,
+        );
+        let next_abs = offset.checked_add(next).ok_or(())?;
+        if next_abs < entry_end || next_abs >= bytes_len {
+            return Err(());
+        }
+        offset = next_abs;
+    }
+    Ok(entries)
+}
+
+fn needs_handle_fallback(attributes: u32, allocation: i64, logical: i64) -> bool {
+    attributes & (FILE_ATTRIBUTE_SPARSE_FILE | FILE_ATTRIBUTE_COMPRESSED).0 != 0
+        || u64::try_from(allocation)
+            .ok()
+            .and_then(plausible_bytes)
+            .is_none()
+        || u64::try_from(logical)
+            .ok()
+            .and_then(plausible_bytes)
+            .is_none()
+}
+
+fn convert_batch_entry(
+    raw: RawEntry,
+    dir: &Path,
+    volume: u64,
+    prefix: &[u16],
+    scratch: &mut Vec<u16>,
+    exact_links: bool,
+) -> ListedEntry {
+    let is_dir = raw.attributes & FILE_ATTRIBUTE_DIRECTORY.0 != 0;
+    if raw.reparse_tag != 0 || !allowed_attributes(raw.attributes, is_dir) {
+        return ListedEntry::Rejected;
+    }
+    // The parser already validated this; keep the scratch-path boundary local too.
+    if !ordinary_name(&raw.name) {
+        return ListedEntry::Rejected;
+    }
+    if is_dir {
+        return ListedEntry::Dir(raw.name);
+    }
+    let fallback = needs_handle_fallback(raw.attributes, raw.allocation, raw.logical);
+    if !fallback && volume != 0 && raw.file_id != 0 {
+        let allocated = u64::try_from(raw.allocation).ok().and_then(plausible_bytes);
+        let logical = u64::try_from(raw.logical).ok().and_then(plausible_bytes);
+        if let (Some(allocated), Some(logical)) = (allocated, logical) {
+            if !exact_links {
+                // links == 0: unknown without a per-file open; Counter dedupes by id.
+                return ListedEntry::File(FileUsage {
+                    id: (volume, raw.file_id),
+                    allocated,
+                    logical,
+                    links: 0,
+                });
+            }
+            scratch.clear();
+            scratch.extend_from_slice(prefix);
+            scratch.extend(raw.name.encode_utf16());
+            scratch.push(0);
+            // prefix comes from a disk_path-validated directory and ends in a
+            // separator; raw.name was checked by ordinary_name above, so the
+            // NUL-terminated scratch path cannot escape its validated parent.
+            if let Some(stat) = query_basic_stat(scratch) {
+                let stat_id = u128::from_le_bytes(stat.id);
+                if stat.volume == volume
+                    && stat_id == raw.file_id
+                    && stat.links > 0
+                    && allowed_attributes(stat.attributes, false)
+                    && stat.reparse_tag == 0
+                {
+                    return ListedEntry::File(FileUsage {
+                        id: (volume, raw.file_id),
+                        allocated,
+                        logical,
+                        links: stat.links,
+                    });
+                }
+            }
+        }
+    }
+    match file_usage(&dir.join(&raw.name)) {
+        Ok(usage) => ListedEntry::File(usage),
+        Err(_) => ListedEntry::Rejected,
+    }
+}
+
+fn open_directory(path: &Path) -> io::Result<File> {
+    OpenOptions::new()
+        .access_mode((FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES).0)
+        .share_mode((FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE).0)
+        .custom_flags(
+            (FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_OPEN_NO_RECALL)
+                .0,
+        )
+        .open(path)
+}
+
+fn visit_legacy(
+    path: &Path,
+    visit: &mut impl FnMut(ListedEntry) -> std::ops::ControlFlow<()>,
+) -> io::Result<bool> {
+    let mut partial = false;
+    let mut stopped = false;
+    for item in std::fs::read_dir(path)? {
+        let item = match item {
+            Ok(item) => item,
+            Err(_) => {
+                partial = true;
+                continue;
+            }
+        };
+        let entry = if let Some(name) = item.file_name().to_str().map(str::to_owned) {
+            if name == "." || name == ".." {
+                continue;
+            }
+            if !ordinary_name(&name) {
+                partial = true;
+                ListedEntry::Rejected
+            } else {
+                match item.file_type() {
+                    Ok(t) if t.is_dir() => ListedEntry::Dir(name),
+                    Ok(t) if t.is_file() => match listed_file_usage(&item) {
+                        Ok(usage) => ListedEntry::File(usage),
+                        Err(_) => {
+                            partial = true;
+                            ListedEntry::Rejected
+                        }
+                    },
+                    _ => {
+                        partial = true;
+                        ListedEntry::Rejected
+                    }
+                }
+            }
+        } else {
+            partial = true;
+            ListedEntry::Rejected
+        };
+        if visit(entry).is_break() {
+            stopped = true;
+            break;
+        }
+    }
+    Ok(partial || stopped)
+}
+
+fn unsupported_directory_class(code: u32) -> bool {
+    // ERROR_INVALID_FUNCTION, ERROR_NOT_SUPPORTED, ERROR_INVALID_PARAMETER
+    matches!(code, 1 | 50 | 87)
+}
+
+fn win32_error_code(error: windows::core::Error) -> u32 {
+    let hr = error.code().0 as u32;
+    if hr & 0xFFFF_0000 == 0x8007_0000 {
+        hr & 0xFFFF
+    } else {
+        hr
+    }
+}
+
+thread_local! {
+    static DIR_BUFFER: std::cell::RefCell<Vec<u64>> =
+        std::cell::RefCell::new(vec![0u64; DIR_BUF_WORDS]);
+}
+
+/// Consecutive all-dotted batches a directory may return before the walk gives
+/// up and marks the listing partial.
+const MAX_EMPTY_BATCHES: usize = 8;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EmptyBatchAction {
+    Continue,
+    StopPartial,
+}
+
+fn advance_empty_batch(streak: &mut usize) -> EmptyBatchAction {
+    *streak += 1;
+    if *streak > MAX_EMPTY_BATCHES {
+        EmptyBatchAction::StopPartial
+    } else {
+        EmptyBatchAction::Continue
+    }
+}
+
+/// Stream one validated directory to `visit`, stopping early when it returns
+/// `Break`. Returns whether enumeration stopped before its clean end.
+/// Batched file entries report `links == 0` (unknown) without a per-file open.
+pub fn visit_directory(
+    path: &Path,
+    exact_links: bool,
+    mut visit: impl FnMut(ListedEntry) -> std::ops::ControlFlow<()>,
+) -> io::Result<bool> {
+    disk_path(path).ok_or(io::ErrorKind::InvalidInput)?;
+    let file = open_directory(path)?;
+    let handle = HANDLE(file.as_raw_handle());
+    let mut tag = FILE_ATTRIBUTE_TAG_INFO::default();
+    // SAFETY: file owns the handle for the call and tag is the exact output
+    // type for FileAttributeTagInfo with its size.
+    unsafe {
+        GetFileInformationByHandleEx(
+            handle,
+            FileAttributeTagInfo,
+            (&raw mut tag).cast(),
+            size_of::<FILE_ATTRIBUTE_TAG_INFO>() as u32,
+        )?;
+    }
+    if tag.ReparseTag != 0 || !allowed_attributes(tag.FileAttributes, true) {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    let mut identity = FILE_ID_INFO::default();
+    // SAFETY: handle is live and identity is the exact output struct for FileIdInfo.
+    if unsafe {
+        GetFileInformationByHandleEx(
+            handle,
+            FileIdInfo,
+            (&raw mut identity).cast(),
+            size_of::<FILE_ID_INFO>() as u32,
+        )
+    }
+    .is_err()
+        || identity.VolumeSerialNumber == 0
+    {
+        return visit_legacy(path, &mut visit);
+    }
+    let volume = identity.VolumeSerialNumber;
+    let mut prefix: Vec<u16> = path.as_os_str().encode_wide().collect();
+    if !matches!(prefix.last(), Some(&c) if c == b'\\' as u16 || c == b'/' as u16) {
+        prefix.push(b'\\' as u16);
+    }
+    let mut scratch = Vec::with_capacity(prefix.len() + 260);
+    let mut partial = false;
+    let mut fallback = false;
+    let mut stopped = false;
+    let mut empty_batches = 0usize;
+    DIR_BUFFER.with(|cell| -> io::Result<()> {
+        let mut buffer = cell.borrow_mut();
+        let mut first = true;
+        while !stopped {
+            let byte_len = buffer.len() * size_of::<u64>();
+            // SAFETY: handle is live for the loop, buffer is exclusively
+            // borrowed, aligned to u64 (>= align_of::<FILE_ID_EXTD_DIR_INFO>()),
+            // zero-initialized, and byte_len (65536) fits u32. The API writes
+            // at most byte_len bytes.
+            let result = unsafe {
+                GetFileInformationByHandleEx(
+                    handle,
+                    FileIdExtdDirectoryInfo,
+                    buffer.as_mut_ptr().cast(),
+                    byte_len as u32,
+                )
+            };
+            if let Err(error) = result {
+                let raw = win32_error_code(error);
+                if raw == windows::Win32::Foundation::ERROR_NO_MORE_FILES.0 {
+                    break;
+                }
+                if first && unsupported_directory_class(raw) {
+                    fallback = true;
+                    break;
+                }
+                if first {
+                    return Err(io::Error::from_raw_os_error(raw as i32));
+                }
+                partial = true;
+                break;
+            }
+            first = false;
+            let parsed = match parse_extd_batch(&buffer) {
+                Ok(parsed) => parsed,
+                Err(()) => {
+                    partial = true;
+                    break;
+                }
+            };
+            if parsed.is_empty() {
+                // The batch held only "." / ".." entries; keep asking for the
+                // next batch, but bound a filter driver that never progresses.
+                if advance_empty_batch(&mut empty_batches) == EmptyBatchAction::StopPartial {
+                    partial = true;
+                    break;
+                }
+                continue;
+            }
+            empty_batches = 0;
+            for entry in parsed {
+                let entry = match entry {
+                    ParsedEntry::Valid(raw) => {
+                        convert_batch_entry(raw, path, volume, &prefix, &mut scratch, exact_links)
+                    }
+                    ParsedEntry::Invalid => ListedEntry::Rejected,
+                };
+                if matches!(entry, ListedEntry::Rejected) {
+                    partial = true;
+                }
+                if visit(entry).is_break() {
+                    stopped = true;
+                    break;
+                }
+            }
+        }
+        Ok(())
+    })?;
+    if fallback {
+        return visit_legacy(path, &mut visit);
+    }
+    Ok(partial || stopped)
+}
+
+/// Materialize one directory listing for callers that need the whole listing.
+/// Prefer [visit_directory] for bounded streaming walks.
+pub fn enumerate_directory(path: &Path) -> io::Result<DirListing> {
+    let mut listing = DirListing::default();
+    listing.partial = visit_directory(path, false, |entry| {
+        listing.entries.push(entry);
+        std::ops::ControlFlow::Continue(())
+    })?;
+    Ok(listing)
+}
+
+/// Same as [enumerate_directory], but resolves exact hard-link counts through
+/// the by-name probe (or handle fallback) for every file entry.
+pub fn enumerate_directory_exact(path: &Path) -> io::Result<DirListing> {
+    let mut listing = DirListing::default();
+    listing.partial = visit_directory(path, true, |entry| {
+        listing.entries.push(entry);
+        std::ops::ControlFlow::Continue(())
+    })?;
+    Ok(listing)
+}
+
+struct OwnedHandle(HANDLE);
+
+impl Drop for OwnedHandle {
+    fn drop(&mut self) {
+        // SAFETY: the handle was returned by CreateFileW and is owned uniquely
+        // by this guard; Drop runs once and does not use it afterwards.
+        unsafe {
+            let _ = CloseHandle(self.0);
+        }
+    }
+}
+
+#[allow(clippy::field_reassign_with_default)]
+fn query_seek_penalty(letter: u8) -> Option<bool> {
+    let mut volume: Vec<u16> = r"\\.\".encode_utf16().collect();
+    volume.push(letter as u16);
+    volume.push(b':' as u16);
+    volume.push(0);
+    // SAFETY: volume is NUL terminated and alive for the call; access 0 requests
+    // only a query handle; CreateFileW returns an owned handle or an error.
+    let raw = unsafe {
+        CreateFileW(
+            PCWSTR(volume.as_ptr()),
+            0,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            None,
+            OPEN_EXISTING,
+            FILE_FLAGS_AND_ATTRIBUTES(0),
+            None,
+        )
+    }
+    .ok()?;
+    let handle = OwnedHandle(raw);
+    let mut query = STORAGE_PROPERTY_QUERY::default();
+    query.PropertyId = StorageDeviceSeekPenaltyProperty;
+    query.QueryType = PropertyStandardQuery;
+    query.AdditionalParameters = [0];
+    let mut descriptor = SeekPenaltyDescriptor::default();
+    let mut returned = 0u32;
+    let expected = size_of::<SeekPenaltyDescriptor>() as u32;
+    // SAFETY: handle is live; query is fully initialized from zeroed Default
+    // with every field written; descriptor is aligned writable raw-byte storage
+    // matching DEVICE_SEEK_PENALTY_DESCRIPTOR layout with an integer BOOLEAN
+    // field, so any driver-written byte is valid; returned is a valid
+    // out-parameter; no overlapped IO.
+    unsafe {
+        DeviceIoControl(
+            handle.0,
+            IOCTL_STORAGE_QUERY_PROPERTY,
+            Some((&raw const query).cast()),
+            size_of::<STORAGE_PROPERTY_QUERY>() as u32,
+            Some((&raw mut descriptor).cast()),
+            expected,
+            Some(&raw mut returned),
+            None,
+        )
+    }
+    .ok()?;
+    interpret_seek_penalty(returned, &descriptor)
+}
+
+fn interpret_seek_penalty(returned: u32, descriptor: &SeekPenaltyDescriptor) -> Option<bool> {
+    let expected = size_of::<SeekPenaltyDescriptor>() as u32;
+    if returned < expected
+        || descriptor.size != expected
+        || (descriptor.version != expected && descriptor.version != 1)
+    {
+        return None;
+    }
+    Some(descriptor.incurs_seek_penalty != 0)
+}
+
+/// Whether the fixed drive holding `path` reports a seek penalty. None when
+/// the volume cannot be queried; callers should choose conservative concurrency.
+pub fn has_seek_penalty(path: &Path) -> Option<bool> {
+    let drive = disk_path(path)?.as_bytes()[0].to_ascii_uppercase();
+    let cache = SEEK_PENALTY.get_or_init(|| Mutex::new(HashMap::new()));
+    {
+        let guard = cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(value) = guard.get(&drive) {
+            return *value;
+        }
+    }
+    let result = query_seek_penalty(drive);
+    let mut guard = cache
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    guard.insert(drive, result);
+    result
+}
+
+static SEEK_PENALTY: OnceLock<Mutex<HashMap<u8, Option<bool>>>> = OnceLock::new();
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -357,6 +938,41 @@ mod tests {
             id: [1; 16],
             ..BasicStat::default()
         }
+    }
+
+    fn put_bytes(buf: &mut [u64], byte_offset: usize, bytes: &[u8]) {
+        for (index, byte) in bytes.iter().enumerate() {
+            let pos = byte_offset + index;
+            let word = pos / 8;
+            let shift = (pos % 8) * 8;
+            buf[word] = (buf[word] & !(0xFFu64 << shift)) | (u64::from(*byte) << shift);
+        }
+    }
+
+    fn extd_entry(
+        next: u32,
+        attributes: u32,
+        name: &str,
+        allocation: i64,
+        logical: i64,
+    ) -> Vec<u8> {
+        let units: Vec<u16> = name.encode_utf16().collect();
+        let mut bytes = vec![0u8; 88 + units.len() * 2];
+        bytes[0..4].copy_from_slice(&next.to_le_bytes());
+        bytes[offset_of!(FILE_ID_EXTD_DIR_INFO, EndOfFile)..][..8]
+            .copy_from_slice(&logical.to_le_bytes());
+        bytes[offset_of!(FILE_ID_EXTD_DIR_INFO, AllocationSize)..][..8]
+            .copy_from_slice(&allocation.to_le_bytes());
+        bytes[offset_of!(FILE_ID_EXTD_DIR_INFO, FileAttributes)..][..4]
+            .copy_from_slice(&attributes.to_le_bytes());
+        bytes[offset_of!(FILE_ID_EXTD_DIR_INFO, FileNameLength)..][..4]
+            .copy_from_slice(&((units.len() * 2) as u32).to_le_bytes());
+        bytes[offset_of!(FILE_ID_EXTD_DIR_INFO, FileId)..][..16].copy_from_slice(&[9u8; 16]);
+        for (index, unit) in units.iter().enumerate() {
+            let pos = 88 + index * 2;
+            bytes[pos..pos + 2].copy_from_slice(&unit.to_le_bytes());
+        }
+        bytes
     }
 
     #[test]
@@ -447,6 +1063,8 @@ mod tests {
             assert!(disk_path(Path::new(path)).is_none(), "{path}");
         }
         assert!(disk_path(Path::new(r"C:\Program Files\App\")).is_some());
+        assert!(!ordinary_name(r"escape\child"));
+        assert!(!ordinary_name("escape/child"));
     }
 
     #[test]
@@ -480,5 +1098,300 @@ mod tests {
         assert!(!ordinary_child_dir(&root.path().join("redirect")));
         assert!(!safe_local_dir(&root.path().join("redirect")));
         assert!(!safe_local_dir(&root.path().join(r"redirect\child")));
+    }
+
+    #[test]
+    fn batched_enumeration_handles_large_unicode_directories() {
+        let root = tempfile::tempdir().unwrap();
+        let bulk = root.path().join("bulk");
+        let nested = bulk.join("nested");
+        fs::create_dir_all(&nested).unwrap();
+        for index in 0..1200 {
+            let name = if index % 67 == 0 {
+                format!("f{index}_café_Ω_日本.bin")
+            } else {
+                format!("file_{index:04}.bin")
+            };
+            fs::write(bulk.join(name), [index as u8; 37]).unwrap();
+        }
+        fs::write(nested.join("child.bin"), [5u8; 64]).unwrap();
+
+        let listing = enumerate_directory(&bulk).unwrap();
+        assert!(!listing.partial);
+        let mut expected = HashMap::new();
+        for item in fs::read_dir(&bulk).unwrap() {
+            let item = item.unwrap();
+            if item.file_type().unwrap().is_file() {
+                let usage = file_usage(&item.path()).unwrap();
+                expected.insert(usage.id, usage);
+            }
+        }
+        assert_eq!(expected.len(), 1200);
+        let mut files = 0usize;
+        let mut dirs = 0usize;
+        for entry in &listing.entries {
+            match entry {
+                ListedEntry::Dir(name) => {
+                    assert_eq!(name, "nested");
+                    dirs += 1;
+                }
+                ListedEntry::File(usage) => {
+                    files += 1;
+                    let handle = expected.get(&usage.id).expect("identity exists");
+                    assert_eq!(usage.allocated, handle.allocated);
+                    assert_eq!(usage.logical, handle.logical);
+                    assert_eq!(usage.links, 0);
+                }
+                ListedEntry::Rejected => panic!("unexpected rejected entry"),
+            }
+        }
+        assert_eq!(files, 1200);
+        assert_eq!(dirs, 1);
+        let nested_listing = enumerate_directory(&nested).unwrap();
+        assert!(nested_listing
+            .entries
+            .iter()
+            .any(|entry| matches!(entry, ListedEntry::File(u) if u.logical == 64)));
+
+        let mut visited = 0usize;
+        let stopped = visit_directory(&bulk, false, |_| {
+            visited += 1;
+            std::ops::ControlFlow::Break(())
+        })
+        .unwrap();
+        assert_eq!(visited, 1);
+        assert!(stopped);
+    }
+
+    #[test]
+    fn batched_enumeration_preserves_hard_links_and_rejects_junctions() {
+        let root = tempfile::tempdir().unwrap();
+        let file = root.path().join("data.bin");
+        let link = root.path().join("alias.bin");
+        fs::write(&file, [3u8; 9001]).unwrap();
+        fs::hard_link(&file, &link).unwrap();
+        let canary = tempfile::tempdir().unwrap();
+        fs::write(canary.path().join("canary.bin"), vec![9u8; 1_000_000]).unwrap();
+        let junction = root.path().join("redirect");
+        let result = std::process::Command::new("cmd")
+            .current_dir(root.path())
+            .args([
+                "/D",
+                "/C",
+                "mklink",
+                "/J",
+                "redirect",
+                canary.path().to_str().unwrap(),
+            ])
+            .output()
+            .unwrap();
+        assert!(result.status.success(), "{result:?}");
+        assert!(!safe_local_dir(&junction));
+
+        let fast = enumerate_directory(root.path()).unwrap();
+        let listing = enumerate_directory_exact(root.path()).unwrap();
+        let expected = file_usage(&file).unwrap();
+        assert_eq!(expected.links, 2);
+        assert_eq!(expected, file_usage(&link).unwrap());
+        assert_eq!(
+            fast.entries
+                .iter()
+                .filter(|entry| matches!(entry, ListedEntry::File(u) if u.id == expected.id && u.allocated == expected.allocated && u.logical == expected.logical && u.links == 0))
+                .count(),
+            2
+        );
+        assert_eq!(
+            listing
+                .entries
+                .iter()
+                .filter(|entry| matches!(entry, ListedEntry::File(u) if *u == expected))
+                .count(),
+            2
+        );
+        assert_eq!(
+            listing
+                .entries
+                .iter()
+                .filter(|entry| matches!(entry, ListedEntry::File(_)))
+                .count(),
+            2
+        );
+        assert!(listing
+            .entries
+            .iter()
+            .any(|entry| matches!(entry, ListedEntry::Rejected)));
+        assert!(!listing
+            .entries
+            .iter()
+            .any(|entry| matches!(entry, ListedEntry::Dir(_))));
+        assert!(listing.partial);
+        assert!(enumerate_directory(&junction).is_err());
+    }
+
+    #[test]
+    fn parser_rejects_malformed_buffers_and_sparse_metadata_falls_back() {
+        let mut buf = vec![0u64; 32];
+        let entry = extd_entry(0, FILE_ATTRIBUTE_ARCHIVE.0, "ok.txt", 4096, 100);
+        put_bytes(&mut buf, 0, &entry);
+        let parsed = parse_extd_batch(&buf).unwrap();
+        assert_eq!(parsed.len(), 1);
+        match &parsed[0] {
+            ParsedEntry::Valid(raw) => {
+                assert_eq!(raw.name, "ok.txt");
+                assert!(!needs_handle_fallback(
+                    raw.attributes,
+                    raw.allocation,
+                    raw.logical
+                ));
+            }
+            _ => panic!("expected valid entry"),
+        }
+
+        for (allocation, logical, attributes) in [
+            (-1, 100, FILE_ATTRIBUTE_ARCHIVE.0),
+            (100, -1, FILE_ATTRIBUTE_ARCHIVE.0),
+            (3_900_244_152_489_963_379, 100, FILE_ATTRIBUTE_ARCHIVE.0),
+            (
+                4096,
+                100,
+                (FILE_ATTRIBUTE_ARCHIVE | FILE_ATTRIBUTE_SPARSE_FILE).0,
+            ),
+            (
+                4096,
+                100,
+                (FILE_ATTRIBUTE_ARCHIVE | FILE_ATTRIBUTE_COMPRESSED).0,
+            ),
+        ] {
+            assert!(needs_handle_fallback(attributes, allocation, logical));
+        }
+        let sparse = extd_entry(
+            0,
+            (FILE_ATTRIBUTE_ARCHIVE | FILE_ATTRIBUTE_SPARSE_FILE).0,
+            "sparse.bin",
+            3_900_244_152_489_963_379,
+            204,
+        );
+        put_bytes(&mut buf, 0, &sparse);
+        let parsed = parse_extd_batch(&buf).unwrap();
+        match &parsed[0] {
+            ParsedEntry::Valid(raw) => {
+                assert!(needs_handle_fallback(
+                    raw.attributes,
+                    raw.allocation,
+                    raw.logical
+                ));
+            }
+            _ => panic!("expected valid sparse entry"),
+        }
+
+        // Misaligned NextEntryOffset.
+        let mut bad = vec![0u64; 32];
+        let entry = extd_entry(4, FILE_ATTRIBUTE_ARCHIVE.0, "a.txt", 4096, 100);
+        put_bytes(&mut bad, 0, &entry);
+        assert!(parse_extd_batch(&bad).is_err());
+
+        // Zero and odd filename lengths.
+        for length in [0u32, 3] {
+            let mut bad = vec![0u64; 32];
+            let mut entry = extd_entry(0, FILE_ATTRIBUTE_ARCHIVE.0, "a.txt", 4096, 100);
+            entry[offset_of!(FILE_ID_EXTD_DIR_INFO, FileNameLength)..][..4]
+                .copy_from_slice(&length.to_le_bytes());
+            put_bytes(&mut bad, 0, &entry);
+            assert!(parse_extd_batch(&bad).is_err());
+        }
+
+        // Name runs past the buffer.
+        let mut bad = vec![0u64; 32];
+        let mut entry = extd_entry(0, FILE_ATTRIBUTE_ARCHIVE.0, "a.txt", 4096, 100);
+        entry[offset_of!(FILE_ID_EXTD_DIR_INFO, FileNameLength)..][..4]
+            .copy_from_slice(&(100_000u32).to_le_bytes());
+        put_bytes(&mut bad, 0, &entry);
+        assert!(parse_extd_batch(&bad).is_err());
+
+        // NextEntryOffset points backwards/outside the entry.
+        let mut bad = vec![0u64; 32];
+        let entry = extd_entry(24, FILE_ATTRIBUTE_ARCHIVE.0, "a.txt", 4096, 100);
+        put_bytes(&mut bad, 0, &entry);
+        assert!(parse_extd_batch(&bad).is_err());
+
+        // Invalid UTF-16 entry is rejected, not decoded.
+        let mut bad = vec![0u64; 32];
+        let mut entry = extd_entry(0, FILE_ATTRIBUTE_ARCHIVE.0, "ab", 4096, 100);
+        let pos = 88;
+        entry[pos..pos + 2].copy_from_slice(&0xD800u16.to_le_bytes());
+        put_bytes(&mut bad, 0, &entry);
+        let parsed = parse_extd_batch(&bad).unwrap();
+        assert!(matches!(parsed[0], ParsedEntry::Invalid));
+
+        // "." and ".." are skipped.
+        let mut dotted = vec![0u64; 64];
+        let first = extd_entry(96, FILE_ATTRIBUTE_DIRECTORY.0, ".", 0, 0);
+        put_bytes(&mut dotted, 0, &first);
+        let second = extd_entry(96, FILE_ATTRIBUTE_DIRECTORY.0, "..", 0, 0);
+        put_bytes(&mut dotted, 96, &second);
+        let third = extd_entry(0, FILE_ATTRIBUTE_ARCHIVE.0, "keep.bin", 4096, 10);
+        put_bytes(&mut dotted, 192, &third);
+        let parsed = parse_extd_batch(&dotted).unwrap();
+        assert_eq!(parsed.len(), 1);
+    }
+
+    #[test]
+    fn empty_extended_batches_continue_with_a_hard_bound() {
+        let mut streak = 0usize;
+        for _ in 0..MAX_EMPTY_BATCHES {
+            assert_eq!(
+                advance_empty_batch(&mut streak),
+                EmptyBatchAction::Continue,
+                "a dotted-only batch must continue, not truncate the walk"
+            );
+        }
+        assert_eq!(
+            advance_empty_batch(&mut streak),
+            EmptyBatchAction::StopPartial,
+            "a filter driver returning only empty batches must be bounded"
+        );
+        streak = 0;
+        assert_eq!(advance_empty_batch(&mut streak), EmptyBatchAction::Continue);
+
+        let mut dotted_only = vec![0u64; 64];
+        let first = extd_entry(96, FILE_ATTRIBUTE_DIRECTORY.0, ".", 0, 0);
+        put_bytes(&mut dotted_only, 0, &first);
+        let second = extd_entry(0, FILE_ATTRIBUTE_DIRECTORY.0, "..", 0, 0);
+        put_bytes(&mut dotted_only, 96, &second);
+        assert!(parse_extd_batch(&dotted_only).unwrap().is_empty());
+    }
+
+    #[test]
+    fn seek_penalty_query_is_cached_and_conservative() {
+        assert_eq!(has_seek_penalty(Path::new(r"relative")), None);
+        let first = has_seek_penalty(Path::new(r"C:\"));
+        assert_eq!(first, has_seek_penalty(Path::new(r"C:\Windows")));
+    }
+
+    #[test]
+    fn seek_penalty_descriptor_accepts_any_nonzero_boolean_byte() {
+        let expected = size_of::<SeekPenaltyDescriptor>() as u32;
+        let descriptor = |byte: u8| SeekPenaltyDescriptor {
+            version: 1,
+            size: expected,
+            incurs_seek_penalty: byte,
+        };
+        assert_eq!(
+            interpret_seek_penalty(expected, &descriptor(0)),
+            Some(false)
+        );
+        for byte in [1u8, 2, 0x80, 0xFF] {
+            assert_eq!(
+                interpret_seek_penalty(expected, &descriptor(byte)),
+                Some(true)
+            );
+        }
+        assert_eq!(interpret_seek_penalty(expected - 1, &descriptor(1)), None);
+        let mut bad = descriptor(1);
+        bad.size = 0;
+        assert_eq!(interpret_seek_penalty(expected, &bad), None);
+        bad = descriptor(1);
+        bad.version = 7;
+        assert_eq!(interpret_seek_penalty(expected, &bad), None);
     }
 }

@@ -187,7 +187,7 @@ impl RbuApp {
                 }
             }
             if toolbar.rescan {
-                self.request_rescan();
+                self.request_rescan(true);
             }
             if toolbar.uninstall {
                 self.open_uninstall(None);
@@ -278,7 +278,7 @@ impl RbuApp {
                 "The scan did not return any installed applications.",
                 "Rescan",
             ) {
-                self.request_rescan();
+                self.request_rescan(true);
             }
             return;
         }
@@ -655,9 +655,26 @@ impl RbuApp {
     }
     pub(super) fn inspector_panel(&mut self, root: &mut egui::Ui) {
         let ctx = root.ctx().clone();
-        if let Some(app) = self.model.focused_app() {
-            if self.inspector_last_app.as_deref() != Some(app.id.as_str()) {
-                self.inspector_last_app = Some(app.id.clone());
+        let focused = self.model.focused_app().map(|app| {
+            (
+                app.id.clone(),
+                app.disk_usage.is_some_and(|usage| usage.partial),
+            )
+        });
+        if let Some((id, partial)) = focused {
+            if self.inspector_last_app.as_deref() != Some(id.as_str()) {
+                self.inspector_last_app = Some(id.clone());
+                self.inspector_partial_requested = None;
+            }
+            if partial {
+                if self.inspector_partial_requested.as_deref() != Some(id.as_str()) {
+                    self.inspector_partial_requested = Some(id.clone());
+                    let _ = self
+                        .command_tx
+                        .send(GuiCommand::RemeasureStorage { app_id: id });
+                }
+            } else {
+                self.inspector_partial_requested = None;
             }
         }
         let open = self.model.focused_app().is_some();

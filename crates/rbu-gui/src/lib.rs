@@ -82,6 +82,7 @@ pub fn run() -> eframe::Result {
         .with_inner_size(size)
         .with_min_inner_size([960.0, 600.0])
         .with_decorations(false)
+        .with_visible(false)
         .with_icon(icon);
     if let Some(window) = window {
         viewport = viewport.with_position([window.x, window.y]);

@@ -150,7 +150,15 @@ pub struct RbuApp {
     pending_target: Option<std::path::PathBuf>,
     /// Opt-in per-user Explorer context menu verb state.
     context_menu_enabled: bool,
+    /// First painted frame has revealed the native viewport.
+    revealed: bool,
+    /// Creation time for the fallback reveal deadline.
+    started_at: Instant,
+    /// Inspector already requested the deeper re-measure for this app id.
+    inspector_partial_requested: Option<String>,
 }
+
+const REVEAL_FALLBACK: Duration = Duration::from_millis(1_200);
 
 /// The persisted UI state, applied before the first frame so the worker's
 /// later `Ready` event never has to overwrite (and possibly revert) it.
@@ -267,6 +275,16 @@ impl RbuApp {
     ) -> Self {
         let saved = SavedUiState::from_persisted(state);
         let saved_context_menu = saved.context_menu_enabled;
+        let started_at = Instant::now();
+        let mut applied_theme = None;
+        let mut applied_dark = None;
+        theme::apply(
+            &cc.egui_ctx,
+            saved.theme,
+            &mut applied_theme,
+            &mut applied_dark,
+        );
+        cc.egui_ctx.request_repaint_after(REVEAL_FALLBACK);
         theme::install_fonts(&cc.egui_ctx);
         let (command_tx, event_rx) = worker::spawn(cc.egui_ctx.clone());
         let icon_service = IconService::spawn(cc.egui_ctx.clone());
@@ -307,8 +325,8 @@ impl RbuApp {
             history: None,
             history_ui: HistoryUiState::default(),
             settings_dirty: false,
-            applied_theme: None,
-            applied_dark: None,
+            applied_theme,
+            applied_dark,
             scanning: false,
             engine_ready: false,
             elevated: false,
@@ -377,6 +395,9 @@ impl RbuApp {
             completion_notified: false,
             pending_target: target,
             context_menu_enabled: saved_context_menu,
+            revealed: false,
+            started_at,
+            inspector_partial_requested: None,
         }
     }
 
@@ -398,7 +419,7 @@ impl RbuApp {
 
     /// Starts an application rescan, rolling the busy flag back if the worker
     /// channel is gone so idle frames are not scheduled forever.
-    fn request_rescan(&mut self) {
+    fn request_rescan(&mut self, bypass_cache: bool) {
         self.scanning = true;
         self.windows_features_loading = false;
         self.windows_updates_loading = false;
@@ -407,6 +428,7 @@ impl RbuApp {
             .send(GuiCommand::Rescan {
                 include_windows_features: self.model.filters.show_windows_features,
                 include_windows_updates: self.model.filters.show_windows_updates,
+                bypass_cache,
             })
             .is_err()
         {
@@ -609,7 +631,7 @@ impl RbuApp {
         if self.wizard.should_rescan() {
             self.wizard.did_execute_apps = false;
             if !self.scanning {
-                self.request_rescan();
+                self.request_rescan(false);
             }
         }
 
@@ -637,8 +659,34 @@ impl RbuApp {
 }
 
 impl eframe::App for RbuApp {
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        if self.revealed {
+            return;
+        }
+        let elapsed = self.started_at.elapsed();
+        if elapsed < REVEAL_FALLBACK {
+            ctx.request_repaint_after(REVEAL_FALLBACK.saturating_sub(elapsed));
+            return;
+        }
+        if ctx.input(|input| input.viewport().minimized.unwrap_or(false)) {
+            return;
+        }
+        persist::reveal_viewport(ctx, &mut self.revealed);
+        ctx.request_repaint();
+    }
+
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.draw(ui);
+    }
+
+    fn clear_color(&self, visuals: &egui::Visuals) -> [f32; 4] {
+        let setting = self.pending_theme.unwrap_or(self.theme);
+        let dark = match setting {
+            ThemeSetting::Light => false,
+            ThemeSetting::Dark => true,
+            ThemeSetting::System => visuals.dark_mode,
+        };
+        theme::clear_color(dark)
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
