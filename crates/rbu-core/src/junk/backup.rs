@@ -1214,7 +1214,10 @@ mod tests {
             BackupHealth::LegacyUnverified
         );
         let (root, files) = legacy_backup_files(dir.path()).unwrap();
-        assert_eq!(root, dir.path());
+        assert_eq!(
+            root,
+            normalize_canonical(fs::canonicalize(dir.path()).unwrap())
+        );
         assert_eq!(files.len(), 1);
 
         // Malformed v2 is invalid, never silently legacy-verified.

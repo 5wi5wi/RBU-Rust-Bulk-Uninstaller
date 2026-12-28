@@ -2609,7 +2609,10 @@ mod tests {
         let cache = history_backup_cache(&entries);
         assert_eq!(cache.len(), 1);
         let folder = &cache[&0];
-        assert_eq!(folder.directory, backup);
+        assert_eq!(
+            folder.directory,
+            rbu_core::FileSystem::canonicalize(&rbu_core::RealFileSystem, &backup).unwrap()
+        );
         assert_eq!(
             folder.health,
             rbu_core::junk::BackupHealth::LegacyUnverified

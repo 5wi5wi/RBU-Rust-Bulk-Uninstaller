@@ -1212,11 +1212,13 @@ mod tests {
                 "{theme_setting:?}: the strip buttons have no control outline"
             );
             // The restored path is the folder the run recorded.
+            let canonical_backup =
+                rbu_core::FileSystem::canonicalize(&rbu_core::RealFileSystem, &backup).unwrap();
             assert_eq!(
                 state
                     .selected_backup()
                     .map(|(dir, files)| (dir, files.len())),
-                Some((backup.as_path(), 2))
+                Some((canonical_backup.as_path(), 2))
             );
         }
     }
