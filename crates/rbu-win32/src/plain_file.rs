@@ -31,8 +31,8 @@ fn refused(message: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, message)
 }
 
-fn cache_io_allowed() -> io::Result<()> {
-    if Win32Elevation::new().is_elevated() {
+fn cache_io_allowed(elevation: &dyn ElevationService) -> io::Result<()> {
+    if elevation.is_elevated() {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
             "cache I/O is disabled for elevated processes",
@@ -74,10 +74,10 @@ fn checked_attributes(file: &File, directory: bool) -> io::Result<()> {
 }
 
 fn open_metadata(path: &Path, directory: bool) -> io::Result<File> {
-    let mut flags = FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_OPEN_NO_RECALL;
-    if directory {
-        flags |= FILE_FLAG_BACKUP_SEMANTICS;
-    }
+    // DIRECTORY semantics let a directory reparse point be opened as the leaf
+    // so checked_attributes rejects it instead of the OS denying the open.
+    let flags =
+        FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_OPEN_NO_RECALL | FILE_FLAG_BACKUP_SEMANTICS;
     let file = OpenOptions::new()
         .access_mode(FILE_READ_ATTRIBUTES.0)
         .share_mode((FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE).0)
@@ -153,7 +153,16 @@ fn validate_leaf(path: &Path) -> io::Result<()> {
 /// Read a plain file after validating every existing ancestor and the leaf
 /// with no-follow handles. The byte cap bounds allocation before parsing.
 pub fn read_bounded_file(path: &Path, max_bytes: u64) -> io::Result<Vec<u8>> {
-    cache_io_allowed()?;
+    read_bounded_file_with_elevation(path, max_bytes, &Win32Elevation::new())
+}
+
+/// Read a plain file using the supplied elevation policy.
+pub fn read_bounded_file_with_elevation(
+    path: &Path,
+    max_bytes: u64,
+    elevation: &dyn ElevationService,
+) -> io::Result<Vec<u8>> {
+    cache_io_allowed(elevation)?;
     if !path.is_absolute()
         || path
             .components()
@@ -196,15 +205,21 @@ fn remove_plain_file(path: &Path) -> io::Result<()> {
     }
 }
 
-fn atomic_write_available() -> io::Result<()> {
-    cache_io_allowed()
-}
-
 /// Replace `path` through a same-directory exclusive temp file: validate the
 /// parent chain, write the temp with sync_all, then rename over the target.
 /// A failed write removes only the temp and leaves an existing target intact.
 pub fn write_atomic_file(path: &Path, temp_path: &Path, bytes: &[u8]) -> io::Result<()> {
-    atomic_write_available()?;
+    write_atomic_file_with_elevation(path, temp_path, bytes, &Win32Elevation::new())
+}
+
+/// Replace `path` atomically using the supplied elevation policy.
+pub fn write_atomic_file_with_elevation(
+    path: &Path,
+    temp_path: &Path,
+    bytes: &[u8],
+    elevation: &dyn ElevationService,
+) -> io::Result<()> {
+    cache_io_allowed(elevation)?;
     let name_ok = |p: &Path| {
         p.file_name()
             .and_then(|name| name.to_str())
@@ -254,6 +269,26 @@ pub fn write_atomic_file(path: &Path, temp_path: &Path, bytes: &[u8]) -> io::Res
 mod tests {
     use super::*;
 
+    struct FakeElevation(bool);
+
+    impl ElevationService for FakeElevation {
+        fn is_elevated(&self) -> bool {
+            self.0
+        }
+
+        fn relaunch_elevated(
+            &self,
+            _: &Path,
+            _: &[String],
+        ) -> Result<(), rbu_core::ElevationError> {
+            unreachable!()
+        }
+
+        fn spawn_elevated(&self, _: &Path, _: &[String]) -> Result<(), rbu_core::ElevationError> {
+            unreachable!()
+        }
+    }
+
     fn write_temp(path: &Path, text: &str) {
         let file = OpenOptions::new()
             .write(true)
@@ -290,18 +325,29 @@ mod tests {
         std::fs::write(&original, "original").unwrap();
         std::fs::hard_link(&original, &path).unwrap();
 
-        write_atomic_file(&path, &temp, b"new-cache").unwrap();
-        assert_eq!(read_bounded_file(&path, 1024).unwrap(), b"new-cache");
+        let elevation = FakeElevation(false);
+        write_atomic_file_with_elevation(&path, &temp, b"new-cache", &elevation).unwrap();
+        assert_eq!(
+            read_bounded_file_with_elevation(&path, 1024, &elevation).unwrap(),
+            b"new-cache"
+        );
         assert_eq!(std::fs::read(&original).unwrap(), b"original");
         assert!(!temp.exists());
 
-        write_atomic_file(&path, &temp, b"replaced").unwrap();
-        assert_eq!(read_bounded_file(&path, 1024).unwrap(), b"replaced");
-        assert!(read_bounded_file(&path, 4).is_err(), "byte cap is enforced");
+        write_atomic_file_with_elevation(&path, &temp, b"replaced", &elevation).unwrap();
+        assert_eq!(
+            read_bounded_file_with_elevation(&path, 1024, &elevation).unwrap(),
+            b"replaced"
+        );
+        assert!(
+            read_bounded_file_with_elevation(&path, 4, &elevation).is_err(),
+            "byte cap is enforced"
+        );
     }
 
     #[test]
     fn refuses_junctioned_parent_and_leaf() {
+        let elevation = FakeElevation(false);
         let dir = tempfile::tempdir().unwrap();
         let outside = dir.path().join("Outside");
         std::fs::create_dir_all(&outside).unwrap();
@@ -311,13 +357,16 @@ mod tests {
         junction(&link_dir, &outside);
 
         let via_junction = link_dir.join("storage-cache.json");
-        assert!(read_bounded_file(&via_junction, 1024).is_err());
-        assert!(write_atomic_file(
+        let error = read_bounded_file_with_elevation(&via_junction, 1024, &elevation).unwrap_err();
+        assert_ne!(error.kind(), io::ErrorKind::PermissionDenied);
+        let error = write_atomic_file_with_elevation(
             &via_junction,
             &link_dir.join("storage-cache.json.tmp"),
-            b"overwrite"
+            b"overwrite",
+            &elevation,
         )
-        .is_err());
+        .unwrap_err();
+        assert_ne!(error.kind(), io::ErrorKind::PermissionDenied);
         assert_eq!(std::fs::read(&outside_cache).unwrap(), b"outside");
 
         let leaf_dir = dir.path().join("Leaf");
@@ -325,22 +374,47 @@ mod tests {
         std::fs::write(leaf_dir.join("target"), "target").unwrap();
         let leaf = dir.path().join("leaf-cache.json");
         junction(&leaf, &leaf_dir.join("target"));
-        assert!(read_bounded_file(&leaf, 1024).is_err());
-        assert!(write_atomic_file(&leaf, &dir.path().join("leaf-cache.json.tmp"), b"x").is_err());
+        let error = read_bounded_file_with_elevation(&leaf, 1024, &elevation).unwrap_err();
+        assert_ne!(error.kind(), io::ErrorKind::PermissionDenied, "{error:?}");
+        let error = write_atomic_file_with_elevation(
+            &leaf,
+            &dir.path().join("leaf-cache.json.tmp"),
+            b"x",
+            &elevation,
+        )
+        .unwrap_err();
+        assert_ne!(error.kind(), io::ErrorKind::PermissionDenied);
         assert!(!dir.path().join("leaf-cache.json.tmp").exists());
     }
 
     #[test]
     fn stale_plain_temp_is_replaced_but_directory_temp_is_refused() {
+        let elevation = FakeElevation(false);
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("storage-cache.json");
         let temp = dir.path().join("storage-cache.json.tmp");
         write_temp(&temp, "stale");
-        write_atomic_file(&path, &temp, b"fresh").unwrap();
+        write_atomic_file_with_elevation(&path, &temp, b"fresh", &elevation).unwrap();
         assert_eq!(std::fs::read(&path).unwrap(), b"fresh");
 
         std::fs::create_dir(&temp).unwrap();
-        assert!(write_atomic_file(&path, &temp, b"again").is_err());
+        assert!(write_atomic_file_with_elevation(&path, &temp, b"again", &elevation).is_err());
         assert_eq!(std::fs::read(&path).unwrap(), b"fresh");
+    }
+
+    #[test]
+    fn elevated_process_refuses_read_and_write() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("storage-cache.json");
+        let temp = dir.path().join("storage-cache.json.tmp");
+        let elevation = FakeElevation(true);
+
+        let read_error = read_bounded_file_with_elevation(&path, 1024, &elevation).unwrap_err();
+        assert_eq!(read_error.kind(), io::ErrorKind::PermissionDenied);
+        let write_error =
+            write_atomic_file_with_elevation(&path, &temp, b"x", &elevation).unwrap_err();
+        assert_eq!(write_error.kind(), io::ErrorKind::PermissionDenied);
+        assert!(!path.exists());
+        assert!(!temp.exists());
     }
 }

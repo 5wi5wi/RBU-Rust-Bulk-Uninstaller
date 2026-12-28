@@ -6,15 +6,17 @@ use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use rbu_core::ports::ElevationService;
 use rbu_core::size::{plausible_bytes, MAX_PLAUSIBLE_BYTES};
 use rbu_core::util::{
     exe_path_from_command, is_specific_install_root, normalize_path_key, path_is_within,
 };
 use rbu_core::{model::DiskUsage, paths::SystemPaths, AppEntry, AppSource};
-use rbu_win32::plain_file::{read_bounded_file, write_atomic_file};
+use rbu_win32::plain_file::{read_bounded_file_with_elevation, write_atomic_file_with_elevation};
 use rbu_win32::storage::{
     file_usage, has_seek_penalty, safe_local_dir, visit_directory, FileUsage, ListedEntry,
 };
+use rbu_win32::Win32Elevation;
 use serde::{Deserialize, Serialize};
 
 const MAX_ENTRIES: usize = 200_000;
@@ -856,10 +858,17 @@ fn parse_cache(bytes: &[u8]) -> HashMap<String, CacheEntry> {
     cache
 }
 
-fn load_cache_file(path: &Path) -> HashMap<String, CacheEntry> {
-    read_bounded_file(path, STORAGE_CACHE_MAX_BYTES)
+fn load_cache_file_with_elevation(
+    path: &Path,
+    elevation: &dyn ElevationService,
+) -> HashMap<String, CacheEntry> {
+    read_bounded_file_with_elevation(path, STORAGE_CACHE_MAX_BYTES, elevation)
         .map(|bytes| parse_cache(&bytes))
         .unwrap_or_default()
+}
+
+fn load_cache_file(path: &Path) -> HashMap<String, CacheEntry> {
+    load_cache_file_with_elevation(path, &Win32Elevation::new())
 }
 
 fn cache_temp_path(cache_path: &Path) -> PathBuf {
@@ -878,6 +887,14 @@ fn scan_cache_path() -> Option<PathBuf> {
 }
 
 fn save_cache_file(cache_path: &Path, entries: &HashMap<String, CacheEntry>) -> io::Result<()> {
+    save_cache_file_with_elevation(cache_path, entries, &Win32Elevation::new())
+}
+
+fn save_cache_file_with_elevation(
+    cache_path: &Path,
+    entries: &HashMap<String, CacheEntry>,
+    elevation: &dyn ElevationService,
+) -> io::Result<()> {
     let mut list: Vec<CacheEntry> = entries.values().cloned().collect();
     list.sort_unstable_by(|left, right| {
         right
@@ -894,7 +911,12 @@ fn save_cache_file(cache_path: &Path, entries: &HashMap<String, CacheEntry>) -> 
         let bytes = serde_json::to_vec(&file)
             .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
         if bytes.len() as u64 <= STORAGE_CACHE_MAX_BYTES {
-            return write_atomic_file(cache_path, &cache_temp_path(cache_path), &bytes);
+            return write_atomic_file_with_elevation(
+                cache_path,
+                &cache_temp_path(cache_path),
+                &bytes,
+                elevation,
+            );
         }
         if file.entries.is_empty() {
             return Err(io::Error::new(
@@ -1106,6 +1128,26 @@ pub(super) fn remeasure(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    struct FakeElevation(bool);
+
+    impl ElevationService for FakeElevation {
+        fn is_elevated(&self) -> bool {
+            self.0
+        }
+
+        fn relaunch_elevated(
+            &self,
+            _: &Path,
+            _: &[String],
+        ) -> Result<(), rbu_core::ElevationError> {
+            unreachable!()
+        }
+
+        fn spawn_elevated(&self, _: &Path, _: &[String]) -> Result<(), rbu_core::ElevationError> {
+            unreachable!()
+        }
+    }
 
     fn file(id: u128, links: u32) -> FileUsage {
         FileUsage {
@@ -1559,8 +1601,9 @@ mod tests {
         let entry = cache_entry(&plan, Some("1.0"), hash, now, usage(4096));
         let cache = HashMap::from([("app".to_owned(), entry.clone())]);
 
-        save_cache_file(&cache_path, &cache).unwrap();
-        let loaded = load_cache_file(&cache_path);
+        let elevation = FakeElevation(false);
+        save_cache_file_with_elevation(&cache_path, &cache, &elevation).unwrap();
+        let loaded = load_cache_file_with_elevation(&cache_path, &elevation);
         assert_eq!(loaded.len(), 1);
         let loaded = &loaded["app"];
         assert_eq!(loaded.app_version.as_deref(), Some("1.0"));
@@ -1617,26 +1660,27 @@ mod tests {
         let plan = root_plan("app", &root);
         let path = temp.path().join("storage-cache.json");
         let entry = cache_entry(&plan, None, 1, 100, usage(10));
+        let elevation = FakeElevation(false);
 
         std::fs::write(&path, b"not json").unwrap();
-        assert!(load_cache_file(&path).is_empty());
+        assert!(load_cache_file_with_elevation(&path, &elevation).is_empty());
 
         let stale = CacheFile {
             version: STORAGE_CACHE_VERSION + 1,
             entries: vec![entry.clone()],
         };
         std::fs::write(&path, serde_json::to_vec(&stale).unwrap()).unwrap();
-        assert!(load_cache_file(&path).is_empty());
+        assert!(load_cache_file_with_elevation(&path, &elevation).is_empty());
 
         let duplicate = CacheFile {
             version: STORAGE_CACHE_VERSION,
             entries: vec![entry.clone(), entry],
         };
         std::fs::write(&path, serde_json::to_vec(&duplicate).unwrap()).unwrap();
-        assert!(load_cache_file(&path).is_empty());
+        assert!(load_cache_file_with_elevation(&path, &elevation).is_empty());
 
         std::fs::write(&path, vec![b' '; STORAGE_CACHE_MAX_BYTES as usize + 1]).unwrap();
-        assert!(load_cache_file(&path).is_empty());
+        assert!(load_cache_file_with_elevation(&path, &elevation).is_empty());
 
         let mut too_many = HashMap::new();
         for index in 0..=STORAGE_CACHE_MAX_ENTRIES {
@@ -1644,8 +1688,34 @@ mod tests {
             item.app_id = format!("app-{index}");
             too_many.insert(item.app_id.clone(), item);
         }
-        save_cache_file(&path, &too_many).unwrap();
-        assert_eq!(load_cache_file(&path).len(), STORAGE_CACHE_MAX_ENTRIES);
+        save_cache_file_with_elevation(&path, &too_many, &elevation).unwrap();
+        assert_eq!(
+            load_cache_file_with_elevation(&path, &elevation).len(),
+            STORAGE_CACHE_MAX_ENTRIES
+        );
+    }
+
+    #[test]
+    fn cache_io_is_refused_when_elevated() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("App");
+        std::fs::create_dir_all(&root).unwrap();
+        let plan = root_plan("app", &root);
+        let cache_path = temp.path().join("storage-cache.json");
+        let cache = HashMap::from([(
+            "app".to_owned(),
+            cache_entry(&plan, Some("1.0"), 7, 2_000_000_000, usage(4096)),
+        )]);
+        let elevation = FakeElevation(true);
+
+        let error = save_cache_file_with_elevation(&cache_path, &cache, &elevation).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+        assert!(
+            load_cache_file_with_elevation(&cache_path, &elevation).is_empty(),
+            "elevated reads must fail closed to an empty cache"
+        );
+        assert!(!cache_path.exists());
+        assert!(!cache_temp_path(&cache_path).exists());
     }
 
     #[test]
@@ -1777,9 +1847,13 @@ mod tests {
             "app".to_owned(),
             cache_entry(&plan, None, 1, 100, usage(10)),
         )]);
+        let elevation = FakeElevation(false);
         let outside_cache = outside.join("storage-cache.json");
-        save_cache_file(&outside_cache, &valid).unwrap();
-        assert_eq!(load_cache_file(&outside_cache).len(), 1);
+        save_cache_file_with_elevation(&outside_cache, &valid, &elevation).unwrap();
+        assert_eq!(
+            load_cache_file_with_elevation(&outside_cache, &elevation).len(),
+            1
+        );
 
         let junction = temp.path().join("rbu");
         let status = std::process::Command::new("cmd")
@@ -1789,9 +1863,12 @@ mod tests {
             .unwrap();
         assert!(status.success(), "junction creation failed");
         let via_junction = junction.join("storage-cache.json");
-        assert!(load_cache_file(&via_junction).is_empty());
-        assert!(save_cache_file(&via_junction, &valid).is_err());
-        assert_eq!(load_cache_file(&outside_cache).len(), 1);
+        assert!(load_cache_file_with_elevation(&via_junction, &elevation).is_empty());
+        assert!(save_cache_file_with_elevation(&via_junction, &valid, &elevation).is_err());
+        assert_eq!(
+            load_cache_file_with_elevation(&outside_cache, &elevation).len(),
+            1
+        );
         assert_eq!(
             std::fs::read_dir(&outside).unwrap().count(),
             1,
