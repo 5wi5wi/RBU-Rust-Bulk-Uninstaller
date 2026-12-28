@@ -11,8 +11,8 @@ use crate::safety::{
 use crate::util::{normalize_name_key, normalize_path_key, path_is_within};
 
 const USER_DATA_EXTENSIONS: &[&str] = &[
-    "doc", "docx", "xls", "xlsx", "ppt", "pptx", "pdf", "sqlite", "sqlite3", "db", "save", "json",
-    "psd", "odt", "ods", "odp",
+    "doc", "docx", "xls", "xlsx", "ppt", "pptx", "pdf", "sqlite", "sqlite3", "db", "sav", "save",
+    "json", "psd", "odt", "ods", "odp", "kdbx", "key", "pem", "p12", "pfx",
 ];
 
 /// Score a path against the removed app.

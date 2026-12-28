@@ -70,8 +70,13 @@ pub(crate) fn service_folders_with(
         r"SYSTEM\CurrentControlSet\Services",
     );
     let mut claimed = HashSet::new();
-    for name in registry.subkeys(&services)? {
-        let Some(command) = registry.try_string_value(&services.child(&name), "ImagePath")? else {
+    let names = registry.subkeys(&services)?;
+    let images: Vec<_> = names
+        .par_iter()
+        .map(|name| registry.try_string_value(&services.child(name), "ImagePath"))
+        .collect();
+    for image in images {
+        let Some(command) = image? else {
             continue;
         };
         for executable in service_image_candidates(&command, &lookup) {

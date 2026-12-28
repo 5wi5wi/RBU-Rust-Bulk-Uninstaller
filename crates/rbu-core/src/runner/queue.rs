@@ -8,7 +8,9 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use crate::command::{parse_command, quiet_override_tokens, CommandSpec};
+use crate::command::{
+    parse_command, quiet_override_tokens, validate_uninstall_command, CommandSpec,
+};
 use crate::hooks::{run_hook_cancellable, validate_hook, HookConfig, HookPhase};
 use crate::model::{AppEntry, AppSource, InstallerType};
 use crate::ports::{FileSystem, RegistryReader, RestorePointService};
@@ -1058,10 +1060,8 @@ fn command_for(app: &AppEntry, shared: &Shared) -> Result<(CommandSpec, bool), S
         return Err("no uninstall command".into());
     };
 
-    let parsed = parse_command(raw, shared.deps.fs.as_ref());
-    if parsed.program.as_os_str().is_empty() {
-        return Err("uninstall command has no executable".into());
-    }
+    let parsed = validate_uninstall_command(raw, shared.deps.fs.as_ref())
+        .map_err(|error| format!("unsafe uninstall command: {error}"))?;
     if !parsed.program_exists
         && parsed.program.components().count() > 1
         && !parsed.program.as_os_str().to_string_lossy().contains('%')

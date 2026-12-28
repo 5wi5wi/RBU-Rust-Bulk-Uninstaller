@@ -11,7 +11,7 @@ use time::Date;
 use crate::state::filters::{
     invalid_uninstaller, source_filter_index, AppTag, Filters, SOURCE_FILTERS,
 };
-use crate::state::search_query::{PreparedSearchFields, SearchOptions, SearchQuery};
+use crate::state::search_query::{MatchRank, PreparedSearchFields, SearchOptions, SearchQuery};
 use crate::state::settings::SearchEngine;
 use crate::state::sort::{sort_indices_prepared, source_label, SortKey, SortSpec};
 use crate::state::startup::{StartupLinkIndex, StartupPresence};
@@ -38,6 +38,8 @@ pub struct AppListModel {
     compiled_search_input: Option<(String, SearchOptions)>,
     /// Case-folded searchable fields per app, rebuilt only with the catalog data.
     search_index: Vec<PreparedSearchFields>,
+    /// Match quality of the last keystroke filter, indexed by app position.
+    search_ranks: Vec<MatchRank>,
     pub filters: Filters,
     pub sort: SortSpec,
     pub filtered_indices: Vec<usize>,
@@ -383,21 +385,25 @@ impl AppListModel {
         self.compiled_search_input = Some((self.search.clone(), self.search_options.clone()));
     }
 
-    fn search_matches_at(&self, index: usize, app: &AppEntry) -> bool {
-        self.compiled_search
-            .as_ref()
-            .is_none_or(|query| match self.search_index.get(index) {
-                Some(fields) => query.matches_prepared(app, fields),
-                None => {
-                    let registry = registry_path(app);
-                    query.matches(
-                        app,
-                        registry.as_deref(),
-                        self.note_for(app),
-                        source_label(app.source),
-                    )
-                }
-            })
+    fn search_rank_at(&self, index: usize, app: &AppEntry) -> Option<MatchRank> {
+        let Some(query) = self.compiled_search.as_ref() else {
+            return Some(MatchRank::Exact);
+        };
+        if !query.is_filtering() {
+            return Some(MatchRank::Exact);
+        }
+        match self.search_index.get(index) {
+            Some(fields) => query.match_rank_prepared(app, fields),
+            None => {
+                let fields = PreparedSearchFields::new(
+                    app,
+                    registry_path(app),
+                    self.note_for(app),
+                    source_label(app.source),
+                );
+                query.match_rank_prepared(app, &fields)
+            }
+        }
     }
 
     pub fn sort_by(&mut self, key: SortKey) {
@@ -470,12 +476,30 @@ impl AppListModel {
         self.drive_bytes = [0; 26];
         let mut sized_visible = 0usize;
         let mut visible_total_bytes = 0u64;
+        let ranked = self
+            .compiled_search
+            .as_ref()
+            .is_some_and(SearchQuery::is_filtering);
+        if ranked {
+            self.search_ranks.clear();
+            self.search_ranks.resize(self.apps.len(), MatchRank::Other);
+        }
         for &index in &candidates {
             let Some(app) = self.apps.get(index) else {
                 continue;
             };
-            if !self.search_matches_at(index, app) {
-                continue;
+            let rank = if ranked {
+                let Some(rank) = self.search_rank_at(index, app) else {
+                    continue;
+                };
+                rank
+            } else {
+                MatchRank::Exact
+            };
+            if ranked {
+                if let Some(slot) = self.search_ranks.get_mut(index) {
+                    *slot = rank;
+                }
             }
             let drive = self.app_drives.get(index).copied().flatten();
             if let Some(position) = source_filter_index(app.source) {
@@ -512,6 +536,7 @@ impl AppListModel {
             &self.notes,
             &self.startup_links,
             &self.search_index,
+            ranked.then_some(self.search_ranks.as_slice()),
         );
         self.visible_flags.clear();
         self.visible_flags.resize(self.apps.len(), false);
@@ -1115,7 +1140,14 @@ impl AppListModel {
         let search_index = self
             .apps
             .iter()
-            .map(|app| PreparedSearchFields::new(app, registry_path(app), self.note_for(app)))
+            .map(|app| {
+                PreparedSearchFields::new(
+                    app,
+                    registry_path(app),
+                    self.note_for(app),
+                    source_label(app.source),
+                )
+            })
             .collect();
         self.size_texts = size_texts;
         self.date_texts = date_texts;
@@ -2851,5 +2883,64 @@ mod tests {
         assert!(model.filtered_indices.is_empty());
         model.set_hidden(BTreeSet::new());
         assert_eq!(visible_ids(&model), vec!["Alpha"]);
+    }
+
+    #[test]
+    fn search_ranks_quality_ahead_of_the_selected_sort_order() {
+        let mut model = AppListModel::default();
+        model.set_apps(vec![
+            app("Xcode"),
+            app("Code"),
+            app("Visual Studio Code"),
+            app("Visual Studio Code Insiders"),
+        ]);
+        model.sort = SortSpec {
+            key: SortKey::Name,
+            ascending: true,
+        };
+        model.recompute();
+        model.set_search("code".into());
+        assert_eq!(
+            visible_ids(&model),
+            vec![
+                "Code",
+                "Visual Studio Code",
+                "Visual Studio Code Insiders",
+                "Xcode"
+            ]
+        );
+        model.set_search("vsc".into());
+        assert_eq!(
+            visible_ids(&model),
+            vec!["Visual Studio Code", "Visual Studio Code Insiders"]
+        );
+    }
+
+    #[test]
+    fn filters_more_than_a_thousand_apps_quickly_after_indexing() {
+        let apps: Vec<_> = (0..1500)
+            .map(|index| {
+                let mut entry = app(&format!("App {index:04}"));
+                entry.publisher = Some("Acme".into());
+                entry
+            })
+            .collect();
+        let mut model = AppListModel::default();
+        model.set_apps(apps);
+        let start = std::time::Instant::now();
+        for query in ["a", "ap", "app 14", "acme", "vsc"] {
+            model.set_search(query.into());
+        }
+        let elapsed = start.elapsed();
+        assert!(
+            elapsed < std::time::Duration::from_secs(2),
+            "filtering 1500 apps took {elapsed:?}"
+        );
+        model.set_search("app 1499".into());
+        assert_eq!(model.visible_count(), 1);
+        assert_eq!(
+            model.apps[model.filtered_indices[0]].display_name,
+            "App 1499"
+        );
     }
 }

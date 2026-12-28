@@ -32,7 +32,7 @@ use rbu_core::{
 
 use crate::state::filters::AppTag;
 use crate::theme;
-use crate::worker::icons::{startup_icon_spec, IconCache, IconRequest};
+use crate::worker::icons::{edge_for_size, startup_icon_spec, IconCache, IconRequest};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Tone {
@@ -328,23 +328,24 @@ pub fn app_icon(
     icons: &mut IconCache,
     requests: &Sender<IconRequest>,
 ) {
-    if let Some(texture) = icons.texture(&app.id) {
+    let edge = edge_for_size(size);
+    if let Some(texture) = icons.texture(&app.id, edge) {
         let mut image = egui::Image::new(texture).fit_to_exact_size(Vec2::splat(size));
         let dark = ui.visuals().dark_mode;
-        if icons.needs_backdrop(&app.id, dark) {
+        if icons.needs_backdrop(&app.id, edge, dark) {
             image = image
                 .bg_fill(egui::Color32::from_gray(if dark { 190 } else { 80 }))
                 .corner_radius(3.0);
         }
         let response = ui.add(image);
-        if let Some(hint) = icons.fallback_hint(&app.id) {
+        if let Some(hint) = icons.fallback_hint(&app.id, edge) {
             response.on_hover_text(hint);
         }
         return;
     }
     initial_tile(ui, &app.display_name, size, false).on_hover_text(&app.display_name);
-    if !icons.is_known(&app.id) {
-        icons.request(app, requests);
+    if !icons.is_known(&app.id, edge) {
+        icons.request(app, edge, requests);
     }
 }
 
@@ -359,21 +360,22 @@ pub fn startup_icon(
     requests: &Sender<IconRequest>,
     dim: bool,
 ) {
-    if let Some(texture) = icons.texture(&entry.id) {
+    let edge = edge_for_size(size);
+    if let Some(texture) = icons.texture(&entry.id, edge) {
         ui.add(egui::Image::new(texture).fit_to_exact_size(Vec2::splat(size)));
-    } else if let Some(texture) = owner.and_then(|app| icons.texture(&app.id)) {
+    } else if let Some(texture) = owner.and_then(|app| icons.texture(&app.id, edge)) {
         ui.add(egui::Image::new(texture).fit_to_exact_size(Vec2::splat(size)));
     } else {
         startup_fallback(ui, entry, size, dim);
     }
     // Request both sources: a command whose own executable yields no icon still
     // picks up the owning app's icon once that texture arrives.
-    if !icons.is_known(&entry.id) {
-        icons.request_spec(&entry.id, startup_icon_spec(entry), requests);
+    if !icons.is_known(&entry.id, edge) {
+        icons.request_spec(&entry.id, startup_icon_spec(entry), edge, requests);
     }
     if let Some(app) = owner {
-        if !icons.is_known(&app.id) {
-            icons.request(app, requests);
+        if !icons.is_known(&app.id, edge) {
+            icons.request(app, edge, requests);
         }
     }
 }

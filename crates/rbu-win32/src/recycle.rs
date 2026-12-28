@@ -1,10 +1,20 @@
 //! Recycle Bin deletion through `IFileOperation`.
 
-use std::path::Path;
+use std::ffi::c_void;
+use std::io;
+use std::os::windows::fs::OpenOptionsExt;
+use std::os::windows::io::AsRawHandle;
+use std::path::{Component, Path, PathBuf};
 
 use rbu_core::ports::{DeleteMode, FileRemover, RemoveError, RemoveOutcome};
 use windows::core::{IUnknown, BOOL, PCWSTR};
-use windows::Win32::Foundation::ERROR_ACCESS_DENIED;
+use windows::Win32::Foundation::{ERROR_ACCESS_DENIED, GENERIC_READ, HANDLE};
+use windows::Win32::Storage::FileSystem::{
+    FileBasicInfo, FileDispositionInfo, SetFileInformationByHandle, DELETE, FILE_BASIC_INFO,
+    FILE_DISPOSITION_INFO, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
+    FILE_INFO_BY_HANDLE_CLASS, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ,
+    FILE_SHARE_WRITE, FILE_WRITE_ATTRIBUTES,
+};
 use windows::Win32::System::Com::{CoCreateInstance, IBindCtx, CLSCTX_ALL};
 use windows::Win32::UI::Shell::{
     FileOperation, IFileOperation, IShellItem, SHCreateItemFromParsingName, FOFX_RECYCLEONDELETE,
@@ -36,6 +46,12 @@ impl FileRemover for Win32FileRemover {
 }
 
 fn recycle(path: &Path) -> Result<RemoveOutcome, Win32Error> {
+    validate_no_reparse(path).map_err(|error| {
+        Win32Error::Message(format!(
+            "refusing redirected cleanup path: {}",
+            error.message
+        ))
+    })?;
     let wide = to_wide(path);
     // SAFETY: `wide` is null-terminated and lives for the call. The returned
     // shell item is reference-counted and owned locally.
@@ -81,9 +97,20 @@ fn finish_recycle(aborted: bool, still_exists: bool) -> Result<RemoveOutcome, Wi
 }
 
 fn remove_permanent(path: &Path) -> Result<RemoveOutcome, RemoveError> {
-    // `symlink_metadata` describes the link itself, so a junction or symlink is
-    // visible before `remove_dir_all` could recurse through it into a target
-    // outside the tree the caller intended to delete.
+    validate_no_reparse(path)?;
+    let mut pins = open_pinned_chain(path)?;
+    let target = pins.pop().ok_or_else(|| {
+        RemoveError::new(
+            ERROR_ACCESS_DENIED.0 as i32,
+            "refusing to delete a drive root",
+        )
+    })?;
+    delete_handle_tree(target, path)?;
+    drop(pins);
+    Ok(RemoveOutcome::PermanentlyDeleted)
+}
+
+fn validate_no_reparse(path: &Path) -> Result<(), RemoveError> {
     let metadata = std::fs::symlink_metadata(path).map_err(to_io_remove_error)?;
     if is_reparse_point(&metadata) {
         return Err(RemoveError::new(
@@ -94,17 +121,240 @@ fn remove_permanent(path: &Path) -> Result<RemoveOutcome, RemoveError> {
             ),
         ));
     }
-    let result = if metadata.is_dir() {
-        std::fs::remove_dir_all(path)
-    } else {
-        std::fs::remove_file(path)
+    if metadata.is_dir() {
+        ensure_no_reparse_points(path)?;
+    }
+    Ok(())
+}
+
+/// Traverse-only ancestors need just their attributes; a parent folder the user
+/// can enter but not read must still pin.
+const ANCESTOR_ACCESS: u32 = FILE_READ_ATTRIBUTES.0;
+/// The leaf and its children are deleted through their own handles, and
+/// `FILE_WRITE_ATTRIBUTES` lets `mark_delete` clear the read-only bit first.
+const TARGET_ACCESS: u32 = GENERIC_READ.0 | DELETE.0 | FILE_WRITE_ATTRIBUTES.0;
+/// Mutable components: no `FILE_SHARE_DELETE`, so nothing can rename them away.
+const MUTABLE_SHARE: u32 = FILE_SHARE_READ.0 | FILE_SHARE_WRITE.0;
+
+fn open_component(path: &Path, access: u32, share: u32) -> Result<std::fs::File, RemoveError> {
+    let flags = FILE_FLAG_OPEN_REPARSE_POINT.0 | FILE_FLAG_BACKUP_SEMANTICS.0;
+    let file = std::fs::File::options()
+        .access_mode(access)
+        .share_mode(share)
+        .custom_flags(flags)
+        .open(path)
+        .map_err(to_io_remove_error)?;
+    let metadata = file.metadata().map_err(to_io_remove_error)?;
+    if is_reparse_point(&metadata) {
+        return Err(RemoveError::new(
+            ERROR_ACCESS_DENIED.0 as i32,
+            format!(
+                "refusing to permanently delete the reparse point {}",
+                path.display()
+            ),
+        ));
+    }
+    Ok(file)
+}
+
+/// Open the drive root, every ancestor, and the target with
+/// `FILE_FLAG_OPEN_REPARSE_POINT`. Only the drive root allows `FILE_SHARE_DELETE`:
+/// it is immutable, and refusing it would fail with a spurious sharing violation.
+///
+/// Holding these handles pins every component against rename/replacement while
+/// the leaf is deleted through its own handle; a junction swapped into any
+/// component is opened as a reparse point and refused rather than followed.
+fn open_pinned_chain(path: &Path) -> Result<Vec<std::fs::File>, RemoveError> {
+    let mut components = path.components();
+    let Some(Component::Prefix(prefix)) = components.next() else {
+        return Err(RemoveError::new(
+            ERROR_ACCESS_DENIED.0 as i32,
+            "refusing to delete a relative or non-drive path",
+        ));
     };
-    result.map_err(to_io_remove_error)?;
-    Ok(RemoveOutcome::PermanentlyDeleted)
+    let drive = match prefix.kind() {
+        std::path::Prefix::Disk(drive) if drive.is_ascii_alphabetic() => drive,
+        _ => {
+            return Err(RemoveError::new(
+                ERROR_ACCESS_DENIED.0 as i32,
+                "refusing to delete a device or network path",
+            ))
+        }
+    };
+    if components.next() != Some(Component::RootDir) || components.next().is_none() {
+        return Err(RemoveError::new(
+            ERROR_ACCESS_DENIED.0 as i32,
+            "refusing to delete a drive root or malformed path",
+        ));
+    }
+    let mut parts = vec![path
+        .components()
+        .nth(2)
+        .and_then(|component| match component {
+            Component::Normal(name) => Some(name.to_os_string()),
+            _ => None,
+        })
+        .ok_or_else(|| RemoveError::new(ERROR_ACCESS_DENIED.0 as i32, "invalid path component"))?];
+    for component in components {
+        let Component::Normal(name) = component else {
+            return Err(RemoveError::new(
+                ERROR_ACCESS_DENIED.0 as i32,
+                "refusing to delete a path with a non-normal component",
+            ));
+        };
+        parts.push(name.to_os_string());
+    }
+
+    let mut current = PathBuf::from(format!("{}:\\", drive as char));
+    let mut pins = Vec::with_capacity(parts.len() + 1);
+    pins.push(open_component(
+        &current,
+        ANCESTOR_ACCESS,
+        MUTABLE_SHARE | FILE_SHARE_DELETE.0,
+    )?);
+    for (index, part) in parts.iter().enumerate() {
+        current.push(part);
+        let is_target = index + 1 == parts.len();
+        let access = if is_target {
+            TARGET_ACCESS
+        } else {
+            ANCESTOR_ACCESS
+        };
+        pins.push(open_component(&current, access, MUTABLE_SHARE)?);
+    }
+    Ok(pins)
+}
+
+fn delete_handle_tree(handle: std::fs::File, path: &Path) -> Result<(), RemoveError> {
+    let metadata = handle.metadata().map_err(to_io_remove_error)?;
+    if metadata.is_dir() {
+        let children: Vec<PathBuf> = std::fs::read_dir(path)
+            .map_err(to_io_remove_error)?
+            .map(|entry| entry.map(|entry| entry.path()))
+            .collect::<io::Result<_>>()
+            .map_err(to_io_remove_error)?;
+        for child_path in children {
+            let child = open_component(&child_path, TARGET_ACCESS, MUTABLE_SHARE)?;
+            delete_handle_tree(child, &child_path)?;
+        }
+    }
+    mark_delete(&handle, path)?;
+    drop(handle);
+    Ok(())
+}
+
+fn mark_delete(handle: &std::fs::File, path: &Path) -> Result<(), RemoveError> {
+    clear_readonly(handle, path)?;
+    let disposition = FILE_DISPOSITION_INFO { DeleteFile: true };
+    set_handle_info(handle, &disposition, path)
+}
+
+/// Binds a Win32 information struct to the `FILE_INFO_BY_HANDLE_CLASS` that
+/// `SetFileInformationByHandle` expects for it. Private, so only the structs
+/// listed below can be passed.
+trait HandleInfo {
+    const CLASS: FILE_INFO_BY_HANDLE_CLASS;
+}
+
+impl HandleInfo for FILE_DISPOSITION_INFO {
+    const CLASS: FILE_INFO_BY_HANDLE_CLASS = FileDispositionInfo;
+}
+
+impl HandleInfo for FILE_BASIC_INFO {
+    const CLASS: FILE_INFO_BY_HANDLE_CLASS = FileBasicInfo;
+}
+
+/// `FileDispositionInfo` fails with `ERROR_ACCESS_DENIED` on a read-only file,
+/// so the bit is cleared through the same pinned handle first.
+fn clear_readonly(handle: &std::fs::File, path: &Path) -> Result<(), RemoveError> {
+    use std::os::windows::fs::MetadataExt;
+
+    let attributes = handle
+        .metadata()
+        .map_err(to_io_remove_error)?
+        .file_attributes();
+    if attributes & FILE_ATTRIBUTE_READONLY == 0 {
+        return Ok(());
+    }
+    // Keep only the bits `FileBasicInfo` accepts (`FILE_ATTRIBUTE_DIRECTORY`
+    // and similar are not settable). Zero FileAttributes means "leave
+    // unchanged", so an otherwise-empty word becomes FILE_ATTRIBUTE_NORMAL;
+    // zero timestamps also keep their values.
+    let cleared = match (attributes & FILE_ATTRIBUTE_SETTABLE) & !FILE_ATTRIBUTE_READONLY {
+        0 => FILE_ATTRIBUTE_NORMAL,
+        value => value,
+    };
+    let info = FILE_BASIC_INFO {
+        CreationTime: 0,
+        LastAccessTime: 0,
+        LastWriteTime: 0,
+        ChangeTime: 0,
+        FileAttributes: cleared,
+    };
+    set_handle_info(handle, &info, path)
+}
+
+fn set_handle_info<T: HandleInfo>(
+    handle: &std::fs::File,
+    info: &T,
+    path: &Path,
+) -> Result<(), RemoveError> {
+    // SAFETY: `handle` is a live handle owned by the caller and opened with the
+    // access the class needs. `info` is a `T` that outlives the call, and
+    // `T::CLASS` is the class whose buffer layout `T` is, per the private
+    // `HandleInfo` impls above.
+    unsafe {
+        SetFileInformationByHandle(
+            HANDLE(handle.as_raw_handle()),
+            T::CLASS,
+            info as *const T as *const c_void,
+            std::mem::size_of::<T>() as u32,
+        )
+    }
+    .map_err(|error| {
+        RemoveError::new(
+            error.code().0,
+            format!(
+                "cannot update {} through its pinned handle: {error}",
+                path.display()
+            ),
+        )
+    })
+}
+
+/// Refuse a tree containing any symlink or junction before deleting anything.
+///
+/// The caller has already checked the top-level path; a nested directory can
+/// still have been swapped to a reparse point after scanning. Refusing the
+/// whole tree keeps a junction target outside the intended root untouched.
+fn ensure_no_reparse_points(root: &Path) -> Result<(), RemoveError> {
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(path) = stack.pop() {
+        let metadata = std::fs::symlink_metadata(&path).map_err(to_io_remove_error)?;
+        if is_reparse_point(&metadata) {
+            return Err(RemoveError::new(
+                ERROR_ACCESS_DENIED.0 as i32,
+                format!(
+                    "refusing to permanently delete a tree containing the reparse point {}",
+                    path.display()
+                ),
+            ));
+        }
+        if metadata.is_dir() {
+            for entry in std::fs::read_dir(&path).map_err(to_io_remove_error)? {
+                stack.push(entry.map_err(to_io_remove_error)?.path());
+            }
+        }
+    }
+    Ok(())
 }
 
 /// `FILE_ATTRIBUTE_REPARSE_POINT`; a symlink or junction carries this flag.
 const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+const FILE_ATTRIBUTE_READONLY: u32 = 0x1;
+const FILE_ATTRIBUTE_NORMAL: u32 = 0x80;
+/// READONLY|HIDDEN|SYSTEM|ARCHIVE|NORMAL|TEMPORARY|OFFLINE|NOT_CONTENT_INDEXED.
+const FILE_ATTRIBUTE_SETTABLE: u32 = 0x31A7;
 
 fn is_reparse_point(metadata: &std::fs::Metadata) -> bool {
     use std::os::windows::fs::MetadataExt;
@@ -174,6 +424,70 @@ mod tests {
     }
 
     #[test]
+    fn remove_permanent_aborts_after_a_directory_is_swapped_to_a_junction() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let root = dir.path().join("cleanup");
+        let candidate = root.join("app");
+        std::fs::create_dir_all(&candidate).expect("candidate dir");
+        let metadata = std::fs::symlink_metadata(&candidate).expect("scan metadata");
+        assert!(!is_reparse_point(&metadata), "the scan saw a real folder");
+
+        let canary = dir.path().join("canary");
+        std::fs::create_dir(&canary).expect("canary dir");
+        let sentinel = canary.join("keep.txt");
+        std::fs::write(&sentinel, b"keep").expect("canary payload");
+
+        std::fs::remove_dir(&candidate).expect("remove scanned folder");
+        if !create_junction(&candidate, &canary) {
+            return; // Junctions are unavailable in this environment.
+        }
+
+        let error = Win32FileRemover::new()
+            .remove(&candidate, DeleteMode::Permanent)
+            .expect_err("the swapped junction must be refused");
+        assert!(error.to_string().contains("reparse point"), "{error}");
+        assert_eq!(
+            std::fs::read(&sentinel).expect("canary payload survived"),
+            b"keep"
+        );
+        assert_eq!(
+            std::fs::metadata(&sentinel).expect("canary metadata").len(),
+            4
+        );
+    }
+
+    #[test]
+    fn remove_permanent_aborts_on_a_nested_junction_without_touching_its_target() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let root = dir.path().join("cleanup");
+        let nested = root.join("nested");
+        std::fs::create_dir_all(&nested).expect("nested dir");
+        let canary = dir.path().join("canary");
+        std::fs::create_dir(&canary).expect("canary dir");
+        let sentinel = canary.join("keep.txt");
+        std::fs::write(&sentinel, b"keep").expect("canary payload");
+
+        std::fs::remove_dir(&nested).expect("remove scanned nested folder");
+        if !create_junction(&nested, &canary) {
+            return; // Junctions are unavailable in this environment.
+        }
+
+        let sibling = root.join("sibling.txt");
+        std::fs::write(&sibling, b"sibling").expect("sibling file");
+
+        let error = Win32FileRemover::new()
+            .remove(&root, DeleteMode::Permanent)
+            .expect_err("a nested junction must be refused");
+        assert!(error.to_string().contains("reparse point"), "{error}");
+        assert_eq!(
+            std::fs::read(&sentinel).expect("canary payload survived"),
+            b"keep"
+        );
+        assert!(nested.exists(), "the junction itself must survive");
+        assert!(sibling.exists(), "a sibling must survive the refusal");
+    }
+
+    #[test]
     fn remove_permanent_refuses_a_file_symlink() {
         use std::os::windows::fs::symlink_file;
 
@@ -206,6 +520,26 @@ mod tests {
         std::fs::write(tree.join("deeper").join("payload.bin"), b"x").expect("payload");
         assert_eq!(
             remove_permanent(&tree).expect("tree removed"),
+            RemoveOutcome::PermanentlyDeleted
+        );
+        assert!(!tree.exists());
+    }
+
+    #[test]
+    fn remove_permanent_deletes_a_directory_holding_a_read_only_file() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let tree = dir.path().join("locked");
+        std::fs::create_dir(&tree).expect("tree");
+        let file = tree.join("read-only.txt");
+        std::fs::write(&file, b"x").expect("file");
+        let mut permissions = std::fs::metadata(&file).expect("metadata").permissions();
+        permissions.set_readonly(true);
+        std::fs::set_permissions(&file, permissions).expect("read-only");
+
+        assert_eq!(
+            Win32FileRemover::new()
+                .remove(&tree, DeleteMode::Permanent)
+                .expect("read-only tree removed"),
             RemoveOutcome::PermanentlyDeleted
         );
         assert!(!tree.exists());

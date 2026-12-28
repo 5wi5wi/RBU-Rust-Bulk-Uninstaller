@@ -236,7 +236,7 @@ fn force_app(root: &Path, id: &str) -> AppEntry {
     app.registry_key = Some(RegistryKey::new(
         RegistryHive::Hkcu,
         RegistryView::Native64,
-        format!(r"Software\ForceTest\{id}"),
+        format!(r"Software\Microsoft\Windows\CurrentVersion\Uninstall\{id}"),
     ));
     app
 }

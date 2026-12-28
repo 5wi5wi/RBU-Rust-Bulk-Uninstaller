@@ -265,8 +265,15 @@ impl ProgramFilesScanner {
                         "folder is not a direct child of Program Files",
                     );
                 }
-                if self.fs.is_reparse_point(path) {
-                    return ProgramFilesDeletion::failed(path.clone(), "folder is a reparse point");
+                if crate::safety::lexical_path_reason(path).is_some()
+                    || path
+                        .ancestors()
+                        .any(|ancestor| self.fs.is_reparse_point(ancestor))
+                {
+                    return ProgramFilesDeletion::failed(
+                        path.clone(),
+                        "folder is or resolves through a reparse point",
+                    );
                 }
                 let Ok(services) = &services else {
                     return ProgramFilesDeletion::failed(

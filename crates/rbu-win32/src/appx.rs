@@ -161,10 +161,19 @@ fn package_info(package: &Package, include_frameworks: bool) -> Option<AppxPacka
     });
 
     let install_location = package
-        .InstalledLocation()
+        .InstalledPath()
         .ok()
-        .and_then(|folder| folder.Path().ok())
-        .map(|path| PathBuf::from(path.to_string()));
+        .map(|path| PathBuf::from(path.to_string()))
+        .filter(|path| !path.as_os_str().is_empty())
+        .or_else(|| {
+            // IPackage8.InstalledPath is one COM call; older Windows 10 builds
+            // without IPackage8 still expose the StorageFolder form.
+            package
+                .InstalledLocation()
+                .ok()
+                .and_then(|folder| folder.Path().ok())
+                .map(|path| PathBuf::from(path.to_string()))
+        });
 
     let install_date = package
         .InstalledDate()
@@ -181,6 +190,10 @@ fn package_info(package: &Package, include_frameworks: bool) -> Option<AppxPacka
             .to_string();
         package_logo(root, &scheme, &path)
     });
+    let is_system = package
+        .SignatureKind()
+        .map(|kind| kind.0 == PackageSignatureKind::System.0)
+        .unwrap_or(false);
 
     Some(AppxPackageInfo {
         install_date,
@@ -196,10 +209,7 @@ fn package_info(package: &Package, include_frameworks: bool) -> Option<AppxPacka
         is_framework,
         is_resource_package,
         is_bundle,
-        is_system: package
-            .SignatureKind()
-            .map(|kind| kind.0 == PackageSignatureKind::System.0)
-            .unwrap_or(false),
+        is_system,
     })
 }
 

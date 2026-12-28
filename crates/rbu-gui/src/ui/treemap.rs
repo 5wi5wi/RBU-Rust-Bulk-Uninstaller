@@ -11,7 +11,7 @@ use crate::state::settings::TreemapScale;
 use crate::state::table_prefs::HoverSync;
 use crate::state::view_model::{format_size, source_name, AppListModel};
 use crate::theme;
-use crate::worker::icons::{IconCache, IconRequest};
+use crate::worker::icons::{IconCache, IconRequest, LARGE_ICON_EDGE};
 use std::sync::mpsc::Sender;
 
 pub const MAX_TILES: usize = 24;
@@ -735,9 +735,9 @@ pub fn show(
                         let layout = TileLayout::new(inset, tile.app_id.is_some());
                         if let (Some(icon), Some(id)) = (layout.icon, tile.app_id.as_deref()) {
                             if let Some((icons, requests)) = artwork.as_mut() {
-                                if !icons.is_known(id) {
+                                if !icons.is_known(id, LARGE_ICON_EDGE) {
                                     if let Some(app) = model.app(id) {
-                                        icons.request(app, requests);
+                                        icons.request(app, LARGE_ICON_EDGE, requests);
                                     }
                                 }
                                 draw_icon(&painter, icon, tile, icons, dark, tint.foreground);
@@ -877,8 +877,8 @@ fn draw_icon(
     let Some(id) = tile.app_id.as_deref() else {
         return;
     };
-    if let Some(texture) = icons.texture(id) {
-        if icons.needs_backdrop(id, dark) {
+    if let Some(texture) = icons.texture(id, LARGE_ICON_EDGE) {
+        if icons.needs_backdrop(id, LARGE_ICON_EDGE, dark) {
             painter.rect_filled(rect, 3.0, Color32::from_gray(if dark { 190 } else { 80 }));
         }
         painter.image(
@@ -1682,6 +1682,7 @@ mod tests {
             IconResult::Loaded {
                 app_id: app_id.clone(),
                 key,
+                edge: LARGE_ICON_EDGE,
                 image: rbu_win32::IconImage {
                     width: 2,
                     height: 2,
@@ -1689,7 +1690,7 @@ mod tests {
                 },
             },
         );
-        let texture = icons.texture(&app_id).unwrap().id();
+        let texture = icons.texture(&app_id, LARGE_ICON_EDGE).unwrap().id();
         assert!(frame(&mut icons)
             .shapes
             .iter()

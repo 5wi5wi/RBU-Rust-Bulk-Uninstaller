@@ -89,7 +89,7 @@ pub fn force_eligibility(app: &AppEntry, is_protected: bool) -> Result<(), Force
     }
     if app.install_location.as_deref().is_some_and(|path| {
         let key = crate::util::normalize_path_key(path);
-        is_shared_or_system_root(&key)
+        crate::safety::lexical_path_reason(path).is_some() || is_shared_or_system_root(&key)
     }) {
         return Err(ForceIneligibility::SharedSystemLocation);
     }
@@ -482,7 +482,25 @@ fn force_remove_stages(
     let mut registry_keys = Vec::new();
     if let Some(key) = app.registry_key.as_ref() {
         match shared.deps.registry.key_exists(key) {
-            Ok(true) => registry_keys.push(key.clone()),
+            Ok(true) => {
+                let remaining: Vec<AppEntry> = installed_apps
+                    .iter()
+                    .filter(|other| other.id != app.id)
+                    .cloned()
+                    .collect();
+                let safety =
+                    SafetyEngine::new(shared.deps.fs.as_ref(), &shared.deps.paths, &remaining);
+                let assessment =
+                    safety.assess_registry(app, key, crate::safety::RegistryRole::UninstallKey);
+                if assessment.hard_blocked {
+                    return ForceStageOutcome::Failed(format!(
+                        "safety blocked registry key {}: {}",
+                        key.path,
+                        assessment.reasons.join("; ")
+                    ));
+                }
+                registry_keys.push(key.clone());
+            }
             Ok(false) => {}
             Err(error) => {
                 return ForceStageOutcome::Failed(format!(
@@ -548,6 +566,10 @@ fn force_remove_stages(
         return stop;
     }
 
+    if let Some(reason) = force_preflight_block(app, installed_apps, &shared.options, &shared.deps)
+    {
+        return ForceStageOutcome::Failed(reason);
+    }
     if shared.deps.fs.exists(location) {
         match shared
             .deps
@@ -647,6 +669,9 @@ fn force_preflight_block(
             assessment.level.label(),
             assessment.reasons.join("; ")
         ));
+    }
+    if !deps.fs.is_dir(location) {
+        return Some("Force Uninstall blocked: install location is not a directory".into());
     }
     None
 }

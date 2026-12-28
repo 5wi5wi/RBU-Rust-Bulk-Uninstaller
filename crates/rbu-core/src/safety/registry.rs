@@ -35,6 +35,9 @@ pub fn protected_registry_reason(
     app: &AppEntry,
     role: RegistryRole,
 ) -> Option<String> {
+    if let Some(reason) = invalid_registry_path_reason(&key.path) {
+        return Some(reason);
+    }
     let path = normalize_registry_path(&key.path);
 
     if role == RegistryRole::UninstallKey {
@@ -88,6 +91,90 @@ pub fn protected_registry_reason(
 
 fn normalize_registry_path(path: &str) -> String {
     path.replace('/', "\\").trim_matches('\\').to_lowercase()
+}
+
+fn invalid_registry_path_reason(path: &str) -> Option<String> {
+    if path.is_empty() || path.starts_with('\\') || path.ends_with('\\') || path.contains("\\\\") {
+        return Some("registry key path is empty or malformed".into());
+    }
+    if path.contains('/') || path.chars().any(char::is_control) {
+        return Some("registry key path contains invalid separators or control characters".into());
+    }
+    for segment in path.split('\\') {
+        if segment.is_empty()
+            || segment == "."
+            || segment == ".."
+            || segment.ends_with(['.', ' '])
+            || segment.contains([':', '"', '*', '?'])
+        {
+            return Some("registry key path has an unsafe segment".into());
+        }
+    }
+    let normalized = path.to_lowercase();
+    let first = normalized.split('\\').next().unwrap_or_default();
+    if matches!(
+        first,
+        "hkey_local_machine"
+            | "hklm"
+            | "hkey_current_user"
+            | "hkcu"
+            | "hkey_classes_root"
+            | "hkcr"
+            | "hkey_users"
+            | "hku"
+            | "hkey_current_config"
+            | "hkcc"
+    ) {
+        return Some("registry key path is a hive root or hive-qualified".into());
+    }
+    None
+}
+
+/// Whether a whole key tree may be removed through the shared writer.
+///
+/// Direct children of the Windows Uninstall roots are the one protected-tree
+/// exception; deletion always removes that specific child, never the shared
+/// Uninstall root or any parent above it.
+pub fn registry_tree_removal_allowed(path: &str) -> bool {
+    if invalid_registry_path_reason(path).is_some() {
+        return false;
+    }
+    let path = normalize_registry_path(path);
+    if path.is_empty() || path == "software" || path == "software\\wow6432node" {
+        return false;
+    }
+    if is_direct_software_child(&path) {
+        return false;
+    }
+    for root in [
+        r"software\microsoft\windows\currentversion\uninstall",
+        r"software\wow6432node\microsoft\windows\currentversion\uninstall",
+    ] {
+        if let Some(leaf) = path.strip_prefix(&format!("{root}\\")) {
+            return !leaf.is_empty() && !leaf.contains('\\');
+        }
+    }
+    for prefix in PROTECTED_PREFIXES {
+        if path == *prefix || path.starts_with(&format!("{prefix}\\")) {
+            return false;
+        }
+    }
+    true
+}
+
+/// True for `Software\<leaf>` or `Software\WOW6432Node\<leaf>`: a whole-tree
+/// delete there could erase a shared vendor root. Such keys may only be
+/// removed when provably empty through `empty_key_removal_allowed`.
+pub fn is_direct_software_child(path: &str) -> bool {
+    if invalid_registry_path_reason(path).is_some() {
+        return false;
+    }
+    let path = normalize_registry_path(path);
+    let leaf = path
+        .strip_prefix(r"software\wow6432node\")
+        .or_else(|| path.strip_prefix(r"software\"))
+        .unwrap_or_default();
+    !leaf.is_empty() && !leaf.contains('\\') && leaf != "wow6432node"
 }
 
 /// Whether a reviewed, empty key may be removed without risking a shared root.

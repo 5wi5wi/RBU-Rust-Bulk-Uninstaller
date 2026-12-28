@@ -108,6 +108,10 @@ fn remove_one(
         .registry_key
         .as_ref()
         .expect("dead registry entry has a key");
+    if !crate::safety::registry_tree_removal_allowed(&key.path) {
+        result.error = Some("registry key path is not safe to delete".into());
+        return result;
+    }
     match reader.key_exists(key) {
         Ok(true) => {}
         Ok(false) => {
@@ -158,10 +162,14 @@ fn uninstall_subkey(key: &RegistryKey) -> Option<&str> {
         return None;
     }
     let segments: Vec<&str> = path.split('\\').collect();
-    if segments
-        .iter()
-        .any(|segment| segment.is_empty() || *segment == "." || *segment == "..")
-    {
+    if segments.iter().any(|segment| {
+        segment.is_empty()
+            || *segment == "."
+            || *segment == ".."
+            || segment.ends_with([' ', '.'])
+            || segment.contains([':', '"', '*', '?'])
+            || segment.chars().any(char::is_control)
+    }) {
         return None;
     }
     for root in [UNINSTALL_ROOT, UNINSTALL_ROOT_WOW] {

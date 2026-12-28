@@ -26,7 +26,7 @@ use std::sync::Arc;
 use crate::model::AppEntry;
 use crate::paths::SystemPaths;
 use crate::ports::{FileSystem, RegistryReader, ShortcutResolver};
-use crate::safety::{CandidateRef, ConfidenceLevel, SafetyAssessment, SafetyEngine};
+use crate::safety::{CandidateRef, ConfidenceLevel, FolderPreview, SafetyAssessment, SafetyEngine};
 use crate::util::{normalize_path_key, stable_id};
 
 pub struct JunkScanner {
@@ -181,8 +181,14 @@ impl JunkScanner {
                     &crate::safety::PathRole::AppDataDirectory,
                     Some(&mut contents),
                 );
-                let mut candidate =
-                    self.path_candidate(&app, JunkKind::AppDataDirectory, path, None, assessment);
+                let mut candidate = self.path_candidate(
+                    &app,
+                    JunkKind::AppDataDirectory,
+                    path,
+                    None,
+                    assessment,
+                    &contents,
+                );
                 if candidate.file_count.is_some() && !candidate.hard_blocked {
                     candidate.contents = Some(Arc::new(contents));
                 }
@@ -261,8 +267,14 @@ impl JunkScanner {
             };
             let assessment =
                 safety.assess_with_preview(app, &scanned.path, &role, Some(&mut contents));
-            let mut candidate =
-                self.path_candidate(app, scanned.kind, scanned.path, scanned.target, assessment);
+            let mut candidate = self.path_candidate(
+                app,
+                scanned.kind,
+                scanned.path,
+                scanned.target,
+                assessment,
+                &contents,
+            );
             if candidate.file_count.is_some() && !candidate.hard_blocked {
                 candidate.contents = Some(Arc::new(contents));
             }
@@ -302,6 +314,7 @@ impl JunkScanner {
         path: PathBuf,
         target: Option<PathBuf>,
         assessment: SafetyAssessment,
+        preview: &FolderPreview,
     ) -> JunkCandidate {
         // The safety pass already walked this tree; reuse its counts instead of
         // traversing the directory a second time. The fallback only runs for
@@ -340,8 +353,82 @@ impl JunkScanner {
                 .reasons
                 .push("May contain settings or personal data.".into());
         }
+        if let Some(reason) = personal_data_finding(preview) {
+            candidate.requires_review = true;
+            candidate.selected_by_default = false;
+            if !candidate.reasons.contains(&reason) {
+                candidate.reasons.push(reason);
+            }
+        }
         candidate
     }
+}
+
+const PERSONAL_FILE_KINDS: &[(&str, &str)] = &[
+    ("pdf", "PDF document"),
+    ("doc", "Word document"),
+    ("docx", "Word document"),
+    ("xls", "Excel spreadsheet"),
+    ("xlsx", "Excel spreadsheet"),
+    ("ppt", "PowerPoint presentation"),
+    ("pptx", "PowerPoint presentation"),
+    ("odt", "OpenDocument text"),
+    ("ods", "OpenDocument spreadsheet"),
+    ("odp", "OpenDocument presentation"),
+    ("psd", "Photoshop document"),
+    ("kdbx", "password database"),
+    ("key", "private key"),
+    ("pem", "credential key"),
+    ("p12", "key store"),
+    ("pfx", "key store"),
+    ("sav", "save file"),
+    ("save", "save file"),
+    ("sqlite", "SQLite database"),
+    ("sqlite3", "SQLite database"),
+    ("db", "database file"),
+    ("mp3", "audio file"),
+    ("wav", "audio file"),
+    ("flac", "audio file"),
+    ("m4a", "audio file"),
+    ("ogg", "audio file"),
+    ("mp4", "video file"),
+    ("mkv", "video file"),
+    ("mov", "video file"),
+    ("avi", "video file"),
+    ("webm", "video file"),
+    ("wmv", "video file"),
+    ("zip", "archive"),
+    ("rar", "archive"),
+    ("7z", "archive"),
+    ("tar", "archive"),
+    ("gz", "archive"),
+];
+
+fn personal_data_finding(preview: &FolderPreview) -> Option<String> {
+    const SHALLOW_DEPTH: usize = 4;
+    for entry in &preview.entries {
+        if entry.depth > SHALLOW_DEPTH || entry.bytes.is_none() {
+            continue;
+        }
+        let Some(extension) = Path::new(&entry.name)
+            .extension()
+            .and_then(|extension| extension.to_str())
+            .map(str::to_ascii_lowercase)
+        else {
+            continue;
+        };
+        let Some((_, label)) = PERSONAL_FILE_KINDS
+            .iter()
+            .find(|(known, _)| *known == extension)
+        else {
+            continue;
+        };
+        return Some(format!(
+            "Contains a personal {label} (.{extension}): {}. Review before deleting.",
+            entry.name
+        ));
+    }
+    None
 }
 
 fn backup_product(leaf: &str) -> Option<&str> {

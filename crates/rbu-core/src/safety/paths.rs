@@ -357,6 +357,285 @@ fn is_share_root(key: &str) -> bool {
     parts.next().is_none()
 }
 
+/// Lexical deny checks that do not depend on the host's system paths.
+///
+/// Every destructive path is checked with this before the safety engine
+/// canonicalizes or probes it, so device aliases, ADS, short names, traversal,
+/// and well-known Windows roots are refused even without a populated
+/// [`crate::paths::SystemPaths`].
+pub(crate) fn lexical_path_reason(path: &Path) -> Option<String> {
+    let raw = path.to_string_lossy();
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed
+            .chars()
+            .all(|character| matches!(character, '"' | '\'' | '`'))
+    {
+        return Some("candidate path is empty or only quoting".into());
+    }
+    if raw.chars().any(char::is_control) || raw.contains('"') {
+        return Some("candidate path contains control characters or quotes".into());
+    }
+    let normalized_separators = raw.replace('/', "\\");
+    if normalized_separators.starts_with(r"\\?\")
+        || normalized_separators.starts_with(r"\\.\")
+        || normalized_separators.starts_with(r"\??\")
+    {
+        return Some("candidate path is a device-namespace path".into());
+    }
+    if let Some(rest) = normalized_separators.strip_prefix(r"\\") {
+        let mut parts = rest.split('\\');
+        let server = parts.next().unwrap_or_default();
+        let share = parts.next().unwrap_or_default();
+        if server.is_empty() || share.is_empty() || parts.all(|part| part.is_empty()) {
+            return Some("candidate path is a UNC share root".into());
+        }
+        if is_local_unc_server(server) {
+            return Some("candidate path is a loopback or local-host UNC share".into());
+        }
+        if share.ends_with('$') {
+            return Some("candidate path is an administrative or hidden UNC share".into());
+        }
+        for component in rest.split('\\').filter(|component| !component.is_empty()) {
+            if let Some(reason) = unsafe_path_component_reason(component) {
+                return Some(reason.into());
+            }
+        }
+        return None;
+    }
+    if normalized_separators.starts_with('\\') {
+        return Some("candidate path is root-relative".into());
+    }
+    let bytes = normalized_separators.as_bytes();
+    if bytes.len() < 3 || !bytes[0].is_ascii_alphabetic() || bytes[1] != b':' || bytes[2] != b'\\' {
+        return Some("candidate path is not an absolute local drive path".into());
+    }
+    for component in normalized_separators[2..].split('\\') {
+        if component.is_empty() {
+            continue;
+        }
+        if let Some(reason) = unsafe_path_component_reason(component) {
+            return Some(reason.into());
+        }
+    }
+
+    let key = crate::util::normalize_path_key(Path::new(&normalized_separators));
+    let mapped_segments: Vec<&str> = key
+        .split('\\')
+        .filter(|segment| !segment.is_empty())
+        .skip(1)
+        .map(|segment| match segment {
+            "progra~1" => "program files",
+            "progra~2" => "program files (x86)",
+            "progra~3" => "programdata",
+            "docume~1" => "documents",
+            "appdat~1" => "appdata",
+            "system~1" => "system volume information",
+            _ => segment,
+        })
+        .collect();
+    let segments = mapped_segments;
+    let Some(first) = segments.first().copied() else {
+        return Some("candidate is a drive root".into());
+    };
+    if matches!(
+        first,
+        "windows"
+            | "boot"
+            | "recovery"
+            | "$recycle.bin"
+            | "system volume information"
+            | "efi"
+            | "bootmgr"
+            | "bootnxt"
+            | "bootsqm.dat"
+            | "ntldr"
+            | "boot.ini"
+            | "documents"
+            | "desktop"
+            | "downloads"
+            | "pictures"
+            | "videos"
+            | "music"
+    ) {
+        return Some(format!("candidate is inside the protected root {first}"));
+    }
+    match first {
+        "program files" | "program files (x86)" => match segments.get(1).copied() {
+            None => return Some("candidate is a Program Files root".into()),
+            Some("common files") => return Some("candidate is in shared Common Files".into()),
+            Some("windowsapps") => return Some("candidate is inside WindowsApps".into()),
+            Some(
+                "epic games" | "steam" | "gog galaxy" | "ubisoft" | "electronic arts" | "microsoft"
+                | "google" | "mozilla" | "adobe" | "nvidia" | "apple",
+            ) => return Some("candidate is a shared Program Files vendor root".into()),
+            _ => {}
+        },
+        "programdata" => {
+            if segments.len() == 1 {
+                return Some("candidate is the ProgramData root".into());
+            }
+            if segments.get(1).is_some_and(|child| {
+                matches!(
+                    *child,
+                    "microsoft"
+                        | "package cache"
+                        | "chocolatey"
+                        | "epic"
+                        | "apple"
+                        | "google"
+                        | "mozilla"
+                        | "nvidia"
+                        | "adobe"
+                        | "steam"
+                        | "scoop"
+                        | "winget"
+                        | "usoshared"
+                        | "usoprivate"
+                )
+            }) {
+                return Some("candidate is a shared ProgramData child".into());
+            }
+        }
+        "users" => {
+            if segments.len() <= 2 {
+                return Some("candidate is the Users or a user profile root".into());
+            }
+            if segments.len() == 3
+                && matches!(segments[2], "ntuser.dat" | "ntuser.ini" | "ntuser.pol")
+            {
+                return Some("candidate is a protected user profile file".into());
+            }
+            let user_subfolder = segments[2];
+            if user_subfolder == "public" {
+                if segments.len() == 3 {
+                    return Some("candidate is the shared Public profile root".into());
+                }
+                if segments.get(3).is_some_and(|leaf| {
+                    matches!(
+                        *leaf,
+                        "documents" | "desktop" | "downloads" | "pictures" | "videos" | "music"
+                    )
+                }) {
+                    return Some("candidate is inside protected public user data".into());
+                }
+            }
+            if matches!(
+                user_subfolder,
+                "documents" | "desktop" | "downloads" | "pictures" | "videos" | "music"
+            ) {
+                return Some(format!(
+                    "candidate is inside protected user data: {user_subfolder}"
+                ));
+            }
+            if user_subfolder == "appdata"
+                && (segments.len() == 3
+                    || (segments.len() == 4
+                        && matches!(segments[3], "local" | "locallow" | "roaming")))
+            {
+                return Some("candidate is an AppData root".into());
+            }
+            if user_subfolder == "appdata"
+                && segments.len() >= 5
+                && matches!(segments[3], "local" | "locallow" | "roaming")
+            {
+                match (segments[4], segments.len()) {
+                    (
+                        "microsoft" | "packages" | "windows" | "google" | "mozilla" | "adobe"
+                        | "nvidia" | "steam",
+                        _,
+                    ) => return Some("candidate is a shared AppData child".into()),
+                    ("programs", 5) => {
+                        return Some("candidate is the shared Programs root".into());
+                    }
+                    _ => {}
+                }
+            }
+        }
+        _ => {}
+    }
+    if segments.len() >= 2
+        && segments[segments.len() - 2] == "steamapps"
+        && segments[segments.len() - 1] == "common"
+    {
+        return Some("candidate is the shared steamapps\\common root".into());
+    }
+    if segments
+        .last()
+        .is_some_and(|leaf| matches!(*leaf, "steam" | "steamlibrary" | "steamapps"))
+    {
+        return Some("candidate is a shared Steam launcher or library root".into());
+    }
+    None
+}
+
+fn is_local_unc_server(server: &str) -> bool {
+    let lower = server.trim_matches(['[', ']']).to_ascii_lowercase();
+    if matches!(
+        lower.as_str(),
+        "localhost" | "." | "127.0.0.1" | "::1" | "0.0.0.0" | "::"
+    ) || lower.ends_with(".localhost")
+    {
+        return true;
+    }
+    static COMPUTER_NAME: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    COMPUTER_NAME
+        .get_or_init(|| std::env::var("COMPUTERNAME").ok())
+        .as_deref()
+        .is_some_and(|name| lower == name.to_ascii_lowercase())
+}
+
+fn unsafe_path_component_reason(component: &str) -> Option<&'static str> {
+    if component == "." || component == ".." {
+        return Some("candidate path contains a traversal component");
+    }
+    if component.contains(':') {
+        return Some("candidate path contains an alternate data stream");
+    }
+    if component.ends_with(['.', ' ']) {
+        return Some("candidate path has a trailing dot or space");
+    }
+    if component
+        .chars()
+        .any(|character| matches!(character, '<' | '>' | '|' | '?' | '*'))
+    {
+        return Some("candidate path contains a wildcard or invalid character");
+    }
+    if is_reserved_device_name(component) {
+        return Some("candidate path names a reserved DOS device");
+    }
+    None
+}
+
+fn is_reserved_device_name(component: &str) -> bool {
+    let stem = component
+        .split('.')
+        .next()
+        .unwrap_or(component)
+        .trim_end_matches([' ', '.']);
+    let upper = stem.to_ascii_uppercase();
+    if matches!(
+        upper.as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "CLOCK$"
+            | "CONIN$"
+            | "CONOUT$"
+            | "COM¹"
+            | "COM²"
+            | "COM³"
+            | "LPT¹"
+            | "LPT²"
+            | "LPT³"
+    ) {
+        return true;
+    }
+    let bytes = upper.as_bytes();
+    bytes.len() == 4 && matches!(&bytes[..3], b"COM" | b"LPT") && matches!(bytes[3], b'1'..=b'9')
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

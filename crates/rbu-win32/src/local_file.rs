@@ -92,7 +92,12 @@ pub(crate) fn redirected_file(
 
 pub(crate) fn is_safe_component(name: &str) -> bool {
     !name.is_empty()
+        && name != "."
+        && name != ".."
         && !name.contains([':', '\0', '/', '\\'])
+        && !name.chars().any(|character| {
+            character.is_control() || matches!(character, '<' | '>' | '|' | '?' | '*' | '"')
+        })
         && !name.ends_with(['.', ' '])
         && !is_reserved_device_name(name)
 }

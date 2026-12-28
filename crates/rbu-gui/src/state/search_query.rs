@@ -4,11 +4,10 @@
 //! evaluated per row by [`SearchQuery::matches`] without per-call recompilation.
 
 use std::borrow::Cow;
+use std::ops::Range;
 
-use rbu_core::{AppEntry, AppSource};
+use rbu_core::AppEntry;
 use regex::RegexBuilder;
-
-use crate::state::sort::source_label;
 
 /// Which application field a query targets.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -100,78 +99,128 @@ impl std::fmt::Display for SearchError {
 
 impl std::error::Error for SearchError {}
 
+/// Match quality for one query, from strongest to weakest.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Default)]
+pub(crate) enum MatchRank {
+    Exact,
+    Prefix,
+    WordBoundary,
+    Substring,
+    Subsequence,
+    #[default]
+    Other,
+}
+
 /// Case-folded searchable fields for one app, rebuilt only when its catalog
-/// entry or note changes. Matching a query against these fields does not
-/// allocate, while the original values stay in `AppEntry` for regex matching.
+/// entry or note changes. All text lives in one contiguous lowercase buffer and
+/// the fields are ranges into it, so keystroke matching allocates nothing per
+/// app. Original strings stay in `AppEntry` for regex matching.
 pub(crate) struct PreparedSearchFields {
-    name_lower: String,
-    publisher_lower: Option<String>,
-    path_lower: Option<String>,
+    lower: String,
+    name_lower: Range<usize>,
+    publisher_lower: Option<Range<usize>>,
+    path_lower: Option<Range<usize>>,
+    registry_lower: Option<Range<usize>>,
+    id_lower: Range<usize>,
+    source_lower: Range<usize>,
+    notes_lower: Option<Range<usize>>,
     registry_text: Option<String>,
-    registry_lower: Option<String>,
-    id_lower: String,
     notes_text: Option<String>,
-    notes_lower: Option<String>,
 }
 
 impl PreparedSearchFields {
-    pub(crate) fn new(app: &AppEntry, registry_text: Option<String>, notes: Option<&str>) -> Self {
+    pub(crate) fn new(
+        app: &AppEntry,
+        registry_text: Option<String>,
+        notes: Option<&str>,
+        source_label: &str,
+    ) -> Self {
+        let mut lower = String::new();
+        let name_lower = push_lowercase(&mut lower, &app.display_name);
+        let publisher_lower = app
+            .publisher
+            .as_deref()
+            .map(|value| push_lowercase(&mut lower, value));
         let path_lower = app.install_location.as_deref().map(|path| {
             let path = path.to_string_lossy();
-            lowercase_text(&path)
+            push_lowercase(&mut lower, &path)
         });
+        let registry_lower = registry_text
+            .as_deref()
+            .map(|value| push_lowercase(&mut lower, value));
+        let id_lower = push_lowercase(&mut lower, &app.id);
+        let source_lower = push_lowercase(&mut lower, source_label);
+        let notes_lower = notes.map(|value| push_lowercase(&mut lower, value));
         Self {
-            name_lower: lowercase_text(&app.display_name),
-            publisher_lower: app.publisher.as_deref().map(lowercase_text),
+            lower,
+            name_lower,
+            publisher_lower,
             path_lower,
-            registry_lower: registry_text.as_deref().map(lowercase_text),
+            registry_lower,
+            id_lower,
+            source_lower,
+            notes_lower,
             registry_text,
-            id_lower: lowercase_text(&app.id),
             notes_text: notes.map(str::to_owned),
-            notes_lower: notes.map(lowercase_text),
         }
     }
 
     pub(crate) fn name_lower(&self) -> &str {
-        &self.name_lower
+        &self.lower[self.name_lower.clone()]
+    }
+
+    fn source_lower(&self) -> &str {
+        &self.lower[self.source_lower.clone()]
+    }
+
+    fn field_lower(&self, field: SearchField) -> Option<&str> {
+        match field {
+            SearchField::Any => None,
+            SearchField::Name => Some(self.name_lower()),
+            SearchField::Publisher => self
+                .publisher_lower
+                .as_ref()
+                .map(|range| &self.lower[range.clone()]),
+            SearchField::Path => self
+                .path_lower
+                .as_ref()
+                .map(|range| &self.lower[range.clone()]),
+            SearchField::Registry => self
+                .registry_lower
+                .as_ref()
+                .map(|range| &self.lower[range.clone()]),
+        }
+    }
+
+    fn all_lower(&self) -> impl Iterator<Item = &str> {
+        [
+            Some(self.name_lower()),
+            self.field_lower(SearchField::Publisher),
+            self.field_lower(SearchField::Path),
+            self.field_lower(SearchField::Registry),
+            Some(&self.lower[self.id_lower.clone()]),
+            Some(self.source_lower()),
+            self.notes_lower
+                .as_ref()
+                .map(|range| &self.lower[range.clone()]),
+        ]
+        .into_iter()
+        .flatten()
     }
 }
 
-fn lowercase_text(text: &str) -> String {
+fn push_lowercase(buffer: &mut String, text: &str) -> Range<usize> {
+    let start = buffer.len();
     if text.is_ascii() {
-        text.to_ascii_lowercase()
+        for &byte in text.as_bytes() {
+            buffer.push(byte.to_ascii_lowercase() as char);
+        }
     } else {
-        text.to_lowercase()
+        buffer.extend(text.chars().flat_map(char::to_lowercase));
     }
-}
-
-fn source_label_lower(source: AppSource) -> &'static str {
-    match source {
-        AppSource::Registry => "registry",
-        AppSource::Msi => "msi",
-        AppSource::AppX => "store",
-        AppSource::Winget => "winget",
-        AppSource::Scoop => "scoop",
-        AppSource::Chocolatey => "chocolatey",
-        AppSource::Steam => "steam",
-        AppSource::Epic => "epic",
-        AppSource::Gog => "gog",
-        AppSource::Ea => "ea",
-        AppSource::Ubisoft => "ubisoft",
-        AppSource::Orphaned => "orphaned",
-        AppSource::WindowsFeature => "windows feature",
-        AppSource::WindowsUpdate => "windows update",
-    }
-}
-
-fn prepared_field_lower(fields: &PreparedSearchFields, field: SearchField) -> Option<&str> {
-    match field {
-        SearchField::Any => None,
-        SearchField::Name => Some(fields.name_lower.as_str()),
-        SearchField::Publisher => fields.publisher_lower.as_deref(),
-        SearchField::Path => fields.path_lower.as_deref(),
-        SearchField::Registry => fields.registry_lower.as_deref(),
-    }
+    let end = buffer.len();
+    buffer.push('\n');
+    start..end
 }
 
 #[derive(Debug, Clone)]
@@ -180,6 +229,7 @@ enum Matcher {
     All,
     ContainsAny {
         terms: Vec<String>,
+        needle: String,
     },
     ContainsField {
         needle: String,
@@ -241,86 +291,137 @@ impl SearchQuery {
         notes: Option<&str>,
         source_label: &str,
     ) -> bool {
-        let matched = match &self.matcher {
-            Matcher::All => return true,
-            Matcher::ContainsAny { terms } => {
-                contains_any(terms, app, registry_key, notes, source_label)
-            }
-            Matcher::ContainsField { needle } => field_text(app, registry_key, self.options.field)
-                .is_some_and(|value| contains_ci(&value, needle)),
-            Matcher::ExactAny { needle } => {
-                exact_any(needle, app, registry_key, notes, source_label)
-            }
-            Matcher::ExactField { needle } => field_text(app, registry_key, self.options.field)
-                .is_some_and(|value| eq_ci(&value, needle)),
-            Matcher::RegexAny { regex } => regex_any(regex, app, registry_key, notes, source_label),
-            Matcher::RegexField { regex } => field_text(app, registry_key, self.options.field)
-                .is_some_and(|value| regex.is_match(&value)),
-        };
+        let fields =
+            PreparedSearchFields::new(app, registry_key.map(str::to_owned), notes, source_label);
+        self.matches_prepared(app, &fields)
+    }
 
-        if self.options.invert {
-            !matched
-        } else {
-            matched
-        }
+    pub(crate) fn is_filtering(&self) -> bool {
+        !matches!(self.matcher, Matcher::All)
     }
 
     pub(crate) fn matches_prepared(&self, app: &AppEntry, fields: &PreparedSearchFields) -> bool {
+        self.match_rank_prepared(app, fields).is_some()
+    }
+
+    /// Match quality, or `None` when the app is filtered out. `Exact` is best;
+    /// subsequence/acronym matches are ranked last.
+    pub(crate) fn match_rank_prepared(
+        &self,
+        app: &AppEntry,
+        fields: &PreparedSearchFields,
+    ) -> Option<MatchRank> {
+        if matches!(self.matcher, Matcher::All) {
+            return Some(MatchRank::Exact);
+        }
         let matched = match &self.matcher {
-            Matcher::All => return true,
-            Matcher::ContainsAny { terms } => terms.iter().all(|term| {
-                fields.name_lower.contains(term)
-                    || fields
-                        .publisher_lower
-                        .as_deref()
-                        .is_some_and(|value| value.contains(term))
-                    || fields
-                        .path_lower
-                        .as_deref()
-                        .is_some_and(|value| value.contains(term))
-                    || fields
-                        .registry_lower
-                        .as_deref()
-                        .is_some_and(|value| value.contains(term))
-                    || fields.id_lower.contains(term)
-                    || source_label_lower(app.source).contains(term)
-                    || fields
-                        .notes_lower
-                        .as_deref()
-                        .is_some_and(|value| value.contains(term))
-            }),
-            Matcher::ContainsField { needle } => prepared_field_lower(fields, self.options.field)
-                .is_some_and(|value| value.contains(needle)),
-            Matcher::ExactAny { needle } => {
-                fields.name_lower == *needle
-                    || fields.publisher_lower.as_deref() == Some(needle.as_str())
-                    || fields.path_lower.as_deref() == Some(needle.as_str())
-                    || fields.registry_lower.as_deref() == Some(needle.as_str())
-                    || fields.id_lower == *needle
-                    || source_label_lower(app.source) == needle.as_str()
-                    || fields.notes_lower.as_deref() == Some(needle.as_str())
+            Matcher::All => unreachable!(),
+            Matcher::ContainsAny { terms, needle } => {
+                let mut worst = MatchRank::Exact;
+                let mut all = true;
+                for term in terms {
+                    let Some(rank) = best_term_rank(fields, term, self.options.field) else {
+                        all = false;
+                        break;
+                    };
+                    if rank > worst {
+                        worst = rank;
+                    }
+                }
+                if !all {
+                    None
+                } else {
+                    let full = if self.options.field == SearchField::Any {
+                        fields
+                            .all_lower()
+                            .filter_map(|text| rank_text(text, needle))
+                            .min()
+                    } else {
+                        fields
+                            .field_lower(self.options.field)
+                            .and_then(|text| rank_text(text, needle))
+                    };
+                    Some(full.map_or(worst, |full| full.min(worst)))
+                }
             }
-            Matcher::ExactField { needle } => prepared_field_lower(fields, self.options.field)
-                .is_some_and(|value| value == needle.as_str()),
+            Matcher::ContainsField { needle } => fields
+                .field_lower(self.options.field)
+                .and_then(|text| rank_text(text, needle)),
+            Matcher::ExactAny { needle } => fields
+                .all_lower()
+                .any(|text| text == needle.as_str())
+                .then_some(MatchRank::Exact),
+            Matcher::ExactField { needle } => fields
+                .field_lower(self.options.field)
+                .is_some_and(|text| text == needle.as_str())
+                .then_some(MatchRank::Exact),
             Matcher::RegexAny { regex } => regex_any(
                 regex,
                 app,
                 fields.registry_text.as_deref(),
                 fields.notes_text.as_deref(),
-                source_label(app.source),
-            ),
+                fields.source_lower(),
+            )
+            .then_some(MatchRank::Substring),
             Matcher::RegexField { regex } => {
                 field_text(app, fields.registry_text.as_deref(), self.options.field)
                     .is_some_and(|value| regex.is_match(value.as_ref()))
+                    .then_some(MatchRank::Substring)
             }
         };
-
         if self.options.invert {
-            !matched
+            matched.is_none().then_some(MatchRank::Other)
         } else {
             matched
         }
     }
+}
+
+fn best_term_rank(
+    fields: &PreparedSearchFields,
+    term: &str,
+    field: SearchField,
+) -> Option<MatchRank> {
+    if field != SearchField::Any {
+        return fields
+            .field_lower(field)
+            .and_then(|text| rank_text(text, term));
+    }
+    fields
+        .all_lower()
+        .filter_map(|text| rank_text(text, term))
+        .min()
+}
+
+fn rank_text(text: &str, needle: &str) -> Option<MatchRank> {
+    if text == needle {
+        return Some(MatchRank::Exact);
+    }
+    if text.starts_with(needle) {
+        return Some(MatchRank::Prefix);
+    }
+    if let Some(index) = text.find(needle) {
+        let at_word_boundary = text[..index]
+            .chars()
+            .next_back()
+            .is_none_or(|character| !character.is_alphanumeric());
+        return Some(if at_word_boundary {
+            MatchRank::WordBoundary
+        } else {
+            MatchRank::Substring
+        });
+    }
+    if needle.chars().count() >= 3 && is_subsequence(text, needle) {
+        return Some(MatchRank::Subsequence);
+    }
+    None
+}
+
+fn is_subsequence(text: &str, needle: &str) -> bool {
+    let mut remaining = text.chars();
+    needle
+        .chars()
+        .all(|wanted| remaining.any(|candidate| candidate == wanted))
 }
 
 fn compile_contains(trimmed: &str, field: SearchField) -> Matcher {
@@ -330,7 +431,10 @@ fn compile_contains(trimmed: &str, field: SearchField) -> Matcher {
                 .split_whitespace()
                 .map(|term| term.to_lowercase())
                 .collect();
-            Matcher::ContainsAny { terms }
+            Matcher::ContainsAny {
+                terms,
+                needle: trimmed.to_lowercase(),
+            }
         }
         _ => Matcher::ContainsField {
             needle: trimmed.to_lowercase(),
@@ -388,71 +492,6 @@ fn path_text(app: &AppEntry) -> Option<Cow<'_, str>> {
             Some(text) => Cow::Borrowed(text),
             None => Cow::Owned(path.to_string_lossy().into_owned()),
         })
-}
-
-fn contains_ci(haystack: &str, needle_lower: &str) -> bool {
-    if needle_lower.is_empty() {
-        return true;
-    }
-    if haystack.is_ascii() {
-        if !needle_lower.is_ascii() {
-            return false;
-        }
-        return haystack
-            .as_bytes()
-            .windows(needle_lower.len())
-            .any(|window| window.eq_ignore_ascii_case(needle_lower.as_bytes()));
-    }
-    haystack.to_lowercase().contains(needle_lower)
-}
-
-fn eq_ci(value: &str, needle_lower: &str) -> bool {
-    if value.is_ascii() {
-        return value.eq_ignore_ascii_case(needle_lower);
-    }
-    value.to_lowercase() == needle_lower
-}
-
-fn contains_any(
-    terms: &[String],
-    app: &AppEntry,
-    registry_key: Option<&str>,
-    notes: Option<&str>,
-    source_label: &str,
-) -> bool {
-    let path = path_text(app);
-    terms.iter().all(|term| {
-        contains_ci(&app.display_name, term)
-            || app
-                .publisher
-                .as_deref()
-                .is_some_and(|v| contains_ci(v, term))
-            || path.as_deref().is_some_and(|v| contains_ci(v, term))
-            || registry_key.is_some_and(|v| contains_ci(v, term))
-            || contains_ci(&app.id, term)
-            || contains_ci(source_label, term)
-            || notes.is_some_and(|v| contains_ci(v, term))
-    })
-}
-
-fn exact_any(
-    needle_lower: &str,
-    app: &AppEntry,
-    registry_key: Option<&str>,
-    notes: Option<&str>,
-    source_label: &str,
-) -> bool {
-    let path = path_text(app);
-    eq_ci(&app.display_name, needle_lower)
-        || app
-            .publisher
-            .as_deref()
-            .is_some_and(|v| eq_ci(v, needle_lower))
-        || path.as_deref().is_some_and(|v| eq_ci(v, needle_lower))
-        || registry_key.is_some_and(|v| eq_ci(v, needle_lower))
-        || eq_ci(&app.id, needle_lower)
-        || eq_ci(source_label, needle_lower)
-        || notes.is_some_and(|v| eq_ci(v, needle_lower))
 }
 
 fn regex_any(
@@ -919,5 +958,22 @@ mod tests {
             elapsed2.as_secs() < 2,
             "contains matching took too long: {elapsed2:?}"
         );
+    }
+
+    #[test]
+    fn contains_matching_ranks_quality_and_matches_acronyms() {
+        let entry = app("Visual Studio Code", Some("Microsoft"), None);
+        let fields = PreparedSearchFields::new(&entry, None, None, "Registry");
+        let rank = |query: &str| {
+            parse(query, SearchField::Any, SearchMode::Contains, false)
+                .match_rank_prepared(&entry, &fields)
+        };
+        assert_eq!(rank("visual studio code"), Some(MatchRank::Exact));
+        assert_eq!(rank("visual"), Some(MatchRank::Prefix));
+        assert_eq!(rank("studio"), Some(MatchRank::WordBoundary));
+        assert_eq!(rank("tudio"), Some(MatchRank::Substring));
+        assert_eq!(rank("vsc"), Some(MatchRank::Subsequence));
+        assert!(parse("vsc", SearchField::Any, SearchMode::Contains, false)
+            .matches(&entry, None, None, "Registry"));
     }
 }

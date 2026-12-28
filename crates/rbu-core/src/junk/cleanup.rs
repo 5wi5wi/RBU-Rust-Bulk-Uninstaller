@@ -508,12 +508,43 @@ impl CleanupEngine {
             let Some(key) = &candidate.registry_key else {
                 continue;
             };
-            report
-                .results
-                .push(match self.registry_writer.delete_tree(key) {
-                    Ok(()) => cleaned(candidate, "registry key deleted"),
-                    Err(error) => failed(candidate, error.to_string()),
-                });
+            let Some(app) = uninstalled
+                .iter()
+                .find(|app| candidate.app_ids.iter().any(|id| id == &app.id))
+            else {
+                report.results.push(skip(
+                    candidate,
+                    "source application is no longer in the uninstall list",
+                ));
+                continue;
+            };
+            let role = match candidate.kind {
+                JunkKind::UninstallRegistryKey => RegistryRole::UninstallKey,
+                _ => RegistryRole::AppKey,
+            };
+            let recheck = safety.assess_registry(app, key, role);
+            if recheck.hard_blocked {
+                report.results.push(skip(
+                    candidate,
+                    &format!("safety blocked: {}", recheck.reasons.join("; ")),
+                ));
+                continue;
+            }
+            report.results.push(
+                if candidate.kind == JunkKind::AppRegistryKey
+                    && crate::safety::is_direct_software_child(&key.path)
+                {
+                    match self.registry_writer.delete_empty_key(key) {
+                        Ok(()) => cleaned(candidate, "empty registry key deleted"),
+                        Err(error) => failed(candidate, error.to_string()),
+                    }
+                } else {
+                    match self.registry_writer.delete_tree(key) {
+                        Ok(()) => cleaned(candidate, "registry key deleted"),
+                        Err(error) => failed(candidate, error.to_string()),
+                    }
+                },
+            );
         }
 
         for candidate in &selected {
@@ -576,10 +607,14 @@ impl CleanupEngine {
             let Some(path) = &candidate.path else {
                 continue;
             };
-            if self.fs.is_reparse_point(path) {
+            if crate::safety::lexical_path_reason(path).is_some()
+                || path
+                    .ancestors()
+                    .any(|ancestor| self.fs.is_reparse_point(ancestor))
+            {
                 report
                     .results
-                    .push(skip(candidate, "candidate became a reparse point"));
+                    .push(skip(candidate, "candidate resolved to a reparse point"));
                 continue;
             }
             if !self.fs.exists(path) {
@@ -773,7 +808,15 @@ impl CleanupEngine {
                 Vec::new(),
             ));
         };
-        let report = RebootScheduler::new(self.fs.clone(), deleter.clone()).schedule(path);
+        let roots = [
+            self.paths.program_files.clone(),
+            self.paths.program_files_x86.clone(),
+        ]
+        .into_iter()
+        .flatten();
+        let report = RebootScheduler::new(self.fs.clone(), deleter.clone())
+            .with_roots(roots)
+            .schedule(path);
         if report.scheduled.is_empty() {
             if report
                 .failures

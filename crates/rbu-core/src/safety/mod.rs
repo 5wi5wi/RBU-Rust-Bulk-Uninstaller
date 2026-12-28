@@ -6,8 +6,11 @@ mod registry;
 mod score;
 pub(crate) use score::inspect_directory_tree;
 mod shared;
+pub(crate) use paths::lexical_path_reason;
 pub(crate) use paths::shared_data_name;
 pub use registry::empty_key_removal_allowed;
+pub use registry::is_direct_software_child;
+pub use registry::registry_tree_removal_allowed;
 
 use std::path::{Path, PathBuf};
 
@@ -163,12 +166,18 @@ impl<'a> SafetyEngine<'a> {
         role: &PathRole,
         preview: Option<&mut FolderPreview>,
     ) -> SafetyAssessment {
+        if let Some(reason) = lexical_path_reason(candidate) {
+            return SafetyAssessment::blocked(reason);
+        }
         let (normalized, key) = {
             let _span = tracing::info_span!("cheap_pre_filters").entered();
             if self.fs.is_reparse_point(candidate) {
                 return SafetyAssessment::blocked("candidate is a symlink or junction");
             }
             let normalized = self.normalize(candidate);
+            if let Some(reason) = lexical_path_reason(&normalized) {
+                return SafetyAssessment::blocked(reason);
+            }
             let key = crate::util::normalize_path_key(&normalized);
 
             if let Some(reason) = self.protection.reason_with_key(&key, &normalized, role) {
@@ -242,6 +251,9 @@ impl<'a> SafetyEngine<'a> {
     /// Returns `Some(blocked_assessment)` if the candidate is definitely blocked.
     pub(crate) fn pre_filter_unclaimed(&self, candidate: &Path) -> Option<SafetyAssessment> {
         let role = PathRole::Other;
+        if let Some(reason) = lexical_path_reason(candidate) {
+            return Some(SafetyAssessment::blocked(reason));
+        }
         let key = crate::util::normalize_path_key(candidate);
         if let Some(reason) = self.protection.reason_with_key(&key, candidate, &role) {
             return Some(SafetyAssessment::blocked(reason));

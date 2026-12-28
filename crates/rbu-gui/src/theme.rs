@@ -950,7 +950,9 @@ fn loaded_fonts() -> &'static LoadedFonts {
             "YuGothR.ttc",
             "malgun.ttf",
         ]),
-        cjk_semibold: load_font(&["msyhbd.ttc", "msyhbd.ttf", "simhei.ttf"]),
+        // CJK fallback stays regular-weight: loading the second ~16 MiB bold
+        // CJK face duplicates most outlines and is not needed for legibility.
+        cjk_semibold: None,
     })
 }
 

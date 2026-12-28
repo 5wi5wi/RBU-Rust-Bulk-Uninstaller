@@ -9,10 +9,12 @@
 //! [`MAX_DEPTH`] and [`MAX_ENTRIES`], so an unusual tree is reported as a
 //! failure instead of exhausting the call stack or flooding the rename list.
 
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use crate::ports::{FileSystem, RebootDeleteErrorKind, RebootDeleter};
+use crate::util::{normalize_path_key, path_is_within};
 
 /// One path the platform refused to schedule.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -63,11 +65,30 @@ const MAX_DEPTH: usize = 64;
 pub struct RebootScheduler {
     fs: Arc<dyn FileSystem>,
     deleter: Arc<dyn RebootDeleter>,
+    allowed_roots: Vec<String>,
 }
 
 impl RebootScheduler {
     pub fn new(fs: Arc<dyn FileSystem>, deleter: Arc<dyn RebootDeleter>) -> Self {
-        Self { fs, deleter }
+        Self {
+            fs,
+            deleter,
+            allowed_roots: program_files_roots(
+                std::env::var_os("ProgramFiles"),
+                std::env::var_os("ProgramFiles(x86)"),
+            ),
+        }
+    }
+
+    /// Restrict scheduling to admin-owned roots (the host's real Program
+    /// Files folders, or their test equivalents).
+    pub fn with_roots(mut self, roots: impl IntoIterator<Item = PathBuf>) -> Self {
+        self.allowed_roots = roots
+            .into_iter()
+            .map(|root| normalize_path_key(&root))
+            .filter(|root| !root.is_empty())
+            .collect();
+        self
     }
 
     /// Schedules `path` and, for a directory, every descendant first.
@@ -77,6 +98,27 @@ impl RebootScheduler {
     /// half-filled parent would be a silent no-op.
     pub fn schedule(&self, path: &Path) -> RebootScheduleReport {
         let mut report = RebootScheduleReport::default();
+        if let Some(reason) = crate::safety::lexical_path_reason(path) {
+            report.failures.push(RebootScheduleFailure {
+                path: path.to_path_buf(),
+                kind: RebootDeleteErrorKind::InvalidPath,
+                message: reason,
+            });
+            return report;
+        }
+        let key = normalize_path_key(path);
+        if !self
+            .allowed_roots
+            .iter()
+            .any(|root| path_is_within(&key, root) && key != *root)
+        {
+            report.failures.push(RebootScheduleFailure {
+                path: path.to_path_buf(),
+                kind: RebootDeleteErrorKind::InvalidPath,
+                message: "deletion on reboot is only scheduled under an admin-controlled Program Files root".into(),
+            });
+            return report;
+        }
         // Explicit post-order walk on the heap: a parent frame is pushed with
         // `expanded` set and pops only after every child below it, so no tree
         // depth can exhaust the call stack. `visited` bounds the work and the
@@ -184,6 +226,40 @@ impl RebootScheduler {
             }
         }
     }
+}
+
+/// The host's Program Files roots. An unset variable, or one pointing into a
+/// user-writable profile, falls back to the stock `C:` location; an empty one
+/// contributes nothing, so nothing is allowed under it.
+fn program_files_roots(
+    program_files: Option<OsString>,
+    program_files_x86: Option<OsString>,
+) -> Vec<String> {
+    let mut roots: Vec<String> = [
+        (program_files, r"C:\Program Files"),
+        (program_files_x86, r"C:\Program Files (x86)"),
+    ]
+    .into_iter()
+    .map(|(value, default)| {
+        let value = value
+            .filter(|value| !is_user_writable(value))
+            .unwrap_or_else(|| default.into());
+        normalize_path_key(Path::new(&value))
+    })
+    .filter(|root| !root.is_empty())
+    .collect();
+    roots.sort();
+    roots.dedup();
+    roots
+}
+
+/// A profile folder an unprivileged user can write to, so never an admin root.
+fn is_user_writable(value: &OsString) -> bool {
+    let padded = format!(
+        "{}\\",
+        normalize_path_key(Path::new(value)).to_ascii_lowercase()
+    );
+    padded.contains(r"\users\") || padded.contains(r"\appdata\")
 }
 
 /// Records that the parent of the node at `depth` lost a child.
@@ -492,5 +568,64 @@ mod tests {
         // scheduling failure rather than being dropped silently.
         assert_eq!(deleter.order(), vec!["Gone"]);
         assert_eq!(report.scheduled.len(), 1);
+    }
+
+    fn key(path: &str) -> String {
+        normalize_path_key(Path::new(path))
+    }
+
+    #[test]
+    fn program_files_roots_use_the_environment_or_the_stock_defaults() {
+        let unset = program_files_roots(None, None);
+        assert!(unset.contains(&key(r"C:\Program Files")));
+        assert!(unset.contains(&key(r"C:\Program Files (x86)")));
+
+        let moved = program_files_roots(
+            Some(OsString::from(r"D:\Apps")),
+            Some(OsString::from(r"E:\Apps86")),
+        );
+        assert_eq!(moved.len(), 2);
+        assert!(moved.contains(&key(r"D:\Apps")));
+        assert!(moved.contains(&key(r"E:\Apps86")));
+        assert!(!moved.contains(&key(r"C:\Program Files")));
+    }
+
+    #[test]
+    fn program_files_roots_are_deduplicated_and_skip_empty_values() {
+        let duplicate = program_files_roots(
+            Some(OsString::from(r"C:\Program Files")),
+            Some(OsString::from(r"C:\Program Files\")),
+        );
+        assert_eq!(duplicate, vec![key(r"C:\Program Files")]);
+
+        let empty = program_files_roots(Some(OsString::new()), Some(OsString::from(r"E:\Apps86")));
+        assert_eq!(empty, vec![key(r"E:\Apps86")]);
+    }
+
+    #[test]
+    fn a_user_profile_override_falls_back_to_the_stock_roots() {
+        let roots = program_files_roots(
+            Some(OsString::from(r"C:\Users\me\AppData\Local")),
+            Some(OsString::from(r"C:\Users")),
+        );
+        assert!(
+            !roots.contains(&key(r"C:\Users\me\AppData\Local")),
+            "{roots:?}"
+        );
+        assert!(!roots.contains(&key(r"C:\Users")), "{roots:?}");
+        assert!(roots.contains(&key(r"C:\Program Files")));
+        assert!(roots.contains(&key(r"C:\Program Files (x86)")));
+    }
+
+    #[test]
+    fn appdata_stays_refused_under_any_program_files_root() {
+        let roots = program_files_roots(Some(OsString::from(r"D:\Apps")), None);
+        let scheduler = RebootScheduler::new(
+            Arc::new(InMemoryFileSystem::new()),
+            Arc::new(RecordingDeleter::default()),
+        )
+        .with_roots(roots.iter().map(PathBuf::from));
+        let report = scheduler.schedule(Path::new(r"C:\Users\tester\AppData\Local\app.exe"));
+        assert!(report.scheduled.is_empty(), "{report:?}");
     }
 }

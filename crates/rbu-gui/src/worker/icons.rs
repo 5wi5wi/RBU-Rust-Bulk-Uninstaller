@@ -7,8 +7,20 @@ use rbu_core::util::exe_path_from_command;
 use rbu_core::{AppEntry, AppSource, StartupEntry};
 use rbu_win32::{IconImage, Win32IconExtractor};
 
-/// Up to 6.25 MiB at 80 x 80 RGBA, independent of the monitor's scale.
-const ICON_RAM_CACHE_CAPACITY: usize = 256;
+/// Up to 2.4 MiB at 80 x 80 RGBA or 0.6 MiB at 40 x 40, independent of scale.
+const ICON_RAM_CACHE_CAPACITY: usize = 96;
+
+/// 40 px covers a 20 pt row icon at 200% DPI; 80 px covers larger artwork.
+pub const SMALL_ICON_EDGE: u32 = 40;
+pub const LARGE_ICON_EDGE: u32 = 80;
+
+pub fn edge_for_size(size: f32) -> u32 {
+    if size <= 20.0 {
+        SMALL_ICON_EDGE
+    } else {
+        LARGE_ICON_EDGE
+    }
+}
 
 pub enum IconRequest {
     Load {
@@ -17,6 +29,8 @@ pub enum IconRequest {
         spec: String,
         /// Shared cache key derived from `spec`.
         key: String,
+        /// Pixel edge decoded for this request.
+        edge: u32,
     },
     Shutdown,
 }
@@ -26,11 +40,13 @@ pub enum IconResult {
         app_id: String,
         key: String,
         image: IconImage,
+        edge: u32,
     },
     Failed {
         app_id: String,
         key: String,
         message: String,
+        edge: u32,
     },
 }
 
@@ -47,20 +63,33 @@ impl IconService {
             let extractor = Win32IconExtractor::new();
             let mut cache = RamIconCache::new(ICON_RAM_CACHE_CAPACITY);
             while let Ok(request) = request_rx.recv() {
-                let IconRequest::Load { app_id, spec, key } = request else {
+                let IconRequest::Load {
+                    app_id,
+                    spec,
+                    key,
+                    edge,
+                } = request
+                else {
                     break;
                 };
-                let result = cache.get_or_extract(&key, || {
+                let cache_key = format!("{key}@{edge}");
+                let result = cache.get_or_extract(&cache_key, || {
                     extractor
-                        .extract_display_icon(&spec)
+                        .extract_display_icon_sized(&spec, edge)
                         .map_err(|error| error.to_string())
                 });
                 let sent = match result {
-                    Ok(image) => result_tx.send(IconResult::Loaded { app_id, key, image }),
+                    Ok(image) => result_tx.send(IconResult::Loaded {
+                        app_id,
+                        key,
+                        image,
+                        edge,
+                    }),
                     Err(message) => result_tx.send(IconResult::Failed {
                         app_id,
                         key,
                         message,
+                        edge,
                     }),
                 };
                 if sent.is_err() {
@@ -157,6 +186,53 @@ enum IconSlot {
     Failed,
 }
 
+struct SizeSlots<T> {
+    small: Option<T>,
+    large: Option<T>,
+}
+
+impl<T> Default for SizeSlots<T> {
+    fn default() -> Self {
+        Self {
+            small: None,
+            large: None,
+        }
+    }
+}
+
+impl<T> SizeSlots<T> {
+    fn get(&self, edge: u32) -> Option<&T> {
+        if edge <= SMALL_ICON_EDGE {
+            self.small.as_ref()
+        } else {
+            self.large.as_ref()
+        }
+    }
+
+    fn set(&mut self, edge: u32, value: T) {
+        if edge <= SMALL_ICON_EDGE {
+            self.small = Some(value);
+        } else {
+            self.large = Some(value);
+        }
+    }
+}
+
+impl SizeSlots<IconSlot> {
+    fn retain_ready(&mut self) {
+        if !matches!(self.small, Some(IconSlot::Ready(..))) {
+            self.small = None;
+        }
+        if !matches!(self.large, Some(IconSlot::Ready(..))) {
+            self.large = None;
+        }
+    }
+
+    fn any(&self) -> bool {
+        self.small.is_some() || self.large.is_some()
+    }
+}
+
 struct Candidate {
     spec: String,
     key: String,
@@ -173,9 +249,9 @@ impl Candidate {
 
 #[derive(Default)]
 pub struct IconCache {
-    slots: HashMap<String, IconSlot>,
+    slots: HashMap<String, SizeSlots<IconSlot>>,
     app_specs: HashMap<String, Vec<Candidate>>,
-    pending: HashSet<String>,
+    pending: HashMap<String, SizeSlots<bool>>,
 }
 
 impl IconCache {
@@ -185,62 +261,115 @@ impl IconCache {
         self.pending.clear();
     }
 
-    fn current(&self, app_id: &str) -> Option<&Candidate> {
-        self.app_specs
-            .get(app_id)?
-            .iter()
-            .find(|source| !matches!(self.slots.get(&source.key), Some(IconSlot::Failed)))
+    fn current(&self, app_id: &str, edge: u32) -> Option<&Candidate> {
+        self.app_specs.get(app_id)?.iter().find(|source| {
+            !matches!(
+                self.slots
+                    .get(&source.key)
+                    .and_then(|slots| slots.get(edge)),
+                Some(IconSlot::Failed)
+            )
+        })
     }
 
-    pub fn texture(&self, app_id: &str) -> Option<&TextureHandle> {
-        match self.slots.get(&self.current(app_id)?.key) {
+    pub fn texture(&self, app_id: &str, edge: u32) -> Option<&TextureHandle> {
+        match self
+            .slots
+            .get(&self.current(app_id, edge)?.key)
+            .and_then(|slots| slots.get(edge))
+        {
             Some(IconSlot::Ready(texture, _)) => Some(texture),
             _ => None,
         }
     }
 
-    pub fn needs_backdrop(&self, id: &str, dark: bool) -> bool {
-        matches!(self.current(id).and_then(|source| self.slots.get(&source.key)),
-            Some(IconSlot::Ready(_, Some(is_dark))) if dark == *is_dark)
+    pub fn needs_backdrop(&self, id: &str, edge: u32, dark: bool) -> bool {
+        matches!(
+            self.current(id, edge)
+                .and_then(|source| self.slots.get(&source.key))
+                .and_then(|slots| slots.get(edge)),
+            Some(IconSlot::Ready(_, Some(is_dark))) if dark == *is_dark
+        )
     }
 
-    pub fn fallback_hint(&self, app_id: &str) -> Option<&'static str> {
-        match self.current(app_id)?.spec.as_str() {
+    pub fn fallback_hint(&self, app_id: &str, edge: u32) -> Option<&'static str> {
+        match self.current(app_id, edge)?.spec.as_str() {
             CHOCO_ICON => Some("Chocolatey icon. No app icon was available."),
             _ => None,
         }
     }
 
-    pub fn is_known(&self, app_id: &str) -> bool {
+    pub fn is_known(&self, app_id: &str, edge: u32) -> bool {
         self.app_specs.contains_key(app_id)
-            && self.current(app_id).is_none_or(|source| {
-                self.slots.contains_key(&source.key) || self.pending.contains(&source.key)
+            && self.current(app_id, edge).is_none_or(|source| {
+                self.slots
+                    .get(&source.key)
+                    .and_then(|slots| slots.get(edge))
+                    .is_some()
+                    || self.pending_at(&source.key, edge)
             })
     }
 
-    pub fn request(&mut self, app: &AppEntry, requests: &Sender<IconRequest>) {
-        self.queue(&app.id, || icon_candidates(app), requests);
+    pub fn request(&mut self, app: &AppEntry, edge: u32, requests: &Sender<IconRequest>) {
+        self.queue(&app.id, edge, || icon_candidates(app), requests);
     }
 
-    pub fn request_spec(&mut self, id: &str, spec: Option<String>, requests: &Sender<IconRequest>) {
+    pub fn request_spec(
+        &mut self,
+        id: &str,
+        spec: Option<String>,
+        edge: u32,
+        requests: &Sender<IconRequest>,
+    ) {
         self.queue(
             id,
+            edge,
             || spec.into_iter().map(Candidate::new).collect(),
             requests,
         );
     }
 
+    fn pending_at(&self, key: &str, edge: u32) -> bool {
+        self.pending
+            .get(key)
+            .and_then(|flags| flags.get(edge))
+            .copied()
+            .unwrap_or(false)
+    }
+
+    fn set_pending(&mut self, key: &str, edge: u32, value: bool) {
+        self.pending
+            .entry(key.to_owned())
+            .or_default()
+            .set(edge, value);
+    }
+
+    fn take_pending(&mut self, key: &str, edge: u32) -> bool {
+        let pending = self.pending_at(key, edge);
+        if pending {
+            self.set_pending(key, edge, false);
+        }
+        pending
+    }
+
     fn queue(
         &mut self,
         id: &str,
+        edge: u32,
         sources: impl FnOnce() -> Vec<Candidate>,
         requests: &Sender<IconRequest>,
     ) {
         self.app_specs.entry(id.to_owned()).or_insert_with(sources);
-        let Some(source) = self.current(id) else {
+        let Some(source) = self.current(id, edge) else {
             return;
         };
-        if self.slots.contains_key(&source.key) || self.pending.contains(&source.key) {
+        if self
+            .slots
+            .get(&source.key)
+            .and_then(|slots| slots.get(edge))
+            .is_some()
+            || self.pending_at(&source.key, edge)
+        {
             return;
         }
         let key = source.key.clone();
@@ -249,20 +378,26 @@ impl IconCache {
                 app_id: id.to_owned(),
                 spec: source.spec.clone(),
                 key: key.clone(),
+                edge,
             })
             .is_ok()
         {
-            self.pending.insert(key);
+            self.set_pending(&key, edge, true);
         }
     }
 
     pub fn handle_result(&mut self, ctx: &Context, result: IconResult) {
         match result {
-            IconResult::Loaded { key, image, .. } => {
-                if !self.pending.remove(&key) {
+            IconResult::Loaded {
+                key, image, edge, ..
+            } => {
+                if !self.take_pending(&key, edge) {
                     return;
                 }
-                if matches!(self.slots.get(&key), Some(IconSlot::Ready(..))) {
+                if matches!(
+                    self.slots.get(&key).and_then(|slots| slots.get(edge)),
+                    Some(IconSlot::Ready(..))
+                ) {
                     return;
                 }
                 let color = egui::ColorImage::from_rgba_unmultiplied(
@@ -275,13 +410,18 @@ impl IconCache {
                     TextureOptions::LINEAR.with_mipmap_mode(Some(egui::TextureFilter::Linear)),
                 );
                 self.slots
-                    .insert(key, IconSlot::Ready(texture, monochrome_tone(&image.rgba)));
+                    .entry(key)
+                    .or_default()
+                    .set(edge, IconSlot::Ready(texture, monochrome_tone(&image.rgba)));
             }
-            IconResult::Failed { key, .. } => {
-                if !self.pending.remove(&key) {
+            IconResult::Failed { key, edge, .. } => {
+                if !self.take_pending(&key, edge) {
                     return;
                 }
-                self.slots.entry(key).or_insert(IconSlot::Failed);
+                self.slots
+                    .entry(key)
+                    .or_default()
+                    .set(edge, IconSlot::Failed);
             }
         }
     }
@@ -310,9 +450,14 @@ impl IconCache {
             .flatten()
             .map(|source| &source.key)
             .collect();
-        self.slots
-            .retain(|key, slot| live_keys.contains(key) && matches!(slot, IconSlot::Ready(..)));
-        self.pending.retain(|key| live_keys.contains(key));
+        self.slots.retain(|key, slots| {
+            slots.retain_ready();
+            live_keys.contains(key) && slots.any()
+        });
+        self.pending.retain(|key, flags| {
+            live_keys.contains(key)
+                && (flags.small.unwrap_or(false) || flags.large.unwrap_or(false))
+        });
     }
 }
 
@@ -507,8 +652,8 @@ mod tests {
         let mut cache = IconCache::default();
         let first = icon_app("one", "C:/Apps/shared.exe");
         let second = icon_app("two", "c:/apps/SHARED.EXE");
-        cache.request(&first, &requests);
-        cache.request(&second, &requests);
+        cache.request(&first, SMALL_ICON_EDGE, &requests);
+        cache.request(&second, SMALL_ICON_EDGE, &requests);
 
         cache.handle_result(
             &ctx,
@@ -516,12 +661,66 @@ mod tests {
                 app_id: "one".to_owned(),
                 key: normalize_icon_spec("C:/Apps/shared.exe"),
                 image: image(7),
+                edge: SMALL_ICON_EDGE,
             },
         );
 
-        let one = cache.texture("one").expect("first app texture");
-        let two = cache.texture("two").expect("second app texture");
+        let one = cache
+            .texture("one", SMALL_ICON_EDGE)
+            .expect("first app texture");
+        let two = cache
+            .texture("two", SMALL_ICON_EDGE)
+            .expect("second app texture");
         assert_eq!(one.id(), two.id(), "shared specs must share one upload");
+    }
+
+    #[test]
+    fn row_and_large_artwork_use_separate_texture_edges() {
+        let ctx = Context::default();
+        let (requests, rx) = mpsc::channel();
+        let mut cache = IconCache::default();
+        let app = icon_app("one", "C:/Apps/shared.exe");
+        cache.request(&app, SMALL_ICON_EDGE, &requests);
+        let IconRequest::Load {
+            app_id, key, edge, ..
+        } = rx.try_recv().expect("small request")
+        else {
+            panic!("expected load");
+        };
+        assert_eq!(edge, SMALL_ICON_EDGE);
+        cache.handle_result(
+            &ctx,
+            IconResult::Loaded {
+                app_id,
+                key,
+                image: image(1),
+                edge,
+            },
+        );
+        assert!(cache.texture("one", SMALL_ICON_EDGE).is_some());
+        assert!(cache.texture("one", LARGE_ICON_EDGE).is_none());
+
+        cache.request(&app, LARGE_ICON_EDGE, &requests);
+        let IconRequest::Load {
+            app_id, key, edge, ..
+        } = rx.try_recv().expect("large request")
+        else {
+            panic!("expected load");
+        };
+        assert_eq!(edge, LARGE_ICON_EDGE);
+        cache.handle_result(
+            &ctx,
+            IconResult::Loaded {
+                app_id,
+                key,
+                image: image(2),
+                edge,
+            },
+        );
+        assert!(cache.texture("one", SMALL_ICON_EDGE).is_some());
+        assert!(cache.texture("one", LARGE_ICON_EDGE).is_some());
+        assert_eq!(edge_for_size(20.0), SMALL_ICON_EDGE);
+        assert_eq!(edge_for_size(32.0), LARGE_ICON_EDGE);
     }
 
     #[test]
@@ -531,14 +730,15 @@ mod tests {
         let mut cache = IconCache::default();
         let kept = icon_app("kept", "C:/Apps/kept.exe");
         let removed = icon_app("removed", "C:/Apps/removed.exe");
-        cache.request(&kept, &requests);
-        cache.request(&removed, &requests);
+        cache.request(&kept, SMALL_ICON_EDGE, &requests);
+        cache.request(&removed, SMALL_ICON_EDGE, &requests);
         cache.handle_result(
             &ctx,
             IconResult::Loaded {
                 app_id: "kept".to_owned(),
                 key: normalize_icon_spec("C:/Apps/kept.exe"),
                 image: image(1),
+                edge: SMALL_ICON_EDGE,
             },
         );
         cache.handle_result(
@@ -547,18 +747,25 @@ mod tests {
                 app_id: "removed".to_owned(),
                 key: normalize_icon_spec("C:/Apps/removed.exe"),
                 image: image(2),
+                edge: SMALL_ICON_EDGE,
             },
         );
-        let before = cache.texture("kept").expect("kept texture").id();
+        let before = cache
+            .texture("kept", SMALL_ICON_EDGE)
+            .expect("kept texture")
+            .id();
 
         cache.retain_live(std::slice::from_ref(&kept), &[]);
 
         assert_eq!(
-            cache.texture("kept").expect("retained texture").id(),
+            cache
+                .texture("kept", SMALL_ICON_EDGE)
+                .expect("retained texture")
+                .id(),
             before,
             "a live texture must not be re-uploaded"
         );
-        assert!(cache.texture("removed").is_none());
+        assert!(cache.texture("removed", SMALL_ICON_EDGE).is_none());
     }
 
     #[test]
@@ -566,15 +773,15 @@ mod tests {
         let (requests, rx) = mpsc::channel();
         let mut cache = IconCache::default();
         let old = icon_app("one", "C:/Apps/old.exe");
-        cache.request(&old, &requests);
+        cache.request(&old, SMALL_ICON_EDGE, &requests);
         let _ = rx.try_recv().expect("first request");
 
         let new = icon_app("one", "C:/Apps/new.exe");
         cache.retain_live(std::slice::from_ref(&new), &[]);
-        assert!(!cache.is_known("one"));
+        assert!(!cache.is_known("one", SMALL_ICON_EDGE));
 
-        cache.request(&new, &requests);
-        assert!(cache.is_known("one"));
+        cache.request(&new, SMALL_ICON_EDGE, &requests);
+        assert!(cache.is_known("one", SMALL_ICON_EDGE));
         let IconRequest::Load { key, .. } = rx.try_recv().expect("new request") else {
             panic!("expected a load request");
         };
@@ -634,7 +841,7 @@ mod tests {
         let app = icon_app("one", "C:/Apps/old.exe");
         let (tx, rx) = mpsc::channel();
         let mut cache = IconCache::default();
-        cache.request(&app, &tx);
+        cache.request(&app, SMALL_ICON_EDGE, &tx);
         let IconRequest::Load { app_id, key, .. } = rx.try_recv().unwrap() else {
             panic!()
         };
@@ -644,12 +851,13 @@ mod tests {
                 app_id,
                 key,
                 message: "missing".into(),
+                edge: SMALL_ICON_EDGE,
             },
         );
-        assert!(cache.is_known("one"));
+        assert!(cache.is_known("one", SMALL_ICON_EDGE));
         cache.retain_live(std::slice::from_ref(&app), &[]);
-        assert!(!cache.is_known("one"));
-        cache.request(&app, &tx);
+        assert!(!cache.is_known("one", SMALL_ICON_EDGE));
+        cache.request(&app, SMALL_ICON_EDGE, &tx);
         assert!(rx.try_recv().is_ok());
     }
 
@@ -661,8 +869,8 @@ mod tests {
         b.quiet_uninstall_string = Some(r"C:\Apps\second.exe -quiet".into());
         let (tx, rx) = mpsc::channel();
         let mut cache = IconCache::default();
-        cache.request(&a, &tx);
-        cache.request(&b, &tx);
+        cache.request(&a, SMALL_ICON_EDGE, &tx);
+        cache.request(&b, SMALL_ICON_EDGE, &tx);
         let IconRequest::Load { app_id, key, .. } = rx.try_recv().unwrap() else {
             panic!()
         };
@@ -673,11 +881,12 @@ mod tests {
                 app_id,
                 key,
                 message: "missing".into(),
+                edge: SMALL_ICON_EDGE,
             },
         );
         for (app, expected) in [(&a, r"C:\Apps\first.exe"), (&b, r"C:\Apps\second.exe")] {
-            assert!(!cache.is_known(&app.id));
-            cache.request(app, &tx);
+            assert!(!cache.is_known(&app.id, SMALL_ICON_EDGE));
+            cache.request(app, SMALL_ICON_EDGE, &tx);
             let IconRequest::Load { spec, .. } = rx.try_recv().unwrap() else {
                 panic!()
             };
@@ -717,20 +926,24 @@ mod tests {
         let default = AppEntry::new("two", "Other", AppSource::Chocolatey);
         let (tx, _rx) = mpsc::channel();
         let mut cache = IconCache::default();
-        cache.request(&default, &tx);
+        cache.request(&default, SMALL_ICON_EDGE, &tx);
         cache.handle_result(
             &Context::default(),
             IconResult::Loaded {
                 app_id: default.id.clone(),
                 key: normalize_icon_spec(CHOCO_ICON),
                 image: image(1),
+                edge: SMALL_ICON_EDGE,
             },
         );
         cache.retain_live(&[named, default], &[]);
-        assert!(cache.texture("two").is_some());
-        assert!(cache.fallback_hint("two").unwrap().contains("Chocolatey"));
-        assert!(cache.fallback_hint("one").is_none());
-        assert!(!cache.is_known("one"));
-        assert!(cache.texture("one").is_none());
+        assert!(cache.texture("two", SMALL_ICON_EDGE).is_some());
+        assert!(cache
+            .fallback_hint("two", SMALL_ICON_EDGE)
+            .unwrap()
+            .contains("Chocolatey"));
+        assert!(cache.fallback_hint("one", SMALL_ICON_EDGE).is_none());
+        assert!(!cache.is_known("one", SMALL_ICON_EDGE));
+        assert!(cache.texture("one", SMALL_ICON_EDGE).is_none());
     }
 }

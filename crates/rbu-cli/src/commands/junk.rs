@@ -44,7 +44,7 @@ pub fn run(args: ScanJunkArgs, context: &Context) -> Result<ExitStatus, CommandE
         return output::print_json(&report, true).map(|()| ExitStatus::Success);
     }
 
-    let mut text = String::from("CONFIDENCE\tKIND\tDISPLAY\tTARGET\tSIZE\n");
+    let mut text = String::from("CONFIDENCE\tREVIEW\tKIND\tDISPLAY\tTARGET\tSIZE\tREASON\n");
     for candidate in &report.candidates {
         let target = candidate
             .path
@@ -59,8 +59,13 @@ pub fn run(args: ScanJunkArgs, context: &Context) -> Result<ExitStatus, CommandE
             })
             .unwrap_or_default();
         text.push_str(&format!(
-            "{}\t{}\t{}\t{}\t{}\n",
+            "{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
             candidate.confidence.label(),
+            if candidate.requires_review {
+                "review"
+            } else {
+                ""
+            },
             candidate.kind.label(),
             output::cell(&candidate.display),
             output::cell(&target),
@@ -68,6 +73,7 @@ pub fn run(args: ScanJunkArgs, context: &Context) -> Result<ExitStatus, CommandE
                 .size_bytes
                 .map(|size| size.to_string())
                 .unwrap_or_else(|| "-".into()),
+            output::cell(&candidate.reasons.join("; ")),
         ));
     }
     for failure in &report.failures {

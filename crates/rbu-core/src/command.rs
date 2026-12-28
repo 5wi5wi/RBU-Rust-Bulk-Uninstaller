@@ -151,6 +151,214 @@ pub fn parse_command(raw: &str, fs: &dyn FileSystem) -> ParsedCommand {
     }
 }
 
+/// Validate a metadata-supplied uninstall command before it reaches a process
+/// launcher. RBU never routes the command through `cmd.exe`, so shell
+/// metacharacters in arguments are rejected rather than interpreted, and known
+/// command interpreters or disk tools are refused outright.
+pub fn validate_uninstall_command(raw: &str, fs: &dyn FileSystem) -> Result<ParsedCommand, String> {
+    if raw.chars().any(char::is_control) {
+        return Err("uninstall command contains control characters".into());
+    }
+    let parsed = parse_command(raw, fs);
+    if parsed.program.as_os_str().is_empty() {
+        return Err("uninstall command has no executable".into());
+    }
+    let resolved = resolve_validation_program(&parsed.program, fs);
+    let names = [&parsed.program, &resolved].map(|program| {
+        let name = program
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or_default()
+            .trim_matches('"')
+            .to_ascii_lowercase();
+        let name = name.split(':').next().unwrap_or_default();
+        name.trim_end_matches([' ', '.']).to_string()
+    });
+    let stems: Vec<&str> = names
+        .iter()
+        .map(|name| {
+            name.strip_suffix(".exe")
+                .or_else(|| name.strip_suffix(".com"))
+                .unwrap_or(name)
+        })
+        .collect();
+    if stems.contains(&"cmd")
+        || stems.contains(&"powershell")
+        || stems.contains(&"pwsh")
+        || stems.contains(&"wscript")
+        || stems.contains(&"cscript")
+        || stems.contains(&"mshta")
+        || stems.contains(&"reg")
+        || stems.contains(&"regedit")
+        || stems.contains(&"bcdedit")
+        || stems.contains(&"diskpart")
+        || stems.contains(&"format")
+        || stems.contains(&"rundll32")
+        || stems.contains(&"regsvr32")
+        || stems.contains(&"certutil")
+        || stems.contains(&"wsl")
+        || stems.contains(&"schtasks")
+        || stems.contains(&"wmic")
+        || stems.contains(&"explorer")
+        || stems.contains(&"shutdown")
+    {
+        return Err(format!(
+            "refusing shell or disk utility uninstaller: {}",
+            parsed.program.display()
+        ));
+    }
+    let is_msiexec = stems.contains(&"msiexec");
+    let mut product_install = false;
+    for (index, argument) in parsed.arguments.iter().enumerate() {
+        let lower = argument.trim_matches('"').trim().to_ascii_lowercase();
+        if matches!(
+            lower.as_str(),
+            "/c" | "/k"
+                | "-command"
+                | "-encodedcommand"
+                | "-enc"
+                | "-file"
+                | "-executionpolicy"
+                | "-noprofile"
+        ) {
+            return Err(format!(
+                "uninstall command argument requests shell execution: {argument}"
+            ));
+        }
+        if is_msiexec && lower.starts_with("/i") {
+            let target = if lower.trim() == "/i" {
+                parsed
+                    .arguments
+                    .get(index + 1)
+                    .map(|next| next.trim_matches('"').trim())
+                    .unwrap_or_default()
+            } else {
+                lower[2..].trim()
+            };
+            if !is_product_code(target) {
+                return Err(format!(
+                    "msiexec /i only accepts a {{ProductCode}} GUID: {argument}"
+                ));
+            }
+            product_install = true;
+        }
+        let switch = lower
+            .split_whitespace()
+            .next()
+            .unwrap_or_default()
+            .split(['"', '='])
+            .next()
+            .unwrap_or_default();
+        if is_msiexec && is_repair_or_patch_switch(switch) {
+            return Err(format!(
+                "msiexec install/repair arguments are not valid for uninstall: {argument}"
+            ));
+        }
+        let bare = argument.trim_matches('"').trim();
+        if argument
+            .chars()
+            .any(|character| matches!(character, '|' | ';' | '<' | '>' | '^'))
+            || argument.contains("&&")
+            || bare.starts_with('&')
+            || bare.ends_with('&')
+        {
+            return Err(format!(
+                "uninstall command argument contains a shell metacharacter: {argument}"
+            ));
+        }
+    }
+    if product_install {
+        if let Some(argument) = parsed
+            .arguments
+            .iter()
+            .find(|argument| names_package(argument))
+        {
+            return Err(format!(
+                "msiexec product install must not name a package: {argument}"
+            ));
+        }
+    }
+    Ok(parsed)
+}
+
+/// A brace-wrapped Windows ProductCode: `{8-4-4-4-12}` hex, 38 characters.
+fn is_product_code(token: &str) -> bool {
+    let bytes = token.as_bytes();
+    bytes.len() == 38
+        && bytes.iter().enumerate().all(|(index, &byte)| match index {
+            0 => byte == b'{',
+            37 => byte == b'}',
+            9 | 14 | 19 | 24 => byte == b'-',
+            _ => byte.is_ascii_hexdigit(),
+        })
+}
+
+/// `/a` (admin install), `/p` / `/package` (patch or package), and `/f` with
+/// repair letters. An attached path (`/p"C:\x.msp"`, `/fC:\x.msi`) also counts.
+/// Plain `/passive` and `/forcerestart` do not match.
+fn is_repair_or_patch_switch(switch: &str) -> bool {
+    let path_like = |rest: &str| rest.contains(['\\', '/', ':', '.']);
+    if matches!(switch, "/a" | "/p" | "/package") {
+        return true;
+    }
+    if let Some(rest) = switch.strip_prefix("/f") {
+        return rest.is_empty()
+            || rest.chars().all(|letter| "poedcaumsv".contains(letter))
+            || path_like(rest);
+    }
+    ["/a", "/p"]
+        .iter()
+        .any(|prefix| switch.strip_prefix(prefix).is_some_and(path_like))
+}
+
+/// A package path, URL, or UNC share that `msiexec` would install from.
+fn names_package(argument: &str) -> bool {
+    let lower = argument.trim_matches('"').to_ascii_lowercase();
+    lower.contains(".msi")
+        || lower.contains("://")
+        || lower.starts_with(r"\\")
+        || lower.starts_with("//")
+}
+
+fn resolve_validation_program(program: &Path, fs: &dyn FileSystem) -> PathBuf {
+    if program.components().count() > 1 {
+        return if fs.exists(program) {
+            fs.canonicalize(program)
+                .unwrap_or_else(|_| program.to_path_buf())
+        } else {
+            program.to_path_buf()
+        };
+    }
+    let mut candidates = vec![program.to_path_buf()];
+    if program.extension().is_none() {
+        let extensions = std::env::var("PATHEXT").unwrap_or_else(|_| ".EXE;.CMD;.BAT;.COM".into());
+        for extension in extensions.split(';') {
+            let extension = extension.trim();
+            if !extension.is_empty() {
+                let mut name = program.as_os_str().to_owned();
+                name.push(extension);
+                candidates.push(PathBuf::from(name));
+            }
+        }
+    }
+    let mut directories = Vec::new();
+    if let Ok(root) = std::env::var("SystemRoot").or_else(|_| std::env::var("WINDIR")) {
+        directories.push(PathBuf::from(root).join("System32"));
+    }
+    if let Some(path) = std::env::var_os("PATH") {
+        directories.extend(std::env::split_paths(&path));
+    }
+    for candidate in candidates {
+        for directory in &directories {
+            let path = directory.join(&candidate);
+            if fs.exists(&path) && !fs.is_dir(&path) {
+                return fs.canonicalize(&path).unwrap_or(path);
+            }
+        }
+    }
+    program.to_path_buf()
+}
+
 /// Resolve the executable a command line would start, if it exists on disk.
 ///
 /// The tokenizer owns the quoting and path-with-space rules; the extra
@@ -642,6 +850,95 @@ mod tests {
             parsed.arguments,
             vec!["/X{11111111-2222-3333-4444-555555555555}"]
         );
+    }
+
+    #[test]
+    fn msiexec_product_code_install_is_accepted_only_as_a_guid() {
+        let fs = InMemoryFileSystem::new();
+        let guid = "{11111111-2222-3333-4444-555555555555}";
+        for command in [
+            format!("MsiExec.exe /i {guid} /qn"),
+            format!("MsiExec.exe /I{guid} /quiet"),
+        ] {
+            assert!(
+                validate_uninstall_command(&command, &fs).is_ok(),
+                "{command}"
+            );
+        }
+        for command in [
+            r"msiexec.exe /i foo.msi",
+            r"msiexec.exe /i http://example.com/a.msi",
+            r"msiexec.exe /i \\server\share\a.msi",
+            r"msiexec.exe /i {1111-2222}",
+            r"msiexec.exe /i",
+            "msiexec.exe /i {11111111-2222-3333-4444-555555555555} /a",
+            "msiexec.exe /i {11111111-2222-3333-4444-555555555555} /f",
+            "msiexec.exe /i {11111111-2222-3333-4444-555555555555} /p x.msp",
+            "msiexec.exe /i {11111111-2222-3333-4444-555555555555} /package x",
+            "msiexec.exe /i {11111111-2222-3333-4444-555555555555} C:\\x\\a.msi",
+        ] {
+            assert!(
+                validate_uninstall_command(command, &fs).is_err(),
+                "{command}"
+            );
+        }
+    }
+
+    #[test]
+    fn msiexec_repair_flags_are_refused_but_passive_uninstall_is_allowed() {
+        let fs = InMemoryFileSystem::new();
+        let guid = "{11111111-2222-3333-4444-555555555555}";
+        for command in [
+            format!("msiexec.exe /fa {guid}"),
+            format!("msiexec.exe /fvomus {guid}"),
+            format!("msiexec.exe /x {guid} /fa"),
+        ] {
+            assert!(
+                validate_uninstall_command(&command, &fs).is_err(),
+                "{command}"
+            );
+        }
+        assert!(
+            validate_uninstall_command(&format!("msiexec.exe /x {guid} /passive"), &fs).is_ok()
+        );
+        assert!(
+            validate_uninstall_command(&format!("msiexec.exe /x {guid} /forcerestart"), &fs)
+                .is_ok()
+        );
+        for command in [
+            format!(r#"msiexec.exe /x {guid} /p"C:\x.msp""#),
+            format!(r#"msiexec.exe /x {guid} /a"C:\x.msi""#),
+        ] {
+            assert!(
+                validate_uninstall_command(&command, &fs).is_err(),
+                "{command}"
+            );
+        }
+    }
+
+    #[test]
+    fn ampersand_inside_a_name_is_literal_but_chaining_is_refused() {
+        let fs = InMemoryFileSystem::new();
+        for command in [
+            r#""C:\Program Files\B&O\App\unins.exe" /S"#,
+            r"C:\Program Files\AT&T\App\unins.exe /S _?=C:\Program Files\AT&T\App",
+        ] {
+            assert!(
+                validate_uninstall_command(command, &fs).is_ok(),
+                "{command}"
+            );
+        }
+        for command in [
+            r"C:\Apps\unins.exe & calc",
+            r"C:\Apps\unins.exe &calc",
+            r"C:\Apps\unins.exe /S && calc",
+            r"C:\Apps\unins.exe /S&&calc",
+        ] {
+            assert!(
+                validate_uninstall_command(command, &fs).is_err(),
+                "{command}"
+            );
+        }
     }
 
     #[test]

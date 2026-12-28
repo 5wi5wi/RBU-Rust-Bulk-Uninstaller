@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 use rbu_core::{AppEntry, AppSource, CertificateStatus, QuietSupport};
 use serde::{Deserialize, Serialize};
 
-use crate::state::search_query::PreparedSearchFields;
+use crate::state::search_query::{MatchRank, PreparedSearchFields};
 use crate::state::startup::{StartupLinkIndex, StartupPresence};
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -81,7 +81,7 @@ pub fn sort_indices(
     notes: &BTreeMap<String, String>,
     startup_links: &StartupLinkIndex,
 ) {
-    sort_indices_impl(apps, indices, spec, notes, startup_links, None);
+    sort_indices_impl(apps, indices, spec, notes, startup_links, None, None);
 }
 
 pub(crate) fn sort_indices_prepared(
@@ -91,6 +91,7 @@ pub(crate) fn sort_indices_prepared(
     notes: &BTreeMap<String, String>,
     startup_links: &StartupLinkIndex,
     search_fields: &[PreparedSearchFields],
+    search_ranks: Option<&[MatchRank]>,
 ) {
     sort_indices_impl(
         apps,
@@ -99,6 +100,7 @@ pub(crate) fn sort_indices_prepared(
         notes,
         startup_links,
         Some(search_fields),
+        search_ranks,
     );
 }
 
@@ -109,7 +111,13 @@ fn sort_indices_impl(
     notes: &BTreeMap<String, String>,
     startup_links: &StartupLinkIndex,
     search_fields: Option<&[PreparedSearchFields]>,
+    search_ranks: Option<&[MatchRank]>,
 ) {
+    let rank_order = |left: usize, right: usize| {
+        search_ranks
+            .filter(|ranks| ranks.len() > left.max(right))
+            .map_or(Ordering::Equal, |ranks| ranks[left].cmp(&ranks[right]))
+    };
     if spec.key == SortKey::Name {
         indices.sort_by(|left_index, right_index| {
             let left = &apps[*left_index];
@@ -125,20 +133,23 @@ fn sort_indices_impl(
             } else {
                 ordering.reverse()
             };
-            ordering.then_with(|| left.id.cmp(&right.id))
+            rank_order(*left_index, *right_index)
+                .then(ordering)
+                .then_with(|| left.id.cmp(&right.id))
         });
         return;
     }
-    indices.sort_by(|left, right| {
-        let left = &apps[*left];
-        let right = &apps[*right];
+    indices.sort_by(|left_index, right_index| {
+        let left = &apps[*left_index];
+        let right = &apps[*right_index];
         let ordering = compare(left, right, spec.key, notes, startup_links);
         let ordering = if spec.ascending {
             ordering
         } else {
             ordering.reverse()
         };
-        ordering
+        rank_order(*left_index, *right_index)
+            .then(ordering)
             .then_with(|| rbu_core::util::cmp_ignore_case(&left.display_name, &right.display_name))
             .then_with(|| left.id.cmp(&right.id))
     });

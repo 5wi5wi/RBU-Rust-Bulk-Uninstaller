@@ -232,11 +232,7 @@ impl InstallerHeuristics {
         let Ok(bytes) = self.fs.read_prefix(program, PE_SCAN_LIMIT) else {
             return Vec::new();
         };
-        PE_MARKERS
-            .iter()
-            .filter(|marker| contains_ascii(&bytes, marker) || contains_utf16le(&bytes, marker))
-            .copied()
-            .collect()
+        markers_in(&bytes)
     }
 
     fn pe_markers(&self, commands: &[ParsedCommand]) -> Vec<&'static str> {
@@ -256,20 +252,53 @@ impl InstallerHeuristics {
     }
 }
 
-fn contains_ascii(haystack: &[u8], needle: &str) -> bool {
-    haystack
-        .windows(needle.len())
-        .any(|window| window.eq_ignore_ascii_case(needle.as_bytes()))
-}
-
-fn contains_utf16le(haystack: &[u8], needle: &str) -> bool {
-    let encoded = needle
-        .encode_utf16()
-        .flat_map(u16::to_le_bytes)
-        .collect::<Vec<_>>();
-    haystack
-        .windows(encoded.len())
-        .any(|window| window == encoded)
+fn markers_in(haystack: &[u8]) -> Vec<&'static str> {
+    let mut found = [false; PE_MARKERS.len()];
+    let mut remaining = PE_MARKERS.len();
+    for (index, &byte) in haystack.iter().enumerate() {
+        if remaining == 0 {
+            break;
+        }
+        let first = byte.to_ascii_uppercase();
+        if !matches!(first, b'I' | b'N' | b'W' | b'S' | b'V') {
+            continue;
+        }
+        let utf16 = haystack.get(index + 1) == Some(&0);
+        for (slot, marker) in PE_MARKERS.iter().enumerate() {
+            if found[slot] {
+                continue;
+            }
+            let needle = marker.as_bytes();
+            if needle[0].to_ascii_uppercase() != first {
+                continue;
+            }
+            let matched = if utf16 {
+                haystack
+                    .get(index..index + needle.len() * 2)
+                    .is_some_and(|window| {
+                        window
+                            .as_chunks::<2>()
+                            .0
+                            .iter()
+                            .zip(needle)
+                            .all(|(pair, &expected)| pair[1] == 0 && pair[0] == expected)
+                    })
+            } else {
+                haystack
+                    .get(index..index + needle.len())
+                    .is_some_and(|window| window.eq_ignore_ascii_case(needle))
+            };
+            if matched {
+                found[slot] = true;
+                remaining -= 1;
+            }
+        }
+    }
+    PE_MARKERS
+        .iter()
+        .zip(found)
+        .filter_map(|(marker, matched)| matched.then_some(*marker))
+        .collect()
 }
 
 #[cfg(test)]

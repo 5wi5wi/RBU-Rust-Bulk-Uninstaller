@@ -41,6 +41,15 @@ impl Win32IconExtractor {
     }
 
     pub fn extract_display_icon(&self, spec: &str) -> Result<IconImage, Win32Error> {
+        self.extract_display_icon_sized(spec, ICON_EDGE)
+    }
+
+    pub fn extract_display_icon_sized(
+        &self,
+        spec: &str,
+        edge: u32,
+    ) -> Result<IconImage, Win32Error> {
+        let edge = edge.clamp(16, 256);
         let parsed = parse_icon_spec(spec)
             .ok_or_else(|| Win32Error::Message(format!("invalid icon spec: {spec}")))?;
         if parsed
@@ -48,18 +57,18 @@ impl Win32IconExtractor {
             .extension()
             .is_some_and(|ext| ext.eq_ignore_ascii_case("png"))
         {
-            return load_png(&parsed.path);
+            return load_png(&parsed.path, edge);
         }
         let path = local_icon_file(&parsed.path)
             .ok_or_else(|| Win32Error::Message("icon is not a local file".into()))?;
         if is_ico(&path) {
-            let load = |edge| image_from_icon(&load_ico(&path, edge)?)?.visible();
-            return load(ICON_EDGE as i32).or_else(|_| load(32));
+            let load = |edge: i32| image_from_icon(&load_ico(&path, edge)?)?.visible(edge as u32);
+            return load(edge as i32).or_else(|_| load(32));
         }
         let load = |index| {
-            extract_large_icon(&path, index)
-                .and_then(|icon| image_from_icon(&icon)?.visible())
-                .or_else(|_| image_from_icon(&extract_icon(&path, index)?)?.visible())
+            extract_large_icon(&path, index, edge)
+                .and_then(|icon| image_from_icon(&icon)?.visible(edge))
+                .or_else(|_| image_from_icon(&extract_icon(&path, index)?)?.visible(edge))
         };
         match load(parsed.index) {
             Err(_) if parsed.index != 0 => load(0),
@@ -69,12 +78,12 @@ impl Win32IconExtractor {
 }
 
 impl IconImage {
-    fn visible(mut self) -> Result<Self, Win32Error> {
-        if self.width.max(self.height) > ICON_EDGE {
+    fn visible(mut self, edge: u32) -> Result<Self, Win32Error> {
+        if self.width.max(self.height) > edge {
             let pixels = image::RgbaImage::from_raw(self.width, self.height, self.rgba)
                 .ok_or_else(|| Win32Error::Message("invalid icon buffer".into()))?;
             let scaled = image::DynamicImage::ImageRgba8(pixels)
-                .thumbnail(ICON_EDGE, ICON_EDGE)
+                .thumbnail(edge, edge)
                 .into_rgba8();
             self.width = scaled.width();
             self.height = scaled.height();
@@ -101,7 +110,7 @@ fn local_icon_file(path: &Path) -> Option<PathBuf> {
     }
 }
 
-fn load_png(path: &Path) -> Result<IconImage, Win32Error> {
+fn load_png(path: &Path, edge: u32) -> Result<IconImage, Win32Error> {
     let stem = path.file_stem().and_then(|stem| stem.to_str());
     let base = stem
         .and_then(|stem| stem.rsplit_once(".scale-"))
@@ -114,7 +123,7 @@ fn load_png(path: &Path) -> Result<IconImage, Win32Error> {
     );
     for candidate in candidates {
         if let Some(file) = local_icon_file(&candidate) {
-            if let Ok(icon) = decode_png(&file) {
+            if let Ok(icon) = decode_png(&file, edge) {
                 return Ok(icon);
             }
         }
@@ -122,7 +131,7 @@ fn load_png(path: &Path) -> Result<IconImage, Win32Error> {
     Err(Win32Error::Message("no usable local logo asset".into()))
 }
 
-fn decode_png(path: &Path) -> Result<IconImage, Win32Error> {
+fn decode_png(path: &Path, edge: u32) -> Result<IconImage, Win32Error> {
     let file = std::fs::File::open(path)?;
     if file.metadata()?.len() > 4 * 1024 * 1024 {
         return Err(Win32Error::Message("icon file is too large".into()));
@@ -142,7 +151,7 @@ fn decode_png(path: &Path) -> Result<IconImage, Win32Error> {
         height: pixels.height(),
         rgba: pixels.into_raw(),
     }
-    .visible()
+    .visible(edge)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -207,7 +216,7 @@ fn load_ico(path: &Path, edge: i32) -> Result<OwnedIcon, Win32Error> {
     Ok(OwnedIcon(icon))
 }
 
-fn extract_large_icon(path: &Path, index: i32) -> Result<OwnedIcon, Win32Error> {
+fn extract_large_icon(path: &Path, index: i32, edge: u32) -> Result<OwnedIcon, Win32Error> {
     let wide = wide(path);
     let mut large = HICON::default();
     // SAFETY: the path and output slot are live for the call. The low word
@@ -219,7 +228,7 @@ fn extract_large_icon(path: &Path, index: i32) -> Result<OwnedIcon, Win32Error> 
             0,
             Some(&mut large),
             None,
-            ICON_EDGE,
+            edge,
         )
     };
     if large.is_invalid() {
@@ -608,5 +617,23 @@ mod tests {
         );
         std::fs::write(&logo, b"not a PNG").unwrap();
         assert!(extract().is_err());
+    }
+
+    #[test]
+    fn sized_extraction_returns_row_and_large_pixel_edges() {
+        let dir = tempfile::tempdir().unwrap();
+        let logo = dir.path().join("app.png");
+        image::RgbaImage::from_pixel(64, 64, image::Rgba([10, 20, 30, 255]))
+            .save(&logo)
+            .unwrap();
+        let spec = logo.to_str().unwrap();
+        let small = Win32IconExtractor::new()
+            .extract_display_icon_sized(spec, 40)
+            .unwrap();
+        assert_eq!((small.width, small.height), (40, 40));
+        let large = Win32IconExtractor::new()
+            .extract_display_icon_sized(spec, 80)
+            .unwrap();
+        assert_eq!((large.width, large.height), (64, 64));
     }
 }

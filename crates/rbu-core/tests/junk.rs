@@ -1553,6 +1553,34 @@ fn a_risky_candidate_without_opt_in_never_reaches_the_scheduler() {
 }
 
 #[test]
+fn personal_document_guardrail_forces_review_and_names_the_file_type() {
+    let (_temp, paths, app, fs, registry, shortcuts, install) = fixture();
+    std::fs::write(install.join("tax-return.pdf"), b"%PDF-1.7").unwrap();
+    let scanner = JunkScanner::new(fs, registry, shortcuts, paths);
+    let report = scanner.scan(std::slice::from_ref(&app), &[]);
+    let candidate = report
+        .candidates
+        .iter()
+        .find(|candidate| candidate.path.as_deref() == Some(install.as_path()))
+        .expect("install directory candidate");
+    assert!(candidate.requires_review);
+    assert!(!candidate.selected_by_default);
+    assert_eq!(
+        candidate.confidence,
+        rbu_core::ConfidenceLevel::Questionable
+    );
+    assert!(
+        candidate.reasons.iter().any(|reason| {
+            reason.contains(".pdf")
+                && reason.contains("PDF document")
+                && reason.contains("tax-return.pdf")
+        }),
+        "{:?}",
+        candidate.reasons
+    );
+}
+
+#[test]
 fn directory_not_empty_lock_is_a_reboot_fallback_trigger() {
     let (temp, paths, app, fs, registry, shortcuts, _install) = fixture();
     let scanner = JunkScanner::new(fs, registry.clone(), shortcuts, paths.clone());
