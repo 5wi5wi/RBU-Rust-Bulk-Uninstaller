@@ -4,6 +4,7 @@ use std::collections::BTreeMap;
 use std::ffi::{c_void, OsString};
 use std::os::windows::ffi::OsStringExt;
 use std::path::{Path, PathBuf};
+use std::process::Stdio;
 use std::time::Duration;
 
 use rbu_core::command::CommandSpec;
@@ -465,6 +466,9 @@ pub fn spawn_detached(program: &Path, arguments: &[&std::ffi::OsStr]) -> Result<
     let mut command = std::process::Command::new(program);
     command
         .args(arguments)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
         .creation_flags(DETACHED_PROCESS | CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP);
     Ok(command.spawn()?.id())
 }

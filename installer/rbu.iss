@@ -44,6 +44,7 @@ SolidCompression=yes
 LZMAUseSeparateProcess=yes
 ChangesEnvironment=yes
 CloseApplications=yes
+UsePreviousTasks=yes
 
 #if Arch == "arm64"
 ArchitecturesAllowed=arm64
@@ -67,10 +68,11 @@ Name: "addtopath"; Description: "Add the rbu CLI to &PATH"; GroupDescription: "C
 
 [Icons]
 Name: "{autoprograms}\RBU - Rust Bulk Uninstaller"; Filename: "{app}\rbu-gui.exe"; Tasks: startmenuicon
-Name: "{autodesktop}\RBU - Rust Bulk Uninstaller"; Filename: "{app}\rbu-gui.exe"; Tasks: desktopicon
+Name: "{autodesktop}\RBU - Rust Bulk Uninstaller"; Filename: "{app}\rbu-gui.exe"; Check: ShouldCreateDesktopIcon
 
 [Run]
-Filename: "{app}\rbu-gui.exe"; Description: "Launch RBU"; Flags: nowait postinstall skipifsilent
+Filename: "{app}\rbu-gui.exe"; Description: "Launch RBU"; Flags: nowait postinstall skipifsilent runasoriginaluser; Check: not ShouldRelaunchGui
+Filename: "{app}\rbu-gui.exe"; Description: "Launch RBU"; Flags: nowait runasoriginaluser; Check: ShouldRelaunchGui
 
 [UninstallDelete]
 Type: dirifempty; Name: "{app}"
@@ -84,6 +86,11 @@ const
   SignatureCacheFile = 'sig-cache.v1';
   UpdateTempPrefix = 'rbu-update-';
   ReparsePointAttribute = $400;
+
+var
+  UpgradeInstallDir: String;
+  UpgradeDetected: Boolean;
+  PreviousDesktopTask: Boolean;
 
 function NormalizePathEntry(const Entry: String): String;
 var
@@ -99,6 +106,99 @@ end;
 function SamePathEntry(const A, B: String): Boolean;
 begin
   Result := CompareText(NormalizePathEntry(A), NormalizePathEntry(B)) = 0;
+end;
+
+function RbuUninstallKey(): String;
+var
+  AppId: String;
+begin
+  AppId := '{#SetupSetting("AppId")}';
+  if Copy(AppId, 1, 2) = '{{' then
+    Delete(AppId, 1, 1);
+  Result := 'Software\Microsoft\Windows\CurrentVersion\Uninstall\' + AppId + '_is1';
+end;
+
+function ReadPreviousInstall(const RootKey: Integer; const SubKey: String;
+  var InstallDir, SelectedTasks: String; var HasTasks: Boolean): Boolean;
+begin
+  HasTasks := False;
+  if not RegQueryStringValue(RootKey, SubKey, 'InstallLocation', InstallDir) then
+    if not RegQueryStringValue(RootKey, SubKey, 'Inno Setup: App Path', InstallDir) then
+    begin
+      Result := False;
+      Exit;
+    end;
+  Result := True;
+  HasTasks := RegQueryStringValue(RootKey, SubKey,
+    'Inno Setup: Selected Tasks', SelectedTasks);
+end;
+
+procedure RememberUpgradeState;
+var
+  SubKey, Dir, Tasks: String;
+  HasTasks: Boolean;
+begin
+  UpgradeInstallDir := '';
+  UpgradeDetected := False;
+  PreviousDesktopTask := False;
+  SubKey := RbuUninstallKey;
+  if not ReadPreviousInstall(HKA, SubKey, Dir, Tasks, HasTasks) then
+  begin
+    if IsAdminInstallMode then
+    begin
+      if not ReadPreviousInstall(HKCU, SubKey, Dir, Tasks, HasTasks) then
+        Exit;
+    end
+    else if not ReadPreviousInstall(HKLM, SubKey, Dir, Tasks, HasTasks) then
+      Exit;
+    // The other hive is a different install mode: use it only to detect an
+    // existing install/directory, not to import its desktop-task history.
+    HasTasks := False;
+  end;
+  UpgradeDetected := True;
+  UpgradeInstallDir := NormalizePathEntry(Dir);
+  if HasTasks then
+    PreviousDesktopTask := Pos(',desktopicon,', ',' + LowerCase(Tasks) + ',') > 0;
+end;
+
+function ShouldRelaunchGui(): Boolean;
+begin
+  Result := ExpandConstant('{param:RELAUNCHGUI|0}') = '1';
+end;
+
+function ShouldCreateDesktopIcon(): Boolean;
+var
+  ShortcutPath: String;
+  TaskSelected, DirChanged: Boolean;
+begin
+  Result := False;
+  ShortcutPath := ExpandConstant('{autodesktop}\RBU - Rust Bulk Uninstaller.lnk');
+  TaskSelected := WizardIsTaskSelected('desktopicon');
+  if not UpgradeDetected then
+  begin
+    Result := TaskSelected;
+    Exit;
+  end;
+  DirChanged := not SamePathEntry(ExpandConstant('{app}'), UpgradeInstallDir);
+  if FileExists(ShortcutPath) then
+  begin
+    if DirChanged then
+    begin
+      Log('Retargeting existing desktop shortcut: ' + ShortcutPath);
+      Result := True;
+    end
+    else
+      Log('Preserving existing desktop shortcut: ' + ShortcutPath);
+    Exit;
+  end;
+  if TaskSelected and not PreviousDesktopTask then
+    Result := True;
+end;
+
+function InitializeSetup(): Boolean;
+begin
+  RememberUpgradeState;
+  Result := True;
 end;
 
 function PathContains(const Value, Entry: String): Boolean;

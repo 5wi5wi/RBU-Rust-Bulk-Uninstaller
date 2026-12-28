@@ -262,7 +262,7 @@ fn apply(
     match plan.kind {
         AssetKind::Installer => {
             let elevated = Win32Elevation::new().is_elevated();
-            rbu_win32::launch_installer_checked(&payload, target.scope, elevated).map_err(
+            rbu_win32::launch_installer_checked(&payload, target.scope, elevated, false).map_err(
                 |error| {
                     CommandError::fatal(
                         format!("could not start the update installer: {error}"),
@@ -299,8 +299,8 @@ fn apply(
                     json,
                 )
             })?;
-            // `None`: the CLI must not relaunch itself after the file swap.
-            rbu_win32::spawn_portable_update(&staged, &target.dir, None, std::process::id())
+            // `false`: the CLI must not relaunch itself after the file swap.
+            rbu_win32::spawn_portable_update(&staged, &target.dir, false, std::process::id())
                 .map_err(|error| {
                     CommandError::fatal(format!("could not start the file update: {error}"), json)
                 })?;

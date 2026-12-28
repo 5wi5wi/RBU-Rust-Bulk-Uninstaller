@@ -71,27 +71,35 @@ impl From<ElevationError> for UpdateLaunchError {
     }
 }
 
-/// Inno Setup switches for an in-place update: silent, close and reopen RBU,
-/// never reboot, and the same install scope so the update does not duplicate the
-/// installation next to the existing one.
-pub fn installer_arguments(scope: InstallScope) -> Vec<&'static str> {
-    vec![
+/// Inno Setup switches for an in-place update: silent, close RBU, never reboot,
+/// and the same install scope so the update does not duplicate the installation
+/// next to the existing one. Only a GUI-initiated update opts into relaunching
+/// the new GUI; CLI, WinGet and Scoop silent updates stay headless.
+pub fn installer_arguments(scope: InstallScope, relaunch: bool) -> Vec<&'static str> {
+    let mut arguments = vec![
         "/SILENT",
         "/CLOSEAPPLICATIONS",
-        "/RESTARTAPPLICATIONS",
         "/NORESTART",
         match scope {
             InstallScope::Machine => "/ALLUSERS",
             InstallScope::PerUser => "/CURRENTUSER",
         },
-    ]
+    ];
+    if relaunch {
+        arguments.push("/RELAUNCHGUI=1");
+    }
+    arguments
 }
 
 /// Start the verified installer and return its process id.
 ///
 /// The caller exits afterwards so Inno Setup can replace the binaries it owns.
-pub fn launch_installer(setup: &Path, scope: InstallScope) -> Result<u32, Win32Error> {
-    let arguments = installer_arguments(scope);
+pub fn launch_installer(
+    setup: &Path,
+    scope: InstallScope,
+    relaunch: bool,
+) -> Result<u32, Win32Error> {
+    let arguments = installer_arguments(scope, relaunch);
     let arguments: Vec<&OsStr> = arguments.iter().map(OsStr::new).collect();
     spawn_detached(setup, &arguments)
 }
@@ -107,11 +115,12 @@ pub fn launch_installer_checked(
     setup: &Path,
     scope: InstallScope,
     elevated: bool,
+    relaunch: bool,
 ) -> Result<Option<u32>, UpdateLaunchError> {
     match installer_launch(scope, elevated) {
-        InstallerLaunch::Direct => Ok(Some(launch_installer(setup, scope)?)),
+        InstallerLaunch::Direct => Ok(Some(launch_installer(setup, scope, relaunch)?)),
         InstallerLaunch::Elevated => {
-            let arguments: Vec<String> = installer_arguments(scope)
+            let arguments: Vec<String> = installer_arguments(scope, relaunch)
                 .into_iter()
                 .map(str::to_owned)
                 .collect();
@@ -201,19 +210,17 @@ fn ps_literal(path: &Path) -> String {
 ///
 /// Windows locks running executables, so the copy happens after the process is
 /// gone. Everything is a single-quoted literal, and the script is run with
-/// `-File` so no shell ever parses a path. When `relaunch_exe` is `Some`, the
-/// helper relaunches that executable after the swap (the GUI); when it is
-/// `None` (the CLI) there is no relaunch at all.
-pub fn portable_update_script(
-    staged: &Path,
-    target: &Path,
-    relaunch_exe: Option<&Path>,
-    pid: u32,
-) -> String {
-    let gui_line =
-        relaunch_exe.map_or_else(String::new, |gui| format!("$gui = {}\n", ps_literal(gui)));
-    let relaunch_line = if relaunch_exe.is_some() {
-        "\n    Start-Process -FilePath $gui -WorkingDirectory $target\n"
+/// `-File` so no shell ever parses a path. When `relaunch` is true, the helper
+/// relaunches the updated GUI only after every staged entry copied successfully;
+/// when it is false (the CLI), there is no relaunch at all.
+pub fn portable_update_script(staged: &Path, target: &Path, relaunch: bool, pid: u32) -> String {
+    let gui_line = if relaunch {
+        format!("$gui = {}\n", ps_literal(&target.join("rbu-gui.exe")))
+    } else {
+        String::new()
+    };
+    let relaunch_block = if relaunch {
+        "\nif ($swapped) {\n    Start-Process -FilePath $gui -WorkingDirectory $target -WindowStyle Normal\n}\n"
     } else {
         ""
     };
@@ -223,7 +230,7 @@ $ErrorActionPreference = 'Stop'
 $targetPid = {pid}
 $staged = {staged}
 $target = {target}
-{gui_line}
+{gui_line}$swapped = $false
 try {{
     $deadline = [DateTime]::UtcNow.AddSeconds({wait})
     while ([DateTime]::UtcNow -lt $deadline) {{
@@ -234,16 +241,17 @@ try {{
     Get-ChildItem -LiteralPath $staged -Force | ForEach-Object {{
         Copy-Item -LiteralPath $_.FullName -Destination $target -Recurse -Force
     }}
-{relaunch_line}}}
+    $swapped = $true
+}}
 finally {{
     Remove-Item -LiteralPath (Split-Path -Parent $staged) -Recurse -Force -ErrorAction SilentlyContinue
     Remove-Item -LiteralPath $MyInvocation.MyCommand.Path -Force -ErrorAction SilentlyContinue
 }}
-"#,
+{relaunch_block}"#,
         staged = ps_literal(staged),
         target = ps_literal(target),
         gui_line = gui_line,
-        relaunch_line = relaunch_line,
+        relaunch_block = relaunch_block,
         wait = PORTABLE_WAIT_SECONDS,
     )
 }
@@ -261,10 +269,10 @@ fn powershell() -> PathBuf {
 pub fn spawn_portable_update(
     staged: &Path,
     target: &Path,
-    relaunch_exe: Option<&Path>,
+    relaunch: bool,
     pid: u32,
 ) -> Result<PathBuf, Win32Error> {
-    let script = portable_update_script(staged, target, relaunch_exe, pid);
+    let script = portable_update_script(staged, target, relaunch, pid);
     let script_path = write_powershell_helper(&format!("{APPLY_PREFIX}{pid}"), &script)?;
     spawn_powershell_helper(&script_path)?;
     Ok(script_path)
@@ -337,18 +345,31 @@ mod tests {
 
     #[test]
     fn installer_switch_set_matches_the_scope() {
-        let per_user = installer_arguments(InstallScope::PerUser);
+        let per_user = installer_arguments(InstallScope::PerUser, false);
         assert_eq!(
-            per_user[..4],
-            [
+            per_user,
+            vec![
                 "/SILENT",
                 "/CLOSEAPPLICATIONS",
-                "/RESTARTAPPLICATIONS",
-                "/NORESTART"
+                "/NORESTART",
+                "/CURRENTUSER"
             ]
         );
-        assert_eq!(per_user[4], "/CURRENTUSER");
-        assert_eq!(installer_arguments(InstallScope::Machine)[4], "/ALLUSERS");
+        assert_eq!(
+            installer_arguments(InstallScope::Machine, false),
+            vec!["/SILENT", "/CLOSEAPPLICATIONS", "/NORESTART", "/ALLUSERS"]
+        );
+    }
+
+    #[test]
+    fn only_gui_updates_request_the_relaunch_switch() {
+        for scope in [InstallScope::PerUser, InstallScope::Machine] {
+            let gui = installer_arguments(scope, true);
+            assert!(gui.contains(&"/RELAUNCHGUI=1"), "{gui:?}");
+            let cli = installer_arguments(scope, false);
+            assert!(!cli.contains(&"/RELAUNCHGUI=1"), "{cli:?}");
+            assert!(!cli.contains(&"/RESTARTAPPLICATIONS"), "{cli:?}");
+        }
     }
 
     #[test]
@@ -356,14 +377,15 @@ mod tests {
         let script = portable_update_script(
             Path::new(r"C:\Temp\rbu-update-0.4.0\staged"),
             Path::new(r"C:\Users\ana\AppData\Local\Programs\RBU"),
-            Some(Path::new(r"C:\Program Files\RBU\rbu-gui.exe")),
+            true,
             4242,
         );
         assert!(script.contains("$targetPid = 4242"));
         assert!(script.contains(r"$staged = 'C:\Temp\rbu-update-0.4.0\staged'"));
-        assert!(script.contains(r"$gui = 'C:\Program Files\RBU\rbu-gui.exe'"));
+        assert!(script.contains(r"$gui = 'C:\Users\ana\AppData\Local\Programs\RBU\rbu-gui.exe'"));
         assert!(script.contains("AddSeconds(60)"));
         assert!(script.contains("Start-Process -FilePath $gui"));
+        assert!(script.contains("-WindowStyle Normal"));
     }
 
     #[test]
@@ -371,7 +393,7 @@ mod tests {
         let script = portable_update_script(
             Path::new(r"C:\Temp\rbu-update-0.4.0\staged"),
             Path::new(r"C:\Users\ana\AppData\Local\Programs\RBU"),
-            None,
+            false,
             4242,
         );
         assert!(!script.contains("Start-Process"), "{script}");
@@ -388,11 +410,33 @@ mod tests {
         let script = portable_update_script(
             Path::new(r"C:\Temp\o'brien\staged"),
             Path::new(r"C:\Temp\o'brien\rbu"),
-            Some(Path::new(r"C:\Temp\o'brien\rbu\rbu-gui.exe")),
+            true,
             7,
         );
         assert!(script.contains(r"$target = 'C:\Temp\o''brien\rbu'"));
+        assert!(script.contains(r"$gui = 'C:\Temp\o''brien\rbu\rbu-gui.exe'"));
         assert!(!script.contains(r"'C:\Temp\o'brien\rbu'"));
+    }
+
+    #[test]
+    fn script_relaunches_only_after_a_successful_copy() {
+        let script = portable_update_script(
+            Path::new(r"C:\Temp\rbu-update-0.4.0\staged"),
+            Path::new(r"C:\Users\ana\AppData\Local\Programs\RBU"),
+            true,
+            4242,
+        );
+        let failed = script.find("$swapped = $false").expect("swap flag");
+        let copy = script.find("Copy-Item").expect("copy step");
+        let copied = script.find("$swapped = $true").expect("swap success");
+        let cleanup = script.find("finally").expect("cleanup");
+        let relaunch = script.find("Start-Process").expect("relaunch step");
+        assert!(failed < copy && copy < copied, "{script}");
+        assert!(copied < cleanup && cleanup < relaunch, "{script}");
+        assert!(
+            script.contains("if ($swapped) {\n    Start-Process"),
+            "{script}"
+        );
     }
 
     #[test]
@@ -433,20 +477,14 @@ mod tests {
 
     #[test]
     fn elevated_all_users_install_passes_the_expected_switch_set() {
-        let arguments = installer_arguments(InstallScope::Machine);
+        let arguments = installer_arguments(InstallScope::Machine, false);
         assert_eq!(
             arguments,
-            vec![
-                "/SILENT",
-                "/CLOSEAPPLICATIONS",
-                "/RESTARTAPPLICATIONS",
-                "/NORESTART",
-                "/ALLUSERS",
-            ]
+            vec!["/SILENT", "/CLOSEAPPLICATIONS", "/NORESTART", "/ALLUSERS",]
         );
         // The elevated path forwards exactly these switches to ShellExecuteExW.
         assert!(arguments.contains(&"/ALLUSERS"));
-        assert!(!installer_arguments(InstallScope::PerUser).contains(&"/ALLUSERS"));
+        assert!(!installer_arguments(InstallScope::PerUser, false).contains(&"/ALLUSERS"));
     }
 
     #[test]
