@@ -1,3 +1,31 @@
+## [0.8.0] - 2026-12-28
+
+### Added
+
+- **Authenticated registry backups & review guardrails:** SHA-256 authenticated `.reg` backup manifests with tamper/reparse refusal and explicit confirmation for legacy backups; personal-document and save-file leftovers are flagged `requires_review`, unselected by default, and exposed through CLI `REVIEW` and `REASON` columns.
+- **Targeting & Explorer integration:** `rbu-gui.exe --target-path <path>` and drop-on-icon targeting; opt-in per-user HKCU Explorer context menu (**Uninstall with RBU**), cleaned up by `self-clean --all`.
+- **Cached storage & faster search:** Persistent disk-usage cache (`storage-cache.json`) with `self-clean --cache-only` cleanup; ranked zero-allocation search with inline match highlighting, a `shown / total` counter, and a clear `×` button.
+- **Adversarial regression coverage:** Hermetic `brick_prevention` test suite covering destructive-operation safety boundaries.
+
+### Changed
+
+- **Faster discovery and storage scans:** ~2× faster cold catalog scan (`IPackage8::InstalledPath` 4× AppX speedup, single-pass heuristics 4× speedup, parallel orphan service reads); batched 64 KiB `FileIdExtdDirectoryInfo` streaming storage enumeration with drive-aware SSD/HDD parallel measurement and a 1.5 s per-app background straggler budget.
+- **GUI polish:** Flash-free dark/light startup; reduced right-side table pill noise; distinct `Tools` menu divider; free resizing across all table columns including `Name` and `Command`; solid 12 px non-overlapping scrollbar gutter across tables, Applications Inspector, and Startup Inspector.
+
+### Fixed
+
+- Corrupt sparse-file allocation inflation (e.g., Call of Duty: Black Ops III reporting 3.9 EB instead of ~114 GB), and Balanced/Linear treemap `Other` slice weighting.
+- Transparent Settings modal/popup backgrounds.
+- Automatic unelevated GUI relaunch after Inno Setup and portable updates.
+- Preserved Windows desktop shortcut position on upgrade.
+
+### Security
+
+- Handle-pinned TOCTOU-resistant permanent deletion (clearing `FILE_ATTRIBUTE_READONLY` on the pinned handle and rejecting swapped junctions).
+- Strict uninstall command validation (blocking shells and disk utilities while preserving legitimate `msiexec /i {GUID}` commands and embedded `&` paths).
+- Admin-only `%ProgramFiles%` restriction for `MoveFileExW` reboot deletion.
+- Pre/post-canonicalization path and registry tree hardening.
+
 ## [0.7.2] - 2026-12-28
 
 ### Added
@@ -351,3 +379,5 @@
 - Initial bcu-rs setup, skills, and commands
 - Exclude generated graph and tooling from github language stats
 - Ignore graphify-out and opencode.json
+
+[0.8.0]: https://github.com/5wi5wi/RBU-Rust-Bulk-Uninstaller/compare/v0.7.2...v0.8.0

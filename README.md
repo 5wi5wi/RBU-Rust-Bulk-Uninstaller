@@ -35,7 +35,7 @@ RBU is an independent, clean-room Rust rewrite of [Bulk Crap Uninstaller (BCU)](
 
 | Dark | Light |
 | --- | --- |
-| ![RBU v0.7.2 Dark Theme](assets/screenshot-dark.png) | ![RBU v0.7.2 Light Theme](assets/screenshot-light.png) |
+| ![RBU Dark Theme](assets/screenshot-dark.png) | ![RBU Light Theme](assets/screenshot-light.png) |
 
 ### RBU vs BCU comparison
 
@@ -44,15 +44,15 @@ https://github.com/user-attachments/assets/6d4133b4-62cc-4216-a092-bf14dd74c99d
 ## Highlights
 
 - **14-Source Parallel Discovery:** Scans Registry (HKLM/HKCU 32- and 64-bit), MSI, Microsoft Store/MSIX, Winget, Scoop, Chocolatey, Steam, Epic, GOG, EA App, Ubisoft Connect, orphaned/portable app folders, plus opt-in Windows Optional Features and removable Windows Updates.
-- **Modern 4-Zone Fluent UI:** Redesigned Startup Manager with a 2-column collapsible sidebar, status rails, synced source/scope pills, warning banner, and bidirectional **Boot** ↔ Startup Manager jumps. Applications adds `DRIVES` filtering, shared resizable table columns, pinned active-filter chips, a grouped virtualized table (flat A–Z by default, with optional `New programs`, `Source`, `Publisher`, `Certificate`, `Install date`, and `Size` grouping), resizable **Disk Footprint** treemap with app icons and hover sync, slide-over **Inspector**, Dark/Light/System themes, and opt-in Classic BCU row tinting.
+- **Modern 4-Zone Fluent UI:** Redesigned Startup Manager with a 2-column collapsible sidebar, status rails, synced source/scope pills, warning banner, and bidirectional **Boot** ↔ Startup Manager jumps. Applications adds `DRIVES` filtering, freely resizable columns (including `Name` and `Command`), pinned active-filter chips, ranked search with inline highlights and a `shown / total` counter, a grouped virtualized table (flat A–Z by default, with optional `New programs`, `Source`, `Publisher`, `Certificate`, `Install date`, and `Size` grouping), resizable **Disk Footprint** treemap with app icons and hover sync, slide-over **Inspector**, flash-free Dark/Light/System themes, and opt-in Classic BCU row tinting.
 - **Smart Bulk & Force Uninstall:** Runs interactive installers before quiet ones, supports opt-in parallel non-MSI execution (with serialized MSI), Chromium-aware exit verification, manual **Retry** / **Terminate Hung**, pre/post hooks, and **Force Uninstall** for broken uninstallers. Consistent **Abort** / **Terminate Hung** cancellation reaches Force hooks, removal stages, and AppX removal; Installer Quirks surface in CLI `--dry-run` and the Inspector.
-- **Safe Leftover & Registry Cleanup:** Confidence-scored cleanup (`VeryGood` to `Bad`) for leftover folders, AppData/ProgramData, shortcuts, registry keys, scheduled tasks, dead uninstall entries, and unclaimed Program Files folders, with dedicated `WindowsComponent` guards and an opt-in elevated delete-on-reboot fallback for locked leftovers.
-- **Fast Triage & Power Tools:** Background signature verification and folder sizing, persistent cross-search selection + **Selected Apps** popover, field/regex search, local tags (`Safe`, `Bloatware`, `Caution`), **Target Window** crosshair + `.lnk`/folder drag-and-drop matching, reusable `.rbul` presets and read-only `.bcul` list import (GUI & CLI), Startup Manager with inline toggles, default-browser web search, uninstall history, and SHA-256 verified in-app updates.
+- **Safe Leftover & Registry Cleanup:** Confidence-scored cleanup (`VeryGood` to `Bad`) for leftover folders, AppData/ProgramData, shortcuts, registry keys, scheduled tasks, dead uninstall entries, and unclaimed Program Files folders, with dedicated `WindowsComponent` guards, SHA-256 authenticated `.reg` backup manifests (tamper/reparse refusal and explicit legacy-backup confirmation), personal-document/save-file review guardrails, and an opt-in elevated delete-on-reboot fallback for locked leftovers.
+- **Fast Triage & Power Tools:** Background signature verification and persistent disk-usage caching, persistent cross-search selection + **Selected Apps** popover, field/regex ranked search, local tags (`Safe`, `Bloatware`, `Caution`), **Target Window** crosshair + `.lnk`/folder drag-and-drop matching, optional per-user Explorer **Uninstall with RBU** context menu, reusable `.rbul` presets and read-only `.bcul` list import (GUI & CLI), Startup Manager with inline toggles, default-browser web search, uninstall history, and SHA-256 verified in-app updates.
 
 ## Safety First
 
 - **Starts unelevated** by design—elevate only when removing all-users apps, HKLM keys, or creating restore points.
-- **Backups & Recycle Bin:** Registry keys are always exported to `.reg` backups before deletion, and files go to the Recycle Bin by default.
+- **Backups & Recycle Bin:** Registry keys are exported to `.reg` backups with SHA-256 authenticated manifests before deletion; tampered, reparse-point, or unverified legacy backups require explicit confirmation. Files go to the Recycle Bin by default.
 - **Hard guardrails:** System-path denylist, shared-leftover protection, generic-name guards, and strict Force Uninstall blocks for Protected, system, Store/AppX, game-launcher, MSI, and system-root entries.
 - **Memory safety:** `rbu-core`, `rbu-cli`, and `rbu-gui` enforce `#![forbid(unsafe_code)]`; all Win32/WinRT FFI is isolated in `rbu-win32`.
 
@@ -83,13 +83,15 @@ gh attestation verify <file> -R 5wi5wi/RBU-Rust-Bulk-Uninstaller
 ### Uninstall & cleanup
 
 - **Inno Setup install:** Uninstall RBU from Windows Settings, or run the uninstaller with `/VERYSILENT /PURGEDATA` for a silent uninstall that also removes saved settings, history, logs, and `.reg` backups.
-- **Portable / Scoop:** `rbu self-clean --dry-run` previews removals. Run `rbu self-clean` to clear RBU caches and temp files, or `rbu self-clean --all --yes` to remove all saved RBU user data too.
+- **Portable / Scoop:** `rbu self-clean --dry-run` previews removals. Run `rbu self-clean` (or `--cache-only`) to clear RBU caches and temp files, including `storage-cache.json`, or `rbu self-clean --all --yes` to remove all saved RBU user data too.
 
 ## Quick Start
 
 ### GUI
 
 Run `rbu-gui.exe`. Use the sidebar to search, filter, group, or tag apps, select everything you want to remove across searches, and click **Uninstall** (or **Uninstall Quietly** / **Force Uninstall**).
+
+Open a file, folder, or shortcut directly with `rbu-gui.exe --target-path <path>`, or drop it onto `rbu-gui.exe`. Enable the per-user Explorer **Uninstall with RBU** menu in **Settings → Explorer integration**.
 
 | Shortcut | Action |
 | --- | --- |
@@ -149,6 +151,8 @@ Clear a checkbox to keep a specific file. RBU skips folders it cannot fully
 list. Use **Open folder** to inspect them in Explorer. On the command line,
 `--remove-junk` keeps application data unless you add `--include-app-data`.
 The confidence threshold and shared path checks still apply.
+
+Personal-document and save-file leftovers are flagged for review, unselected by default, and skipped unless explicitly selected. The CLI `scan-junk` table marks them in the `REVIEW` column and explains why in `REASON`.
 
 Before removing a startup entry, RBU saves a copy under
 `%LOCALAPPDATA%\rbu\startup-backups`. Removal stops if the copy fails.
