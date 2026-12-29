@@ -189,6 +189,19 @@ impl AppListModel {
         self.recompute();
     }
 
+    /// Replace one app entry in place (e.g. after selecting a local uninstaller
+    /// candidate) while preserving selection, focus, and disk measurements.
+    pub fn update_app(&mut self, mut updated: AppEntry) -> bool {
+        let Some(&index) = self.app_index.get(&updated.id) else {
+            return false;
+        };
+        updated.disk_usage = self.apps[index].disk_usage;
+        self.apps[index] = updated;
+        self.invalidate_candidates();
+        self.recompute();
+        true
+    }
+
     pub fn set_dead_registry(&mut self, entries: BTreeMap<String, bool>) {
         let existing: BTreeSet<&str> = self.apps.iter().map(|app| app.id.as_str()).collect();
         self.dead_registry_install_locations = entries

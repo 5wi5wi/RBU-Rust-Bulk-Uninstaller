@@ -189,6 +189,9 @@ impl RbuApp {
             if toolbar.rescan {
                 self.request_rescan(true);
             }
+            if toolbar.cancel_scan {
+                self.cancel_scan();
+            }
             if toolbar.uninstall {
                 self.open_uninstall(None);
             }
@@ -269,6 +272,10 @@ impl RbuApp {
                             .size(12.0)
                             .color(tokens.text_muted),
                     );
+                    ui.add_space(8.0);
+                    if ui::secondary_button(ui, "Cancel scan").clicked() {
+                        self.cancel_scan();
+                    }
                 });
                 return;
             }
@@ -362,6 +369,7 @@ impl RbuApp {
                 group_by: self.group_by,
                 collapsed_groups: &self.collapsed_groups,
                 column_visibility: self.column_visibility,
+                column_order: self.column_order,
                 inspector_open,
                 hover_sync: &mut self.hover_sync,
                 classic_row_tint: self.classic_bcu_row_tint,

@@ -54,10 +54,12 @@ impl RbuApp {
             inspector_width: self.inspector_width,
             classic_bcu_row_tint: self.classic_bcu_row_tint,
             custom_portable_folders: self.custom_portable_folders.clone(),
+            portable_folder_options: self.portable_folder_options.clone(),
             treemap_height: self.treemap_height,
             group_by: self.group_by,
             collapsed_groups: self.collapsed_groups.clone(),
             column_visibility: self.column_visibility,
+            column_order: self.column_order,
             window: self.window,
             parallel_non_msi: self.parallel_non_msi,
             pre_uninstall_command: self.pre_uninstall_command.clone(),
@@ -67,6 +69,7 @@ impl RbuApp {
             onboarding_completed: self.onboarding_completed,
             app_tags: self.model.app_tags_map().clone(),
             context_menu_enabled: self.context_menu_enabled,
+            run_as_admin_by_default: self.run_as_admin_by_default,
         }
     }
 

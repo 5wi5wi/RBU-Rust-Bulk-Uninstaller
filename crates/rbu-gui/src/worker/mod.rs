@@ -74,10 +74,15 @@ pub enum GuiCommand {
     },
     /// Replace the orphan scanner's custom portable folders and rescan.
     UpdatePortableFolders {
-        folders: Vec<PathBuf>,
+        folders: Vec<rbu_core::PortableFolderConfig>,
     },
     /// Open the native folder picker on this worker thread.
     PickPortableFolder,
+    /// Select or clear a passively discovered local uninstaller on one app.
+    SelectLocalUninstaller {
+        app_id: String,
+        path: Option<PathBuf>,
+    },
     /// Keep the worker's Force eligibility guard in sync with live protection.
     SetProtectedIds {
         ids: Vec<String>,
@@ -201,6 +206,9 @@ pub enum GuiEvent {
     /// Uninstaller executables that resolved for the last scan, so row actions can
     /// be enabled without touching the filesystem from `App::ui`.
     UninstallerPaths(BTreeMap<String, PathBuf>),
+    /// One app entry was updated in place on the worker (e.g. local uninstaller
+    /// candidate reviewed/selected).
+    AppUpdated(Box<AppEntry>),
     /// Dead app ids mapped to whether their install folder exists (computed here).
     DeadRegistryReady(BTreeMap<String, bool>),
     /// History log plus the worker-enumerated `.reg` backups per entry index.
@@ -432,13 +440,26 @@ fn find_removed_data(
 }
 
 pub fn spawn(ctx: Context) -> (Sender<GuiCommand>, Receiver<GuiEvent>) {
+    let cancel = Arc::new(AtomicBool::new(false));
+    spawn_with_cancel(ctx, cancel)
+}
+
+pub fn spawn_with_cancel(
+    ctx: Context,
+    scan_cancel: Arc<AtomicBool>,
+) -> (Sender<GuiCommand>, Receiver<GuiEvent>) {
     let (command_tx, command_rx) = mpsc::channel();
     let (event_tx, event_rx) = mpsc::channel();
-    thread::spawn(move || run_worker(ctx, command_rx, event_tx));
+    thread::spawn(move || run_worker(ctx, command_rx, event_tx, scan_cancel));
     (command_tx, event_rx)
 }
 
-fn run_worker(ctx: Context, commands: Receiver<GuiCommand>, events: Sender<GuiEvent>) {
+fn run_worker(
+    ctx: Context,
+    commands: Receiver<GuiCommand>,
+    events: Sender<GuiEvent>,
+    scan_cancel: Arc<AtomicBool>,
+) {
     let mut runtime = GuiRuntime::new();
     let enrichment = EnrichmentHandle::spawn(
         events.clone(),
@@ -452,7 +473,10 @@ fn run_worker(ctx: Context, commands: Receiver<GuiCommand>, events: Sender<GuiEv
     let mut warnings = runtime.warnings();
     let loaded_state = load_state(&state_path);
     let mut protected_ids = loaded_state.state.protected_ids.clone();
-    let portable_folders = loaded_state.state.custom_portable_folders.clone();
+    let portable_folders = crate::state::settings::portable_folder_configs(
+        &loaded_state.state.custom_portable_folders,
+        &loaded_state.state.portable_folder_options,
+    );
     runtime.set_windows_component_filters(
         loaded_state.state.filters.show_windows_features,
         loaded_state.state.filters.show_windows_updates,
@@ -488,6 +512,7 @@ fn run_worker(ctx: Context, commands: Receiver<GuiCommand>, events: Sender<GuiEv
         &mut cleanup_context,
         &enrichment,
         &mut enrichment_generation,
+        &scan_cancel,
         false,
     );
     let _ = discovery_loaded;
@@ -827,6 +852,7 @@ fn run_worker(ctx: Context, commands: Receiver<GuiCommand>, events: Sender<GuiEv
                     &mut cleanup_context,
                     &enrichment,
                     &mut enrichment_generation,
+                    &scan_cancel,
                     bypass_cache,
                 );
             }
@@ -1004,6 +1030,7 @@ fn run_worker(ctx: Context, commands: Receiver<GuiCommand>, events: Sender<GuiEv
                     &mut cleanup_context,
                     &enrichment,
                     &mut enrichment_generation,
+                    &scan_cancel,
                     false,
                 );
             }
@@ -1015,6 +1042,25 @@ fn run_worker(ctx: Context, commands: Receiver<GuiCommand>, events: Sender<GuiEv
                     GuiEvent::OperationFailed(format!("Could not open the folder picker: {error}")),
                 ),
             },
+            GuiCommand::SelectLocalUninstaller { app_id, path } => {
+                if let Some(app) = last_apps.iter_mut().find(|app| app.id == app_id) {
+                    if app.select_local_uninstaller(path.as_deref()) {
+                        if app.uninstall_string.is_some() {
+                            rbu_core::InstallerHeuristics::new(runtime.fs.clone()).apply(app);
+                        }
+                        let updated = app.clone();
+                        let paths: BTreeMap<String, PathBuf> = last_apps
+                            .iter()
+                            .filter_map(|entry| {
+                                rbu_core::uninstaller_executable(entry, runtime.fs.as_ref())
+                                    .map(|exe| (entry.id.clone(), exe))
+                            })
+                            .collect();
+                        emit(&ctx, &events, GuiEvent::AppUpdated(Box::new(updated)));
+                        emit(&ctx, &events, GuiEvent::UninstallerPaths(paths));
+                    }
+                }
+            }
             GuiCommand::SetProtectedIds { ids } => {
                 protected_ids = ids.into_iter().collect();
             }
@@ -1460,6 +1506,7 @@ fn run_worker(ctx: Context, commands: Receiver<GuiCommand>, events: Sender<GuiEv
                         &mut cleanup_context,
                         &enrichment,
                         &mut enrichment_generation,
+                        &scan_cancel,
                         false,
                     );
                 }
@@ -1616,11 +1663,13 @@ fn scan(
     cleanup_context: &mut Option<CleanupContext>,
     enrichment: &EnrichmentHandle,
     enrichment_generation: &mut u64,
+    scan_cancel: &AtomicBool,
     bypass_cache: bool,
 ) {
+    scan_cancel.store(false, Ordering::Relaxed);
     enrichment.cancel();
     emit(ctx, events, GuiEvent::ScanStarted);
-    let report = runtime.discovery.discover();
+    let report = runtime.discovery.discover_cancellable(scan_cancel);
     *last_apps = report.apps.clone();
     *cleanup_context = None;
     emit(ctx, events, GuiEvent::AppsLoaded(report));

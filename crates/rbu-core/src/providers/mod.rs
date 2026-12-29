@@ -21,7 +21,10 @@ pub use ea::EaAppProvider;
 pub use epic::EpicAppProvider;
 pub use gog::GogAppProvider;
 pub use msi::MsiAppProvider;
-pub use orphan::OrphanScanner;
+pub use orphan::{
+    OrphanScanner, PortableFolderConfig, DEFAULT_PORTABLE_SCAN_MAX_DEPTH,
+    MAX_PORTABLE_SCAN_MAX_DEPTH, MIN_PORTABLE_SCAN_MAX_DEPTH,
+};
 pub use registry::RegistryAppProvider;
 pub use scoop::ScoopAppProvider;
 pub use steam::SteamAppProvider;

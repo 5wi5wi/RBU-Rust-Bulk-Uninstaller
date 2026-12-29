@@ -216,6 +216,9 @@ impl RbuApp {
                 GuiEvent::UninstallerPaths(paths) => {
                     self.model.set_uninstaller_paths(paths);
                 }
+                GuiEvent::AppUpdated(app) => {
+                    self.model.update_app(*app);
+                }
                 GuiEvent::SignatureVerified { app_id, status } => {
                     let name = self
                         .model
@@ -507,11 +510,10 @@ impl RbuApp {
                             } else {
                                 self.custom_portable_folders.push(path.clone());
                                 self.settings_dirty = true;
+                                let configs = self.portable_configs();
                                 if self
                                     .command_tx
-                                    .send(GuiCommand::UpdatePortableFolders {
-                                        folders: self.custom_portable_folders.clone(),
-                                    })
+                                    .send(GuiCommand::UpdatePortableFolders { folders: configs })
                                     .is_err()
                                 {
                                     self.set_error("The engine worker is not running.");
@@ -696,6 +698,7 @@ mod tests {
             pending_restore: None,
             command_tx,
             event_rx,
+            scan_cancel: Arc::new(AtomicBool::new(false)),
             icons: Default::default(),
             icon_service: IconService { requests, results },
             update_rx,
@@ -738,6 +741,7 @@ mod tests {
             inspector_width: crate::state::settings::INSPECTOR_WIDTH_DEFAULT,
             classic_bcu_row_tint: false,
             custom_portable_folders: Vec::new(),
+            portable_folder_options: BTreeMap::new(),
             settings_modal_open: false,
             inspector_last_app: None,
             treemap_height: crate::state::settings::TREEMAP_HEIGHT_DEFAULT,
@@ -745,6 +749,7 @@ mod tests {
             group_by: GroupBy::default(),
             collapsed_groups: BTreeSet::new(),
             column_visibility: ColumnVisibility::default(),
+            column_order: ColumnOrder::default(),
             hover_sync: HoverSync::default(),
             flat_rows: crate::state::grouping::FlatRowsCache::default(),
             enrichment_active: false,
@@ -776,6 +781,7 @@ mod tests {
             completion_notified: false,
             pending_target: None,
             context_menu_enabled: false,
+            run_as_admin_by_default: false,
             revealed: true,
             started_at: Instant::now(),
             inspector_partial_requested: None,
@@ -1752,7 +1758,10 @@ mod tests {
         assert!(app.settings_dirty);
         match command_rx.try_recv() {
             Ok(GuiCommand::UpdatePortableFolders { folders }) => {
-                assert_eq!(folders, vec![folder.clone()]);
+                assert_eq!(
+                    folders,
+                    vec![rbu_core::PortableFolderConfig::shallow(folder.clone())]
+                );
             }
             _ => panic!("picking a folder must trigger an orphan rescan update"),
         }

@@ -1,5 +1,7 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use egui::{Key, Modifiers};
@@ -12,10 +14,11 @@ use crate::state::grouping::FlatRowsCache;
 use crate::state::history::{now_seconds, RemovalOutcome, UninstallHistory, UninstallHistoryEntry};
 use crate::state::restart::{self, RestartState, WizardResume};
 use crate::state::settings::{
-    PersistedState, SearchEngine, Tab, ThemeSetting, TreemapScale, WindowPlacement,
+    portable_folder_configs, PersistedState, PortableFolderOptions, SearchEngine, Tab,
+    ThemeSetting, TreemapScale, WindowPlacement,
 };
 use crate::state::sort::source_label;
-use crate::state::table_prefs::{ColumnVisibility, GroupBy, HoverSync};
+use crate::state::table_prefs::{ColumnOrder, ColumnVisibility, GroupBy, HoverSync};
 use crate::state::tools::ToolsState;
 use crate::state::view_model::{format_size, AppListModel};
 use crate::state::wizard::{UninstallMode, WizardOptions, WizardPreferences, WizardState};
@@ -47,6 +50,7 @@ pub struct RbuApp {
     pending_restore: Option<RestartState>,
     command_tx: Sender<GuiCommand>,
     event_rx: Receiver<GuiEvent>,
+    scan_cancel: Arc<AtomicBool>,
     icons: IconCache,
     icon_service: IconService,
     update_rx: Receiver<UpdateInfo>,
@@ -92,6 +96,7 @@ pub struct RbuApp {
     inspector_width: f32,
     classic_bcu_row_tint: bool,
     custom_portable_folders: Vec<std::path::PathBuf>,
+    portable_folder_options: BTreeMap<String, PortableFolderOptions>,
     settings_modal_open: bool,
     inspector_last_app: Option<String>,
     treemap_height: f32,
@@ -102,6 +107,7 @@ pub struct RbuApp {
     group_by: GroupBy,
     collapsed_groups: BTreeSet<String>,
     column_visibility: ColumnVisibility,
+    column_order: ColumnOrder,
     hover_sync: HoverSync,
     /// Revision-keyed flattened table rows shared by painting and navigation.
     flat_rows: FlatRowsCache,
@@ -150,6 +156,8 @@ pub struct RbuApp {
     pending_target: Option<std::path::PathBuf>,
     /// Opt-in per-user Explorer context menu verb state.
     context_menu_enabled: bool,
+    /// Opt-in: request administrator privileges automatically on every launch.
+    run_as_admin_by_default: bool,
     /// First painted frame has revealed the native viewport.
     revealed: bool,
     /// Creation time for the fallback reveal deadline.
@@ -176,10 +184,12 @@ struct SavedUiState {
     inspector_width: f32,
     classic_bcu_row_tint: bool,
     custom_portable_folders: Vec<std::path::PathBuf>,
+    portable_folder_options: BTreeMap<String, PortableFolderOptions>,
     treemap_height: f32,
     group_by: GroupBy,
     collapsed_groups: BTreeSet<String>,
     column_visibility: ColumnVisibility,
+    column_order: ColumnOrder,
     parallel_non_msi: usize,
     pre_uninstall_command: String,
     post_uninstall_command: String,
@@ -187,6 +197,7 @@ struct SavedUiState {
     completion_chime: bool,
     onboarding_completed: bool,
     context_menu_enabled: bool,
+    run_as_admin_by_default: bool,
 }
 
 impl SavedUiState {
@@ -211,10 +222,12 @@ impl SavedUiState {
             inspector_width,
             classic_bcu_row_tint,
             custom_portable_folders,
+            portable_folder_options,
             treemap_height,
             group_by,
             collapsed_groups,
             column_visibility,
+            column_order,
             parallel_non_msi,
             pre_uninstall_command,
             post_uninstall_command,
@@ -223,6 +236,7 @@ impl SavedUiState {
             onboarding_completed,
             app_tags,
             context_menu_enabled,
+            run_as_admin_by_default,
             ..
         } = state;
         let mut model = AppListModel::default();
@@ -249,10 +263,12 @@ impl SavedUiState {
             inspector_width,
             classic_bcu_row_tint,
             custom_portable_folders,
+            portable_folder_options,
             treemap_height,
             group_by,
             collapsed_groups,
             column_visibility,
+            column_order,
             parallel_non_msi,
             pre_uninstall_command,
             post_uninstall_command,
@@ -260,6 +276,7 @@ impl SavedUiState {
             completion_chime,
             onboarding_completed,
             context_menu_enabled,
+            run_as_admin_by_default,
         }
     }
 }
@@ -286,7 +303,9 @@ impl RbuApp {
         );
         cc.egui_ctx.request_repaint_after(REVEAL_FALLBACK);
         theme::install_fonts(&cc.egui_ctx);
-        let (command_tx, event_rx) = worker::spawn(cc.egui_ctx.clone());
+        let scan_cancel = Arc::new(AtomicBool::new(false));
+        let (command_tx, event_rx) =
+            worker::spawn_with_cancel(cc.egui_ctx.clone(), scan_cancel.clone());
         let icon_service = IconService::spawn(cc.egui_ctx.clone());
         let update_rx = update::spawn_check(cc.egui_ctx.clone());
         let app_icon = {
@@ -315,6 +334,7 @@ impl RbuApp {
             pending_restore: restore,
             command_tx,
             event_rx,
+            scan_cancel,
             icons: IconCache::default(),
             icon_service,
             update_rx,
@@ -357,6 +377,7 @@ impl RbuApp {
             inspector_width: saved.inspector_width,
             classic_bcu_row_tint: saved.classic_bcu_row_tint,
             custom_portable_folders: saved.custom_portable_folders,
+            portable_folder_options: saved.portable_folder_options,
             settings_modal_open: false,
             inspector_last_app: None,
             treemap_height: saved.treemap_height,
@@ -364,6 +385,7 @@ impl RbuApp {
             group_by: saved.group_by,
             collapsed_groups: saved.collapsed_groups,
             column_visibility: saved.column_visibility,
+            column_order: saved.column_order,
             hover_sync: HoverSync::default(),
             flat_rows: FlatRowsCache::default(),
             enrichment_active: false,
@@ -395,6 +417,7 @@ impl RbuApp {
             completion_notified: false,
             pending_target: target,
             context_menu_enabled: saved_context_menu,
+            run_as_admin_by_default: saved.run_as_admin_by_default,
             revealed: false,
             started_at,
             inspector_partial_requested: None,
@@ -420,6 +443,7 @@ impl RbuApp {
     /// Starts an application rescan, rolling the busy flag back if the worker
     /// channel is gone so idle frames are not scheduled forever.
     fn request_rescan(&mut self, bypass_cache: bool) {
+        self.scan_cancel.store(false, Ordering::Relaxed);
         self.scanning = true;
         self.windows_features_loading = false;
         self.windows_updates_loading = false;
@@ -435,6 +459,17 @@ impl RbuApp {
             self.scanning = false;
             self.set_error("The engine worker is not running.");
         }
+    }
+
+    fn cancel_scan(&mut self) {
+        if self.scanning {
+            self.scan_cancel.store(true, Ordering::Relaxed);
+            self.set_status("Cancelling scan…");
+        }
+    }
+
+    pub(super) fn portable_configs(&self) -> Vec<rbu_core::PortableFolderConfig> {
+        portable_folder_configs(&self.custom_portable_folders, &self.portable_folder_options)
     }
 
     /// Request only the opt-in Windows component provider the user just turned

@@ -13,7 +13,7 @@ use egui::{pos2, CornerRadius, CursorIcon, Rect, Sense, Ui};
 
 use crate::theme;
 
-const GRAB_ZONE: f32 = 10.0;
+pub(crate) const GRAB_ZONE: f32 = 10.0;
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct ColumnSpec {
@@ -102,6 +102,10 @@ fn divider_id(key: &'static str, column: &'static str) -> egui::Id {
 fn read_state(ui: &Ui, key: &'static str) -> ResizeState {
     ui.data(|data| data.get_temp::<ResizeState>(state_id(key)))
         .unwrap_or_default()
+}
+
+pub(crate) fn is_dragging(ui: &Ui, key: &'static str) -> bool {
+    read_state(ui, key).drag.is_some()
 }
 
 #[cfg(test)]

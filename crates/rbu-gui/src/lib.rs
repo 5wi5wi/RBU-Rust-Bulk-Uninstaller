@@ -47,20 +47,54 @@ fn init_tracing() {
 pub fn run() -> eframe::Result {
     init_tracing();
     let parsed = state::cli_args::parse_cli_args(std::env::args_os().skip(1));
-    let (restore, target, launch_error) = match parsed {
-        Ok(args) => (
-            args.restore_state
-                .and_then(|path| state::restart::load_once(&path)),
-            args.target_path,
-            None,
-        ),
-        Err(error) => (None, None, Some(format!("Ignored command line: {error}"))),
-    };
     // The window is created before the engine worker exists, so its placement is
     // read here and applied to the viewport builder. The rest of the saved UI
     // state is read here too and handed to `RbuApp`, so the first frame already
     // shows the user's choices instead of waiting for the worker thread.
     let saved = state::settings::load_state(&state::settings::state_path()).state;
+    let mut auto_elevate_notice = None;
+    if let Ok(cli_args) = &parsed {
+        if saved.run_as_admin_by_default {
+            match std::env::current_exe() {
+                Ok(exe) => {
+                    let elevation = rbu_win32::Win32Elevation::new();
+                    match state::restart::try_auto_elevate(
+                        saved.run_as_admin_by_default,
+                        cli_args,
+                        &exe,
+                        &elevation,
+                    ) {
+                        state::restart::AutoElevateOutcome::Elevated => return Ok(()),
+                        state::restart::AutoElevateOutcome::Cancelled => {
+                            auto_elevate_notice = Some(
+                                "Administrator prompt was cancelled; running without administrator rights."
+                                    .to_owned(),
+                            );
+                        }
+                        state::restart::AutoElevateOutcome::Failed(error) => {
+                            auto_elevate_notice =
+                                Some(format!("Could not launch as administrator: {error}"));
+                        }
+                        state::restart::AutoElevateOutcome::NotNeeded => {}
+                    }
+                }
+                Err(error) => {
+                    auto_elevate_notice = Some(format!(
+                        "Could not resolve rbu-gui.exe for administrator launch: {error}"
+                    ));
+                }
+            }
+        }
+    }
+    let (restore, target, launch_error) = match parsed {
+        Ok(args) => (
+            args.restore_state
+                .and_then(|path| state::restart::load_once(&path)),
+            args.target_path,
+            auto_elevate_notice,
+        ),
+        Err(error) => (None, None, Some(format!("Ignored command line: {error}"))),
+    };
     let window = saved
         .window
         .and_then(state::settings::WindowPlacement::sanitized);

@@ -229,10 +229,7 @@ impl InstallerHeuristics {
     }
 
     fn scan_markers(&self, program: &Path) -> Vec<&'static str> {
-        let Ok(bytes) = self.fs.read_prefix(program, PE_SCAN_LIMIT) else {
-            return Vec::new();
-        };
-        markers_in(&bytes)
+        scan_pe_markers(self.fs.as_ref(), program)
     }
 
     fn pe_markers(&self, commands: &[ParsedCommand]) -> Vec<&'static str> {
@@ -250,6 +247,15 @@ impl InstallerHeuristics {
         }
         seen
     }
+}
+
+/// Passive, read-only scan of an executable's prefix for known installer
+/// family markers. Shared with local uninstaller discovery for unregistered apps.
+pub(crate) fn scan_pe_markers(fs: &dyn FileSystem, program: &Path) -> Vec<&'static str> {
+    let Ok(bytes) = fs.read_prefix(program, PE_SCAN_LIMIT) else {
+        return Vec::new();
+    };
+    markers_in(&bytes)
 }
 
 fn markers_in(haystack: &[u8]) -> Vec<&'static str> {

@@ -1,11 +1,14 @@
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use rayon::prelude::*;
+use serde::{Deserialize, Serialize};
 
 use crate::error::ProviderError;
-use crate::model::{AppEntry, AppSource, InstallerType};
+use crate::heuristics::scan_pe_markers;
+use crate::model::{AppEntry, AppSource, InstallerType, LocalUninstallerCandidate};
 use crate::paths::SystemPaths;
 use crate::ports::{FileSystem, RegistryHive, RegistryKey, RegistryReader, RegistryView};
 use crate::util::{
@@ -44,8 +47,169 @@ const GENERIC_DIRECTORIES: &[&str] = &[
     "xboxservice",
 ];
 
+/// Default, minimum, and maximum recursion depth for portable folder scans.
+pub const DEFAULT_PORTABLE_SCAN_MAX_DEPTH: u8 = 3;
+pub const MIN_PORTABLE_SCAN_MAX_DEPTH: u8 = 1;
+pub const MAX_PORTABLE_SCAN_MAX_DEPTH: u8 = 8;
+
 /// Deterministic cap on directory entries inspected per custom portable root.
 const MAX_CUSTOM_ROOT_ENTRIES: usize = 2000;
+/// Total directories visited across one recursive custom portable root so a
+/// huge drive cannot stall discovery indefinitely.
+const MAX_RECURSIVE_DIRS_PER_ROOT: usize = 10_000;
+
+/// System, OS, VCS, and redistributable folders skipped during recursive scans.
+const RECURSIVE_EXCLUDED_DIRECTORIES: &[&str] = &[
+    "$recycle.bin",
+    "$windows.~bt",
+    "$windows.~ws",
+    "_commonredist",
+    "__pycache__",
+    "amd",
+    "boot",
+    "config.msi",
+    "directx",
+    "efi",
+    "found.000",
+    "intel",
+    "msocache",
+    "node_modules",
+    "nvidia",
+    "onedrivetemp",
+    "perflogs",
+    "prerequisites",
+    "program files",
+    "program files (x86)",
+    "programdata",
+    "recovery",
+    "recycler",
+    "redist",
+    "redistributables",
+    "support",
+    "system volume information",
+    "users",
+    "vcredist",
+    "windows",
+];
+
+/// Well-known container/library folder names that group multiple apps or games
+/// and should be descended into rather than treated as a single application.
+const CONTAINER_DIRECTORIES: &[&str] = &[
+    "applications",
+    "apps",
+    "ea games",
+    "emulators",
+    "epic games",
+    "games",
+    "gog games",
+    "libraries",
+    "library",
+    "portable",
+    "portableapps",
+    "programs",
+    "riot games",
+    "software",
+    "tools",
+    "ubisoft",
+    "utilities",
+    "xboxgames",
+];
+
+/// Subdirectories that typically hold an application's own binaries rather
+/// than independent child applications.
+const INTERNAL_APP_SUBDIRS: &[&str] = &[
+    "amd64",
+    "app",
+    "application",
+    "arm64",
+    "bin",
+    "binaries",
+    "build",
+    "client",
+    "content",
+    "data",
+    "dist",
+    "engine",
+    "files",
+    "game",
+    "launcher",
+    "plugins",
+    "program",
+    "release",
+    "resources",
+    "runtime",
+    "win32",
+    "win64",
+    "x64",
+    "x86",
+];
+
+/// Subdirectories skipped when looking for a local uninstaller inside an app folder.
+const UNINSTALLER_SKIP_SUBDIRS: &[&str] = &[
+    "_commonredist",
+    "directx",
+    "node_modules",
+    "prerequisites",
+    "redist",
+    "redistributables",
+    "support",
+    "vcredist",
+];
+
+fn default_portable_max_depth() -> u8 {
+    DEFAULT_PORTABLE_SCAN_MAX_DEPTH
+}
+
+/// Configuration for one user-added portable app folder or drive.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PortableFolderConfig {
+    pub path: PathBuf,
+    /// When true, descend through container folders (such as `D:\Games`) up to
+    /// `max_depth` levels to discover each app or game separately.
+    pub include_subfolders: bool,
+    /// Maximum directory depth to descend when `include_subfolders` is enabled.
+    #[serde(default = "default_portable_max_depth")]
+    pub max_depth: u8,
+    /// Folder names or paths to skip during scanning (case-insensitive).
+    pub exclusions: Vec<String>,
+}
+
+impl Default for PortableFolderConfig {
+    fn default() -> Self {
+        Self {
+            path: PathBuf::new(),
+            include_subfolders: false,
+            max_depth: DEFAULT_PORTABLE_SCAN_MAX_DEPTH,
+            exclusions: Vec::new(),
+        }
+    }
+}
+
+impl PortableFolderConfig {
+    pub fn shallow(path: PathBuf) -> Self {
+        Self {
+            path,
+            include_subfolders: false,
+            max_depth: DEFAULT_PORTABLE_SCAN_MAX_DEPTH,
+            exclusions: Vec::new(),
+        }
+    }
+
+    pub fn recursive(path: PathBuf) -> Self {
+        Self {
+            path,
+            include_subfolders: true,
+            max_depth: DEFAULT_PORTABLE_SCAN_MAX_DEPTH,
+            exclusions: Vec::new(),
+        }
+    }
+
+    pub fn clamped_depth(&self) -> u8 {
+        self.max_depth
+            .clamp(MIN_PORTABLE_SCAN_MAX_DEPTH, MAX_PORTABLE_SCAN_MAX_DEPTH)
+    }
+}
 
 pub(crate) fn service_folders(
     fs: &dyn FileSystem,
@@ -199,7 +363,7 @@ pub struct OrphanScanner {
     fs: Arc<dyn FileSystem>,
     roots: Vec<PathBuf>,
     /// Extra user-configured portable application folders (already validated).
-    custom_roots: Vec<PathBuf>,
+    custom_roots: Vec<PortableFolderConfig>,
     services: Option<Arc<dyn RegistryReader>>,
 }
 
@@ -244,19 +408,46 @@ impl OrphanScanner {
         paths: &SystemPaths,
         custom_dirs: Vec<PathBuf>,
     ) -> Self {
+        let configs: Vec<PortableFolderConfig> = custom_dirs
+            .into_iter()
+            .map(PortableFolderConfig::shallow)
+            .collect();
+        Self::new_with_portable_configs(fs, paths, configs)
+    }
+
+    /// Build a scanner with full per-folder portable scan options (recursion,
+    /// depth limit, and exclusions).
+    pub fn new_with_portable_configs(
+        fs: Arc<dyn FileSystem>,
+        paths: &SystemPaths,
+        configs: Vec<PortableFolderConfig>,
+    ) -> Self {
         let mut scanner = Self::new(fs.clone(), paths);
-        scanner.custom_roots = scanner.validated_custom_roots(&custom_dirs);
+        scanner.custom_roots = scanner.validated_custom_roots(&configs);
         scanner
     }
 
     /// Builder form of [`Self::new_with_custom_dirs`] for callers that already
     /// have a scanner (e.g. built with [`Self::with_roots`]).
     pub fn with_custom_dirs(mut self, custom_dirs: Vec<PathBuf>) -> Self {
-        self.custom_roots = self.validated_custom_roots(&custom_dirs);
+        let configs: Vec<PortableFolderConfig> = custom_dirs
+            .into_iter()
+            .map(PortableFolderConfig::shallow)
+            .collect();
+        self.custom_roots = self.validated_custom_roots(&configs);
         self
     }
 
-    fn validated_custom_roots(&self, custom_dirs: &[PathBuf]) -> Vec<PathBuf> {
+    /// Builder form of [`Self::new_with_portable_configs`].
+    pub fn with_portable_configs(mut self, configs: Vec<PortableFolderConfig>) -> Self {
+        self.custom_roots = self.validated_custom_roots(&configs);
+        self
+    }
+
+    fn validated_custom_roots(
+        &self,
+        custom_dirs: &[PortableFolderConfig],
+    ) -> Vec<PortableFolderConfig> {
         let default_keys: std::collections::HashSet<String> = self
             .roots
             .iter()
@@ -264,7 +455,8 @@ impl OrphanScanner {
             .collect();
         let mut seen = default_keys;
         let mut validated = Vec::new();
-        for dir in custom_dirs {
+        for config in custom_dirs {
+            let dir = &config.path;
             let key = normalize_path_key(dir);
             if key.is_empty() || !seen.insert(key) {
                 continue;
@@ -273,7 +465,9 @@ impl OrphanScanner {
                 tracing::warn!(path = %dir.display(), "ignoring invalid custom portable folder");
                 continue;
             }
-            validated.push(dir.clone());
+            let mut clean = config.clone();
+            clean.max_depth = clean.clamped_depth();
+            validated.push(clean);
         }
         validated
     }
@@ -285,10 +479,21 @@ impl OrphanScanner {
 
     /// Scan after the provider pass so claimed install locations can be excluded.
     pub fn discover(&self, known: &[AppEntry]) -> Result<Vec<AppEntry>, ProviderError> {
+        self.discover_cancellable(known, None)
+    }
+
+    /// Cancellable variant of [`Self::discover`]. When `cancel` flips to `true`,
+    /// recursive scans abort early and return an error so callers can surface
+    /// cancellation cleanly.
+    pub fn discover_cancellable(
+        &self,
+        known: &[AppEntry],
+        cancel: Option<&AtomicBool>,
+    ) -> Result<Vec<AppEntry>, ProviderError> {
         let mut normalized_roots: Vec<String> = self
             .roots
             .iter()
-            .chain(&self.custom_roots)
+            .chain(self.custom_roots.iter().map(|config| &config.path))
             .map(|root| normalize_path_key(root))
             .filter(|root| !root.is_empty())
             .collect();
@@ -328,8 +533,47 @@ impl OrphanScanner {
             .flat_map(|root| self.read_candidate_entries(root, None))
             .collect();
 
-        for root in &self.custom_roots {
-            candidates.extend(self.read_candidate_entries(root, Some(MAX_CUSTOM_ROOT_ENTRIES)));
+        let mut recursive_candidates: Vec<(PathBuf, String, String)> = Vec::new();
+        for config in &self.custom_roots {
+            if is_cancelled(cancel) {
+                return Err(ProviderError::new(
+                    "orphan",
+                    "Portable folder scan cancelled",
+                ));
+            }
+            if config.include_subfolders {
+                let exclusions = CompiledExclusions::new(&config.path, &config.exclusions);
+                let mut budget = MAX_RECURSIVE_DIRS_PER_ROOT;
+                let mut found = Vec::new();
+                self.collect_recursive_candidates(
+                    &config.path,
+                    1,
+                    config.clamped_depth(),
+                    &exclusions,
+                    &known_names,
+                    &claimed_set,
+                    &claimed_sorted,
+                    cancel,
+                    &mut budget,
+                    &mut found,
+                );
+                if is_cancelled(cancel) {
+                    return Err(ProviderError::new(
+                        "orphan",
+                        "Portable folder scan cancelled",
+                    ));
+                }
+                recursive_candidates.extend(found);
+            } else {
+                let exclusions = CompiledExclusions::new(&config.path, &config.exclusions);
+                for entry in
+                    self.read_candidate_entries(&config.path, Some(MAX_CUSTOM_ROOT_ENTRIES))
+                {
+                    if !exclusions.matches(&entry.1, &entry.2) {
+                        candidates.push(entry);
+                    }
+                }
+            }
         }
 
         candidates.retain(|(path, name, candidate)| {
@@ -345,9 +589,20 @@ impl OrphanScanner {
             !is_claimed_path(candidate, &claimed_set, &claimed_sorted)
         });
 
-        let orphans = candidates
+        let mut seen_keys: HashSet<String> =
+            candidates.iter().map(|(_, _, key)| key.clone()).collect();
+        for item in recursive_candidates {
+            if seen_keys.insert(item.2.clone()) {
+                candidates.push(item);
+            }
+        }
+
+        let orphans: Vec<AppEntry> = candidates
             .into_par_iter()
             .filter_map(|(path, name, candidate)| {
+                if is_cancelled(cancel) {
+                    return None;
+                }
                 if !self.contains_executable(&path, 2) {
                     return None;
                 }
@@ -356,14 +611,191 @@ impl OrphanScanner {
                     name,
                     AppSource::Orphaned,
                 );
-                app.install_location = Some(path);
+                app.install_location = Some(path.clone());
                 app.is_orphaned = true;
                 app.installer_type = InstallerType::Unknown;
+                apply_detected_local_uninstallers(self.fs.as_ref(), &path, &mut app);
                 Some(app)
             })
             .collect();
 
+        if is_cancelled(cancel) {
+            return Err(ProviderError::new(
+                "orphan",
+                "Portable folder scan cancelled",
+            ));
+        }
+
         Ok(orphans)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn collect_recursive_candidates(
+        &self,
+        parent: &Path,
+        depth: u8,
+        max_depth: u8,
+        exclusions: &CompiledExclusions,
+        known_names: &KnownNameIndex,
+        claimed_set: &HashSet<String>,
+        claimed_sorted: &[String],
+        cancel: Option<&AtomicBool>,
+        budget: &mut usize,
+        out: &mut Vec<(PathBuf, String, String)>,
+    ) -> usize {
+        if depth > max_depth || *budget == 0 || is_cancelled(cancel) {
+            return 0;
+        }
+        let entries = match self.fs.read_dir_meta(parent) {
+            Ok(entries) => entries,
+            Err(error) => {
+                tracing::warn!(path = %parent.display(), error = %error, "failed to scan recursive portable folder");
+                return 0;
+            }
+        };
+
+        let mut emitted = 0usize;
+        let mut inspected = 0usize;
+        for entry in entries {
+            if is_cancelled(cancel) || *budget == 0 {
+                break;
+            }
+            if !entry.is_dir || entry.is_reparse_point {
+                continue;
+            }
+            if inspected >= MAX_CUSTOM_ROOT_ENTRIES {
+                tracing::warn!(
+                    path = %parent.display(),
+                    cap = MAX_CUSTOM_ROOT_ENTRIES,
+                    "portable folder entry cap reached; truncating scan"
+                );
+                break;
+            }
+            inspected += 1;
+            *budget = budget.saturating_sub(1);
+
+            let Some(name) = entry
+                .path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .map(str::to_string)
+            else {
+                continue;
+            };
+            if name.starts_with('.') || name.starts_with('$') {
+                continue;
+            }
+            if is_generic_directory(&name) || is_recursive_excluded_directory(&name) {
+                continue;
+            }
+            let key = normalize_path_key(&entry.path);
+            if key.is_empty() || exclusions.matches(&name, &key) {
+                continue;
+            }
+            // Owned by an already-registered app (or inside one): skip entire subtree.
+            if has_claimed_ancestor_or_self(&key, claimed_set) {
+                continue;
+            }
+            let has_claimed_child = has_claimed_descendant(&key, claimed_sorted);
+            let is_container = is_container_directory(&name);
+
+            // Container folders (e.g. `D:\Games` or a folder containing registered
+            // apps) are never emitted as a single app — always descend instead.
+            if has_claimed_child || is_container {
+                if depth < max_depth {
+                    emitted += self.collect_recursive_candidates(
+                        &entry.path,
+                        depth + 1,
+                        max_depth,
+                        exclusions,
+                        known_names,
+                        claimed_set,
+                        claimed_sorted,
+                        cancel,
+                        budget,
+                        out,
+                    );
+                }
+                continue;
+            }
+
+            let Ok(child_entries) = self.fs.read_dir_meta(&entry.path) else {
+                continue;
+            };
+            let has_direct_exe = child_entries
+                .iter()
+                .any(|child| child.is_file && !child.is_reparse_point && is_exe_path(&child.path));
+
+            if has_direct_exe {
+                if !matches_known_name(&name, known_names) {
+                    out.push((entry.path, name, key));
+                    emitted += 1;
+                }
+                continue;
+            }
+
+            // No direct `.exe` in this folder. If we can still descend, check
+            // whether its children are independent apps or internal subdirs
+            // (like `bin/` or `Binaries/`).
+            if depth < max_depth {
+                let mut has_internal_subdir = false;
+                let mut has_other_subdir = false;
+                for child in &child_entries {
+                    if !child.is_dir || child.is_reparse_point {
+                        continue;
+                    }
+                    let Some(child_name) = child.path.file_name().and_then(|n| n.to_str()) else {
+                        continue;
+                    };
+                    if child_name.starts_with('.')
+                        || child_name.starts_with('$')
+                        || is_generic_directory(child_name)
+                        || is_recursive_excluded_directory(child_name)
+                    {
+                        continue;
+                    }
+                    if is_internal_app_subdir(child_name) {
+                        has_internal_subdir = true;
+                    } else {
+                        has_other_subdir = true;
+                    }
+                }
+
+                if has_other_subdir {
+                    let before = out.len();
+                    let sub_emitted = self.collect_recursive_candidates(
+                        &entry.path,
+                        depth + 1,
+                        max_depth,
+                        exclusions,
+                        known_names,
+                        claimed_set,
+                        claimed_sorted,
+                        cancel,
+                        budget,
+                        out,
+                    );
+                    if sub_emitted > 0 || out.len() > before {
+                        emitted += sub_emitted;
+                        continue;
+                    }
+                }
+
+                if has_internal_subdir
+                    && !matches_known_name(&name, known_names)
+                    && self.contains_executable(&entry.path, 2)
+                {
+                    out.push((entry.path, name, key));
+                    emitted += 1;
+                }
+            } else if !matches_known_name(&name, known_names)
+                && self.contains_executable(&entry.path, 2)
+            {
+                out.push((entry.path, name, key));
+                emitted += 1;
+            }
+        }
+        emitted
     }
 
     fn claim_command_parent(
@@ -463,9 +895,336 @@ impl OrphanScanner {
     }
 }
 
+fn is_cancelled(cancel: Option<&AtomicBool>) -> bool {
+    cancel.is_some_and(|flag| flag.load(Ordering::Relaxed))
+}
+
+fn is_exe_path(path: &Path) -> bool {
+    path.extension()
+        .and_then(|extension| extension.to_str())
+        .is_some_and(|extension| extension.eq_ignore_ascii_case("exe"))
+}
+
 fn is_generic_directory(name: &str) -> bool {
     let normalized = name.trim().to_lowercase();
     normalized.starts_with("windows defender") || GENERIC_DIRECTORIES.contains(&normalized.as_str())
+}
+
+fn is_recursive_excluded_directory(name: &str) -> bool {
+    let normalized = name.trim().to_lowercase();
+    RECURSIVE_EXCLUDED_DIRECTORIES.contains(&normalized.as_str())
+}
+
+fn is_container_directory(name: &str) -> bool {
+    let normalized = name.trim().to_lowercase();
+    CONTAINER_DIRECTORIES.contains(&normalized.as_str())
+}
+
+fn is_internal_app_subdir(name: &str) -> bool {
+    let normalized = name.trim().to_lowercase();
+    INTERNAL_APP_SUBDIRS.contains(&normalized.as_str())
+}
+
+/// Pre-normalized exclusion rules for one custom portable root.
+struct CompiledExclusions {
+    names: HashSet<String>,
+    paths: Vec<String>,
+}
+
+impl CompiledExclusions {
+    fn new(root: &Path, raw: &[String]) -> Self {
+        let mut names = HashSet::new();
+        let mut paths = Vec::new();
+        for entry in raw {
+            let trimmed = entry.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if trimmed.contains('\\') || trimmed.contains('/') || trimmed.contains(':') {
+                let candidate = Path::new(trimmed);
+                let resolved = if candidate.is_absolute() {
+                    candidate.to_path_buf()
+                } else {
+                    root.join(candidate)
+                };
+                let key = normalize_path_key(&resolved);
+                if !key.is_empty() {
+                    paths.push(key);
+                }
+            } else {
+                names.insert(trimmed.to_lowercase());
+            }
+        }
+        Self { names, paths }
+    }
+
+    fn matches(&self, dir_name: &str, normalized_path: &str) -> bool {
+        if !self.names.is_empty() && self.names.contains(&dir_name.trim().to_lowercase()) {
+            return true;
+        }
+        self.paths
+            .iter()
+            .any(|excluded| path_is_within(normalized_path, excluded))
+    }
+}
+
+struct DetectedCandidate {
+    candidate: LocalUninstallerCandidate,
+    high_confidence: bool,
+    rank: u8,
+}
+
+/// Passive, read-only local uninstaller detection inside an unregistered app's
+/// folder. Never executes any binary during discovery.
+///
+/// Only a single unambiguous high-confidence match is pre-selected; multiple
+/// candidates or low-confidence matches stay unselected for user review.
+fn apply_detected_local_uninstallers(fs: &dyn FileSystem, app_dir: &Path, app: &mut AppEntry) {
+    let mut detected = detect_local_uninstallers(fs, app_dir);
+    if detected.is_empty() {
+        return;
+    }
+    detected.sort_by(|left, right| {
+        left.rank
+            .cmp(&right.rank)
+            .then_with(|| left.candidate.path.cmp(&right.candidate.path))
+    });
+
+    let auto_select = detected.len() == 1 && detected[0].high_confidence;
+    if auto_select {
+        detected[0].candidate.selected = true;
+        let path = &detected[0].candidate.path;
+        app.uninstall_string = Some(crate::command::quote_argument(&path.to_string_lossy()));
+        app.installer_type = detected[0].candidate.installer_type;
+    }
+
+    app.local_uninstallers = detected.into_iter().map(|item| item.candidate).collect();
+}
+
+fn detect_local_uninstallers(fs: &dyn FileSystem, app_dir: &Path) -> Vec<DetectedCandidate> {
+    let mut found = Vec::new();
+    let mut seen = HashSet::new();
+    scan_dir_for_uninstallers(fs, app_dir, true, &mut seen, &mut found);
+
+    // Also inspect immediate non-redist subdirectories (e.g. `Uninstall\`)
+    // without descending deeper or following reparse points.
+    if let Ok(entries) = fs.read_dir_meta(app_dir) {
+        for entry in entries {
+            if !entry.is_dir || entry.is_reparse_point {
+                continue;
+            }
+            let Some(name) = entry.path.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            let lower = name.to_lowercase();
+            if lower.starts_with('.')
+                || lower.starts_with('$')
+                || UNINSTALLER_SKIP_SUBDIRS.contains(&lower.as_str())
+            {
+                continue;
+            }
+            scan_dir_for_uninstallers(fs, &entry.path, false, &mut seen, &mut found);
+        }
+    }
+
+    found
+}
+
+fn scan_dir_for_uninstallers(
+    fs: &dyn FileSystem,
+    dir: &Path,
+    is_root: bool,
+    seen: &mut HashSet<String>,
+    out: &mut Vec<DetectedCandidate>,
+) {
+    let Ok(entries) = fs.read_dir_meta(dir) else {
+        return;
+    };
+    let mut dat_stems: HashSet<String> = HashSet::new();
+    for entry in &entries {
+        if !entry.is_file || entry.is_reparse_point {
+            continue;
+        }
+        let is_dat = entry
+            .path
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("dat"));
+        if is_dat {
+            if let Some(stem) = entry.path.file_stem().and_then(|s| s.to_str()) {
+                dat_stems.insert(stem.to_ascii_lowercase());
+            }
+        }
+    }
+
+    for entry in &entries {
+        if !entry.is_file || entry.is_reparse_point || !is_exe_path(&entry.path) {
+            continue;
+        }
+        let Some(file_name) = entry.path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        let Some(stem) = entry.path.file_stem().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        let stem_lower = stem.to_ascii_lowercase();
+        if !looks_like_uninstaller_stem(&stem_lower) {
+            continue;
+        }
+        let key = normalize_path_key(&entry.path);
+        if !seen.insert(key) {
+            continue;
+        }
+
+        let detected = classify_local_uninstaller(
+            fs,
+            &entry.path,
+            file_name,
+            &stem_lower,
+            dat_stems.contains(&stem_lower),
+            is_root,
+        );
+        out.push(detected);
+    }
+}
+
+fn is_inno_unins_stem(stem_lower: &str) -> bool {
+    stem_lower
+        .strip_prefix("unins")
+        .is_some_and(|digits| digits.len() == 3 && digits.bytes().all(|b| b.is_ascii_digit()))
+}
+
+fn is_canonical_uninstaller_stem(stem_lower: &str) -> bool {
+    matches!(
+        stem_lower,
+        "uninstall" | "uninst" | "uninstaller" | "unwise" | "unwise32" | "unsetup"
+    )
+}
+
+fn looks_like_uninstaller_stem(stem_lower: &str) -> bool {
+    is_inno_unins_stem(stem_lower)
+        || is_canonical_uninstaller_stem(stem_lower)
+        || stem_lower.contains("uninstall")
+        || stem_lower.starts_with("uninst")
+        || stem_lower.ends_with("uninst")
+}
+
+fn classify_local_uninstaller(
+    fs: &dyn FileSystem,
+    path: &Path,
+    file_name: &str,
+    stem_lower: &str,
+    has_sibling_dat: bool,
+    is_root: bool,
+) -> DetectedCandidate {
+    let base_rank = if is_root { 0 } else { 10 };
+
+    // 1. Inno Setup `uninsNNN.exe` + matching `uninsNNN.dat` pair.
+    if is_inno_unins_stem(stem_lower) && has_sibling_dat {
+        return DetectedCandidate {
+            candidate: LocalUninstallerCandidate {
+                path: path.to_path_buf(),
+                installer_type: InstallerType::InnoSetup,
+                match_reason: format!("Matched Inno Setup pair ({file_name} + {stem_lower}.dat)"),
+                selected: false,
+            },
+            high_confidence: true,
+            rank: base_rank,
+        };
+    }
+
+    // 2. Read-only PE marker inspection for known installer stubs.
+    let markers = scan_pe_markers(fs, path);
+    if markers.contains(&"Inno Setup") {
+        let reason = if is_inno_unins_stem(stem_lower) {
+            format!("Matched Inno Setup PE marker in {file_name} (.dat pair missing)")
+        } else {
+            format!("Matched Inno Setup PE marker in {file_name}")
+        };
+        return DetectedCandidate {
+            candidate: LocalUninstallerCandidate {
+                path: path.to_path_buf(),
+                installer_type: InstallerType::InnoSetup,
+                match_reason: reason,
+                selected: false,
+            },
+            high_confidence: is_root,
+            rank: base_rank + 1,
+        };
+    }
+    if markers.contains(&"NullsoftInst") {
+        return DetectedCandidate {
+            candidate: LocalUninstallerCandidate {
+                path: path.to_path_buf(),
+                installer_type: InstallerType::Nsis,
+                match_reason: format!(
+                    "Matched NSIS uninstaller (NullsoftInst PE marker in {file_name})"
+                ),
+                selected: false,
+            },
+            high_confidence: is_root,
+            rank: base_rank + 1,
+        };
+    }
+    if markers.contains(&"InstallShield") || markers.contains(&"ISSetup") {
+        return DetectedCandidate {
+            candidate: LocalUninstallerCandidate {
+                path: path.to_path_buf(),
+                installer_type: InstallerType::InstallShield,
+                match_reason: format!("Matched InstallShield PE marker in {file_name}"),
+                selected: false,
+            },
+            high_confidence: is_root,
+            rank: base_rank + 2,
+        };
+    }
+    if markers.contains(&"WixBundle") {
+        return DetectedCandidate {
+            candidate: LocalUninstallerCandidate {
+                path: path.to_path_buf(),
+                installer_type: InstallerType::Burn,
+                match_reason: format!("Matched WiX Burn PE marker in {file_name}"),
+                selected: false,
+            },
+            high_confidence: is_root,
+            rank: base_rank + 2,
+        };
+    }
+
+    // 3. Exact canonical uninstaller filename at app root (e.g. `uninstall.exe`).
+    if is_canonical_uninstaller_stem(stem_lower) {
+        return DetectedCandidate {
+            candidate: LocalUninstallerCandidate {
+                path: path.to_path_buf(),
+                installer_type: InstallerType::Unknown,
+                match_reason: if is_root {
+                    format!("Matched standard uninstaller filename ({file_name})")
+                } else {
+                    format!("Matched standard uninstaller filename in subfolder ({file_name})")
+                },
+                selected: false,
+            },
+            high_confidence: is_root,
+            rank: base_rank + 3,
+        };
+    }
+
+    // 4. Lower-confidence filename match: always left unselected for manual review.
+    let reason = if is_inno_unins_stem(stem_lower) {
+        format!("Inno Setup filename ({file_name}) without matching .dat file — review before selecting")
+    } else {
+        format!("Possible uninstaller filename ({file_name}) — review before selecting")
+    };
+    DetectedCandidate {
+        candidate: LocalUninstallerCandidate {
+            path: path.to_path_buf(),
+            installer_type: InstallerType::Unknown,
+            match_reason: reason,
+            selected: false,
+        },
+        high_confidence: false,
+        rank: base_rank + 4,
+    }
 }
 
 fn compact_name(name: &str) -> String {
@@ -561,7 +1320,7 @@ fn matches_known_name(name: &str, known_names: &KnownNameIndex) -> bool {
         })
 }
 
-fn is_claimed_path(candidate: &str, claimed: &HashSet<String>, claimed_sorted: &[String]) -> bool {
+fn has_claimed_ancestor_or_self(candidate: &str, claimed: &HashSet<String>) -> bool {
     let mut current = candidate;
     loop {
         if claimed.contains(current) {
@@ -581,6 +1340,10 @@ fn is_claimed_path(candidate: &str, claimed: &HashSet<String>, claimed_sorted: &
         }
         current = &current[..separator];
     }
+    false
+}
+
+fn has_claimed_descendant(candidate: &str, claimed_sorted: &[String]) -> bool {
     let mut position = claimed_sorted.partition_point(|path| path.as_str() < candidate);
     if claimed_sorted
         .get(position)
@@ -593,6 +1356,11 @@ fn is_claimed_path(candidate: &str, claimed: &HashSet<String>, claimed_sorted: &
             && path.starts_with(candidate)
             && path.as_bytes()[candidate.len()] == b'\\'
     })
+}
+
+fn is_claimed_path(candidate: &str, claimed: &HashSet<String>, claimed_sorted: &[String]) -> bool {
+    has_claimed_ancestor_or_self(candidate, claimed)
+        || has_claimed_descendant(candidate, claimed_sorted)
 }
 
 #[cfg(test)]
@@ -1178,5 +1946,168 @@ mod tests {
             &claimed,
             &sorted
         ));
+    }
+
+    #[test]
+    fn recursive_scan_separates_games_under_container_and_respects_claimed_siblings() {
+        use crate::test_support::InMemoryFileSystem;
+
+        let root = PathBuf::from(r"D:\");
+        let fs = InMemoryFileSystem::new()
+            .with_dir(&root)
+            .with_file(r"D:\Games\Example Game\game.exe", b"MZ")
+            .with_file(r"D:\Games\Example Game\unins000.exe", b"MZ....Inno Setup")
+            .with_file(r"D:\Games\Example Game\unins000.dat", b"inno dat")
+            .with_file(r"D:\Games\Another Game\another.exe", b"MZ")
+            .with_file(r"D:\Games\Steam Game\steamgame.exe", b"MZ")
+            .with_file(r"D:\Games\Nested Tool\bin\tool.exe", b"MZ")
+            .with_file(r"D:\$RECYCLE.BIN\S-1-5\deleted.exe", b"MZ")
+            .with_file(r"D:\System Volume Information\meta.exe", b"MZ");
+
+        let mut claimed_game = AppEntry::new("steam:1", "Steam Game", AppSource::Steam);
+        claimed_game.install_location = Some(PathBuf::from(r"D:\Games\Steam Game"));
+
+        let scanner = OrphanScanner::with_roots(Arc::new(fs), Vec::new())
+            .with_portable_configs(vec![PortableFolderConfig::recursive(root)]);
+        let orphans = scanner.discover(&[claimed_game]).unwrap();
+
+        let names: HashSet<&str> = orphans
+            .iter()
+            .map(|app| app.display_name.as_str())
+            .collect();
+        assert_eq!(
+            names,
+            HashSet::from(["Example Game", "Another Game", "Nested Tool"]),
+            "Games container and claimed Steam Game must not be emitted as apps"
+        );
+
+        let example = orphans
+            .iter()
+            .find(|app| app.display_name == "Example Game")
+            .unwrap();
+        assert_eq!(example.installer_type, InstallerType::InnoSetup);
+        assert_eq!(
+            example.uninstall_string.as_deref(),
+            Some(r#""D:\Games\Example Game\unins000.exe""#)
+        );
+        assert_eq!(example.local_uninstallers.len(), 1);
+        assert!(example.local_uninstallers[0].selected);
+        assert!(example.local_uninstallers[0]
+            .match_reason
+            .contains("unins000.exe"));
+        assert!(example.local_uninstallers[0]
+            .match_reason
+            .contains("unins000.dat"));
+    }
+
+    #[test]
+    fn recursive_scan_respects_depth_limit_exclusions_and_cancellation() {
+        use crate::test_support::InMemoryFileSystem;
+
+        let root = PathBuf::from(r"D:\");
+        let fs = Arc::new(
+            InMemoryFileSystem::new()
+                .with_dir(&root)
+                .with_file(r"D:\Games\Shallow\app.exe", b"MZ")
+                .with_file(r"D:\Games\Deep\Sub\TooDeep\app.exe", b"MZ")
+                .with_file(r"D:\Backups\OldApp\old.exe", b"MZ")
+                .with_file(r"D:\Games\Skipped\skip.exe", b"MZ"),
+        );
+
+        let config = PortableFolderConfig {
+            path: root.clone(),
+            include_subfolders: true,
+            max_depth: 2,
+            exclusions: vec!["Backups".to_owned(), r"Games\Skipped".to_owned()],
+        };
+        let scanner = OrphanScanner::with_roots(fs.clone(), Vec::new())
+            .with_portable_configs(vec![config.clone()]);
+        let orphans = scanner.discover(&[]).unwrap();
+        let names: Vec<&str> = orphans
+            .iter()
+            .map(|app| app.display_name.as_str())
+            .collect();
+        assert_eq!(names, vec!["Shallow"]);
+
+        let cancel = AtomicBool::new(true);
+        let cancelled = scanner.discover_cancellable(&[], Some(&cancel));
+        assert!(cancelled.is_err());
+    }
+
+    #[test]
+    fn local_uninstaller_leaves_ambiguous_and_weak_matches_unselected() {
+        use crate::heuristics::InstallerHeuristics;
+        use crate::test_support::InMemoryFileSystem;
+
+        let root = PathBuf::from(r"D:\Portable");
+        let fs = Arc::new(
+            InMemoryFileSystem::new()
+                .with_dir(&root)
+                // Ambiguous: two Inno pairs in the same app folder.
+                .with_file(r"D:\Portable\Ambiguous\app.exe", b"MZ")
+                .with_file(r"D:\Portable\Ambiguous\unins000.exe", b"MZ....Inno Setup")
+                .with_file(r"D:\Portable\Ambiguous\unins000.dat", b"dat0")
+                .with_file(r"D:\Portable\Ambiguous\unins001.exe", b"MZ....Inno Setup")
+                .with_file(r"D:\Portable\Ambiguous\unins001.dat", b"dat1")
+                // Weak fuzzy filename without PE marker.
+                .with_file(r"D:\Portable\WeakName\app.exe", b"MZ")
+                .with_file(r"D:\Portable\WeakName\custom_uninstaller_helper.exe", b"MZ")
+                // Clean single NSIS PE match.
+                .with_file(r"D:\Portable\NsisApp\app.exe", b"MZ")
+                .with_file(r"D:\Portable\NsisApp\uninstall.exe", b"MZ....NullsoftInst"),
+        );
+
+        let scanner = OrphanScanner::with_roots(fs.clone(), Vec::new())
+            .with_portable_configs(vec![PortableFolderConfig::shallow(root)]);
+        let mut orphans = scanner.discover(&[]).unwrap();
+        InstallerHeuristics::new(fs).apply_all(&mut orphans);
+
+        let ambiguous = orphans
+            .iter_mut()
+            .find(|app| app.display_name == "Ambiguous")
+            .unwrap();
+        assert_eq!(ambiguous.local_uninstallers.len(), 2);
+        assert!(ambiguous.local_uninstallers.iter().all(|c| !c.selected));
+        assert!(ambiguous.uninstall_string.is_none());
+
+        // User reviews and selects one candidate manually.
+        let chosen = PathBuf::from(r"D:\Portable\Ambiguous\unins001.exe");
+        assert!(ambiguous.select_local_uninstaller(Some(&chosen)));
+        assert_eq!(
+            ambiguous.uninstall_string.as_deref(),
+            Some(r"D:\Portable\Ambiguous\unins001.exe")
+        );
+        assert!(ambiguous
+            .local_uninstallers
+            .iter()
+            .any(|c| c.path == chosen && c.selected));
+
+        // Clearing selection returns it to unselected.
+        assert!(ambiguous.select_local_uninstaller(None));
+        assert!(ambiguous.uninstall_string.is_none());
+
+        let weak = orphans
+            .iter()
+            .find(|app| app.display_name == "WeakName")
+            .unwrap();
+        assert_eq!(weak.local_uninstallers.len(), 1);
+        assert!(!weak.local_uninstallers[0].selected);
+        assert!(weak.uninstall_string.is_none());
+
+        let nsis = orphans
+            .iter()
+            .find(|app| app.display_name == "NsisApp")
+            .unwrap();
+        assert_eq!(nsis.installer_type, InstallerType::Nsis);
+        assert_eq!(nsis.local_uninstallers.len(), 1);
+        assert!(nsis.local_uninstallers[0].selected);
+        assert_eq!(
+            nsis.uninstall_string.as_deref(),
+            Some(r"D:\Portable\NsisApp\uninstall.exe")
+        );
+        assert!(nsis
+            .quiet_uninstall_string
+            .as_deref()
+            .is_some_and(|cmd| cmd.contains("/S")));
     }
 }

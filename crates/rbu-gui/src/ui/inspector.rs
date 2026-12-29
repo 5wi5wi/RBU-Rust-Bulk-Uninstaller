@@ -614,6 +614,91 @@ fn body(
         command.unwrap_or("No uninstall command recorded"),
         false,
     );
+    if !app.local_uninstallers.is_empty() {
+        ui.add_space(6.0);
+        let any_selected = app.local_uninstallers.iter().any(|c| c.selected);
+        let heading = if any_selected {
+            "Detected local uninstaller"
+        } else {
+            "Detected local uninstallers (review required)"
+        };
+        ui.label(RichText::new(heading).size(11.0).color(if any_selected {
+            tokens.text_faint
+        } else {
+            tokens.warning
+        }));
+        if app.local_uninstallers.len() > 1 && !any_selected {
+            ui.label(
+                RichText::new(
+                    "Multiple candidates matched and were left unselected. Review and choose one for normal uninstall.",
+                )
+                .size(11.0)
+                .color(tokens.text_muted),
+            );
+        }
+        ui.add_space(3.0);
+        for candidate in &app.local_uninstallers {
+            let path_text = candidate.path.display().to_string();
+            egui::Frame::new()
+                .fill(tokens.sunken)
+                .stroke(Stroke::new(
+                    1.0,
+                    if candidate.selected {
+                        tokens.accent_border
+                    } else {
+                        tokens.border
+                    },
+                ))
+                .corner_radius(CornerRadius::same(6))
+                .inner_margin(Margin::symmetric(8, 6))
+                .show(ui, |ui| {
+                    ui.set_min_width(ui.available_width());
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(&path_text)
+                                .font(FontId::monospace(11.0))
+                                .color(tokens.text),
+                        )
+                        .truncate(),
+                    )
+                    .on_hover_text(&path_text);
+                    ui.label(
+                        RichText::new(&candidate.match_reason)
+                            .size(11.0)
+                            .color(tokens.text_muted),
+                    );
+                    ui.add_space(3.0);
+                    ui.horizontal(|ui| {
+                        if candidate.selected {
+                            badge(
+                                ui,
+                                "Selected",
+                                Tone::Accent,
+                                "Used when running a normal uninstall",
+                            );
+                            if ghost_button(ui, "Clear")
+                                .on_hover_text("Unselect this local uninstaller")
+                                .clicked()
+                            {
+                                actions.push(RowAction::SelectLocalUninstaller {
+                                    app_id: app.id.clone(),
+                                    path: None,
+                                });
+                            }
+                        } else if ghost_button(ui, "Use uninstaller")
+                            .on_hover_text("Select this candidate for normal uninstall")
+                            .clicked()
+                        {
+                            actions.push(RowAction::SelectLocalUninstaller {
+                                app_id: app.id.clone(),
+                                path: Some(candidate.path.clone()),
+                            });
+                        }
+                    });
+                });
+            ui.add_space(4.0);
+        }
+    }
     let registry = registry_path(app);
     ui.add_space(6.0);
     ui.label(
@@ -1883,6 +1968,60 @@ mod tests {
                     max_text_right <= track.left() - 1.0,
                     "inspector text overlapped its scrollbar at {theme_setting:?} {height}: \
                      text={max_text_label:?} right={max_text_right}, track={track:?}, card={card:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn inspector_renders_local_uninstaller_candidates_and_reasons_in_both_themes() {
+        use crate::test_support::{paint, texts, THEMES};
+        use rbu_core::{AppSource, InstallerType, LocalUninstallerCandidate};
+        use std::path::PathBuf;
+
+        let mut app = AppEntry::new("orphan:demo", "Example Game", AppSource::Orphaned);
+        app.is_orphaned = true;
+        app.install_location = Some(PathBuf::from(r"D:\Games\Example Game"));
+        app.local_uninstallers = vec![
+            LocalUninstallerCandidate {
+                path: PathBuf::from(r"D:\Games\Example Game\unins000.exe"),
+                installer_type: InstallerType::InnoSetup,
+                match_reason: "Matched Inno Setup pair (unins000.exe + unins000.dat)".into(),
+                selected: false,
+            },
+            LocalUninstallerCandidate {
+                path: PathBuf::from(r"D:\Games\Example Game\unins001.exe"),
+                installer_type: InstallerType::InnoSetup,
+                match_reason: "Matched Inno Setup pair (unins001.exe + unins001.dat)".into(),
+                selected: false,
+            },
+        ];
+        let mut model = AppListModel::default();
+        model.set_apps(vec![app.clone()]);
+
+        for theme_setting in THEMES {
+            let mut icons = IconCache::default();
+            let (requests, _service) = std::sync::mpsc::channel::<IconRequest>();
+            let mut quiet_edit = super::QuietEdit::default();
+            let mut actions = Vec::new();
+            let shapes = paint(360.0, 900.0, theme_setting, |ui| {
+                let mut context = super::InspectorContext {
+                    quiet_edit: &mut quiet_edit,
+                    icons: &mut icons,
+                    requests: &requests,
+                    can_remove: true,
+                };
+                super::show(ui, &app, &model, &mut context, &mut actions);
+            });
+            let labels: Vec<String> = texts(&shapes).into_iter().map(|(text, _)| text).collect();
+            for expected in [
+                "Detected local uninstallers (review required)",
+                "Matched Inno Setup pair (unins000.exe + unins000.dat)",
+                "Use uninstaller",
+            ] {
+                assert!(
+                    labels.iter().any(|label| label.contains(expected)),
+                    "{theme_setting:?}: missing {expected:?} in {labels:?}"
                 );
             }
         }

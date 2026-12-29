@@ -46,6 +46,7 @@ pub struct ToolbarOutput {
     pub target_drag_started: bool,
     pub target_release: bool,
     pub rescan: bool,
+    pub cancel_scan: bool,
     pub export: bool,
     pub toggle_sidebar: bool,
     pub toggle_selected_popover: bool,
@@ -705,6 +706,15 @@ pub fn show(ui: &mut Ui, bar: CommandBar) -> ToolbarOutput {
                 output.uninstall_quietly = true;
             }
 
+            if bar.scanning {
+                let cancel = secondary_button(ui, "Cancel");
+                if cancel
+                    .on_hover_text("Cancel the running application scan")
+                    .clicked()
+                {
+                    output.cancel_scan = true;
+                }
+            }
             let rescan = ui
                 .add_enabled_ui(!bar.scanning, |ui| rescan_button(ui, bar.scanning))
                 .inner;

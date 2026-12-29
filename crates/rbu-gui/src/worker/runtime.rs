@@ -19,7 +19,7 @@ use rbu_core::runner::{ProcessControl, ProcessLauncher, Sleeper, SystemSleeper};
 use rbu_core::signature::SignatureVerification;
 use rbu_core::{
     AppProvider, AppSource, CleanupEngine, CleanupOptions, DiscoveryEngine, DiscoveryOptions,
-    InstallerHeuristics, StartupManager, StartupStore, SystemPaths,
+    InstallerHeuristics, PortableFolderConfig, StartupManager, StartupStore, SystemPaths,
 };
 use rbu_win32::{
     Win32AppxPackages, Win32AppxRemover, Win32Elevation, Win32KnownFolders, Win32MsiProducts,
@@ -37,7 +37,7 @@ pub struct GuiRuntime {
     pub remover: Arc<dyn FileRemover>,
     pub writer: Arc<dyn FileWriter>,
     pub discovery: DiscoveryEngine,
-    custom_portable_folders: Vec<PathBuf>,
+    custom_portable_folders: Vec<PortableFolderConfig>,
     include_windows_features: bool,
     include_windows_updates: bool,
     pub startup: StartupManager,
@@ -117,7 +117,7 @@ impl GuiRuntime {
 
     /// Rebuild discovery with a new set of custom portable folders. The next
     /// scan (driven by the worker) then includes them in the orphan pass.
-    pub fn set_portable_folders(&mut self, folders: &[PathBuf]) {
+    pub fn set_portable_folders(&mut self, folders: &[PortableFolderConfig]) {
         self.custom_portable_folders = folders.to_vec();
         self.rebuild_discovery();
     }
@@ -232,7 +232,7 @@ fn build_discovery_engine(
     registry: &Arc<dyn RegistryReader>,
     signature_verifier: &Arc<dyn SignatureVerifier>,
     paths: &SystemPaths,
-    custom_folders: &[PathBuf],
+    custom_folders: &[PortableFolderConfig],
     include_windows_features: bool,
     include_windows_updates: bool,
 ) -> DiscoveryEngine {
@@ -277,8 +277,9 @@ fn build_discovery_engine(
             paths.windows_dir.clone(),
         )));
     }
-    let orphan = OrphanScanner::new_with_custom_dirs(fs.clone(), paths, custom_folders.to_vec())
-        .with_services(registry.clone());
+    let orphan =
+        OrphanScanner::new_with_portable_configs(fs.clone(), paths, custom_folders.to_vec())
+            .with_services(registry.clone());
     let signatures = SignatureVerification::new(fs.clone(), signature_verifier.clone());
     let heuristics = InstallerHeuristics::new(fs.clone());
     DiscoveryEngine::new(providers, Some(orphan), Some(signatures), options)

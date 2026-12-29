@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::state::filters::{AppTag, Filters};
 use crate::state::sort::SortSpec;
-use crate::state::table_prefs::{ColumnVisibility, GroupBy};
+use crate::state::table_prefs::{ColumnOrder, ColumnVisibility, GroupBy};
 
 pub const STATE_VERSION: u32 = 1;
 
@@ -252,6 +252,65 @@ fn default_treemap_height() -> f32 {
     TREEMAP_HEIGHT_DEFAULT
 }
 
+fn default_portable_max_depth() -> u8 {
+    rbu_core::DEFAULT_PORTABLE_SCAN_MAX_DEPTH
+}
+
+/// Per-folder scan options for user-added portable app roots (recursive depth
+/// limit and folder exclusions). Stored alongside `custom_portable_folders` so
+/// existing `gui-state.json` files stay 100% compatible.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PortableFolderOptions {
+    pub include_subfolders: bool,
+    #[serde(default = "default_portable_max_depth")]
+    pub max_depth: u8,
+    pub exclusions: Vec<String>,
+}
+
+impl Default for PortableFolderOptions {
+    fn default() -> Self {
+        Self {
+            include_subfolders: false,
+            max_depth: rbu_core::DEFAULT_PORTABLE_SCAN_MAX_DEPTH,
+            exclusions: Vec::new(),
+        }
+    }
+}
+
+impl PortableFolderOptions {
+    pub fn sanitize(&mut self) {
+        self.max_depth = self.max_depth.clamp(
+            rbu_core::MIN_PORTABLE_SCAN_MAX_DEPTH,
+            rbu_core::MAX_PORTABLE_SCAN_MAX_DEPTH,
+        );
+        self.exclusions.retain(|entry| !entry.trim().is_empty());
+    }
+}
+
+/// Combine persisted portable folder paths with their per-folder scan options.
+pub fn portable_folder_configs(
+    folders: &[PathBuf],
+    options: &BTreeMap<String, PortableFolderOptions>,
+) -> Vec<rbu_core::PortableFolderConfig> {
+    folders
+        .iter()
+        .map(|path| {
+            let key = rbu_core::util::normalize_path_key(path);
+            let opts = options.get(&key).cloned().unwrap_or_default();
+            rbu_core::PortableFolderConfig {
+                path: path.clone(),
+                include_subfolders: opts.include_subfolders,
+                max_depth: opts.max_depth.clamp(
+                    rbu_core::MIN_PORTABLE_SCAN_MAX_DEPTH,
+                    rbu_core::MAX_PORTABLE_SCAN_MAX_DEPTH,
+                ),
+                exclusions: opts.exclusions,
+            }
+        })
+        .collect()
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct PersistedState {
@@ -309,6 +368,10 @@ pub struct PersistedState {
     /// Extra directories the orphan scanner treats as portable-app roots.
     #[serde(default)]
     pub custom_portable_folders: Vec<PathBuf>,
+    /// Per-folder scan options (recursive scanning, depth limit, exclusions),
+    /// keyed by normalized folder path.
+    #[serde(default)]
+    pub portable_folder_options: BTreeMap<String, PortableFolderOptions>,
     /// Persisted expanded height of the Disk Footprint Treemap panel.
     #[serde(default = "default_treemap_height")]
     pub treemap_height: f32,
@@ -322,6 +385,9 @@ pub struct PersistedState {
     /// Per-column visibility toggles for the Applications table.
     #[serde(default)]
     pub column_visibility: ColumnVisibility,
+    /// User-chosen display order of the Applications table columns.
+    #[serde(default)]
+    pub column_order: ColumnOrder,
     #[serde(default)]
     pub window: Option<WindowPlacement>,
     /// Parallel non-MSI uninstaller workers; MSI installers stay serialized.
@@ -348,6 +414,9 @@ pub struct PersistedState {
     /// Opt-in per-user Explorer "Uninstall with RBU" context menu (HKCU only).
     #[serde(default)]
     pub context_menu_enabled: bool,
+    /// Opt-in: automatically request administrator privileges on every launch.
+    #[serde(default)]
+    pub run_as_admin_by_default: bool,
 }
 
 impl PersistedState {
@@ -376,6 +445,9 @@ impl PersistedState {
         self.parallel_non_msi = self
             .parallel_non_msi
             .clamp(PARALLEL_NON_MSI_MIN, PARALLEL_NON_MSI_MAX);
+        for options in self.portable_folder_options.values_mut() {
+            options.sanitize();
+        }
     }
 }
 
@@ -412,10 +484,12 @@ impl Default for PersistedState {
             inspector_width: INSPECTOR_WIDTH_DEFAULT,
             classic_bcu_row_tint: false,
             custom_portable_folders: Vec::new(),
+            portable_folder_options: BTreeMap::new(),
             treemap_height: TREEMAP_HEIGHT_DEFAULT,
             group_by: GroupBy::default(),
             collapsed_groups: BTreeSet::new(),
             column_visibility: ColumnVisibility::default(),
+            column_order: ColumnOrder::default(),
             window: None,
             parallel_non_msi: PARALLEL_NON_MSI_MIN,
             pre_uninstall_command: String::new(),
@@ -425,6 +499,7 @@ impl Default for PersistedState {
             onboarding_completed: false,
             app_tags: BTreeMap::new(),
             context_menu_enabled: false,
+            run_as_admin_by_default: false,
         }
     }
 }
@@ -1363,5 +1438,54 @@ mod tests {
         assert!(SearchEngine::ALL
             .iter()
             .any(|engine| engine.label() == "Google"));
+    }
+
+    #[test]
+    fn admin_default_portable_options_and_column_order_roundtrip_and_default_cleanly() {
+        use crate::state::table_prefs::{ColumnOrder, TableColumn};
+        use std::path::PathBuf;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("gui-state.json");
+        std::fs::write(&path, r#"{"version":1}"#).unwrap();
+        let legacy = load_state(&path);
+        assert!(legacy.warning.is_none());
+        assert!(!legacy.state.run_as_admin_by_default);
+        assert!(legacy.state.portable_folder_options.is_empty());
+        assert_eq!(legacy.state.column_order, ColumnOrder::default());
+
+        let custom_order =
+            ColumnOrder::from_columns(&[TableColumn::Boot, TableColumn::Size, TableColumn::Name]);
+        let mut portable_opts = BTreeMap::new();
+        portable_opts.insert(
+            r"d:\".to_owned(),
+            super::PortableFolderOptions {
+                include_subfolders: true,
+                max_depth: 5,
+                exclusions: vec!["Backups".to_owned(), "Temp".to_owned()],
+            },
+        );
+        let state = PersistedState {
+            run_as_admin_by_default: true,
+            custom_portable_folders: vec![PathBuf::from(r"D:\")],
+            portable_folder_options: portable_opts,
+            column_order: custom_order,
+            ..PersistedState::default()
+        };
+        save_state(&path, &state).unwrap();
+        let loaded = load_state(&path);
+        assert!(loaded.warning.is_none());
+        assert_eq!(loaded.state, state);
+        assert!(loaded.state.run_as_admin_by_default);
+        assert_eq!(loaded.state.column_order, custom_order);
+
+        let configs = super::portable_folder_configs(
+            &loaded.state.custom_portable_folders,
+            &loaded.state.portable_folder_options,
+        );
+        assert_eq!(configs.len(), 1);
+        assert!(configs[0].include_subfolders);
+        assert_eq!(configs[0].max_depth, 5);
+        assert_eq!(configs[0].exclusions, vec!["Backups", "Temp"]);
     }
 }

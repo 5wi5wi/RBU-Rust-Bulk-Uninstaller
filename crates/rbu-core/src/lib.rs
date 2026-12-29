@@ -63,7 +63,7 @@ pub use junk::{
 };
 pub use model::{
     AppEntry, AppSource, Architecture, CertificateStatus, DiscoveryReport, InstallerType,
-    ProviderFailure, QuietSupport,
+    LocalUninstallerCandidate, ProviderFailure, QuietSupport,
 };
 pub use paths::SystemPaths;
 pub use ports::{
@@ -82,6 +82,10 @@ pub use presets::{
 pub use program_files::{
     ProgramFilesCandidate, ProgramFilesDeletion, ProgramFilesFailure, ProgramFilesReport,
     ProgramFilesScanner,
+};
+pub use providers::{
+    PortableFolderConfig, DEFAULT_PORTABLE_SCAN_MAX_DEPTH, MAX_PORTABLE_SCAN_MAX_DEPTH,
+    MIN_PORTABLE_SCAN_MAX_DEPTH,
 };
 pub use quirks::{
     classify_exit, failure_message, infer_installer_type, quiet_command_base, resolve_quirk,

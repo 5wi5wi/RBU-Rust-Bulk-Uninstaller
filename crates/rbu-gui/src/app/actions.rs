@@ -169,6 +169,28 @@ impl RbuApp {
                         self.settings_dirty = true;
                     }
                 }
+                RowAction::SetColumnOrder(order) => {
+                    if self.column_order != order {
+                        self.column_order = order;
+                        self.settings_dirty = true;
+                    }
+                }
+                RowAction::SelectLocalUninstaller { app_id, path } => {
+                    if self
+                        .command_tx
+                        .send(GuiCommand::SelectLocalUninstaller {
+                            app_id,
+                            path: path.clone(),
+                        })
+                        .is_err()
+                    {
+                        self.set_error("The engine worker is not running.");
+                    } else if path.is_some() {
+                        self.set_status("Selected local uninstaller candidate");
+                    } else {
+                        self.set_status("Cleared local uninstaller selection");
+                    }
+                }
                 RowAction::SetGroupBy(group_by) => {
                     if self.group_by != group_by {
                         self.group_by = group_by;

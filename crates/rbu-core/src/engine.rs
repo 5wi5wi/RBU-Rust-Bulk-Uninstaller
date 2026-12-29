@@ -1,3 +1,4 @@
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use rayon::prelude::*;
@@ -159,10 +160,18 @@ impl DiscoveryEngine {
     }
 
     pub fn discover(&self) -> DiscoveryReport {
+        let never = AtomicBool::new(false);
+        self.discover_cancellable(&never)
+    }
+
+    pub fn discover_cancellable(&self, cancel: &AtomicBool) -> DiscoveryReport {
         let results: Vec<Result<Vec<AppEntry>, crate::error::ProviderError>> = self
             .providers
             .par_iter()
             .map(|provider| {
+                if cancel.load(Ordering::Relaxed) {
+                    return Ok(Vec::new());
+                }
                 let _span = tracing::info_span!("provider", name = provider.name()).entered();
                 provider.discover()
             })
@@ -183,7 +192,7 @@ impl DiscoveryEngine {
         if self.options.scan_orphans {
             if let Some(scanner) = &self.orphan_scanner {
                 let _span = tracing::info_span!("provider", name = "orphan").entered();
-                match scanner.discover(&apps) {
+                match scanner.discover_cancellable(&apps, Some(cancel)) {
                     Ok(mut orphans) => apps.append(&mut orphans),
                     Err(error) => failures.push(ProviderFailure {
                         provider: error.provider.to_string(),
@@ -201,7 +210,7 @@ impl DiscoveryEngine {
             let _span = tracing::info_span!("heuristics").entered();
             heuristics.apply_all(&mut apps);
         }
-        if self.options.verify_signatures {
+        if self.options.verify_signatures && !cancel.load(Ordering::Relaxed) {
             if let Some(verification) = &self.signature_verification {
                 let _span = tracing::info_span!("signature_verification").entered();
                 verification.apply(&mut apps);

@@ -91,6 +91,7 @@ impl RbuApp {
             &mut self.classic_bcu_row_tint,
             &mut self.search_engine,
             &mut self.custom_portable_folders,
+            &mut self.portable_folder_options,
             self.portable_folder_dialog_open,
             &mut self.parallel_non_msi,
             &mut self.pre_uninstall_command,
@@ -98,6 +99,8 @@ impl RbuApp {
             &mut self.flash_taskbar,
             &mut self.completion_chime,
             &mut requested_context_menu,
+            &mut self.run_as_admin_by_default,
+            self.elevated,
             self.pending_theme.unwrap_or(self.theme),
         );
         if settings.dirty {
@@ -109,6 +112,7 @@ impl RbuApp {
             self.post_uninstall_command = settings.post_uninstall_command;
             self.flash_taskbar = settings.flash_taskbar;
             self.completion_chime = settings.completion_chime;
+            self.run_as_admin_by_default = settings.run_as_admin_by_default;
             if settings.context_menu_enabled != previous_context_menu {
                 let result = apply_context_menu_state(
                     &mut self.context_menu_enabled,
@@ -138,13 +142,16 @@ impl RbuApp {
                 ctx.request_repaint();
             }
         }
+        if settings.restart_as_admin && !self.elevated && !self.wizard.open {
+            self.settings_modal_open = false;
+            self.restart_elevated();
+        }
         if settings.folders_changed {
             self.settings_dirty = true;
+            let configs = self.portable_configs();
             if self
                 .command_tx
-                .send(GuiCommand::UpdatePortableFolders {
-                    folders: self.custom_portable_folders.clone(),
-                })
+                .send(GuiCommand::UpdatePortableFolders { folders: configs })
                 .is_err()
             {
                 self.set_error("The engine worker is not running.");

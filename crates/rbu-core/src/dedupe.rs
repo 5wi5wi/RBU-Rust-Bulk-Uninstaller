@@ -200,12 +200,18 @@ fn merge_group(mut group: Vec<AppEntry>) -> AppEntry {
             if merged.certificate_status == CertificateStatus::Unchecked {
                 merged.certificate_status = other.certificate_status;
             }
+            if merged.local_uninstallers.is_empty() && !other.local_uninstallers.is_empty() {
+                merged.local_uninstallers = other.local_uninstallers.clone();
+            }
         }
     }
 
     merged.is_system_component = all_system_components;
     merged.msi_registered = group_has_msi_registration;
     merged.is_orphaned = all_orphaned;
+    if !all_orphaned {
+        merged.local_uninstallers.clear();
+    }
 
     // Keep the launcher identity when a game provider also discovered this
     // installation. The canonical entry still supplies the stable id, the

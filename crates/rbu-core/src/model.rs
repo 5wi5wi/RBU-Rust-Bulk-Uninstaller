@@ -134,6 +134,20 @@ impl DiskUsage {
     }
 }
 
+/// A passive, read-only local uninstaller candidate discovered inside an
+/// unregistered application's folder. Never executed during discovery.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LocalUninstallerCandidate {
+    pub path: PathBuf,
+    pub installer_type: InstallerType,
+    pub match_reason: String,
+    /// True when this candidate is currently active as the app's uninstaller.
+    /// Ambiguous (multiple) or low-confidence matches stay unselected until
+    /// the user reviews and chooses one.
+    #[serde(default)]
+    pub selected: bool,
+}
+
 /// A single installed application discovered from one or more sources.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AppEntry {
@@ -168,6 +182,10 @@ pub struct AppEntry {
     pub provider_icon: Option<String>,
     pub registry_key: Option<RegistryKey>,
     pub custom_note: Option<String>,
+    /// Passive local uninstaller candidates detected in an unregistered app's
+    /// folder. Empty for registered apps.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub local_uninstallers: Vec<LocalUninstallerCandidate>,
 }
 
 impl AppEntry {
@@ -210,7 +228,49 @@ impl AppEntry {
             provider_icon: None,
             registry_key: None,
             custom_note: None,
+            local_uninstallers: Vec::new(),
         }
+    }
+
+    /// Select or clear one of this entry's passively detected local
+    /// uninstaller candidates. Returns `true` when the selection changed.
+    pub fn select_local_uninstaller(&mut self, path: Option<&std::path::Path>) -> bool {
+        if self.local_uninstallers.is_empty() {
+            return false;
+        }
+        let target_key = path.map(normalize_path_key);
+        let mut chosen: Option<(PathBuf, InstallerType)> = None;
+        for candidate in &mut self.local_uninstallers {
+            let matches = target_key
+                .as_deref()
+                .is_some_and(|key| normalize_path_key(&candidate.path) == key);
+            candidate.selected = matches;
+            if matches {
+                chosen = Some((candidate.path.clone(), candidate.installer_type));
+            }
+        }
+        if target_key.is_some() && chosen.is_none() {
+            return false;
+        }
+        match chosen {
+            Some((exe, installer_type)) => {
+                let raw = exe.to_string_lossy();
+                let command = crate::command::quote_argument(&raw);
+                self.uninstall_string = Some(command);
+                self.quiet_uninstall_string = None;
+                self.quiet_support = QuietSupport::Unknown;
+                self.installer_type = installer_type;
+                self.certificate_status = CertificateStatus::Unchecked;
+            }
+            None => {
+                self.uninstall_string = None;
+                self.quiet_uninstall_string = None;
+                self.quiet_support = QuietSupport::Unknown;
+                self.installer_type = InstallerType::Unknown;
+                self.certificate_status = CertificateStatus::Unchecked;
+            }
+        }
+        true
     }
 
     /// The command RBU would actually run, preferring the silent form.

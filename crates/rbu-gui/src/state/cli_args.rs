@@ -6,11 +6,13 @@ use std::path::{Component, PathBuf};
 use crate::state::restart::RESTORE_FLAG;
 
 pub const TARGET_FLAG: &str = "--target-path";
+pub const NO_AUTO_ELEVATE_FLAG: &str = "--no-auto-elevate";
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct CliArgs {
     pub restore_state: Option<PathBuf>,
     pub target_path: Option<PathBuf>,
+    pub no_auto_elevate: bool,
 }
 
 fn has_bad_path_chars(path: &OsStr) -> bool {
@@ -81,6 +83,11 @@ where
                 .next()
                 .ok_or_else(|| format!("{TARGET_FLAG} requires a path"))?;
             parsed.target_path = Some(validate_path(value, TARGET_FLAG)?);
+        } else if arg.as_os_str() == OsStr::new(NO_AUTO_ELEVATE_FLAG) {
+            if parsed.no_auto_elevate {
+                return Err(format!("duplicate option {NO_AUTO_ELEVATE_FLAG}"));
+            }
+            parsed.no_auto_elevate = true;
         } else if text.is_some_and(|text| text.starts_with('-')) {
             return Err(format!("unknown option: {}", text.unwrap_or_default()));
         } else {
@@ -113,6 +120,7 @@ mod tests {
             CliArgs {
                 restore_state: None,
                 target_path: Some(PathBuf::from(r"C:\Apps\Foo.lnk")),
+                no_auto_elevate: false,
             }
         );
         assert_eq!(
@@ -120,6 +128,7 @@ mod tests {
             CliArgs {
                 restore_state: None,
                 target_path: Some(PathBuf::from(r"C:\Apps\Foo.exe")),
+                no_auto_elevate: false,
             }
         );
         assert_eq!(
@@ -127,6 +136,20 @@ mod tests {
             CliArgs {
                 restore_state: Some(PathBuf::from(r"C:\tmp\state.json")),
                 target_path: None,
+                no_auto_elevate: false,
+            }
+        );
+        assert_eq!(
+            parse_cli_args(args(&[
+                "--no-auto-elevate",
+                "--target-path",
+                r"C:\Apps\Foo.exe"
+            ]))
+            .unwrap(),
+            CliArgs {
+                restore_state: None,
+                target_path: Some(PathBuf::from(r"C:\Apps\Foo.exe")),
+                no_auto_elevate: true,
             }
         );
     }

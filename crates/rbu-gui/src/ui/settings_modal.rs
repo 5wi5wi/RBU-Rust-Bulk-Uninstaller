@@ -1,11 +1,12 @@
 //! Dedicated Settings modal (Phase 1): the four persisted uninstall defaults
 //! moved out of the Tools popup, plus the classic BCU row tint.
 
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use egui::{Align, Context, Id, Label, Layout, RichText, TextEdit, Ui};
 
-use crate::state::settings::{SearchEngine, ThemeSetting};
+use crate::state::settings::{PortableFolderOptions, SearchEngine, ThemeSetting};
 use crate::state::wizard::WizardPreferences;
 use crate::theme;
 use crate::ui::{fluent_checkbox_row, modal, primary_button, secondary_button, section_title};
@@ -28,10 +29,14 @@ pub struct SettingsModalOutput {
     pub flash_taskbar: bool,
     pub completion_chime: bool,
     pub context_menu_enabled: bool,
+    pub run_as_admin_by_default: bool,
+    /// User clicked "Restart as admin now" inside Settings.
+    pub restart_as_admin: bool,
     /// "Add folder…" was clicked; the app asks the worker to open the native
     /// folder picker.
     pub add_folder: bool,
-    /// A folder row's Remove button was clicked; `portable_folders` was updated.
+    /// A folder row or its scan options changed; `portable_folders` /
+    /// `portable_folder_options` were updated.
     pub folders_changed: bool,
 }
 
@@ -87,6 +92,7 @@ struct SettingsDraft {
     flash_taskbar: bool,
     completion_chime: bool,
     context_menu_enabled: bool,
+    run_as_admin_by_default: bool,
 }
 
 fn hook_error(command: &str) -> Option<String> {
@@ -109,6 +115,7 @@ fn show_left_column(
     draft: &mut SettingsDraft,
     dirty: &mut bool,
     portable_folders: &mut Vec<PathBuf>,
+    portable_folder_options: &mut BTreeMap<String, PortableFolderOptions>,
     add_folder_pending: bool,
     add_folder: &mut bool,
     folders_changed: &mut bool,
@@ -253,6 +260,7 @@ fn show_left_column(
     } else {
         let mut remove_index = None;
         for (index, folder) in portable_folders.iter().enumerate() {
+            let folder_key = rbu_core::util::normalize_path_key(folder);
             ui.horizontal(|ui| {
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if crate::ui::ghost_button(ui, "Remove").clicked() {
@@ -265,10 +273,75 @@ fn show_left_column(
                     .on_hover_text(path);
                 });
             });
+            let opts = portable_folder_options
+                .entry(folder_key.clone())
+                .or_default();
+            ui.indent(("portable-folder-opts", index), |ui| {
+                if toggle_row(
+                    ui,
+                    &mut opts.include_subfolders,
+                    "Include subfolders",
+                    "Scan inside container folders (e.g. D:\\Games) to find each app separately",
+                ) {
+                    *folders_changed = true;
+                }
+                if opts.include_subfolders {
+                    ui.add_space(2.0);
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new("Max depth")
+                                .size(11.0)
+                                .color(tokens.text_muted),
+                        );
+                        let mut depth = opts.max_depth.clamp(
+                            rbu_core::MIN_PORTABLE_SCAN_MAX_DEPTH,
+                            rbu_core::MAX_PORTABLE_SCAN_MAX_DEPTH,
+                        );
+                        ui.scope(|ui| {
+                            theme::style_combo_button(ui, palette);
+                            egui::ComboBox::from_id_salt(("portable-depth", index))
+                                .selected_text(format!("{depth}"))
+                                .width(58.0)
+                                .popup_style(egui::style::StyleModifier::new(move |style| {
+                                    theme::style_combo_popup(style, palette)
+                                }))
+                                .show_ui(ui, |ui| {
+                                    for level in rbu_core::MIN_PORTABLE_SCAN_MAX_DEPTH
+                                        ..=rbu_core::MAX_PORTABLE_SCAN_MAX_DEPTH
+                                    {
+                                        ui.selectable_value(&mut depth, level, format!("{level}"));
+                                    }
+                                });
+                        });
+                        if depth != opts.max_depth {
+                            opts.max_depth = depth;
+                            *folders_changed = true;
+                        }
+                    });
+                    ui.add_space(2.0);
+                    let mut exclusions_text = opts.exclusions.join(", ");
+                    let edit = ui.add(
+                        TextEdit::singleline(&mut exclusions_text)
+                            .id_salt(("portable-exclusions", index))
+                            .desired_width(ui.available_width())
+                            .hint_text("Exclude folders (comma-separated)"),
+                    );
+                    if edit.changed() {
+                        opts.exclusions = exclusions_text
+                            .split(',')
+                            .map(|part| part.trim().to_owned())
+                            .filter(|part| !part.is_empty())
+                            .collect();
+                        *folders_changed = true;
+                    }
+                }
+            });
+            ui.add_space(4.0);
         }
         if let Some(index) = remove_index {
             if index < portable_folders.len() {
-                portable_folders.remove(index);
+                let removed = portable_folders.remove(index);
+                portable_folder_options.remove(&rbu_core::util::normalize_path_key(&removed));
                 *folders_changed = true;
             }
         }
@@ -301,6 +374,8 @@ fn show_right_column(
     ui: &mut Ui,
     draft: &mut SettingsDraft,
     dirty: &mut bool,
+    elevated: bool,
+    restart_as_admin: &mut bool,
     tokens: &crate::theme::Tokens,
 ) {
     section_title(ui, "Uninstall execution");
@@ -409,6 +484,36 @@ fn show_right_column(
             .size(11.0)
             .color(tokens.text_faint),
     );
+
+    ui.add_space(12.0);
+    section_title(ui, "Privileges");
+    ui.add_space(4.0);
+    if toggle_row(
+        ui,
+        &mut draft.run_as_admin_by_default,
+        "Always launch as administrator",
+        "Request administrator privileges automatically on every launch. Declining the Windows UAC prompt continues in standard mode.",
+    ) {
+        *dirty = true;
+    }
+    ui.label(
+        RichText::new(
+            "Prompts for Windows administrator approval when RBU starts. Declining opens RBU in standard mode.",
+        )
+        .size(11.0)
+        .color(tokens.text_faint),
+    );
+    if draft.run_as_admin_by_default && !elevated {
+        ui.add_space(4.0);
+        if ui
+            .horizontal(|ui| secondary_button(ui, "Restart as admin now"))
+            .inner
+            .on_hover_text("Relaunch this session with administrator rights immediately")
+            .clicked()
+        {
+            *restart_as_admin = true;
+        }
+    }
 }
 
 /// Renders the Settings modal while `*open` is true. Esc/backdrop/Done closes it.
@@ -420,6 +525,7 @@ pub fn show(
     classic_bcu_row_tint: &mut bool,
     search_engine: &mut SearchEngine,
     portable_folders: &mut Vec<PathBuf>,
+    portable_folder_options: &mut BTreeMap<String, PortableFolderOptions>,
     add_folder_pending: bool,
     parallel_non_msi: &mut usize,
     pre_uninstall_command: &mut String,
@@ -427,6 +533,8 @@ pub fn show(
     flash_taskbar: &mut bool,
     completion_chime: &mut bool,
     context_menu_enabled: &mut bool,
+    run_as_admin_by_default: &mut bool,
+    elevated: bool,
     theme: ThemeSetting,
 ) -> SettingsModalOutput {
     let pre_draft_id = Id::new(SETTINGS_MODAL_ID).with("pre-hook-draft");
@@ -448,6 +556,8 @@ pub fn show(
             flash_taskbar: *flash_taskbar,
             completion_chime: *completion_chime,
             context_menu_enabled: *context_menu_enabled,
+            run_as_admin_by_default: *run_as_admin_by_default,
+            restart_as_admin: false,
             add_folder: false,
             folders_changed: false,
         };
@@ -471,10 +581,12 @@ pub fn show(
         flash_taskbar: *flash_taskbar,
         completion_chime: *completion_chime,
         context_menu_enabled: *context_menu_enabled,
+        run_as_admin_by_default: *run_as_admin_by_default,
     };
     let mut dirty = false;
     let mut add_folder = false;
     let mut folders_changed = false;
+    let mut restart_as_admin = false;
     let mut close_clicked = false;
     let close_requested = modal::show(
         ctx,
@@ -486,38 +598,82 @@ pub fn show(
             let _fade_guard = AreaFadeGuard::new(ui.ctx().clone());
             let tokens = *theme::tokens(ui);
             let wide = ui.available_width() >= 500.0;
-            if wide {
-                ui.columns(2, |columns| {
-                    show_left_column(
-                        &mut columns[0],
-                        &mut draft,
-                        &mut dirty,
-                        portable_folders,
-                        add_folder_pending,
-                        &mut add_folder,
-                        &mut folders_changed,
-                        &tokens,
-                    );
-                    show_right_column(&mut columns[1], &mut draft, &mut dirty, &tokens);
-                });
-            } else {
+            let needs_scroll =
+                !wide || ctx.content_rect().height() < 600.0 || portable_folders.len() > 2;
+            let render_columns =
+                |ui: &mut Ui,
+                 draft: &mut SettingsDraft,
+                 dirty: &mut bool,
+                 portable_folders: &mut Vec<PathBuf>,
+                 portable_folder_options: &mut BTreeMap<String, PortableFolderOptions>,
+                 add_folder: &mut bool,
+                 folders_changed: &mut bool,
+                 restart_as_admin: &mut bool| {
+                    if wide {
+                        ui.columns(2, |columns| {
+                            show_left_column(
+                                &mut columns[0],
+                                draft,
+                                dirty,
+                                portable_folders,
+                                portable_folder_options,
+                                add_folder_pending,
+                                add_folder,
+                                folders_changed,
+                                &tokens,
+                            );
+                            show_right_column(
+                                &mut columns[1],
+                                draft,
+                                dirty,
+                                elevated,
+                                restart_as_admin,
+                                &tokens,
+                            );
+                        });
+                    } else {
+                        show_left_column(
+                            ui,
+                            draft,
+                            dirty,
+                            portable_folders,
+                            portable_folder_options,
+                            add_folder_pending,
+                            add_folder,
+                            folders_changed,
+                            &tokens,
+                        );
+                        ui.add_space(12.0);
+                        show_right_column(ui, draft, dirty, elevated, restart_as_admin, &tokens);
+                    }
+                };
+            if needs_scroll {
                 let max_height = (ctx.content_rect().height() - 190.0).clamp(200.0, 560.0);
                 egui::ScrollArea::vertical()
                     .max_height(max_height)
                     .show(ui, |ui| {
-                        show_left_column(
+                        render_columns(
                             ui,
                             &mut draft,
                             &mut dirty,
                             portable_folders,
-                            add_folder_pending,
+                            portable_folder_options,
                             &mut add_folder,
                             &mut folders_changed,
-                            &tokens,
+                            &mut restart_as_admin,
                         );
-                        ui.add_space(12.0);
-                        show_right_column(ui, &mut draft, &mut dirty, &tokens);
                     });
+            } else {
+                render_columns(
+                    ui,
+                    &mut draft,
+                    &mut dirty,
+                    portable_folders,
+                    portable_folder_options,
+                    &mut add_folder,
+                    &mut folders_changed,
+                    &mut restart_as_admin,
+                );
             }
 
             let hooks_valid = hook_error(&draft.pre_uninstall_command).is_none()
@@ -558,6 +714,7 @@ pub fn show(
         *flash_taskbar = draft.flash_taskbar;
         *completion_chime = draft.completion_chime;
         *context_menu_enabled = draft.context_menu_enabled;
+        *run_as_admin_by_default = draft.run_as_admin_by_default;
     }
     if close_requested || close_clicked {
         *open = false;
@@ -583,6 +740,8 @@ pub fn show(
         flash_taskbar: *flash_taskbar,
         completion_chime: *completion_chime,
         context_menu_enabled: *context_menu_enabled,
+        run_as_admin_by_default: *run_as_admin_by_default,
+        restart_as_admin,
         add_folder,
         folders_changed,
     }
@@ -612,11 +771,13 @@ mod tests {
     ) -> SettingsModalOutput {
         let mut parallel = 1;
         let mut engine = SearchEngine::default();
+        let mut folder_opts = BTreeMap::new();
         let mut pre = String::new();
         let mut post = String::new();
         let mut flash = true;
         let mut chime = false;
         let mut context_menu = false;
+        let mut run_as_admin = false;
         show(
             ctx,
             open,
@@ -624,6 +785,7 @@ mod tests {
             tint,
             &mut engine,
             folders,
+            &mut folder_opts,
             add_folder_pending,
             &mut parallel,
             &mut pre,
@@ -631,6 +793,8 @@ mod tests {
             &mut flash,
             &mut chime,
             &mut context_menu,
+            &mut run_as_admin,
+            false,
             ThemeSetting::System,
         )
     }
@@ -949,12 +1113,14 @@ mod tests {
                 let mut tint = false;
                 let mut engine = SearchEngine::default();
                 let mut folders = Vec::new();
+                let mut folder_opts = BTreeMap::new();
                 let mut parallel = 3usize;
                 let mut pre = "powershell.exe\ncalc.exe".to_string();
                 let mut post = "powershell.exe -File after.ps1".to_string();
                 let mut flash = true;
                 let mut chime = true;
                 let mut context_menu = false;
+                let mut run_as_admin = false;
                 let _ = show(
                     ui.ctx(),
                     &mut open,
@@ -962,6 +1128,7 @@ mod tests {
                     &mut tint,
                     &mut engine,
                     &mut folders,
+                    &mut folder_opts,
                     false,
                     &mut parallel,
                     &mut pre,
@@ -969,6 +1136,8 @@ mod tests {
                     &mut flash,
                     &mut chime,
                     &mut context_menu,
+                    &mut run_as_admin,
+                    false,
                     theme,
                 );
             });
@@ -1101,6 +1270,8 @@ mod tests {
                         ..Default::default()
                     },
                     |ui| {
+                        let mut folder_opts = BTreeMap::new();
+                        let mut run_as_admin = false;
                         output = show(
                             ui.ctx(),
                             &mut open,
@@ -1108,6 +1279,7 @@ mod tests {
                             &mut tint,
                             &mut engine,
                             &mut folders,
+                            &mut folder_opts,
                             false,
                             &mut parallel,
                             &mut pre,
@@ -1115,6 +1287,8 @@ mod tests {
                             &mut flash,
                             &mut chime,
                             &mut context_menu,
+                            &mut run_as_admin,
+                            false,
                             ThemeSetting::Light,
                         );
                     },
@@ -1279,6 +1453,8 @@ mod tests {
                         ..Default::default()
                     },
                     |ui| {
+                        let mut folder_opts = BTreeMap::new();
+                        let mut run_as_admin = false;
                         output = show(
                             ui.ctx(),
                             &mut open,
@@ -1286,6 +1462,7 @@ mod tests {
                             &mut tint,
                             &mut engine,
                             &mut folders,
+                            &mut folder_opts,
                             false,
                             &mut parallel,
                             &mut pre,
@@ -1293,6 +1470,8 @@ mod tests {
                             &mut flash,
                             &mut chime,
                             &mut context_menu,
+                            &mut run_as_admin,
+                            false,
                             ThemeSetting::Light,
                         );
                     },
@@ -1415,6 +1594,8 @@ mod tests {
                         ..Default::default()
                     },
                     |ui| {
+                        let mut folder_opts = BTreeMap::new();
+                        let mut run_as_admin = false;
                         output = show(
                             ui.ctx(),
                             &mut open,
@@ -1422,6 +1603,7 @@ mod tests {
                             &mut tint,
                             &mut engine,
                             &mut folders,
+                            &mut folder_opts,
                             false,
                             &mut parallel,
                             &mut pre,
@@ -1429,6 +1611,8 @@ mod tests {
                             &mut flash,
                             &mut chime,
                             &mut context_menu,
+                            &mut run_as_admin,
+                            false,
                             ThemeSetting::Light,
                         );
                     },
@@ -1523,6 +1707,8 @@ mod tests {
                         ..Default::default()
                     },
                     |ui| {
+                        let mut folder_opts = BTreeMap::new();
+                        let mut run_as_admin = false;
                         let _ = show(
                             ui.ctx(),
                             &mut open,
@@ -1530,6 +1716,7 @@ mod tests {
                             &mut tint,
                             &mut engine,
                             &mut folders,
+                            &mut folder_opts,
                             false,
                             &mut parallel,
                             &mut pre,
@@ -1537,6 +1724,8 @@ mod tests {
                             &mut flash,
                             &mut chime,
                             &mut context_menu,
+                            &mut run_as_admin,
+                            false,
                             theme_setting,
                         );
                     },

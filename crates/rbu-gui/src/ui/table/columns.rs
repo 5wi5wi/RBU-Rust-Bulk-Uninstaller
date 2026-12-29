@@ -3,7 +3,8 @@
 
 use egui::Ui;
 
-use crate::state::table_prefs::ColumnVisibility;
+use crate::state::table_prefs::{ColumnOrder, ColumnVisibility, TableColumn};
+use crate::ui::column_resize::ColumnSpec;
 
 pub(super) const HEADER_HEIGHT: f32 = 32.0;
 pub(super) const ROW_HEIGHT: f32 = 34.0;
@@ -117,6 +118,28 @@ impl TableColumns {
         self.mask() & other.mask() == other.mask()
     }
 
+    pub(super) fn is_visible(self, column: TableColumn) -> bool {
+        match column {
+            TableColumn::Name | TableColumn::Size => true,
+            TableColumn::Publisher => self.publisher,
+            TableColumn::Version => self.version,
+            TableColumn::InstallDate => self.install_date,
+            TableColumn::Source => self.source,
+            TableColumn::Certificate => self.certificate,
+            TableColumn::Quiet => self.quiet,
+            TableColumn::Boot => self.boot,
+        }
+    }
+
+    pub(super) fn ordered_visible(self, order: ColumnOrder) -> Vec<TableColumn> {
+        order
+            .as_slice()
+            .iter()
+            .copied()
+            .filter(|&column| self.is_visible(column))
+            .collect()
+    }
+
     pub(super) fn mask(self) -> u32 {
         1 | 1 << 1
             | u32::from(self.publisher) << 2
@@ -196,6 +219,38 @@ pub(super) fn column_widths(table_width: f32) -> ColumnWidths {
         certificate: (CERTIFICATE_MIN + slack * 0.02).min(CERTIFICATE_INITIAL),
         quiet: (QUIET_MIN + slack * 0.02).min(QUIET_INITIAL),
         boot: (BOOT_MIN + slack * 0.04).min(BOOT_INITIAL),
+    }
+}
+
+pub(super) fn spec_for(column: TableColumn, widths: ColumnWidths) -> ColumnSpec {
+    match column {
+        TableColumn::Name => {
+            ColumnSpec::flexible("name", NAME_MIN, NAME_RESIZE_MIN, NAME_RESIZE_MAX)
+        }
+        TableColumn::Publisher => {
+            ColumnSpec::resizable("publisher", RESIZE_MIN, widths.publisher, PUBLISHER_MAX)
+        }
+        TableColumn::Version => {
+            ColumnSpec::resizable("version", RESIZE_MIN, widths.version, VERSION_MAX)
+        }
+        TableColumn::Size => ColumnSpec::resizable("size", RESIZE_MIN, widths.size, SIZE_MAX),
+        TableColumn::InstallDate => ColumnSpec::resizable(
+            "install_date",
+            RESIZE_MIN,
+            widths.install_date,
+            INSTALL_DATE_MAX,
+        ),
+        TableColumn::Source => {
+            ColumnSpec::resizable("source", RESIZE_MIN, widths.source, SOURCE_MAX)
+        }
+        TableColumn::Certificate => ColumnSpec::resizable(
+            "certificate",
+            RESIZE_MIN,
+            widths.certificate,
+            CERTIFICATE_MAX,
+        ),
+        TableColumn::Quiet => ColumnSpec::resizable("quiet", RESIZE_MIN, widths.quiet, QUIET_MAX),
+        TableColumn::Boot => ColumnSpec::resizable("boot", RESIZE_MIN, widths.boot, BOOT_MAX),
     }
 }
 
