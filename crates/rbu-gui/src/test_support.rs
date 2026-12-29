@@ -8,6 +8,30 @@ use egui::{Color32, Shape};
 
 use crate::state::settings::ThemeSetting;
 
+pub(crate) struct FakeElevation(pub(crate) bool);
+
+impl rbu_core::ElevationService for FakeElevation {
+    fn is_elevated(&self) -> bool {
+        self.0
+    }
+
+    fn relaunch_elevated(
+        &self,
+        _: &std::path::Path,
+        _: &[String],
+    ) -> Result<(), rbu_core::ElevationError> {
+        unreachable!()
+    }
+
+    fn spawn_elevated(
+        &self,
+        _: &std::path::Path,
+        _: &[String],
+    ) -> Result<(), rbu_core::ElevationError> {
+        unreachable!()
+    }
+}
+
 /// Paint `build` twice (layout, then paint) at `width` x `height`.
 pub(crate) fn paint(
     width: f32,

@@ -869,7 +869,7 @@ mod tests {
     }
 
     fn populated(dir: &Path) -> UninstallHistory {
-        let mut history = UninstallHistory::load(dir.join("uninstall-history.json"));
+        let mut history = UninstallHistory::load_for_test(dir.join("uninstall-history.json"));
         history
             .record(vec![
                 entry(
@@ -891,7 +891,7 @@ mod tests {
     }
 
     fn empty(dir: &Path) -> UninstallHistory {
-        UninstallHistory::load(dir.join("uninstall-history.json"))
+        UninstallHistory::load_for_test(dir.join("uninstall-history.json"))
     }
 
     fn paint_modal(
@@ -938,7 +938,7 @@ mod tests {
         std::fs::write(backup.join("key-1.reg"), b"Windows Registry Editor").unwrap();
         std::fs::write(backup.join("key-2.reg"), b"Windows Registry Editor").unwrap();
         write_manifest(&backup);
-        let mut history = UninstallHistory::load(dir.join("uninstall-history.json"));
+        let mut history = UninstallHistory::load_for_test(dir.join("uninstall-history.json"));
         // `record` reverses the batch, so the last entry becomes row 0.
         history
             .record(vec![

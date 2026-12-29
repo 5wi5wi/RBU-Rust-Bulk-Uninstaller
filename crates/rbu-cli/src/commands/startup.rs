@@ -164,10 +164,7 @@ mod tests {
     #[test]
     fn unknown_id_message_mentions_sources_that_failed_to_load() {
         let unknown = vec!["run:abc".to_string()];
-        let failures = vec![StartupFailure {
-            source: StartupSource::Run,
-            message: "access denied".into(),
-        }];
+        let failures = vec![StartupFailure::new(StartupSource::Run, "access denied")];
         let message = unknown_ids_message(&unknown, &failures);
         assert!(message.contains("run:abc"), "{message}");
         assert!(message.contains("access denied"), "{message}");

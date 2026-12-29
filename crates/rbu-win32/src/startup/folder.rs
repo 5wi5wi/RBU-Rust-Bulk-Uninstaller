@@ -6,7 +6,8 @@ use std::path::{Component, Path, PathBuf};
 
 use rbu_core::ports::ShortcutResolver;
 use rbu_core::{
-    StartupEntry, StartupError, StartupFailure, StartupListing, StartupScope, StartupSource,
+    junk::ScanWarningReason, StartupEntry, StartupError, StartupFailure, StartupListing,
+    StartupScope, StartupSource,
 };
 use windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
 
@@ -44,10 +45,13 @@ impl StartupFolders {
                 Ok(directory) => directory,
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
                 Err(error) => {
-                    listing.failures.push(StartupFailure {
-                        source: StartupSource::StartupFolder,
-                        message: format!("{}: {error}", root.display()),
-                    });
+                    listing.failures.push(StartupFailure::warning(
+                        StartupSource::StartupFolder,
+                        scope,
+                        root.display().to_string(),
+                        io_reason(&error),
+                        format!("{}: {error}", root.display()),
+                    ));
                     continue;
                 }
             };
@@ -56,20 +60,26 @@ impl StartupFolders {
                 let item = match item {
                     Ok(item) => item,
                     Err(error) => {
-                        listing.failures.push(StartupFailure {
-                            source: StartupSource::StartupFolder,
-                            message: format!("{}: {error}", root.display()),
-                        });
+                        listing.failures.push(StartupFailure::warning(
+                            StartupSource::StartupFolder,
+                            scope,
+                            root.display().to_string(),
+                            io_reason(&error),
+                            format!("{}: {error}", root.display()),
+                        ));
                         continue;
                     }
                 };
                 let file_type = match item.file_type() {
                     Ok(file_type) => file_type,
                     Err(error) => {
-                        listing.failures.push(StartupFailure {
-                            source: StartupSource::StartupFolder,
-                            message: format!("{}: {error}", item.path().display()),
-                        });
+                        listing.failures.push(StartupFailure::warning(
+                            StartupSource::StartupFolder,
+                            scope,
+                            item.path().display().to_string(),
+                            io_reason(&error),
+                            format!("{}: {error}", item.path().display()),
+                        ));
                         continue;
                     }
                 };
@@ -253,6 +263,14 @@ impl StartupFolders {
             }
         }
         Ok(root)
+    }
+}
+
+fn io_reason(error: &std::io::Error) -> ScanWarningReason {
+    match error.kind() {
+        std::io::ErrorKind::PermissionDenied => ScanWarningReason::AccessDenied,
+        std::io::ErrorKind::TimedOut => ScanWarningReason::Timeout,
+        _ => ScanWarningReason::IoError,
     }
 }
 

@@ -5,7 +5,8 @@ use rbu_core::ports::{
     RegistryWriter,
 };
 use rbu_core::{
-    StartupEntry, StartupError, StartupFailure, StartupListing, StartupScope, StartupSource,
+    junk::ScanWarningReason, StartupEntry, StartupError, StartupFailure, StartupListing,
+    StartupScope, StartupSource,
 };
 
 use crate::registry::{
@@ -41,10 +42,13 @@ impl RegistryStartup {
                     }
                 }
                 Err(error) if missing_key(&error) => {}
-                Err(error) => listing.failures.push(StartupFailure {
-                    source: location.source,
-                    message: format!("{}: {}", location.label, error.message),
-                }),
+                Err(error) => listing.failures.push(StartupFailure::warning(
+                    location.source,
+                    location.scope,
+                    location.label,
+                    registry_failure_reason(&error),
+                    format!("{}: {}", location.label, error.message),
+                )),
             }
 
             let quarantine = RegistryKey::new(
@@ -67,10 +71,13 @@ impl RegistryStartup {
                     }
                 }
                 Err(error) if missing_key(&error) => {}
-                Err(error) => listing.failures.push(StartupFailure {
-                    source: location.source,
-                    message: format!("{} quarantine: {}", location.label, error.message),
-                }),
+                Err(error) => listing.failures.push(StartupFailure::warning(
+                    location.source,
+                    location.scope,
+                    format!("{} quarantine", location.label),
+                    registry_failure_reason(&error),
+                    format!("{} quarantine: {}", location.label, error.message),
+                )),
             }
         }
 
@@ -236,6 +243,14 @@ impl RegistryStartup {
             ));
         }
         Ok(())
+    }
+}
+
+fn registry_failure_reason(error: &RegistryError) -> ScanWarningReason {
+    if error.is_access_denied() {
+        ScanWarningReason::AccessDenied
+    } else {
+        ScanWarningReason::IoError
     }
 }
 

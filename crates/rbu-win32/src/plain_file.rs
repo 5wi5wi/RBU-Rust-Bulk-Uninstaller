@@ -1,12 +1,13 @@
-//! Handle-checked reads and atomic writes for RBU-owned cache files.
+//! Handle-checked reads and atomic writes for RBU-owned files.
 //!
 //! Cache I/O is disabled while RBU is elevated: the cache lives in a
 //! user-writable directory, so an elevated process must not follow a swapped
-//! junction into a protected location.
+//! junction into a protected location. User-state I/O (settings and uninstall
+//! history) keeps the same checks while remaining available when elevated.
 //!
 //! shortcut: ancestor and leaf checks are handle-based but separate from the
 //! final create/rename path, so a same-user swap can race a non-elevated
-//! process; use handle-relative renames if elevated cache I/O is ever enabled.
+//! process; use handle-relative renames to close the race.
 
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Write};
@@ -26,9 +27,16 @@ use windows::Win32::Storage::FileSystem::{
 };
 
 use crate::elevation::Win32Elevation;
+use crate::local_file::is_safe_component;
 
 fn refused(message: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, message)
+}
+
+fn valid_file_name(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(is_safe_component)
 }
 
 fn cache_io_allowed(elevation: &dyn ElevationService) -> io::Result<()> {
@@ -105,7 +113,7 @@ fn ensure_plain_parent(path: &Path) -> io::Result<()> {
     let parent = path
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
-        .ok_or_else(|| refused("cache path has no parent directory"))?;
+        .ok_or_else(|| refused("path has no parent directory"))?;
     validate_existing_ancestors(path)?;
     if open_metadata(parent, true).is_ok() {
         return Ok(());
@@ -150,25 +158,38 @@ fn validate_leaf(path: &Path) -> io::Result<()> {
     }
 }
 
-/// Read a plain file after validating every existing ancestor and the leaf
+/// Read a user-state file (settings or uninstall history) with the same
+/// no-follow and byte-cap checks, including while elevated.
+pub fn read_plain_user_file(path: &Path, max_bytes: u64) -> io::Result<Vec<u8>> {
+    read_bounded_plain(path, max_bytes)
+}
+
+/// Read a cache file after validating every existing ancestor and the leaf
 /// with no-follow handles. The byte cap bounds allocation before parsing.
 pub fn read_bounded_file(path: &Path, max_bytes: u64) -> io::Result<Vec<u8>> {
     read_bounded_file_with_elevation(path, max_bytes, &Win32Elevation::new())
 }
 
-/// Read a plain file using the supplied elevation policy.
+/// Read a cache file using the supplied elevation policy; fails closed while elevated.
 pub fn read_bounded_file_with_elevation(
     path: &Path,
     max_bytes: u64,
     elevation: &dyn ElevationService,
 ) -> io::Result<Vec<u8>> {
     cache_io_allowed(elevation)?;
+    read_bounded_plain(path, max_bytes)
+}
+
+fn read_bounded_plain(path: &Path, max_bytes: u64) -> io::Result<Vec<u8>> {
     if !path.is_absolute()
         || path
             .components()
             .any(|component| matches!(component, Component::ParentDir))
+        || !valid_file_name(path)
     {
-        return Err(refused("cache path must be absolute without '..'"));
+        return Err(refused(
+            "path must be absolute without '..' and end in a safe name",
+        ));
     }
     validate_existing_ancestors(path)?;
     validate_leaf(path)?;
@@ -182,7 +203,7 @@ pub fn read_bounded_file_with_elevation(
     if len > max_bytes {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
-            "cache file exceeds the byte cap",
+            "file exceeds the byte cap",
         ));
     }
     let mut bytes = Vec::with_capacity(len as usize);
@@ -191,7 +212,7 @@ pub fn read_bounded_file_with_elevation(
     if bytes.len() as u64 > max_bytes {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
-            "cache file exceeds the byte cap",
+            "file exceeds the byte cap",
         ));
     }
     Ok(bytes)
@@ -205,44 +226,69 @@ fn remove_plain_file(path: &Path) -> io::Result<()> {
     }
 }
 
-/// Replace `path` through a same-directory exclusive temp file: validate the
-/// parent chain, write the temp with sync_all, then rename over the target.
+/// Replace a user-state file (settings or uninstall history) atomically through
+/// a same-directory exclusive temp file validated like a cache file.
+pub fn write_atomic_user_file(path: &Path, temp_path: &Path, bytes: &[u8]) -> io::Result<()> {
+    write_atomic_user_with(path, temp_path, |file| file.write_all(bytes))
+}
+
+fn write_atomic_user_with(
+    path: &Path,
+    temp_path: &Path,
+    write: impl FnOnce(&mut File) -> io::Result<()>,
+) -> io::Result<()> {
+    write_atomic_plain(path, temp_path, write)
+}
+
+/// Replace a cache file atomically through a same-directory exclusive temp
+/// file: validate the parent chain, write the temp with sync_all, then rename.
 /// A failed write removes only the temp and leaves an existing target intact.
 pub fn write_atomic_file(path: &Path, temp_path: &Path, bytes: &[u8]) -> io::Result<()> {
     write_atomic_file_with_elevation(path, temp_path, bytes, &Win32Elevation::new())
 }
 
-/// Replace `path` atomically using the supplied elevation policy.
+/// Replace a cache file atomically using the supplied elevation policy; fails
+/// closed while elevated.
 pub fn write_atomic_file_with_elevation(
     path: &Path,
     temp_path: &Path,
     bytes: &[u8],
     elevation: &dyn ElevationService,
 ) -> io::Result<()> {
+    write_atomic_with(path, temp_path, elevation, |file| file.write_all(bytes))
+}
+
+fn write_atomic_with(
+    path: &Path,
+    temp_path: &Path,
+    elevation: &dyn ElevationService,
+    write: impl FnOnce(&mut File) -> io::Result<()>,
+) -> io::Result<()> {
     cache_io_allowed(elevation)?;
-    let name_ok = |p: &Path| {
-        p.file_name()
-            .and_then(|name| name.to_str())
-            .is_some_and(|name| {
-                !name.is_empty()
-                    && !name.contains(['/', '\\', '"'])
-                    && !name.chars().any(char::is_control)
-            })
-    };
+    write_atomic_plain(path, temp_path, write)
+}
+
+fn write_atomic_plain(
+    path: &Path,
+    temp_path: &Path,
+    write: impl FnOnce(&mut File) -> io::Result<()>,
+) -> io::Result<()> {
     if !path.is_absolute()
         || !temp_path.is_absolute()
         || path
             .components()
             .chain(temp_path.components())
             .any(|component| matches!(component, Component::ParentDir))
-        || !name_ok(path)
-        || !name_ok(temp_path)
+        || !valid_file_name(path)
+        || !valid_file_name(temp_path)
     {
-        return Err(refused("cache path must be absolute without '..'"));
+        return Err(refused(
+            "path must be absolute without '..' and end in a safe name",
+        ));
     }
     let parent = path.parent();
     if parent.is_none() || parent != temp_path.parent() || path == temp_path {
-        return Err(refused("cache temp must be a sibling of the cache file"));
+        return Err(refused("temp must be a sibling of the target file"));
     }
     ensure_plain_parent(path)?;
     validate_leaf(path)?;
@@ -254,7 +300,7 @@ pub fn write_atomic_file_with_elevation(
         .open(temp_path)?;
     let result = (|| {
         checked_attributes(&file, false)?;
-        file.write_all(bytes)?;
+        write(&mut file)?;
         file.sync_all()?;
         drop(file);
         std::fs::rename(temp_path, path)
@@ -314,6 +360,16 @@ mod tests {
             .status()
             .unwrap();
         assert!(status.success(), "junction creation failed");
+    }
+
+    #[cfg(windows)]
+    fn try_symlink_dir(link: &Path, target: &Path) -> bool {
+        std::os::windows::fs::symlink_dir(target, link).is_ok()
+    }
+
+    #[cfg(windows)]
+    fn try_symlink_file(link: &Path, target: &Path) -> bool {
+        std::os::windows::fs::symlink_file(target, link).is_ok()
     }
 
     #[test]
@@ -403,7 +459,128 @@ mod tests {
     }
 
     #[test]
-    fn elevated_process_refuses_read_and_write() {
+    fn user_state_round_trip_succeeds_atomically_and_enforces_the_cap() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("gui-state.json");
+        let temp = dir.path().join("gui-state.json.tmp");
+
+        write_atomic_user_file(&path, &temp, b"previous").unwrap();
+        assert_eq!(read_plain_user_file(&path, 1024).unwrap(), b"previous");
+        assert!(!temp.exists());
+
+        write_atomic_user_file(&path, &temp, b"updated").unwrap();
+        assert_eq!(read_plain_user_file(&path, 1024).unwrap(), b"updated");
+        assert!(!temp.exists());
+        assert!(
+            read_plain_user_file(&path, 4).is_err(),
+            "byte cap is enforced"
+        );
+    }
+
+    #[test]
+    fn user_state_refuses_junctioned_parent_and_reparse_target() {
+        let dir = tempfile::tempdir().unwrap();
+        let outside = dir.path().join("Outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        let outside_state = outside.join("gui-state.json");
+        std::fs::write(&outside_state, "outside").unwrap();
+        let link_dir = dir.path().join("rbu");
+        junction(&link_dir, &outside);
+
+        let via_junction = link_dir.join("gui-state.json");
+        let error = read_plain_user_file(&via_junction, 1024).unwrap_err();
+        assert_ne!(error.kind(), io::ErrorKind::PermissionDenied);
+        let error = write_atomic_user_file(
+            &via_junction,
+            &link_dir.join("gui-state.json.tmp"),
+            b"overwrite",
+        )
+        .unwrap_err();
+        assert_ne!(error.kind(), io::ErrorKind::PermissionDenied);
+        assert_eq!(std::fs::read(&outside_state).unwrap(), b"outside");
+        assert!(!outside.join("gui-state.json.tmp").exists());
+
+        let leaf_dir = dir.path().join("Leaf");
+        std::fs::create_dir_all(&leaf_dir).unwrap();
+        std::fs::write(leaf_dir.join("target"), "target").unwrap();
+        let leaf = dir.path().join("leaf-state.json");
+        junction(&leaf, &leaf_dir.join("target"));
+        assert!(read_plain_user_file(&leaf, 1024).is_err());
+        let temp = dir.path().join("leaf-state.json.tmp");
+        assert!(write_atomic_user_file(&leaf, &temp, b"x").is_err());
+        assert!(!temp.exists());
+    }
+
+    #[test]
+    fn user_state_refuses_symlinked_parent_and_target_when_available() {
+        let dir = tempfile::tempdir().unwrap();
+        let outside = dir.path().join("symlink-outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        let outside_state = outside.join("gui-state.json");
+        std::fs::write(&outside_state, "outside").unwrap();
+        let parent_link = dir.path().join("symlink-parent");
+        if try_symlink_dir(&parent_link, &outside) {
+            let path = parent_link.join("gui-state.json");
+            assert!(read_plain_user_file(&path, 1024).is_err());
+            assert!(write_atomic_user_file(
+                &path,
+                &parent_link.join("gui-state.json.tmp"),
+                b"overwrite",
+            )
+            .is_err());
+            assert_eq!(std::fs::read(&outside_state).unwrap(), b"outside");
+        }
+
+        let target = dir.path().join("symlink-target.json");
+        std::fs::write(&target, "target").unwrap();
+        let leaf = dir.path().join("symlink-leaf.json");
+        if try_symlink_file(&leaf, &target) {
+            assert!(read_plain_user_file(&leaf, 1024).is_err());
+            let temp = dir.path().join("symlink-leaf.json.tmp");
+            assert!(write_atomic_user_file(&leaf, &temp, b"x").is_err());
+            assert!(!temp.exists());
+            assert_eq!(std::fs::read(&target).unwrap(), b"target");
+        }
+    }
+
+    #[test]
+    fn user_state_refuses_reserved_dos_device_names() {
+        let dir = tempfile::tempdir().unwrap();
+        let temp = dir.path().join("safe.tmp");
+        for name in ["CON", "con.txt", "LPT1.json", "COM1", "NUL"] {
+            let path = dir.path().join(name);
+            assert!(read_plain_user_file(&path, 1024).is_err(), "{name}");
+            assert!(
+                write_atomic_user_file(&path, &temp, b"x").is_err(),
+                "{name}"
+            );
+            assert!(!temp.exists(), "{name}");
+        }
+
+        let path = dir.path().join("gui-state.json");
+        let reserved_temp = dir.path().join("NUL.tmp");
+        assert!(write_atomic_user_file(&path, &reserved_temp, b"x").is_err());
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn failed_user_write_cleans_the_temp_and_preserves_the_target() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("gui-state.json");
+        let temp = dir.path().join("gui-state.json.tmp");
+        write_atomic_user_file(&path, &temp, b"previous").unwrap();
+        let error = write_atomic_user_with(&path, &temp, |file| {
+            file.write_all(b"partial")?;
+            Err(io::Error::other("disk full"))
+        })
+        .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::Other);
+        assert_eq!(read_plain_user_file(&path, 1024).unwrap(), b"previous");
+        assert!(!temp.exists());
+    }
+
+    #[test]
+    fn cache_read_and_write_fail_closed_when_elevated() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("storage-cache.json");
         let temp = dir.path().join("storage-cache.json.tmp");
@@ -415,6 +592,23 @@ mod tests {
             write_atomic_file_with_elevation(&path, &temp, b"x", &elevation).unwrap_err();
         assert_eq!(write_error.kind(), io::ErrorKind::PermissionDenied);
         assert!(!path.exists());
+        assert!(!temp.exists());
+    }
+
+    #[test]
+    fn failed_write_cleans_the_temp_and_preserves_the_target() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("storage-cache.json");
+        let temp = dir.path().join("storage-cache.json.tmp");
+        let elevation = FakeElevation(false);
+        write_atomic_file_with_elevation(&path, &temp, b"previous", &elevation).unwrap();
+        let error = write_atomic_with(&path, &temp, &elevation, |file| {
+            file.write_all(b"partial")?;
+            Err(io::Error::other("disk full"))
+        })
+        .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::Other);
+        assert_eq!(std::fs::read(&path).unwrap(), b"previous");
         assert!(!temp.exists());
     }
 }

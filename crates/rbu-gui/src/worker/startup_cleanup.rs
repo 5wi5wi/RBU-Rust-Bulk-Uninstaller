@@ -1,7 +1,31 @@
 //! Startup registration evidence stays on the worker across review and rescan.
 use super::*;
 use rbu_core::util::{exe_path_from_command, path_is_within};
-use rbu_core::JunkReport;
+use rbu_core::{JunkReport, ScanWarningReason};
+
+fn junk_failure_from_startup(failure: &StartupFailure) -> JunkFailure {
+    let scope = match failure.scope {
+        Some(StartupScope::Machine) => "Machine",
+        Some(StartupScope::User) => "User",
+        None => "Startup",
+    };
+    JunkFailure::warning(
+        scope,
+        failure
+            .location
+            .clone()
+            .unwrap_or_else(|| failure.source.label().to_owned()),
+        failure.reason.unwrap_or(ScanWarningReason::Other),
+        failure.message.clone(),
+    )
+}
+
+fn blocking_startup_failures(live: &StartupListing, elevated: bool) -> Vec<&StartupFailure> {
+    live.failures
+        .iter()
+        .filter(|failure| !failure.is_expected_privilege_boundary(elevated))
+        .collect()
+}
 
 #[derive(Default)]
 pub(super) struct Scan {
@@ -113,7 +137,8 @@ pub(super) fn related_data(
     live: &StartupListing,
 ) -> Result<(AppEntry, JunkReport), String> {
     let scanner = runtime.junk_scanner();
-    let (app, mut report) = if live.failures.is_empty() {
+    let blocking = blocking_startup_failures(live, runtime.elevated);
+    let (app, mut report) = if blocking.is_empty() {
         scanner.scan_related_data(
             name,
             remaining,
@@ -121,10 +146,8 @@ pub(super) fn related_data(
         )?
     } else {
         let (app, mut data) = scanner.scan_removed_data(name, remaining)?;
-        data.failures.push(JunkFailure {
-            label: "Startup".into(),
-            message: "Some entries could not be verified. Only user app data was checked.".into(),
-        });
+        data.failures
+            .extend(blocking.into_iter().map(junk_failure_from_startup));
         (app, data)
     };
     // Package ids and display names can differ from a live executable.
@@ -145,15 +168,17 @@ pub(super) fn related_data(
         match check_folder(runtime, candidate, remaining, live) {
             Ok(()) => true,
             Err(message) => {
-                report.failures.push(JunkFailure {
-                    label: candidate.display.clone(),
+                report.failures.push(JunkFailure::warning(
+                    "Files",
+                    candidate.display.clone(),
+                    ScanWarningReason::Other,
                     message,
-                });
+                ));
                 false
             }
         }
     });
-    if live.failures.is_empty() {
+    if blocking_startup_failures(live, runtime.elevated).is_empty() {
         scanner.scan_registrations(
             &app,
             remaining,
@@ -353,14 +378,32 @@ impl Scan {
             return;
         }
         let live = runtime.startup.list();
-        if !live.failures.is_empty() {
-            report.failures.push(JunkFailure {
-                label: "Startup".into(),
-                message:
-                    "Some startup registrations could not be checked. Launcher cleanup was skipped."
-                        .into(),
-            });
+        let blocking = blocking_startup_failures(&live, runtime.elevated);
+        if !blocking.is_empty() {
+            report
+                .failures
+                .extend(live.failures.iter().map(junk_failure_from_startup));
             return;
+        }
+        let has_privilege_boundary = live
+            .failures
+            .iter()
+            .any(|failure| failure.is_expected_privilege_boundary(runtime.elevated));
+        let has_machine_footprint = uninstalled
+            .iter()
+            .any(crate::state::wizard::is_machine_wide)
+            || self
+                .tracked
+                .iter()
+                .chain(self.removed.iter())
+                .any(|entry| entry.scope == StartupScope::Machine);
+        if has_privilege_boundary && has_machine_footprint {
+            report.failures.push(JunkFailure::warning(
+                "Machine",
+                "Startup",
+                ScanWarningReason::RequiresAdministrator,
+                "Machine-wide locations skipped (not running as administrator)",
+            ));
         }
         self.linked = live
             .entries
@@ -384,10 +427,12 @@ impl Scan {
                 .iter()
                 .any(|other| other.same_registration(entry))
             {
-                report.failures.push(JunkFailure {
-                    label: entry.name.clone(),
-                    message: "This startup entry is present again. Its files were kept.".into(),
-                });
+                report.failures.push(JunkFailure::warning(
+                    "Startup",
+                    entry.name.clone(),
+                    ScanWarningReason::Changed,
+                    "This startup entry is present again. Its files were kept.",
+                ));
                 continue;
             }
             if let Some(folder) = removed_task_folder(entry) {
@@ -476,10 +521,12 @@ impl Scan {
                 Ok(data) => data,
                 Err(message) => {
                     if let Some(label) = registration {
-                        report.failures.push(JunkFailure {
-                            label: label.clone(),
+                        report.failures.push(JunkFailure::warning(
+                            "Startup",
+                            label.clone(),
+                            ScanWarningReason::Other,
                             message,
-                        });
+                        ));
                     }
                     continue;
                 }
@@ -548,6 +595,33 @@ impl Scan {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn machine_privilege_boundary_is_informational_but_real_errors_block() {
+        let mut listing = StartupListing::default();
+        listing.failures.push(StartupFailure::warning(
+            StartupSource::Run,
+            StartupScope::Machine,
+            "HKLM Run",
+            ScanWarningReason::AccessDenied,
+            "Access is denied.",
+        ));
+        listing.failures.push(StartupFailure::warning(
+            StartupSource::Run,
+            StartupScope::User,
+            "HKCU Run",
+            ScanWarningReason::AccessDenied,
+            "Access is denied.",
+        ));
+        assert_eq!(blocking_startup_failures(&listing, false).len(), 1);
+        assert_eq!(blocking_startup_failures(&listing, true).len(), 2);
+
+        let converted = junk_failure_from_startup(&listing.failures[0]);
+        assert_eq!(converted.scope.as_deref(), Some("Machine"));
+        assert_eq!(converted.label, "HKLM Run");
+        assert_eq!(converted.reason, Some(ScanWarningReason::AccessDenied));
+        assert!(converted.requires_administrator());
+    }
 
     #[test]
     fn startup_folder_evidence_only_names_the_exact_parent_of_a_top_level_task() {

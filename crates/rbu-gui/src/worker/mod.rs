@@ -20,11 +20,11 @@ use rbu_core::util::{normalize_path_key, paths_overlap, InstallOwnerIndex};
 use rbu_core::{
     is_dead_registry_entry, remove_dead_registry_entries, AppEntry, AppSource, CleanupOptions,
     CleanupReport, ConfidenceLevel, DeadRegistryRemovalResult, DeleteMode, DiscoveryReport,
-    ElevationError, FileSystem, ForceDeps, ForceIneligibility, ForceOptions, ForceQueue,
-    JunkCandidate, JunkFailure, ProgramFilesReport, ProgramFilesScanner, QueueControl, QueueEvent,
-    QueueEvents, QueueSummary, RbulPreset, RealFileSystem, RegistryKey, RemoveOutcome,
-    StartupEntry, StartupError, StartupListing, StartupManager, StartupScope, StartupSource,
-    UninstallQueue,
+    ElevationError, FileSystem, FileWriter, ForceDeps, ForceIneligibility, ForceOptions,
+    ForceQueue, JunkCandidate, JunkFailure, ProgramFilesReport, ProgramFilesScanner, QueueControl,
+    QueueEvent, QueueEvents, QueueSummary, RbulPreset, RealFileSystem, RealFileWriter, RegistryKey,
+    RemoveOutcome, ScanWarningReason, StartupEntry, StartupError, StartupFailure, StartupListing,
+    StartupManager, StartupScope, StartupSource, UninstallQueue,
 };
 
 use crate::state::export::ExportFormat;
@@ -636,12 +636,12 @@ fn run_worker(ctx: Context, commands: Receiver<GuiCommand>, events: Sender<GuiEv
                         .iter()
                         .filter(|app| context.uninstalled.iter().any(|old| old.id == app.id))
                     {
-                        report.failures.push(rbu_core::JunkFailure {
-                            label: current.display_name.clone(),
-                            message:
-                                "This app is still registered. Its files and keys remain protected."
-                                    .into(),
-                        });
+                        report.failures.push(JunkFailure::warning(
+                            "Files",
+                            current.display_name.clone(),
+                            ScanWarningReason::Other,
+                            "This app is still registered. Its files and keys remain protected.",
+                        ));
                     }
                     context.startup.refresh(
                         &runtime,
@@ -661,10 +661,12 @@ fn run_worker(ctx: Context, commands: Receiver<GuiCommand>, events: Sender<GuiEv
                 })();
                 let report = result.unwrap_or_else(|message| rbu_core::JunkReport {
                     candidates: Vec::new(),
-                    failures: vec![rbu_core::JunkFailure {
-                        label: "Scan again".into(),
+                    failures: vec![JunkFailure::warning(
+                        "Scan",
+                        "Rescan leftovers",
+                        ScanWarningReason::Other,
                         message,
-                    }],
+                    )],
                 });
                 let task_scopes = scheduled_task_scopes(&runtime, &report.candidates);
                 emit(
@@ -698,10 +700,12 @@ fn run_worker(ctx: Context, commands: Receiver<GuiCommand>, events: Sender<GuiEv
                     }
                     Err(message) => rbu_core::JunkReport {
                         candidates: Vec::new(),
-                        failures: vec![rbu_core::JunkFailure {
-                            label: "Search".into(),
+                        failures: vec![JunkFailure::warning(
+                            "Scan",
+                            "Find leftovers",
+                            ScanWarningReason::Other,
                             message,
-                        }],
+                        )],
                     },
                 };
                 emit(
@@ -1023,7 +1027,8 @@ fn run_worker(ctx: Context, commands: Receiver<GuiCommand>, events: Sender<GuiEv
                     Ok(Some(path)) => serde_json::to_string_pretty(&preset)
                         .map_err(|error| format!("Could not serialize preset: {error}"))
                         .and_then(|json| {
-                            std::fs::write(&path, json)
+                            RealFileWriter
+                                .write(&path, json.as_bytes())
                                 .map_err(|error| format!("Could not write preset: {error}"))
                         })
                         .map(|()| Some(path.display().to_string())),
@@ -2433,10 +2438,12 @@ fn export_selection(
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
     {
-        std::fs::create_dir_all(parent)
+        RealFileWriter
+            .create_dir_all(parent)
             .map_err(|error| format!("Could not create {}: {error}", parent.display()))?;
     }
-    std::fs::write(path, &bytes)
+    RealFileWriter
+        .write(path, &bytes)
         .map_err(|error| format!("Could not write {}: {error}", path.display()))?;
     Ok(format!(
         "Exported {} app(s) to {}",
@@ -2712,10 +2719,10 @@ mod tests {
             StartupListing {
                 entries: self.entries.lock().unwrap().clone(),
                 failures: if self.partial_after_delete && !self.deletes.lock().unwrap().is_empty() {
-                    vec![rbu_core::StartupFailure {
-                        source: StartupSource::Run,
-                        message: "read failed".into(),
-                    }]
+                    vec![rbu_core::StartupFailure::new(
+                        StartupSource::Run,
+                        "read failed",
+                    )]
                 } else {
                     vec![]
                 },

@@ -28,6 +28,8 @@ const STEPS: [(WizardStep, &str); 4] = [
     (WizardStep::Leftovers, "Leftovers"),
 ];
 
+pub(crate) const WIZARD_MAX_WIDTH: f32 = 760.0;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum StepState {
     Complete,
@@ -97,7 +99,7 @@ pub(crate) fn show_with_icons(
     icons: Option<IconResources<'_>>,
 ) -> WizardOutput {
     let available = ui.available_rect_before_wrap();
-    let width = available.width().min(760.0);
+    let width = available.width().min(WIZARD_MAX_WIDTH);
     let inset = ((available.height() - 540.0) * 0.12).clamp(0.0, 64.0);
     let mut bounds = available;
     bounds.min.y += inset;
@@ -375,7 +377,7 @@ fn elevation_notice(ui: &mut Ui, wizard: &mut WizardState, elevated: bool) -> bo
 
 #[cfg(test)]
 mod tests {
-    use super::{step_state, StepState};
+    use super::{step_state, StepState, WIZARD_MAX_WIDTH};
     use crate::state::wizard::WizardStep;
     use rbu_core::{AppEntry, AppSource};
 
@@ -523,9 +525,11 @@ mod tests {
                         .unwrap()
                         .1
                 };
-                assert!((rect("Uninstall app").left() - (width - 760.0) / 2.0).abs() < 3.0);
+                assert!(
+                    (rect("Uninstall app").left() - (width - WIZARD_MAX_WIDTH) / 2.0).abs() < 3.0
+                );
                 let next = rect("Next");
-                assert!(next.right() < (width + 760.0) / 2.0);
+                assert!(next.right() < (width + WIZARD_MAX_WIDTH) / 2.0);
                 assert!((0.0..48.0).contains(&(next.top() - rect("After uninstall").bottom())));
                 assert!(rect("Remove from list").right() <= next.right());
                 assert!(labels

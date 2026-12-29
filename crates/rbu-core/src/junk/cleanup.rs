@@ -279,25 +279,36 @@ impl CleanupEngine {
                 JunkKind::TaskFolder | JunkKind::RegisteredApplication | JunkKind::EmptyRegistryKey
             ) || candidate.registration.is_some()
             {
-                if !self.options.reviewed_user_data
-                    || !self.options.allow_questionable
-                    || self.options.min_confidence > ConfidenceLevel::Questionable
-                    || candidate.manual_only
-                    || candidate.hard_blocked
-                    || !matches!(choice, CleanupChoice::Whole)
-                    || candidate.registry_key.is_some()
-                    || candidate.path.is_some()
-                    || !candidate.registration.as_ref().is_some_and(|r| {
-                        r.matches(app, candidate, remaining)
-                            && r.current(self.registry.as_ref(), self.tasks.as_deref()) == Ok(true)
-                    })
+                let eligible = self.options.reviewed_user_data
+                    && self.options.allow_questionable
+                    && self.options.min_confidence <= ConfidenceLevel::Questionable
+                    && !candidate.manual_only
+                    && !candidate.hard_blocked
+                    && matches!(choice, CleanupChoice::Whole)
+                    && candidate.registry_key.is_none()
+                    && candidate.path.is_none();
+                let registration = candidate.registration.as_ref();
+                let current =
+                    registration.map(|r| r.current(self.registry.as_ref(), self.tasks.as_deref()));
+                if !eligible || !registration.is_some_and(|r| r.matches(app, candidate, remaining))
                 {
                     report.results.push(skip(
                         candidate,
                         "Registration changed or could not be verified. Scan again.",
                     ));
-                } else {
+                } else if matches!(current, Some(Ok(true))) {
                     selected.push(candidate.clone());
+                } else if matches!(current, Some(Ok(false)))
+                    && registration.is_some_and(|r| {
+                        matches!(r.already_absent(self.registry.as_ref()), Ok(true))
+                    })
+                {
+                    report.results.push(cleaned(candidate, "already absent"));
+                } else {
+                    report.results.push(skip(
+                        candidate,
+                        "Registration changed or could not be verified. Scan again.",
+                    ));
                 }
                 continue;
             }
@@ -446,6 +457,25 @@ impl CleanupEngine {
             return report;
         }
 
+        let mut reconciled_registry = Vec::new();
+        selected.retain(|candidate| {
+            if !candidate.kind.is_registry() || candidate.registration.is_some() {
+                return true;
+            }
+            let Some(key) = candidate.registry_key.as_ref() else {
+                return true;
+            };
+            if matches!(self.registry.key_exists(key), Ok(false)) {
+                reconciled_registry.push(candidate.clone());
+                false
+            } else {
+                true
+            }
+        });
+        for candidate in reconciled_registry {
+            report.results.push(cleaned(&candidate, "already absent"));
+        }
+
         let registry_keys: Vec<RegistryKey> = selected
             .iter()
             .filter_map(|candidate| candidate.registry_key.clone())
@@ -536,11 +566,23 @@ impl CleanupEngine {
                 {
                     match self.registry_writer.delete_empty_key(key) {
                         Ok(()) => cleaned(candidate, "empty registry key deleted"),
+                        Err(error)
+                            if error.is_not_found()
+                                && matches!(self.registry.key_exists(key), Ok(false)) =>
+                        {
+                            cleaned(candidate, "already absent")
+                        }
                         Err(error) => failed(candidate, error.to_string()),
                     }
                 } else {
                     match self.registry_writer.delete_tree(key) {
                         Ok(()) => cleaned(candidate, "registry key deleted"),
+                        Err(error)
+                            if error.is_not_found()
+                                && matches!(self.registry.key_exists(key), Ok(false)) =>
+                        {
+                            cleaned(candidate, "already absent")
+                        }
                         Err(error) => failed(candidate, error.to_string()),
                     }
                 },
@@ -617,10 +659,8 @@ impl CleanupEngine {
                     .push(skip(candidate, "candidate resolved to a reparse point"));
                 continue;
             }
-            if !self.fs.exists(path) {
-                report
-                    .results
-                    .push(skip(candidate, "path no longer exists"));
+            if !self.fs.may_exist(path) {
+                report.results.push(cleaned(candidate, "already absent"));
                 continue;
             }
             if candidate.kind == JunkKind::PublisherDirectory
@@ -676,6 +716,10 @@ impl CleanupEngine {
                 }
                 Err(error) => error,
             };
+            if outcome.is_not_found() && self.safely_absent(path) {
+                report.results.push(cleaned(candidate, "already absent"));
+                continue;
+            }
 
             // Finish the ordinary deletion strategy before considering the
             // reboot fallback: a permanent retry may still remove the item.
@@ -698,6 +742,10 @@ impl CleanupEngine {
                         continue;
                     }
                     Err(retry) => {
+                        if retry.is_not_found() && self.safely_absent(path) {
+                            report.results.push(cleaned(candidate, "already absent"));
+                            continue;
+                        }
                         failure_message = format!("{outcome}; permanent retry failed: {retry}");
                         final_error = retry;
                     }
@@ -755,6 +803,12 @@ impl CleanupEngine {
                 status: CleanupStatus::Skipped,
                 message: "Path changed. Scan again before cleaning.".into(),
             };
+            if self.safely_absent(&path) {
+                result.status = CleanupStatus::Cleaned;
+                result.message = "already absent".into();
+                report.results.push(result);
+                continue;
+            }
             if path.starts_with(root)
                 && path != root
                 && !path.ancestors().any(|p| self.fs.is_reparse_point(p))
@@ -770,8 +824,13 @@ impl CleanupEngine {
                         result.message = "deleted permanently".into();
                     }
                     Err(error) => {
-                        result.status = CleanupStatus::Failed;
-                        result.message = error.to_string();
+                        if error.is_not_found() && self.safely_absent(&path) {
+                            result.status = CleanupStatus::Cleaned;
+                            result.message = "already absent".into();
+                        } else {
+                            result.status = CleanupStatus::Failed;
+                            result.message = error.to_string();
+                        }
                     }
                 }
             } else {
@@ -870,6 +929,13 @@ impl CleanupEngine {
         }
         let base = crate::footprint::backups_root_in(self.paths.local_appdata.as_ref()?);
         Some(base.join(time::OffsetDateTime::now_utc().unix_timestamp().to_string()))
+    }
+
+    fn safely_absent(&self, path: &std::path::Path) -> bool {
+        !self.fs.may_exist(path)
+            && !path
+                .ancestors()
+                .any(|ancestor| self.fs.is_reparse_point(ancestor))
     }
 }
 

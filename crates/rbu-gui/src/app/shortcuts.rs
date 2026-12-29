@@ -416,7 +416,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let history_dir = dir.path().join("history");
         let path = history_dir.join("uninstall-history.json");
-        let mut history = UninstallHistory::load(path);
+        let mut history = UninstallHistory::load_for_test(path);
         history
             .record(vec![UninstallHistoryEntry {
                 timestamp: 100,

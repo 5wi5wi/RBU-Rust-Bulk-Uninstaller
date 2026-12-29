@@ -2,7 +2,8 @@ use std::collections::HashSet;
 
 use rbu_core::util::decode_xml_entities;
 use rbu_core::{
-    StartupEntry, StartupError, StartupFailure, StartupListing, StartupScope, StartupSource,
+    junk::ScanWarningReason, StartupEntry, StartupError, StartupFailure, StartupListing,
+    StartupScope, StartupSource,
 };
 use std::ffi::c_void;
 
@@ -36,7 +37,7 @@ impl TaskStartup {
             Ok(listing) => listing,
             Err(error) => StartupListing {
                 entries: Vec::new(),
-                failures: vec![failure(error.to_string())],
+                failures: vec![failure_from_error(&error)],
             },
         }
     }
@@ -250,12 +251,12 @@ fn walk_folder(
                     return;
                 }
                 *visited += 1;
-                if let Err(message) = read_task(&tasks, index, seen, entries, references) {
-                    failures.push(failure(message));
+                if let Err(error) = read_task(&tasks, index, seen, entries, references) {
+                    failures.push(failure_from_error(&error));
                 }
             }
         }
-        Err(error) => failures.push(failure(error.to_string())),
+        Err(error) => failures.push(failure_from_error(&error)),
     }
 
     if depth >= MAX_DEPTH {
@@ -273,14 +274,14 @@ fn walk_folder(
                 let subfolder = match get_folder(&folders, index) {
                     Ok(folder) => folder,
                     Err(error) => {
-                        failures.push(failure(error.to_string()));
+                        failures.push(failure_from_error(&error));
                         continue;
                     }
                 };
                 let path = match task_folder_path(&subfolder) {
                     Ok(path) => path,
                     Err(error) => {
-                        failures.push(failure(error.to_string()));
+                        failures.push(failure_from_error(&error));
                         continue;
                     }
                 };
@@ -298,7 +299,7 @@ fn walk_folder(
                 );
             }
         }
-        Err(error) => failures.push(failure(error.to_string())),
+        Err(error) => failures.push(failure_from_error(&error)),
     }
 }
 
@@ -331,20 +332,19 @@ fn read_task(
     seen: &mut HashSet<String>,
     entries: &mut Vec<StartupEntry>,
     references: &mut Option<Vec<String>>,
-) -> Result<(), String> {
+) -> Result<(), Win32Error> {
     let variant = variant_i32(index);
     // SAFETY: the collection was fetched by walk_folder and the index is within
     // its Count, so this is a direct item lookup rather than a fresh RPC.
-    let task: IRegisteredTask =
-        unsafe { collection.get_Item(&variant) }.map_err(|error| error.message())?;
+    let task: IRegisteredTask = unsafe { collection.get_Item(&variant) }?;
 
-    let name = task_name(&task).map_err(|error| error.to_string())?;
-    let path = task_path(&task).map_err(|error| error.to_string())?;
+    let name = task_name(&task)?;
+    let path = task_path(&task)?;
     if is_microsoft_path(&path) || !seen.insert(path.clone()) {
         return Ok(());
     }
 
-    let xml = task_xml(&task).map_err(|error| error.to_string())?;
+    let xml = task_xml(&task)?;
     if let Some(references) = references {
         references.push(xml);
         return Ok(());
@@ -353,7 +353,7 @@ fn read_task(
         return Ok(());
     }
 
-    let enabled = task_enabled(&task).map_err(|error| error.to_string())?;
+    let enabled = task_enabled(&task)?;
     let command = parse_command(&xml);
     let mut entry = StartupEntry::new(
         name,
@@ -670,10 +670,28 @@ fn split_task_path(path: &str) -> Option<(String, String)> {
 }
 
 fn failure(message: String) -> StartupFailure {
-    StartupFailure {
-        source: StartupSource::ScheduledTask,
+    StartupFailure::warning(
+        StartupSource::ScheduledTask,
+        StartupScope::Machine,
+        "Task Scheduler",
+        ScanWarningReason::IoError,
         message,
-    }
+    )
+}
+
+fn failure_from_error(error: &Win32Error) -> StartupFailure {
+    let reason = if error.code() == 5 {
+        ScanWarningReason::AccessDenied
+    } else {
+        ScanWarningReason::IoError
+    };
+    StartupFailure::warning(
+        StartupSource::ScheduledTask,
+        StartupScope::Machine,
+        "Task Scheduler",
+        reason,
+        error.to_string(),
+    )
 }
 
 fn startup_error(error: Win32Error) -> StartupError {

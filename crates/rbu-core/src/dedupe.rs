@@ -4,13 +4,16 @@ use std::path::{Component, Path};
 use crate::model::{
     AppEntry, AppSource, Architecture, CertificateStatus, InstallerType, QuietSupport,
 };
-use crate::util::{normalize_name_key, normalize_path_key};
+use crate::util::{
+    exe_path_from_command, is_launcher_protocol, normalize_name_key, normalize_path_key,
+};
 
 /// Merge applications that describe the same installation.
 ///
-/// Entries are grouped by MSI product code, a specific install location, or
-/// the `(name, publisher, version)` triplet. The entry with the highest source
-/// priority becomes canonical and missing fields are filled from the others.
+/// Entries are grouped by MSI product code, a specific install location, the
+/// `(name, publisher, version)` triplet, or the same name pointing at the same
+/// non-MSI uninstaller executable. The entry with the highest source priority
+/// becomes canonical and missing fields are filled from the others.
 pub fn dedupe(apps: Vec<AppEntry>) -> Vec<AppEntry> {
     if apps.len() < 2 {
         return apps;
@@ -41,6 +44,7 @@ pub fn dedupe(apps: Vec<AppEntry>) -> Vec<AppEntry> {
         let mut product_codes: HashMap<String, usize> = HashMap::with_capacity(apps.len());
         let mut locations: HashMap<&str, usize> = HashMap::with_capacity(apps.len());
         let mut identities: HashMap<(&str, &str, &str), usize> = HashMap::with_capacity(apps.len());
+        let mut uninstallers: HashMap<(String, String), usize> = HashMap::with_capacity(apps.len());
         let mut name_versions: HashMap<(&str, &str), Vec<usize>> = HashMap::new();
 
         for (index, app) in apps.iter().enumerate() {
@@ -75,6 +79,16 @@ pub fn dedupe(apps: Vec<AppEntry>) -> Vec<AppEntry> {
             let (name, publisher, version) = &keys[index];
             if !name.is_empty() && !publisher.is_empty() && !version.is_empty() {
                 match identities.entry((name.as_str(), publisher.as_str(), version.as_str())) {
+                    std::collections::hash_map::Entry::Occupied(entry) => {
+                        groups.union(index, *entry.get());
+                    }
+                    std::collections::hash_map::Entry::Vacant(entry) => {
+                        entry.insert(index);
+                    }
+                }
+            }
+            if let (false, Some(path)) = (name.is_empty(), uninstaller_identity(app)) {
+                match uninstallers.entry((name.clone(), path)) {
                     std::collections::hash_map::Entry::Occupied(entry) => {
                         groups.union(index, *entry.get());
                     }
@@ -336,6 +350,23 @@ fn mergeable_location(path: &Path) -> Option<String> {
     (named_components >= 2).then_some(key)
 }
 
+fn uninstaller_identity(app: &AppEntry) -> Option<String> {
+    let command = app.uninstaller_command()?;
+    if command.to_ascii_lowercase().contains("msiexec") || is_launcher_protocol(command) {
+        return None;
+    }
+    let path = exe_path_from_command(command)?;
+    if !path.is_absolute()
+        || path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| name.eq_ignore_ascii_case("msiexec.exe"))
+    {
+        return None;
+    }
+    Some(normalize_path_key(&path))
+}
+
 fn msi_product_code(app: &AppEntry) -> Option<String> {
     if let Some(code) = app.id.strip_prefix("msi:") {
         let code = code.trim();
@@ -505,6 +536,36 @@ mod tests {
         other.publisher = None;
         other.version = None;
         assert_eq!(dedupe(vec![nameless_meta, other]).len(), 2);
+    }
+
+    #[test]
+    fn same_name_same_uninstaller_merges_missing_identity_fields() {
+        let path = r"C:\Users\demo\AppData\Local\Programs\OpenHands\uninstall.exe";
+        let mut user = app(
+            "reg:hkcu-openhands",
+            "OpenHands Agent Canvas",
+            AppSource::Registry,
+        );
+        user.uninstall_string = Some(format!(r#""{path}" /S"#));
+        user.version = Some("1.60.0".into());
+        let mut machine = app(
+            "reg:hklm-openhands",
+            "OpenHands Agent Canvas",
+            AppSource::Registry,
+        );
+        machine.uninstall_string = Some(format!(r#""{path}" /S"#));
+        machine.publisher = Some("All Hands AI".into());
+        assert_eq!(dedupe(vec![user, machine]).len(), 1);
+
+        let mut other_name = app("reg:other", "Other App", AppSource::Registry);
+        other_name.uninstall_string = Some(format!(r#""{path}" /S"#));
+        let mut same_name = app("reg:same", "OpenHands Agent Canvas", AppSource::Registry);
+        same_name.uninstall_string = Some(format!(r#""{path}" /S"#));
+        assert_eq!(
+            dedupe(vec![same_name, other_name]).len(),
+            2,
+            "a shared uninstaller path must not merge differently named apps"
+        );
     }
 
     #[test]

@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
 
-use crate::junk::model::{JunkFailure, JunkKind};
+use crate::junk::model::{JunkFailure, JunkKind, ScanWarningReason};
 use crate::junk::paths::name_variants;
 use crate::model::AppEntry;
 use crate::ports::{RegistryHive, RegistryKey, RegistryReader, RegistryView};
@@ -43,10 +43,12 @@ pub(super) fn collect(
                     target: None,
                 }),
                 Ok(false) => {}
-                Err(error) => failures.push(JunkFailure {
-                    label: key.path.clone(),
-                    message: error.to_string(),
-                }),
+                Err(error) => failures.push(JunkFailure::warning(
+                    registry_scope(key.hive),
+                    key.path.clone(),
+                    registry_reason(&error),
+                    error.to_string(),
+                )),
             }
         }
         collect_app_keys(
@@ -167,10 +169,12 @@ pub(super) fn collect_services(
         Ok(services) => services,
         Err(error) if error.is_access_denied() => Vec::new(),
         Err(error) => {
-            failures.push(JunkFailure {
-                label: "services".into(),
-                message: error.to_string(),
-            });
+            failures.push(JunkFailure::warning(
+                registry_scope(RegistryHive::Hklm),
+                "services",
+                registry_reason(&error),
+                error.to_string(),
+            ));
             Vec::new()
         }
     };
@@ -209,6 +213,21 @@ pub(super) fn collect_services(
         }
     }
     found
+}
+
+fn registry_scope(hive: RegistryHive) -> String {
+    match hive {
+        RegistryHive::Hklm => "Registry (Machine)".into(),
+        RegistryHive::Hkcu => "Registry (User)".into(),
+    }
+}
+
+fn registry_reason(error: &crate::ports::RegistryError) -> ScanWarningReason {
+    if error.is_access_denied() {
+        ScanWarningReason::AccessDenied
+    } else {
+        ScanWarningReason::IoError
+    }
 }
 
 #[cfg(test)]

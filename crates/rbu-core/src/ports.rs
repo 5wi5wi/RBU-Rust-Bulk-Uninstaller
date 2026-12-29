@@ -603,6 +603,18 @@ impl RemoveError {
         ]
         .contains(&(self.code as u32))
     }
+
+    /// The exact target vanished before the delete started. Callers must still
+    /// re-check absence because an unrelated missing ancestor is not proof.
+    pub fn is_not_found(&self) -> bool {
+        matches!(
+            self.code as u32,
+            ERROR_FILE_NOT_FOUND_CODE
+                | ERROR_PATH_NOT_FOUND_CODE
+                | HRESULT_ERROR_FILE_NOT_FOUND
+                | HRESULT_ERROR_PATH_NOT_FOUND
+        )
+    }
 }
 
 const ERROR_ACCESS_DENIED_CODE: i32 = 5;
@@ -614,6 +626,10 @@ const HRESULT_ERROR_SHARING_VIOLATION: u32 = 0x8007_0020;
 const HRESULT_ERROR_LOCK_VIOLATION: u32 = 0x8007_0021;
 const HRESULT_ERROR_DIR_NOT_EMPTY: u32 = 0x8007_0091;
 const COPYENGINE_E_SHARING_VIOLATION: u32 = 0x8027_0009;
+const ERROR_FILE_NOT_FOUND_CODE: u32 = 2;
+const ERROR_PATH_NOT_FOUND_CODE: u32 = 3;
+const HRESULT_ERROR_FILE_NOT_FOUND: u32 = 0x8007_0002;
+const HRESULT_ERROR_PATH_NOT_FOUND: u32 = 0x8007_0003;
 
 /// Deletes a file tree or returns it to the Recycle Bin.
 pub trait FileRemover: Send + Sync {
@@ -1089,6 +1105,19 @@ mod tests {
                 !RemoveError::new(code, "other").is_sharing_violation(),
                 "code {code:#010x} must not be a sharing violation"
             );
+        }
+    }
+
+    #[test]
+    fn remove_error_not_found_codes_are_exact() {
+        for code in [2, 3, 0x8007_0002_u32 as i32, 0x8007_0003_u32 as i32] {
+            assert!(
+                RemoveError::new(code, "missing").is_not_found(),
+                "{code:#x}"
+            );
+        }
+        for code in [0, 5, 32, 33, 145, 0x8027_0009_u32 as i32] {
+            assert!(!RemoveError::new(code, "other").is_not_found(), "{code:#x}");
         }
     }
 

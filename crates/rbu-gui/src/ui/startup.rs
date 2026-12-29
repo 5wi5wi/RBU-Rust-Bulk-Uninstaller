@@ -2561,14 +2561,13 @@ mod tests {
             );
 
             let mut listing = clean_listing();
-            listing.failures.push(StartupFailure {
-                source: StartupSource::Run,
-                message: "Denied".to_owned(),
-            });
-            listing.failures.push(StartupFailure {
-                source: StartupSource::ScheduledTask,
-                message: "Timed out".to_owned(),
-            });
+            listing
+                .failures
+                .push(StartupFailure::new(StartupSource::Run, "Denied"));
+            listing.failures.push(StartupFailure::new(
+                StartupSource::ScheduledTask,
+                "Timed out",
+            ));
             let mut warn_state = StartupUiState::default();
             warn_state.set_listing(listing);
             let mut warn_harness = Harness::new(warn_state, theme_setting, false);

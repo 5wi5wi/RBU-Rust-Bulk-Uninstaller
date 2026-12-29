@@ -1,9 +1,11 @@
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
+
+use rbu_core::ports::ElevationService;
+use rbu_win32::plain_file::{read_plain_user_file, write_atomic_user_file};
 
 use crate::state::filters::{AppTag, Filters};
 use crate::state::sort::SortSpec;
@@ -443,68 +445,82 @@ pub fn state_path() -> PathBuf {
 }
 
 pub fn load_state(path: &Path) -> LoadOutcome {
-    match fs::read_to_string(path) {
-        Ok(text) => match serde_json::from_str::<PersistedState>(&text) {
-            Ok(mut state) if state.version <= STATE_VERSION => {
-                state.sanitize_layout();
-                LoadOutcome {
-                    state,
-                    warning: None,
-                }
+    load_state_with_elevation(path, &rbu_win32::Win32Elevation::new())
+}
+
+pub fn load_state_with_elevation(path: &Path, _elevation: &dyn ElevationService) -> LoadOutcome {
+    let text = match read_plain_user_file(path, 8 * 1024 * 1024)
+        .and_then(|bytes| String::from_utf8(bytes).map_err(io::Error::other))
+    {
+        Ok(text) => text,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            return LoadOutcome {
+                state: PersistedState::default(),
+                warning: None,
+            };
+        }
+        Err(error) => {
+            return LoadOutcome {
+                state: PersistedState::default(),
+                warning: Some(format!("Could not read GUI settings: {error}")),
+            };
+        }
+    };
+    match serde_json::from_str::<PersistedState>(&text) {
+        Ok(mut state) if state.version <= STATE_VERSION => {
+            state.sanitize_layout();
+            LoadOutcome {
+                state,
+                warning: None,
             }
-            Ok(state) => LoadOutcome {
-                state: PersistedState::default(),
-                warning: Some(format!(
-                    "GUI state version {} is newer than supported version {}; using defaults",
-                    state.version, STATE_VERSION
-                )),
-            },
-            Err(error) => LoadOutcome {
-                state: PersistedState::default(),
-                warning: Some(format!("Could not parse GUI settings: {error}")),
-            },
-        },
-        Err(error) if error.kind() == io::ErrorKind::NotFound => LoadOutcome {
+        }
+        Ok(state) => LoadOutcome {
             state: PersistedState::default(),
-            warning: None,
+            warning: Some(format!(
+                "GUI state version {} is newer than supported version {}; using defaults",
+                state.version, STATE_VERSION
+            )),
         },
         Err(error) => LoadOutcome {
             state: PersistedState::default(),
-            warning: Some(format!("Could not read GUI settings: {error}")),
+            warning: Some(format!("Could not parse GUI settings: {error}")),
         },
     }
 }
 
 pub fn save_state(path: &Path, state: &PersistedState) -> Result<(), String> {
-    let parent = path
-        .parent()
-        .ok_or_else(|| "GUI state path has no parent directory".to_string())?;
-    fs::create_dir_all(parent).map_err(|error| error.to_string())?;
+    save_state_with_elevation(path, state, &rbu_win32::Win32Elevation::new())
+}
+
+pub fn save_state_with_elevation(
+    path: &Path,
+    state: &PersistedState,
+    _elevation: &dyn ElevationService,
+) -> Result<(), String> {
     let json = serde_json::to_vec_pretty(state).map_err(|error| error.to_string())?;
     let temporary = path.with_extension("json.tmp");
-    fs::write(&temporary, json).map_err(|error| error.to_string())?;
-    if let Err(error) = fs::rename(&temporary, path) {
-        // A reader that still holds the file open can block the replace; fall
-        // back to remove-then-rename so the state is at least persisted.
-        let _ = fs::remove_file(path);
-        if let Err(fallback) = fs::rename(&temporary, path) {
-            let _ = fs::remove_file(&temporary);
-            return Err(format!("{error} ({fallback})"));
-        }
-    }
-    Ok(())
+    write_atomic_user_file(path, &temporary, &json).map_err(|error| error.to_string())
 }
 
 #[cfg(test)]
 mod tests {
     use super::{
-        load_state, save_state, PersistedState, SearchEngine, ThemeSetting, TreemapScale,
+        save_state_with_elevation, PersistedState, SearchEngine, ThemeSetting, TreemapScale,
         WindowPlacement,
     };
     use crate::state::filters::Filters;
     use crate::state::table_prefs::{ColumnVisibility, GroupBy};
     use rbu_win32::monitor::ScreenRect;
     use std::collections::{BTreeMap, BTreeSet};
+    use std::path::Path;
+
+    fn save_for_test(path: &Path, state: &PersistedState) -> Result<(), String> {
+        save_state_with_elevation(path, state, &crate::test_support::FakeElevation(false))
+    }
+
+    fn load_for_test(path: &Path) -> super::LoadOutcome {
+        super::load_state_with_elevation(path, &crate::test_support::FakeElevation(false))
+    }
 
     fn placement() -> WindowPlacement {
         WindowPlacement {
@@ -561,8 +577,8 @@ mod tests {
             ..PersistedState::default()
         };
         state.notes.insert("app".into(), "note".into());
-        save_state(&path, &state).unwrap();
-        let loaded = load_state(&path);
+        save_for_test(&path, &state).unwrap();
+        let loaded = load_for_test(&path);
         assert!(loaded.warning.is_none());
         assert_eq!(loaded.state, state);
         assert_eq!(loaded.state.hidden_app_ids.len(), 2);
@@ -573,14 +589,14 @@ mod tests {
     fn overwrites_existing_settings_file() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("gui-state.json");
-        save_state(&path, &PersistedState::default()).unwrap();
+        save_for_test(&path, &PersistedState::default()).unwrap();
         let second = PersistedState {
             theme: ThemeSetting::Dark,
             show_treemap: false,
             ..PersistedState::default()
         };
-        save_state(&path, &second).unwrap();
-        let loaded = load_state(&path);
+        save_for_test(&path, &second).unwrap();
+        let loaded = load_for_test(&path);
         assert!(loaded.warning.is_none());
         assert_eq!(loaded.state, second);
         assert!(!path.with_extension("json.tmp").exists());
@@ -598,8 +614,8 @@ mod tests {
             ]),
             ..PersistedState::default()
         };
-        save_state(&path, &state).unwrap();
-        let loaded = load_state(&path);
+        save_for_test(&path, &state).unwrap();
+        let loaded = load_for_test(&path);
         assert!(loaded.warning.is_none());
         assert_eq!(loaded.state.protected_ids, state.protected_ids);
         assert_eq!(loaded.state.quiet_overrides, state.quiet_overrides);
@@ -618,7 +634,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("gui-state.json");
         std::fs::write(&path, r#"{"version":1,"theme":"light"}"#).unwrap();
-        let loaded = load_state(&path);
+        let loaded = load_for_test(&path);
         assert!(loaded.warning.is_none());
         assert!(loaded.state.protected_ids.is_empty());
         assert!(loaded.state.quiet_overrides.is_empty());
@@ -629,7 +645,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("gui-state.json");
         std::fs::write(&path, r#"{"version":1,"theme":"dark"}"#).unwrap();
-        let loaded = load_state(&path);
+        let loaded = load_for_test(&path);
         assert!(loaded.warning.is_none());
         assert_eq!(loaded.state.sidebar_width, super::SIDEBAR_WIDTH_DEFAULT);
         assert!(!loaded.state.sidebar_collapsed);
@@ -648,8 +664,8 @@ mod tests {
             classic_bcu_row_tint: true,
             ..PersistedState::default()
         };
-        save_state(&path, &state).unwrap();
-        let loaded = load_state(&path);
+        save_for_test(&path, &state).unwrap();
+        let loaded = load_for_test(&path);
         assert!(loaded.warning.is_none());
         assert_eq!(loaded.state, state);
 
@@ -658,7 +674,7 @@ mod tests {
             r#"{"version":1,"sidebar_width":9999.0,"inspector_width":-12.0}"#,
         )
         .unwrap();
-        let clamped = load_state(&path);
+        let clamped = load_for_test(&path);
         assert_eq!(clamped.state.sidebar_width, super::SIDEBAR_WIDTH_MAX);
         assert_eq!(clamped.state.inspector_width, super::INSPECTOR_WIDTH_MIN);
 
@@ -677,7 +693,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("gui-state.json");
         std::fs::write(&path, r#"{"version":1,"theme":"system"}"#).unwrap();
-        let loaded = load_state(&path);
+        let loaded = load_for_test(&path);
         assert!(loaded.warning.is_none());
         assert_eq!(loaded.state.treemap_scale, TreemapScale::Linear);
         assert!(!loaded.state.treemap_hide_games);
@@ -691,8 +707,8 @@ mod tests {
             create_restore_point: false,
             ..PersistedState::default()
         };
-        save_state(&path, &state).unwrap();
-        let loaded = load_state(&path);
+        save_for_test(&path, &state).unwrap();
+        let loaded = load_for_test(&path);
         assert!(loaded.warning.is_none());
         assert_eq!(loaded.state, state);
         assert!(!loaded.state.create_restore_point);
@@ -708,7 +724,7 @@ mod tests {
         // A file written before the preference existed must not read as "off":
         // `bool::default()` is false, so the field carries its own serde default.
         std::fs::write(&path, r#"{"version":1,"theme":"dark"}"#).unwrap();
-        let loaded = load_state(&path);
+        let loaded = load_for_test(&path);
         assert!(loaded.warning.is_none());
         assert!(loaded.state.create_restore_point);
         assert!(PersistedState::default().create_restore_point);
@@ -722,8 +738,8 @@ mod tests {
             kill_locking: true,
             ..PersistedState::default()
         };
-        save_state(&path, &state).unwrap();
-        let loaded = load_state(&path);
+        save_for_test(&path, &state).unwrap();
+        let loaded = load_for_test(&path);
         assert!(loaded.warning.is_none());
         assert_eq!(loaded.state, state);
         assert!(loaded.state.kill_locking);
@@ -737,7 +753,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("gui-state.json");
         std::fs::write(&path, r#"{"version":1,"theme":"dark"}"#).unwrap();
-        let loaded = load_state(&path);
+        let loaded = load_for_test(&path);
         assert!(loaded.warning.is_none());
         // The built-in default stays off; a legacy file must not opt the user in.
         assert!(!loaded.state.kill_locking);
@@ -755,8 +771,8 @@ mod tests {
             backup_registry: false,
             ..PersistedState::default()
         };
-        save_state(&path, &state).unwrap();
-        let loaded = load_state(&path);
+        save_for_test(&path, &state).unwrap();
+        let loaded = load_for_test(&path);
         assert!(loaded.warning.is_none());
         assert_eq!(loaded.state, state);
         assert!(!loaded.state.quiet);
@@ -779,7 +795,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("gui-state.json");
         std::fs::write(&path, r#"{"version":1}"#).unwrap();
-        let loaded = load_state(&path);
+        let loaded = load_for_test(&path);
         assert!(loaded.warning.is_none());
         assert!(loaded.state.quiet);
         assert!(!loaded.state.kill_locking);
@@ -798,7 +814,7 @@ mod tests {
             r#"{"version":1,"theme":"dark","show_treemap":false,"last_tab":"applications"}"#,
         )
         .unwrap();
-        let loaded = load_state(&path);
+        let loaded = load_for_test(&path);
         assert!(loaded.warning.is_none());
         assert_eq!(loaded.state.theme, ThemeSetting::Dark);
         assert!(!loaded.state.show_treemap);
@@ -1054,7 +1070,7 @@ mod tests {
     #[test]
     fn missing_file_uses_defaults() {
         let dir = tempfile::tempdir().unwrap();
-        let loaded = load_state(&dir.path().join("missing.json"));
+        let loaded = load_for_test(&dir.path().join("missing.json"));
         assert_eq!(loaded.state, PersistedState::default());
         assert_eq!(loaded.state.group_by, GroupBy::None);
         assert!(!loaded.state.classic_bcu_row_tint);
@@ -1067,7 +1083,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("gui-state.json");
         std::fs::write(&path, "{not json").unwrap();
-        let loaded = load_state(&path);
+        let loaded = load_for_test(&path);
         assert_eq!(loaded.state, PersistedState::default());
         assert!(loaded.warning.is_some());
     }
@@ -1081,8 +1097,8 @@ mod tests {
             notes: BTreeMap::from([("x".into(), "y".into())]),
             ..PersistedState::default()
         };
-        save_state(&path, &state).unwrap();
-        let loaded = load_state(&path);
+        save_for_test(&path, &state).unwrap();
+        let loaded = load_for_test(&path);
         assert!(loaded.warning.is_some());
         assert!(loaded.state.notes.is_empty());
     }
@@ -1116,7 +1132,7 @@ mod tests {
     fn flat_grouping_is_the_first_run_default_and_saved_choices_are_preserved() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("gui-state.json");
-        let fresh = load_state(&path).state;
+        let fresh = load_for_test(&path).state;
         assert_eq!(fresh.group_by, GroupBy::None);
         assert_eq!(fresh.sort.key, crate::state::sort::SortKey::Name);
         assert!(fresh.sort.ascending && fresh.filters.hide_system);
@@ -1127,17 +1143,17 @@ mod tests {
             classic_bcu_row_tint: true,
             ..fresh
         };
-        save_state(&path, &recent).unwrap();
-        assert_eq!(load_state(&path).state, recent);
+        save_for_test(&path, &recent).unwrap();
+        assert_eq!(load_for_test(&path).state, recent);
         let custom = PersistedState {
             group_by: GroupBy::InstallDate,
             classic_bcu_row_tint: false,
             ..PersistedState::default()
         };
-        save_state(&path, &custom).unwrap();
-        assert_eq!(load_state(&path).state, custom);
+        save_for_test(&path, &custom).unwrap();
+        assert_eq!(load_for_test(&path).state, custom);
         std::fs::write(&path, r#"{"version":1,"group_by":"none"}"#).unwrap();
-        assert_eq!(load_state(&path).state.group_by, GroupBy::None);
+        assert_eq!(load_for_test(&path).state.group_by, GroupBy::None);
     }
 
     #[test]
@@ -1150,7 +1166,7 @@ mod tests {
             r#"{"version":1,"theme":"dark","sidebar_width":288.0,"show_treemap":true}"#,
         )
         .unwrap();
-        let loaded = load_state(&path);
+        let loaded = load_for_test(&path);
         assert!(loaded.warning.is_none());
         assert_eq!(loaded.state.version, super::STATE_VERSION);
         assert_eq!(loaded.state.treemap_height, super::TREEMAP_HEIGHT_DEFAULT);
@@ -1176,8 +1192,8 @@ mod tests {
             },
             ..PersistedState::default()
         };
-        save_state(&path, &state).unwrap();
-        let loaded = load_state(&path);
+        save_for_test(&path, &state).unwrap();
+        let loaded = load_for_test(&path);
         assert!(loaded.warning.is_none());
         assert_eq!(loaded.state.version, super::STATE_VERSION);
         assert_eq!(loaded.state, state);
@@ -1188,7 +1204,7 @@ mod tests {
             r#"{"version":1,"treemap_height":9999.0,"group_by":"install_date","column_visibility":{"boot":false}}"#,
         )
         .unwrap();
-        let clamped = load_state(&path);
+        let clamped = load_for_test(&path);
         assert_eq!(clamped.state.treemap_height, super::TREEMAP_HEIGHT_MAX);
         assert_eq!(clamped.state.group_by, GroupBy::InstallDate);
         assert!(!clamped.state.column_visibility.boot);
@@ -1199,7 +1215,7 @@ mod tests {
 
         std::fs::write(&path, r#"{"version":1,"treemap_height":12.0}"#).unwrap();
         assert_eq!(
-            load_state(&path).state.treemap_height,
+            load_for_test(&path).state.treemap_height,
             super::TREEMAP_HEIGHT_MIN
         );
 
@@ -1250,8 +1266,8 @@ mod tests {
             ],
             ..PersistedState::default()
         };
-        save_state(&path, &state).unwrap();
-        let loaded = load_state(&path);
+        save_for_test(&path, &state).unwrap();
+        let loaded = load_for_test(&path);
         assert!(loaded.warning.is_none());
         assert_eq!(
             loaded.state.custom_portable_folders,
@@ -1262,7 +1278,10 @@ mod tests {
 
         // A pre-phase-3 state file has no such key and loads with an empty list.
         std::fs::write(&path, r#"{"version":1}"#).unwrap();
-        assert!(load_state(&path).state.custom_portable_folders.is_empty());
+        assert!(load_for_test(&path)
+            .state
+            .custom_portable_folders
+            .is_empty());
     }
 
     #[test]
@@ -1295,8 +1314,8 @@ mod tests {
             "app-1".into(),
             BTreeSet::from([AppTag::Safe, AppTag::Bloatware]),
         );
-        save_state(&path, &state).unwrap();
-        let loaded = load_state(&path);
+        save_for_test(&path, &state).unwrap();
+        let loaded = load_for_test(&path);
         assert!(loaded.warning.is_none());
         assert_eq!(loaded.state, state);
         let json = std::fs::read_to_string(&path).unwrap();
@@ -1305,7 +1324,7 @@ mod tests {
 
         // Old settings files get defaults, including flash_taskbar = true.
         std::fs::write(&path, r#"{"version":1}"#).unwrap();
-        let old = load_state(&path).state;
+        let old = load_for_test(&path).state;
         assert_eq!(old.version, 1);
         assert_eq!(old.parallel_non_msi, 1);
         assert!(old.flash_taskbar);
@@ -1320,7 +1339,7 @@ mod tests {
                 format!(r#"{{"version":1,"parallel_non_msi":{raw}}}"#),
             )
             .unwrap();
-            assert_eq!(load_state(&path).state.parallel_non_msi, expected);
+            assert_eq!(load_for_test(&path).state.parallel_non_msi, expected);
         }
     }
 
@@ -1333,7 +1352,7 @@ mod tests {
         let path = dir.path().join("gui-state.json");
         std::fs::write(&path, r#"{"version":1}"#).unwrap();
         assert_eq!(
-            load_state(&path).state.search_engine,
+            load_for_test(&path).state.search_engine,
             SearchEngine::BrowserDefault
         );
 
@@ -1363,5 +1382,36 @@ mod tests {
         assert!(SearchEngine::ALL
             .iter()
             .any(|engine| engine.label() == "Google"));
+    }
+
+    #[test]
+    fn settings_round_trip_is_atomic_and_succeeds_when_elevated() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("gui-state.json");
+        let old = PersistedState {
+            quiet: false,
+            ..PersistedState::default()
+        };
+        let new = PersistedState {
+            quiet: true,
+            ..PersistedState::default()
+        };
+        save_for_test(&path, &old).unwrap();
+        save_for_test(&path, &new).unwrap();
+        assert_eq!(load_for_test(&path).state.quiet, new.quiet);
+        assert!(!path.with_extension("json.tmp").exists());
+
+        let elevation = crate::test_support::FakeElevation(true);
+        save_state_with_elevation(&path, &old, &elevation).unwrap();
+        assert_eq!(
+            super::load_state_with_elevation(&path, &elevation)
+                .state
+                .quiet,
+            old.quiet
+        );
+        assert!(!path.with_extension("json.tmp").exists());
+        let loaded = super::load_state_with_elevation(&path, &elevation);
+        assert!(loaded.warning.is_none());
+        assert_eq!(loaded.state.quiet, old.quiet);
     }
 }

@@ -9,7 +9,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use crate::command::{
-    parse_command, quiet_override_tokens, validate_uninstall_command, CommandSpec,
+    normalize_msiexec_uninstall_switch, parse_command, quiet_override_tokens,
+    validate_uninstall_command, CommandArgument, CommandSpec,
 };
 use crate::hooks::{run_hook_cancellable, validate_hook, HookConfig, HookPhase};
 use crate::model::{AppEntry, AppSource, InstallerType};
@@ -22,6 +23,7 @@ use crate::runner::process::{
     AppxRemover, CancelSignal, CancellationToken, LockingProcess, ProcessControl, ProcessLauncher,
     ProcessOutcome, RunnerError, Sleeper,
 };
+use crate::util::normalize_path_key;
 
 const POLL_INTERVAL: Duration = Duration::from_millis(250);
 const CONSENT_POLL: Duration = Duration::from_millis(50);
@@ -55,6 +57,12 @@ const SILENT_FLAGS: &[&str] = &[
 
 fn is_silent_argument(argument: &str) -> bool {
     let token = argument.trim_matches(|ch: char| ch == '"' || ch == '\'');
+    let bare = token.trim_start_matches(['-', '/']);
+    // NSIS is case-sensitive about its slash switch; `-s` remains the
+    // case-insensitive Squirrel/Electron silent flag.
+    if token.starts_with('/') && bare.eq_ignore_ascii_case("s") {
+        return bare == "S";
+    }
     let lowered = token.to_ascii_lowercase();
     let lowered = lowered.trim_start_matches(['-', '/']);
     SILENT_FLAGS.iter().any(|flag| {
@@ -244,6 +252,7 @@ impl UninstallQueue {
             terminate_requests: Mutex::new(HashSet::new()),
             active_processes: Mutex::new(HashSet::new()),
             active_tokens: Mutex::new(HashMap::new()),
+            removed_uninstallers: Mutex::new(HashSet::new()),
             results: Mutex::new((0..apps.len()).map(|_| None).collect()),
             options: options.clone(),
             deps,
@@ -608,7 +617,7 @@ fn run_one_inner(shared: &Arc<Shared>, index: usize, app: &AppEntry, token: &Can
         return;
     }
 
-    let (command, interactive) = match command_for(app, shared) {
+    let (mut command, interactive) = match command_for(app, shared) {
         Ok(value) => value,
         Err(message) => {
             let result = result_for(app, QueueItemStatus::Skipped, 0, Some(message));
@@ -616,6 +625,18 @@ fn run_one_inner(shared: &Arc<Shared>, index: usize, app: &AppEntry, token: &Can
             return;
         }
     };
+    let chromium = quirks::resolve_quirk(app).is_some_and(|rule| rule.id == "chromium");
+    let chromium_force = chromium
+        && command
+            .arguments
+            .iter()
+            .any(|argument| argument.as_str().eq_ignore_ascii_case("--force-uninstall"));
+    if chromium_force {
+        command
+            .arguments
+            .retain(|argument| !argument.as_str().eq_ignore_ascii_case("--force-uninstall"));
+    }
+    let uninstaller_keys = shared.uninstaller_keys(&command.program);
     let quirk = quirks::resolve_quirk(app);
     // Only a path we can address at exit time counts as removal evidence. A
     // bare executable name resolved via PATH stays unknown rather than becoming
@@ -624,15 +645,23 @@ fn run_one_inner(shared: &Arc<Shared>, index: usize, app: &AppEntry, token: &Can
         || shared.deps.fs.exists(&command.program))
     .then(|| command.program.clone());
 
-    if let Err(reason) = shared.acquire_locks(app) {
-        let status = if shared.aborted() {
-            QueueItemStatus::Cancelled
-        } else {
-            QueueItemStatus::Skipped
-        };
-        let result = result_for(app, status, 0, Some(reason));
-        finish_result(shared, index, result);
-        return;
+    let processes_absent = match shared.acquire_locks(app) {
+        Ok(absent) => absent,
+        Err(reason) => {
+            let status = if shared.aborted() {
+                QueueItemStatus::Cancelled
+            } else {
+                QueueItemStatus::Skipped
+            };
+            let result = result_for(app, status, 0, Some(reason));
+            finish_result(shared, index, result);
+            return;
+        }
+    };
+    if chromium_force && processes_absent {
+        command
+            .arguments
+            .push(CommandArgument::Quoted("--force-uninstall".into()));
     }
 
     if let Err(message) = run_pre_hook(shared, app, token) {
@@ -724,6 +753,12 @@ fn run_one_inner(shared: &Arc<Shared>, index: usize, app: &AppEntry, token: &Can
                             }
                             _ => None,
                         };
+                        if matches!(
+                            status,
+                            QueueItemStatus::Succeeded | QueueItemStatus::RebootRequired
+                        ) {
+                            shared.record_removed_uninstaller(&uninstaller_keys);
+                        }
                         let result = result_for(app, status, attempt, message).with_exit(code);
                         finish_result(shared, index, result);
                         return;
@@ -745,6 +780,7 @@ fn run_one_inner(shared: &Arc<Shared>, index: usize, app: &AppEntry, token: &Can
                             return;
                         }
                         if verified {
+                            shared.record_removed_uninstaller(&uninstaller_keys);
                             let result = result_for(
                                 app,
                                 QueueItemStatus::Succeeded,
@@ -1062,10 +1098,23 @@ fn command_for(app: &AppEntry, shared: &Shared) -> Result<(CommandSpec, bool), S
 
     let parsed = validate_uninstall_command(raw, shared.deps.fs.as_ref())
         .map_err(|error| format!("unsafe uninstall command: {error}"))?;
+    let parsed = if shared.options.quiet {
+        let mut normalized = normalize_msiexec_uninstall_switch(&parsed);
+        if normalized.program != parsed.program {
+            normalized.program_exists = shared.deps.fs.exists(&normalized.program)
+                && !shared.deps.fs.is_dir(&normalized.program);
+        }
+        normalized
+    } else {
+        parsed
+    };
     if !parsed.program_exists
         && parsed.program.components().count() > 1
         && !parsed.program.as_os_str().to_string_lossy().contains('%')
     {
+        if shared.uninstaller_was_removed(&parsed.program) {
+            return Err("Already removed by earlier uninstall in this queue".into());
+        }
         return Err(format!(
             "uninstaller not found: {}",
             parsed.program.display()
@@ -1387,6 +1436,7 @@ struct Shared {
     terminate_requests: Mutex<HashSet<String>>,
     active_processes: Mutex<HashSet<String>>,
     active_tokens: Mutex<HashMap<String, CancellationToken>>,
+    removed_uninstallers: Mutex<HashSet<String>>,
     results: Mutex<Vec<Option<QueueResult>>>,
     options: UninstallOptions,
     deps: RunnerDeps,
@@ -1571,13 +1621,40 @@ impl Shared {
         }
     }
 
+    fn uninstaller_keys(&self, program: &Path) -> Vec<String> {
+        let mut keys = vec![normalize_path_key(program)];
+        if let Ok(canonical) = self.deps.fs.canonicalize(program) {
+            let key = normalize_path_key(&canonical);
+            if !keys.contains(&key) {
+                keys.push(key);
+            }
+        }
+        keys
+    }
+
+    fn record_removed_uninstaller(&self, keys: &[String]) {
+        lock(&self.removed_uninstallers).extend(keys.iter().cloned());
+    }
+
+    fn uninstaller_was_removed(&self, program: &Path) -> bool {
+        let removed = lock(&self.removed_uninstallers);
+        if removed.contains(&normalize_path_key(program)) {
+            return true;
+        }
+        self.deps
+            .fs
+            .canonicalize(program)
+            .ok()
+            .is_some_and(|canonical| removed.contains(&normalize_path_key(&canonical)))
+    }
+
     /// Take the locks the uninstall needs. On failure the reason is returned
     /// instead of being emitted as an extra event: `run_one` is the single owner
     /// of the terminal `AppFinished` event, so the wizard never counts one app
     /// twice.
-    fn acquire_locks(&self, app: &AppEntry) -> Result<(), String> {
+    fn acquire_locks(&self, app: &AppEntry) -> Result<bool, String> {
         let Some(location) = app.install_location.as_ref() else {
-            return Ok(());
+            return Ok(false);
         };
         let processes = self
             .deps
@@ -1585,7 +1662,7 @@ impl Shared {
             .find_locking(location)
             .map_err(|error| format!("could not inspect locking processes: {error}"))?;
         if processes.is_empty() {
-            return Ok(());
+            return Ok(true);
         }
 
         let kill = if self.options.auto_kill_locking_processes {
@@ -1623,7 +1700,15 @@ impl Shared {
                 }
             }
         }
-        Ok(())
+        let remaining = self
+            .deps
+            .process_control
+            .find_locking(location)
+            .map_err(|error| format!("could not inspect locking processes: {error}"))?;
+        if !remaining.is_empty() {
+            return Err("locking processes were not released".into());
+        }
+        Ok(true)
     }
 
     fn wait_for_consent(&self, app: &AppEntry, _processes: &[LockingProcess]) -> Consent {
@@ -1745,6 +1830,8 @@ mod tests {
                 "{argument} must be recognized as a silent flag"
             );
         }
+        assert!(!is_silent_argument("/s"));
+        assert!(is_silent_argument("-s"));
         assert!(!is_silent_argument("/repair"));
     }
 }

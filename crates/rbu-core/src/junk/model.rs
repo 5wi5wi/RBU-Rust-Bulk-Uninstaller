@@ -115,6 +115,78 @@ pub struct JunkCandidate {
 pub struct JunkFailure {
     pub label: String,
     pub message: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<ScanWarningReason>,
+}
+
+impl JunkFailure {
+    pub fn new(label: impl Into<String>, message: impl Into<String>) -> Self {
+        Self {
+            label: label.into(),
+            message: message.into(),
+            scope: None,
+            reason: None,
+        }
+    }
+
+    pub fn warning(
+        scope: impl Into<String>,
+        location: impl Into<String>,
+        reason: ScanWarningReason,
+        detail: impl Into<String>,
+    ) -> Self {
+        Self {
+            label: location.into(),
+            message: detail.into(),
+            scope: Some(scope.into()),
+            reason: Some(reason),
+        }
+    }
+
+    pub fn requires_administrator(&self) -> bool {
+        matches!(self.reason, Some(ScanWarningReason::RequiresAdministrator))
+            || (matches!(self.reason, Some(ScanWarningReason::AccessDenied))
+                && self
+                    .scope
+                    .as_deref()
+                    .is_some_and(|scope| scope.contains("Machine")))
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ScanWarningReason {
+    RequiresAdministrator,
+    AccessDenied,
+    IoError,
+    Timeout,
+    ReparsePoint,
+    Changed,
+    Other,
+}
+
+impl ScanWarningReason {
+    pub fn from_io(error: &std::io::Error) -> Self {
+        match error.kind() {
+            std::io::ErrorKind::PermissionDenied => Self::AccessDenied,
+            std::io::ErrorKind::TimedOut => Self::Timeout,
+            _ => Self::IoError,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::RequiresAdministrator => "requires administrator",
+            Self::AccessDenied => "access denied",
+            Self::IoError => "I/O error",
+            Self::Timeout => "timed out",
+            Self::ReparsePoint => "redirected folder skipped",
+            Self::Changed => "changed during scan",
+            Self::Other => "scan failed",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]

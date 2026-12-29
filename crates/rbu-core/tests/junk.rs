@@ -143,6 +143,45 @@ impl FileRemover for LockedRemover {
     }
 }
 
+/// Simulates the target vanishing between the snapshot check and delete.
+struct VanishRemover;
+
+impl FileRemover for VanishRemover {
+    fn remove(&self, path: &Path, _mode: DeleteMode) -> Result<RemoveOutcome, RemoveError> {
+        if path.is_dir() {
+            let _ = std::fs::remove_dir_all(path);
+        } else {
+            let _ = std::fs::remove_file(path);
+        }
+        Err(RemoveError::new(
+            2,
+            "the system cannot find the file specified",
+        ))
+    }
+}
+
+struct VanishRegistryWriter {
+    registry: Arc<MockRegistry>,
+}
+
+impl RegistryWriter for VanishRegistryWriter {
+    fn delete_tree(&self, key: &RegistryKey) -> Result<(), RegistryError> {
+        self.registry.entries.lock().unwrap().remove(key);
+        Err(RegistryError::new(
+            2,
+            "the system cannot find the file specified",
+        ))
+    }
+}
+
+struct DeniedRegistryWriter;
+
+impl RegistryWriter for DeniedRegistryWriter {
+    fn delete_tree(&self, _key: &RegistryKey) -> Result<(), RegistryError> {
+        Err(RegistryError::new(5, "access is denied"))
+    }
+}
+
 /// Recycle Bin refuses the locked tree, but a permanent delete still succeeds.
 struct RecycleFailsPermanentSucceeds;
 
@@ -1628,4 +1667,148 @@ fn permanent_retry_runs_before_scheduling_for_reboot() {
             && result.message.contains("deleted permanently")));
     assert!(!cleaned.reboot_recommended());
     assert!(deleter.scheduled.lock().unwrap().is_empty());
+}
+
+#[test]
+fn not_found_file_remove_is_reconciled_only_when_the_target_is_gone() {
+    let (_temp, paths, app, fs, registry, shortcuts, _install) = fixture();
+    let scanner = JunkScanner::new(fs.clone(), registry.clone(), shortcuts, paths.clone());
+    let report = scanner.scan(std::slice::from_ref(&app), &[]);
+    let candidates: Vec<_> = report
+        .candidates
+        .iter()
+        .filter(|candidate| {
+            matches!(
+                candidate.kind,
+                JunkKind::InstallDirectory | JunkKind::StartMenuShortcut
+            )
+        })
+        .cloned()
+        .collect();
+    let engine = CleanupEngine::new(
+        fs,
+        registry,
+        Arc::new(TestRegistryWriter::default()),
+        Arc::new(VanishRemover),
+        Arc::new(MemoryWriter::default()),
+        paths,
+        CleanupOptions::default(),
+    );
+    let cleaned = engine.run(&candidates, std::slice::from_ref(&app), &[]);
+    assert!(!cleaned.results.is_empty());
+    assert!(
+        cleaned
+            .results
+            .iter()
+            .all(|result| result.status == CleanupStatus::Cleaned
+                && result.message == "already absent"),
+        "{cleaned:?}"
+    );
+    assert_eq!(cleaned.summary().failed, 0);
+
+    let (_temp, paths, app, fs, registry, shortcuts, _install) = fixture();
+    let scanner = JunkScanner::new(fs.clone(), registry.clone(), shortcuts, paths.clone());
+    let report = scanner.scan(std::slice::from_ref(&app), &[]);
+    let candidates: Vec<_> = report
+        .candidates
+        .iter()
+        .filter(|candidate| {
+            matches!(
+                candidate.kind,
+                JunkKind::InstallDirectory | JunkKind::StartMenuShortcut
+            )
+        })
+        .cloned()
+        .collect();
+    let engine = CleanupEngine::new(
+        fs,
+        registry,
+        Arc::new(TestRegistryWriter::default()),
+        Arc::new(LockedRemover { code: 5 }),
+        Arc::new(MemoryWriter::default()),
+        paths,
+        CleanupOptions::default(),
+    );
+    let denied = engine.run(&candidates, std::slice::from_ref(&app), &[]);
+    assert!(
+        denied
+            .results
+            .iter()
+            .any(|result| result.status == CleanupStatus::Failed),
+        "{denied:?}"
+    );
+    assert!(!denied
+        .results
+        .iter()
+        .any(|result| result.message == "already absent"));
+}
+
+#[test]
+fn not_found_registry_delete_is_reconciled_only_after_key_is_absent() {
+    let (temp, paths, app, fs, registry, shortcuts, _install) = fixture();
+    let scanner = JunkScanner::new(fs.clone(), registry.clone(), shortcuts, paths.clone());
+    let report = scanner.scan(std::slice::from_ref(&app), &[]);
+    let candidate = report
+        .candidates
+        .iter()
+        .find(|candidate| candidate.kind == JunkKind::UninstallRegistryKey)
+        .cloned()
+        .expect("uninstall registry key candidate");
+    let engine = CleanupEngine::new(
+        fs.clone(),
+        registry.clone(),
+        Arc::new(VanishRegistryWriter {
+            registry: registry.clone(),
+        }),
+        Arc::new(TestRemover::default()),
+        Arc::new(MemoryWriter::default()),
+        paths.clone(),
+        CleanupOptions {
+            backup_root: Some(temp.path().join("backup")),
+            ..CleanupOptions::default()
+        },
+    );
+    let cleaned = engine.run(
+        std::slice::from_ref(&candidate),
+        std::slice::from_ref(&app),
+        &[],
+    );
+    assert_eq!(cleaned.results.len(), 1);
+    assert_eq!(cleaned.results[0].status, CleanupStatus::Cleaned);
+    assert_eq!(cleaned.results[0].message, "already absent");
+    assert!(!registry
+        .key_exists(candidate.registry_key.as_ref().unwrap())
+        .unwrap());
+
+    let (_temp, paths, app, fs, registry, shortcuts, _install) = fixture();
+    let scanner = JunkScanner::new(fs.clone(), registry.clone(), shortcuts, paths.clone());
+    let report = scanner.scan(std::slice::from_ref(&app), &[]);
+    let candidate = report
+        .candidates
+        .iter()
+        .find(|candidate| candidate.kind == JunkKind::UninstallRegistryKey)
+        .cloned()
+        .expect("uninstall registry key candidate");
+    let engine = CleanupEngine::new(
+        fs,
+        registry.clone(),
+        Arc::new(DeniedRegistryWriter),
+        Arc::new(TestRemover::default()),
+        Arc::new(MemoryWriter::default()),
+        paths,
+        CleanupOptions {
+            backup_root: Some(_temp.path().join("backup")),
+            ..CleanupOptions::default()
+        },
+    );
+    let denied = engine.run(
+        std::slice::from_ref(&candidate),
+        std::slice::from_ref(&app),
+        &[],
+    );
+    assert_eq!(denied.results.len(), 1);
+    assert_eq!(denied.results[0].status, CleanupStatus::Failed);
+    assert!(registry
+        .key_exists(candidate.registry_key.as_ref().unwrap())
+        .unwrap());
 }

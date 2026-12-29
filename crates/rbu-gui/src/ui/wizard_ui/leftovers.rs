@@ -5,6 +5,7 @@ mod contents;
 
 use super::*;
 use crate::state::wizard::LeftoverGroup;
+use rbu_core::JunkFailure;
 
 /// What a manual-review row asked for this frame.
 ///
@@ -151,6 +152,7 @@ pub(super) fn toolbar(ui: &mut Ui, wizard: &mut WizardState) {
 
 /// Returns true while no results list should be shown.
 fn finder(ui: &mut Ui, wizard: &mut WizardState, commands: &Sender<GuiCommand>) -> bool {
+    let tokens = *theme::tokens(ui);
     if wizard.leftovers.is_empty() {
         search_heading(ui, wizard);
     }
@@ -208,9 +210,7 @@ fn finder(ui: &mut Ui, wizard: &mut WizardState, commands: &Sender<GuiCommand>) 
         if wizard.leftover_failures.is_empty() {
             ui.label("No matching leftovers found in the locations checked.");
         } else {
-            for failure in &wizard.leftover_failures {
-                notice(ui, Tone::Warning, &failure.message);
-            }
+            failure_warning(ui, &wizard.leftover_failures, &tokens);
         }
         if secondary_button(ui, "Close").clicked() {
             wizard.close();
@@ -380,16 +380,7 @@ pub(super) fn show(
                 "No apps uninstalled successfully, so leftovers were not scanned.",
             );
         } else if !wizard.leftover_failures.is_empty() {
-            notice(
-                ui,
-                Tone::Warning,
-                "No matches in the locations checked. The scan was incomplete.",
-            );
-            ScrollArea::vertical().max_height(150.0).show(ui, |ui| {
-                for failure in &wizard.leftover_failures {
-                    ui.label(format!("{}: {}", failure.label, failure.message));
-                }
-            });
+            failure_warning(ui, &wizard.leftover_failures, &tokens);
         } else if wizard.startup_review.is_some() {
             ui.label("No matching leftovers found in the locations checked.");
         } else if !wizard.linked_startup.is_empty() {
@@ -620,18 +611,7 @@ pub(super) fn show(
     }
     if !wizard.leftover_failures.is_empty() {
         ui.add_space(2.0);
-        notice(
-            ui,
-            Tone::Warning,
-            "Some leftover locations could not be scanned.",
-        );
-        for failure in &wizard.leftover_failures {
-            ui.label(
-                RichText::new(format!("{}: {}", failure.label, failure.message))
-                    .size(11.0)
-                    .color(tokens.warning),
-            );
-        }
+        failure_warning(ui, &wizard.leftover_failures, &tokens);
     }
     if let Some((id, index)) = entry_toggle {
         wizard.toggle_entry(&id, index);
@@ -820,6 +800,63 @@ fn folder_summary(items: &[rbu_core::JunkCandidate]) -> Option<String> {
             format_size(Some(bytes))
         )
     })
+}
+
+fn warning_summary(failures: &[JunkFailure]) -> &'static str {
+    if !failures.is_empty() && failures.iter().all(JunkFailure::requires_administrator) {
+        "Some machine-wide locations require administrator privileges to scan"
+    } else {
+        "Some leftover locations could not be scanned."
+    }
+}
+
+fn warning_headline(failure: &JunkFailure) -> String {
+    let reason = failure
+        .reason
+        .map(|reason| reason.label())
+        .unwrap_or("scan failed");
+    match failure.scope.as_deref() {
+        Some(scope) => format!("{} ({scope}) — {reason}", failure.label),
+        None => format!("{} — {reason}", failure.label),
+    }
+}
+
+fn failure_warning(ui: &mut Ui, failures: &[JunkFailure], tokens: &theme::Tokens) {
+    if failures.is_empty() {
+        return;
+    }
+    notice(ui, Tone::Warning, warning_summary(failures));
+    egui::CollapsingHeader::new(
+        RichText::new(format!("Details ({})", failures.len()))
+            .size(11.5)
+            .color(tokens.text),
+    )
+    .id_salt("leftover-scan-warning-details")
+    .default_open(false)
+    .show_background(false)
+    .show(ui, |ui| {
+        for failure in failures {
+            ui.add(
+                egui::Label::new(
+                    RichText::new(warning_headline(failure))
+                        .size(11.5)
+                        .color(tokens.warning),
+                )
+                .wrap(),
+            );
+            let reason = failure.reason.map(|reason| reason.label()).unwrap_or("");
+            if !failure.message.is_empty() && !failure.message.eq_ignore_ascii_case(reason) {
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(&failure.message)
+                            .size(11.0)
+                            .color(tokens.text_muted),
+                    )
+                    .wrap(),
+                );
+            }
+        }
+    });
 }
 
 fn show_details(
@@ -1026,7 +1063,7 @@ fn apply_manual_request(
 
 #[cfg(test)]
 mod tests {
-    use super::{disable_task_blocked, show};
+    use super::{disable_task_blocked, show, warning_summary};
     use crate::state::settings::ThemeSetting;
     use crate::state::wizard::{sample_candidate, WizardState};
     use crate::test_support::texts;
@@ -1219,6 +1256,72 @@ mod tests {
         assert!(!disable_task_blocked(None, true));
         assert!(!disable_task_blocked(Some(StartupScope::Machine), true));
         assert!(!disable_task_blocked(Some(StartupScope::User), true));
+    }
+
+    #[test]
+    fn leftover_scan_warnings_collapse_and_expand_with_scoped_details() {
+        use rbu_core::{JunkFailure, ScanWarningReason};
+        let machine_failures = vec![
+            JunkFailure::warning(
+                "Machine",
+                "Task Scheduler",
+                ScanWarningReason::RequiresAdministrator,
+                "Access is denied.",
+            ),
+            JunkFailure::warning(
+                "Machine",
+                "HKLM Run",
+                ScanWarningReason::AccessDenied,
+                "Access is denied.",
+            ),
+        ];
+        assert_eq!(
+            warning_summary(&machine_failures),
+            "Some machine-wide locations require administrator privileges to scan"
+        );
+        assert_eq!(
+            warning_summary(&[JunkFailure::warning(
+                "Files",
+                "C:\\Example",
+                ScanWarningReason::IoError,
+                "disk error",
+            )]),
+            "Some leftover locations could not be scanned."
+        );
+
+        let mut wizard = WizardState::default();
+        wizard.on_leftovers(
+            vec![sample_candidate(
+                "kept",
+                JunkKind::InstallDirectory,
+                ConfidenceLevel::Good,
+                false,
+            )],
+            machine_failures,
+        );
+        let ctx = context();
+        let (commands, _received) = mpsc::channel();
+        let collapsed = render(&ctx, &mut wizard, &commands);
+        let labels = texts(&collapsed.shapes);
+        assert!(labels.iter().any(|(text, _)| {
+            text == "Some machine-wide locations require administrator privileges to scan"
+        }));
+        assert!(labels.iter().any(|(text, _)| text == "Details (2)"));
+        assert!(!labels
+            .iter()
+            .any(|(text, _)| text == "Task Scheduler (Machine) — requires administrator"));
+
+        let details = text_center(&collapsed.shapes, "Details (2)");
+        let _ = click(&ctx, &mut wizard, &commands, details);
+        let expanded = render(&ctx, &mut wizard, &commands);
+        let labels = texts(&expanded.shapes);
+        assert!(labels
+            .iter()
+            .any(|(text, _)| text == "Task Scheduler (Machine) — requires administrator"));
+        assert!(labels
+            .iter()
+            .any(|(text, _)| text == "HKLM Run (Machine) — access denied"));
+        assert!(labels.iter().any(|(text, _)| text == "Access is denied."));
     }
 
     #[test]

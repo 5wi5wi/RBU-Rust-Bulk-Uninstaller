@@ -166,7 +166,8 @@ impl RestorePointService for FakeRestore {
 }
 
 struct FakeControl {
-    locks: Vec<LockingProcess>,
+    locks: Mutex<Vec<(Option<PathBuf>, LockingProcess)>>,
+    sticky: bool,
     uninspectable: bool,
     killed: Mutex<Vec<u32>>,
 }
@@ -174,7 +175,8 @@ struct FakeControl {
 impl FakeControl {
     fn empty() -> Arc<Self> {
         Arc::new(Self {
-            locks: Vec::new(),
+            locks: Mutex::new(Vec::new()),
+            sticky: false,
             uninspectable: false,
             killed: Mutex::new(Vec::new()),
         })
@@ -182,10 +184,51 @@ impl FakeControl {
 
     fn locking(pid: u32) -> Arc<Self> {
         Arc::new(Self {
-            locks: vec![LockingProcess {
-                pid,
-                name: "locker.exe".to_string(),
-            }],
+            locks: Mutex::new(vec![(
+                None,
+                LockingProcess {
+                    pid,
+                    name: "locker.exe".to_string(),
+                },
+            )]),
+            sticky: false,
+            uninspectable: false,
+            killed: Mutex::new(Vec::new()),
+        })
+    }
+
+    fn per_path(locks: impl IntoIterator<Item = (PathBuf, u32)>) -> Arc<Self> {
+        Arc::new(Self {
+            locks: Mutex::new(
+                locks
+                    .into_iter()
+                    .map(|(path, pid)| {
+                        (
+                            Some(path),
+                            LockingProcess {
+                                pid,
+                                name: "locker.exe".to_string(),
+                            },
+                        )
+                    })
+                    .collect(),
+            ),
+            sticky: false,
+            uninspectable: false,
+            killed: Mutex::new(Vec::new()),
+        })
+    }
+
+    fn sticky_locking(pid: u32) -> Arc<Self> {
+        Arc::new(Self {
+            locks: Mutex::new(vec![(
+                None,
+                LockingProcess {
+                    pid,
+                    name: "stubborn.exe".to_string(),
+                },
+            )]),
+            sticky: true,
             uninspectable: false,
             killed: Mutex::new(Vec::new()),
         })
@@ -194,7 +237,8 @@ impl FakeControl {
     /// Lock inspection itself fails, as it does when Restart Manager is unavailable.
     fn uninspectable() -> Arc<Self> {
         Arc::new(Self {
-            locks: Vec::new(),
+            locks: Mutex::new(Vec::new()),
+            sticky: false,
             uninspectable: true,
             killed: Mutex::new(Vec::new()),
         })
@@ -202,15 +246,28 @@ impl FakeControl {
 }
 
 impl ProcessControl for FakeControl {
-    fn find_locking(&self, _path: &Path) -> Result<Vec<LockingProcess>, RunnerError> {
+    fn find_locking(&self, path: &Path) -> Result<Vec<LockingProcess>, RunnerError> {
         if self.uninspectable {
             return Err(RunnerError::wait("restart manager unavailable".to_string()));
         }
-        Ok(self.locks.clone())
+        Ok(self
+            .locks
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(locked_path, _)| locked_path.as_deref().is_none_or(|locked| locked == path))
+            .map(|(_, process)| process.clone())
+            .collect())
     }
 
     fn terminate(&self, pid: u32) -> Result<(), RunnerError> {
         self.killed.lock().unwrap().push(pid);
+        if !self.sticky {
+            self.locks
+                .lock()
+                .unwrap()
+                .retain(|(_, process)| process.pid != pid);
+        }
         Ok(())
     }
 }
@@ -1678,6 +1735,110 @@ fn missing_uninstaller_is_skipped() {
 }
 
 #[test]
+fn second_queue_item_sharing_a_removed_uninstaller_is_skipped_clearly() {
+    let dir = tempfile::tempdir().unwrap();
+    let exe = dir.path().join("shared-uninstaller.exe");
+    std::fs::write(&exe, b"MZ").unwrap();
+    let command = format!(r#""{}" /S"#, exe.display());
+    let make_app = |id: &str, name: &str| {
+        let mut entry = AppEntry::new(id, name, AppSource::Registry);
+        entry.installer_type = InstallerType::Nsis;
+        entry.install_location = Some(dir.path().to_path_buf());
+        entry.uninstall_string = Some(command.clone());
+        entry.quiet_uninstall_string = Some(command.clone());
+        entry
+    };
+    let launcher = FakeLauncher::new([Behavior::ExitAndRemove {
+        code: 0,
+        path: exe.clone(),
+    }]);
+    let summary = run(
+        vec![
+            make_app("first", "OpenHands Agent Canvas"),
+            make_app("second", "OpenHands Agent Canvas"),
+        ],
+        base_options(),
+        deps(
+            launcher.clone(),
+            FakeRestore::ok(),
+            FakeControl::empty(),
+            FakeAppx::new(),
+        ),
+    );
+    assert_eq!(summary.results[0].status, QueueItemStatus::Succeeded);
+    assert_eq!(summary.results[1].status, QueueItemStatus::Skipped);
+    assert_eq!(
+        summary.results[1].message.as_deref(),
+        Some("Already removed by earlier uninstall in this queue")
+    );
+    assert_eq!(launcher.commands().len(), 1);
+}
+
+#[test]
+fn chromium_force_uninstall_is_withheld_while_locking_processes_remain() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut entry = chromium_app(dir.path(), "chromium");
+    let exe = dir.path().join("setup.exe");
+    let command = format!(r#""{}" --uninstall --force-uninstall"#, exe.display());
+    entry.uninstall_string = Some(command.clone());
+    entry.quiet_uninstall_string = Some(command);
+    let launcher = FakeLauncher::new([Behavior::Exit(0)]);
+    let options = UninstallOptions {
+        auto_kill_locking_processes: true,
+        ..base_options()
+    };
+    let summary = run(
+        vec![entry],
+        options,
+        deps(
+            launcher.clone(),
+            FakeRestore::ok(),
+            FakeControl::sticky_locking(42),
+            FakeAppx::new(),
+        ),
+    );
+    assert_eq!(summary.results[0].status, QueueItemStatus::Skipped);
+    assert!(
+        summary.results[0]
+            .message
+            .as_deref()
+            .is_some_and(|message| message.contains("locking processes were not released")),
+        "{:?}",
+        summary.results[0]
+    );
+    assert!(launcher.commands().is_empty());
+}
+
+#[test]
+fn chromium_force_uninstall_is_added_only_after_locks_are_cleared() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut entry = chromium_app(dir.path(), "chromium");
+    let exe = dir.path().join("setup.exe");
+    let command = format!(r#""{}" --uninstall --force-uninstall"#, exe.display());
+    entry.uninstall_string = Some(command.clone());
+    entry.quiet_uninstall_string = Some(command);
+    let launcher = FakeLauncher::new([Behavior::Exit(0)]);
+    let options = UninstallOptions {
+        auto_kill_locking_processes: true,
+        ..base_options()
+    };
+    let summary = run(
+        vec![entry],
+        options,
+        deps(
+            launcher.clone(),
+            FakeRestore::ok(),
+            FakeControl::locking(42),
+            FakeAppx::new(),
+        ),
+    );
+    assert_eq!(summary.results[0].status, QueueItemStatus::Succeeded);
+    let commands = launcher.commands();
+    assert_eq!(commands.len(), 1);
+    assert!(commands[0].contains("--force-uninstall"), "{commands:?}");
+}
+
+#[test]
 fn lock_inspection_failure_reports_one_terminal_event() {
     // This path used to announce a skip twice (a separate skip event plus the
     // finished event), which made the wizard count one app as two. The queue
@@ -2364,9 +2525,13 @@ fn abort_cancels_active_pre_hook_without_waiting_for_its_timeout() {
 #[test]
 fn parallel_consent_is_isolated_per_app() {
     let dir = tempfile::tempdir().unwrap();
+    let alpha_dir = dir.path().join("alpha");
+    let beta_dir = dir.path().join("beta");
+    std::fs::create_dir_all(&alpha_dir).unwrap();
+    std::fs::create_dir_all(&beta_dir).unwrap();
     let launcher = FakeLauncher::new([Behavior::Exit(0), Behavior::Exit(0)])
         .with_delay(Duration::from_millis(20));
-    let control = FakeControl::locking(77);
+    let control = FakeControl::per_path([(alpha_dir.clone(), 77), (beta_dir.clone(), 78)]);
     let options = UninstallOptions {
         parallel_non_msi: 2,
         consent_timeout: Duration::from_secs(2),
@@ -2375,14 +2540,14 @@ fn parallel_consent_is_isolated_per_app() {
     let (commands, events, handle) = spawn_queue(
         vec![
             app(
-                dir.path(),
+                &alpha_dir,
                 "alpha",
                 InstallerType::Nsis,
                 AppSource::Registry,
                 true,
             ),
             app(
-                dir.path(),
+                &beta_dir,
                 "beta",
                 InstallerType::Nsis,
                 AppSource::Registry,

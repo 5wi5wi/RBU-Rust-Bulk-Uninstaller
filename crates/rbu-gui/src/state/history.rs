@@ -8,9 +8,13 @@
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
+
+use rbu_core::ports::ElevationService;
+use rbu_win32::plain_file::{read_plain_user_file, write_atomic_user_file};
 
 /// Newest entries kept on disk; older removals are pruned first-in first-out.
 pub const HISTORY_LIMIT: usize = 500;
@@ -223,66 +227,69 @@ pub fn format_timestamp(seconds: u64) -> String {
 }
 
 pub fn load_history(path: &Path) -> HistoryLoad {
-    match fs::read_to_string(path) {
-        Ok(text) => match serde_json::from_str::<HistoryFile>(&text) {
-            Ok(mut file) => {
-                let warning = (file.version > HISTORY_VERSION).then(|| {
+    load_history_with_elevation(path, &rbu_win32::Win32Elevation::new())
+}
+
+pub fn load_history_with_elevation(path: &Path, _elevation: &dyn ElevationService) -> HistoryLoad {
+    let text = match read_plain_user_file(path, 8 * 1024 * 1024)
+        .and_then(|bytes| String::from_utf8(bytes).map_err(io::Error::other))
+    {
+        Ok(text) => text,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            return HistoryLoad {
+                entries: Vec::new(),
+                warning: None,
+            };
+        }
+        Err(error) => {
+            return HistoryLoad {
+                entries: Vec::new(),
+                warning: Some(format!("Could not read uninstall history: {error}")),
+            };
+        }
+    };
+    match serde_json::from_str::<HistoryFile>(&text) {
+        Ok(mut file) => {
+            let warning = (file.version > HISTORY_VERSION).then(|| {
                     format!(
                         "Uninstall history version {} is newer than supported version {}; starting a fresh log",
                         file.version, HISTORY_VERSION
                     )
                 });
-                if file.version > HISTORY_VERSION {
-                    file.entries.clear();
-                }
-                file.entries.truncate(HISTORY_LIMIT);
-                HistoryLoad {
-                    entries: file.entries,
-                    warning,
-                }
+            if file.version > HISTORY_VERSION {
+                file.entries.clear();
             }
-            Err(error) => HistoryLoad {
-                entries: Vec::new(),
-                warning: Some(format!("Could not parse uninstall history: {error}")),
-            },
-        },
-        Err(error) if error.kind() == io::ErrorKind::NotFound => HistoryLoad {
-            entries: Vec::new(),
-            warning: None,
-        },
+            file.entries.truncate(HISTORY_LIMIT);
+            HistoryLoad {
+                entries: file.entries,
+                warning,
+            }
+        }
         Err(error) => HistoryLoad {
             entries: Vec::new(),
-            warning: Some(format!("Could not read uninstall history: {error}")),
+            warning: Some(format!("Could not parse uninstall history: {error}")),
         },
     }
 }
 
-/// Writes the log through a same-directory temporary file, then replaces the
-/// previous file. `fs::rename` replaces an existing file on Windows
-/// (`MoveFileExW` with `MOVEFILE_REPLACE_EXISTING`), so an interrupted save
-/// cannot truncate the history that was already on disk.
+/// Writes the log through a same-directory temporary file, syncs it, then
+/// replaces the previous file. An interrupted save cannot truncate the log.
 pub fn save_history(path: &Path, entries: &[UninstallHistoryEntry]) -> Result<(), String> {
-    let parent = path
-        .parent()
-        .ok_or_else(|| "Uninstall history path has no parent directory".to_string())?;
-    fs::create_dir_all(parent).map_err(|error| error.to_string())?;
+    save_history_with_elevation(path, entries, &rbu_win32::Win32Elevation::new())
+}
+
+pub fn save_history_with_elevation(
+    path: &Path,
+    entries: &[UninstallHistoryEntry],
+    _elevation: &dyn ElevationService,
+) -> Result<(), String> {
     let file = HistoryFile {
         version: HISTORY_VERSION,
         entries: entries.iter().take(HISTORY_LIMIT).cloned().collect(),
     };
     let json = serde_json::to_vec_pretty(&file).map_err(|error| error.to_string())?;
     let temporary = path.with_extension("json.tmp");
-    fs::write(&temporary, json).map_err(|error| error.to_string())?;
-    if let Err(error) = fs::rename(&temporary, path) {
-        // A reader that still holds the file open can block the replace; fall
-        // back to remove-then-rename so the log is at least persisted.
-        let _ = fs::remove_file(path);
-        if let Err(fallback) = fs::rename(&temporary, path) {
-            let _ = fs::remove_file(&temporary);
-            return Err(format!("{error} ({fallback})"));
-        }
-    }
-    Ok(())
+    write_atomic_user_file(path, &temporary, &json).map_err(|error| error.to_string())
 }
 
 /// Loaded history plus the file it belongs to.
@@ -290,23 +297,46 @@ pub struct UninstallHistory {
     path: PathBuf,
     entries: Vec<UninstallHistoryEntry>,
     warning: Option<String>,
+    elevation: Arc<dyn ElevationService>,
     /// Bumped whenever `entries` changes, so derived views can cache.
     generation: u64,
 }
 
 impl UninstallHistory {
     pub fn load(path: PathBuf) -> Self {
-        Self::from_loaded(path.clone(), load_history(&path))
+        Self::load_with_elevation(path, Arc::new(rbu_win32::Win32Elevation::new()))
+    }
+
+    pub fn load_with_elevation(path: PathBuf, elevation: Arc<dyn ElevationService>) -> Self {
+        Self::from_loaded_with_elevation(
+            path.clone(),
+            load_history_with_elevation(&path, elevation.as_ref()),
+            elevation,
+        )
     }
 
     /// Builds from a load the worker already performed off the UI thread.
     pub fn from_loaded(path: PathBuf, loaded: HistoryLoad) -> Self {
+        Self::from_loaded_with_elevation(path, loaded, Arc::new(rbu_win32::Win32Elevation::new()))
+    }
+
+    pub fn from_loaded_with_elevation(
+        path: PathBuf,
+        loaded: HistoryLoad,
+        elevation: Arc<dyn ElevationService>,
+    ) -> Self {
         Self {
             path,
             entries: loaded.entries,
             warning: loaded.warning,
+            elevation,
             generation: 0,
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn load_for_test(path: PathBuf) -> Self {
+        Self::load_with_elevation(path, Arc::new(crate::test_support::FakeElevation(false)))
     }
 
     /// Changes every time [`Self::entries`] can return different data.
@@ -333,7 +363,7 @@ impl UninstallHistory {
         let mut entries: Vec<UninstallHistoryEntry> = batch.into_iter().rev().collect();
         entries.extend(self.entries.iter().cloned());
         entries.truncate(HISTORY_LIMIT);
-        save_history(&self.path, &entries)?;
+        save_history_with_elevation(&self.path, &entries, self.elevation.as_ref())?;
         self.entries = entries;
         self.generation = self.generation.wrapping_add(1);
         Ok(())
@@ -371,14 +401,14 @@ impl UninstallHistory {
         if changed == 0 {
             return Ok(0);
         }
-        save_history(&self.path, &entries)?;
+        save_history_with_elevation(&self.path, &entries, self.elevation.as_ref())?;
         self.entries = entries;
         self.generation = self.generation.wrapping_add(1);
         Ok(changed)
     }
 
     pub fn clear(&mut self) -> Result<(), String> {
-        save_history(&self.path, &[])?;
+        save_history_with_elevation(&self.path, &[], self.elevation.as_ref())?;
         self.entries.clear();
         self.generation = self.generation.wrapping_add(1);
         Ok(())
@@ -469,7 +499,7 @@ impl HistoryView {
 #[cfg(test)]
 mod tests {
     use super::{
-        backup_reg_files, format_timestamp, load_history, now_seconds, save_history, HistoryView,
+        backup_reg_files, format_timestamp, now_seconds, save_history_with_elevation, HistoryView,
         RemovalOutcome, UninstallHistory, UninstallHistoryEntry, BACKUP_FILE_LIMIT, HISTORY_LIMIT,
     };
     use std::path::Path;
@@ -488,7 +518,15 @@ mod tests {
     }
 
     fn store(dir: &Path) -> UninstallHistory {
-        UninstallHistory::load(dir.join("uninstall-history.json"))
+        UninstallHistory::load_for_test(dir.join("uninstall-history.json"))
+    }
+
+    fn save_for_test(path: &Path, entries: &[UninstallHistoryEntry]) -> Result<(), String> {
+        save_history_with_elevation(path, entries, &crate::test_support::FakeElevation(false))
+    }
+
+    fn load_history_for_test(path: &Path) -> super::HistoryLoad {
+        super::load_history_with_elevation(path, &crate::test_support::FakeElevation(false))
     }
 
     #[test]
@@ -512,17 +550,17 @@ mod tests {
                 ..entry("Broken", 1_700_000_200, 0)
             },
         ];
-        save_history(&path, &entries).unwrap();
+        save_for_test(&path, &entries).unwrap();
 
-        let loaded = load_history(&path);
+        let loaded = load_history_for_test(&path);
         assert!(loaded.warning.is_none());
         assert_eq!(loaded.entries, entries);
         assert_eq!(loaded.entries[0].outcome, RemovalOutcome::PartialCleanup);
         assert_eq!(loaded.entries[1].publisher, None);
 
         // Saving over an existing file replaces it atomically.
-        save_history(&path, &entries[..1]).unwrap();
-        assert_eq!(load_history(&path).entries, entries[..1]);
+        save_for_test(&path, &entries[..1]).unwrap();
+        assert_eq!(load_history_for_test(&path).entries, entries[..1]);
     }
 
     #[test]
@@ -543,7 +581,7 @@ mod tests {
         );
         // The cap survives a reload, not just the in-memory vector.
         assert_eq!(
-            load_history(&dir.path().join("uninstall-history.json"))
+            load_history_for_test(&dir.path().join("uninstall-history.json"))
                 .entries
                 .len(),
             HISTORY_LIMIT
@@ -565,11 +603,11 @@ mod tests {
         let path = dir.path().join("uninstall-history.json");
         std::fs::write(&path, "{not json").unwrap();
 
-        let loaded = load_history(&path);
+        let loaded = load_history_for_test(&path);
         assert!(loaded.entries.is_empty());
         assert!(loaded.warning.is_some());
 
-        let history = UninstallHistory::load(path);
+        let history = UninstallHistory::load_for_test(path);
         assert!(history.warning().is_some());
         assert_eq!(history.total_reclaimed(), 0);
 
@@ -577,7 +615,7 @@ mod tests {
         let mut history = history;
         history.record(vec![entry("Recovered", 1, 42)]).unwrap();
         assert_eq!(
-            load_history(&dir.path().join("uninstall-history.json"))
+            load_history_for_test(&dir.path().join("uninstall-history.json"))
                 .entries
                 .len(),
             1
@@ -587,7 +625,7 @@ mod tests {
     #[test]
     fn missing_file_is_an_empty_log_without_a_warning() {
         let dir = tempfile::tempdir().unwrap();
-        let loaded = load_history(&dir.path().join("absent.json"));
+        let loaded = load_history_for_test(&dir.path().join("absent.json"));
         assert!(loaded.entries.is_empty());
         assert!(loaded.warning.is_none());
     }
@@ -606,9 +644,9 @@ mod tests {
             },
             entry("No Backup", 1_700_000_100, 10),
         ];
-        save_history(&path, &entries).unwrap();
+        save_for_test(&path, &entries).unwrap();
 
-        let loaded = load_history(&path);
+        let loaded = load_history_for_test(&path);
         assert!(loaded.warning.is_none());
         assert_eq!(loaded.entries, entries, "the round trip is lossless");
         assert_eq!(
@@ -647,7 +685,7 @@ mod tests {
         )
         .unwrap();
 
-        let loaded = load_history(&path);
+        let loaded = load_history_for_test(&path);
         assert!(loaded.warning.is_none(), "{:?}", loaded.warning);
         assert_eq!(loaded.entries.len(), 1);
         assert_eq!(loaded.entries[0].display_name, "Legacy App");
@@ -694,7 +732,7 @@ mod tests {
             ),
         )
         .unwrap();
-        let loaded = load_history(&path);
+        let loaded = load_history_for_test(&path);
         assert!(loaded.entries.is_empty());
         assert!(loaded.warning.is_some());
     }
@@ -716,9 +754,11 @@ mod tests {
         history.clear().unwrap();
         assert_eq!(history.total_reclaimed(), 0);
         assert_eq!(history.total_removals(), 0);
-        assert!(load_history(&dir.path().join("uninstall-history.json"))
-            .entries
-            .is_empty());
+        assert!(
+            load_history_for_test(&dir.path().join("uninstall-history.json"))
+                .entries
+                .is_empty()
+        );
     }
 
     #[test]
@@ -855,7 +895,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let history_dir = dir.path().join("history");
         let path = history_dir.join("uninstall-history.json");
-        let mut history = UninstallHistory::load(path.clone());
+        let mut history = UninstallHistory::load_for_test(path.clone());
         history
             .record(vec![UninstallHistoryEntry {
                 outcome: RemovalOutcome::PartialCleanup,
@@ -891,7 +931,7 @@ mod tests {
             RemovalOutcome::RebootScheduled
         );
         assert_eq!(
-            load_history(&path).entries[0].outcome,
+            load_history_for_test(&path).entries[0].outcome,
             RemovalOutcome::RebootScheduled
         );
     }
@@ -901,7 +941,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let history_dir = dir.path().join("history");
         let path = history_dir.join("uninstall-history.json");
-        let mut history = UninstallHistory::load(path.clone());
+        let mut history = UninstallHistory::load_for_test(path.clone());
         history.record(vec![entry("Existing", 100, 512)]).unwrap();
         let entries_snapshot = history.entries().to_vec();
         let generation = history.generation();
@@ -927,7 +967,7 @@ mod tests {
         assert_eq!(history.generation(), generation.wrapping_add(1));
         assert_eq!(history.entries()[0], new_entry);
         assert_eq!(history.entries()[1], entries_snapshot[0]);
-        assert_eq!(load_history(&path).entries, history.entries());
+        assert_eq!(load_history_for_test(&path).entries, history.entries());
     }
 
     #[test]
@@ -935,7 +975,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let history_dir = dir.path().join("history");
         let path = history_dir.join("uninstall-history.json");
-        let mut history = UninstallHistory::load(path.clone());
+        let mut history = UninstallHistory::load_for_test(path.clone());
         history
             .record(vec![entry("First", 100, 512), entry("Second", 200, 256)])
             .unwrap();
@@ -957,6 +997,27 @@ mod tests {
         history.clear().unwrap();
         assert!(history.entries().is_empty());
         assert_eq!(history.generation(), generation.wrapping_add(1));
-        assert!(load_history(&path).entries.is_empty());
+        assert!(load_history_for_test(&path).entries.is_empty());
+    }
+
+    #[test]
+    fn history_save_is_atomic_and_succeeds_when_elevated() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("uninstall-history.json");
+        let elevation: std::sync::Arc<dyn rbu_core::ports::ElevationService> =
+            std::sync::Arc::new(crate::test_support::FakeElevation(true));
+        let mut history = UninstallHistory::load_with_elevation(path.clone(), elevation.clone());
+        history.record(vec![entry("First", 100, 512)]).unwrap();
+        history.record(vec![entry("Second", 200, 256)]).unwrap();
+        assert_eq!(history.entries().len(), 2);
+        assert_eq!(load_history_for_test(&path).entries, history.entries());
+        assert!(!path.with_extension("json.tmp").exists());
+
+        let entries = history.entries().to_vec();
+        save_history_with_elevation(&path, &entries, elevation.as_ref()).unwrap();
+        let loaded = super::load_history_with_elevation(&path, elevation.as_ref());
+        assert!(loaded.warning.is_none());
+        assert_eq!(loaded.entries, entries);
+        assert!(!path.with_extension("json.tmp").exists());
     }
 }

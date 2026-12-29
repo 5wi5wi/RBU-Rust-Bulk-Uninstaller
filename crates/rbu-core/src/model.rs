@@ -178,6 +178,14 @@ impl AppEntry {
             .estimated_size_bytes
             .and_then(crate::size::plausible_bytes);
         match self.disk_usage {
+            Some(usage)
+                if usage.partial
+                    && usage.files == 0
+                    && usage.private() == 0
+                    && usage.logical == 0 =>
+            {
+                estimated
+            }
             Some(usage) if usage.partial => Some(usage.private().max(estimated.unwrap_or(0))),
             Some(usage) => Some(usage.private()),
             None => estimated,

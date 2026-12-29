@@ -21,7 +21,7 @@ pub use cleanup::{
     CleanupEngine, CleanupOptions, CleanupReport, CleanupResult, CleanupStatus, CleanupSummary,
     ScheduledOnRebootSummary,
 };
-pub use model::{JunkCandidate, JunkFailure, JunkKind, JunkReport};
+pub use model::{JunkCandidate, JunkFailure, JunkKind, JunkReport, ScanWarningReason};
 pub use reboot::{RebootScheduleFailure, RebootScheduleReport, RebootScheduler};
 
 use std::collections::BTreeMap;
@@ -211,7 +211,12 @@ impl JunkScanner {
                                 })
                             })
                         {
-                            report.failures.push(JunkFailure {label:candidate.display, message:"Folder kept. It contains other items or its contents could not be verified.".into()});
+                            report.failures.push(JunkFailure::warning(
+                                "Files",
+                                candidate.display,
+                                ScanWarningReason::Changed,
+                                "Folder kept. It contains other items or its contents could not be verified.",
+                            ));
                         }
                         continue;
                     }
@@ -233,10 +238,12 @@ impl JunkScanner {
             .iter()
             .filter(|app| app.source.skips_leftovers())
         {
-            report.failures.push(JunkFailure {
-                label: app.display_name.clone(),
-                message: "leftover scan skipped: Windows features and updates are managed by Component Based Servicing".into(),
-            });
+            report.failures.push(JunkFailure::warning(
+                "Leftovers",
+                app.display_name.clone(),
+                ScanWarningReason::Other,
+                "leftover scan skipped: Windows features and updates are managed by Component Based Servicing",
+            ));
         }
         let filtered_storage;
         let scannable = if uninstalled.iter().any(|app| app.source.skips_leftovers()) {

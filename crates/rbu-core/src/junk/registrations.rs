@@ -1,5 +1,5 @@
 //! Narrow, review-only targets. Shared registry roots never become tree candidates.
-use super::{JunkCandidate, JunkFailure, JunkKind, JunkReport, JunkScanner};
+use super::{JunkCandidate, JunkFailure, JunkKind, JunkReport, JunkScanner, ScanWarningReason};
 use crate::model::AppEntry;
 use crate::ports::{
     RegistryHive, RegistryKey, RegistryReader, RegistryValue, RegistryValueKind, RegistryView,
@@ -251,7 +251,11 @@ impl Registration {
                         return Ok(false);
                     }
                 }
-                Ok(reader.values(k).map_err(|e| e.to_string())?.contains(v))
+                match reader.values(k) {
+                    Ok(values) => Ok(values.contains(v)),
+                    Err(error) if error.is_not_found() => Ok(false),
+                    Err(error) => Err(error.to_string()),
+                }
             }
         }
     }
@@ -266,8 +270,17 @@ impl Registration {
         if still_installed(&self.1, remaining) {
             return Err("Application is installed again. Scan again.".into());
         }
-        if !self.current(reader, tasks)? {
-            return Err("Registration changed. Scan again.".into());
+        match self.current(reader, tasks) {
+            Ok(true) => {}
+            Ok(false) => {
+                if self.already_absent(reader)? {
+                    return Ok(());
+                }
+                return Err("Registration changed. Scan again.".into());
+            }
+            Err(message) => {
+                return Err(message);
+            }
         }
         match &self.0 {
             Target::Empty(k) => writer.delete_empty_key(k),
@@ -279,6 +292,21 @@ impl Registration {
             }
         }
         .map_err(|e| e.to_string())
+    }
+
+    pub(super) fn already_absent(&self, reader: &dyn RegistryReader) -> Result<bool, String> {
+        match &self.0 {
+            Target::Folder(_) => Ok(false),
+            Target::Empty(key) => match reader.key_exists(key) {
+                Ok(exists) => Ok(!exists),
+                Err(error) => Err(error.to_string()),
+            },
+            Target::Stale(key, value) => match reader.values(key) {
+                Ok(values) => Ok(!values.contains(value)),
+                Err(error) if error.is_not_found() => Ok(true),
+                Err(error) => Err(error.to_string()),
+            },
+        }
     }
 }
 
@@ -309,10 +337,12 @@ impl JunkScanner {
         match registration.current(self.registry.as_ref(), Some(tasks)) {
             Ok(true) => report.candidates.push(registration.candidate(app)),
             Ok(false) => (),
-            Err(message) => report.failures.push(JunkFailure {
-                label: registration.candidate(app).display,
+            Err(message) => report.failures.push(JunkFailure::warning(
+                "Startup registrations",
+                registration.candidate(app).display,
+                ScanWarningReason::Other,
                 message,
-            }),
+            )),
         }
     }
 
@@ -345,10 +375,20 @@ impl JunkScanner {
                         .map(|v| Target::Stale(root.clone(), v)),
                 ),
                 Err(e) if matches!(e.code, 2 | 3) => (),
-                Err(e) => report.failures.push(JunkFailure {
-                    label: REGISTERED.into(),
-                    message: e.to_string(),
-                }),
+                Err(e) => report.failures.push(JunkFailure::warning(
+                    if hive == RegistryHive::Hklm {
+                        "Registry (Machine)"
+                    } else {
+                        "Registry (User)"
+                    },
+                    REGISTERED,
+                    if e.is_access_denied() {
+                        ScanWarningReason::AccessDenied
+                    } else {
+                        ScanWarningReason::IoError
+                    },
+                    e.to_string(),
+                )),
             }
         }
         if product
@@ -373,7 +413,7 @@ impl JunkScanner {
 mod tests {
     use super::*;
     use crate::model::AppSource;
-    use crate::ports::RegistryError;
+    use crate::ports::{RegistryData, RegistryError};
 
     struct EmptyRegistry;
     impl RegistryReader for EmptyRegistry {
@@ -410,5 +450,41 @@ mod tests {
             .remove(&EmptyRegistry, &NoWriter, Some(&NoTasks), &[app])
             .unwrap_err();
         assert!(error.contains("installed again"), "{error}");
+    }
+
+    #[test]
+    fn stale_value_error_from_the_other_hive_is_not_reconciled() {
+        struct DeniedHive;
+        impl RegistryReader for DeniedHive {
+            fn subkeys(&self, _: &RegistryKey) -> Result<Vec<String>, RegistryError> {
+                Ok(Vec::new())
+            }
+            fn values(&self, _: &RegistryKey) -> Result<Vec<RegistryValue>, RegistryError> {
+                Ok(Vec::new())
+            }
+            fn key_exists(&self, key: &RegistryKey) -> Result<bool, RegistryError> {
+                if key.path == r"Software\Denied" {
+                    Err(RegistryError::new(5, "access is denied"))
+                } else {
+                    Ok(false)
+                }
+            }
+        }
+        let value = RegistryValue::new(
+            "Demo",
+            RegistryValueKind::String,
+            RegistryData::String(r"Software\Denied".into()),
+        );
+        let registration = Registration(
+            Target::Stale(
+                key(RegistryHive::Hkcu, r"Software\RegisteredApplications"),
+                value,
+            ),
+            "Demo".into(),
+        );
+        let error = registration
+            .remove(&DeniedHive, &NoWriter, Some(&NoTasks), &[])
+            .unwrap_err();
+        assert!(error.contains("access is denied"), "{error}");
     }
 }

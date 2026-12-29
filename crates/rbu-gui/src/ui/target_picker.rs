@@ -113,4 +113,18 @@ mod tests {
             "a disarmed, fully faded overlay must not keep waking the UI"
         );
     }
+
+    #[test]
+    fn overlay_paint_path_has_no_hooks_or_polling_loop() {
+        let source = include_str!("target_picker.rs")
+            .split("#[cfg(test)]")
+            .next()
+            .expect("production source");
+        for forbidden in ["SetWindowsHookEx", "WH_MOUSE_LL", "thread::sleep", "loop {"] {
+            assert!(
+                !source.contains(forbidden),
+                "target picker must stay paint-only; found {forbidden}"
+            );
+        }
+    }
 }

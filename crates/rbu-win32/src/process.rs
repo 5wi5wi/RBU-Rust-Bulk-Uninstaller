@@ -12,6 +12,7 @@ use rbu_core::runner::{ProcessLauncher, ProcessOutcome, RunnerError, RunningProc
 use windows::core::{PCWSTR, PWSTR};
 use windows::Win32::Foundation::{CloseHandle, ERROR_ACCESS_DENIED, HANDLE, HWND, POINT};
 use windows::Win32::System::Environment::{FreeEnvironmentStringsW, GetEnvironmentStringsW};
+use windows::Win32::System::SystemInformation::GetSystemDirectoryW;
 use windows::Win32::System::Threading::{
     CreateProcessW, GetCurrentProcessId, GetExitCodeProcess, OpenProcess,
     QueryFullProcessImageNameW, ResumeThread, TerminateProcess, CREATE_SUSPENDED,
@@ -208,6 +209,13 @@ impl Drop for OwnedHandle {
 const DEFAULT_PATHEXT: &str = ".EXE;.CMD;.BAT;.COM";
 
 fn resolve_program(program: &Path) -> Result<PathBuf, Win32Error> {
+    if program
+        .file_stem()
+        .and_then(|stem| stem.to_str())
+        .is_some_and(|stem| stem.eq_ignore_ascii_case("msiexec"))
+    {
+        return system32_executable("msiexec.exe");
+    }
     if program.components().count() > 1 {
         return Ok(program.to_path_buf());
     }
@@ -422,7 +430,7 @@ fn parse_environment_units(units: &[u16]) -> Vec<(OsString, OsString)> {
     entries
 }
 
-/// Resolve a bare executable name under `%SystemRoot%\System32`.
+/// Resolve a system executable under the Windows System32 directory.
 pub fn system32_executable(name: &str) -> Result<PathBuf, Win32Error> {
     if name.is_empty() || name.contains('/') || name.contains('\\') || name.contains("..") {
         return Err(Win32Error::Message(format!(
@@ -430,8 +438,7 @@ pub fn system32_executable(name: &str) -> Result<PathBuf, Win32Error> {
         )));
     }
 
-    let root = std::env::var("SystemRoot").unwrap_or_else(|_| "C:\\Windows".to_string());
-    let candidate = Path::new(&root).join("System32").join(name);
+    let candidate = system32_directory()?.join(name);
     if candidate.is_file() {
         Ok(candidate)
     } else {
@@ -441,6 +448,20 @@ pub fn system32_executable(name: &str) -> Result<PathBuf, Win32Error> {
             candidate.parent().unwrap_or(Path::new("")).display()
         )))
     }
+}
+
+fn system32_directory() -> Result<PathBuf, Win32Error> {
+    let mut buffer = vec![0u16; 32_768];
+    // SAFETY: `buffer` is writable for its entire length. GetSystemDirectoryW
+    // writes at most that many UTF-16 units including the terminating NUL and
+    // returns the required length excluding the NUL on success.
+    let len = unsafe { GetSystemDirectoryW(Some(&mut buffer)) } as usize;
+    if len == 0 || len >= buffer.len() {
+        return Err(Win32Error::Message(
+            "could not resolve the Windows System32 directory".to_owned(),
+        ));
+    }
+    Ok(PathBuf::from(String::from_utf16_lossy(&buffer[..len])))
 }
 
 /// Start Disk Cleanup detached; does not wait for it to exit.
@@ -526,12 +547,7 @@ pub fn window_target_at(point: (i32, i32)) -> Result<WindowTarget, WindowTargetE
     // validates the handle and we check the returned thread/PID), and `pid`
     // points to a writable u32 for the call.
     let thread_id = unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
-    if thread_id == 0 || pid == 0 {
-        return Err(win32_last_error(windows::core::Error::from_thread()));
-    }
-    if pid == current_process_id() {
-        return Err(WindowTargetError::OwnProcess);
-    }
+    let pid = window_pid(thread_id, pid, current_process_id())?;
 
     let handle = open_process_query_limited(pid)?;
     let exe_path = query_process_image_path(handle.0)?;
@@ -541,6 +557,16 @@ pub fn window_target_at(point: (i32, i32)) -> Result<WindowTarget, WindowTargetE
         exe_path,
         title,
     })
+}
+
+fn window_pid(thread_id: u32, pid: u32, current_pid: u32) -> Result<u32, WindowTargetError> {
+    if thread_id == 0 || pid == 0 {
+        return Err(WindowTargetError::NoWindow);
+    }
+    if pid == current_pid {
+        return Err(WindowTargetError::OwnProcess);
+    }
+    Ok(pid)
 }
 
 fn window_from_physical_point(point: (i32, i32)) -> HWND {
@@ -596,7 +622,18 @@ fn query_process_image_path(handle: HANDLE) -> Result<PathBuf, WindowTargetError
     .map_err(|error| {
         WindowTargetError::QueryPathFailed(normalize_win32_code(error.code().0) as u32)
     })?;
-    let text = utf16_to_string_lossy(&buffer, len as usize);
+    known_image_path(&buffer, len)
+}
+
+fn known_image_path(buffer: &[u16], len: u32) -> Result<PathBuf, WindowTargetError> {
+    let len = len as usize;
+    if len == 0 || len > buffer.len() {
+        return Err(WindowTargetError::QueryPathFailed(0));
+    }
+    let text = utf16_to_string_lossy(buffer, len);
+    if text.is_empty() {
+        return Err(WindowTargetError::QueryPathFailed(0));
+    }
     Ok(PathBuf::from(text))
 }
 
@@ -672,6 +709,55 @@ mod tests {
     fn normalizes_facility_win32_hresult_codes() {
         assert_eq!(normalize_win32_code(0x8007_0005_u32 as i32), 5);
         assert_eq!(normalize_win32_code(2), 2);
+    }
+
+    #[test]
+    fn window_pid_rejects_missing_windows_and_own_process() {
+        assert_eq!(window_pid(0, 42, 7), Err(WindowTargetError::NoWindow));
+        assert_eq!(window_pid(3, 0, 7), Err(WindowTargetError::NoWindow));
+        assert_eq!(window_pid(3, 7, 7), Err(WindowTargetError::OwnProcess));
+        assert_eq!(window_pid(3, 42, 7), Ok(42));
+    }
+
+    #[test]
+    fn image_path_rejects_empty_or_out_of_range_results() {
+        let buffer = [b'C' as u16, b':' as u16, b'\\' as u16];
+        assert_eq!(
+            known_image_path(&buffer, 0),
+            Err(WindowTargetError::QueryPathFailed(0))
+        );
+        assert_eq!(
+            known_image_path(&buffer, 4),
+            Err(WindowTargetError::QueryPathFailed(0))
+        );
+        assert_eq!(known_image_path(&buffer, 3), Ok(PathBuf::from(r"C:\")));
+        assert_eq!(
+            known_image_path(&[], 0),
+            Err(WindowTargetError::QueryPathFailed(0))
+        );
+    }
+
+    #[test]
+    fn target_lookup_has_no_hooks_or_polling_loop() {
+        let source = include_str!("process.rs");
+        let start = source
+            .find("pub fn window_target_under_cursor")
+            .expect("target lookup entry point");
+        let end = source
+            .find("fn current_process_id")
+            .expect("target lookup boundary");
+        let lookup = &source[start..end];
+        for forbidden in ["loop", "sleep", "SetWindowsHookEx", "WH_MOUSE_LL"] {
+            assert!(
+                !lookup.contains(forbidden),
+                "target lookup must stay single-shot; found {forbidden}"
+            );
+        }
+        let manifest = include_str!("../../../assets/rbu.exe.manifest");
+        assert!(
+            manifest.contains("permonitorv2"),
+            "the GUI must declare per-monitor DPI awareness for physical-pixel lookup"
+        );
     }
 
     #[test]
@@ -758,9 +844,24 @@ mod tests {
     #[test]
     fn system32_executable_stays_under_system32() {
         let resolved = system32_executable("cmd.exe").expect("cmd.exe should resolve");
-        let root = Path::new(&std::env::var("SystemRoot").unwrap()).join("System32");
+        let root = system32_directory().expect("System32 should resolve");
         assert!(resolved.starts_with(&root));
         assert!(resolved.is_file());
+    }
+
+    #[test]
+    fn msiexec_resolution_ignores_a_supplied_directory_or_path() {
+        let resolved =
+            resolve_program(Path::new(r"C:\Temp\msiexec.exe")).expect("msiexec should resolve");
+        assert!(resolved.starts_with(system32_directory().unwrap()));
+        assert_eq!(
+            resolved
+                .file_name()
+                .and_then(|name| name.to_str())
+                .unwrap()
+                .to_ascii_lowercase(),
+            "msiexec.exe"
+        );
     }
 
     #[test]

@@ -231,7 +231,6 @@ const WINDOW_SAVE_DEBOUNCE: Duration = Duration::from_millis(600);
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::state::settings::load_state;
     use crate::state::wizard::WizardState;
     use rbu_core::{AppEntry, AppSource};
 
@@ -260,13 +259,19 @@ mod tests {
             backup_registry: toggled.backup_registry,
             ..PersistedState::default()
         };
-        let service = PersistService::spawn(path.clone());
+        let service = PersistService::spawn_with_elevation(
+            path.clone(),
+            std::sync::Arc::new(crate::test_support::FakeElevation(true)),
+        );
         service.save(saved.clone());
         // The window-closing path writes synchronously after the queued save.
         service.save_now(&saved).unwrap();
 
         // A fresh launch reads the file back...
-        let loaded = load_state(&path);
+        let loaded = crate::state::settings::load_state_with_elevation(
+            &path,
+            &crate::test_support::FakeElevation(true),
+        );
         assert!(loaded.warning.is_none());
         let restored = WizardPreferences::from_persisted(&loaded.state);
         assert_eq!(restored, toggled);
@@ -288,7 +293,10 @@ mod tests {
     fn synchronous_flush_wins_over_queued_saves() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("gui-state.json");
-        let service = PersistService::spawn(path.clone());
+        let service = PersistService::spawn_with_elevation(
+            path.clone(),
+            std::sync::Arc::new(crate::test_support::FakeElevation(true)),
+        );
         let stale = PersistedState::default();
         let newest = PersistedState {
             quiet: false,
@@ -301,7 +309,14 @@ mod tests {
         // synchronous write must not be overwritten by it afterwards.
         service.save(stale);
         service.save_now(&newest).unwrap();
-        assert_eq!(load_state(&path).state, newest);
+        assert_eq!(
+            crate::state::settings::load_state_with_elevation(
+                &path,
+                &crate::test_support::FakeElevation(true),
+            )
+            .state,
+            newest
+        );
     }
 
     #[test]

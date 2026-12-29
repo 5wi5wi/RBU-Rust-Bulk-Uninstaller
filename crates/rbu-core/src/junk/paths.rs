@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
-use crate::junk::model::{JunkFailure, JunkKind};
+use crate::junk::model::{JunkFailure, JunkKind, ScanWarningReason};
 use crate::model::AppEntry;
 use crate::paths::SystemPaths;
 use crate::ports::{FileSystem, ShortcutResolver};
@@ -131,20 +131,24 @@ pub(super) fn child_dirs(
     failures: &mut Vec<JunkFailure>,
 ) -> Vec<(PathBuf, String)> {
     if fs.is_reparse_point(root) {
-        failures.push(JunkFailure {
-            label: root.display().to_string(),
-            message: "Skipped a redirected folder.".into(),
-        });
+        failures.push(JunkFailure::warning(
+            "Files",
+            root.display().to_string(),
+            ScanWarningReason::ReparsePoint,
+            "Skipped a redirected folder.",
+        ));
         return Vec::new();
     }
     let entries = match fs.read_dir(root) {
         Ok(entries) => entries,
         Err(error) => {
             if error.kind() != std::io::ErrorKind::NotFound {
-                failures.push(JunkFailure {
-                    label: root.display().to_string(),
-                    message: error.to_string(),
-                });
+                failures.push(JunkFailure::warning(
+                    "Files",
+                    root.display().to_string(),
+                    ScanWarningReason::from_io(&error),
+                    error.to_string(),
+                ));
             }
             return Vec::new();
         }
@@ -300,10 +304,12 @@ fn collect_shortcuts(
             Ok(target) => Some(target.clone()),
             Err(message) => {
                 if variants.contains(&link.leaf_key) {
-                    failures.push(JunkFailure {
-                        label: link.path.display().to_string(),
-                        message: message.clone(),
-                    });
+                    failures.push(JunkFailure::warning(
+                        "Shortcuts",
+                        link.path.display().to_string(),
+                        ScanWarningReason::IoError,
+                        message.clone(),
+                    ));
                 }
                 None
             }

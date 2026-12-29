@@ -336,9 +336,13 @@ mod tests {
         );
         heuristics().apply(&mut entry);
         assert_eq!(entry.installer_type, InstallerType::Msi);
+        let expected = format!(
+            "{} /X{{11111111-2222-3333-4444-555555555555}} /qn /norestart",
+            crate::command::pinned_msiexec().display()
+        );
         assert_eq!(
             entry.quiet_uninstall_string.as_deref(),
-            Some("msiexec.exe /x {11111111-2222-3333-4444-555555555555} /qn /norestart")
+            Some(expected.as_str())
         );
         assert_eq!(entry.quiet_support, QuietSupport::Supported);
     }
@@ -537,7 +541,7 @@ mod tests {
         assert_eq!(entry.installer_type, InstallerType::Unknown);
         assert_eq!(
             entry.quiet_uninstall_string.as_deref(),
-            Some(r"C:\Chrome\setup.exe --uninstall --channel=stable --force-uninstall")
+            Some(r"C:\Chrome\setup.exe --uninstall --channel=stable")
         );
         assert_eq!(entry.quiet_support, QuietSupport::Supported);
     }

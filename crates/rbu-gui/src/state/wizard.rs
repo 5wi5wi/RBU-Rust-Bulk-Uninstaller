@@ -452,7 +452,16 @@ impl WizardState {
         self.results.iter().filter(|result| {
             matches!(
                 result.status,
-                QueueItemStatus::Failed | QueueItemStatus::TimedOut | QueueItemStatus::Skipped
+                QueueItemStatus::Failed | QueueItemStatus::TimedOut
+            )
+        })
+    }
+
+    pub fn skipped_results(&self) -> impl Iterator<Item = &QueueResult> {
+        self.results.iter().filter(|result| {
+            matches!(
+                result.status,
+                QueueItemStatus::Skipped | QueueItemStatus::Cancelled | QueueItemStatus::DryRun
             )
         })
     }
@@ -548,7 +557,7 @@ impl WizardState {
             .collect()
     }
 
-    /// Failed or skipped apps that can be cleaned up as dead registry entries.
+    /// Failed apps that can be cleaned up as dead registry entries.
     pub fn dead_registry_failed_ids(&self, dead: &BTreeSet<String>) -> Vec<String> {
         let mut ids: Vec<String> = self
             .results
@@ -556,7 +565,7 @@ impl WizardState {
             .filter(|result| {
                 matches!(
                     result.status,
-                    QueueItemStatus::Failed | QueueItemStatus::TimedOut | QueueItemStatus::Skipped
+                    QueueItemStatus::Failed | QueueItemStatus::TimedOut
                 )
             })
             .map(|result| result.app_id.clone())
@@ -1662,7 +1671,8 @@ mod tests {
         assert!(timestamp > 0);
 
         let dir = tempfile::tempdir().unwrap();
-        let mut history = UninstallHistory::load(dir.path().join("uninstall-history.json"));
+        let mut history =
+            UninstallHistory::load_for_test(dir.path().join("uninstall-history.json"));
         history.record(entries).unwrap();
         (wizard, dir, history, backup, timestamp)
     }
@@ -2608,8 +2618,10 @@ mod tests {
             result: skipped.clone(),
         });
         assert!(wizard.queue_finished());
-        // Skips are surfaced with the failures so the Review step shows them.
-        assert_eq!(wizard.failed_results().count(), 1);
+        // Skipped apps are not failures; they stay visible through their own
+        // outcome group and never trip the failure banner.
+        assert_eq!(wizard.failed_results().count(), 0);
+        assert_eq!(wizard.skipped_results().count(), 1);
         wizard.apply_event(QueueEvent::Finished {
             summary: QueueSummary {
                 results: vec![skipped],
@@ -2622,7 +2634,7 @@ mod tests {
             wizard.results[0].message.as_deref(),
             Some("uninstaller executable missing")
         );
-        assert!(wizard.has_failures());
+        assert!(!wizard.has_failures());
     }
 
     #[test]
@@ -2642,10 +2654,10 @@ mod tests {
         wizard.apply_event(QueueEvent::AppFinished {
             result: result("c", QueueItemStatus::Skipped),
         });
-        assert_eq!(wizard.dead_registry_failed_ids(&dead), vec!["a", "c"]);
+        assert_eq!(wizard.dead_registry_failed_ids(&dead), vec!["a"]);
         let only_c: std::collections::BTreeSet<String> =
             ["c"].into_iter().map(String::from).collect();
-        assert_eq!(wizard.dead_registry_failed_ids(&only_c), vec!["c"]);
+        assert!(wizard.dead_registry_failed_ids(&only_c).is_empty());
     }
 
     #[test]
@@ -2990,7 +3002,7 @@ mod tests {
         assert_eq!(entry.reclaimed_bytes, 1_500);
         assert_eq!(entry.backup_dir.as_deref(), Some(backup.as_path()));
 
-        let reloaded = UninstallHistory::load(dir.path().join("uninstall-history.json"));
+        let reloaded = UninstallHistory::load_for_test(dir.path().join("uninstall-history.json"));
         assert_eq!(reloaded.entries().len(), 1);
         assert_eq!(
             reloaded.entries()[0].outcome,
