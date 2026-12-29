@@ -194,6 +194,9 @@ impl RbuApp {
     }
 
     pub(super) fn flush_persist(&mut self, closing: bool) {
+        if self.fixture {
+            return;
+        }
         if let Some(error) = self
             .persist
             .as_ref()

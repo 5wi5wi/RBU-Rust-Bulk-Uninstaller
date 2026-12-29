@@ -45,9 +45,44 @@ pub enum Architecture {
 pub enum CertificateStatus {
     Valid,
     Invalid,
+    Tampered,
     Unsigned,
     #[default]
     Unchecked,
+}
+
+/// Detailed result of checking an executable's Authenticode signature.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SignatureInfo {
+    pub status: CertificateStatus,
+    /// Simple display name of the signing certificate when one was extracted.
+    pub signer: Option<String>,
+    /// True when verification succeeded through a Windows catalog rather than
+    /// an embedded signature.
+    pub catalog_signed: bool,
+}
+
+impl From<CertificateStatus> for SignatureInfo {
+    fn from(status: CertificateStatus) -> Self {
+        Self {
+            status,
+            ..Self::default()
+        }
+    }
+}
+
+impl SignatureInfo {
+    /// Drop signer details for statuses that cannot carry them.
+    pub fn normalized(mut self) -> Self {
+        if matches!(
+            self.status,
+            CertificateStatus::Unsigned | CertificateStatus::Unchecked
+        ) {
+            self.signer = None;
+            self.catalog_signed = false;
+        }
+        self
+    }
 }
 
 /// Whether an application can be uninstalled without user interaction.
@@ -161,6 +196,10 @@ pub struct AppEntry {
     pub msi_registered: bool,
     pub is_orphaned: bool,
     pub certificate_status: CertificateStatus,
+    #[serde(default)]
+    pub certificate_signer: Option<String>,
+    #[serde(default)]
+    pub certificate_catalog_signed: bool,
     pub source: AppSource,
     pub display_icon: Option<String>,
     /// Artwork only. Unlike DisplayIcon, this never claims a folder for cleanup.
@@ -213,12 +252,23 @@ impl AppEntry {
             msi_registered: false,
             is_orphaned: false,
             certificate_status: CertificateStatus::Unchecked,
+            certificate_signer: None,
+            certificate_catalog_signed: false,
             source,
             display_icon: None,
             provider_icon: None,
             registry_key: None,
             custom_note: None,
         }
+    }
+
+    /// Record one detailed Authenticode result, clearing signer details that do
+    /// not apply to unsigned or unchecked results.
+    pub fn apply_signature_info(&mut self, info: SignatureInfo) {
+        let info = info.normalized();
+        self.certificate_status = info.status;
+        self.certificate_signer = info.signer;
+        self.certificate_catalog_signed = info.catalog_signed;
     }
 
     /// The command RBU would actually run, preferring the silent form.
@@ -483,5 +533,29 @@ mod tests {
         let value = serde_json::to_value(&app).unwrap();
         assert!(value.get("disk_usage").is_none());
         assert_eq!(value["estimated_size_bytes"], 120_202_633_974u64);
+    }
+
+    #[test]
+    fn signature_details_are_serialized_and_cleared_for_unsigned() {
+        let mut app = AppEntry::new("reg:1", "Demo", AppSource::Registry);
+        app.apply_signature_info(SignatureInfo {
+            status: CertificateStatus::Tampered,
+            signer: Some("Contoso Ltd".to_owned()),
+            catalog_signed: false,
+        });
+        let value = serde_json::to_value(&app).unwrap();
+        assert_eq!(value["certificate_status"], "tampered");
+        assert_eq!(value["certificate_signer"], "Contoso Ltd");
+        assert_eq!(value["certificate_catalog_signed"], false);
+
+        app.apply_signature_info(SignatureInfo {
+            status: CertificateStatus::Unsigned,
+            signer: Some("stale".to_owned()),
+            catalog_signed: true,
+        });
+        let value = serde_json::to_value(&app).unwrap();
+        assert_eq!(value["certificate_status"], "unsigned");
+        assert!(value["certificate_signer"].is_null());
+        assert_eq!(value["certificate_catalog_signed"], false);
     }
 }

@@ -381,12 +381,12 @@ fn worker_loop(
             let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 let event = match uninstaller_executable(&app, fs.as_ref()) {
                     Some(path) => {
-                        let status = verifier.verify(&path);
+                        let info = verifier.verify_detailed(&path);
                         (!stale(&current_generation, &shutdown, generation)).then(|| {
                             GuiEvent::EnrichmentSignature {
                                 app_id: app.id.clone(),
                                 generation,
-                                status,
+                                info,
                             }
                         })
                     }
@@ -685,11 +685,11 @@ mod tests {
                 GuiEvent::EnrichmentSignature {
                     app_id,
                     generation,
-                    status,
+                    info,
                 } => {
                     assert_eq!(app_id, "pending");
                     assert_eq!(*generation, 1);
-                    assert_eq!(*status, CertificateStatus::Valid);
+                    assert_eq!(info.status, CertificateStatus::Valid);
                     saw_signature = true;
                 }
                 GuiEvent::EnrichmentFinished { generation } => {

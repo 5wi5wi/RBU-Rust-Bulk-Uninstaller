@@ -468,4 +468,36 @@ mod tests {
         assert!(!updates.include_windows_features);
         assert!(updates.include_windows_updates);
     }
+
+    #[test]
+    fn json_app_entries_include_signature_identity_fields() {
+        let unsigned = app("unsigned", "Unsigned");
+        let mut signed = app("signed", "Signed");
+        signed.certificate_status = CertificateStatus::Tampered;
+        signed.certificate_signer = Some("Contoso Ltd".to_owned());
+        signed.certificate_catalog_signed = true;
+        let report = rbu_core::DiscoveryReport {
+            apps: vec![signed, unsigned],
+            failures: Vec::new(),
+        };
+
+        let json = serde_json::to_string(&report).expect("serialize report");
+        assert!(
+            json.contains(r#""certificate_status":"tampered""#),
+            "{json}"
+        );
+        assert!(
+            json.contains(r#""certificate_signer":"Contoso Ltd""#),
+            "{json}"
+        );
+        assert!(
+            json.contains(r#""certificate_catalog_signed":true"#),
+            "{json}"
+        );
+        assert!(json.contains(r#""certificate_signer":null"#), "{json}");
+        assert!(
+            json.contains(r#""certificate_catalog_signed":false"#),
+            "{json}"
+        );
+    }
 }

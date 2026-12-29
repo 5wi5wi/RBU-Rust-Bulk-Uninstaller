@@ -107,7 +107,7 @@ pub const GUI_STATE_FILE: &str = "gui-state.json";
 pub const GUI_STATE_TEMP_FILE: &str = "gui-state.json.tmp";
 pub const UNINSTALL_HISTORY_FILE: &str = "uninstall-history.json";
 pub const UNINSTALL_HISTORY_TEMP_FILE: &str = "uninstall-history.json.tmp";
-pub const SIGNATURE_CACHE_FILE: &str = "sig-cache.v1";
+pub const SIGNATURE_CACHE_FILE: &str = "sig-cache.v2";
 pub const STORAGE_CACHE_FILE: &str = "storage-cache.json";
 pub const STORAGE_CACHE_TEMP_FILE: &str = "storage-cache.json.tmp";
 pub const STAGING_DIR_NAME: &str = "staging";
@@ -211,12 +211,12 @@ pub fn backups_root_in(local_appdata: &Path) -> PathBuf {
     local_root_in(local_appdata).join(BACKUPS_DIR_NAME)
 }
 
-/// `%LOCALAPPDATA%\rbu\sig-cache.v1` for an explicit `%LOCALAPPDATA%` base.
+/// `%LOCALAPPDATA%\rbu\sig-cache.v2` for an explicit `%LOCALAPPDATA%` base.
 pub fn signature_cache_path_in(local_appdata: &Path) -> PathBuf {
     local_root_in(local_appdata).join(SIGNATURE_CACHE_FILE)
 }
 
-/// `%LOCALAPPDATA%\rbu\sig-cache.v1`, the optional signature cache.
+/// `%LOCALAPPDATA%\rbu\sig-cache.v2`, the optional signature cache.
 pub fn signature_cache_path() -> Option<PathBuf> {
     rbu_local_dir().map(|root| root.join(SIGNATURE_CACHE_FILE))
 }
@@ -818,7 +818,7 @@ mod tests {
         );
         assert_eq!(
             signature_cache_path_in(local),
-            Path::new(r"C:\Users\ana\AppData\Local\rbu\sig-cache.v1")
+            Path::new(r"C:\Users\ana\AppData\Local\rbu\sig-cache.v2")
         );
         assert_eq!(
             storage_cache_path_in(local),

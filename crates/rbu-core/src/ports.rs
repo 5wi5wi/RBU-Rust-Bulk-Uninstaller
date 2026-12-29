@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use crate::error::ProviderError;
-use crate::model::{AppEntry, Architecture, CertificateStatus};
+use crate::model::{AppEntry, Architecture, CertificateStatus, SignatureInfo};
 use crate::util::expand_env_vars_with;
 
 /// Win32 registry value type codes (`REG_*`).
@@ -842,6 +842,16 @@ fn reject_reparse_path(path: &Path) -> io::Result<()> {
 /// Verifies the Authenticode signature of an executable.
 pub trait SignatureVerifier: Send + Sync {
     fn verify(&self, path: &Path) -> CertificateStatus;
+
+    /// Detailed result including signer identity and catalog provenance.
+    /// Implementors that only override [`Self::verify`] keep compiling with
+    /// no signer details.
+    fn verify_detailed(&self, path: &Path) -> SignatureInfo {
+        SignatureInfo {
+            status: self.verify(path),
+            ..SignatureInfo::default()
+        }
+    }
 }
 
 /// Windows Installer product states (`INSTALLSTATE_*`). Only

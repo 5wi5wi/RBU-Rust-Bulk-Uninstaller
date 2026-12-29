@@ -53,7 +53,10 @@ fn status_rail_color(
 ) -> Option<Color32> {
     if crate::state::filters::invalid_uninstaller(app)
         || model.is_dead_registry(&app.id)
-        || app.certificate_status == CertificateStatus::Invalid
+        || matches!(
+            app.certificate_status,
+            CertificateStatus::Invalid | CertificateStatus::Tampered
+        )
     {
         Some(tokens.rail_danger)
     } else if model.is_protected(&app.id) {
@@ -96,7 +99,10 @@ pub(super) fn row(
         if view.classic_row_tint {
             let wash = if crate::state::filters::invalid_uninstaller(view.app)
                 || view.model.is_dead_registry(view.app_id)
-            {
+                || matches!(
+                    view.app.certificate_status,
+                    CertificateStatus::Invalid | CertificateStatus::Tampered
+                ) {
                 Some(view.tokens.danger_soft)
             } else if view.app.is_orphaned
                 || view.app.certificate_status == CertificateStatus::Unsigned
@@ -374,11 +380,7 @@ pub(super) fn row(
     }
     if view.columns.certificate {
         row.col(|ui| {
-            certificate_cell(
-                ui,
-                view.app.certificate_status,
-                view.model.is_verifying(view.app_id),
-            );
+            certificate_cell(ui, view.app, view.model.is_verifying(view.app_id));
         });
     }
     if view.columns.quiet {
@@ -571,7 +573,7 @@ fn source_cell(ui: &mut Ui, app: &AppEntry) {
     table_pill(ui, label, Tone::Source(app.source), label);
 }
 
-fn certificate_cell(ui: &mut Ui, status: CertificateStatus, verifying: bool) {
+fn certificate_cell(ui: &mut Ui, app: &AppEntry, verifying: bool) {
     // Inline progress shares the neutral pill geometry while the worker runs
     // WinVerifyTrust off the UI thread.
     if verifying {
@@ -583,41 +585,15 @@ fn certificate_cell(ui: &mut Ui, status: CertificateStatus, verifying: bool) {
         );
         return;
     }
+    let tooltip = crate::ui::certificate_tooltip(app);
     // Unchecked is a neutral/empty state rendered as muted text, no pill.
-    match status {
-        CertificateStatus::Valid => {
-            table_pill(
-                ui,
-                "Signed",
-                Tone::Success,
-                "Authenticode status of the uninstaller",
-            );
-        }
-        CertificateStatus::Unsigned => {
-            table_pill(
-                ui,
-                "Unsigned",
-                Tone::Warning,
-                "The uninstaller is not code-signed",
-            );
-        }
-        CertificateStatus::Invalid => {
-            table_pill(
-                ui,
-                "Invalid",
-                Tone::Danger,
-                "The uninstaller signature is invalid",
-            );
-        }
-        CertificateStatus::Unchecked => {
-            crate::ui::badge(
-                ui,
-                "Unchecked",
-                Tone::Neutral,
-                "Authenticode status has not been checked yet",
-            );
-        }
-    }
+    match app.certificate_status {
+        CertificateStatus::Valid => table_pill(ui, "Signed", Tone::Success, &tooltip),
+        CertificateStatus::Unsigned => table_pill(ui, "Unsigned", Tone::Warning, &tooltip),
+        CertificateStatus::Invalid => table_pill(ui, "Invalid", Tone::Danger, &tooltip),
+        CertificateStatus::Tampered => table_pill(ui, "Tampered", Tone::Danger, &tooltip),
+        CertificateStatus::Unchecked => crate::ui::badge(ui, "Unchecked", Tone::Neutral, &tooltip),
+    };
 }
 
 fn quiet_cell(ui: &mut Ui, support: QuietSupport) {
@@ -1119,6 +1095,13 @@ mod tests {
             invalid_cert.certificate_status = CertificateStatus::Invalid;
             assert_eq!(
                 status_rail_color(tokens, &invalid_cert, &empty),
+                Some(tokens.rail_danger)
+            );
+
+            let mut tampered = usable.clone();
+            tampered.certificate_status = CertificateStatus::Tampered;
+            assert_eq!(
+                status_rail_color(tokens, &tampered, &empty),
                 Some(tokens.rail_danger)
             );
 

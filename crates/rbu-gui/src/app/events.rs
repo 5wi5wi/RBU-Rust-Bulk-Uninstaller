@@ -49,6 +49,9 @@ impl RbuApp {
     }
 
     pub(super) fn drain_events(&mut self, ctx: &egui::Context) {
+        if self.fixture {
+            return;
+        }
         for _ in 0..500 {
             let event = match self.event_rx.try_recv() {
                 Ok(event) => event,
@@ -216,13 +219,14 @@ impl RbuApp {
                 GuiEvent::UninstallerPaths(paths) => {
                     self.model.set_uninstaller_paths(paths);
                 }
-                GuiEvent::SignatureVerified { app_id, status } => {
+                GuiEvent::SignatureVerified { app_id, info } => {
+                    let status = info.status;
                     let name = self
                         .model
                         .app(&app_id)
                         .map(|app| app.display_name.clone())
                         .unwrap_or_else(|| app_id.clone());
-                    if self.model.set_certificate_status(&app_id, status) {
+                    if self.model.set_certificate_status(&app_id, info) {
                         self.set_status(format!(
                             "{name}: {}",
                             crate::state::view_model::certificate_label(status)
@@ -243,11 +247,11 @@ impl RbuApp {
                 GuiEvent::EnrichmentSignature {
                     app_id,
                     generation,
-                    status,
+                    info,
                 } => {
                     if self.enrichment_active
                         && generation == self.enrichment_generation
-                        && self.model.apply_background_signature(&app_id, status)
+                        && self.model.apply_background_signature(&app_id, info)
                     {
                         ctx.request_repaint();
                     }
@@ -779,6 +783,7 @@ mod tests {
             revealed: true,
             started_at: Instant::now(),
             inspector_partial_requested: None,
+            fixture: false,
         };
         (app, event_tx, command_rx)
     }
@@ -1226,7 +1231,7 @@ mod tests {
             .send(GuiEvent::EnrichmentSignature {
                 app_id: "alpha".to_owned(),
                 generation: 3,
-                status: rbu_core::CertificateStatus::Valid,
+                info: rbu_core::SignatureInfo::from(rbu_core::CertificateStatus::Valid),
             })
             .unwrap();
         event_tx
@@ -1254,7 +1259,7 @@ mod tests {
             .send(GuiEvent::EnrichmentSignature {
                 app_id: "alpha".to_owned(),
                 generation: 4,
-                status: rbu_core::CertificateStatus::Valid,
+                info: rbu_core::SignatureInfo::from(rbu_core::CertificateStatus::Valid),
             })
             .unwrap();
         event_tx

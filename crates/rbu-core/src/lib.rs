@@ -64,7 +64,7 @@ pub use junk::{
 };
 pub use model::{
     AppEntry, AppSource, Architecture, CertificateStatus, DiscoveryReport, InstallerType,
-    ProviderFailure, QuietSupport,
+    ProviderFailure, QuietSupport, SignatureInfo,
 };
 pub use paths::SystemPaths;
 pub use ports::{

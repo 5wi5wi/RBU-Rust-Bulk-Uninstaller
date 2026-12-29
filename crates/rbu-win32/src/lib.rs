@@ -25,7 +25,9 @@ pub mod monitor;
 pub mod msi;
 pub mod optional_features;
 pub mod plain_file;
+pub mod png;
 pub mod process;
+pub mod process_probe;
 pub mod reboot;
 pub mod recycle;
 pub mod regedit;
@@ -274,6 +276,7 @@ pub use process::{
     launch_disk_cleanup, spawn_detached, system32_executable, window_target_at,
     window_target_under_cursor, Win32ProcessLauncher, WindowTarget, WindowTargetError,
 };
+pub use process_probe::{measure_gui_startup, GuiProbe, ProbeConfig, ProbeError};
 pub use reboot::Win32RebootDeleter;
 pub use recycle::Win32FileRemover;
 pub use regedit::{

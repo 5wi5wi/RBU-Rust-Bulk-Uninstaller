@@ -3,6 +3,7 @@ use std::path::{Component, Path};
 
 use crate::model::{
     AppEntry, AppSource, Architecture, CertificateStatus, InstallerType, QuietSupport,
+    SignatureInfo,
 };
 use crate::util::{
     exe_path_from_command, is_launcher_protocol, normalize_name_key, normalize_path_key,
@@ -212,7 +213,11 @@ fn merge_group(mut group: Vec<AppEntry>) -> AppEntry {
                 merged.installer_type = other.installer_type;
             }
             if merged.certificate_status == CertificateStatus::Unchecked {
-                merged.certificate_status = other.certificate_status;
+                merged.apply_signature_info(SignatureInfo {
+                    status: other.certificate_status,
+                    signer: other.certificate_signer.clone(),
+                    catalog_signed: other.certificate_catalog_signed,
+                });
             }
         }
     }

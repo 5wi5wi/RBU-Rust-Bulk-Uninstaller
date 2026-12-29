@@ -3,7 +3,9 @@
 //! Native desktop frontend for Rust Bulk Uninstaller.
 
 pub mod app;
+pub mod fixture;
 pub mod persist;
+pub mod render_screens;
 pub mod state;
 #[cfg(test)]
 pub(crate) mod test_support;
@@ -46,38 +48,114 @@ fn init_tracing() {
 
 pub fn run() -> eframe::Result {
     init_tracing();
-    let parsed = state::cli_args::parse_cli_args(std::env::args_os().skip(1));
+    let raw_args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
+    let strict_cli = raw_args.iter().any(|arg| {
+        matches!(
+            arg.to_str(),
+            Some(
+                state::cli_args::FIXTURE_FLAG
+                    | state::cli_args::RENDER_SCREENS_FLAG
+                    | state::cli_args::THEME_FLAG
+                    | state::cli_args::DPI_FLAG
+            )
+        )
+    });
+    let render_requested = raw_args
+        .iter()
+        .any(|arg| arg.to_str() == Some(state::cli_args::RENDER_SCREENS_FLAG));
+    let parsed = state::cli_args::parse_cli_args(raw_args);
+    if render_requested {
+        // Headless path: never touch saved state, the icon service, or eframe.
+        return match parsed {
+            Ok(args) => {
+                let Some(dir) = args.render_screens else {
+                    eprintln!("rbu-gui: --render-screens requires a directory");
+                    std::process::exit(2);
+                };
+                match render_screens::render_screens_to_dir(
+                    &dir,
+                    args.theme.unwrap_or_default(),
+                    args.dpi.unwrap_or_default(),
+                ) {
+                    Ok(paths) => {
+                        for path in paths {
+                            println!("{}", path.display());
+                        }
+                        Ok(())
+                    }
+                    Err(error) => {
+                        eprintln!("rbu-gui: {error}");
+                        std::process::exit(1);
+                    }
+                }
+            }
+            Err(error) => {
+                eprintln!("rbu-gui: {error}");
+                std::process::exit(2);
+            }
+        };
+    }
+    if strict_cli {
+        // A malformed fixture or renderer invocation must not fall back to the
+        // live GUI; the ordinary app keeps its "Ignored command line" banner.
+        if let Err(error) = &parsed {
+            eprintln!("rbu-gui: {error}");
+            std::process::exit(2);
+        }
+    }
+    let fixture_mode = matches!(&parsed, Ok(args) if args.fixture);
     let (restore, target, launch_error) = match parsed {
-        Ok(args) => (
-            args.restore_state
-                .and_then(|path| state::restart::load_once(&path)),
-            args.target_path,
-            None,
-        ),
+        Ok(args) => {
+            let fixture = args.fixture;
+            (
+                if fixture {
+                    None
+                } else {
+                    args.restore_state
+                        .and_then(|path| state::restart::load_once(&path))
+                },
+                if fixture { None } else { args.target_path },
+                None,
+            )
+        }
         Err(error) => (None, None, Some(format!("Ignored command line: {error}"))),
     };
     // The window is created before the engine worker exists, so its placement is
     // read here and applied to the viewport builder. The rest of the saved UI
     // state is read here too and handed to `RbuApp`, so the first frame already
     // shows the user's choices instead of waiting for the worker thread.
-    let saved = state::settings::load_state(&state::settings::state_path()).state;
-    let window = saved
-        .window
-        .and_then(state::settings::WindowPlacement::sanitized);
+    let saved = if fixture_mode {
+        fixture::persisted_state(fixture::Screen::AppsMain)
+    } else {
+        state::settings::load_state(&state::settings::state_path()).state
+    };
+    let window = if fixture_mode {
+        None
+    } else {
+        saved
+            .window
+            .and_then(state::settings::WindowPlacement::sanitized)
+    };
     let icon = eframe::icon_data::from_png_bytes(include_bytes!("../../../assets/rbu-256.png"))
         .expect("bundled app icon is valid PNG");
-    let size = window.map_or_else(
-        || {
-            rbu_win32::monitor::primary_work_area().map_or([1280.0, 800.0], |area| {
-                let rect = area.in_points(rbu_win32::monitor::scale_for_rect(area).unwrap_or(1.0));
-                [
-                    (rect.width() as f32).clamp(960.0, 1280.0),
-                    (rect.height() as f32).clamp(600.0, 800.0),
-                ]
-            })
-        },
-        |window| [window.width, window.height],
-    );
+    let size = if fixture_mode {
+        // Seed a fixed viewport instead of consulting the host's monitors.
+        [1280.0, 800.0]
+    } else {
+        window.map_or_else(
+            || {
+                rbu_win32::monitor::primary_work_area().map_or([1280.0, 800.0], |area| {
+                    let rect =
+                        area.in_points(rbu_win32::monitor::scale_for_rect(area).unwrap_or(1.0));
+                    [
+                        (rect.width() as f32).clamp(960.0, 1280.0),
+                        (rect.height() as f32).clamp(600.0, 800.0),
+                    ]
+                })
+            },
+            |window| [window.width, window.height],
+        )
+    };
     let mut viewport = egui::ViewportBuilder::default()
         .with_inner_size(size)
         .with_min_inner_size([960.0, 600.0])
@@ -95,14 +173,23 @@ pub fn run() -> eframe::Result {
         "RBU - Rust Bulk Uninstaller",
         options,
         Box::new(move |cc| {
-            Ok(Box::new(RbuApp::new(
-                cc,
-                restore,
-                window,
-                saved,
-                target,
-                launch_error,
-            )))
+            if fixture_mode {
+                theme::install_fonts(&cc.egui_ctx);
+                Ok(Box::new(RbuApp::fixture(
+                    &cc.egui_ctx,
+                    fixture::Screen::AppsMain,
+                    state::settings::ThemeSetting::Dark,
+                )))
+            } else {
+                Ok(Box::new(RbuApp::new(
+                    cc,
+                    restore,
+                    window,
+                    saved,
+                    target,
+                    launch_error,
+                )))
+            }
         }),
     )
 }

@@ -1170,9 +1170,39 @@ pub fn certificate_tone(status: rbu_core::CertificateStatus) -> Tone {
     match status {
         CertificateStatus::Valid => Tone::Success,
         CertificateStatus::Invalid => Tone::Danger,
+        CertificateStatus::Tampered => Tone::Danger,
         CertificateStatus::Unsigned => Tone::Warning,
         CertificateStatus::Unchecked => Tone::Neutral,
     }
+}
+
+/// Tooltip for a certificate result, including signer identity and catalog
+/// provenance when available.
+pub fn certificate_tooltip(app: &AppEntry) -> String {
+    use rbu_core::CertificateStatus;
+    let mut tip = match app.certificate_status {
+        CertificateStatus::Valid => "Authenticode status of the uninstaller: signed and verified",
+        CertificateStatus::Invalid => "The uninstaller signature is invalid",
+        CertificateStatus::Tampered => {
+            "The uninstaller was modified after it was signed (tampered)"
+        }
+        CertificateStatus::Unsigned => "The uninstaller is not code-signed",
+        CertificateStatus::Unchecked => "Authenticode status has not been checked yet",
+    }
+    .to_owned();
+    if let Some(signer) = app
+        .certificate_signer
+        .as_deref()
+        .map(str::trim)
+        .filter(|signer| !signer.is_empty())
+    {
+        tip.push_str("\nSigner: ");
+        tip.push_str(signer);
+    }
+    if app.certificate_catalog_signed {
+        tip.push_str("\nVerified through a Windows catalog");
+    }
+    tip
 }
 
 pub fn quiet_tone(support: rbu_core::QuietSupport) -> Tone {
@@ -1597,5 +1627,19 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn tampered_certificate_uses_danger_tone_and_exposes_signer_details() {
+        let mut app = AppEntry::new("app", "App", AppSource::Registry);
+        app.certificate_status = rbu_core::CertificateStatus::Tampered;
+        app.certificate_signer = Some("Contoso Ltd".to_owned());
+        app.certificate_catalog_signed = true;
+
+        assert_eq!(certificate_tone(app.certificate_status), Tone::Danger);
+        let tooltip = certificate_tooltip(&app);
+        assert!(tooltip.contains("tampered"));
+        assert!(tooltip.contains("Contoso Ltd"));
+        assert!(tooltip.contains("catalog"));
     }
 }

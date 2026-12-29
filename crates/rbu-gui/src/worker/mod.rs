@@ -23,8 +23,8 @@ use rbu_core::{
     ElevationError, FileSystem, FileWriter, ForceDeps, ForceIneligibility, ForceOptions,
     ForceQueue, JunkCandidate, JunkFailure, ProgramFilesReport, ProgramFilesScanner, QueueControl,
     QueueEvent, QueueEvents, QueueSummary, RbulPreset, RealFileSystem, RealFileWriter, RegistryKey,
-    RemoveOutcome, ScanWarningReason, StartupEntry, StartupError, StartupFailure, StartupListing,
-    StartupManager, StartupScope, StartupSource, UninstallQueue,
+    RemoveOutcome, ScanWarningReason, SignatureInfo, StartupEntry, StartupError, StartupFailure,
+    StartupListing, StartupManager, StartupScope, StartupSource, UninstallQueue,
 };
 
 use crate::state::export::ExportFormat;
@@ -284,7 +284,7 @@ pub enum GuiEvent {
     /// One app's Authenticode result, applied in place by the GUI.
     SignatureVerified {
         app_id: String,
-        status: rbu_core::CertificateStatus,
+        info: SignatureInfo,
     },
     /// A signature check failed before it could produce a status; carries the
     /// app id so the GUI clears that row's verifying spinner.
@@ -301,7 +301,7 @@ pub enum GuiEvent {
     EnrichmentSignature {
         app_id: String,
         generation: u64,
-        status: rbu_core::CertificateStatus,
+        info: SignatureInfo,
     },
     /// A background signature job could not run (diagnostic only; the GUI
     /// leaves the row unchecked without a toast).
@@ -1380,12 +1380,8 @@ fn run_worker(ctx: Context, commands: Receiver<GuiCommand>, events: Sender<GuiEv
                     );
                     continue;
                 };
-                let status = runtime.signature_verifier.verify(&path);
-                emit(
-                    &ctx,
-                    &events,
-                    GuiEvent::SignatureVerified { app_id, status },
-                );
+                let info = runtime.signature_verifier.verify_detailed(&path);
+                emit(&ctx, &events, GuiEvent::SignatureVerified { app_id, info });
             }
             GuiCommand::CopyUninstallerDigest { app_id } => {
                 let Some(app) = last_apps.iter().find(|app| app.id == app_id) else {

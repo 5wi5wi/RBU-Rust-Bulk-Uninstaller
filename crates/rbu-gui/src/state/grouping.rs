@@ -95,7 +95,8 @@ fn certificate_identity(status: CertificateStatus) -> (&'static str, &'static st
         CertificateStatus::Valid => ("valid", "Valid", 0),
         CertificateStatus::Unsigned => ("unsigned", "Unsigned", 1),
         CertificateStatus::Invalid => ("invalid", "Invalid", 2),
-        CertificateStatus::Unchecked => ("unchecked", "Unchecked", 3),
+        CertificateStatus::Tampered => ("tampered", "Tampered", 3),
+        CertificateStatus::Unchecked => ("unchecked", "Unchecked", 4),
     }
 }
 
@@ -424,17 +425,24 @@ mod tests {
     }
 
     #[test]
-    fn certificate_groups_use_valid_unsigned_invalid_unchecked_order() {
+    fn certificate_groups_use_valid_unsigned_invalid_tampered_unchecked_order() {
         let mut valid = app("Valid", AppSource::Registry);
         valid.certificate_status = CertificateStatus::Valid;
         let mut unsigned = app("Unsigned", AppSource::Registry);
         unsigned.certificate_status = CertificateStatus::Unsigned;
         let mut invalid = app("Invalid", AppSource::Registry);
         invalid.certificate_status = CertificateStatus::Invalid;
+        let mut tampered = app("Tampered", AppSource::Registry);
+        tampered.certificate_status = CertificateStatus::Tampered;
         let unchecked = app("Unchecked", AppSource::Registry);
 
-        let apps = vec![unchecked, invalid, unsigned, valid];
-        let rows = flatten(&apps, &[0, 1, 2, 3], GroupBy::Certificate, &BTreeSet::new());
+        let apps = vec![unchecked, tampered, invalid, unsigned, valid];
+        let rows = flatten(
+            &apps,
+            &[0, 1, 2, 3, 4],
+            GroupBy::Certificate,
+            &BTreeSet::new(),
+        );
         assert_eq!(
             groups(&rows)
                 .iter()
@@ -444,10 +452,11 @@ mod tests {
                 ("certificate:valid", "Valid"),
                 ("certificate:unsigned", "Unsigned"),
                 ("certificate:invalid", "Invalid"),
+                ("certificate:tampered", "Tampered"),
                 ("certificate:unchecked", "Unchecked"),
             ]
         );
-        assert_eq!(app_rows(&rows), vec![3, 2, 1, 0]);
+        assert_eq!(app_rows(&rows), vec![4, 3, 2, 1, 0]);
     }
 
     #[test]

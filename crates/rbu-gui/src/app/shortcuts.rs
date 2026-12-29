@@ -256,6 +256,7 @@ mod tests {
             revealed: true,
             started_at: Instant::now(),
             inspector_partial_requested: None,
+            fixture: false,
         }
     }
 

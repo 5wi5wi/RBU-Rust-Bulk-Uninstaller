@@ -15,8 +15,8 @@ use crate::state::view_model::{
 use crate::theme;
 use crate::ui::table::RowAction;
 use crate::ui::{
-    app_icon, badge, certificate_tone, danger_ghost_button, focus_ring, ghost_button, quiet_tone,
-    row_action_button, row_ghost_button, section_title, Tone,
+    app_icon, badge, certificate_tone, certificate_tooltip, danger_ghost_button, focus_ring,
+    ghost_button, quiet_tone, row_action_button, row_ghost_button, section_title, Tone,
 };
 use crate::worker::icons::{IconCache, IconRequest};
 
@@ -514,12 +514,34 @@ fn body(
     });
     ui.add_space(10.0);
     ui.horizontal_wrapped(|ui| {
+        let certificate_tip = certificate_tooltip(app);
         badge(
             ui,
             certificate_label(app.certificate_status),
             certificate_tone(app.certificate_status),
-            "Authenticode status of the uninstaller",
+            &certificate_tip,
         );
+        if let Some(signer) = app
+            .certificate_signer
+            .as_deref()
+            .map(str::trim)
+            .filter(|signer| !signer.is_empty())
+        {
+            badge(
+                ui,
+                &format!("Signer: {signer}"),
+                Tone::Neutral,
+                "Signing certificate identity",
+            );
+        }
+        if app.certificate_catalog_signed {
+            badge(
+                ui,
+                "Catalog-signed",
+                Tone::Neutral,
+                "Verified through a Windows catalog rather than an embedded signature",
+            );
+        }
         badge(
             ui,
             quiet_label(app.quiet_support),
