@@ -160,6 +160,7 @@ fn finder(ui: &mut Ui, wizard: &mut WizardState, commands: &Sender<GuiCommand>) 
         ui.label("Enter the name of an app you already removed.");
         ui.label("RBU checks app data, backups, launchers, registry entries and empty Task Scheduler folders.");
         ui.add_space(8.0);
+        let depth = wizard.options.junk_scan_depth;
         let name = wizard.finder_name.as_mut().expect("finder open");
         let input = ui.add(
             egui::TextEdit::singleline(name)
@@ -183,7 +184,10 @@ fn finder(ui: &mut Ui, wizard: &mut WizardState, commands: &Sender<GuiCommand>) 
                 .inner;
             if ready && (enter || find.clicked()) {
                 if commands
-                    .send(GuiCommand::FindLeftovers(name.trim().to_owned()))
+                    .send(GuiCommand::FindLeftovers {
+                        name: name.trim().to_owned(),
+                        depth,
+                    })
                     .is_ok()
                 {
                     wizard.leftover_scanning = true;
@@ -424,6 +428,12 @@ pub(super) fn show(
                 rbu_core::JunkKind::InstallDirectory
                     | rbu_core::JunkKind::PublisherDirectory
                     | rbu_core::JunkKind::AppDataDirectory
+                    | rbu_core::JunkKind::CommonFilesDirectory
+                    | rbu_core::JunkKind::StartMenuFolder
+                    | rbu_core::JunkKind::DesktopFolder
+                    | rbu_core::JunkKind::QuickLaunchFolder
+                    | rbu_core::JunkKind::SendToFolder
+                    | rbu_core::JunkKind::GameDataDirectory
             )
         })
         .count();
@@ -578,6 +588,16 @@ pub(super) fn show(
                 ui.horizontal_top(|ui| {
                     ui.add_space(16.0 + ui.spacing().item_spacing.x);
                     ui.vertical(|ui| {
+                        if !candidate.match_reason.trim().is_empty() {
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(candidate.match_reason.trim())
+                                        .size(11.5)
+                                        .color(tokens.text_muted),
+                                )
+                                .wrap(),
+                            );
+                        }
                         if candidate.hard_blocked
                             && candidate.contents.is_none()
                             && candidate.file_count.is_none()
@@ -586,6 +606,12 @@ pub(super) fn show(
                                 rbu_core::JunkKind::InstallDirectory
                                     | rbu_core::JunkKind::AppDataDirectory
                                     | rbu_core::JunkKind::PublisherDirectory
+                                    | rbu_core::JunkKind::CommonFilesDirectory
+                                    | rbu_core::JunkKind::StartMenuFolder
+                                    | rbu_core::JunkKind::DesktopFolder
+                                    | rbu_core::JunkKind::QuickLaunchFolder
+                                    | rbu_core::JunkKind::SendToFolder
+                                    | rbu_core::JunkKind::GameDataDirectory
                             )
                         {
                             if let Some(path) = &candidate.path {
@@ -653,10 +679,13 @@ pub(super) fn rescan_button(ui: &mut Ui, wizard: &mut WizardState, commands: &Se
             )
             .clicked()
     {
-        let command = wizard
-            .finder_name
-            .clone()
-            .map_or(GuiCommand::RescanLeftovers, GuiCommand::FindLeftovers);
+        let command = match wizard.finder_name.clone() {
+            Some(name) => GuiCommand::FindLeftovers {
+                name,
+                depth: wizard.options.junk_scan_depth,
+            },
+            None => GuiCommand::RescanLeftovers,
+        };
         if commands.send(command).is_ok() {
             wizard.request_leftover_rescan();
         } else {
@@ -1066,7 +1095,7 @@ mod tests {
     use super::{disable_task_blocked, show, warning_summary};
     use crate::state::settings::ThemeSetting;
     use crate::state::wizard::{sample_candidate, WizardState};
-    use crate::test_support::texts;
+    use crate::test_support::{clipped_text, paint, texts, THEMES};
     use crate::worker::GuiCommand;
     use egui::{Context, Event, FullOutput, Modifiers, PointerButton, Pos2, RawInput, Rect, Vec2};
     use rbu_core::{ConfidenceLevel, JunkKind, StartupScope};
@@ -1334,9 +1363,10 @@ mod tests {
         let output = render(&ctx, &mut wizard, &commands);
         let button = text_center(&output.shapes, "Find leftovers");
         let _ = click(&ctx, &mut wizard, &commands, button);
-        assert!(
-            matches!(received.try_recv(),Ok(GuiCommand::FindLeftovers(name)) if name=="Editor")
-        );
+        assert!(matches!(
+            received.try_recv(),
+            Ok(GuiCommand::FindLeftovers { name, .. }) if name == "Editor"
+        ));
         let mut c = sample_candidate(
             "local",
             JunkKind::AppDataDirectory,
@@ -2085,6 +2115,37 @@ mod tests {
                 delete_on_reboot, ..
             } => assert!(!delete_on_reboot),
             _ => panic!("unexpected command"),
+        }
+    }
+
+    #[test]
+    fn match_reason_is_visible_in_both_themes_and_narrow_layouts() {
+        let reason = "Exact install directory of Contoso Studio 2026; reviewed before deleting.";
+        for theme_setting in THEMES {
+            for (width, height) in [(1280.0, 800.0), (960.0, 600.0)] {
+                let mut candidate = path_candidate(
+                    "junk:reason",
+                    r"C:\Program Files\Contoso Studio 2026",
+                    ConfidenceLevel::Good,
+                    false,
+                );
+                candidate.match_reason = reason.into();
+                let mut wizard = leftover_wizard(vec![candidate]);
+                let (commands, _received) = mpsc::channel();
+                let shapes = paint(width, height, theme_setting, |ui| {
+                    show(ui, &mut wizard, &commands, false);
+                });
+                let labels = texts(&shapes);
+                assert!(
+                    labels.iter().any(|(text, _)| text == reason),
+                    "{theme_setting:?} at {width}x{height}: match_reason was not painted"
+                );
+                assert!(
+                    clipped_text(&shapes).is_empty(),
+                    "{theme_setting:?} at {width}x{height}: {:?}",
+                    clipped_text(&shapes)
+                );
+            }
         }
     }
 }

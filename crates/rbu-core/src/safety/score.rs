@@ -102,6 +102,30 @@ pub fn score_path_with_key(
                 )
             }
         }
+        PathRole::CommonFilesApp => (
+            ConfidenceLevel::Questionable,
+            "Common Files folder matches the removed app; shared vendor contents need review",
+        ),
+        PathRole::StartMenuFolder => (
+            ConfidenceLevel::Questionable,
+            "Start Menu folder matches the removed app; review before deleting",
+        ),
+        PathRole::DesktopFolder => (
+            ConfidenceLevel::Questionable,
+            "Desktop folder matches the removed app; review before deleting",
+        ),
+        PathRole::QuickLaunchFolder => (
+            ConfidenceLevel::Questionable,
+            "Quick Launch folder matches the removed app; review before deleting",
+        ),
+        PathRole::SendToFolder => (
+            ConfidenceLevel::Questionable,
+            "Send To folder matches the removed app; review before deleting",
+        ),
+        PathRole::UserGamesData => (
+            ConfidenceLevel::Questionable,
+            "Saved-game folder may contain user data; review and opt in",
+        ),
         PathRole::Other => (ConfidenceLevel::Questionable, "path requires manual review"),
     };
 
@@ -356,7 +380,7 @@ fn inspect_entry(path: &Path, role: &PathRole, risk: &mut ContentRisk) {
     {
         risk.user_data = true;
     }
-    if !matches!(role, PathRole::InstallDirectory) {
+    if !matches!(role, PathRole::InstallDirectory | PathRole::CommonFilesApp) {
         match extension.as_str() {
             "dll" => risk.dlls += 1,
             "sys" => risk.drivers += 1,

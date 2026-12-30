@@ -125,6 +125,46 @@ pub(super) fn show(
                                 )
                                 .wrap(),
                             );
+                            if let Some(candidate) = &app.local_uninstaller {
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(format!(
+                                            "Local uninstaller: {} — {}",
+                                            candidate.path.display(),
+                                            candidate.match_reason
+                                        ))
+                                        .size(11.0)
+                                        .color(tokens.accent_text),
+                                    )
+                                    .wrap(),
+                                );
+                            } else if !app.local_uninstaller_candidates.is_empty() {
+                                let heading = if app.local_uninstaller_candidates.len() > 1 {
+                                    "Multiple local uninstallers found — review before running"
+                                } else {
+                                    "Local uninstaller candidate (review before running)"
+                                };
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(heading).size(11.0).color(tokens.warning),
+                                    )
+                                    .wrap(),
+                                );
+                                for candidate in &app.local_uninstaller_candidates {
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(format!(
+                                                "{} — {}",
+                                                candidate.path.display(),
+                                                candidate.match_reason
+                                            ))
+                                            .size(11.0)
+                                            .color(tokens.text_muted),
+                                        )
+                                        .wrap(),
+                                    );
+                                }
+                            }
                             if !wizard.is_force() {
                                 for warning in app_warnings(app) {
                                     ui.label(

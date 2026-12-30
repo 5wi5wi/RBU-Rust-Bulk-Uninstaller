@@ -8,6 +8,95 @@ use crate::util::{
     exe_path_from_command, expand_env_vars, extract_drive_letter, normalize_path_key,
 };
 
+/// Default recursion depth for user-configured portable folders.
+pub const PORTABLE_DEFAULT_DEPTH: u8 = 2;
+/// Largest accepted recursion depth for user-configured portable folders.
+pub const PORTABLE_MAX_DEPTH: u8 = 5;
+
+fn default_portable_depth() -> u8 {
+    PORTABLE_DEFAULT_DEPTH
+}
+
+/// One user-configured portable folder root.
+///
+/// Legacy `gui-state.json` stored bare path strings. Deserialization accepts
+/// both forms; serialization always writes the object form.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct PortableFolderConfig {
+    pub path: PathBuf,
+    pub include_subfolders: bool,
+    pub max_depth: u8,
+    pub exclusions: Vec<String>,
+}
+
+impl PortableFolderConfig {
+    pub fn new(path: impl Into<PathBuf>) -> Self {
+        Self {
+            path: path.into(),
+            include_subfolders: false,
+            max_depth: PORTABLE_DEFAULT_DEPTH,
+            exclusions: Vec::new(),
+        }
+    }
+
+    pub fn clamp_depth(mut self) -> Self {
+        self.max_depth = self.max_depth.clamp(1, PORTABLE_MAX_DEPTH);
+        self
+    }
+}
+
+impl Default for PortableFolderConfig {
+    fn default() -> Self {
+        Self::new(PathBuf::new())
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum PortableFolderConfigRepr {
+    Legacy(PathBuf),
+    Config {
+        path: PathBuf,
+        #[serde(default)]
+        include_subfolders: bool,
+        #[serde(default = "default_portable_depth")]
+        max_depth: u8,
+        #[serde(default)]
+        exclusions: Vec<String>,
+    },
+}
+
+impl<'de> Deserialize<'de> for PortableFolderConfig {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        Ok(match PortableFolderConfigRepr::deserialize(deserializer)? {
+            PortableFolderConfigRepr::Legacy(path) => Self::new(path),
+            PortableFolderConfigRepr::Config {
+                path,
+                include_subfolders,
+                max_depth,
+                exclusions,
+            } => Self {
+                path,
+                include_subfolders,
+                max_depth: max_depth.clamp(1, PORTABLE_MAX_DEPTH),
+                exclusions,
+            },
+        })
+    }
+}
+
+/// A locally found uninstaller that was never registered with Windows.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LocalUninstallerCandidate {
+    pub path: PathBuf,
+    pub match_reason: String,
+    #[serde(default)]
+    pub high_confidence: bool,
+}
+
 /// How an application is installed and therefore how it should be uninstalled.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -207,6 +296,13 @@ pub struct AppEntry {
     pub provider_icon: Option<String>,
     pub registry_key: Option<RegistryKey>,
     pub custom_note: Option<String>,
+    /// The one unambiguous high-confidence local uninstaller selected for the
+    /// normal uninstall flow. Ambiguous or low-confidence findings stay unset.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local_uninstaller: Option<LocalUninstallerCandidate>,
+    /// Every local uninstaller found in the app folder, for review or ambiguity.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub local_uninstaller_candidates: Vec<LocalUninstallerCandidate>,
 }
 
 impl AppEntry {
@@ -259,6 +355,8 @@ impl AppEntry {
             provider_icon: None,
             registry_key: None,
             custom_note: None,
+            local_uninstaller: None,
+            local_uninstaller_candidates: Vec::new(),
         }
     }
 
@@ -557,5 +655,64 @@ mod tests {
         assert_eq!(value["certificate_status"], "unsigned");
         assert!(value["certificate_signer"].is_null());
         assert_eq!(value["certificate_catalog_signed"], false);
+    }
+
+    #[test]
+    fn portable_folder_config_accepts_legacy_strings_and_defaults_objects() {
+        let configs: Vec<PortableFolderConfig> = serde_json::from_str(
+            r#"[
+                "D:\\Portable",
+                {"path":"E:\\Tools\\Portable","include_subfolders":true,"max_depth":9,"exclusions":["Old","Games/Skip"]},
+                {"path":"F:\\Apps"},
+                {"path":"G:\\Deep","max_depth":0}
+            ]"#,
+        )
+        .unwrap();
+        assert_eq!(configs[0].path, PathBuf::from(r"D:\Portable"));
+        assert!(!configs[0].include_subfolders);
+        assert_eq!(configs[0].max_depth, 2);
+        assert!(configs[0].exclusions.is_empty());
+        assert!(configs[1].include_subfolders);
+        assert_eq!(configs[1].max_depth, 5);
+        assert_eq!(configs[1].exclusions, vec!["Old", "Games/Skip"]);
+        assert_eq!(configs[2].max_depth, 2);
+        assert_eq!(configs[3].max_depth, 1);
+
+        let serialized = serde_json::to_value(&configs[1]).unwrap();
+        assert!(serialized.is_object(), "{serialized}");
+        assert_eq!(serialized["path"], r"E:\Tools\Portable");
+        assert_eq!(serialized["include_subfolders"], true);
+        assert_eq!(serialized["max_depth"], 5);
+        assert_eq!(serialized["exclusions"][0], "Old");
+    }
+
+    #[test]
+    fn local_uninstaller_candidate_fields_are_additive_and_optional() {
+        let mut app = AppEntry::new("orphan:1", "Portable", AppSource::Orphaned);
+        let plain = serde_json::to_value(&app).unwrap();
+        assert!(plain.get("local_uninstaller").is_none());
+        assert!(plain.get("local_uninstaller_candidates").is_none());
+        let roundtrip: AppEntry = serde_json::from_value(plain).unwrap();
+        assert_eq!(roundtrip, app);
+
+        let candidate = LocalUninstallerCandidate {
+            path: PathBuf::from(r"D:\Portable\App\unins000.exe"),
+            match_reason: "Matched Inno Setup pair: unins000.exe + unins000.dat".into(),
+            high_confidence: true,
+        };
+        app.local_uninstaller = Some(candidate.clone());
+        app.local_uninstaller_candidates = vec![candidate.clone()];
+        let value = serde_json::to_value(&app).unwrap();
+        assert_eq!(
+            value["local_uninstaller"]["path"],
+            r"D:\Portable\App\unins000.exe"
+        );
+        assert_eq!(value["local_uninstaller"]["high_confidence"], true);
+        assert_eq!(
+            value["local_uninstaller_candidates"][0]["match_reason"],
+            "Matched Inno Setup pair: unins000.exe + unins000.dat"
+        );
+        let roundtrip: AppEntry = serde_json::from_value(value).unwrap();
+        assert_eq!(roundtrip.local_uninstaller, Some(candidate));
     }
 }

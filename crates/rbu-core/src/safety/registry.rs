@@ -151,6 +151,12 @@ pub fn registry_tree_removal_allowed(hive: RegistryHive, path: &str) -> bool {
         return false;
     }
     let path = normalize_registry_path(path);
+    // Curated leaves are only reached after their owning candidate has passed
+    // the evidence revalidation in the cleanup engine. The shared containers
+    // and every other subtree remain protected.
+    if super::curated::curated_leaf_allowed(hive, &path) {
+        return true;
+    }
     if path.is_empty() || path == "software" || path == "software\\wow6432node" {
         return false;
     }

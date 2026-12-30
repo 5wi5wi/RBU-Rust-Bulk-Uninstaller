@@ -5,7 +5,9 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-use rbu_core::junk::{CleanupEngine, CleanupOptions, CleanupStatus, JunkKind, JunkScanner};
+use rbu_core::junk::{
+    CleanupEngine, CleanupOptions, CleanupStatus, JunkKind, JunkScanDepth, JunkScanner,
+};
 use rbu_core::model::{AppEntry, AppSource};
 use rbu_core::paths::SystemPaths;
 use rbu_core::ports::{
@@ -660,7 +662,7 @@ fn scanner_skips_windows_features_and_updates_leftovers() {
 }
 
 #[test]
-fn nested_streamrift_app_key_is_good_and_selected_by_default() {
+fn nested_streamrift_app_key_is_publisher_heuristic_and_not_auto_selected() {
     let temp = tempfile::TempDir::new().unwrap();
     let paths = SystemPaths::for_test(&canonical_root(temp.path()));
     let mut app = AppEntry::new("app:streamrift", "StreamRift", AppSource::Registry);
@@ -696,7 +698,12 @@ fn nested_streamrift_app_key_is_good_and_selected_by_default() {
     assert_eq!(candidate.kind, JunkKind::AppRegistryKey);
     assert_eq!(candidate.confidence, rbu_core::ConfidenceLevel::Good);
     assert!(!candidate.hard_blocked);
-    assert!(candidate.selected_by_default);
+    assert!(!candidate.selected_by_default);
+    assert!(
+        candidate.match_reason.contains("publisher"),
+        "{:?}",
+        candidate.match_reason
+    );
 }
 
 #[test]
@@ -1019,7 +1026,12 @@ fn empty_publisher_folder_is_reported() {
         .find(|candidate| candidate.kind == JunkKind::PublisherDirectory)
         .expect("publisher folder");
     assert_eq!(candidate.confidence, rbu_core::ConfidenceLevel::Good);
-    assert!(candidate.selected_by_default);
+    assert!(!candidate.selected_by_default);
+    assert!(
+        candidate.match_reason.contains("shared publisher"),
+        "{:?}",
+        candidate.match_reason
+    );
 }
 
 #[test]
@@ -1060,17 +1072,19 @@ fn versioned_display_name_discovers_plain_registry_key() {
         paths,
     );
     let report = scanner.scan(&[app], &[]);
+    let candidate = report
+        .candidates
+        .iter()
+        .find(|candidate| candidate.kind == JunkKind::AppRegistryKey)
+        .expect("HKCU\\Software\\7-Zip should be a leftover candidate");
     assert!(
-        report
-            .candidates
-            .iter()
-            .any(|candidate| candidate.kind == JunkKind::AppRegistryKey),
-        "HKCU\\Software\\7-Zip should be a leftover candidate: {:?}",
-        report
-            .candidates
-            .iter()
-            .map(|candidate| candidate.kind)
-            .collect::<Vec<_>>()
+        !candidate.selected_by_default && !candidate.exact_auto_select,
+        "a version-stripped registry name is a heuristic, not an exact key"
+    );
+    assert!(
+        candidate.match_reason.contains("matches"),
+        "{}",
+        candidate.match_reason
     );
 }
 
@@ -1214,7 +1228,10 @@ fn a_safety_blocked_candidate_is_never_scheduled_for_reboot() {
         requires_review: false,
         public_launcher: false,
         registration: None,
+        curated: None,
         confidence: ConfidenceLevel::Good,
+        match_reason: "Exact install directory of Acme Editor.".into(),
+        exact_auto_select: true,
         hard_blocked: false,
         reasons: vec!["test fixture".into()],
         selected_by_default: true,
@@ -1811,4 +1828,333 @@ fn not_found_registry_delete_is_reconciled_only_after_key_is_absent() {
     assert!(registry
         .key_exists(candidate.registry_key.as_ref().unwrap())
         .unwrap());
+}
+
+#[test]
+fn scan_depths_grade_exact_and_advanced_matches() {
+    let (_temp, paths, app, fs, registry, shortcuts, _install) = fixture();
+    let exact_software = RegistryKey::new(
+        RegistryHive::Hkcu,
+        RegistryView::Native64,
+        r"Software\Acme Editor",
+    );
+    registry.insert(exact_software.clone());
+
+    let common = paths.common_program_files.clone().unwrap();
+    let common_app = common.join("Acme Editor");
+    std::fs::create_dir_all(&common_app).unwrap();
+    std::fs::write(common_app.join("shared.dat"), b"x").unwrap();
+    let common_vendor = common.join("Acme");
+    std::fs::create_dir_all(&common_vendor).unwrap();
+    let start_folder = paths.start_menu_user.as_ref().unwrap().join("Acme Editor");
+    std::fs::create_dir_all(&start_folder).unwrap();
+    let desktop_folder = paths.desktop_user.as_ref().unwrap().join("Acme Editor");
+    std::fs::create_dir_all(&desktop_folder).unwrap();
+    let quick_launch = paths.quick_launch().unwrap();
+    let quick_launch_folder = quick_launch.join("Acme Editor");
+    std::fs::create_dir_all(&quick_launch_folder).unwrap();
+    std::fs::write(quick_launch.join("Acme Editor.lnk"), b"lnk").unwrap();
+    let send_to = paths.send_to().unwrap();
+    let send_to_folder = send_to.join("Acme Editor");
+    std::fs::create_dir_all(&send_to_folder).unwrap();
+    std::fs::write(send_to.join("Acme Editor.lnk"), b"lnk").unwrap();
+    let my_games = paths.my_games().unwrap().join("Acme Editor");
+    std::fs::create_dir_all(&my_games).unwrap();
+    let saved_games = paths.saved_games().unwrap().join("Acme Editor");
+    std::fs::create_dir_all(&saved_games).unwrap();
+    let local_low_deep = paths
+        .user_profile
+        .as_ref()
+        .unwrap()
+        .join(r"AppData\LocalLow")
+        .join("SomeContainer")
+        .join("Acme Editor");
+    std::fs::create_dir_all(&local_low_deep).unwrap();
+
+    let scan = |depth| {
+        JunkScanner::new(
+            fs.clone(),
+            registry.clone(),
+            shortcuts.clone(),
+            paths.clone(),
+        )
+        .with_depth(depth)
+        .scan(std::slice::from_ref(&app), &[])
+    };
+
+    let safe = scan(JunkScanDepth::Safe);
+    assert!(safe.candidates.iter().all(|candidate| matches!(
+        candidate.kind,
+        JunkKind::InstallDirectory | JunkKind::UninstallRegistryKey | JunkKind::AppRegistryKey
+    )));
+    assert!(safe
+        .candidates
+        .iter()
+        .all(|candidate| candidate.exact_auto_select && candidate.selected_by_default));
+    assert!(safe
+        .candidates
+        .iter()
+        .all(|candidate| !candidate.match_reason.is_empty()));
+    assert!(safe.candidates.iter().any(|candidate| {
+        candidate.kind == JunkKind::InstallDirectory && candidate.selected_by_default
+    }));
+    assert!(safe.candidates.iter().any(|candidate| {
+        candidate.kind == JunkKind::UninstallRegistryKey && candidate.selected_by_default
+    }));
+    assert!(safe.candidates.iter().any(|candidate| {
+        candidate.kind == JunkKind::AppRegistryKey
+            && candidate.registry_key.as_ref() == Some(&exact_software)
+            && candidate.selected_by_default
+    }));
+    assert!(!safe.candidates.iter().any(|candidate| matches!(
+        candidate.kind,
+        JunkKind::AppDataDirectory | JunkKind::StartMenuShortcut
+    ) || candidate.kind.is_advanced_only()));
+
+    let moderate = scan(JunkScanDepth::Moderate);
+    assert!(moderate.candidates.iter().any(|candidate| {
+        candidate.kind == JunkKind::AppDataDirectory
+            && candidate.requires_review
+            && !candidate.selected_by_default
+            && candidate.match_reason.contains("AppData")
+    }));
+    assert!(moderate
+        .candidates
+        .iter()
+        .any(|candidate| candidate.kind == JunkKind::StartMenuShortcut));
+    assert!(moderate
+        .candidates
+        .iter()
+        .all(|candidate| !candidate.kind.is_advanced_only()));
+    assert!(!moderate
+        .candidates
+        .iter()
+        .any(|candidate| candidate.path.as_deref() == Some(common_app.as_path())));
+
+    let advanced = scan(JunkScanDepth::Advanced);
+    let has = |kind: JunkKind, path: &Path| {
+        advanced
+            .candidates
+            .iter()
+            .any(|candidate| candidate.kind == kind && candidate.path.as_deref() == Some(path))
+    };
+    assert!(has(JunkKind::CommonFilesDirectory, &common_app));
+    assert!(has(JunkKind::CommonFilesDirectory, &common_vendor));
+    assert!(has(JunkKind::StartMenuFolder, &start_folder));
+    assert!(has(JunkKind::DesktopFolder, &desktop_folder));
+    assert!(has(JunkKind::QuickLaunchFolder, &quick_launch_folder));
+    assert!(has(JunkKind::SendToFolder, &send_to_folder));
+    assert!(has(JunkKind::GameDataDirectory, &my_games));
+    assert!(has(JunkKind::GameDataDirectory, &saved_games));
+    assert!(advanced.candidates.iter().any(|candidate| {
+        candidate.path.as_deref() == Some(&quick_launch.join("Acme Editor.lnk"))
+            && candidate.kind == JunkKind::QuickLaunchShortcut
+    }));
+    assert!(advanced.candidates.iter().any(|candidate| {
+        candidate.path.as_deref() == Some(&send_to.join("Acme Editor.lnk"))
+            && candidate.kind == JunkKind::SendToShortcut
+    }));
+    assert!(advanced.candidates.iter().any(|candidate| {
+        candidate.path.as_deref() == Some(local_low_deep.as_path())
+            && candidate.match_reason.contains("LocalLow")
+    }));
+    assert!(advanced.candidates.iter().all(|candidate| {
+        !candidate.kind.is_advanced_only()
+            || (candidate.confidence <= rbu_core::ConfidenceLevel::Questionable
+                && candidate.requires_review
+                && !candidate.selected_by_default
+                && !candidate.exact_auto_select
+                && !candidate.match_reason.is_empty())
+    }));
+    let vendor = advanced
+        .candidates
+        .iter()
+        .find(|candidate| candidate.path.as_deref() == Some(common_vendor.as_path()))
+        .unwrap();
+    assert!(
+        vendor.match_reason.contains("Shared vendor"),
+        "{}",
+        vendor.match_reason
+    );
+    assert!(vendor.requires_review && !vendor.selected_by_default);
+}
+
+#[test]
+fn advanced_game_data_requires_reviewed_cleanup_opt_in() {
+    let (_temp, paths, app, fs, registry, shortcuts, _install) = fixture();
+    let save = paths.my_games().unwrap().join("Acme Editor");
+    std::fs::create_dir_all(&save).unwrap();
+    std::fs::write(save.join("save.dat"), b"save").unwrap();
+    let report = JunkScanner::new(fs.clone(), registry.clone(), shortcuts, paths.clone())
+        .with_depth(JunkScanDepth::Advanced)
+        .scan(std::slice::from_ref(&app), &[]);
+    let candidate = report
+        .candidates
+        .iter()
+        .find(|candidate| candidate.kind == JunkKind::GameDataDirectory)
+        .cloned()
+        .expect("saved-game candidate");
+    assert_eq!(
+        candidate.confidence,
+        rbu_core::ConfidenceLevel::Questionable
+    );
+    assert!(candidate.requires_review);
+    assert!(!candidate.selected_by_default);
+    assert!(!candidate.exact_auto_select);
+
+    let remover = Arc::new(TestRemover::default());
+    let make = |reviewed_user_data: bool| {
+        CleanupEngine::new(
+            fs.clone(),
+            registry.clone(),
+            Arc::new(TestRegistryWriter::default()),
+            remover.clone(),
+            Arc::new(MemoryWriter::default()),
+            paths.clone(),
+            CleanupOptions {
+                reviewed_user_data,
+                allow_questionable: reviewed_user_data,
+                min_confidence: rbu_core::ConfidenceLevel::Questionable,
+                ..CleanupOptions::default()
+            },
+        )
+    };
+    let skipped = make(false).run(
+        std::slice::from_ref(&candidate),
+        std::slice::from_ref(&app),
+        &[],
+    );
+    assert!(skipped
+        .results
+        .iter()
+        .all(|result| result.status == CleanupStatus::Skipped));
+    assert!(save.exists());
+
+    let mut forced = candidate.clone();
+    forced.requires_review = false;
+    forced.selected_by_default = true;
+    let refused = make(false).run(&[forced], std::slice::from_ref(&app), &[]);
+    assert!(refused
+        .results
+        .iter()
+        .all(|result| result.status == CleanupStatus::Skipped));
+    assert!(save.exists());
+
+    let cleaned = make(true).run(
+        std::slice::from_ref(&candidate),
+        std::slice::from_ref(&app),
+        &[],
+    );
+    assert!(!cleaned
+        .results
+        .iter()
+        .any(|result| result.status == CleanupStatus::Skipped));
+    assert!(!save.exists());
+}
+
+#[test]
+fn merged_weaker_match_clears_exact_auto_select_and_keeps_reasons() {
+    let (_temp, paths, mut app, fs, registry, shortcuts, _install) = fixture();
+    let appdata = paths.appdata.clone().unwrap().join("Acme Editor");
+    std::fs::create_dir_all(&appdata).unwrap();
+    std::fs::write(appdata.join("settings.bin"), b"data").unwrap();
+    app.install_location = Some(appdata.clone());
+    let report =
+        JunkScanner::new(fs, registry, shortcuts, paths).scan(std::slice::from_ref(&app), &[]);
+    let candidate = report
+        .candidates
+        .iter()
+        .find(|candidate| candidate.path.as_deref() == Some(appdata.as_path()))
+        .expect("merged candidate");
+    assert!(!candidate.selected_by_default);
+    assert!(candidate.requires_review);
+    assert!(!candidate.exact_auto_select);
+    assert!(
+        candidate.match_reason.contains("Exact install directory"),
+        "{}",
+        candidate.match_reason
+    );
+    assert!(
+        candidate.match_reason.contains("AppData folder"),
+        "{}",
+        candidate.match_reason
+    );
+    assert!(candidate
+        .reasons
+        .iter()
+        .any(|reason| reason.contains("settings or personal data")));
+}
+
+#[test]
+fn advanced_locations_respect_remaining_app_conflicts() {
+    let (_temp, paths, app, fs, registry, shortcuts, _install) = fixture();
+    let common_app = paths
+        .common_program_files
+        .as_ref()
+        .unwrap()
+        .join("Acme Editor");
+    std::fs::create_dir_all(&common_app).unwrap();
+    let mut remaining = AppEntry::new("app:other", "Acme Editor", AppSource::Registry);
+    remaining.install_location = Some(paths.program_files.as_ref().unwrap().join("Other"));
+    let report = JunkScanner::new(fs, registry, shortcuts, paths)
+        .with_depth(JunkScanDepth::Advanced)
+        .scan(std::slice::from_ref(&app), std::slice::from_ref(&remaining));
+    assert!(report
+        .candidates
+        .iter()
+        .filter(|candidate| candidate.kind == JunkKind::CommonFilesDirectory)
+        .all(|candidate| candidate.hard_blocked && !candidate.selected_by_default));
+}
+
+#[test]
+fn every_scanned_candidate_serializes_a_match_reason() {
+    let (_temp, paths, app, fs, registry, shortcuts, _install) = fixture();
+    let report = JunkScanner::new(fs, registry, shortcuts, paths)
+        .with_depth(JunkScanDepth::Advanced)
+        .scan(std::slice::from_ref(&app), &[]);
+    assert!(!report.candidates.is_empty());
+    assert!(report
+        .candidates
+        .iter()
+        .all(|candidate| !candidate.match_reason.trim().is_empty()));
+    let json = serde_json::to_string(&report).unwrap();
+    assert!(json.contains("\"match_reason\""));
+}
+
+#[test]
+fn safe_depth_excludes_personal_install_directories() {
+    let (_temp, paths, mut app, fs, registry, shortcuts, _install) = fixture();
+    let personal = paths.appdata.clone().unwrap().join("Acme Editor");
+    std::fs::create_dir_all(&personal).unwrap();
+    app.install_location = Some(personal.clone());
+    let report = JunkScanner::new(fs, registry, shortcuts, paths)
+        .with_depth(JunkScanDepth::Safe)
+        .scan(std::slice::from_ref(&app), &[]);
+    assert!(!report
+        .candidates
+        .iter()
+        .any(|candidate| candidate.path.as_deref() == Some(personal.as_path())));
+}
+
+#[test]
+fn junk_scan_depth_parses_serializes_and_defaults_to_moderate() {
+    assert_eq!(JunkScanDepth::default(), JunkScanDepth::Moderate);
+    for (depth, text) in [
+        (JunkScanDepth::Safe, "safe"),
+        (JunkScanDepth::Moderate, "moderate"),
+        (JunkScanDepth::Advanced, "advanced"),
+    ] {
+        assert_eq!(depth.to_string(), text);
+        assert_eq!(text.parse::<JunkScanDepth>().unwrap(), depth);
+        assert_eq!(
+            serde_json::to_string(&depth).unwrap(),
+            format!("\"{text}\"")
+        );
+        assert_eq!(
+            serde_json::from_str::<JunkScanDepth>(&format!("\"{text}\"")).unwrap(),
+            depth
+        );
+        assert!(!depth.label().is_empty());
+    }
+    assert!("deep".parse::<JunkScanDepth>().is_err());
 }

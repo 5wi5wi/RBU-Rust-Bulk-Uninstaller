@@ -3,7 +3,7 @@ use std::sync::mpsc::{Receiver, Sender};
 use std::time::{Duration, Instant};
 
 use egui::{Key, Modifiers};
-use rbu_core::ProviderFailure;
+use rbu_core::{CancellationToken, PortableFolderConfig, ProviderFailure};
 
 use crate::fixture::{self, Screen};
 use crate::persist::PersistService;
@@ -62,6 +62,7 @@ pub struct RbuApp {
     applied_theme: Option<ThemeSetting>,
     applied_dark: Option<bool>,
     scanning: bool,
+    scan_cancel: CancellationToken,
     engine_ready: bool,
     elevated: bool,
     warnings: Vec<String>,
@@ -92,7 +93,7 @@ pub struct RbuApp {
     sidebar_collapsed: bool,
     inspector_width: f32,
     classic_bcu_row_tint: bool,
-    custom_portable_folders: Vec<std::path::PathBuf>,
+    custom_portable_folders: Vec<PortableFolderConfig>,
     settings_modal_open: bool,
     inspector_last_app: Option<String>,
     treemap_height: f32,
@@ -171,6 +172,7 @@ struct Wired {
     update_rx: Receiver<UpdateInfo>,
     app_icon: egui::TextureHandle,
     fixture: bool,
+    scan_cancel: CancellationToken,
 }
 
 fn load_app_icon(ctx: &egui::Context) -> egui::TextureHandle {
@@ -205,7 +207,7 @@ struct SavedUiState {
     sidebar_collapsed: bool,
     inspector_width: f32,
     classic_bcu_row_tint: bool,
-    custom_portable_folders: Vec<std::path::PathBuf>,
+    custom_portable_folders: Vec<PortableFolderConfig>,
     treemap_height: f32,
     group_by: GroupBy,
     collapsed_groups: BTreeSet<String>,
@@ -315,7 +317,8 @@ impl RbuApp {
         );
         cc.egui_ctx.request_repaint_after(REVEAL_FALLBACK);
         theme::install_fonts_async(&cc.egui_ctx);
-        let (command_tx, event_rx) = worker::spawn(cc.egui_ctx.clone());
+        let scan_cancel = CancellationToken::new();
+        let (command_tx, event_rx) = worker::spawn(cc.egui_ctx.clone(), scan_cancel.clone());
         let icon_service = IconService::spawn(cc.egui_ctx.clone());
         let update_rx = update::spawn_check(cc.egui_ctx.clone());
         let app_icon = load_app_icon(&cc.egui_ctx);
@@ -332,6 +335,7 @@ impl RbuApp {
                 update_rx,
                 app_icon,
                 fixture: false,
+                scan_cancel,
             },
             applied_theme,
             applied_dark,
@@ -359,6 +363,7 @@ impl RbuApp {
             update_rx,
             app_icon,
             fixture,
+            scan_cancel,
         } = wired;
         let saved_context_menu = saved.context_menu_enabled;
         Self {
@@ -383,6 +388,7 @@ impl RbuApp {
             applied_theme,
             applied_dark,
             scanning: false,
+            scan_cancel,
             engine_ready: false,
             elevated: false,
             warnings: Vec::new(),
@@ -497,6 +503,7 @@ impl RbuApp {
                 update_rx,
                 app_icon: load_app_icon(ctx),
                 fixture: true,
+                scan_cancel: CancellationToken::new(),
             },
             applied_theme,
             applied_dark,
@@ -557,6 +564,7 @@ impl RbuApp {
             return;
         }
         self.scanning = true;
+        let cancel = self.new_scan_cancel();
         self.windows_features_loading = false;
         self.windows_updates_loading = false;
         if self
@@ -565,11 +573,53 @@ impl RbuApp {
                 include_windows_features: self.model.filters.show_windows_features,
                 include_windows_updates: self.model.filters.show_windows_updates,
                 bypass_cache,
+                cancel,
             })
             .is_err()
         {
             self.scanning = false;
             self.set_error("The engine worker is not running.");
+        }
+    }
+
+    pub(super) fn cancel_scan(&mut self) {
+        if self.scanning {
+            self.scan_cancel.abort();
+            self.set_status("Cancelling scan…");
+        }
+    }
+
+    fn new_scan_cancel(&mut self) -> CancellationToken {
+        let token = CancellationToken::new();
+        self.scan_cancel = token.clone();
+        token
+    }
+
+    pub(super) fn request_portable_folder_rescan(&mut self) -> bool {
+        let cancel = self.new_scan_cancel();
+        if self
+            .command_tx
+            .send(GuiCommand::UpdatePortableFolders {
+                folders: self.custom_portable_folders.clone(),
+                cancel,
+            })
+            .is_err()
+        {
+            self.set_error("The engine worker is not running.");
+            return false;
+        }
+        true
+    }
+
+    pub(super) fn remove_dead_registry_entries(&mut self, app_ids: Vec<String>) {
+        let cancel = self.new_scan_cancel();
+        if self
+            .command_tx
+            .send(GuiCommand::RemoveDeadRegistryEntries { app_ids, cancel })
+            .is_err()
+        {
+            self.dead_registry
+                .on_failed("The worker is not running.".into());
         }
     }
 
@@ -918,6 +968,7 @@ mod tests {
             kill_locking: true,
             quiet: false,
             backup_registry: false,
+            junk_scan_depth: rbu_core::JunkScanDepth::Advanced,
             notes: BTreeMap::from([("app-1".to_owned(), "keep".to_owned())]),
             hidden_app_ids: BTreeSet::from(["hidden-1".to_owned()]),
             protected_ids: BTreeSet::from(["protected-1".to_owned()]),
@@ -951,6 +1002,7 @@ mod tests {
                 kill_locking: true,
                 restore_point: false,
                 backup_registry: false,
+                junk_scan_depth: rbu_core::JunkScanDepth::Advanced,
             }
         );
         assert_eq!(

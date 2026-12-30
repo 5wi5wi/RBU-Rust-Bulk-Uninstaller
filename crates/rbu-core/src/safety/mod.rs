@@ -1,16 +1,25 @@
 //! Mandatory safety checks for every destructive cleanup candidate.
 
+mod curated;
 mod generic;
 mod paths;
 mod registry;
 mod score;
 pub(crate) use score::inspect_directory_tree;
 mod shared;
-pub(crate) use paths::lexical_path_reason;
+pub(crate) use curated::{
+    capabilities_base, capabilities_correlates, curated_value_path, validate_curated_key,
+    validate_exclusive_install_dir, verify_curated_key_live,
+};
+pub use curated::{
+    CuratedRegistryEvidence, CuratedRegistryFamily, CuratedRegistryRoot, CURATED_REGISTRY_ROOTS,
+};
 pub(crate) use paths::shared_data_name;
+pub(crate) use paths::{lexical_path_reason, lexical_path_reason_for_role};
 pub use registry::empty_key_removal_allowed;
 pub use registry::is_direct_software_child;
 pub use registry::registry_tree_removal_allowed;
+pub(crate) use shared::RemainingIndex;
 
 use std::path::{Path, PathBuf};
 
@@ -64,8 +73,39 @@ pub enum PathRole {
     InstallDirectory,
     PublisherDirectory,
     AppDataDirectory,
-    Shortcut { target: Option<PathBuf> },
+    Shortcut {
+        target: Option<PathBuf>,
+    },
+    /// An application-owned folder below a shared Common Files root.
+    CommonFilesApp,
+    /// An application-specific folder in Start Menu Programs.
+    StartMenuFolder,
+    /// An application-specific folder on a user or public Desktop.
+    DesktopFolder,
+    /// An application-specific folder in the per-user Quick Launch folder.
+    QuickLaunchFolder,
+    /// An application-specific folder in the per-user Send To folder.
+    SendToFolder,
+    /// Save data under Documents\My Games or Saved Games.
+    UserGamesData,
     Other,
+}
+
+impl PathRole {
+    /// Advanced locations are never trusted by confidence alone: the scanner
+    /// marks them for review and the safety layer only relaxes the specific
+    /// denylist entry for the matching provenance root.
+    pub(crate) fn is_advanced_location(&self) -> bool {
+        matches!(
+            self,
+            Self::CommonFilesApp
+                | Self::StartMenuFolder
+                | Self::DesktopFolder
+                | Self::QuickLaunchFolder
+                | Self::SendToFolder
+                | Self::UserGamesData
+        )
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -137,6 +177,7 @@ impl SafetyAssessment {
 /// candidate cannot become trusted merely by being cached in a report.
 pub struct SafetyEngine<'a> {
     fs: &'a dyn FileSystem,
+    paths: &'a SystemPaths,
     protection: paths::PathProtection,
     shared: shared::RemainingIndex,
 }
@@ -145,6 +186,7 @@ impl<'a> SafetyEngine<'a> {
     pub fn new(fs: &'a dyn FileSystem, paths: &'a SystemPaths, remaining: &'a [AppEntry]) -> Self {
         Self {
             fs,
+            paths,
             protection: paths::PathProtection::new(fs, paths),
             shared: shared::RemainingIndex::new(remaining),
         }
@@ -166,7 +208,7 @@ impl<'a> SafetyEngine<'a> {
         role: &PathRole,
         preview: Option<&mut FolderPreview>,
     ) -> SafetyAssessment {
-        if let Some(reason) = lexical_path_reason(candidate) {
+        if let Some(reason) = paths::lexical_path_reason_for_role(candidate, role) {
             return SafetyAssessment::blocked(reason);
         }
         let (normalized, key) = {
@@ -175,7 +217,7 @@ impl<'a> SafetyEngine<'a> {
                 return SafetyAssessment::blocked("candidate is a symlink or junction");
             }
             let normalized = self.normalize(candidate);
-            if let Some(reason) = lexical_path_reason(&normalized) {
+            if let Some(reason) = paths::lexical_path_reason_for_role(&normalized, role) {
                 return SafetyAssessment::blocked(reason);
             }
             let key = crate::util::normalize_path_key(&normalized);
@@ -337,6 +379,31 @@ impl<'a> SafetyEngine<'a> {
                 .push("matched removed application".into());
         }
         assessment
+    }
+
+    pub(crate) fn curated_install_key(
+        &self,
+        app: &AppEntry,
+        evidence: &CuratedRegistryEvidence,
+    ) -> Result<String, String> {
+        curated::curated_install_key(app, evidence, self.paths, &self.shared)
+    }
+
+    pub(crate) fn assess_curated_registry(
+        &self,
+        app: &AppEntry,
+        key: &RegistryKey,
+        evidence: &CuratedRegistryEvidence,
+    ) -> SafetyAssessment {
+        curated::curated_key_assessment(app, key, evidence, self.paths, &self.shared)
+    }
+
+    pub(crate) fn assess_curated_value(
+        &self,
+        app: &AppEntry,
+        evidence: &CuratedRegistryEvidence,
+    ) -> Result<(), String> {
+        curated::curated_value_assessment(app, evidence, self.paths, &self.shared)
     }
 
     pub(crate) fn normalize(&self, path: &Path) -> PathBuf {

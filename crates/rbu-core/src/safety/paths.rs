@@ -30,14 +30,24 @@ const USER_DATA_FOLDERS: &[&str] = &[
 ];
 
 const PROTECTED_PROGRAM_CHILDREN: &[&str] = &[
+    "adobe",
+    "apple",
     "common files",
+    "electronic arts",
+    "epic games",
+    "gog galaxy",
+    "google",
     "internet explorer",
     "microsoft",
     "microsoft office",
     "microsoft shared",
     "modifiablewindowsapps",
+    "mozilla",
     "msbuild",
+    "nvidia",
     "reference assemblies",
+    "steam",
+    "ubisoft",
     "uninstall information",
     "windows defender",
     "windows mail",
@@ -103,6 +113,11 @@ pub struct PathProtection {
     common_files: Vec<String>,
     user_data: Vec<(&'static str, String)>,
     shortcut_roots: Vec<String>,
+    start_menu_roots: Vec<String>,
+    desktop_roots: Vec<String>,
+    quick_launch_roots: Vec<String>,
+    send_to_roots: Vec<String>,
+    game_saves_roots: Vec<String>,
 }
 
 impl PathProtection {
@@ -205,11 +220,28 @@ impl PathProtection {
             paths.start_menu_common.as_ref(),
             paths.desktop_user.as_ref(),
             paths.desktop_public.as_ref(),
+            paths.quick_launch().as_ref(),
+            paths.send_to().as_ref(),
         ]
         .into_iter()
         .flatten()
         .map(|root| root_key(root))
         .collect();
+        let root_list = |roots: &[Option<PathBuf>]| {
+            roots
+                .iter()
+                .flatten()
+                .map(|root| root_key(root))
+                .collect::<Vec<_>>()
+        };
+        let start_menu_roots = root_list(&[
+            paths.start_menu_user.clone(),
+            paths.start_menu_common.clone(),
+        ]);
+        let desktop_roots = root_list(&[paths.desktop_user.clone(), paths.desktop_public.clone()]);
+        let quick_launch_roots = root_list(&[paths.quick_launch()]);
+        let send_to_roots = root_list(&[paths.send_to()]);
+        let game_saves_roots = root_list(&[paths.my_games(), paths.saved_games()]);
 
         Self {
             critical,
@@ -228,6 +260,27 @@ impl PathProtection {
             common_files,
             user_data,
             shortcut_roots,
+            start_menu_roots,
+            desktop_roots,
+            quick_launch_roots,
+            send_to_roots,
+            game_saves_roots,
+        }
+    }
+
+    /// Whether an advanced role proves its own narrow root. The scanner assigns
+    /// these roles; the safety layer re-checks containment so a mislabeled path
+    /// never receives the exception.
+    fn role_root_allows(&self, role: &PathRole, key: &str) -> bool {
+        let under = |roots: &[String]| roots.iter().any(|root| is_path_child(key, root));
+        match role {
+            PathRole::CommonFilesApp => under(&self.common_files),
+            PathRole::StartMenuFolder => under(&self.start_menu_roots),
+            PathRole::DesktopFolder => under(&self.desktop_roots),
+            PathRole::QuickLaunchFolder => under(&self.quick_launch_roots),
+            PathRole::SendToFolder => under(&self.send_to_roots),
+            PathRole::UserGamesData => under(&self.game_saves_roots),
+            _ => true,
         }
     }
 
@@ -239,6 +292,9 @@ impl PathProtection {
     pub fn reason_with_key(&self, key: &str, candidate: &Path, role: &PathRole) -> Option<String> {
         if matches!(role, PathRole::Shortcut { .. }) {
             return self.shortcut_reason(candidate);
+        }
+        if role.is_advanced_location() && !self.role_root_allows(role, key) {
+            return Some("advanced candidate is outside its allowed root".into());
         }
 
         if key.starts_with(r"\\?\") || key.starts_with(r"\\.\") {
@@ -271,7 +327,11 @@ impl PathProtection {
                 return Some("candidate is a protected Program Files system folder".into());
             }
         }
+        let common_files_app = matches!(role, PathRole::CommonFilesApp);
         for protected in &self.program_children {
+            if common_files_app {
+                break;
+            }
             if path_is_within(key, protected) {
                 return Some("candidate is inside a protected Program Files system folder".into());
             }
@@ -282,14 +342,19 @@ impl PathProtection {
                 return Some("candidate is inside the Windows directory".into());
             }
         }
-        for shared in &self.common_files {
-            if path_is_within(key, shared) {
-                return Some("candidate is inside shared Common Files".into());
+        if !common_files_app {
+            for shared in &self.common_files {
+                if path_is_within(key, shared) {
+                    return Some("candidate is inside shared Common Files".into());
+                }
             }
         }
-        for (label, root) in &self.user_data {
-            if path_is_within(key, root) {
-                return Some(format!("candidate is inside protected user data: {label}"));
+        let user_data_exception = matches!(role, PathRole::DesktopFolder | PathRole::UserGamesData);
+        if !user_data_exception {
+            for (label, root) in &self.user_data {
+                if path_is_within(key, root) {
+                    return Some(format!("candidate is inside protected user data: {label}"));
+                }
             }
         }
         if let Some(segment) = shared_runtime_segment(key) {
@@ -335,6 +400,41 @@ fn shared_runtime_segment(key: &str) -> Option<String> {
     None
 }
 
+struct LexicalOnlyFileSystem;
+
+impl FileSystem for LexicalOnlyFileSystem {
+    fn read_dir(&self, _path: &Path) -> std::io::Result<Vec<crate::ports::DirEntryInfo>> {
+        Ok(Vec::new())
+    }
+
+    fn read_to_string(&self, _path: &Path) -> std::io::Result<String> {
+        Err(std::io::Error::other("not available"))
+    }
+
+    fn read_prefix(&self, _path: &Path, _limit: usize) -> std::io::Result<Vec<u8>> {
+        Ok(Vec::new())
+    }
+
+    fn exists(&self, _path: &Path) -> bool {
+        false
+    }
+
+    fn is_dir(&self, _path: &Path) -> bool {
+        false
+    }
+
+    fn file_size(&self, _path: &Path) -> Option<u64> {
+        None
+    }
+}
+
+/// Install directories are checked with the same lexical protections as any
+/// other candidate, but without probing the host filesystem.
+pub(crate) fn install_dir_protection_reason(key: &str, paths: &SystemPaths) -> Option<String> {
+    let protection = PathProtection::new(&LexicalOnlyFileSystem, paths);
+    protection.reason_with_key(key, Path::new(key), &PathRole::InstallDirectory)
+}
+
 fn is_drive_root(key: &str) -> bool {
     let bytes = key.as_bytes();
     (bytes.len() == 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':')
@@ -364,6 +464,19 @@ fn is_share_root(key: &str) -> bool {
 /// and well-known Windows roots are refused even without a populated
 /// [`crate::paths::SystemPaths`].
 pub(crate) fn lexical_path_reason(path: &Path) -> Option<String> {
+    lexical_path_reason_inner(path, false)
+}
+
+/// Role-aware lexical check. Known shortcut roots and the narrow advanced
+/// provenance roles skip only the generic protected-root block; device,
+/// traversal, reserved-name and component checks still run.
+pub(crate) fn lexical_path_reason_for_role(path: &Path, role: &PathRole) -> Option<String> {
+    let allow_protected_roots =
+        matches!(role, PathRole::Shortcut { .. }) || role.is_advanced_location();
+    lexical_path_reason_inner(path, allow_protected_roots)
+}
+
+fn lexical_path_reason_inner(path: &Path, allow_protected_roots: bool) -> Option<String> {
     let raw = path.to_string_lossy();
     let trimmed = raw.trim();
     if trimmed.is_empty()
@@ -435,6 +548,9 @@ pub(crate) fn lexical_path_reason(path: &Path) -> Option<String> {
         })
         .collect();
     let segments = mapped_segments;
+    if allow_protected_roots {
+        return None;
+    }
     let Some(first) = segments.first().copied() else {
         return Some("candidate is a drive root".into());
     };

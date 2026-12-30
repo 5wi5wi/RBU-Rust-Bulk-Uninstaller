@@ -135,8 +135,9 @@ pub(super) fn related_data(
     name: &str,
     remaining: &[AppEntry],
     live: &StartupListing,
+    depth: JunkScanDepth,
 ) -> Result<(AppEntry, JunkReport), String> {
-    let scanner = runtime.junk_scanner();
+    let scanner = runtime.junk_scanner_with_depth(depth);
     let blocking = blocking_startup_failures(live, runtime.elevated);
     let (app, mut report) = if blocking.is_empty() {
         scanner.scan_related_data(
@@ -356,6 +357,7 @@ impl Scan {
         remaining: &[AppEntry],
         before: &[StartupEntry],
         report: &mut JunkReport,
+        depth: JunkScanDepth,
     ) {
         self.sources.clear();
         self.linked.clear();
@@ -501,7 +503,7 @@ impl Scan {
                 rbu_core::AppSource::Orphaned,
             );
             let mut found = JunkReport::default();
-            runtime.junk_scanner().scan_task_folder(
+            runtime.junk_scanner_with_depth(depth).scan_task_folder(
                 &app,
                 remaining,
                 &rbu_win32::startup::Win32TaskFolders,
@@ -517,7 +519,7 @@ impl Scan {
             }
         }
         for (name, registration) in names.into_values() {
-            let (app, found) = match related_data(runtime, &name, remaining, &live) {
+            let (app, found) = match related_data(runtime, &name, remaining, &live, depth) {
                 Ok(data) => data,
                 Err(message) => {
                     if let Some(label) = registration {
@@ -575,12 +577,13 @@ impl Scan {
         &self,
         runtime: &GuiRuntime,
         selected: &[JunkCandidate],
+        depth: JunkScanDepth,
     ) -> Result<Vec<AppEntry>, String> {
         let remaining = complete_inventory(runtime.discovery.discover())?;
         let mut report = JunkReport::default();
         let mut fresh = Self::removed(self.removed.clone());
         fresh.products.clone_from(&self.products);
-        fresh.refresh(runtime, &[], &remaining, &[], &mut report);
+        fresh.refresh(runtime, &[], &remaining, &[], &mut report, depth);
         if selected
             .iter()
             .filter(|c| self.includes(std::slice::from_ref(c)))

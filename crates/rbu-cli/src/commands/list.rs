@@ -20,12 +20,17 @@ pub fn run(args: ListArgs, context: &Context) -> Result<ExitStatus, CommandError
     }
 
     let options = list_discovery_options(&args, context.verifies_signatures());
+    let portable = args.portable.folder_configs();
     let report = context
-        .discovery_with_options(
+        .discovery_with_portable(
+            &portable,
             options.include_windows_features,
             options.include_windows_updates,
         )
         .discover();
+    if context.scan_cancelled() {
+        return Err(CommandError::fatal("Scan cancelled.", args.json));
+    }
     for failure in &report.failures {
         eprintln!("warning: {}: {}", failure.provider, failure.message);
     }
@@ -210,6 +215,7 @@ mod tests {
             unsigned_only: false,
             sort: None,
             desc: false,
+            portable: Default::default(),
             json: false,
         }
     }

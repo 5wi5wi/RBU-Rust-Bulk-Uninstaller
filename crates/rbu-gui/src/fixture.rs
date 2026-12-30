@@ -473,6 +473,7 @@ fn leftover(
         kind,
         path: path.map(PathBuf::from),
         registration: None,
+        curated: None,
         registry_key,
         target: None,
         display,
@@ -480,6 +481,11 @@ fn leftover(
         file_count,
         contents: None,
         confidence,
+        match_reason: reasons
+            .first()
+            .map(|reason| (*reason).to_owned())
+            .unwrap_or_else(|| format!("Matched {}.", kind.label())),
+        exact_auto_select: selected_by_default,
         hard_blocked,
         reasons: reasons.iter().map(|reason| (*reason).to_owned()).collect(),
         selected_by_default,
@@ -730,6 +736,10 @@ mod tests {
         assert!(!wizard.is_busy());
         assert_eq!(wizard.leftovers.len(), 2);
         assert!(wizard.leftovers.iter().all(|c| !c.reasons.is_empty()));
+        assert!(wizard
+            .leftovers
+            .iter()
+            .all(|c| !c.match_reason.trim().is_empty()));
         assert!(wizard
             .leftovers
             .iter()

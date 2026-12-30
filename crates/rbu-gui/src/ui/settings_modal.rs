@@ -1,9 +1,8 @@
 //! Dedicated Settings modal (Phase 1): the four persisted uninstall defaults
 //! moved out of the Tools popup, plus the classic BCU row tint.
 
-use std::path::PathBuf;
-
 use egui::{Align, Context, Id, Label, Layout, RichText, TextEdit, Ui};
+use rbu_core::{JunkScanDepth, PortableFolderConfig};
 
 use crate::state::settings::{SearchEngine, ThemeSetting};
 use crate::state::wizard::WizardPreferences;
@@ -108,7 +107,7 @@ fn show_left_column(
     ui: &mut Ui,
     draft: &mut SettingsDraft,
     dirty: &mut bool,
-    portable_folders: &mut Vec<PathBuf>,
+    portable_folders: &mut Vec<PortableFolderConfig>,
     add_folder_pending: bool,
     add_folder: &mut bool,
     folders_changed: &mut bool,
@@ -234,6 +233,24 @@ fn show_left_column(
     );
 
     ui.add_space(12.0);
+    show_portable_folders(
+        ui,
+        portable_folders,
+        add_folder_pending,
+        add_folder,
+        folders_changed,
+        tokens,
+    );
+}
+
+fn show_portable_folders(
+    ui: &mut Ui,
+    portable_folders: &mut Vec<PortableFolderConfig>,
+    add_folder_pending: bool,
+    add_folder: &mut bool,
+    folders_changed: &mut bool,
+    tokens: &crate::theme::Tokens,
+) {
     section_title(ui, "Portable app folders");
     ui.add_space(4.0);
     ui.label(
@@ -252,19 +269,81 @@ fn show_left_column(
         );
     } else {
         let mut remove_index = None;
-        for (index, folder) in portable_folders.iter().enumerate() {
-            ui.horizontal(|ui| {
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if crate::ui::ghost_button(ui, "Remove").clicked() {
-                        remove_index = Some(index);
-                    }
-                    let path = folder.display().to_string();
-                    ui.add(
-                        Label::new(RichText::new(&path).size(11.5).color(tokens.text)).truncate(),
-                    )
-                    .on_hover_text(path);
+        for (index, folder) in portable_folders.iter_mut().enumerate() {
+            let before = folder.clone();
+            ui.push_id(index, |ui| {
+                ui.horizontal(|ui| {
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if crate::ui::ghost_button(ui, "Remove").clicked() {
+                            remove_index = Some(index);
+                        }
+                        let path = folder.path.display().to_string();
+                        ui.add(
+                            Label::new(RichText::new(&path).size(11.5).color(tokens.text))
+                                .truncate(),
+                        )
+                        .on_hover_text(path);
+                    });
                 });
+                if toggle_row(
+                    ui,
+                    &mut folder.include_subfolders,
+                    "Include subfolders",
+                    "Scan folders below this root as app candidates, bounded by the maximum depth",
+                ) {
+                    *folders_changed = true;
+                }
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(
+                        RichText::new("Maximum depth")
+                            .size(11.5)
+                            .color(tokens.text_muted),
+                    );
+                    egui::ComboBox::from_id_salt(("portable-depth", index))
+                        .selected_text(folder.max_depth.to_string())
+                        .width(64.0)
+                        .show_ui(ui, |ui| {
+                            for depth in 1..=rbu_core::PORTABLE_MAX_DEPTH {
+                                ui.selectable_value(
+                                    &mut folder.max_depth,
+                                    depth,
+                                    depth.to_string(),
+                                );
+                            }
+                        })
+                        .response
+                        .on_hover_text(
+                            "Folders to descend below the root: 1 is direct children, 5 is the maximum",
+                        );
+                });
+                ui.label(
+                    RichText::new("Exclude folders")
+                        .size(11.5)
+                        .color(tokens.text_muted),
+                );
+                let mut exclusions = folder.exclusions.join("; ");
+                let response = ui
+                    .add(
+                        TextEdit::singleline(&mut exclusions)
+                            .id_salt(("portable-exclusions", index))
+                            .hint_text("Folder name or Games/Old")
+                            .desired_width(f32::INFINITY),
+                    )
+                    .on_hover_text(
+                        "Comma- or semicolon-separated folder names or relative subpaths; matching is case-insensitive",
+                    );
+                if response.changed() {
+                    folder.exclusions = exclusions
+                        .split([',', ';'])
+                        .map(str::trim)
+                        .filter(|item| !item.is_empty())
+                        .map(str::to_string)
+                        .collect();
+                }
             });
+            if *folder != before {
+                *folders_changed = true;
+            }
         }
         if let Some(index) = remove_index {
             if index < portable_folders.len() {
@@ -409,6 +488,48 @@ fn show_right_column(
             .size(11.0)
             .color(tokens.text_faint),
     );
+
+    ui.add_space(12.0);
+    ui.label(
+        RichText::new("Leftover scan depth")
+            .size(12.0)
+            .color(tokens.text),
+    );
+    ui.add_space(2.0);
+    let depth = draft.preferences.junk_scan_depth;
+    if let Some(picked) = crate::ui::segmented_toggle(
+        ui,
+        depth,
+        &[
+            (
+                JunkScanDepth::Safe,
+                "Safe",
+                "Only exact install folders and exact uninstall/software registry keys",
+            ),
+            (
+                JunkScanDepth::Moderate,
+                "Moderate",
+                "The standard AppData, shortcut, task and publisher coverage",
+            ),
+            (
+                JunkScanDepth::Advanced,
+                "Advanced",
+                "Also check Common Files, shell folders and saved-game locations (review only)",
+            ),
+        ],
+    ) {
+        if picked != draft.preferences.junk_scan_depth {
+            draft.preferences.junk_scan_depth = picked;
+            *dirty = true;
+        }
+    }
+    ui.label(
+        RichText::new(
+            "Advanced locations are always listed for review, never auto-selected. Saved games stay opt-in.",
+        )
+        .size(11.0)
+        .color(tokens.text_faint),
+    );
 }
 
 /// Renders the Settings modal while `*open` is true. Esc/backdrop/Done closes it.
@@ -419,7 +540,7 @@ pub fn show(
     preferences: &mut WizardPreferences,
     classic_bcu_row_tint: &mut bool,
     search_engine: &mut SearchEngine,
-    portable_folders: &mut Vec<PathBuf>,
+    portable_folders: &mut Vec<PortableFolderConfig>,
     add_folder_pending: bool,
     parallel_non_msi: &mut usize,
     pre_uninstall_command: &mut String,
@@ -600,14 +721,14 @@ fn theme_label(theme: ThemeSetting) -> &'static str {
 mod tests {
     use super::*;
     use crate::state::settings::ThemeSetting;
-    use crate::test_support::{clipped_text, paint, rects_with_radius, texts, THEMES};
+    use crate::test_support::{clipped_text, paint, rects_with_radius, text_past, texts, THEMES};
 
     fn show_modal(
         ctx: &Context,
         open: &mut bool,
         prefs: &mut WizardPreferences,
         tint: &mut bool,
-        folders: &mut Vec<PathBuf>,
+        folders: &mut Vec<PortableFolderConfig>,
         add_folder_pending: bool,
     ) -> SettingsModalOutput {
         let mut parallel = 1;
@@ -747,7 +868,7 @@ mod tests {
             let mut open = true;
             let mut prefs = WizardPreferences::default();
             let mut tint = false;
-            let mut folders = vec![PathBuf::from(r"D:\Portable")];
+            let mut folders = vec![PortableFolderConfig::new(r"D:\Portable")];
             let _ = show_modal(
                 ui.ctx(),
                 &mut open,
@@ -761,6 +882,9 @@ mod tests {
         for expected in [
             "Portable app folders",
             r"D:\Portable",
+            "Include subfolders",
+            "Maximum depth",
+            "Exclude folders",
             "Remove",
             "Add folder…",
             "Folder picker is open…",
@@ -770,6 +894,104 @@ mod tests {
                 "missing portable folder UI {expected:?}"
             );
         }
+    }
+
+    #[test]
+    fn portable_folder_controls_fit_both_themes_and_target_viewports() {
+        for theme_setting in THEMES {
+            for (width, height) in [(1280.0, 800.0), (960.0, 600.0)] {
+                let shapes = paint(width, height, theme_setting, |ui| {
+                    let mut folders = vec![{
+                        let mut folder = PortableFolderConfig::new(r"D:\Portable");
+                        folder.include_subfolders = true;
+                        folder.max_depth = 3;
+                        folder.exclusions = vec!["Old".into(), "Games/Skip".into()];
+                        folder
+                    }];
+                    let mut add = false;
+                    let mut changed = false;
+                    let tokens = *theme::tokens(ui);
+                    show_portable_folders(ui, &mut folders, false, &mut add, &mut changed, &tokens);
+                });
+                let labels: Vec<String> =
+                    texts(&shapes).into_iter().map(|(text, _)| text).collect();
+                for expected in [
+                    "Portable app folders",
+                    r"D:\Portable",
+                    "Include subfolders",
+                    "Maximum depth",
+                    "Exclude folders",
+                    "Old; Games/Skip",
+                ] {
+                    assert!(
+                        labels.iter().any(|label| label == expected),
+                        "{theme_setting:?} {width}x{height}: missing {expected:?}"
+                    );
+                }
+                assert!(
+                    clipped_text(&shapes).is_empty(),
+                    "{theme_setting:?} {width}x{height}: clipped {:?}",
+                    clipped_text(&shapes)
+                );
+                assert!(text_past(&shapes, width).is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn include_subfolders_toggle_updates_config_and_marks_changed() {
+        let ctx = Context::default();
+        crate::theme::install_fonts(&ctx);
+        let mut applied_theme = None;
+        let mut applied_dark = None;
+        crate::theme::apply(
+            &ctx,
+            ThemeSetting::Light,
+            &mut applied_theme,
+            &mut applied_dark,
+        );
+        ctx.all_styles_mut(|style| style.animation_time = 0.0);
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(900.0, 500.0));
+        let mut folders = vec![PortableFolderConfig::new(r"D:\Portable")];
+        let mut add = false;
+        let mut changed = false;
+        let mut frame = |events| {
+            ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    let tokens = *theme::tokens(ui);
+                    show_portable_folders(ui, &mut folders, false, &mut add, &mut changed, &tokens);
+                },
+            )
+        };
+        frame(vec![]);
+        let output = frame(vec![]);
+        let label = texts(&output.shapes)
+            .into_iter()
+            .find(|(text, _)| text == "Include subfolders")
+            .expect("Include subfolders label paints")
+            .1;
+        let pos = label.center();
+        let click = |pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        for events in [
+            vec![egui::Event::PointerMoved(pos)],
+            vec![click(true)],
+            vec![click(false)],
+            vec![],
+        ] {
+            frame(events);
+        }
+        assert!(folders[0].include_subfolders);
+        assert!(changed);
     }
 
     #[test]
@@ -1643,5 +1865,115 @@ mod tests {
             }
             assert!(saw_popup, "{theme_setting:?}: popup never painted");
         }
+    }
+
+    #[test]
+    fn junk_depth_options_paint_in_both_themes() {
+        for theme_setting in THEMES {
+            let shapes = paint(960.0, 720.0, theme_setting, |ui| {
+                let mut open = true;
+                let mut prefs = WizardPreferences::default();
+                let mut tint = false;
+                let mut folders = Vec::new();
+                let _ = show_modal(
+                    ui.ctx(),
+                    &mut open,
+                    &mut prefs,
+                    &mut tint,
+                    &mut folders,
+                    false,
+                );
+            });
+            let labels: Vec<String> = texts(&shapes).into_iter().map(|(text, _)| text).collect();
+            for expected in ["Leftover scan depth", "Safe", "Moderate", "Advanced"] {
+                assert!(
+                    labels.iter().any(|label| label == expected),
+                    "{theme_setting:?}: missing {expected:?}"
+                );
+            }
+            assert!(clipped_text(&shapes).is_empty());
+        }
+    }
+
+    #[test]
+    fn clicking_advanced_depth_updates_preferences() {
+        let ctx = Context::default();
+        crate::theme::install_fonts(&ctx);
+        let mut applied_theme = None;
+        let mut applied_dark = None;
+        crate::theme::apply(
+            &ctx,
+            ThemeSetting::Light,
+            &mut applied_theme,
+            &mut applied_dark,
+        );
+        ctx.all_styles_mut(|style| style.animation_time = 0.0);
+        let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(960.0, 720.0));
+        let mut open = true;
+        let mut prefs = WizardPreferences::default();
+        let mut tint = false;
+        let mut folders = Vec::new();
+        let mut output = SettingsModalOutput::default();
+        let mut full = None;
+        for _ in 0..4 {
+            full = Some(ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(rect),
+                    ..Default::default()
+                },
+                |ui| {
+                    output = show_modal(
+                        ui.ctx(),
+                        &mut open,
+                        &mut prefs,
+                        &mut tint,
+                        &mut folders,
+                        false,
+                    );
+                },
+            ));
+        }
+        let full = full.expect("warm-up frames");
+        let pos = texts(&full.shapes)
+            .into_iter()
+            .find(|(text, _)| text == "Advanced")
+            .map(|(_, rect)| rect.center())
+            .expect("Advanced option paints");
+        let click = |pressed: bool| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let mut dirty_any = false;
+        for events in [
+            vec![egui::Event::PointerMoved(pos)],
+            vec![click(true)],
+            vec![click(false)],
+            vec![],
+        ] {
+            let _ = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(rect),
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    output = show_modal(
+                        ui.ctx(),
+                        &mut open,
+                        &mut prefs,
+                        &mut tint,
+                        &mut folders,
+                        false,
+                    );
+                },
+            );
+            dirty_any |= output.dirty;
+        }
+        assert!(dirty_any);
+        assert_eq!(prefs.junk_scan_depth, JunkScanDepth::Advanced);
+        assert_eq!(output.preferences.junk_scan_depth, JunkScanDepth::Advanced);
+        assert!(open);
     }
 }

@@ -2,7 +2,9 @@ use std::collections::BTreeSet;
 use std::sync::mpsc::Sender;
 
 use egui::{Align, Key, Layout, Margin, Modifiers, RichText, ScrollArea, Ui};
-use rbu_core::{AppEntry, AppSource, CleanupStatus, QueueControl, QueueItemStatus, QueueResult};
+use rbu_core::{
+    AppEntry, AppSource, CleanupStatus, JunkScanDepth, QueueControl, QueueItemStatus, QueueResult,
+};
 
 use crate::state::view_model::{format_size, installer_label, quiet_label};
 use crate::state::wizard::{is_machine_wide, is_risky, WizardOptions, WizardState, WizardStep};
@@ -536,6 +538,62 @@ mod tests {
                     .iter()
                     .any(|(s, _)| s.contains("Alpha Corp") && s.contains("1.2.3")));
                 assert!(!labels.iter().any(|(s, _)| s.contains("Unknown")));
+            }
+        }
+    }
+
+    #[test]
+    fn review_shows_local_uninstaller_candidate_and_reason() {
+        use crate::state::wizard::WizardState;
+        use crate::test_support::{clipped_text, paint, texts, THEMES};
+        use rbu_core::{AppSource, InstallerType, LocalUninstallerCandidate};
+        use std::path::PathBuf;
+
+        for theme in THEMES {
+            for (width, height) in [(1280.0, 800.0), (960.0, 600.0)] {
+                let path = PathBuf::from(r"D:\Portable\Portable Tool\unins000.exe");
+                let candidate = LocalUninstallerCandidate {
+                    path: path.clone(),
+                    match_reason: "Matched Inno Setup pair: unins000.exe + unins000.dat".into(),
+                    high_confidence: true,
+                };
+                let mut app = AppEntry::new("orphan:local", "Portable Tool", AppSource::Orphaned);
+                app.install_location = Some(path.parent().unwrap().to_path_buf());
+                app.uninstall_string = Some(format!("\"{}\"", path.display()));
+                app.installer_type = InstallerType::InnoSetup;
+                app.is_orphaned = true;
+                app.local_uninstaller = Some(candidate.clone());
+                app.local_uninstaller_candidates = vec![candidate];
+
+                let mut wizard = WizardState::default();
+                wizard.open(vec![app]);
+                let (commands, _rx) = std::sync::mpsc::channel();
+                let shapes = paint(width, height, theme, |ui| {
+                    super::show(ui, &mut wizard, &commands, true, &Default::default());
+                });
+                let labels: Vec<String> =
+                    texts(&shapes).into_iter().map(|(text, _)| text).collect();
+                assert!(
+                    labels
+                        .iter()
+                        .any(|label| label.contains("Local uninstaller:")),
+                    "{theme:?} {width}x{height}: selected local uninstaller heading is missing"
+                );
+                assert!(
+                    labels.iter().any(|label| label.contains("unins000.exe")),
+                    "{theme:?} {width}x{height}: selected local uninstaller path is missing"
+                );
+                assert!(
+                    labels
+                        .iter()
+                        .any(|label| label.contains("Matched Inno Setup pair")),
+                    "{theme:?} {width}x{height}: local uninstaller reason is missing"
+                );
+                assert!(
+                    clipped_text(&shapes).is_empty(),
+                    "{theme:?} {width}x{height}: local uninstaller text was clipped: {:?}",
+                    clipped_text(&shapes)
+                );
             }
         }
     }

@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use rbu_core::ports::ElevationService;
+use rbu_core::{JunkScanDepth, PortableFolderConfig};
 use rbu_win32::plain_file::{read_plain_user_file, write_atomic_user_file};
 
 use crate::state::filters::{AppTag, Filters};
@@ -310,7 +311,10 @@ pub struct PersistedState {
     pub classic_bcu_row_tint: bool,
     /// Extra directories the orphan scanner treats as portable-app roots.
     #[serde(default)]
-    pub custom_portable_folders: Vec<PathBuf>,
+    pub custom_portable_folders: Vec<PortableFolderConfig>,
+    /// How broadly leftover scans search. Legacy settings default to Moderate.
+    #[serde(default)]
+    pub junk_scan_depth: JunkScanDepth,
     /// Persisted expanded height of the Disk Footprint Treemap panel.
     #[serde(default = "default_treemap_height")]
     pub treemap_height: f32,
@@ -414,6 +418,7 @@ impl Default for PersistedState {
             inspector_width: INSPECTOR_WIDTH_DEFAULT,
             classic_bcu_row_tint: false,
             custom_portable_folders: Vec::new(),
+            junk_scan_depth: JunkScanDepth::Moderate,
             treemap_height: TREEMAP_HEIGHT_DEFAULT,
             group_by: GroupBy::default(),
             collapsed_groups: BTreeSet::new(),
@@ -510,9 +515,10 @@ mod tests {
     };
     use crate::state::filters::Filters;
     use crate::state::table_prefs::{ColumnVisibility, GroupBy};
+    use rbu_core::{JunkScanDepth, PortableFolderConfig};
     use rbu_win32::monitor::ScreenRect;
     use std::collections::{BTreeMap, BTreeSet};
-    use std::path::Path;
+    use std::path::{Path, PathBuf};
 
     fn save_for_test(path: &Path, state: &PersistedState) -> Result<(), String> {
         save_state_with_elevation(path, state, &crate::test_support::FakeElevation(false))
@@ -1261,8 +1267,14 @@ mod tests {
         let path = dir.path().join("gui-state.json");
         let state = PersistedState {
             custom_portable_folders: vec![
-                std::path::PathBuf::from(r"D:\Portable"),
-                std::path::PathBuf::from(r"E:\Tools\Portable Apps"),
+                {
+                    let mut folder = PortableFolderConfig::new(r"D:\Portable");
+                    folder.include_subfolders = true;
+                    folder.max_depth = 3;
+                    folder.exclusions = vec!["Old".into()];
+                    folder
+                },
+                PortableFolderConfig::new(r"E:\Tools\Portable Apps"),
             ],
             ..PersistedState::default()
         };
@@ -1275,6 +1287,13 @@ mod tests {
         );
         let json = std::fs::read_to_string(&path).unwrap();
         assert!(json.contains("custom_portable_folders"), "{json}");
+        let value: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert!(value["custom_portable_folders"][0].is_object(), "{json}");
+        assert_eq!(
+            value["custom_portable_folders"][0]["include_subfolders"],
+            true
+        );
+        assert_eq!(value["custom_portable_folders"][0]["max_depth"], 3);
 
         // A pre-phase-3 state file has no such key and loads with an empty list.
         std::fs::write(&path, r#"{"version":1}"#).unwrap();
@@ -1282,6 +1301,26 @@ mod tests {
             .state
             .custom_portable_folders
             .is_empty());
+    }
+
+    #[test]
+    fn legacy_string_portable_folders_load_as_default_configs() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("gui-state.json");
+        std::fs::write(
+            &path,
+            r#"{"version":1,"custom_portable_folders":["D:\\Portable","E:\\Tools\\Portable Apps"]}"#,
+        )
+        .unwrap();
+        let loaded = load_for_test(&path);
+        assert!(loaded.warning.is_none());
+        let folders = loaded.state.custom_portable_folders;
+        assert_eq!(folders.len(), 2);
+        assert_eq!(folders[0].path, PathBuf::from(r"D:\Portable"));
+        assert!(!folders[0].include_subfolders);
+        assert_eq!(folders[0].max_depth, 2);
+        assert!(folders[0].exclusions.is_empty());
+        assert_eq!(folders[1].path, PathBuf::from(r"E:\Tools\Portable Apps"));
     }
 
     #[test]
@@ -1413,5 +1452,24 @@ mod tests {
         let loaded = super::load_state_with_elevation(&path, &elevation);
         assert!(loaded.warning.is_none());
         assert_eq!(loaded.state.quiet, old.quiet);
+    }
+
+    #[test]
+    fn junk_scan_depth_defaults_to_moderate_for_legacy_state_and_roundtrips() {
+        let old: PersistedState = serde_json::from_str(r#"{"version":1}"#).unwrap();
+        assert_eq!(old.junk_scan_depth, JunkScanDepth::Moderate);
+        for depth in [
+            JunkScanDepth::Safe,
+            JunkScanDepth::Moderate,
+            JunkScanDepth::Advanced,
+        ] {
+            let state = PersistedState {
+                junk_scan_depth: depth,
+                ..PersistedState::default()
+            };
+            let json = serde_json::to_string(&state).unwrap();
+            let loaded: PersistedState = serde_json::from_str(&json).unwrap();
+            assert_eq!(loaded.junk_scan_depth, depth);
+        }
     }
 }

@@ -118,6 +118,10 @@ impl RbuApp {
                     self.inspector_partial_requested = None;
                     self.pending_storage.clear();
                 }
+                GuiEvent::ScanCancelled => {
+                    self.scanning = false;
+                    self.set_status("Scan cancelled");
+                }
                 GuiEvent::AppsLoaded(report) => {
                     let count = report.apps.len();
                     self.apps_loaded = true;
@@ -504,22 +508,15 @@ impl RbuApp {
                         Some(path) => {
                             let key = rbu_core::util::normalize_path_key(&path);
                             let already = self.custom_portable_folders.iter().any(|existing| {
-                                rbu_core::util::normalize_path_key(existing) == key
+                                rbu_core::util::normalize_path_key(&existing.path) == key
                             });
                             if already {
                                 self.set_status("That portable folder is already registered");
                             } else {
-                                self.custom_portable_folders.push(path.clone());
+                                self.custom_portable_folders
+                                    .push(PortableFolderConfig::new(path.clone()));
                                 self.settings_dirty = true;
-                                if self
-                                    .command_tx
-                                    .send(GuiCommand::UpdatePortableFolders {
-                                        folders: self.custom_portable_folders.clone(),
-                                    })
-                                    .is_err()
-                                {
-                                    self.set_error("The engine worker is not running.");
-                                } else {
+                                if self.request_portable_folder_rescan() {
                                     self.set_status(format!(
                                         "Added portable folder: {}",
                                         path.display()
@@ -717,6 +714,7 @@ mod tests {
             applied_theme: None,
             applied_dark: None,
             scanning: false,
+            scan_cancel: rbu_core::CancellationToken::new(),
             engine_ready: false,
             elevated: false,
             warnings: Vec::new(),
@@ -1748,16 +1746,17 @@ mod tests {
         let (mut app, event_tx, command_rx) = test_app_with_commands(&ctx);
         app.portable_folder_dialog_open = true;
         let folder = std::path::PathBuf::from(r"D:\Portable");
+        let config = PortableFolderConfig::new(folder.clone());
         event_tx
             .send(GuiEvent::PortableFolderPicked(Some(folder.clone())))
             .unwrap();
         app.drain_events(&ctx);
         assert!(!app.portable_folder_dialog_open);
-        assert_eq!(app.custom_portable_folders, vec![folder.clone()]);
+        assert_eq!(app.custom_portable_folders, vec![config.clone()]);
         assert!(app.settings_dirty);
         match command_rx.try_recv() {
-            Ok(GuiCommand::UpdatePortableFolders { folders }) => {
-                assert_eq!(folders, vec![folder.clone()]);
+            Ok(GuiCommand::UpdatePortableFolders { folders, .. }) => {
+                assert_eq!(folders, vec![config]);
             }
             _ => panic!("picking a folder must trigger an orphan rescan update"),
         }
@@ -2571,5 +2570,89 @@ mod tests {
             command_rx.try_recv().is_err(),
             "one request per inspector focus"
         );
+    }
+
+    #[test]
+    fn cancel_scan_aborts_token_and_rescan_uses_a_fresh_one() {
+        let ctx = egui::Context::default();
+        crate::theme::install_fonts(&ctx);
+        let (mut app, event_tx, command_rx) = test_app_with_commands(&ctx);
+        let mut alpha = AppEntry::new("alpha", "Alpha", AppSource::Registry);
+        alpha.display_name = "Alpha".into();
+        app.model.set_apps(vec![alpha.clone()]);
+        app.apps_loaded = true;
+        app.scanning = true;
+        let first_token = app.scan_cancel.clone();
+        app.cancel_scan();
+        assert!(first_token.is_aborted());
+        assert_eq!(app.status.as_ref().unwrap().text, "Cancelling scan…");
+        event_tx.send(GuiEvent::ScanCancelled).unwrap();
+        app.drain_events(&ctx);
+        assert!(!app.scanning);
+        assert_eq!(app.status.as_ref().unwrap().text, "Scan cancelled");
+        assert_eq!(app.model.app("alpha").unwrap().display_name, "Alpha");
+
+        app.request_rescan(false);
+        assert!(app.scanning);
+        assert!(!app.scan_cancel.is_aborted());
+        match command_rx.try_recv() {
+            Ok(GuiCommand::Rescan { cancel, .. }) => {
+                assert!(!cancel.is_aborted());
+            }
+            Ok(_) => panic!("expected Rescan"),
+            Err(error) => panic!("expected Rescan: {error:?}"),
+        }
+        app.cancel_scan();
+        assert!(app.scan_cancel.is_aborted());
+    }
+
+    #[test]
+    fn worker_initiated_scans_use_app_token_and_refresh_it() {
+        let ctx = egui::Context::default();
+        crate::theme::install_fonts(&ctx);
+        let (mut app, _event_tx, command_rx) = test_app_with_commands(&ctx);
+        app.scanning = true;
+        assert!(app.request_portable_folder_rescan());
+        match command_rx.try_recv() {
+            Ok(GuiCommand::UpdatePortableFolders { cancel, .. }) => {
+                assert!(!cancel.is_aborted());
+                app.cancel_scan();
+                assert!(cancel.is_aborted());
+                assert!(app.scan_cancel.is_aborted());
+            }
+            Ok(_) => panic!("expected UpdatePortableFolders"),
+            Err(error) => panic!("expected UpdatePortableFolders: {error:?}"),
+        }
+        app.scanning = true;
+        assert!(app.request_portable_folder_rescan());
+        match command_rx.try_recv() {
+            Ok(GuiCommand::UpdatePortableFolders { cancel, .. }) => {
+                assert!(!cancel.is_aborted(), "next scan must get a fresh token");
+            }
+            Ok(_) => panic!("expected UpdatePortableFolders"),
+            Err(error) => panic!("expected UpdatePortableFolders: {error:?}"),
+        }
+        app.scanning = true;
+        app.remove_dead_registry_entries(vec!["dead:alpha".into()]);
+        match command_rx.try_recv() {
+            Ok(GuiCommand::RemoveDeadRegistryEntries { app_ids, cancel }) => {
+                assert_eq!(app_ids, vec!["dead:alpha".to_owned()]);
+                assert!(!cancel.is_aborted());
+                app.cancel_scan();
+                assert!(cancel.is_aborted());
+                assert!(app.scan_cancel.is_aborted());
+            }
+            Ok(_) => panic!("expected RemoveDeadRegistryEntries"),
+            Err(error) => panic!("expected RemoveDeadRegistryEntries: {error:?}"),
+        }
+        app.scanning = true;
+        app.remove_dead_registry_entries(vec!["dead:beta".into()]);
+        match command_rx.try_recv() {
+            Ok(GuiCommand::RemoveDeadRegistryEntries { cancel, .. }) => {
+                assert!(!cancel.is_aborted(), "next scan must get a fresh token");
+            }
+            Ok(_) => panic!("expected RemoveDeadRegistryEntries"),
+            Err(error) => panic!("expected RemoveDeadRegistryEntries: {error:?}"),
+        }
     }
 }

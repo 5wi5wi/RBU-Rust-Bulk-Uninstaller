@@ -207,6 +207,10 @@ fn merge_group(mut group: Vec<AppEntry>) -> AppEntry {
             );
             merge_quiet_support(&mut merged.quiet_support, other.quiet_support);
             fill(&mut merged.registry_key, &other.registry_key);
+            fill(&mut merged.local_uninstaller, &other.local_uninstaller);
+            if merged.local_uninstaller_candidates.is_empty() {
+                merged.local_uninstaller_candidates = other.local_uninstaller_candidates.clone();
+            }
 
             if installer_priority(other.installer_type) > installer_priority(merged.installer_type)
             {

@@ -2,6 +2,7 @@
 
 mod backup;
 mod cleanup;
+mod curated;
 mod model;
 mod paths;
 mod reboot;
@@ -21,7 +22,9 @@ pub use cleanup::{
     CleanupEngine, CleanupOptions, CleanupReport, CleanupResult, CleanupStatus, CleanupSummary,
     ScheduledOnRebootSummary,
 };
-pub use model::{JunkCandidate, JunkFailure, JunkKind, JunkReport, ScanWarningReason};
+pub use model::{
+    JunkCandidate, JunkFailure, JunkKind, JunkReport, JunkScanDepth, ScanWarningReason,
+};
 pub use reboot::{RebootScheduleFailure, RebootScheduleReport, RebootScheduler};
 
 use std::collections::BTreeMap;
@@ -39,6 +42,7 @@ pub struct JunkScanner {
     registry: Arc<dyn RegistryReader>,
     shortcuts: Arc<dyn ShortcutResolver>,
     paths: SystemPaths,
+    depth: JunkScanDepth,
 }
 
 impl JunkScanner {
@@ -53,7 +57,18 @@ impl JunkScanner {
             registry,
             shortcuts,
             paths,
+            depth: JunkScanDepth::default(),
         }
+    }
+
+    /// Select how broadly leftovers are searched. Defaults to Moderate.
+    pub fn with_depth(mut self, depth: JunkScanDepth) -> Self {
+        self.depth = depth;
+        self
+    }
+
+    pub fn depth(&self) -> JunkScanDepth {
+        self.depth
     }
 
     /// An app may have been removed outside RBU. Treat the input as a name,
@@ -87,6 +102,12 @@ impl JunkScanner {
     ) -> Result<(AppEntry, JunkReport), String> {
         use crate::util::{app_name_variants, normalize_name_key};
         let name = input.trim();
+        if self.depth == JunkScanDepth::Safe {
+            return Err(
+                "Safe leftover depth does not scan application data. Choose Moderate or Advanced."
+                    .into(),
+            );
+        }
         let key = normalize_name_key(name);
         if name.is_empty()
             || name.len() > 255
@@ -193,6 +214,9 @@ impl JunkScanner {
                     None,
                     assessment,
                     &contents,
+                    false,
+                    format!("Named data folder matching your search for {}.", name),
+                    false,
                 );
                 if candidate.file_count.is_some() && !candidate.hard_blocked {
                     candidate.contents = Some(Arc::new(contents));
@@ -266,6 +290,7 @@ impl JunkScanner {
             &self.paths,
             scannable,
             &mut report.failures,
+            self.depth,
         ) {
             let app = &scannable[scanned.app_index];
             let mut contents = crate::safety::FolderPreview::default();
@@ -286,6 +311,9 @@ impl JunkScanner {
                 scanned.target,
                 assessment,
                 &contents,
+                scanned.exact,
+                scanned.match_reason,
+                scanned.advanced,
             );
             if candidate.file_count.is_some() && !candidate.hard_blocked {
                 candidate.contents = Some(Arc::new(contents));
@@ -293,20 +321,83 @@ impl JunkScanner {
             merge(&mut candidates, candidate);
         }
 
-        let mut registry_scanned =
-            registry::collect(self.registry.as_ref(), scannable, &mut report.failures);
-        registry_scanned.extend(registry::collect_services(
+        let mut registry_scanned = registry::collect(
             self.registry.as_ref(),
             scannable,
             &mut report.failures,
-        ));
+            self.depth,
+        );
+        if self.depth != JunkScanDepth::Safe {
+            registry_scanned.extend(registry::collect_services(
+                self.registry.as_ref(),
+                scannable,
+                &mut report.failures,
+            ));
+        }
         for scanned in registry_scanned {
             let app = &scannable[scanned.app_index];
             let assessment = safety.assess_registry(app, &scanned.key, scanned.role);
-            let mut candidate =
-                registry_candidate(app, scanned.kind, scanned.key, scanned.target, assessment);
+            let mut candidate = registry_candidate(
+                app,
+                scanned.kind,
+                scanned.key,
+                scanned.target,
+                assessment,
+                scanned.exact,
+                scanned.match_reason,
+            );
             candidate.manual_only = scanned.kind.is_manual_only();
             merge(&mut candidates, candidate);
+        }
+        if self.depth != JunkScanDepth::Safe {
+            for scanned in curated::collect(
+                self.registry.as_ref(),
+                scannable,
+                remaining,
+                &self.paths,
+                &mut report.failures,
+                self.depth,
+            ) {
+                match scanned {
+                    curated::ScannedCurated::Value {
+                        app_index,
+                        registration,
+                    } => {
+                        let app = &scannable[app_index];
+                        merge(&mut candidates, registration.candidate(app));
+                    }
+                    curated::ScannedCurated::Key {
+                        app_index,
+                        key,
+                        kind,
+                        target,
+                        requires_review,
+                        match_reason,
+                        evidence,
+                    } => {
+                        let app = &scannable[app_index];
+                        let assessment = safety.assess_curated_registry(app, &key, &evidence);
+                        let mut candidate = registry_candidate(
+                            app,
+                            kind,
+                            key,
+                            target,
+                            assessment,
+                            true,
+                            match_reason,
+                        );
+                        candidate.curated = Some(evidence);
+                        candidate.requires_review = requires_review;
+                        candidate.manual_only = kind.is_manual_only();
+                        candidate.selected_by_default = candidate.exact_auto_select
+                            && !candidate.requires_review
+                            && !candidate.hard_blocked
+                            && !candidate.manual_only
+                            && candidate.confidence >= ConfidenceLevel::Good;
+                        merge(&mut candidates, candidate);
+                    }
+                }
+            }
         }
 
         report.candidates = candidates.into_values().collect();
@@ -319,6 +410,7 @@ impl JunkScanner {
         report
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn path_candidate(
         &self,
         app: &AppEntry,
@@ -327,6 +419,9 @@ impl JunkScanner {
         target: Option<PathBuf>,
         assessment: SafetyAssessment,
         preview: &FolderPreview,
+        exact_auto_select: bool,
+        match_reason: String,
+        advanced: bool,
     ) -> JunkCandidate {
         // The safety pass already walked this tree; reuse its counts instead of
         // traversing the directory a second time. The fallback only runs for
@@ -341,10 +436,37 @@ impl JunkScanner {
         let display = display_for(&path);
         let reparse_point = self.fs.is_reparse_point(&path);
         let manual_only = kind.is_manual_only();
-        let review_data = kind == JunkKind::AppDataDirectory
-            || self.paths.local_low().is_some_and(|root| {
-                crate::util::path_is_within(&normalize_path_key(&path), &normalize_path_key(&root))
-            });
+        let launcher = matches!(
+            kind,
+            JunkKind::StartMenuShortcut
+                | JunkKind::DesktopShortcut
+                | JunkKind::QuickLaunchShortcut
+                | JunkKind::SendToShortcut
+        );
+        let review_data = !launcher
+            && (kind == JunkKind::AppDataDirectory
+                || self.paths.local_low().is_some_and(|root| {
+                    crate::util::path_is_within(
+                        &normalize_path_key(&path),
+                        &normalize_path_key(&root),
+                    )
+                })
+                || [
+                    self.paths.appdata.as_ref(),
+                    self.paths.local_appdata.as_ref(),
+                    self.paths.documents.as_ref(),
+                    self.paths.desktop_user.as_ref(),
+                    self.paths.my_games().as_ref(),
+                    self.paths.saved_games().as_ref(),
+                ]
+                .into_iter()
+                .flatten()
+                .any(|root| {
+                    crate::util::path_is_within(
+                        &normalize_path_key(&path),
+                        &normalize_path_key(root),
+                    )
+                }));
         let mut candidate = finalize(
             app,
             kind,
@@ -357,10 +479,22 @@ impl JunkScanner {
             manual_only,
             reparse_point,
             CandidateRef::Path(path),
+            exact_auto_select,
+            match_reason,
         );
+        if advanced {
+            candidate.confidence = candidate.confidence.min(ConfidenceLevel::Questionable);
+            candidate.requires_review = true;
+            candidate.selected_by_default = false;
+            let reason = "Located by the Advanced scan depth; review before deleting.".to_string();
+            if !candidate.reasons.contains(&reason) {
+                candidate.reasons.push(reason);
+            }
+        }
         if review_data {
             candidate.requires_review = true;
             candidate.selected_by_default = false;
+            candidate.exact_auto_select = false;
             candidate
                 .reasons
                 .push("May contain settings or personal data.".into());
@@ -368,6 +502,7 @@ impl JunkScanner {
         if let Some(reason) = personal_data_finding(preview) {
             candidate.requires_review = true;
             candidate.selected_by_default = false;
+            candidate.exact_auto_select = false;
             if !candidate.reasons.contains(&reason) {
                 candidate.reasons.push(reason);
             }
@@ -539,8 +674,10 @@ fn registry_candidate(
     key: crate::ports::RegistryKey,
     target: Option<PathBuf>,
     assessment: SafetyAssessment,
+    exact_auto_select: bool,
+    match_reason: String,
 ) -> JunkCandidate {
-    let display = key.path.clone();
+    let display = format!("{}\\{}", hive_display(key.hive), key.path);
     let reference = CandidateRef::Registry(key.clone());
     finalize(
         app,
@@ -554,6 +691,8 @@ fn registry_candidate(
         kind.is_manual_only(),
         false,
         reference,
+        exact_auto_select,
+        match_reason,
     )
 }
 
@@ -570,6 +709,8 @@ fn finalize(
     manual_only: bool,
     reparse_point: bool,
     reference: CandidateRef,
+    exact_auto_select: bool,
+    match_reason: String,
 ) -> JunkCandidate {
     let id = stable_id("junk", &[kind.tag(), &reference_key(&reference)]);
     JunkCandidate {
@@ -584,12 +725,16 @@ fn finalize(
         contents: None,
         file_count: assessment.stats.map(|(_, count)| count),
         confidence: assessment.level,
+        match_reason,
+        exact_auto_select,
         hard_blocked: assessment.hard_blocked,
         reasons: assessment.reasons,
         requires_review: false,
         public_launcher: false,
         registration: None,
-        selected_by_default: !manual_only
+        curated: None,
+        selected_by_default: exact_auto_select
+            && !manual_only
             && !assessment.hard_blocked
             && assessment.level >= ConfidenceLevel::Good,
         manual_only,
@@ -619,6 +764,8 @@ fn merge(candidates: &mut BTreeMap<String, JunkCandidate>, candidate: JunkCandid
 
     match candidates.get_mut(&key) {
         Some(existing) => {
+            let incoming_registration = candidate.registration.clone();
+            let incoming_curated = candidate.curated.clone();
             for app_id in candidate.app_ids {
                 if !existing.app_ids.contains(&app_id) {
                     existing.app_ids.push(app_id);
@@ -629,12 +776,20 @@ fn merge(candidates: &mut BTreeMap<String, JunkCandidate>, candidate: JunkCandid
                     existing.reasons.push(reason);
                 }
             }
+            if !candidate.match_reason.is_empty()
+                && !existing.match_reason.contains(&candidate.match_reason)
+            {
+                if existing.match_reason.is_empty() {
+                    existing.match_reason = candidate.match_reason;
+                } else {
+                    existing.match_reason.push(' ');
+                    existing.match_reason.push_str(&candidate.match_reason);
+                }
+            }
             // A second match must never bypass a safety cap on the same path.
             existing.confidence = existing.confidence.min(candidate.confidence);
             existing.requires_review |= candidate.requires_review;
-            existing.selected_by_default = !existing.requires_review
-                && existing.selected_by_default
-                && candidate.selected_by_default;
+            existing.exact_auto_select &= candidate.exact_auto_select;
             if candidate.contents != existing.contents {
                 existing.contents = None;
                 existing.file_count = None;
@@ -643,6 +798,30 @@ fn merge(candidates: &mut BTreeMap<String, JunkCandidate>, candidate: JunkCandid
             existing.manual_only = existing.manual_only || candidate.manual_only;
             existing.hard_blocked = existing.hard_blocked || candidate.hard_blocked;
             existing.reparse_point = existing.reparse_point || candidate.reparse_point;
+            if existing.registration.is_none() {
+                existing.registration = incoming_registration;
+            }
+            if existing.curated.is_none() {
+                existing.curated = incoming_curated;
+            } else if incoming_curated.is_some() && existing.curated != incoming_curated {
+                existing.hard_blocked = true;
+                existing.exact_auto_select = false;
+                if !existing
+                    .reasons
+                    .iter()
+                    .any(|reason| reason == "conflicting curated registry evidence")
+                {
+                    existing
+                        .reasons
+                        .push("conflicting curated registry evidence".into());
+                }
+            }
+            existing.selected_by_default = existing.exact_auto_select
+                && !existing.requires_review
+                && !existing.hard_blocked
+                && !existing.manual_only
+                && existing.selected_by_default
+                && candidate.selected_by_default;
             if existing.hard_blocked {
                 existing.contents = None;
             }
@@ -707,6 +886,13 @@ fn hive(hive: crate::ports::RegistryHive) -> &'static str {
     match hive {
         crate::ports::RegistryHive::Hklm => "hklm",
         crate::ports::RegistryHive::Hkcu => "hkcu",
+    }
+}
+
+fn hive_display(hive: crate::ports::RegistryHive) -> &'static str {
+    match hive {
+        crate::ports::RegistryHive::Hklm => "HKLM",
+        crate::ports::RegistryHive::Hkcu => "HKCU",
     }
 }
 

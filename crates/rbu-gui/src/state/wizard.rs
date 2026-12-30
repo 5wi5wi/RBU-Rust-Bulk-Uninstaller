@@ -3,9 +3,9 @@ use std::path::PathBuf;
 
 use rbu_core::util::{normalize_path_key, path_is_within};
 use rbu_core::{
-    AppEntry, CleanupStatus, ConfidenceLevel, JunkCandidate, JunkFailure, JunkKind, LockingProcess,
-    QueueEvent, QueueItemStatus, QueueResult, QueueSummary, RegistryHive, StartupScope,
-    SystemPaths, UninstallOptions,
+    AppEntry, CleanupStatus, ConfidenceLevel, JunkCandidate, JunkFailure, JunkKind, JunkScanDepth,
+    LockingProcess, QueueEvent, QueueItemStatus, QueueResult, QueueSummary, RegistryHive,
+    StartupScope, SystemPaths, UninstallOptions,
 };
 use serde::{Deserialize, Serialize};
 
@@ -54,6 +54,8 @@ pub struct WizardOptions {
     /// Per-app silent flags captured when the run opened, so the Review step,
     /// the queue and a resumed session all see the same overrides.
     pub quiet_overrides: BTreeMap<String, String>,
+    /// How broadly the post-uninstall and rescan leftover passes search.
+    pub junk_scan_depth: JunkScanDepth,
 }
 
 impl Default for WizardOptions {
@@ -68,6 +70,7 @@ impl Default for WizardOptions {
             pre_uninstall_command: String::new(),
             post_uninstall_command: String::new(),
             quiet_overrides: BTreeMap::new(),
+            junk_scan_depth: JunkScanDepth::Moderate,
         }
     }
 }
@@ -96,6 +99,7 @@ pub struct WizardPreferences {
     pub kill_locking: bool,
     pub restore_point: bool,
     pub backup_registry: bool,
+    pub junk_scan_depth: JunkScanDepth,
 }
 
 impl Default for WizardPreferences {
@@ -113,6 +117,7 @@ impl WizardPreferences {
             kill_locking: state.kill_locking,
             restore_point: state.create_restore_point,
             backup_registry: state.backup_registry,
+            junk_scan_depth: state.junk_scan_depth,
         }
     }
 
@@ -123,6 +128,7 @@ impl WizardPreferences {
             kill_locking: options.kill_locking,
             restore_point: options.restore_point,
             backup_registry: options.backup_registry,
+            junk_scan_depth: options.junk_scan_depth,
         }
     }
 
@@ -138,6 +144,7 @@ impl WizardPreferences {
             pre_uninstall_command: String::new(),
             post_uninstall_command: String::new(),
             quiet_overrides: BTreeMap::new(),
+            junk_scan_depth: self.junk_scan_depth,
         }
     }
 
@@ -148,6 +155,7 @@ impl WizardPreferences {
         options.kill_locking = self.kill_locking;
         options.restore_point = self.restore_point;
         options.backup_registry = self.backup_registry;
+        options.junk_scan_depth = self.junk_scan_depth;
     }
 }
 
@@ -1559,7 +1567,10 @@ pub fn sample_candidate(
         requires_review: false,
         public_launcher: false,
         registration: None,
+        curated: None,
         confidence,
+        match_reason: "Matched the removed application.".into(),
+        exact_auto_select: false,
         hard_blocked: false,
         reasons: Vec::new(),
         selected_by_default: true,
@@ -1966,6 +1977,7 @@ mod tests {
                 kill_locking: !preference,
                 restore_point: preference,
                 backup_registry: !preference,
+                junk_scan_depth: rbu_core::JunkScanDepth::Advanced,
             };
             let mut wizard = WizardState::default();
             wizard.open_with_options(vec![app("a")], prefs.options());
@@ -1984,12 +1996,14 @@ mod tests {
             kill_locking: true,
             restore_point: false,
             backup_registry: false,
+            junk_scan_depth: rbu_core::JunkScanDepth::Advanced,
         };
         let state = PersistedState {
             quiet: prefs.quiet,
             kill_locking: prefs.kill_locking,
             create_restore_point: prefs.restore_point,
             backup_registry: prefs.backup_registry,
+            junk_scan_depth: prefs.junk_scan_depth,
             ..PersistedState::default()
         };
         assert_eq!(WizardPreferences::from_persisted(&state), prefs);
@@ -2008,6 +2022,10 @@ mod tests {
     fn plain_open_keeps_the_built_in_defaults() {
         let mut wizard = WizardState::default();
         wizard.open(vec![app("a")]);
+        assert_eq!(
+            wizard.options.junk_scan_depth,
+            rbu_core::JunkScanDepth::Moderate
+        );
         assert_eq!(wizard.options, WizardOptions::default());
         assert!(wizard.options.restore_point);
         assert!(!wizard.options.kill_locking);
@@ -3074,6 +3092,7 @@ mod tests {
             kill_locking: true,
             restore_point: false,
             backup_registry: false,
+            junk_scan_depth: rbu_core::JunkScanDepth::Advanced,
         };
         let mut options = WizardOptions {
             mode: UninstallMode::Native,

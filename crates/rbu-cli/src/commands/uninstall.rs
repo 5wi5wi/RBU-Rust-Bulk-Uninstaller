@@ -84,9 +84,13 @@ pub fn run(args: UninstallArgs, context: &Context) -> Result<ExitStatus, Command
     };
     let (include_windows_features, include_windows_updates) =
         uninstall_windows_component_scope(&args, target_ids.as_deref().unwrap_or(&[]));
+    let portable = args.portable.folder_configs();
     let discovered = context
-        .discovery_with_options(include_windows_features, include_windows_updates)
+        .discovery_with_portable(&portable, include_windows_features, include_windows_updates)
         .discover();
+    if context.scan_cancelled() {
+        return Err(CommandError::fatal("Scan cancelled.", args.json));
+    }
     for failure in &discovered.failures {
         eprintln!("warning: {}: {}", failure.provider, failure.message);
     }
@@ -210,6 +214,7 @@ pub fn run(args: UninstallArgs, context: &Context) -> Result<ExitStatus, Command
     let cleanup = if let Some(level) = args.remove_junk {
         Some(run_cleanup(
             level,
+            args.junk_depth,
             args.dry_run,
             args.delete_on_reboot,
             args.include_app_data,
@@ -716,8 +721,10 @@ fn junk_partition(
     (uninstalled, remaining)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_cleanup(
     level: ConfidenceLevel,
+    junk_depth: rbu_core::JunkScanDepth,
     dry_run: bool,
     delete_on_reboot: bool,
     include_app_data: bool,
@@ -726,7 +733,9 @@ fn run_cleanup(
     context: &Context,
 ) -> (CleanupReport, JunkReport) {
     let (uninstalled, remaining) = junk_partition(apps, summary, dry_run);
-    let junk = context.junk_scanner().scan(&uninstalled, &remaining);
+    let junk = context
+        .junk_scanner(junk_depth)
+        .scan(&uninstalled, &remaining);
 
     let backup_root = context
         .paths
@@ -742,6 +751,7 @@ fn run_cleanup(
         delete_mode: DeleteMode::RecycleBin,
         delete_on_reboot,
         include_app_data,
+        reviewed_user_data: include_app_data,
         backup_root,
         dry_run,
         ..CleanupOptions::default()
@@ -1049,10 +1059,12 @@ mod tests {
             source: None,
             quiet: false,
             remove_junk: None,
+            junk_depth: Default::default(),
             include_app_data: false,
             restore_point: false,
             kill_locking: false,
             delete_on_reboot: false,
+            portable: Default::default(),
             dry_run: false,
             json: false,
         };
@@ -1070,10 +1082,12 @@ mod tests {
             source: None,
             quiet: false,
             remove_junk: None,
+            junk_depth: Default::default(),
             include_app_data: false,
             restore_point: false,
             kill_locking: false,
             delete_on_reboot: false,
+            portable: Default::default(),
             dry_run: false,
             json: false,
         };
@@ -1570,10 +1584,12 @@ mod tests {
             source: None,
             quiet: false,
             remove_junk: None,
+            junk_depth: Default::default(),
             include_app_data: false,
             restore_point: false,
             kill_locking: false,
             delete_on_reboot: false,
+            portable: Default::default(),
             dry_run: false,
             json: false,
         }

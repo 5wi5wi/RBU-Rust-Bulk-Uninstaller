@@ -3,14 +3,14 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
-use crate::junk::model::{JunkFailure, JunkKind, ScanWarningReason};
+use crate::junk::model::{JunkFailure, JunkKind, JunkScanDepth, ScanWarningReason};
 use crate::model::AppEntry;
 use crate::paths::SystemPaths;
 use crate::ports::{FileSystem, ShortcutResolver};
 use crate::safety::PathRole;
 use crate::util::{
     app_name_variants, decode_text, decode_xml_entities, exe_path_from_command, expand_env_vars,
-    normalize_name_key, normalize_path_key, path_is_within,
+    is_publisher_name, normalize_name_key, normalize_path_key, path_is_within,
 };
 
 pub(super) struct ScannedPath {
@@ -19,6 +19,11 @@ pub(super) struct ScannedPath {
     pub kind: JunkKind,
     pub role: PathRole,
     pub target: Option<PathBuf>,
+    /// Proven by the scanner: only exact, exclusive matches may auto-check.
+    pub exact: bool,
+    pub match_reason: String,
+    /// New locations only offered at the Advanced depth.
+    pub advanced: bool,
 }
 
 pub(super) fn collect(
@@ -27,13 +32,17 @@ pub(super) fn collect(
     paths: &SystemPaths,
     apps: &[AppEntry],
     failures: &mut Vec<JunkFailure>,
+    depth: JunkScanDepth,
 ) -> Vec<ScannedPath> {
+    if depth == JunkScanDepth::Safe {
+        return collect_safe(fs, paths, apps);
+    }
     // Enumerate the shared system locations once, then match every removed app
     // against that snapshot in memory. Re-reading AppData, Start Menu/Desktop
     // shortcuts, task XML and the four Software roots per app made this scan
     // O(apps x system) in both I/O and COM calls.
     let appdata = AppDataSnapshot::capture(fs, paths, failures);
-    let shortcuts = ShortcutSnapshot::capture(fs, shortcuts, paths);
+    let shortcut_snapshot = ShortcutSnapshot::capture(fs, shortcuts, paths);
     let tasks = if apps.iter().any(|app| app.install_location.is_some()) {
         TaskSnapshot::capture(fs, paths)
     } else {
@@ -51,6 +60,9 @@ pub(super) fn collect(
                     kind: JunkKind::InstallDirectory,
                     role: PathRole::InstallDirectory,
                     target: None,
+                    exact: true,
+                    advanced: false,
+                    match_reason: format!("Exact install directory of {}.", app.display_name),
                 });
             }
             if let Some(parent) = install.parent() {
@@ -64,6 +76,12 @@ pub(super) fn collect(
                         kind: JunkKind::PublisherDirectory,
                         role: PathRole::PublisherDirectory,
                         target: None,
+                        exact: false,
+                        advanced: false,
+                        match_reason: format!(
+                            "Empty shared publisher folder left after removing {}; review before deleting.",
+                            app.display_name
+                        ),
                     });
                 }
             }
@@ -76,10 +94,545 @@ pub(super) fn collect(
             &mut found,
             failures,
         );
-        collect_shortcuts(&shortcuts, app, app_index, failures, &mut found);
+        collect_shortcuts(&shortcut_snapshot, app, app_index, failures, &mut found);
         collect_tasks(&tasks, app, app_index, &mut found);
     }
+    if depth == JunkScanDepth::Advanced {
+        collect_advanced(fs, shortcuts, paths, apps, failures, &mut found);
+    }
     found
+}
+
+/// Safe mode: only the exact install directory. Registry exact keys are added
+/// by `registry::collect`.
+fn collect_safe(fs: &dyn FileSystem, paths: &SystemPaths, apps: &[AppEntry]) -> Vec<ScannedPath> {
+    let mut found = Vec::new();
+    let local_low = paths.local_low();
+    let my_games = paths.my_games();
+    let saved_games = paths.saved_games();
+    let roots = [
+        paths.appdata.as_ref(),
+        paths.local_appdata.as_ref(),
+        local_low.as_ref(),
+        paths.documents.as_ref(),
+        paths.desktop_user.as_ref(),
+        my_games.as_ref(),
+        saved_games.as_ref(),
+    ];
+    for (app_index, app) in apps.iter().enumerate() {
+        let Some(install) = &app.install_location else {
+            continue;
+        };
+        let install_key = normalize_path_key(install);
+        if roots
+            .iter()
+            .flatten()
+            .any(|root| path_is_within(&install_key, &normalize_path_key(root)))
+        {
+            continue;
+        }
+        if fs.exists(install) && fs.is_dir(install) {
+            found.push(ScannedPath {
+                app_index,
+                path: install.clone(),
+                kind: JunkKind::InstallDirectory,
+                role: PathRole::InstallDirectory,
+                target: None,
+                exact: true,
+                advanced: false,
+                match_reason: format!("Exact install directory of {}.", app.display_name),
+            });
+        }
+    }
+    found
+}
+
+const ADVANCED_COMMON_DEPTH: usize = 3;
+const ADVANCED_START_MENU_DEPTH: usize = 4;
+const ADVANCED_DESKTOP_DEPTH: usize = 2;
+const ADVANCED_SHELL_DEPTH: usize = 2;
+const ADVANCED_LOCAL_LOW_DEPTH: usize = 3;
+const ADVANCED_GAMES_DEPTH: usize = 3;
+const ADVANCED_ENTRY_BUDGET: usize = 6_000;
+
+struct AdvancedDir {
+    path: PathBuf,
+    leaf_key: String,
+}
+
+struct AdvancedLink {
+    path: PathBuf,
+    leaf_key: String,
+    target: Option<PathBuf>,
+}
+
+/// Never descend into a UNC share or a non-drive path.
+fn is_local_drive_path(path: &Path) -> bool {
+    let text = path.to_string_lossy();
+    let bytes = text.as_bytes();
+    bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && (bytes[2] == b'\\' || bytes[2] == b'/')
+}
+
+fn walk_advanced_dirs(
+    fs: &dyn FileSystem,
+    root: &Path,
+    max_depth: usize,
+    budget: &mut usize,
+    dirs: &mut Vec<AdvancedDir>,
+) {
+    if !is_local_drive_path(root) || fs.is_reparse_point(root) || !fs.is_dir(root) {
+        return;
+    }
+    let mut stack = vec![(root.to_path_buf(), 0_usize)];
+    while let Some((parent, depth)) = stack.pop() {
+        if depth >= max_depth || *budget == 0 {
+            continue;
+        }
+        let Ok(entries) = fs.read_dir(&parent) else {
+            continue;
+        };
+        for entry in entries {
+            if *budget == 0 {
+                return;
+            }
+            *budget -= 1;
+            // Skip reparse entries before descent, never after.
+            if fs.is_reparse_point(&entry.path) || !entry.is_dir {
+                continue;
+            }
+            let Some(leaf) = entry.path.file_name().and_then(|name| name.to_str()) else {
+                continue;
+            };
+            dirs.push(AdvancedDir {
+                path: entry.path.clone(),
+                leaf_key: normalize_name_key(leaf),
+            });
+            if depth + 1 < max_depth {
+                stack.push((entry.path, depth + 1));
+            }
+        }
+    }
+}
+
+fn walk_advanced_links(
+    fs: &dyn FileSystem,
+    shortcuts: &dyn ShortcutResolver,
+    root: &Path,
+    max_depth: usize,
+    budget: &mut usize,
+    links: &mut Vec<AdvancedLink>,
+) {
+    if !is_local_drive_path(root) || fs.is_reparse_point(root) || !fs.is_dir(root) {
+        return;
+    }
+    let mut stack = vec![(root.to_path_buf(), 0_usize)];
+    while let Some((parent, depth)) = stack.pop() {
+        if depth >= max_depth || *budget == 0 {
+            continue;
+        }
+        let Ok(entries) = fs.read_dir(&parent) else {
+            continue;
+        };
+        for entry in entries {
+            if *budget == 0 {
+                return;
+            }
+            *budget -= 1;
+            if fs.is_reparse_point(&entry.path) {
+                continue;
+            }
+            if entry.is_dir {
+                if depth + 1 < max_depth {
+                    stack.push((entry.path, depth + 1));
+                }
+                continue;
+            }
+            if !entry
+                .path
+                .extension()
+                .and_then(|extension| extension.to_str())
+                .is_some_and(|extension| extension.eq_ignore_ascii_case("lnk"))
+            {
+                continue;
+            }
+            let leaf_key = entry
+                .path
+                .file_stem()
+                .and_then(|name| name.to_str())
+                .map(normalize_name_key)
+                .unwrap_or_default();
+            links.push(AdvancedLink {
+                target: shortcuts.resolve(&entry.path).ok(),
+                path: entry.path,
+                leaf_key,
+            });
+        }
+    }
+}
+
+/// A shell folder may be offered only when everything inside it belongs to the
+/// removed app: shortcuts that name it or target its install folder, plus the
+/// two Explorer metadata files. A folder with another app's shortcut or an
+/// arbitrary file is rejected rather than offered for deletion.
+fn shell_folder_is_app_owned(
+    fs: &dyn FileSystem,
+    shortcuts: &dyn ShortcutResolver,
+    folder: &Path,
+    app: &AppEntry,
+    display_variants: &[String],
+) -> bool {
+    let Ok(entries) = fs.read_dir(folder) else {
+        return false;
+    };
+    for entry in entries {
+        if fs.is_reparse_point(&entry.path) || entry.is_dir {
+            return false;
+        }
+        let is_lnk = entry
+            .path
+            .extension()
+            .and_then(|extension| extension.to_str())
+            .is_some_and(|extension| extension.eq_ignore_ascii_case("lnk"));
+        if is_lnk {
+            let leaf_key = entry
+                .path
+                .file_stem()
+                .and_then(|name| name.to_str())
+                .map(normalize_name_key)
+                .unwrap_or_default();
+            let target_inside = shortcuts
+                .resolve(&entry.path)
+                .ok()
+                .is_some_and(|target| target_belongs_to(&target, app));
+            if !target_inside && !display_variants.contains(&leaf_key) {
+                return false;
+            }
+            continue;
+        }
+        let allowed_metadata = entry
+            .path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| {
+                name.eq_ignore_ascii_case("desktop.ini") || name.eq_ignore_ascii_case("thumbs.db")
+            });
+        if !allowed_metadata {
+            return false;
+        }
+    }
+    true
+}
+
+fn collect_advanced(
+    fs: &dyn FileSystem,
+    shortcuts: &dyn ShortcutResolver,
+    paths: &SystemPaths,
+    apps: &[AppEntry],
+    _failures: &mut Vec<JunkFailure>,
+    found: &mut Vec<ScannedPath>,
+) {
+    let mut budget = ADVANCED_ENTRY_BUDGET;
+    let mut common = Vec::new();
+    for root in [&paths.common_program_files, &paths.common_program_files_x86]
+        .into_iter()
+        .flatten()
+    {
+        walk_advanced_dirs(fs, root, ADVANCED_COMMON_DEPTH, &mut budget, &mut common);
+    }
+    let mut local_low = Vec::new();
+    if let Some(root) = paths.local_low() {
+        walk_advanced_dirs(
+            fs,
+            &root,
+            ADVANCED_LOCAL_LOW_DEPTH,
+            &mut budget,
+            &mut local_low,
+        );
+    }
+    let mut start_menu = Vec::new();
+    for root in [&paths.start_menu_user, &paths.start_menu_common]
+        .into_iter()
+        .flatten()
+    {
+        walk_advanced_dirs(
+            fs,
+            root,
+            ADVANCED_START_MENU_DEPTH,
+            &mut budget,
+            &mut start_menu,
+        );
+    }
+    let mut desktop = Vec::new();
+    for root in [&paths.desktop_user, &paths.desktop_public]
+        .into_iter()
+        .flatten()
+    {
+        walk_advanced_dirs(fs, root, ADVANCED_DESKTOP_DEPTH, &mut budget, &mut desktop);
+    }
+    let mut quick_launch = Vec::new();
+    if let Some(root) = paths.quick_launch() {
+        walk_advanced_dirs(
+            fs,
+            &root,
+            ADVANCED_SHELL_DEPTH,
+            &mut budget,
+            &mut quick_launch,
+        );
+    }
+    let mut send_to = Vec::new();
+    if let Some(root) = paths.send_to() {
+        walk_advanced_dirs(fs, &root, ADVANCED_SHELL_DEPTH, &mut budget, &mut send_to);
+    }
+    let mut quick_launch_links = Vec::new();
+    if let Some(root) = paths.quick_launch() {
+        walk_advanced_links(
+            fs,
+            shortcuts,
+            &root,
+            ADVANCED_SHELL_DEPTH,
+            &mut budget,
+            &mut quick_launch_links,
+        );
+    }
+    let mut send_to_links = Vec::new();
+    if let Some(root) = paths.send_to() {
+        walk_advanced_links(
+            fs,
+            shortcuts,
+            &root,
+            ADVANCED_SHELL_DEPTH,
+            &mut budget,
+            &mut send_to_links,
+        );
+    }
+    let mut my_games = Vec::new();
+    if let Some(root) = paths.my_games() {
+        walk_advanced_dirs(fs, &root, ADVANCED_GAMES_DEPTH, &mut budget, &mut my_games);
+    }
+    let mut saved_games = Vec::new();
+    if let Some(root) = paths.saved_games() {
+        walk_advanced_dirs(
+            fs,
+            &root,
+            ADVANCED_GAMES_DEPTH,
+            &mut budget,
+            &mut saved_games,
+        );
+    }
+
+    for (app_index, app) in apps.iter().enumerate() {
+        let display_variants = app_name_variants(&app.display_name);
+        let publisher = app.publisher.as_deref().map(normalize_name_key);
+
+        // Common Files: exact app-named folder, or an empty shared vendor folder.
+        for dir in &common {
+            if display_variants.contains(&dir.leaf_key) {
+                found.push(ScannedPath {
+                    app_index,
+                    path: dir.path.clone(),
+                    kind: JunkKind::CommonFilesDirectory,
+                    role: PathRole::CommonFilesApp,
+                    target: None,
+                    exact: false,
+                    advanced: true,
+                    match_reason: format!("Common Files folder named after {}.", app.display_name),
+                });
+                continue;
+            }
+            let shared_vendor = publisher
+                .as_deref()
+                .is_some_and(|publisher| is_publisher_name(&dir.leaf_key, publisher));
+            if shared_vendor
+                && !fs.is_reparse_point(&dir.path)
+                && fs
+                    .read_dir(&dir.path)
+                    .is_ok_and(|entries| entries.is_empty())
+            {
+                found.push(ScannedPath {
+                    app_index,
+                    path: dir.path.clone(),
+                    kind: JunkKind::CommonFilesDirectory,
+                    role: PathRole::CommonFilesApp,
+                    target: None,
+                    exact: false,
+                    advanced: true,
+                    match_reason: format!(
+                        "Shared vendor folder under Common Files for {}; review before deleting.",
+                        app.display_name
+                    ),
+                });
+            }
+        }
+
+        // LocalLow: extend the existing Moderate publisher/app coverage deeper.
+        for dir in &local_low {
+            if display_variants.contains(&dir.leaf_key) {
+                found.push(ScannedPath {
+                    app_index,
+                    path: dir.path.clone(),
+                    kind: JunkKind::AppDataDirectory,
+                    role: PathRole::AppDataDirectory,
+                    target: None,
+                    exact: false,
+                    advanced: true,
+                    match_reason: format!(
+                        "LocalLow data folder named after {}; may contain settings or saves.",
+                        app.display_name
+                    ),
+                });
+            }
+        }
+
+        // Start Menu / Desktop folders (their shortcuts come from Moderate).
+        for dir in &start_menu {
+            if display_variants.contains(&dir.leaf_key)
+                && shell_folder_is_app_owned(fs, shortcuts, &dir.path, app, &display_variants)
+            {
+                found.push(ScannedPath {
+                    app_index,
+                    path: dir.path.clone(),
+                    kind: JunkKind::StartMenuFolder,
+                    role: PathRole::StartMenuFolder,
+                    target: None,
+                    exact: false,
+                    advanced: true,
+                    match_reason: format!(
+                        "Start Menu folder named after {}; review before deleting.",
+                        app.display_name
+                    ),
+                });
+            }
+        }
+        for dir in &desktop {
+            if display_variants.contains(&dir.leaf_key)
+                && shell_folder_is_app_owned(fs, shortcuts, &dir.path, app, &display_variants)
+            {
+                found.push(ScannedPath {
+                    app_index,
+                    path: dir.path.clone(),
+                    kind: JunkKind::DesktopFolder,
+                    role: PathRole::DesktopFolder,
+                    target: None,
+                    exact: false,
+                    advanced: true,
+                    match_reason: format!(
+                        "Desktop folder named after {}; review before deleting.",
+                        app.display_name
+                    ),
+                });
+            }
+        }
+        for dir in &quick_launch {
+            if display_variants.contains(&dir.leaf_key)
+                && shell_folder_is_app_owned(fs, shortcuts, &dir.path, app, &display_variants)
+            {
+                found.push(ScannedPath {
+                    app_index,
+                    path: dir.path.clone(),
+                    kind: JunkKind::QuickLaunchFolder,
+                    role: PathRole::QuickLaunchFolder,
+                    target: None,
+                    exact: false,
+                    advanced: true,
+                    match_reason: format!(
+                        "Quick Launch folder named after {}; review before deleting.",
+                        app.display_name
+                    ),
+                });
+            }
+        }
+        for dir in &send_to {
+            if display_variants.contains(&dir.leaf_key)
+                && shell_folder_is_app_owned(fs, shortcuts, &dir.path, app, &display_variants)
+            {
+                found.push(ScannedPath {
+                    app_index,
+                    path: dir.path.clone(),
+                    kind: JunkKind::SendToFolder,
+                    role: PathRole::SendToFolder,
+                    target: None,
+                    exact: false,
+                    advanced: true,
+                    match_reason: format!(
+                        "Send To folder named after {}; review before deleting.",
+                        app.display_name
+                    ),
+                });
+            }
+        }
+        for (links, kind, location) in [
+            (
+                &quick_launch_links,
+                JunkKind::QuickLaunchShortcut,
+                "Quick Launch",
+            ),
+            (&send_to_links, JunkKind::SendToShortcut, "Send To"),
+        ] {
+            for link in links {
+                let target_inside = link
+                    .target
+                    .as_deref()
+                    .is_some_and(|target| target_belongs_to(target, app));
+                if target_inside || display_variants.contains(&link.leaf_key) {
+                    found.push(ScannedPath {
+                        app_index,
+                        path: link.path.clone(),
+                        kind,
+                        role: PathRole::Shortcut {
+                            target: link.target.clone(),
+                        },
+                        target: link.target.clone(),
+                        exact: false,
+                        advanced: true,
+                        match_reason: if target_inside {
+                            format!("{location} shortcut targets the removed app's install folder.")
+                        } else {
+                            format!("{location} shortcut name matches {}.", app.display_name)
+                        },
+                    });
+                }
+            }
+        }
+
+        // Saved-game locations always require review and cleanup opt-in.
+        for dir in &my_games {
+            if display_variants.contains(&dir.leaf_key) {
+                found.push(ScannedPath {
+                    app_index,
+                    path: dir.path.clone(),
+                    kind: JunkKind::GameDataDirectory,
+                    role: PathRole::UserGamesData,
+                    target: None,
+                    exact: false,
+                    advanced: true,
+                    match_reason: format!(
+                        "Documents\\My Games folder named after {}; saved data requires review and opt-in.",
+                        app.display_name
+                    ),
+                });
+            }
+        }
+        for dir in &saved_games {
+            if display_variants.contains(&dir.leaf_key) {
+                found.push(ScannedPath {
+                    app_index,
+                    path: dir.path.clone(),
+                    kind: JunkKind::GameDataDirectory,
+                    role: PathRole::UserGamesData,
+                    target: None,
+                    exact: false,
+                    advanced: true,
+                    match_reason: format!(
+                        "Saved Games folder named after {}; saved data requires review and opt-in.",
+                        app.display_name
+                    ),
+                });
+            }
+        }
+    }
 }
 
 /// Directory children of one AppData root, captured once per batch scan.
@@ -187,6 +740,9 @@ fn collect_appdata(
                     kind: JunkKind::AppDataDirectory,
                     role: PathRole::AppDataDirectory,
                     target: None,
+                    exact: false,
+                    advanced: false,
+                    match_reason: format!("AppData folder named after {}.", app.display_name),
                 });
                 continue;
             }
@@ -211,6 +767,12 @@ fn collect_appdata(
                         kind: JunkKind::PublisherDirectory,
                         role: PathRole::PublisherDirectory,
                         target: None,
+                        exact: false,
+                        advanced: false,
+                        match_reason: format!(
+                            "Empty shared publisher folder under AppData for {}; review before deleting.",
+                            app.display_name
+                        ),
                     });
                     continue;
                 }
@@ -222,6 +784,13 @@ fn collect_appdata(
                             kind: JunkKind::AppDataDirectory,
                             role: PathRole::AppDataDirectory,
                             target: None,
+                            exact: false,
+                            advanced: false,
+                            match_reason: format!(
+                                "AppData folder under publisher {} for {}.",
+                                app.publisher.as_deref().unwrap_or_default(),
+                                app.display_name
+                            ),
                         });
                     }
                 }
@@ -234,6 +803,9 @@ fn collect_appdata(
                     kind: JunkKind::AppDataDirectory,
                     role: PathRole::AppDataDirectory,
                     target: None,
+                    exact: false,
+                    advanced: false,
+                    match_reason: format!("AppData folder name matches {}.", app.display_name),
                 });
             }
         }
@@ -318,6 +890,16 @@ fn collect_shortcuts(
             .as_deref()
             .is_some_and(|target| target_belongs_to(target, app));
         if target_inside || variants.contains(&link.leaf_key) {
+            let location = match link.kind {
+                JunkKind::StartMenuShortcut => "Start Menu",
+                JunkKind::DesktopShortcut => "Desktop",
+                _ => "Shell",
+            };
+            let match_reason = if target_inside {
+                format!("{location} shortcut targets the removed app's install folder.")
+            } else {
+                format!("{location} shortcut name matches {}.", app.display_name)
+            };
             found.push(ScannedPath {
                 app_index,
                 path: link.path.clone(),
@@ -326,6 +908,9 @@ fn collect_shortcuts(
                     target: target.clone(),
                 },
                 target,
+                exact: target_inside,
+                advanced: false,
+                match_reason,
             });
         }
     }
@@ -416,6 +1001,12 @@ fn collect_tasks(
                 kind: JunkKind::ScheduledTask,
                 role: PathRole::Other,
                 target: Some(task.target.clone()),
+                exact: false,
+                advanced: false,
+                match_reason: format!(
+                    "Scheduled task runs an executable inside {}'s install folder.",
+                    app.display_name
+                ),
             });
         }
     }
@@ -774,7 +1365,14 @@ mod tests {
                 b"y",
             );
         let apps = vec![acme, other];
-        let found = collect(&fs, &NoShortcuts, &paths, &apps, &mut Vec::new());
+        let found = collect(
+            &fs,
+            &NoShortcuts,
+            &paths,
+            &apps,
+            &mut Vec::new(),
+            JunkScanDepth::Moderate,
+        );
 
         let for_app = |index: usize| {
             found
@@ -798,7 +1396,14 @@ mod tests {
         let apps = vec![app(), app()];
         let mut failures = Vec::new();
 
-        let found = collect(&fs, &shortcut, &paths, &apps, &mut failures);
+        let found = collect(
+            &fs,
+            &shortcut,
+            &paths,
+            &apps,
+            &mut failures,
+            JunkScanDepth::Moderate,
+        );
 
         assert_eq!(
             shortcut.calls(),
@@ -880,5 +1485,63 @@ mod tests {
             "`&amp;` must decode to `&` for path matching"
         );
         assert_eq!(found[0].target.as_deref(), Some(exe.as_path()));
+    }
+
+    #[test]
+    fn advanced_scan_skips_reparse_entries_before_descent() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let paths = SystemPaths::for_test(temp.path());
+        let common = paths.common_program_files.as_ref().unwrap();
+        let junction = common.join("Junction");
+        let hidden = junction.join("Acme Editor");
+        let fs = InMemoryFileSystem::new()
+            .with_dir(&hidden)
+            .with_reparse_point(&junction);
+        let apps = vec![app()];
+
+        let found = collect(
+            &fs,
+            &NoShortcuts,
+            &paths,
+            &apps,
+            &mut Vec::new(),
+            JunkScanDepth::Advanced,
+        );
+
+        assert!(
+            !found
+                .iter()
+                .any(|candidate| candidate.path.starts_with(&junction)),
+            "a reparse directory must never be descended into: {found:?}",
+            found = found
+                .iter()
+                .map(|candidate| &candidate.path)
+                .collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn advanced_scan_enforces_the_desktop_depth_cap() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let paths = SystemPaths::for_test(temp.path());
+        let desktop = paths.desktop_user.as_ref().unwrap();
+        let deep = desktop.join("Container").join("Nested").join("Acme Editor");
+        let shallow = desktop.join("Acme Editor");
+        let fs = InMemoryFileSystem::new().with_dir(&deep).with_dir(&shallow);
+        let apps = vec![app()];
+
+        let found = collect(
+            &fs,
+            &NoShortcuts,
+            &paths,
+            &apps,
+            &mut Vec::new(),
+            JunkScanDepth::Advanced,
+        );
+
+        assert!(!found.iter().any(|candidate| candidate.path == deep));
+        assert!(found.iter().any(
+            |candidate| candidate.kind == JunkKind::DesktopFolder && candidate.path == shallow
+        ));
     }
 }

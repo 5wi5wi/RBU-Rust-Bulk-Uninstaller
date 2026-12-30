@@ -269,6 +269,9 @@ impl RbuApp {
                             .size(12.0)
                             .color(tokens.text_muted),
                     );
+                    if ui.button("Cancel scan").clicked() {
+                        self.cancel_scan();
+                    }
                 });
                 return;
             }

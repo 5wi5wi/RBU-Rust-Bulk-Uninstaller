@@ -3,7 +3,7 @@
 use std::path::PathBuf;
 
 use clap::{Args, Parser, Subcommand};
-use rbu_core::{AppSource, ConfidenceLevel};
+use rbu_core::{AppSource, ConfidenceLevel, JunkScanDepth, PortableFolderConfig};
 
 #[derive(Debug, Parser)]
 #[command(
@@ -61,6 +61,52 @@ pub enum SortField {
 }
 
 #[derive(Debug, Args)]
+pub struct PortableScanArgs {
+    /// Extra folder to scan for portable apps. May be repeated.
+    #[arg(long = "portable-dir", value_name = "PATH")]
+    pub dirs: Vec<PathBuf>,
+    /// Descend into subfolders of portable roots (bounded by --portable-depth).
+    #[arg(long = "portable-recursive")]
+    pub recursive: bool,
+    /// Maximum folder depth below each portable root (1..=5).
+    #[arg(
+        long = "portable-depth",
+        default_value_t = 2,
+        value_parser = clap::value_parser!(u8).range(1..=5),
+        value_name = "DEPTH"
+    )]
+    pub depth: u8,
+    /// Exclude a folder name or relative subpath under a portable root. May be repeated.
+    #[arg(long = "portable-exclude", value_name = "NAME_OR_SUBPATH")]
+    pub excludes: Vec<String>,
+}
+
+impl Default for PortableScanArgs {
+    fn default() -> Self {
+        Self {
+            dirs: Vec::new(),
+            recursive: false,
+            depth: 2,
+            excludes: Vec::new(),
+        }
+    }
+}
+
+impl PortableScanArgs {
+    pub fn folder_configs(&self) -> Vec<PortableFolderConfig> {
+        self.dirs
+            .iter()
+            .map(|dir| PortableFolderConfig {
+                path: dir.clone(),
+                include_subfolders: self.recursive,
+                max_depth: self.depth,
+                exclusions: self.excludes.clone(),
+            })
+            .collect()
+    }
+}
+
+#[derive(Debug, Args)]
 pub struct ListArgs {
     #[arg(long, value_parser = parse_source, value_name = "SOURCE")]
     pub source: Option<AppSource>,
@@ -93,6 +139,8 @@ pub struct ListArgs {
     /// Reverse the `--sort` order. The option without a field is a usage error.
     #[arg(long, requires = "sort")]
     pub desc: bool,
+    #[command(flatten)]
+    pub portable: PortableScanArgs,
     #[arg(long)]
     pub json: bool,
 }
@@ -119,6 +167,14 @@ pub struct UninstallArgs {
         value_name = "CONFIDENCE"
     )]
     pub remove_junk: Option<ConfidenceLevel>,
+    /// How broadly to search for leftovers when --remove-junk is set.
+    #[arg(
+        long,
+        default_value = "moderate",
+        value_parser = parse_junk_depth,
+        value_name = "DEPTH"
+    )]
+    pub junk_depth: JunkScanDepth,
     /// Include matching application data, which may contain settings and personal files.
     #[arg(long, requires = "remove_junk")]
     pub include_app_data: bool,
@@ -135,6 +191,8 @@ pub struct UninstallArgs {
         requires = "remove_junk"
     )]
     pub delete_on_reboot: bool,
+    #[command(flatten)]
+    pub portable: PortableScanArgs,
     #[arg(long)]
     pub dry_run: bool,
     #[arg(long)]
@@ -152,6 +210,14 @@ pub struct ScanJunkArgs {
         value_name = "CONFIDENCE"
     )]
     pub min_confidence: ConfidenceLevel,
+    /// How broadly to search for leftovers.
+    #[arg(
+        long,
+        default_value = "moderate",
+        value_parser = parse_junk_depth,
+        value_name = "DEPTH"
+    )]
+    pub junk_depth: JunkScanDepth,
     #[arg(long)]
     pub json: bool,
 }
@@ -339,6 +405,10 @@ fn parse_confidence(value: &str) -> Result<ConfidenceLevel, String> {
     }
 }
 
+fn parse_junk_depth(value: &str) -> Result<JunkScanDepth, String> {
+    value.parse()
+}
+
 fn parse_sort(value: &str) -> Result<SortField, String> {
     match value.to_ascii_lowercase().as_str() {
         "name" => Ok(SortField::Name),
@@ -396,6 +466,36 @@ mod tests {
 
         let cli = Cli::try_parse_from(["rbu", "startup", "delete", "id-1", "id-2"]).unwrap();
         assert!(matches!(cli.command, Command::Startup(_)));
+    }
+
+    #[test]
+    fn parses_junk_depth_for_scan_and_uninstall() {
+        let default = Cli::try_parse_from(["rbu", "scan-junk", "app-1"]).unwrap();
+        assert!(matches!(
+            default.command,
+            Command::ScanJunk(args) if args.junk_depth == JunkScanDepth::Moderate
+        ));
+        for (value, expected) in [
+            ("safe", JunkScanDepth::Safe),
+            ("moderate", JunkScanDepth::Moderate),
+            ("advanced", JunkScanDepth::Advanced),
+        ] {
+            let scan =
+                Cli::try_parse_from(["rbu", "scan-junk", "app-1", "--junk-depth", value]).unwrap();
+            assert!(matches!(
+                scan.command,
+                Command::ScanJunk(args) if args.junk_depth == expected
+            ));
+            let uninstall =
+                Cli::try_parse_from(["rbu", "uninstall", "app-1", "--junk-depth", value]).unwrap();
+            assert!(matches!(
+                uninstall.command,
+                Command::Uninstall(args) if args.junk_depth == expected
+            ));
+        }
+        assert!(
+            Cli::try_parse_from(["rbu", "scan-junk", "app-1", "--junk-depth", "deep"]).is_err()
+        );
     }
 
     #[test]
@@ -770,6 +870,70 @@ mod tests {
                 assert_eq!(args.source, Some(AppSource::WindowsFeature));
             }
             _ => panic!("wrong command"),
+        }
+    }
+
+    #[test]
+    fn parses_portable_scan_flags_for_list_and_uninstall() {
+        let cli = Cli::try_parse_from([
+            "rbu",
+            "list",
+            "--portable-dir",
+            r"D:\Portable",
+            "--portable-dir",
+            r"E:\Tools\Portable Apps",
+            "--portable-recursive",
+            "--portable-depth",
+            "4",
+            "--portable-exclude",
+            "Old",
+            "--portable-exclude",
+            "Games/Skip",
+        ])
+        .unwrap();
+        match cli.command {
+            Command::List(args) => {
+                let configs = args.portable.folder_configs();
+                assert_eq!(configs.len(), 2);
+                assert_eq!(configs[0].path, PathBuf::from(r"D:\Portable"));
+                assert_eq!(configs[1].path, PathBuf::from(r"E:\Tools\Portable Apps"));
+                assert!(configs.iter().all(|config| config.include_subfolders));
+                assert!(configs.iter().all(|config| config.max_depth == 4));
+                assert_eq!(configs[0].exclusions, vec!["Old", "Games/Skip"]);
+            }
+            _ => panic!("wrong command"),
+        }
+
+        let cli = Cli::try_parse_from([
+            "rbu",
+            "uninstall",
+            "app-1",
+            "--portable-dir",
+            r"D:\Portable",
+            "--portable-exclude",
+            "Old",
+        ])
+        .unwrap();
+        match cli.command {
+            Command::Uninstall(args) => {
+                let configs = args.portable.folder_configs();
+                assert_eq!(configs.len(), 1);
+                assert!(!configs[0].include_subfolders);
+                assert_eq!(configs[0].max_depth, 2);
+                assert_eq!(configs[0].exclusions, vec!["Old"]);
+            }
+            _ => panic!("wrong command"),
+        }
+        for depth in ["0", "6"] {
+            assert!(Cli::try_parse_from([
+                "rbu",
+                "list",
+                "--portable-dir",
+                r"D:\Portable",
+                "--portable-depth",
+                depth,
+            ])
+            .is_err());
         }
     }
 }

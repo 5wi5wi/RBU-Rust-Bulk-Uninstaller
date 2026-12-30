@@ -269,3 +269,44 @@ fn reboot_fallback_requires_leftover_cleanup() {
         String::from_utf8_lossy(&output.stderr)
     );
 }
+
+#[test]
+fn list_and_uninstall_help_document_portable_scan_flags() {
+    for command in ["list", "uninstall"] {
+        let help = run(&[command, "--help"]);
+        assert_eq!(code(&help), 0);
+        let stdout = String::from_utf8_lossy(&help.stdout);
+        for expected in [
+            "--portable-dir",
+            "--portable-recursive",
+            "--portable-depth",
+            "--portable-exclude",
+        ] {
+            assert!(
+                stdout.contains(expected),
+                "{command} help is missing {expected}: {stdout}"
+            );
+        }
+    }
+}
+
+#[test]
+fn junk_scan_depth_is_documented_and_validated() {
+    for command in ["scan-junk", "uninstall"] {
+        let help = run(&[command, "--help"]);
+        assert_eq!(code(&help), 0);
+        let stdout = String::from_utf8_lossy(&help.stdout);
+        assert!(
+            stdout.contains("--junk-depth"),
+            "{command} help is missing --junk-depth: {stdout}"
+        );
+    }
+    let invalid = run(&["scan-junk", "app-1", "--junk-depth", "deep"]);
+    assert_eq!(code(&invalid), 2);
+    assert!(invalid.stdout.is_empty());
+    assert!(
+        String::from_utf8_lossy(&invalid.stderr).contains("safe, moderate, or advanced"),
+        "stderr: {}",
+        String::from_utf8_lossy(&invalid.stderr)
+    );
+}

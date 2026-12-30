@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
 
-use crate::junk::model::{JunkFailure, JunkKind, ScanWarningReason};
+use crate::junk::model::{JunkFailure, JunkKind, JunkScanDepth, ScanWarningReason};
 use crate::junk::paths::name_variants;
 use crate::model::AppEntry;
 use crate::ports::{RegistryHive, RegistryKey, RegistryReader, RegistryView};
@@ -19,13 +19,18 @@ pub(super) struct ScannedRegistry {
     pub kind: JunkKind,
     pub role: RegistryRole,
     pub target: Option<PathBuf>,
+    pub exact: bool,
+    pub match_reason: String,
 }
 
 pub(super) fn collect(
     reader: &dyn RegistryReader,
     apps: &[AppEntry],
     failures: &mut Vec<JunkFailure>,
+    depth: JunkScanDepth,
 ) -> Vec<ScannedRegistry> {
+    // Depth seam: Safe returns only the exact uninstall key and exact direct
+    // software key. Curated exact-path roots for Moderate/Advanced hook in here.
     // Read the four Software roots once and match every removed app against
     // that snapshot, instead of enumerating all subkeys once per app.
     let roots = RegistryRootsSnapshot::capture(reader);
@@ -41,6 +46,8 @@ pub(super) fn collect(
                     kind: JunkKind::UninstallRegistryKey,
                     role: RegistryRole::UninstallKey,
                     target: None,
+                    exact: true,
+                    match_reason: format!("Exact uninstall registry key of {}.", app.display_name),
                 }),
                 Ok(false) => {}
                 Err(error) => failures.push(JunkFailure::warning(
@@ -58,6 +65,7 @@ pub(super) fn collect(
             &roots,
             &mut publisher_children,
             &mut found,
+            depth == JunkScanDepth::Safe,
         );
     }
     found
@@ -106,11 +114,30 @@ fn collect_app_keys(
     roots: &RegistryRootsSnapshot,
     publisher_children: &mut HashMap<(usize, String), Vec<(String, RegistryKey)>>,
     found: &mut Vec<ScannedRegistry>,
+    exact_only: bool,
 ) {
     let variants = name_variants(app);
     let publisher = app.publisher.as_deref().map(normalize_name_key);
+    let exact_name = normalize_name_key(&app.display_name);
     for (root_index, root) in roots.roots.iter().enumerate() {
         for (child_name, child_key) in &root.children {
+            if exact_only {
+                if child_name == &exact_name {
+                    found.push(ScannedRegistry {
+                        app_index,
+                        key: child_key.clone(),
+                        kind: JunkKind::AppRegistryKey,
+                        role: RegistryRole::AppKey,
+                        target: None,
+                        exact: true,
+                        match_reason: format!(
+                            "Exact software registry key named after {}.",
+                            app.display_name
+                        ),
+                    });
+                }
+                continue;
+            }
             if publisher
                 .as_deref()
                 .is_some_and(|publisher| is_publisher_name(child_name, publisher))
@@ -137,18 +164,34 @@ fn collect_app_keys(
                             kind: JunkKind::AppRegistryKey,
                             role: RegistryRole::AppKey,
                             target: None,
+                            exact: false,
+                            match_reason: format!(
+                                "Registry key under publisher {} matches {}.",
+                                app.publisher.as_deref().unwrap_or_default(),
+                                app.display_name
+                            ),
                         });
                     }
                 }
                 continue;
             }
             if variants.contains(child_name) {
+                let exact = child_name == &exact_name;
                 found.push(ScannedRegistry {
                     app_index,
                     key: child_key.clone(),
                     kind: JunkKind::AppRegistryKey,
                     role: RegistryRole::AppKey,
                     target: None,
+                    exact,
+                    match_reason: if exact {
+                        format!(
+                            "Exact software registry key named after {}.",
+                            app.display_name
+                        )
+                    } else {
+                        format!("Software registry key name matches {}.", app.display_name)
+                    },
                 });
             }
         }
@@ -207,6 +250,11 @@ pub(super) fn collect_services(
                     kind: JunkKind::Service,
                     role: RegistryRole::Other,
                     target: Some(target.clone()),
+                    exact: false,
+                    match_reason: format!(
+                        "Service image path is inside {}'s install folder.",
+                        app.display_name
+                    ),
                 });
                 break;
             }
@@ -260,7 +308,7 @@ mod tests {
             .with_key(uninstall.clone(), vec![])
             .with_key(publisher, vec![]);
         let mut failures = Vec::new();
-        let found = collect(&registry, &[app], &mut failures);
+        let found = collect(&registry, &[app], &mut failures, JunkScanDepth::Moderate);
         let keys: Vec<_> = found
             .iter()
             .map(|candidate| candidate.key.clone())

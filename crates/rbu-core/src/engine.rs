@@ -4,7 +4,7 @@ use rayon::prelude::*;
 
 use crate::dedupe::dedupe;
 use crate::heuristics::InstallerHeuristics;
-use crate::model::{AppEntry, DiscoveryReport, ProviderFailure};
+use crate::model::{AppEntry, DiscoveryReport, PortableFolderConfig, ProviderFailure};
 use crate::paths::SystemPaths;
 use crate::ports::{
     AppProvider, AppxPackageSource, FileSystem, MsiProductSource, OptionalFeatureSource,
@@ -15,6 +15,7 @@ use crate::providers::{
     MsiAppProvider, OrphanScanner, RegistryAppProvider, ScoopAppProvider, SteamAppProvider,
     UbisoftAppProvider, WindowsFeatureProvider, WindowsUpdateProvider, WingetAppProvider,
 };
+use crate::runner::CancellationToken;
 use crate::signature::SignatureVerification;
 
 /// Controls optional discovery passes.
@@ -93,6 +94,16 @@ impl DiscoveryEngine {
         paths: &SystemPaths,
         options: DiscoveryOptions,
     ) -> Self {
+        Self::default_windows_with_portable(sources, paths, options, Vec::new())
+    }
+
+    /// Standard Windows discovery plus structured custom portable roots.
+    pub fn default_windows_with_portable(
+        sources: DiscoverySources,
+        paths: &SystemPaths,
+        options: DiscoveryOptions,
+        portable_folders: Vec<PortableFolderConfig>,
+    ) -> Self {
         let mut providers: Vec<Box<dyn AppProvider>> = vec![
             Box::new(RegistryAppProvider::new(sources.registry.clone())),
             Box::new(MsiAppProvider::new(sources.msi_products)),
@@ -134,7 +145,9 @@ impl DiscoveryEngine {
             )));
         }
 
-        let orphan = OrphanScanner::new(sources.fs.clone(), paths).with_services(sources.registry);
+        let orphan = OrphanScanner::new(sources.fs.clone(), paths)
+            .with_custom_folders(portable_folders)
+            .with_services(sources.registry);
         let signatures = SignatureVerification::new(sources.fs.clone(), sources.signature_verifier);
         let heuristics = InstallerHeuristics::new(sources.fs);
         Self::new(providers, Some(orphan), Some(signatures), options).with_heuristics(heuristics)
@@ -142,6 +155,14 @@ impl DiscoveryEngine {
 
     pub fn with_heuristics(mut self, heuristics: InstallerHeuristics) -> Self {
         self.heuristics = Some(heuristics);
+        self
+    }
+
+    /// Wire cooperative cancellation into the orphan scan.
+    pub fn with_cancel_token(mut self, token: CancellationToken) -> Self {
+        if let Some(scanner) = self.orphan_scanner.take() {
+            self.orphan_scanner = Some(scanner.with_cancel_token(token));
+        }
         self
     }
 

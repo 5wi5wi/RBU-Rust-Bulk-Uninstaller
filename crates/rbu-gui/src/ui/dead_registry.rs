@@ -15,9 +15,9 @@ pub fn show(
     commands: &std::sync::mpsc::Sender<GuiCommand>,
     elevated: bool,
     can_remove: bool,
-) -> bool {
+) -> (bool, Option<Vec<String>>) {
     if !state.open {
-        return false;
+        return (false, None);
     }
     let tokens = theme::tokens_for(ctx.style_of(ctx.theme()).visuals.dark_mode);
     let frame = egui::Frame::new()
@@ -26,6 +26,7 @@ pub fn show(
         .corner_radius(8)
         .inner_margin(16.0);
     let mut restart = false;
+    let mut remove_ids = None;
     let modal = egui::Modal::new(Id::new("rbu-dead-registry-modal"))
         .frame(frame)
         .backdrop_color(egui::Color32::from_black_alpha(128))
@@ -202,12 +203,7 @@ pub fn show(
                             .clicked()
                         {
                             if let Some(ids) = state.begin_remove(elevated) {
-                                if commands
-                                    .send(GuiCommand::RemoveDeadRegistryEntries { app_ids: ids })
-                                    .is_err()
-                                {
-                                    state.on_failed("The worker is not running.".into());
-                                }
+                                remove_ids = Some(ids);
                             }
                         }
                         if ui
@@ -225,7 +221,7 @@ pub fn show(
     if modal.should_close() && !state.busy {
         state.close();
     }
-    restart
+    (restart, remove_ids)
 }
 
 #[cfg(test)]
@@ -237,7 +233,6 @@ mod tests {
         THEMES,
     };
     use std::sync::mpsc;
-
     fn target() -> DeadRegistryTarget {
         DeadRegistryTarget {
             app_id: "dead:alpha".into(),

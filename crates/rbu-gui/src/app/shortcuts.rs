@@ -190,6 +190,7 @@ mod tests {
             applied_theme: None,
             applied_dark: None,
             scanning: false,
+            scan_cancel: rbu_core::CancellationToken::new(),
             engine_ready: false,
             elevated: false,
             warnings: Vec::new(),

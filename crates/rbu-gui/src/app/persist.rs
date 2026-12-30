@@ -54,6 +54,7 @@ impl RbuApp {
             inspector_width: self.inspector_width,
             classic_bcu_row_tint: self.classic_bcu_row_tint,
             custom_portable_folders: self.custom_portable_folders.clone(),
+            junk_scan_depth: self.wizard_prefs.junk_scan_depth,
             treemap_height: self.treemap_height,
             group_by: self.group_by,
             collapsed_groups: self.collapsed_groups.clone(),
@@ -245,6 +246,7 @@ mod tests {
             kill_locking: true,
             restore_point: false,
             backup_registry: false,
+            junk_scan_depth: rbu_core::JunkScanDepth::Advanced,
         }
     }
 
@@ -260,6 +262,7 @@ mod tests {
             kill_locking: toggled.kill_locking,
             create_restore_point: toggled.restore_point,
             backup_registry: toggled.backup_registry,
+            junk_scan_depth: toggled.junk_scan_depth,
             ..PersistedState::default()
         };
         let service = PersistService::spawn_with_elevation(

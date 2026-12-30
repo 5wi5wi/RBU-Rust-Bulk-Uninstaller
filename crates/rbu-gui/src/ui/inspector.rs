@@ -579,6 +579,8 @@ fn body(
         }
     });
 
+    show_uninstall_command(ui, app, command, has_uninstaller, verifying, actions);
+
     if let Some(usage) = app.disk_usage {
         storage_section(ui, usage, app.estimated_size_bytes);
     }
@@ -621,6 +623,67 @@ fn body(
         .map(|path| path.display().to_string());
     mono_block(ui, location.as_deref().unwrap_or("Not recorded"), false);
 
+    let registry = registry_path(app);
+    ui.add_space(6.0);
+    ui.label(
+        RichText::new("Registry key")
+            .size(11.0)
+            .color(tokens.text_faint),
+    );
+    mono_block(ui, registry.as_deref().unwrap_or("Not recorded"), false);
+
+    if has_uninstaller {
+        section(ui, "Custom quiet flags");
+        quiet_flags_editor(ui, app, model, context.quiet_edit, actions);
+    }
+
+    if model.is_dead_registry(&app.id) {
+        ui.add_space(6.0);
+        let remove = ui
+            .add_enabled_ui(context.can_remove, |ui| {
+                danger_ghost_button(ui, "Remove dead entry…")
+            })
+            .inner;
+        if remove
+            .on_hover_text("Delete the orphaned uninstall registry key")
+            .clicked()
+        {
+            actions.push(RowAction::RemoveDeadRegistry(app.id.clone()));
+        }
+    }
+
+    section(ui, "Note & tags");
+    match model.note_for(app) {
+        Some(note) => {
+            ui.label(RichText::new(note).size(12.0).color(tokens.text));
+        }
+        None => {
+            ui.label(RichText::new("No note").size(12.0).color(tokens.text_faint));
+        }
+    }
+    if ghost_button(
+        ui,
+        if model.note_for(app).is_some() {
+            "Edit tags & note"
+        } else {
+            "Add tags & note"
+        },
+    )
+    .clicked()
+    {
+        actions.push(RowAction::EditNote(app.id.clone()));
+    }
+}
+
+fn show_uninstall_command(
+    ui: &mut Ui,
+    app: &AppEntry,
+    command: Option<&str>,
+    has_uninstaller: bool,
+    verifying: bool,
+    actions: &mut Vec<RowAction>,
+) {
+    let tokens = *theme::tokens(ui);
     section(ui, "Uninstall");
     ui.label(
         RichText::new(if app.quiet_uninstall_string.is_some() {
@@ -636,15 +699,7 @@ fn body(
         command.unwrap_or("No uninstall command recorded"),
         false,
     );
-    let registry = registry_path(app);
-    ui.add_space(6.0);
-    ui.label(
-        RichText::new("Registry key")
-            .size(11.0)
-            .color(tokens.text_faint),
-    );
-    mono_block(ui, registry.as_deref().unwrap_or("Not recorded"), false);
-
+    show_local_uninstaller(ui, app);
     ui.add_space(8.0);
     if verifying {
         // Inline indicator while WinVerifyTrust runs on the worker thread.
@@ -688,47 +743,59 @@ fn body(
             actions.push(RowAction::CopyUninstallerDigest(app.id.clone()));
         }
     });
+}
 
-    if has_uninstaller {
-        section(ui, "Custom quiet flags");
-        quiet_flags_editor(ui, app, model, context.quiet_edit, actions);
+fn show_local_uninstaller(ui: &mut Ui, app: &AppEntry) {
+    let tokens = *theme::tokens(ui);
+    let candidates = &app.local_uninstaller_candidates;
+    if candidates.is_empty() {
+        return;
     }
-
-    if model.is_dead_registry(&app.id) {
-        ui.add_space(6.0);
-        let remove = ui
-            .add_enabled_ui(context.can_remove, |ui| {
-                danger_ghost_button(ui, "Remove dead entry…")
-            })
-            .inner;
-        if remove
-            .on_hover_text("Delete the orphaned uninstall registry key")
-            .clicked()
-        {
-            actions.push(RowAction::RemoveDeadRegistry(app.id.clone()));
-        }
+    ui.add_space(6.0);
+    if let Some(candidate) = &app.local_uninstaller {
+        ui.label(
+            RichText::new("Local uninstaller candidate")
+                .size(11.0)
+                .color(tokens.text_faint),
+        );
+        mono_block(ui, &candidate.path.display().to_string(), false);
+        ui.add(
+            egui::Label::new(
+                RichText::new(&candidate.match_reason)
+                    .size(11.0)
+                    .color(tokens.text_muted),
+            )
+            .wrap(),
+        );
+        return;
     }
-
-    section(ui, "Note & tags");
-    match model.note_for(app) {
-        Some(note) => {
-            ui.label(RichText::new(note).size(12.0).color(tokens.text));
-        }
-        None => {
-            ui.label(RichText::new("No note").size(12.0).color(tokens.text_faint));
-        }
-    }
-    if ghost_button(
-        ui,
-        if model.note_for(app).is_some() {
-            "Edit tags & note"
-        } else {
-            "Add tags & note"
-        },
-    )
-    .clicked()
-    {
-        actions.push(RowAction::EditNote(app.id.clone()));
+    let heading = if candidates.len() > 1 {
+        "Multiple local uninstallers found — review before running"
+    } else {
+        "Local uninstaller candidate (review before running)"
+    };
+    ui.add(
+        egui::Label::new(
+            RichText::new(heading)
+                .size(11.5)
+                .color(if candidates.len() > 1 {
+                    tokens.warning
+                } else {
+                    tokens.text_muted
+                }),
+        )
+        .wrap(),
+    );
+    for candidate in candidates {
+        mono_block(ui, &candidate.path.display().to_string(), false);
+        ui.add(
+            egui::Label::new(
+                RichText::new(&candidate.match_reason)
+                    .size(11.0)
+                    .color(tokens.text_muted),
+            )
+            .wrap(),
+        );
     }
 }
 
@@ -1906,6 +1973,128 @@ mod tests {
                     "inspector text overlapped its scrollbar at {theme_setting:?} {height}: \
                      text={max_text_label:?} right={max_text_right}, track={track:?}, card={card:?}"
                 );
+            }
+        }
+    }
+
+    fn inspector_labels(
+        app: &AppEntry,
+        width: f32,
+        height: f32,
+        theme_setting: ThemeSetting,
+    ) -> Vec<String> {
+        let mut model = AppListModel::default();
+        model.set_apps(vec![app.clone()]);
+        let tokens = theme::tokens_for(theme_setting == ThemeSetting::Dark);
+        let frame = egui::Frame::new()
+            .fill(tokens.canvas)
+            .inner_margin(egui::Margin {
+                left: 0,
+                right: 12,
+                top: 8,
+                bottom: 8,
+            });
+        let mut icons = IconCache::default();
+        let (requests, _service) = mpsc::channel::<IconRequest>();
+        let shapes = paint(width, height, theme_setting, |ui| {
+            egui::Panel::right("inspector-candidate-test")
+                .resizable(false)
+                .min_size(0.0)
+                .exact_size(DEFAULT_WIDTH)
+                .frame(frame)
+                .show_separator_line(false)
+                .show(ui, |ui| {
+                    show_inspector(
+                        ui,
+                        app,
+                        &model,
+                        &mut super::QuietEdit::default(),
+                        &mut icons,
+                        &requests,
+                        &mut Vec::new(),
+                    );
+                });
+        });
+        assert!(
+            text_past(&shapes, width).is_empty(),
+            "{theme_setting:?}: local uninstaller text escaped {width}x{height}"
+        );
+        texts(&shapes).into_iter().map(|(text, _)| text).collect()
+    }
+
+    #[test]
+    fn inspector_shows_selected_local_uninstaller_reason() {
+        use rbu_core::LocalUninstallerCandidate;
+
+        let mut app = sample_app();
+        let path = PathBuf::from(r"D:\Portable\App\unins000.exe");
+        let candidate = LocalUninstallerCandidate {
+            path: path.clone(),
+            match_reason: "Matched Inno Setup pair: unins000.exe + unins000.dat".into(),
+            high_confidence: true,
+        };
+        app.uninstall_string = Some(format!("\"{}\"", path.display()));
+        app.local_uninstaller = Some(candidate.clone());
+        app.local_uninstaller_candidates = vec![candidate];
+
+        for theme_setting in THEMES {
+            for (width, height) in [(1280.0, 800.0), (960.0, 600.0)] {
+                let labels = inspector_labels(&app, width, height, theme_setting);
+                assert!(
+                    labels
+                        .iter()
+                        .any(|label| label == "Local uninstaller candidate"),
+                    "{theme_setting:?} {width}x{height}: {labels:?}"
+                );
+                assert!(
+                    labels
+                        .iter()
+                        .any(|label| label == &path.display().to_string()),
+                    "{theme_setting:?} {width}x{height}: {labels:?}"
+                );
+                assert!(
+                    labels
+                        .iter()
+                        .any(|label| label.contains("Matched Inno Setup pair")),
+                    "{theme_setting:?} {width}x{height}: {labels:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn inspector_shows_multiple_local_uninstallers_as_ambiguous() {
+        use rbu_core::LocalUninstallerCandidate;
+
+        let mut app = sample_app();
+        app.uninstall_string = None;
+        app.local_uninstaller = None;
+        app.local_uninstaller_candidates = vec![
+            LocalUninstallerCandidate {
+                path: PathBuf::from(r"D:\Portable\App\uninstall.exe"),
+                match_reason:
+                    "Standard local uninstaller name: uninstall.exe; review before running".into(),
+                high_confidence: false,
+            },
+            LocalUninstallerCandidate {
+                path: PathBuf::from(r"D:\Portable\App\bin\unins000.exe"),
+                match_reason: "Matched Inno Setup pair: unins000.exe + unins000.dat".into(),
+                high_confidence: true,
+            },
+        ];
+
+        for theme_setting in THEMES {
+            for (width, height) in [(1280.0, 800.0), (960.0, 600.0)] {
+                let labels = inspector_labels(&app, width, height, theme_setting);
+                assert!(labels.iter().any(|label| {
+                    label == "Multiple local uninstallers found — review before running"
+                }));
+                assert!(labels
+                    .iter()
+                    .any(|label| label.contains("uninstall.exe; review before running")));
+                assert!(labels
+                    .iter()
+                    .any(|label| label.contains("unins000.exe + unins000.dat")));
             }
         }
     }
