@@ -221,14 +221,14 @@ pub fn show(
             }
             specs.push(ColumnSpec::resizable(
                 "size",
-                RESIZE_MIN,
+                SIZE_MIN,
                 widths.size,
                 SIZE_MAX,
             ));
             if columns.install_date {
                 specs.push(ColumnSpec::resizable(
                     "install_date",
-                    RESIZE_MIN,
+                    INSTALL_DATE_MIN,
                     widths.install_date,
                     INSTALL_DATE_MAX,
                 ));
@@ -1705,7 +1705,7 @@ mod tests {
         // Drop order: Version -> Quiet -> Source -> Install date -> Publisher
         // -> Certificate -> Boot.
         let at_850 = visible_columns(850.0, ColumnVisibility::default(), false);
-        assert!(!at_850.version && at_850.quiet);
+        assert!(!at_850.version && !at_850.quiet);
         assert!(
             at_850.source
                 && at_850.install_date
@@ -1714,10 +1714,10 @@ mod tests {
                 && at_850.boot
         );
         let at_800 = visible_columns(800.0, ColumnVisibility::default(), false);
-        assert!(!at_800.version && !at_800.quiet && at_800.source);
+        assert!(!at_800.version && !at_800.quiet && !at_800.source);
         assert!(at_800.install_date && at_800.publisher && at_800.boot);
         let at_900 = visible_columns(900.0, ColumnVisibility::default(), false);
-        assert!(!at_900.version && at_900.quiet && at_900.source);
+        assert!(!at_900.version && !at_900.quiet && at_900.source);
         // User visibility is applied before auto-hide: hidden columns never
         // reappear and do not consume width.
         let user = ColumnVisibility {
@@ -3493,11 +3493,20 @@ mod tests {
         let _ = frame(Vec::new());
         let _ = frame(Vec::new());
         let before = frame(Vec::new());
+        let painted_labels: Vec<String> = crate::test_support::texts(&before.shapes)
+            .into_iter()
+            .map(|(label, _)| label)
+            .collect();
+        if !painted_labels.iter().any(|label| label == target)
+            || !painted_labels.iter().any(|label| label == next)
+        {
+            // Optional columns auto-hide at narrow viewports; only drag what
+            // the current drop order actually paints.
+            return;
+        }
         let next_rect = header(&before, next);
         let y = next_rect.center().y;
-        let target_left = header(&before, target).left();
-        let before_width = next_rect.left() - target_left - COLUMN_GAP;
-        let max_offset = if next == "Size" { 64 } else { 24 };
+        let max_offset = if next == "Size" { 96 } else { 24 };
         let separator = find_resize_divider(
             &mut frame,
             next_rect.left(),
@@ -3518,18 +3527,29 @@ mod tests {
             "Quiet" => "quiet",
             other => panic!("unexpected resize target {other}"),
         };
-        let resize_min = if column_id == "name" {
-            NAME_RESIZE_MIN
-        } else {
-            RESIZE_MIN
+        let resize_min = match column_id {
+            "name" => NAME_RESIZE_MIN,
+            "size" => SIZE_MIN,
+            "install_date" => INSTALL_DATE_MIN,
+            _ => RESIZE_MIN,
         };
-        let narrow_target = if column_id == "size" {
-            // Size is right-aligned in the header, so its text left is not the
-            // column left. Drag past the floor instead of measuring that edge.
-            RESIZE_MIN
-        } else {
-            (before_width - 80.0).max(resize_min)
-        };
+        // Anchor the actual painted width with a small widening drag instead
+        // of header text offsets: Size is right-aligned, so its text left is
+        // not its column edge.
+        drag_divider(&mut frame, separator, y, 8.0);
+        let anchored = frame(Vec::new());
+        let baseline = column_resize::stored_width(&ctx, "applications", column_id)
+            .unwrap_or_else(|| panic!("{target} baseline missing at {width}x{height}"));
+        let narrow_target = (baseline - 80.0).max(resize_min);
+        let separator = find_resize_divider(
+            &mut frame,
+            header(&anchored, next).left(),
+            y,
+            target,
+            width,
+            height,
+            max_offset,
+        );
         // Keep the pointer move past egui's drag threshold even when the
         // column's remaining slack is only a fraction of a pixel.
         drag_divider(&mut frame, separator, y, -80.0);
@@ -3540,9 +3560,9 @@ mod tests {
             (stored_narrow - narrow_target).abs() <= 1.5,
             "{width}x{height} {target}: expected narrow {narrow_target:.2}, got {stored_narrow:.2}"
         );
-        if column_id != "size" && narrow_target > resize_min + 0.001 {
+        if narrow_target > resize_min + 0.001 {
             assert!(
-                stored_narrow < before_width,
+                stored_narrow < baseline,
                 "{width}x{height} {target}: drag did not narrow"
             );
         }
@@ -3565,6 +3585,9 @@ mod tests {
             "{width}x{height} {target}: expected +120 from {stored_narrow:.2}, got {stored:.2}"
         );
         for label in preceding {
+            if !painted_labels.iter().any(|painted| painted == label) {
+                continue;
+            }
             assert!(
                 (header(&after, label).left() - header(&before, label).left()).abs() <= 0.75,
                 "{label} moved while dragging {target} at {width}x{height}"
@@ -4093,5 +4116,140 @@ mod tests {
                 .any(|(label, _)| label.starts_with("Application ")),
             "rows disappeared after the scrollbar jump"
         );
+    }
+
+    fn collect_clipped_text(
+        shape: &egui::Shape,
+        clip: egui::Rect,
+        out: &mut Vec<(String, egui::Rect, egui::Rect)>,
+    ) {
+        match shape {
+            egui::Shape::Vec(shapes) => {
+                for child in shapes {
+                    collect_clipped_text(child, clip, out);
+                }
+            }
+            egui::Shape::Text(text) => out.push((
+                text.galley.text().to_owned(),
+                egui::Rect::from_min_size(text.pos, text.galley.size()),
+                clip,
+            )),
+            _ => {}
+        }
+    }
+
+    #[test]
+    fn size_and_install_date_values_fit_default_and_minimum_widths() {
+        use crate::state::settings::ThemeSetting;
+        use crate::worker::icons::{IconCache, IconRequest};
+        use std::sync::mpsc;
+
+        let ctx = egui::Context::default();
+        theme::install_fonts(&ctx);
+        let mut applied_theme = None;
+        let mut applied_dark = None;
+        theme::apply(
+            &ctx,
+            ThemeSetting::Dark,
+            &mut applied_theme,
+            &mut applied_dark,
+        );
+
+        let sizes = ["~999.9 MB", "~464.0 MB", "464.0 MB", "775.0 MB"];
+        let mut measured = Vec::new();
+        let mut date_width = 0.0;
+        let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let measure = |text: &str| {
+                ui.painter()
+                    .layout_no_wrap(text.to_owned(), FontId::monospace(11.5), Color32::WHITE)
+                    .size()
+                    .x
+            };
+            measured = sizes.iter().map(|text| measure(text)).collect();
+            date_width = measure("~2026-12-31");
+        });
+        for (text, width) in sizes.iter().zip(&measured) {
+            assert!(
+                *width <= SIZE_MIN - SIZE_GUTTER,
+                "{text:?} needs {width:.2}px of {:.2}px at the Size minimum",
+                SIZE_MIN - SIZE_GUTTER
+            );
+            assert!(
+                *width <= SIZE_INITIAL - SIZE_GUTTER,
+                "{text:?} needs {width:.2}px of {:.2}px at the Size default",
+                SIZE_INITIAL - SIZE_GUTTER
+            );
+        }
+        assert!(
+            date_width <= INSTALL_DATE_MIN,
+            "~2026-12-31 needs {date_width:.2}px of {INSTALL_DATE_MIN}px at the Install date minimum"
+        );
+        assert!(
+            date_width <= INSTALL_DATE_INITIAL,
+            "~2026-12-31 needs {date_width:.2}px of {INSTALL_DATE_INITIAL}px at the Install date default"
+        );
+
+        let mut largest = AppEntry::new("largest", "Largest App", AppSource::Registry);
+        largest.estimated_size_bytes = Some((999.9_f64 * 1024.0 * 1024.0).round() as u64);
+        largest.install_date = Some(
+            time::Date::from_calendar_date(2026, time::Month::December, 31).expect("valid date"),
+        );
+        largest.install_date_estimated = true;
+        let mut medium = AppEntry::new("medium", "Medium App", AppSource::Registry);
+        medium.estimated_size_bytes = Some(464 * 1024 * 1024);
+        medium.install_date = Some(
+            time::Date::from_calendar_date(2025, time::Month::February, 18).expect("valid date"),
+        );
+        let mut model = AppListModel::default();
+        model.set_apps(vec![largest, medium]);
+        assert_eq!(model.size_text(0), "~999.9 MB");
+        assert_eq!(model.size_text(1), "~464.0 MB");
+        assert_eq!(model.date_text(0), "~2026-12-31");
+        assert_eq!(model.date_text(1), "2025-02-18");
+
+        for (width, height) in [(1280.0, 800.0), (960.0, 600.0)] {
+            let mut icons = IconCache::default();
+            let (requests, _service) = mpsc::channel::<IconRequest>();
+            let mut actions = Vec::new();
+            let mut time = 0.0;
+            let mut output = None;
+            for _ in 0..2 {
+                time += 0.05;
+                output = Some(run_apps_frame_at(
+                    &ctx,
+                    &model,
+                    &mut icons,
+                    &requests,
+                    &mut actions,
+                    width,
+                    height,
+                    time,
+                    Vec::new(),
+                ));
+            }
+            let output = output.expect("two frames paint the table");
+            let mut texts = Vec::new();
+            for clipped in &output.shapes {
+                collect_clipped_text(&clipped.shape, clipped.clip_rect, &mut texts);
+            }
+            for expected in ["~999.9 MB", "~464.0 MB", "~2026-12-31"] {
+                let (_, rect, clip) = texts
+                    .iter()
+                    .find(|(text, _, _)| text == expected)
+                    .unwrap_or_else(|| {
+                        panic!(
+                            "{width}x{height}: {expected:?} was not painted in full; labels: {:?}",
+                            texts.iter().map(|(text, _, _)| text).collect::<Vec<_>>()
+                        )
+                    });
+                assert!(
+                    rect.left() >= clip.left() - 0.5
+                        && rect.right() <= clip.right() + 0.5
+                        && rect.top() >= clip.top() - 0.5
+                        && rect.bottom() <= clip.bottom() + 0.5,
+                    "{width}x{height}: {expected:?} at {rect:?} is clipped by {clip:?}"
+                );
+            }
+        }
     }
 }
