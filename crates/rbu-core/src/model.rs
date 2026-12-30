@@ -8,6 +8,95 @@ use crate::util::{
     exe_path_from_command, expand_env_vars, extract_drive_letter, normalize_path_key,
 };
 
+/// Default recursion depth for user-configured portable folders.
+pub const PORTABLE_DEFAULT_DEPTH: u8 = 2;
+/// Largest accepted recursion depth for user-configured portable folders.
+pub const PORTABLE_MAX_DEPTH: u8 = 5;
+
+fn default_portable_depth() -> u8 {
+    PORTABLE_DEFAULT_DEPTH
+}
+
+/// One user-configured portable folder root.
+///
+/// Legacy `gui-state.json` stored bare path strings. Deserialization accepts
+/// both forms; serialization always writes the object form.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct PortableFolderConfig {
+    pub path: PathBuf,
+    pub include_subfolders: bool,
+    pub max_depth: u8,
+    pub exclusions: Vec<String>,
+}
+
+impl PortableFolderConfig {
+    pub fn new(path: impl Into<PathBuf>) -> Self {
+        Self {
+            path: path.into(),
+            include_subfolders: false,
+            max_depth: PORTABLE_DEFAULT_DEPTH,
+            exclusions: Vec::new(),
+        }
+    }
+
+    pub fn clamp_depth(mut self) -> Self {
+        self.max_depth = self.max_depth.clamp(1, PORTABLE_MAX_DEPTH);
+        self
+    }
+}
+
+impl Default for PortableFolderConfig {
+    fn default() -> Self {
+        Self::new(PathBuf::new())
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum PortableFolderConfigRepr {
+    Legacy(PathBuf),
+    Config {
+        path: PathBuf,
+        #[serde(default)]
+        include_subfolders: bool,
+        #[serde(default = "default_portable_depth")]
+        max_depth: u8,
+        #[serde(default)]
+        exclusions: Vec<String>,
+    },
+}
+
+impl<'de> Deserialize<'de> for PortableFolderConfig {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        Ok(match PortableFolderConfigRepr::deserialize(deserializer)? {
+            PortableFolderConfigRepr::Legacy(path) => Self::new(path),
+            PortableFolderConfigRepr::Config {
+                path,
+                include_subfolders,
+                max_depth,
+                exclusions,
+            } => Self {
+                path,
+                include_subfolders,
+                max_depth: max_depth.clamp(1, PORTABLE_MAX_DEPTH),
+                exclusions,
+            },
+        })
+    }
+}
+
+/// A locally found uninstaller that was never registered with Windows.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LocalUninstallerCandidate {
+    pub path: PathBuf,
+    pub match_reason: String,
+    #[serde(default)]
+    pub high_confidence: bool,
+}
+
 /// How an application is installed and therefore how it should be uninstalled.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -43,11 +132,50 @@ pub enum Architecture {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum CertificateStatus {
+    /// Embedded or catalog signature, without a revocation check.
+    #[serde(rename = "valid_offline", alias = "valid")]
     Valid,
+    #[serde(rename = "valid_with_revocation")]
+    ValidWithRevocation,
     Invalid,
+    Tampered,
     Unsigned,
     #[default]
     Unchecked,
+}
+
+/// Detailed result of checking an executable's Authenticode signature.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SignatureInfo {
+    pub status: CertificateStatus,
+    /// Simple display name of the signing certificate when one was extracted.
+    pub signer: Option<String>,
+    /// True when verification succeeded through a Windows catalog rather than
+    /// an embedded signature.
+    pub catalog_signed: bool,
+}
+
+impl From<CertificateStatus> for SignatureInfo {
+    fn from(status: CertificateStatus) -> Self {
+        Self {
+            status,
+            ..Self::default()
+        }
+    }
+}
+
+impl SignatureInfo {
+    /// Drop signer details for statuses that cannot carry them.
+    pub fn normalized(mut self) -> Self {
+        if matches!(
+            self.status,
+            CertificateStatus::Unsigned | CertificateStatus::Unchecked
+        ) {
+            self.signer = None;
+            self.catalog_signed = false;
+        }
+        self
+    }
 }
 
 /// Whether an application can be uninstalled without user interaction.
@@ -161,6 +289,10 @@ pub struct AppEntry {
     pub msi_registered: bool,
     pub is_orphaned: bool,
     pub certificate_status: CertificateStatus,
+    #[serde(default)]
+    pub certificate_signer: Option<String>,
+    #[serde(default)]
+    pub certificate_catalog_signed: bool,
     pub source: AppSource,
     pub display_icon: Option<String>,
     /// Artwork only. Unlike DisplayIcon, this never claims a folder for cleanup.
@@ -172,6 +304,13 @@ pub struct AppEntry {
     /// Used for ownership and revalidation only. Never accept these from JSON.
     #[serde(skip)]
     pub(crate) originals: Option<std::sync::Arc<[AppEntry]>>,
+    /// The one unambiguous high-confidence local uninstaller selected for the
+    /// normal uninstall flow. Ambiguous or low-confidence findings stay unset.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local_uninstaller: Option<LocalUninstallerCandidate>,
+    /// Every local uninstaller found in the app folder, for review or ambiguity.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub local_uninstaller_candidates: Vec<LocalUninstallerCandidate>,
 }
 
 impl AppEntry {
@@ -182,6 +321,14 @@ impl AppEntry {
             .estimated_size_bytes
             .and_then(crate::size::plausible_bytes);
         match self.disk_usage {
+            Some(usage)
+                if usage.partial
+                    && usage.files == 0
+                    && usage.private() == 0
+                    && usage.logical == 0 =>
+            {
+                estimated
+            }
             Some(usage) if usage.partial => Some(usage.private().max(estimated.unwrap_or(0))),
             Some(usage) => Some(usage.private()),
             None => estimated,
@@ -209,15 +356,27 @@ impl AppEntry {
             msi_registered: false,
             is_orphaned: false,
             certificate_status: CertificateStatus::Unchecked,
+            certificate_signer: None,
+            certificate_catalog_signed: false,
             source,
             display_icon: None,
             provider_icon: None,
             registry_key: None,
             custom_note: None,
             originals: None,
+            local_uninstaller: None,
+            local_uninstaller_candidates: Vec::new(),
         }
     }
 
+    /// Record one detailed Authenticode result, clearing signer details that do
+    /// not apply to unsigned or unchecked results.
+    pub fn apply_signature_info(&mut self, info: SignatureInfo) {
+        let info = info.normalized();
+        self.certificate_status = info.status;
+        self.certificate_signer = info.signer;
+        self.certificate_catalog_signed = info.catalog_signed;
+    }
     pub(crate) fn owners(&self) -> &[Self] {
         self.originals
             .as_deref()
@@ -237,7 +396,9 @@ impl AppEntry {
     }
 
     pub fn matches_row(&self, other: &Self) -> bool {
-        self.id == other.id
+        self.local_uninstaller == other.local_uninstaller
+            && self.local_uninstaller_candidates == other.local_uninstaller_candidates
+            && self.id == other.id
             && self.source == other.source
             && self.display_name == other.display_name
             && self.publisher == other.publisher
@@ -581,5 +742,88 @@ mod tests {
         report.failures[0].provider = "registry".into();
         assert!(report.check_registry().is_err());
         assert!(report.into_owners().is_err());
+    }
+
+    #[test]
+    fn signature_details_are_serialized_and_cleared_for_unsigned() {
+        let mut app = AppEntry::new("reg:1", "Demo", AppSource::Registry);
+        app.apply_signature_info(SignatureInfo {
+            status: CertificateStatus::Tampered,
+            signer: Some("Contoso Ltd".to_owned()),
+            catalog_signed: false,
+        });
+        let value = serde_json::to_value(&app).unwrap();
+        assert_eq!(value["certificate_status"], "tampered");
+        assert_eq!(value["certificate_signer"], "Contoso Ltd");
+        assert_eq!(value["certificate_catalog_signed"], false);
+
+        app.apply_signature_info(SignatureInfo {
+            status: CertificateStatus::Unsigned,
+            signer: Some("stale".to_owned()),
+            catalog_signed: true,
+        });
+        let value = serde_json::to_value(&app).unwrap();
+        assert_eq!(value["certificate_status"], "unsigned");
+        assert!(value["certificate_signer"].is_null());
+        assert_eq!(value["certificate_catalog_signed"], false);
+    }
+
+    #[test]
+    fn portable_folder_config_accepts_legacy_strings_and_defaults_objects() {
+        let configs: Vec<PortableFolderConfig> = serde_json::from_str(
+            r#"[
+                "D:\\Portable",
+                {"path":"E:\\Tools\\Portable","include_subfolders":true,"max_depth":9,"exclusions":["Old","Games/Skip"]},
+                {"path":"F:\\Apps"},
+                {"path":"G:\\Deep","max_depth":0}
+            ]"#,
+        )
+        .unwrap();
+        assert_eq!(configs[0].path, PathBuf::from(r"D:\Portable"));
+        assert!(!configs[0].include_subfolders);
+        assert_eq!(configs[0].max_depth, 2);
+        assert!(configs[0].exclusions.is_empty());
+        assert!(configs[1].include_subfolders);
+        assert_eq!(configs[1].max_depth, 5);
+        assert_eq!(configs[1].exclusions, vec!["Old", "Games/Skip"]);
+        assert_eq!(configs[2].max_depth, 2);
+        assert_eq!(configs[3].max_depth, 1);
+
+        let serialized = serde_json::to_value(&configs[1]).unwrap();
+        assert!(serialized.is_object(), "{serialized}");
+        assert_eq!(serialized["path"], r"E:\Tools\Portable");
+        assert_eq!(serialized["include_subfolders"], true);
+        assert_eq!(serialized["max_depth"], 5);
+        assert_eq!(serialized["exclusions"][0], "Old");
+    }
+
+    #[test]
+    fn local_uninstaller_candidate_fields_are_additive_and_optional() {
+        let mut app = AppEntry::new("orphan:1", "Portable", AppSource::Orphaned);
+        let plain = serde_json::to_value(&app).unwrap();
+        assert!(plain.get("local_uninstaller").is_none());
+        assert!(plain.get("local_uninstaller_candidates").is_none());
+        let roundtrip: AppEntry = serde_json::from_value(plain).unwrap();
+        assert_eq!(roundtrip, app);
+
+        let candidate = LocalUninstallerCandidate {
+            path: PathBuf::from(r"D:\Portable\App\unins000.exe"),
+            match_reason: "Matched Inno Setup pair: unins000.exe + unins000.dat".into(),
+            high_confidence: true,
+        };
+        app.local_uninstaller = Some(candidate.clone());
+        app.local_uninstaller_candidates = vec![candidate.clone()];
+        let value = serde_json::to_value(&app).unwrap();
+        assert_eq!(
+            value["local_uninstaller"]["path"],
+            r"D:\Portable\App\unins000.exe"
+        );
+        assert_eq!(value["local_uninstaller"]["high_confidence"], true);
+        assert_eq!(
+            value["local_uninstaller_candidates"][0]["match_reason"],
+            "Matched Inno Setup pair: unins000.exe + unins000.dat"
+        );
+        let roundtrip: AppEntry = serde_json::from_value(value).unwrap();
+        assert_eq!(roundtrip.local_uninstaller, Some(candidate));
     }
 }

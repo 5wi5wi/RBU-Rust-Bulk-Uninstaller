@@ -18,13 +18,14 @@ use std::time::Duration;
 use egui::Context;
 use rbu_core::util::{normalize_path_key, paths_overlap, InstallOwnerIndex};
 use rbu_core::{
-    is_dead_registry_entry, remove_dead_registry_entries, AppEntry, AppSource, CleanupOptions,
-    CleanupReport, ConfidenceLevel, DeadRegistryRemovalResult, DeleteMode, DiscoveryReport,
-    ElevationError, FileSystem, ForceDeps, ForceIneligibility, ForceOptions, ForceQueue,
-    JunkCandidate, JunkFailure, ProgramFilesReport, ProgramFilesScanner, QueueControl, QueueEvent,
-    QueueEvents, QueueSummary, RbulPreset, RealFileSystem, RegistryKey, RemoveOutcome,
-    StartupEntry, StartupError, StartupListing, StartupManager, StartupScope, StartupSource,
-    UninstallQueue,
+    is_dead_registry_entry, remove_dead_registry_entries, AppEntry, AppSource, CancellationToken,
+    CleanupOptions, CleanupReport, ConfidenceLevel, DeadRegistryRemovalResult, DeleteMode,
+    DiscoveryReport, ElevationError, FileSystem, FileWriter, ForceDeps, ForceIneligibility,
+    ForceOptions, ForceQueue, JunkCandidate, JunkFailure, JunkScanDepth, PortableFolderConfig,
+    ProgramFilesReport, ProgramFilesScanner, QueueControl, QueueEvent, QueueEvents, QueueSummary,
+    RbulPreset, RealFileSystem, RealFileWriter, RegistryKey, RemoveOutcome, ScanWarningReason,
+    SignatureInfo, StartupEntry, StartupError, StartupFailure, StartupListing, StartupManager,
+    StartupScope, StartupSource, UninstallQueue,
 };
 
 use crate::state::export::ExportFormat;
@@ -39,7 +40,10 @@ use crate::update::{self, PrepareError, PreparedUpdate, UpdateInfo};
 use runtime::GuiRuntime;
 
 pub enum GuiCommand {
-    FindLeftovers(String),
+    FindLeftovers {
+        name: String,
+        depth: JunkScanDepth,
+    },
     RemoveLinkedStartup {
         entry: Box<StartupEntry>,
     },
@@ -48,6 +52,7 @@ pub enum GuiCommand {
         include_windows_features: bool,
         include_windows_updates: bool,
         bypass_cache: bool,
+        cancel: CancellationToken,
     },
     /// Re-measure one inspected app with the deeper wall-clock budget.
     RemeasureStorage {
@@ -82,7 +87,12 @@ pub enum GuiCommand {
     },
     /// Replace the orphan scanner's custom portable folders and rescan.
     UpdatePortableFolders {
-        folders: Vec<PathBuf>,
+        folders: Vec<PortableFolderConfig>,
+        cancel: CancellationToken,
+    },
+    /// Keep the worker's default leftover depth in sync with Settings.
+    UpdateJunkScanDepth {
+        depth: JunkScanDepth,
     },
     /// Open the native folder picker on this worker thread.
     PickPortableFolder,
@@ -161,6 +171,7 @@ pub enum GuiCommand {
     },
     RemoveDeadRegistryEntries {
         app_ids: Vec<String>,
+        cancel: CancellationToken,
     },
     ScanProgramFilesCleanup,
     DeleteProgramFilesFolders {
@@ -201,6 +212,7 @@ pub enum GuiEvent {
         elevated: bool,
     },
     ScanStarted,
+    ScanCancelled,
     AppsLoaded(DiscoveryReport),
     WindowsComponentsLoaded {
         source: AppSource,
@@ -296,7 +308,7 @@ pub enum GuiEvent {
     /// One app's Authenticode result, applied in place by the GUI.
     SignatureVerified {
         app_id: String,
-        status: rbu_core::CertificateStatus,
+        info: SignatureInfo,
     },
     /// A signature check failed before it could produce a status; carries the
     /// app id so the GUI clears that row's verifying spinner.
@@ -313,7 +325,7 @@ pub enum GuiEvent {
     EnrichmentSignature {
         app_id: String,
         generation: u64,
-        status: rbu_core::CertificateStatus,
+        info: SignatureInfo,
     },
     /// A background signature job could not run (diagnostic only; the GUI
     /// leaves the row unchecked without a toast).
@@ -385,6 +397,7 @@ struct ActiveQueue {
     events: QueueEvents,
     handle: thread::JoinHandle<QueueSummary>,
     force: bool,
+    junk_scan_depth: JunkScanDepth,
 }
 
 /// An update download running on its own thread so it can be cancelled.
@@ -408,6 +421,7 @@ struct CleanupContext {
     /// Force runs always require a registry backup, regardless of the per-run
     /// toggle or what a caller sends in `GuiCommand::Cleanup`.
     force_backup: bool,
+    junk_scan_depth: JunkScanDepth,
 }
 
 fn same_removed_entry(
@@ -427,22 +441,32 @@ fn complete_inventory(report: rbu_core::DiscoveryReport) -> Result<Vec<AppEntry>
 fn find_removed_data(
     runtime: &GuiRuntime,
     name: &str,
+    depth: JunkScanDepth,
 ) -> Result<(AppEntry, rbu_core::JunkReport, Vec<AppEntry>), String> {
     let apps = complete_inventory(runtime.discovery.discover())?;
     let live = runtime.startup.list();
-    let (app, report) = startup_cleanup::related_data(runtime, name, &apps, &live)?;
+    let (app, report) = startup_cleanup::related_data(runtime, name, &apps, &live, depth)?;
     Ok((app, report, apps))
 }
 
-pub fn spawn(ctx: Context) -> (Sender<GuiCommand>, Receiver<GuiEvent>) {
+pub fn spawn(
+    ctx: Context,
+    initial_cancel: CancellationToken,
+) -> (Sender<GuiCommand>, Receiver<GuiEvent>) {
     let (command_tx, command_rx) = mpsc::channel();
     let (event_tx, event_rx) = mpsc::channel();
-    thread::spawn(move || run_worker(ctx, command_rx, event_tx));
+    thread::spawn(move || run_worker(ctx, initial_cancel, command_rx, event_tx));
     (command_tx, event_rx)
 }
 
-fn run_worker(ctx: Context, commands: Receiver<GuiCommand>, events: Sender<GuiEvent>) {
+fn run_worker(
+    ctx: Context,
+    initial_cancel: CancellationToken,
+    commands: Receiver<GuiCommand>,
+    events: Sender<GuiEvent>,
+) {
     let mut runtime = GuiRuntime::new();
+    runtime.set_scan_cancel(initial_cancel.clone());
     let enrichment = EnrichmentHandle::spawn(
         events.clone(),
         ctx.clone(),
@@ -457,6 +481,7 @@ fn run_worker(ctx: Context, commands: Receiver<GuiCommand>, events: Sender<GuiEv
     let loaded_state = load_state(&state_path);
     let mut protected_ids = loaded_state.state.protected_ids.clone();
     let portable_folders = loaded_state.state.custom_portable_folders.clone();
+    runtime.set_junk_scan_depth(loaded_state.state.junk_scan_depth);
     runtime.set_windows_component_filters(
         loaded_state.state.filters.show_windows_features,
         loaded_state.state.filters.show_windows_updates,
@@ -495,6 +520,7 @@ fn run_worker(ctx: Context, commands: Receiver<GuiCommand>, events: Sender<GuiEv
         &enrichment,
         &mut enrichment_generation,
         false,
+        &initial_cancel,
     );
 
     // Initial history snapshot and updater-temp cleanup run after the first
@@ -578,7 +604,9 @@ fn run_worker(ctx: Context, commands: Receiver<GuiCommand>, events: Sender<GuiEv
                     if uninstalled.is_empty() || shutting_down {
                         cleanup_context = None;
                     } else {
-                        let mut report = runtime.junk_scanner().scan(&uninstalled, &remaining);
+                        let mut report = runtime
+                            .junk_scanner_with_depth(active_queue.junk_scan_depth)
+                            .scan(&uninstalled, &remaining);
                         let mut startup = startup_cleanup::Scan::after_uninstall(&uninstalled);
                         startup.refresh(
                             &runtime,
@@ -586,6 +614,7 @@ fn run_worker(ctx: Context, commands: Receiver<GuiCommand>, events: Sender<GuiEv
                             &remaining,
                             &active_queue.startup_before,
                             &mut report,
+                            active_queue.junk_scan_depth,
                         );
                         emit(
                             &ctx,
@@ -600,6 +629,7 @@ fn run_worker(ctx: Context, commands: Receiver<GuiCommand>, events: Sender<GuiEv
                             uninstalled,
                             remaining,
                             force_backup: active_queue.force,
+                            junk_scan_depth: active_queue.junk_scan_depth,
                         });
                         emit(
                             &ctx,
@@ -655,19 +685,19 @@ fn run_worker(ctx: Context, commands: Receiver<GuiCommand>, events: Sender<GuiEv
                         rbu_core::JunkReport::default()
                     } else {
                         runtime
-                            .junk_scanner()
+                            .junk_scanner_with_depth(context.junk_scan_depth)
                             .scan(&context.uninstalled, &remaining)
                     };
                     for current in remaining
                         .iter()
                         .filter(|app| context.uninstalled.iter().any(|old| old.id == app.id))
                     {
-                        report.failures.push(rbu_core::JunkFailure {
-                            label: current.display_name.clone(),
-                            message:
-                                "This app is still registered. Its files and keys remain protected."
-                                    .into(),
-                        });
+                        report.failures.push(JunkFailure::warning(
+                            "Files",
+                            current.display_name.clone(),
+                            ScanWarningReason::Other,
+                            "This app is still registered. Its files and keys remain protected.",
+                        ));
                     }
                     context.startup.refresh(
                         &runtime,
@@ -675,6 +705,7 @@ fn run_worker(ctx: Context, commands: Receiver<GuiCommand>, events: Sender<GuiEv
                         &remaining,
                         &[],
                         &mut report,
+                        context.junk_scan_depth,
                     );
                     emit(
                         &ctx,
@@ -687,10 +718,12 @@ fn run_worker(ctx: Context, commands: Receiver<GuiCommand>, events: Sender<GuiEv
                 })();
                 let report = result.unwrap_or_else(|message| rbu_core::JunkReport {
                     candidates: Vec::new(),
-                    failures: vec![rbu_core::JunkFailure {
-                        label: "Scan again".into(),
+                    failures: vec![JunkFailure::warning(
+                        "Scan",
+                        "Rescan leftovers",
+                        ScanWarningReason::Other,
                         message,
-                    }],
+                    )],
                 });
                 let task_scopes = scheduled_task_scopes(&runtime, &report.candidates);
                 emit(
@@ -703,9 +736,9 @@ fn run_worker(ctx: Context, commands: Receiver<GuiCommand>, events: Sender<GuiEv
                     },
                 );
             }
-            GuiCommand::FindLeftovers(name) => {
+            GuiCommand::FindLeftovers { name, depth } => {
                 cleanup_context = None;
-                let scan = find_removed_data(&runtime, &name);
+                let scan = find_removed_data(&runtime, &name, depth);
                 let report = match scan {
                     Ok((app, report, remaining)) => {
                         cleanup_context = Some(CleanupContext {
@@ -715,15 +748,18 @@ fn run_worker(ctx: Context, commands: Receiver<GuiCommand>, events: Sender<GuiEv
                             uninstalled: vec![app],
                             remaining,
                             force_backup: false,
+                            junk_scan_depth: depth,
                         });
                         report
                     }
                     Err(message) => rbu_core::JunkReport {
                         candidates: Vec::new(),
-                        failures: vec![rbu_core::JunkFailure {
-                            label: "Search".into(),
+                        failures: vec![JunkFailure::warning(
+                            "Scan",
+                            "Find leftovers",
+                            ScanWarningReason::Other,
                             message,
-                        }],
+                        )],
                     },
                 };
                 emit(
@@ -860,11 +896,13 @@ fn run_worker(ctx: Context, commands: Receiver<GuiCommand>, events: Sender<GuiEv
                 include_windows_features,
                 include_windows_updates,
                 bypass_cache,
+                cancel,
             } => {
                 runtime.set_windows_component_filters(
                     include_windows_features,
                     include_windows_updates,
                 );
+                runtime.set_scan_cancel(cancel.clone());
                 scan(
                     &runtime,
                     &ctx,
@@ -874,6 +912,7 @@ fn run_worker(ctx: Context, commands: Receiver<GuiCommand>, events: Sender<GuiEv
                     &enrichment,
                     &mut enrichment_generation,
                     bypass_cache,
+                    &cancel,
                 );
             }
             GuiCommand::RemeasureStorage { app_id } => {
@@ -1089,6 +1128,7 @@ fn run_worker(ctx: Context, commands: Receiver<GuiCommand>, events: Sender<GuiEv
                         events: queue_events,
                         handle,
                         force: true,
+                        junk_scan_depth: options.junk_scan_depth,
                     });
                     continue;
                 }
@@ -1104,6 +1144,7 @@ fn run_worker(ctx: Context, commands: Receiver<GuiCommand>, events: Sender<GuiEv
                     events: queue_events,
                     handle,
                     force: false,
+                    junk_scan_depth: options.junk_scan_depth,
                 });
             }
             GuiCommand::ResolveWindowTarget => {
@@ -1146,8 +1187,9 @@ fn run_worker(ctx: Context, commands: Receiver<GuiCommand>, events: Sender<GuiEv
                     },
                 );
             }
-            GuiCommand::UpdatePortableFolders { folders } => {
+            GuiCommand::UpdatePortableFolders { folders, cancel } => {
                 runtime.set_portable_folders(&folders);
+                runtime.set_scan_cancel(cancel.clone());
                 scan(
                     &runtime,
                     &ctx,
@@ -1157,7 +1199,11 @@ fn run_worker(ctx: Context, commands: Receiver<GuiCommand>, events: Sender<GuiEv
                     &enrichment,
                     &mut enrichment_generation,
                     false,
+                    &cancel,
                 );
+            }
+            GuiCommand::UpdateJunkScanDepth { depth } => {
+                runtime.set_junk_scan_depth(depth);
             }
             GuiCommand::PickPortableFolder => match rbu_win32::file_dialog::pick_folder() {
                 Ok(path) => emit(&ctx, &events, GuiEvent::PortableFolderPicked(path)),
@@ -1175,7 +1221,8 @@ fn run_worker(ctx: Context, commands: Receiver<GuiCommand>, events: Sender<GuiEv
                     Ok(Some(path)) => serde_json::to_string_pretty(&preset)
                         .map_err(|error| format!("Could not serialize preset: {error}"))
                         .and_then(|json| {
-                            std::fs::write(&path, json)
+                            RealFileWriter
+                                .write(&path, json.as_bytes())
                                 .map_err(|error| format!("Could not write preset: {error}"))
                         })
                         .map(|()| Some(path.display().to_string())),
@@ -1252,6 +1299,7 @@ fn run_worker(ctx: Context, commands: Receiver<GuiCommand>, events: Sender<GuiEv
                         uninstalled: vec![],
                         remaining: vec![],
                         force_backup: false,
+                        junk_scan_depth: runtime.junk_scan_depth(),
                     });
                     emit(&ctx, &events, GuiEvent::StartupReview(Some(label)));
                 }
@@ -1330,7 +1378,10 @@ fn run_worker(ctx: Context, commands: Receiver<GuiCommand>, events: Sender<GuiEv
                 // ownership and compare the reviewed snapshot before recycling.
                 let refreshed;
                 let remaining = if context.startup.includes(&selected) {
-                    match context.startup.recheck(&runtime, &selected) {
+                    match context
+                        .startup
+                        .recheck(&runtime, &selected, context.junk_scan_depth)
+                    {
                         Ok(apps) => {
                             refreshed = apps;
                             &refreshed
@@ -1341,11 +1392,12 @@ fn run_worker(ctx: Context, commands: Receiver<GuiCommand>, events: Sender<GuiEv
                         }
                     }
                 } else if let Some(name) = &context.removed_name {
-                    match find_removed_data(&runtime, name) {
+                    match find_removed_data(&runtime, name, context.junk_scan_depth) {
                         Ok((_, report, apps))
                             if selected.iter().all(|c| {
                                 c.requires_review
                                     && (c.kind == rbu_core::JunkKind::AppDataDirectory
+                                        || c.kind.is_advanced_only()
                                         || c.registration.is_some())
                                     && report.candidates.contains(c)
                             }) =>
@@ -1553,12 +1605,8 @@ fn run_worker(ctx: Context, commands: Receiver<GuiCommand>, events: Sender<GuiEv
                     );
                     continue;
                 };
-                let status = runtime.signature_verifier.verify(&path);
-                emit(
-                    &ctx,
-                    &events,
-                    GuiEvent::SignatureVerified { app_id, status },
-                );
+                let info = runtime.signature_verifier.verify_detailed(&path);
+                emit(&ctx, &events, GuiEvent::SignatureVerified { app_id, info });
             }
             GuiCommand::CopyUninstallerDigest { app_id } => {
                 let Some(app) = last_apps.iter().find(|app| app.id == app_id) else {
@@ -1596,7 +1644,7 @@ fn run_worker(ctx: Context, commands: Receiver<GuiCommand>, events: Sender<GuiEv
                     ),
                 }
             }
-            GuiCommand::RemoveDeadRegistryEntries { app_ids } => {
+            GuiCommand::RemoveDeadRegistryEntries { app_ids, cancel } => {
                 let apps: Vec<AppEntry> = app_ids
                     .iter()
                     .filter_map(|id| last_apps.iter().find(|app| &app.id == id).cloned())
@@ -1650,6 +1698,7 @@ fn run_worker(ctx: Context, commands: Receiver<GuiCommand>, events: Sender<GuiEv
                 let removed = results.iter().any(|result| result.error.is_none());
                 emit(&ctx, &events, GuiEvent::DeadRegistryEntriesRemoved(results));
                 if removed {
+                    runtime.set_scan_cancel(cancel.clone());
                     scan(
                         &runtime,
                         &ctx,
@@ -1659,6 +1708,7 @@ fn run_worker(ctx: Context, commands: Receiver<GuiCommand>, events: Sender<GuiEv
                         &enrichment,
                         &mut enrichment_generation,
                         false,
+                        &cancel,
                     );
                 }
             }
@@ -1816,10 +1866,15 @@ fn scan(
     enrichment: &EnrichmentHandle,
     enrichment_generation: &mut u64,
     bypass_cache: bool,
+    cancel: &CancellationToken,
 ) {
     enrichment.cancel();
     emit(ctx, events, GuiEvent::ScanStarted);
     let report = runtime.discovery.discover();
+    if cancel.is_aborted() {
+        emit(ctx, events, GuiEvent::ScanCancelled);
+        return;
+    }
     *last_apps = report.apps.clone();
     *cleanup_context = None;
     emit(ctx, events, GuiEvent::AppsLoaded(report));
@@ -2658,10 +2713,12 @@ fn export_selection(
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
     {
-        std::fs::create_dir_all(parent)
+        RealFileWriter
+            .create_dir_all(parent)
             .map_err(|error| format!("Could not create {}: {error}", parent.display()))?;
     }
-    std::fs::write(path, &bytes)
+    RealFileWriter
+        .write(path, &bytes)
         .map_err(|error| format!("Could not write {}: {error}", path.display()))?;
     Ok(format!(
         "Exported {} app(s) to {}",
@@ -2897,6 +2954,7 @@ mod tests {
                 include_windows_features: false,
                 include_windows_updates: false,
                 bypass_cache: false,
+                cancel: rbu_core::CancellationToken::new(),
             },
             "busy",
         ) {
@@ -2937,10 +2995,10 @@ mod tests {
             StartupListing {
                 entries: self.entries.lock().unwrap().clone(),
                 failures: if self.partial_after_delete && !self.deletes.lock().unwrap().is_empty() {
-                    vec![rbu_core::StartupFailure {
-                        source: StartupSource::Run,
-                        message: "read failed".into(),
-                    }]
+                    vec![rbu_core::StartupFailure::new(
+                        StartupSource::Run,
+                        "read failed",
+                    )]
                 } else {
                     vec![]
                 },

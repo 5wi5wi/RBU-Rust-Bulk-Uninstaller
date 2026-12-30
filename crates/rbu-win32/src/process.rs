@@ -37,6 +37,7 @@ impl ProcessLauncher for Win32ProcessLauncher {
 
 fn launch(command: &CommandSpec) -> Result<Box<dyn RunningProcess>, Win32Error> {
     let program = resolve_program(&command.program)?;
+    let _image = crate::signature::pin_observed(&program)?;
     let program_wide = wide(&program.to_string_lossy());
     let mut command_line = wide(&command.command_line());
     let current_directory = command
@@ -206,6 +207,13 @@ impl Drop for OwnedHandle {
 }
 
 fn resolve_program(program: &Path) -> Result<PathBuf, Win32Error> {
+    if program
+        .file_stem()
+        .and_then(|stem| stem.to_str())
+        .is_some_and(|stem| stem.eq_ignore_ascii_case("msiexec"))
+    {
+        return system32_executable("msiexec.exe");
+    }
     let resolved = rbu_core::command::resolve_native_program(program, &crate::Win32FileSystem)
         .map_err(Win32Error::Message)?;
     if resolved.components().count() == 1 || !resolved.is_file() {
@@ -499,12 +507,7 @@ pub fn window_target_at(point: (i32, i32)) -> Result<WindowTarget, WindowTargetE
     // validates the handle and we check the returned thread/PID), and `pid`
     // points to a writable u32 for the call.
     let thread_id = unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
-    if thread_id == 0 || pid == 0 {
-        return Err(win32_last_error(windows::core::Error::from_thread()));
-    }
-    if pid == current_process_id() {
-        return Err(WindowTargetError::OwnProcess);
-    }
+    let pid = window_pid(thread_id, pid, current_process_id())?;
 
     let handle = open_process_query_limited(pid)?;
     let exe_path = query_process_image_path(handle.0)?;
@@ -514,6 +517,16 @@ pub fn window_target_at(point: (i32, i32)) -> Result<WindowTarget, WindowTargetE
         exe_path,
         title,
     })
+}
+
+fn window_pid(thread_id: u32, pid: u32, current_pid: u32) -> Result<u32, WindowTargetError> {
+    if thread_id == 0 || pid == 0 {
+        return Err(WindowTargetError::NoWindow);
+    }
+    if pid == current_pid {
+        return Err(WindowTargetError::OwnProcess);
+    }
+    Ok(pid)
 }
 
 fn window_from_physical_point(point: (i32, i32)) -> HWND {
@@ -569,7 +582,18 @@ fn query_process_image_path(handle: HANDLE) -> Result<PathBuf, WindowTargetError
     .map_err(|error| {
         WindowTargetError::QueryPathFailed(normalize_win32_code(error.code().0) as u32)
     })?;
-    let text = utf16_to_string_lossy(&buffer, len as usize);
+    known_image_path(&buffer, len)
+}
+
+fn known_image_path(buffer: &[u16], len: u32) -> Result<PathBuf, WindowTargetError> {
+    let len = len as usize;
+    if len == 0 || len > buffer.len() {
+        return Err(WindowTargetError::QueryPathFailed(0));
+    }
+    let text = utf16_to_string_lossy(buffer, len);
+    if text.is_empty() {
+        return Err(WindowTargetError::QueryPathFailed(0));
+    }
     Ok(PathBuf::from(text))
 }
 
@@ -648,6 +672,55 @@ mod tests {
     }
 
     #[test]
+    fn window_pid_rejects_missing_windows_and_own_process() {
+        assert_eq!(window_pid(0, 42, 7), Err(WindowTargetError::NoWindow));
+        assert_eq!(window_pid(3, 0, 7), Err(WindowTargetError::NoWindow));
+        assert_eq!(window_pid(3, 7, 7), Err(WindowTargetError::OwnProcess));
+        assert_eq!(window_pid(3, 42, 7), Ok(42));
+    }
+
+    #[test]
+    fn image_path_rejects_empty_or_out_of_range_results() {
+        let buffer = [b'C' as u16, b':' as u16, b'\\' as u16];
+        assert_eq!(
+            known_image_path(&buffer, 0),
+            Err(WindowTargetError::QueryPathFailed(0))
+        );
+        assert_eq!(
+            known_image_path(&buffer, 4),
+            Err(WindowTargetError::QueryPathFailed(0))
+        );
+        assert_eq!(known_image_path(&buffer, 3), Ok(PathBuf::from(r"C:\")));
+        assert_eq!(
+            known_image_path(&[], 0),
+            Err(WindowTargetError::QueryPathFailed(0))
+        );
+    }
+
+    #[test]
+    fn target_lookup_has_no_hooks_or_polling_loop() {
+        let source = include_str!("process.rs");
+        let start = source
+            .find("pub fn window_target_under_cursor")
+            .expect("target lookup entry point");
+        let end = source
+            .find("fn current_process_id")
+            .expect("target lookup boundary");
+        let lookup = &source[start..end];
+        for forbidden in ["loop", "sleep", "SetWindowsHookEx", "WH_MOUSE_LL"] {
+            assert!(
+                !lookup.contains(forbidden),
+                "target lookup must stay single-shot; found {forbidden}"
+            );
+        }
+        let manifest = include_str!("../../../assets/rbu.exe.manifest");
+        assert!(
+            manifest.contains("permonitorv2"),
+            "the GUI must declare per-monitor DPI awareness for physical-pixel lookup"
+        );
+    }
+
+    #[test]
     fn truncates_utf16_at_nul_and_len() {
         let buf = [b'H' as u16, b'i' as u16, 0, b'!' as u16];
         assert_eq!(utf16_to_string_lossy(&buf, 8), "Hi");
@@ -712,17 +785,24 @@ mod tests {
     #[test]
     fn system32_executable_stays_under_system32() {
         let resolved = system32_executable("cmd.exe").expect("cmd.exe should resolve");
-        let root = Path::new(&std::env::var("SystemRoot").unwrap()).join("System32");
-        assert!(
-            resolved
-                .to_string_lossy()
-                .to_ascii_lowercase()
-                .starts_with(&root.to_string_lossy().to_ascii_lowercase()),
-            "{} should start with {}",
-            resolved.display(),
-            root.display()
-        );
+        let root = system32_dir().expect("System32 should resolve");
+        assert!(resolved.starts_with(&root));
         assert!(resolved.is_file());
+    }
+
+    #[test]
+    fn msiexec_resolution_ignores_a_supplied_directory_or_path() {
+        let resolved =
+            resolve_program(Path::new(r"C:\Temp\msiexec.exe")).expect("msiexec should resolve");
+        assert!(resolved.starts_with(system32_dir().unwrap()));
+        assert_eq!(
+            resolved
+                .file_name()
+                .and_then(|name| name.to_str())
+                .unwrap()
+                .to_ascii_lowercase(),
+            "msiexec.exe"
+        );
     }
 
     #[test]

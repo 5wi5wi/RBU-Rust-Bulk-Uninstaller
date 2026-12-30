@@ -43,6 +43,32 @@ impl SystemPaths {
             .map(|profile| profile.join("AppData").join("LocalLow"))
     }
 
+    /// Per-user Explorer Quick Launch folder, derived from roaming AppData.
+    pub fn quick_launch(&self) -> Option<PathBuf> {
+        self.appdata
+            .as_ref()
+            .map(|root| root.join(r"Microsoft\Internet Explorer\Quick Launch"))
+    }
+
+    /// Per-user Send To folder, derived from roaming AppData.
+    pub fn send_to(&self) -> Option<PathBuf> {
+        self.appdata
+            .as_ref()
+            .map(|root| root.join(r"Microsoft\Windows\SendTo"))
+    }
+
+    /// `Documents\My Games`, where many games keep save data.
+    pub fn my_games(&self) -> Option<PathBuf> {
+        self.documents.as_ref().map(|root| root.join("My Games"))
+    }
+
+    /// `%USERPROFILE%\Saved Games`.
+    pub fn saved_games(&self) -> Option<PathBuf> {
+        self.user_profile
+            .as_ref()
+            .map(|root| root.join("Saved Games"))
+    }
+
     /// Detect roots from environment variables, with conventional fallbacks.
     pub fn detect() -> Self {
         let env = |name: &str| std::env::var_os(name).map(PathBuf::from);

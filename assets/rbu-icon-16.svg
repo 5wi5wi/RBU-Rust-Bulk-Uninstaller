@@ -1,0 +1,51 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="16" height="16" role="img" aria-labelledby="c1-title c1-desc">
+  <title id="c1-title">Foldline R — 16 px optical cut v2</title>
+  <desc id="c1-desc">Pixel-grid optical cut of the Foldline R for 16 px: lifted graphite tile with a full-perimeter hairline, crisp chamfered white R with a cool-silver sheen, exposed electric-blue rear plane pulled back to 24/−22, and arch-masked tile-dark counter.</desc>
+  <defs>
+    <linearGradient id="c1-tile" x1="16" y1="8" x2="240" y2="248" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#232833"/>
+      <stop offset=".48" stop-color="#1E222B"/>
+      <stop offset="1" stop-color="#181B22"/>
+    </linearGradient>
+    <linearGradient id="c1-rim" x1="128" y1="8" x2="128" y2="248" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#FFFFFF" stop-opacity=".32"/>
+      <stop offset=".22" stop-color="#FFFFFF" stop-opacity=".28"/>
+      <stop offset=".5" stop-color="#94A3B8" stop-opacity=".18"/>
+      <stop offset="1" stop-color="#94A3B8" stop-opacity=".18"/>
+    </linearGradient>
+    <radialGradient id="c1-glow" cx="216" cy="200" r="112" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#38BDF8" stop-opacity=".40"/>
+      <stop offset=".5" stop-color="#2563EB" stop-opacity=".18"/>
+      <stop offset="1" stop-color="#0B1220" stop-opacity="0"/>
+    </radialGradient>
+    <clipPath id="c1-tileclip">
+      <rect x="0" y="0" width="256" height="256" rx="48"/>
+    </clipPath>
+    <linearGradient id="c1-white" x1="48" y1="64" x2="192" y2="224" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#FFFFFF"/>
+      <stop offset=".45" stop-color="#F5F9FD"/>
+      <stop offset="1" stop-color="#E6EEF8"/>
+    </linearGradient>
+    <linearGradient id="c1-sky" x1="96" y1="48" x2="232" y2="224" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#67E8F9"/>
+      <stop offset=".25" stop-color="#38BDF8"/>
+      <stop offset=".62" stop-color="#2563EB"/>
+      <stop offset="1" stop-color="#1D4ED8"/>
+    </linearGradient>
+    <mask id="c1-backmask" maskUnits="userSpaceOnUse" x="0" y="0" width="256" height="256">
+      <rect width="256" height="256" fill="#FFFFFF"/>
+      <path d="M32 64 H144 L192 112 V128 L160 144 L192 224 H32 Z" fill="#000000"/>
+    </mask>
+  </defs>
+  <rect x="0" y="0" width="256" height="256" rx="48" fill="url(#c1-tile)"/>
+  <g clip-path="url(#c1-tileclip)">
+    <rect width="256" height="256" fill="url(#c1-glow)"/>
+    <g transform="translate(4 -5)">
+      <g mask="url(#c1-backmask)">
+        <path d="M32 64 H144 L192 112 V128 L160 144 L192 224 H144 L112 160 H80 V224 H32 Z" transform="translate(24 -22)" fill="url(#c1-sky)"/>
+      </g>
+      <path d="M32 64 H144 L192 112 V128 L160 144 L192 224 H144 L112 160 H80 V224 H32 Z M80 96 H144 L160 112 L144 128 H80 Z" fill="url(#c1-white)" fill-rule="evenodd"/>
+    </g>
+  </g>
+  <rect x="8" y="8" width="240" height="240" rx="40" fill="none" stroke="url(#c1-rim)" stroke-width="16"/>
+</svg>

@@ -42,7 +42,8 @@ const SELECT_WIDTH: f32 = 42.0;
 const ICON_WIDTH: f32 = 26.0;
 const ICON_SIZE: f32 = 20.0;
 const COLUMN_GAP: f32 = 8.0;
-const NAME_MIN: f32 = 64.0;
+/// Keeps the entry name readable beside the inline "Target missing" suffix.
+const NAME_MIN: f32 = 160.0;
 /// Name is bounded so Command absorbs the window's extra width instead of
 /// leaving a wide empty gulf after short app names.
 const NAME_MAX: f32 = 480.0;
@@ -1446,6 +1447,101 @@ mod tests {
     }
 
     #[test]
+    fn missing_target_leaves_the_name_readable_with_inspector_open() {
+        use crate::fixture::Screen;
+
+        fn visit(
+            shape: &egui::Shape,
+            clip: egui::Rect,
+            out: &mut Vec<(String, egui::Rect, egui::Rect)>,
+        ) {
+            match shape {
+                egui::Shape::Vec(shapes) => {
+                    for child in shapes {
+                        visit(child, clip, out);
+                    }
+                }
+                egui::Shape::Text(text) => out.push((
+                    text.galley.text().to_owned(),
+                    egui::Rect::from_min_size(text.pos, text.galley.size()),
+                    clip,
+                )),
+                _ => {}
+            }
+        }
+
+        for (width, height) in [(1280.0, 800.0), (960.0, 600.0)] {
+            let ctx = egui::Context::default();
+            theme::install_fonts(&ctx);
+            let mut app = crate::app::RbuApp::fixture(&ctx, Screen::Startup, ThemeSetting::Dark);
+            let active = ctx.theme();
+            let mut style = (*ctx.style_of(active)).clone();
+            style.animation_time = 0.0;
+            ctx.set_style_of(active, style);
+            let mut output = None;
+            for _ in 0..3 {
+                let input = egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(width, height),
+                    )),
+                    ..Default::default()
+                };
+                output = Some(ctx.run_ui(input, |ui| app.draw(ui)));
+            }
+            let output = output.expect("fixture frames paint");
+            let mut texts = Vec::new();
+            for clipped in &output.shapes {
+                visit(&clipped.shape, clipped.clip_rect, &mut texts);
+            }
+            assert!(
+                texts
+                    .iter()
+                    .any(|(text, _, _)| text == "Legacy Helper Agent"),
+                "{width}x{height}: the Inspector is not open on the missing entry"
+            );
+            let mut checked = false;
+            for (_, warning_rect, _) in texts.iter().filter(|(text, _, _)| text == "Target missing")
+            {
+                let Some((name, name_rect, clip)) = texts.iter().find(|(text, rect, _)| {
+                    text.starts_with("Legacy")
+                        && (rect.center().y - warning_rect.center().y).abs() <= 2.0
+                }) else {
+                    continue;
+                };
+                let visible = name.trim_end_matches(['…', '.']).trim();
+                assert!(
+                    visible.starts_with("Legacy") && visible.len() >= 6,
+                    "{width}x{height}: missing-target row squashed the name to {name:?}"
+                );
+                assert!(
+                    name_rect.width() >= 60.0,
+                    "{width}x{height}: row name has only {:.1}px: {name:?}",
+                    name_rect.width()
+                );
+                assert!(
+                    name_rect.right() <= warning_rect.left() + 0.5,
+                    "{width}x{height}: row name {name:?} overlaps the warning"
+                );
+                assert!(
+                    name_rect.left() >= clip.left() - 0.5
+                        && name_rect.right() <= clip.right() + 0.5,
+                    "{width}x{height}: row name {name:?} is clipped by {clip:?}"
+                );
+                checked = true;
+            }
+            assert!(
+                checked,
+                "{width}x{height}: no row painted both a readable name and the inline warning: {:?}",
+                texts
+                    .iter()
+                    .map(|(text, _, _)| text)
+                    .collect::<Vec<_>>()
+            );
+        }
+    }
+
+    #[test]
     fn clicking_a_row_focuses_it_for_the_inspector() {
         let mut harness = Harness::new(state(), ThemeSetting::Light, false);
         harness.click("Spotify", 0);
@@ -2561,14 +2657,13 @@ mod tests {
             );
 
             let mut listing = clean_listing();
-            listing.failures.push(StartupFailure {
-                source: StartupSource::Run,
-                message: "Denied".to_owned(),
-            });
-            listing.failures.push(StartupFailure {
-                source: StartupSource::ScheduledTask,
-                message: "Timed out".to_owned(),
-            });
+            listing
+                .failures
+                .push(StartupFailure::new(StartupSource::Run, "Denied"));
+            listing.failures.push(StartupFailure::new(
+                StartupSource::ScheduledTask,
+                "Timed out",
+            ));
             let mut warn_state = StartupUiState::default();
             warn_state.set_listing(listing);
             let mut warn_harness = Harness::new(warn_state, theme_setting, false);

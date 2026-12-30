@@ -163,7 +163,7 @@ mod tests {
         let (_event_tx, event_rx) = std::sync::mpsc::channel::<GuiEvent>();
         let (requests, _request_rx) = std::sync::mpsc::channel::<IconRequest>();
         let (_result_tx, results) = std::sync::mpsc::channel::<IconResult>();
-        let (_update_tx, update_rx) = std::sync::mpsc::channel::<UpdateInfo>();
+        let (_update_tx, update_rx) = std::sync::mpsc::channel::<crate::update::CheckResult>();
         RbuApp {
             model: Default::default(),
             theme: ThemeSetting::System,
@@ -190,6 +190,7 @@ mod tests {
             applied_theme: None,
             applied_dark: None,
             scanning: false,
+            scan_cancel: rbu_core::CancellationToken::new(),
             engine_ready: false,
             exit: crate::app::ExitChoice::Stay,
             worker_lost: false,
@@ -258,6 +259,7 @@ mod tests {
             revealed: true,
             started_at: Instant::now(),
             inspector_partial_requested: None,
+            fixture: false,
         }
     }
 
@@ -418,7 +420,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let history_dir = dir.path().join("history");
         let path = history_dir.join("uninstall-history.json");
-        let mut history = UninstallHistory::load(path);
+        let mut history = UninstallHistory::load_for_test(path);
         history
             .record(vec![UninstallHistoryEntry {
                 operation_id: 100,

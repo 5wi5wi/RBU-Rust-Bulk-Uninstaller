@@ -42,7 +42,7 @@ impl RbuApp {
             self.restart_elevated();
         }
 
-        let dead_restart = ui::dead_registry::show(
+        let (dead_restart, dead_remove) = ui::dead_registry::show(
             ctx,
             &mut self.dead_registry,
             &self.command_tx,
@@ -51,6 +51,9 @@ impl RbuApp {
         );
         if dead_restart {
             self.restart_elevated();
+        }
+        if let Some(ids) = dead_remove {
+            self.remove_dead_registry_entries(ids);
         }
 
         if let Some((app_id, note, tags)) = ui::notes::show(ctx, &mut self.note_editor) {
@@ -101,6 +104,7 @@ impl RbuApp {
             self.pending_theme.unwrap_or(self.theme),
         );
         if settings.dirty {
+            let previous_depth = self.wizard_prefs.junk_scan_depth;
             self.wizard_prefs = settings.preferences;
             self.classic_bcu_row_tint = settings.classic_bcu_row_tint;
             self.search_engine = settings.search_engine;
@@ -109,6 +113,16 @@ impl RbuApp {
             self.post_uninstall_command = settings.post_uninstall_command;
             self.flash_taskbar = settings.flash_taskbar;
             self.completion_chime = settings.completion_chime;
+            if self.wizard_prefs.junk_scan_depth != previous_depth
+                && self
+                    .command_tx
+                    .send(GuiCommand::UpdateJunkScanDepth {
+                        depth: self.wizard_prefs.junk_scan_depth,
+                    })
+                    .is_err()
+            {
+                self.set_error("The engine worker is not running.");
+            }
             if settings.context_menu_enabled != previous_context_menu {
                 let result = apply_context_menu_state(
                     &mut self.context_menu_enabled,
@@ -140,15 +154,7 @@ impl RbuApp {
         }
         if settings.folders_changed {
             self.settings_dirty = true;
-            if self
-                .command_tx
-                .send(GuiCommand::UpdatePortableFolders {
-                    folders: self.custom_portable_folders.clone(),
-                })
-                .is_err()
-            {
-                self.set_error("The engine worker is not running.");
-            }
+            self.request_portable_folder_rescan();
         }
         if settings.add_folder && !self.portable_folder_dialog_open {
             if self

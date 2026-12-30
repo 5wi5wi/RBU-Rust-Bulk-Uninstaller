@@ -1,17 +1,26 @@
 //! Mandatory safety checks for every destructive cleanup candidate.
 
+mod curated;
 mod generic;
 mod paths;
 mod registry;
 mod score;
 pub(crate) use score::inspect_directory_tree;
 mod shared;
+pub(crate) use curated::{
+    capabilities_base, capabilities_correlates, curated_value_path, validate_curated_key,
+    validate_exclusive_install_dir, verify_curated_key_live,
+};
+pub use curated::{
+    CuratedRegistryEvidence, CuratedRegistryFamily, CuratedRegistryRoot, CURATED_REGISTRY_ROOTS,
+};
 pub(crate) use paths::lexical_path_reason;
 pub(crate) use paths::lexical_path_syntax_reason;
 pub(crate) use paths::shared_data_name;
 pub use registry::empty_key_removal_allowed;
 pub use registry::is_direct_software_child;
 pub use registry::registry_tree_removal_allowed;
+pub(crate) use shared::RemainingIndex;
 
 use std::path::{Path, PathBuf};
 
@@ -29,6 +38,21 @@ pub fn checked_local_path(fs: &dyn FileSystem, path: &Path) -> Result<PathBuf, S
 /// Validate a shortcut path without applying directory-root lexical blocks that
 /// would reject real Desktop or Start Menu locations; containment inside the
 /// known Start Menu and Desktop roots is enforced by `PathProtection`.
+pub(crate) fn checked_path_for_role(
+    fs: &dyn FileSystem,
+    path: &Path,
+    role: &PathRole,
+) -> Result<PathBuf, String> {
+    if let Some(reason) = paths::lexical_path_reason_for_role(path, role) {
+        return Err(reason);
+    }
+    if matches!(role, PathRole::Shortcut { .. }) || role.is_advanced_location() {
+        checked_local_shortcut_path(fs, path)
+    } else {
+        checked_local_path(fs, path)
+    }
+}
+
 fn checked_local_shortcut_path(fs: &dyn FileSystem, path: &Path) -> Result<PathBuf, String> {
     checked_local_path_with(fs, path, lexical_path_syntax_reason)
 }
@@ -106,8 +130,39 @@ pub enum PathRole {
     InstallDirectory,
     PublisherDirectory,
     AppDataDirectory,
-    Shortcut { target: Option<PathBuf> },
+    Shortcut {
+        target: Option<PathBuf>,
+    },
+    /// An application-owned folder below a shared Common Files root.
+    CommonFilesApp,
+    /// An application-specific folder in Start Menu Programs.
+    StartMenuFolder,
+    /// An application-specific folder on a user or public Desktop.
+    DesktopFolder,
+    /// An application-specific folder in the per-user Quick Launch folder.
+    QuickLaunchFolder,
+    /// An application-specific folder in the per-user Send To folder.
+    SendToFolder,
+    /// Save data under Documents\My Games or Saved Games.
+    UserGamesData,
     Other,
+}
+
+impl PathRole {
+    /// Advanced locations are never trusted by confidence alone: the scanner
+    /// marks them for review and the safety layer only relaxes the specific
+    /// denylist entry for the matching provenance root.
+    pub(crate) fn is_advanced_location(&self) -> bool {
+        matches!(
+            self,
+            Self::CommonFilesApp
+                | Self::StartMenuFolder
+                | Self::DesktopFolder
+                | Self::QuickLaunchFolder
+                | Self::SendToFolder
+                | Self::UserGamesData
+        )
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -179,6 +234,7 @@ impl SafetyAssessment {
 /// candidate cannot become trusted merely by being cached in a report.
 pub struct SafetyEngine<'a> {
     fs: &'a dyn FileSystem,
+    paths: &'a SystemPaths,
     protection: paths::PathProtection,
     shared: shared::RemainingIndex,
 }
@@ -187,6 +243,7 @@ impl<'a> SafetyEngine<'a> {
     pub fn new(fs: &'a dyn FileSystem, paths: &'a SystemPaths, remaining: &'a [AppEntry]) -> Self {
         Self {
             fs,
+            paths,
             protection: paths::PathProtection::new(fs, paths),
             shared: shared::RemainingIndex::new(remaining),
         }
@@ -210,12 +267,8 @@ impl<'a> SafetyEngine<'a> {
     ) -> SafetyAssessment {
         let (normalized, key) = {
             let _span = tracing::info_span!("cheap_pre_filters").entered();
-            let normalized = match if matches!(role, PathRole::Shortcut { .. }) {
-                checked_local_shortcut_path(self.fs, candidate)
-            } else {
-                checked_local_path(self.fs, candidate)
-            } {
-                Ok(path) => path,
+            let normalized = match checked_path_for_role(self.fs, candidate, role) {
+                Ok(p) => p,
                 Err(reason) => return SafetyAssessment::blocked(reason),
             };
             let key = crate::util::normalize_path_key(&normalized);
@@ -379,6 +432,30 @@ impl<'a> SafetyEngine<'a> {
                 .push("matched removed application".into());
         }
         assessment
+    }
+    pub(crate) fn curated_install_key(
+        &self,
+        app: &AppEntry,
+        evidence: &CuratedRegistryEvidence,
+    ) -> Result<String, String> {
+        curated::curated_install_key(app, evidence, self.paths, &self.shared)
+    }
+
+    pub(crate) fn assess_curated_registry(
+        &self,
+        app: &AppEntry,
+        key: &RegistryKey,
+        evidence: &CuratedRegistryEvidence,
+    ) -> SafetyAssessment {
+        curated::curated_key_assessment(app, key, evidence, self.paths, &self.shared)
+    }
+
+    pub(crate) fn assess_curated_value(
+        &self,
+        app: &AppEntry,
+        evidence: &CuratedRegistryEvidence,
+    ) -> Result<(), String> {
+        curated::curated_value_assessment(app, evidence, self.paths, &self.shared)
     }
 }
 

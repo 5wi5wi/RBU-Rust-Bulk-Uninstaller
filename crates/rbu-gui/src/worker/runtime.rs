@@ -4,7 +4,7 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use rbu_core::junk::JunkScanner;
+use rbu_core::junk::{JunkScanDepth, JunkScanner};
 use rbu_core::ports::{
     ElevationService, FileRemover, FileSystem, FileWriter, KnownFolder, KnownFolderError,
     RealFileWriter, RebootDeleter, RegistryReader, RegistryWriter, RestorePointService,
@@ -18,8 +18,9 @@ use rbu_core::providers::{
 use rbu_core::runner::{ProcessControl, ProcessLauncher, Sleeper, SystemSleeper};
 use rbu_core::signature::SignatureVerification;
 use rbu_core::{
-    AppProvider, AppSource, CleanupEngine, CleanupOptions, DiscoveryEngine, DiscoveryOptions,
-    InstallerHeuristics, StartupManager, StartupStore, SystemPaths,
+    AppProvider, AppSource, CancellationToken, CleanupEngine, CleanupOptions, DiscoveryEngine,
+    DiscoveryOptions, InstallerHeuristics, PortableFolderConfig, StartupManager, StartupStore,
+    SystemPaths,
 };
 use rbu_win32::{
     Win32AppxPackages, Win32AppxRemover, Win32Elevation, Win32KnownFolders, Win32MsiProducts,
@@ -37,7 +38,9 @@ pub struct GuiRuntime {
     pub remover: Arc<dyn FileRemover>,
     pub writer: Arc<dyn FileWriter>,
     pub discovery: Arc<DiscoveryEngine>,
-    custom_portable_folders: Vec<PathBuf>,
+    scan_cancel: CancellationToken,
+    custom_portable_folders: Vec<PortableFolderConfig>,
+    junk_scan_depth: JunkScanDepth,
     include_windows_features: bool,
     include_windows_updates: bool,
     pub startup: StartupManager,
@@ -68,8 +71,17 @@ impl GuiRuntime {
         let writer: Arc<dyn FileWriter> = Arc::new(RealFileWriter);
 
         let verifier: Arc<dyn SignatureVerifier> = Arc::new(Win32SignatureVerifier::new());
-        let discovery =
-            build_discovery_engine(&fs, &registry, &verifier, &paths, &[], false, false);
+        let scan_cancel = CancellationToken::new();
+        let discovery = build_discovery_engine(
+            &fs,
+            &registry,
+            &verifier,
+            &paths,
+            &[],
+            false,
+            false,
+            scan_cancel.clone(),
+        );
 
         let store: Arc<dyn StartupStore> = Arc::new(Win32StartupStore::new(&paths));
         let startup = StartupManager::new(store);
@@ -86,7 +98,9 @@ impl GuiRuntime {
             remover,
             writer,
             discovery: Arc::new(discovery),
+            scan_cancel,
             custom_portable_folders: Vec::new(),
+            junk_scan_depth: JunkScanDepth::Moderate,
             include_windows_features: false,
             include_windows_updates: false,
             startup,
@@ -117,7 +131,7 @@ impl GuiRuntime {
 
     /// Rebuild discovery with a new set of custom portable folders. The next
     /// scan (driven by the worker) then includes them in the orphan pass.
-    pub fn set_portable_folders(&mut self, folders: &[PathBuf]) {
+    pub fn set_portable_folders(&mut self, folders: &[PortableFolderConfig]) {
         self.custom_portable_folders = folders.to_vec();
         self.rebuild_discovery();
     }
@@ -144,7 +158,23 @@ impl GuiRuntime {
             &self.custom_portable_folders,
             self.include_windows_features,
             self.include_windows_updates,
+            self.scan_cancel.clone(),
         ));
+    }
+
+    pub fn set_scan_cancel(&mut self, token: CancellationToken) {
+        self.scan_cancel = token;
+        self.rebuild_discovery();
+    }
+
+    pub fn new_scan_cancel(&mut self) -> CancellationToken {
+        let token = CancellationToken::new();
+        self.set_scan_cancel(token.clone());
+        token
+    }
+
+    pub fn current_scan_cancel(&self) -> CancellationToken {
+        self.scan_cancel.clone()
     }
 
     /// Lazily discover one opted-in Windows component provider without
@@ -171,12 +201,25 @@ impl GuiRuntime {
     }
 
     pub fn junk_scanner(&self) -> JunkScanner {
+        self.junk_scanner_with_depth(self.junk_scan_depth)
+    }
+
+    pub fn junk_scanner_with_depth(&self, depth: JunkScanDepth) -> JunkScanner {
         JunkScanner::new(
             self.fs.clone(),
             self.registry.clone(),
             self.shortcuts.clone(),
             self.paths.clone(),
         )
+        .with_depth(depth)
+    }
+
+    pub fn junk_scan_depth(&self) -> JunkScanDepth {
+        self.junk_scan_depth
+    }
+
+    pub fn set_junk_scan_depth(&mut self, depth: JunkScanDepth) {
+        self.junk_scan_depth = depth;
     }
 
     pub fn cleanup_engine(&self, options: CleanupOptions) -> CleanupEngine {
@@ -230,14 +273,16 @@ fn now_seconds() -> u64 {
         .map_or(0, |duration| duration.as_secs())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_discovery_engine(
     fs: &Arc<dyn FileSystem>,
     registry: &Arc<dyn RegistryReader>,
     signature_verifier: &Arc<dyn SignatureVerifier>,
     paths: &SystemPaths,
-    custom_folders: &[PathBuf],
+    custom_folders: &[PortableFolderConfig],
     include_windows_features: bool,
     include_windows_updates: bool,
+    scan_cancel: CancellationToken,
 ) -> DiscoveryEngine {
     let mut providers: Vec<Box<dyn AppProvider>> = vec![
         Box::new(RegistryAppProvider::new(registry.clone())),
@@ -280,12 +325,13 @@ fn build_discovery_engine(
             paths.windows_dir.clone(),
         )));
     }
-    let orphan = OrphanScanner::new_with_custom_dirs(fs.clone(), paths, custom_folders.to_vec())
+    let orphan = OrphanScanner::new_with_custom_folders(fs.clone(), paths, custom_folders.to_vec())
         .with_services(registry.clone());
     let signatures = SignatureVerification::new(fs.clone(), signature_verifier.clone());
     let heuristics = InstallerHeuristics::new(fs.clone());
     DiscoveryEngine::new(providers, Some(orphan), Some(signatures), options)
         .with_heuristics(heuristics)
+        .with_cancel_token(scan_cancel)
 }
 
 fn windows_component_provider(
@@ -316,7 +362,16 @@ mod tests {
         let registry: Arc<dyn RegistryReader> = Arc::new(Win32Registry::new());
         let fs: Arc<dyn FileSystem> = Arc::new(rbu_win32::Win32FileSystem);
         let verifier: Arc<dyn SignatureVerifier> = Arc::new(Win32SignatureVerifier::new());
-        let off = build_discovery_engine(&fs, &registry, &verifier, &paths, &[], false, false);
+        let off = build_discovery_engine(
+            &fs,
+            &registry,
+            &verifier,
+            &paths,
+            &[],
+            false,
+            false,
+            CancellationToken::new(),
+        );
         let names = off.provider_names();
         assert!(!names.contains(&"windows-feature"));
         assert!(!names.contains(&"windows-update"));
@@ -340,7 +395,16 @@ mod tests {
         let registry: Arc<dyn RegistryReader> = Arc::new(Win32Registry::new());
         let fs: Arc<dyn FileSystem> = Arc::new(rbu_win32::Win32FileSystem);
         let verifier: Arc<dyn SignatureVerifier> = Arc::new(Win32SignatureVerifier::new());
-        let features = build_discovery_engine(&fs, &registry, &verifier, &paths, &[], true, false);
+        let features = build_discovery_engine(
+            &fs,
+            &registry,
+            &verifier,
+            &paths,
+            &[],
+            true,
+            false,
+            CancellationToken::new(),
+        );
         let names = features.provider_names();
         assert!(names.contains(&"windows-feature"));
         assert!(!names.contains(&"windows-update"));

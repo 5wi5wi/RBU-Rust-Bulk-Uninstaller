@@ -1168,11 +1168,47 @@ pub fn notice(ui: &mut Ui, tone: Tone, text: &str) {
 pub fn certificate_tone(status: rbu_core::CertificateStatus) -> Tone {
     use rbu_core::CertificateStatus;
     match status {
-        CertificateStatus::Valid => Tone::Success,
+        CertificateStatus::Valid => Tone::Neutral,
+        CertificateStatus::ValidWithRevocation => Tone::Success,
         CertificateStatus::Invalid => Tone::Danger,
+        CertificateStatus::Tampered => Tone::Danger,
         CertificateStatus::Unsigned => Tone::Warning,
         CertificateStatus::Unchecked => Tone::Neutral,
     }
+}
+
+/// Tooltip for a certificate result, including signer identity and catalog
+/// provenance when available.
+pub fn certificate_tooltip(app: &AppEntry) -> String {
+    use rbu_core::CertificateStatus;
+    let mut tip = match app.certificate_status {
+        CertificateStatus::Valid => {
+            "Offline Authenticode check. Certificate revocation was not checked."
+        }
+        CertificateStatus::ValidWithRevocation => {
+            "Windows verified the signature with a revocation check."
+        }
+        CertificateStatus::Invalid => "The uninstaller signature is invalid",
+        CertificateStatus::Tampered => {
+            "The uninstaller was modified after it was signed (tampered)"
+        }
+        CertificateStatus::Unsigned => "The uninstaller is not code-signed",
+        CertificateStatus::Unchecked => "Authenticode status has not been checked yet",
+    }
+    .to_owned();
+    if let Some(signer) = app
+        .certificate_signer
+        .as_deref()
+        .map(str::trim)
+        .filter(|signer| !signer.is_empty())
+    {
+        tip.push_str("\nSigner: ");
+        tip.push_str(signer);
+    }
+    if app.certificate_catalog_signed {
+        tip.push_str("\nVerified through a Windows catalog");
+    }
+    tip
 }
 
 pub fn quiet_tone(support: rbu_core::QuietSupport) -> Tone {
@@ -1598,5 +1634,28 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn signature_tooltip_distinguishes_revocation_policy() {
+        let mut row = AppEntry::new("x", "Test", rbu_core::AppSource::Registry);
+        row.certificate_status = rbu_core::CertificateStatus::Valid;
+        assert!(super::certificate_tooltip(&row).contains("not checked"));
+        row.certificate_status = rbu_core::CertificateStatus::ValidWithRevocation;
+        assert!(super::certificate_tooltip(&row).contains("with a revocation check"));
+    }
+
+    #[test]
+    fn tampered_certificate_uses_danger_tone_and_exposes_signer_details() {
+        let mut app = AppEntry::new("app", "App", AppSource::Registry);
+        app.certificate_status = rbu_core::CertificateStatus::Tampered;
+        app.certificate_signer = Some("Contoso Ltd".to_owned());
+        app.certificate_catalog_signed = true;
+
+        assert_eq!(certificate_tone(app.certificate_status), Tone::Danger);
+        let tooltip = certificate_tooltip(&app);
+        assert!(tooltip.contains("tampered"));
+        assert!(tooltip.contains("Contoso Ltd"));
+        assert!(tooltip.contains("catalog"));
     }
 }

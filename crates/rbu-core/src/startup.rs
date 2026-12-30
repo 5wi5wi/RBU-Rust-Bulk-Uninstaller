@@ -6,6 +6,7 @@ use std::sync::Arc;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+use crate::junk::ScanWarningReason;
 use crate::util::stable_id;
 
 /// Where a startup entry lives.
@@ -171,6 +172,51 @@ impl StartupEntry {
 pub struct StartupFailure {
     pub source: StartupSource,
     pub message: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope: Option<StartupScope>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub location: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<ScanWarningReason>,
+}
+
+impl StartupFailure {
+    pub fn new(source: StartupSource, message: impl Into<String>) -> Self {
+        Self {
+            source,
+            message: message.into(),
+            scope: None,
+            location: None,
+            reason: None,
+        }
+    }
+
+    pub fn warning(
+        source: StartupSource,
+        scope: StartupScope,
+        location: impl Into<String>,
+        reason: ScanWarningReason,
+        detail: impl Into<String>,
+    ) -> Self {
+        Self {
+            source,
+            message: detail.into(),
+            scope: Some(scope),
+            location: Some(location.into()),
+            reason: Some(reason),
+        }
+    }
+
+    /// Machine-scope access denials are an expected privilege boundary when
+    /// RBU is not elevated, not an unknown scan failure.
+    pub fn is_expected_privilege_boundary(&self, elevated: bool) -> bool {
+        !elevated
+            && self.scope == Some(StartupScope::Machine)
+            && matches!(
+                self.reason,
+                Some(ScanWarningReason::RequiresAdministrator | ScanWarningReason::AccessDenied)
+            )
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -223,16 +269,16 @@ impl StartupManager {
         for entry in listing.entries.drain(..) {
             match by_id.get(&entry.id) {
                 Some(existing) if existing.enabled == entry.enabled => {
-                    listing.failures.push(StartupFailure {
-                        source: entry.source,
-                        message: format!("duplicate startup entry ignored: {}", entry.name),
-                    });
+                    listing.failures.push(StartupFailure::new(
+                        entry.source,
+                        format!("duplicate startup entry ignored: {}", entry.name),
+                    ));
                 }
                 Some(existing) => {
-                    listing.failures.push(StartupFailure {
-                        source: entry.source,
-                        message: format!("conflicting startup entries merged: {}", entry.name),
-                    });
+                    listing.failures.push(StartupFailure::new(
+                        entry.source,
+                        format!("conflicting startup entries merged: {}", entry.name),
+                    ));
                     if entry.enabled && !existing.enabled {
                         by_id.insert(entry.id.clone(), entry);
                     }
@@ -409,5 +455,40 @@ mod tests {
         let error = manager.set_enabled(&item, false, false).unwrap_err();
         assert!(error.is_access_denied());
         assert!(StartupError::new(0x8007_0005u32 as i32, "denied").is_access_denied());
+    }
+
+    #[test]
+    fn machine_access_denied_is_only_a_privilege_boundary_when_unelevated() {
+        let machine = StartupFailure::warning(
+            StartupSource::Run,
+            StartupScope::Machine,
+            r"HKLM\Software\Microsoft\Windows\CurrentVersion\Run",
+            ScanWarningReason::AccessDenied,
+            "Access is denied.",
+        );
+        assert!(machine.is_expected_privilege_boundary(false));
+        assert!(!machine.is_expected_privilege_boundary(true));
+        assert_eq!(
+            machine.location.as_deref(),
+            Some(r"HKLM\Software\Microsoft\Windows\CurrentVersion\Run")
+        );
+
+        let user = StartupFailure::warning(
+            StartupSource::Run,
+            StartupScope::User,
+            r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run",
+            ScanWarningReason::AccessDenied,
+            "Access is denied.",
+        );
+        assert!(!user.is_expected_privilege_boundary(false));
+
+        let machine_io = StartupFailure::warning(
+            StartupSource::Run,
+            StartupScope::Machine,
+            "HKLM",
+            ScanWarningReason::IoError,
+            "I/O failure",
+        );
+        assert!(!machine_io.is_expected_privilege_boundary(false));
     }
 }

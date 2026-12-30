@@ -89,6 +89,7 @@ fn mode_pill(
 /// right-to-left controls. The right group gets its own clipped allocation so
 /// an oversized status message or pill cluster can never intrude over the
 /// summary or shift the panel's left clip edge into the first characters.
+#[allow(clippy::too_many_arguments)]
 fn status_bar_row(
     ui: &mut egui::Ui,
     summary: &str,
@@ -96,6 +97,7 @@ fn status_bar_row(
     selection_clickable: bool,
     selection_active: bool,
     scanning: bool,
+    cancel_scan: &mut bool,
     add_right: impl FnOnce(&mut egui::Ui),
 ) -> Option<egui::Rect> {
     let tokens = *theme::tokens(ui);
@@ -159,6 +161,9 @@ fn status_bar_row(
                     .size(11.0)
                     .color(tokens.accent_text),
             );
+            if ui.button("Cancel scan").clicked() {
+                *cancel_scan = true;
+            }
         }
         let remaining = ui.available_width().max(0.0);
         ui.allocate_ui_with_layout(
@@ -237,6 +242,7 @@ impl RbuApp {
                 let selection_clickable =
                     matches!(self.tab, Tab::Applications | Tab::Hidden) && selected > 0;
                 let selection_open = self.selected_popover.is_open();
+                let mut cancel_scan = false;
                 let anchor = status_bar_row(
                     ui,
                     &summary,
@@ -244,6 +250,7 @@ impl RbuApp {
                     selection_clickable,
                     selection_open,
                     self.scanning,
+                    &mut cancel_scan,
                     |ui| {
                     let show_hint = ui.ctx().content_rect().width() >= 900.0;
                     if show_hint {
@@ -344,6 +351,9 @@ impl RbuApp {
                     }
                     },
                 );
+                if cancel_scan {
+                    self.cancel_scan();
+                }
                 if let Some(anchor) = anchor {
                     self.selected_popover.toggle(anchor);
                 }
@@ -457,7 +467,15 @@ mod tests {
                             .show(ui, |ui| {
                                 ui.add_space(4.0);
                                 ui.set_min_height(22.0);
-                                status_bar_row(ui, summary, None, false, false, false, |ui| {
+                                status_bar_row(
+                                    ui,
+                                    summary,
+                                    None,
+                                    false,
+                                    false,
+                                    false,
+                                    &mut false,
+                                    |ui| {
                                     // Deliberately oversized right side: it must be
                                     // clipped to its own region, never overpaint or
                                     // shift the left summary.
@@ -476,7 +494,8 @@ mod tests {
                                             egui::Sense::click(),
                                         );
                                     }
-                                });
+                                    },
+                                );
                             });
                     });
 
@@ -561,6 +580,7 @@ mod tests {
                                 true,
                                 false,
                                 false,
+                                &mut false,
                                 |ui| {
                                     ui.label("F5 rescan  ·  Ctrl+F search");
                                     ui.label(
@@ -658,6 +678,7 @@ mod tests {
                                 true,
                                 false,
                                 false,
+                                &mut false,
                                 |_ui| {},
                             );
                         });

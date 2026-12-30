@@ -6,6 +6,7 @@ mod context;
 mod exit;
 mod output;
 
+use std::io::IsTerminal;
 use std::process::ExitCode;
 
 use clap::Parser;
@@ -64,12 +65,20 @@ fn main() -> ExitCode {
         }
         return ExitCode::from(ExitStatus::Usage.code());
     }
-    let context = Context::new(cli.verify_signatures);
+    let context = Context::new(cli.verify_signatures).with_revocation(cli.verify_revocation);
     for (folder, error) in &context.known_folder_failures {
         eprintln!(
             "warning: could not resolve {:?} known folder: {}",
             folder, error.message
         );
+    }
+
+    if std::io::stdin().is_terminal() && scans_recursive_portable(&cli.command) {
+        eprintln!("Scanning portable folders… press Enter or type q to cancel.");
+        let token = context.scan_cancel();
+        std::thread::spawn(move || {
+            crate::context::watch_lines_for_cancel(std::io::stdin().lock(), token);
+        });
     }
 
     match commands::run(cli.command, &context) {
@@ -87,5 +96,13 @@ fn main() -> ExitCode {
                 ExitCode::from(ExitStatus::Failure.code())
             }
         }
+    }
+}
+
+fn scans_recursive_portable(command: &cli::Command) -> bool {
+    match command {
+        cli::Command::List(args) => args.portable.recursive && !args.portable.dirs.is_empty(),
+        cli::Command::Uninstall(args) => args.portable.recursive && !args.portable.dirs.is_empty(),
+        _ => false,
     }
 }

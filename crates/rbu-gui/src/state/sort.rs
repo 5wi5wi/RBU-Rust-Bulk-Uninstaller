@@ -206,10 +206,11 @@ fn optional_value<T: Ord>(left: Option<T>, right: Option<T>) -> Ordering {
 
 fn certificate_rank(status: CertificateStatus) -> u8 {
     match status {
-        CertificateStatus::Valid => 0,
+        CertificateStatus::Valid | CertificateStatus::ValidWithRevocation => 0,
         CertificateStatus::Invalid => 1,
-        CertificateStatus::Unsigned => 2,
-        CertificateStatus::Unchecked => 3,
+        CertificateStatus::Tampered => 2,
+        CertificateStatus::Unsigned => 3,
+        CertificateStatus::Unchecked => 4,
     }
 }
 

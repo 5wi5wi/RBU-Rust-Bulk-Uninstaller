@@ -944,25 +944,42 @@ struct LoadedFonts {
     cjk_semibold: Option<Arc<FontData>>,
 }
 
-fn loaded_fonts() -> &'static LoadedFonts {
-    static FONTS: OnceLock<LoadedFonts> = OnceLock::new();
-    FONTS.get_or_init(|| LoadedFonts {
+const CJK_FONT_NAMES: &[&str] = &[
+    "msyh.ttc",
+    "msyh.ttf",
+    "NotoSansSC-VF.ttf",
+    "simhei.ttf",
+    "simsun.ttc",
+    "NotoSansCJK-Regular.ttc",
+    "YuGothR.ttc",
+    "malgun.ttf",
+];
+
+/// Primary faces needed for the first frame. Never reads CJK files.
+fn base_fonts() -> &'static LoadedFonts {
+    static BASE: OnceLock<LoadedFonts> = OnceLock::new();
+    BASE.get_or_init(|| LoadedFonts {
         regular: load_font(&["segoeui.ttf"]),
         semibold: load_font(&["seguisb.ttf", "segoeuib.ttf"]),
         mono: load_font(&["CascadiaMono.ttf", "consola.ttf"]),
-        cjk: load_font(&[
-            "msyh.ttc",
-            "msyh.ttf",
-            "NotoSansSC-VF.ttf",
-            "simhei.ttf",
-            "simsun.ttc",
-            "NotoSansCJK-Regular.ttc",
-            "YuGothR.ttc",
-            "malgun.ttf",
-        ]),
-        // CJK fallback stays regular-weight: loading the second ~16 MiB bold
-        // CJK face duplicates most outlines and is not needed for legibility.
+        cjk: None,
         cjk_semibold: None,
+    })
+}
+
+fn loaded_fonts() -> &'static LoadedFonts {
+    static FONTS: OnceLock<LoadedFonts> = OnceLock::new();
+    FONTS.get_or_init(|| {
+        let base = base_fonts();
+        LoadedFonts {
+            regular: base.regular.clone(),
+            semibold: base.semibold.clone(),
+            mono: base.mono.clone(),
+            cjk: load_font(CJK_FONT_NAMES),
+            // CJK fallback stays regular-weight: loading the second ~16 MiB bold
+            // CJK face duplicates most outlines and is not needed for legibility.
+            cjk_semibold: None,
+        }
     })
 }
 
@@ -1053,6 +1070,22 @@ fn build_font_definitions(loaded: &LoadedFonts) -> FontDefinitions {
 /// each family as fallback, including non-Latin coverage for headings.
 pub fn install_fonts(ctx: &Context) {
     ctx.set_fonts(build_font_definitions(loaded_fonts()));
+}
+
+/// Installs the primary fonts synchronously, then loads the CJK fallback faces
+/// on a named background thread and swaps in the full set once they are ready.
+///
+/// Text that needs CJK glyphs before the fallback arrives can show replacement
+/// glyphs for a moment and re-shape afterwards; primary text never waits.
+pub fn install_fonts_async(ctx: &Context) {
+    ctx.set_fonts(build_font_definitions(base_fonts()));
+    let ctx = ctx.clone();
+    let _ = std::thread::Builder::new()
+        .name("rbu-cjk-fonts".to_owned())
+        .spawn(move || {
+            ctx.set_fonts(build_font_definitions(loaded_fonts()));
+            ctx.request_repaint();
+        });
 }
 
 fn load_first(names: &[&str]) -> Option<Vec<u8>> {
@@ -2473,6 +2506,60 @@ mod tests {
                 b.font_data.get(name).expect("injected font present")
             ));
         }
+    }
+
+    #[test]
+    fn base_fonts_share_cached_primary_arcs_and_leave_cjk_to_the_full_set() {
+        let base = base_fonts();
+        assert!(
+            std::ptr::eq(base, base_fonts()),
+            "base cache must be stable"
+        );
+        assert!(base.cjk.is_none() && base.cjk_semibold.is_none());
+        assert!(std::ptr::eq(loaded_fonts(), loaded_fonts()));
+        let full = loaded_fonts();
+        for (base, full) in [
+            (&base.regular, &full.regular),
+            (&base.semibold, &full.semibold),
+            (&base.mono, &full.mono),
+        ] {
+            if let (Some(base), Some(full)) = (base, full) {
+                assert!(Arc::ptr_eq(base, full), "primary bytes must be shared");
+            }
+        }
+
+        // Injected faces: base definitions never mention CJK, full ones do.
+        let full_defs = build_font_definitions(&all_fonts_loaded());
+        assert!(full_defs.font_data.contains_key("rbu-cjk"));
+        assert!(full_defs
+            .families
+            .get(&FontFamily::Proportional)
+            .expect("proportional family")
+            .contains(&"rbu-cjk".to_owned()));
+        let mut primary_only = all_fonts_loaded();
+        primary_only.cjk = None;
+        primary_only.cjk_semibold = None;
+        let base_defs = build_font_definitions(&primary_only);
+        assert!(!base_defs.font_data.contains_key("rbu-cjk"));
+        assert!(!base_defs.font_data.contains_key("rbu-cjk-semibold"));
+        for family in [
+            FontFamily::Proportional,
+            FontFamily::Monospace,
+            semibold_family(),
+        ] {
+            let names = base_defs.families.get(&family).expect("family present");
+            assert!(
+                !names.iter().any(|name| name.contains("rbu-cjk")),
+                "{family:?} must not reference CJK in the base set"
+            );
+        }
+        // The real full set only carries CJK when a face was actually read.
+        assert_eq!(
+            build_font_definitions(full)
+                .font_data
+                .contains_key("rbu-cjk"),
+            full.cjk.is_some()
+        );
     }
 
     #[test]

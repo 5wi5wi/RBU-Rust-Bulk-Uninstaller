@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::model::AppEntry;
 use crate::ports::FileSystem;
-use crate::util::expand_env_vars;
+use crate::util::{expand_env_vars, normalize_path_key};
 
 /// A parsed uninstall command.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -208,6 +208,12 @@ pub fn validate_uninstall_command(raw: &str, fs: &dyn FileSystem) -> Result<Pars
         ));
     }
     let is_msiexec = stems.contains(&"msiexec");
+    if is_msiexec && !is_system32_msiexec(&parsed.program) && !is_system32_msiexec(&resolved) {
+        return Err(format!(
+            "msiexec must be pinned to System32: {}",
+            parsed.program.display()
+        ));
+    }
     if is_msiexec {
         validate_msiexec_arguments(&parsed.arguments)?;
     }
@@ -344,6 +350,66 @@ fn is_allowed_msi_property(lower: &str) -> bool {
         "allusers" => matches!(value, "0" | "1" | "2"),
         _ => false,
     }
+}
+
+fn is_system32_msiexec(program: &Path) -> bool {
+    if program.components().count() <= 1 {
+        return true;
+    }
+    let key = normalize_path_key(program);
+    key.ends_with(r"\windows\system32\msiexec.exe") || key == normalize_path_key(&pinned_msiexec())
+}
+
+/// Absolute System32 msiexec path used in synthesized silent commands. The
+/// Win32 process launcher pins the actual executable with GetSystemDirectoryW.
+pub fn pinned_msiexec() -> PathBuf {
+    let root = std::env::var_os("SystemRoot")
+        .or_else(|| std::env::var_os("WINDIR"))
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
+    root.join("System32").join("msiexec.exe")
+}
+
+/// Rewrite a recorded Windows Installer install/modify switch (`/I{GUID}` or
+/// `/i {GUID}`) to the uninstall switch while preserving every other argument.
+/// Non-msiexec programs and non-product-code targets are returned unchanged.
+pub fn normalize_msiexec_uninstall_switch(parsed: &ParsedCommand) -> ParsedCommand {
+    let is_msiexec = parsed
+        .program
+        .file_stem()
+        .and_then(|stem| stem.to_str())
+        .is_some_and(|stem| stem.eq_ignore_ascii_case("msiexec"));
+    if !is_msiexec {
+        return parsed.clone();
+    }
+    let mut normalized = parsed.clone();
+    normalized.program = pinned_msiexec();
+    let mut index = 0;
+    while index < normalized.arguments.len() {
+        let argument = normalized.arguments[index].trim();
+        let Some(rest) = argument
+            .strip_prefix("/i")
+            .or_else(|| argument.strip_prefix("/I"))
+        else {
+            index += 1;
+            continue;
+        };
+        let attached = rest.trim_matches('"').trim();
+        let target = if attached.is_empty() {
+            normalized
+                .arguments
+                .get(index + 1)
+                .map(|next| next.trim_matches('"').trim())
+                .unwrap_or_default()
+        } else {
+            attached
+        };
+        if is_product_code(target) {
+            normalized.arguments[index] = format!("/X{}", rest.trim_matches('"'));
+        }
+        index += 1;
+    }
+    normalized
 }
 
 /// A brace-wrapped Windows ProductCode: `{8-4-4-4-12}` hex, 38 characters.
@@ -948,6 +1014,63 @@ mod tests {
                 "{command}"
             );
         }
+    }
+
+    #[test]
+    fn msiexec_must_resolve_inside_system32() {
+        let fs = InMemoryFileSystem::new();
+        assert!(validate_uninstall_command(
+            "msiexec.exe /x {11111111-2222-3333-4444-555555555555}",
+            &fs
+        )
+        .is_ok());
+        assert!(validate_uninstall_command(
+            r"C:\Temp\msiexec.exe /x {11111111-2222-3333-4444-555555555555}",
+            &fs,
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn msiexec_install_switches_rewrite_to_uninstall_without_dropping_arguments() {
+        let parsed = ParsedCommand {
+            program: PathBuf::from("MsiExec.exe"),
+            arguments: vec![
+                "/I{11111111-2222-3333-4444-555555555555}".into(),
+                "/quiet".into(),
+            ],
+            program_exists: true,
+        };
+        assert_eq!(
+            normalize_msiexec_uninstall_switch(&parsed).arguments,
+            vec![
+                "/X{11111111-2222-3333-4444-555555555555}".to_string(),
+                "/quiet".to_string()
+            ]
+        );
+        let spaced = ParsedCommand {
+            program: PathBuf::from(r"C:\Windows\System32\MSIEXEC.EXE"),
+            arguments: vec![
+                "/i".into(),
+                "{11111111-2222-3333-4444-555555555555}".into(),
+                "/qn".into(),
+            ],
+            program_exists: true,
+        };
+        assert_eq!(
+            normalize_msiexec_uninstall_switch(&spaced).arguments,
+            vec![
+                "/X".to_string(),
+                "{11111111-2222-3333-4444-555555555555}".to_string(),
+                "/qn".to_string()
+            ]
+        );
+        let other = ParsedCommand {
+            program: PathBuf::from(r"C:\Demo\setup.exe"),
+            arguments: vec!["/i".into(), "{11111111-2222-3333-4444-555555555555}".into()],
+            program_exists: true,
+        };
+        assert_eq!(normalize_msiexec_uninstall_switch(&other), other);
     }
 
     #[test]

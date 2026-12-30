@@ -8,7 +8,9 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
-use crate::command::{parse_command, CommandArgument, CommandSpec, ParsedCommand};
+use crate::command::{
+    normalize_msiexec_uninstall_switch, parse_command, CommandArgument, CommandSpec, ParsedCommand,
+};
 use crate::model::{AppEntry, AppSource, InstallerType, QuietSupport};
 use crate::ports::FileSystem;
 
@@ -144,6 +146,12 @@ impl InstallerQuirkRule {
         if let Some(kinds) = self.installer_kinds {
             let kind = infer_installer_type(app);
             if !kinds.contains(&kind) {
+                return false;
+            }
+        }
+        if self.id == "chromium" {
+            let haystack = command_search_text(app);
+            if !haystack.contains("--uninstall") && !haystack.contains("--force-uninstall") {
                 return false;
             }
         }
@@ -692,27 +700,6 @@ fn has_msi_text(text: &str) -> bool {
     text.contains("msiexec") || text.contains("windowsinstaller")
 }
 
-pub(crate) fn extract_guid(text: &str) -> Option<String> {
-    let mut index = 0;
-    while let Some(offset) = text[index..].find('{') {
-        let start = index + offset;
-        let Some(end) = text[start..].find('}') else {
-            break;
-        };
-        let candidate = &text[start..=start + end];
-        let inner = &candidate[1..candidate.len() - 1];
-        if inner.len() == 36
-            && inner
-                .chars()
-                .all(|character| character.is_ascii_hexdigit() || character == '-')
-        {
-            return Some(candidate.to_string());
-        }
-        index = start + end + 1;
-    }
-    None
-}
-
 fn is_inno_uninstaller_name(name: &str) -> bool {
     let Some(rest) = name.strip_prefix("unins") else {
         return false;
@@ -778,23 +765,20 @@ fn synthesize_nsis(parsed: &ParsedCommand) -> Option<String> {
 }
 
 fn synthesize_msi(parsed: &ParsedCommand) -> Option<String> {
-    if let Some(code) = extract_guid(&parsed.arguments.join(" ")) {
-        return Some(format!("msiexec.exe /x {code} /qn /norestart"));
-    }
-    append_missing_arguments(parsed, &["/qn", "/norestart"])
+    let normalized = normalize_msiexec_uninstall_switch(parsed);
+    append_missing_arguments(&normalized, &["/qn", "/norestart"])
 }
 
 fn synthesize_chromium(parsed: &ParsedCommand) -> Option<String> {
     let mut spec = CommandSpec::from_parsed(parsed);
-    for flag in ["--uninstall", "--force-uninstall"] {
-        if !spec
-            .arguments
-            .iter()
-            .any(|argument| argument.as_str().eq_ignore_ascii_case(flag))
-        {
-            spec.arguments
-                .push(CommandArgument::Quoted(flag.to_string()));
-        }
+    let flag = "--uninstall";
+    if !spec
+        .arguments
+        .iter()
+        .any(|argument| argument.as_str().eq_ignore_ascii_case(flag))
+    {
+        spec.arguments
+            .push(CommandArgument::Quoted(flag.to_string()));
     }
     Some(spec.command_line())
 }
@@ -875,6 +859,12 @@ mod tests {
 
         let generic_setup = app("Demo", AppSource::Registry, r#"C:\Demo\setup.exe /repair"#);
         assert!(resolve_quirk(&generic_setup).is_none());
+        let chromium_repair = app(
+            "Chrome",
+            AppSource::Registry,
+            r#""C:\Program Files\Google\Chrome\setup.exe" /repair"#,
+        );
+        assert!(resolve_quirk(&chromium_repair).is_none());
     }
 
     #[test]
@@ -1008,7 +998,7 @@ mod tests {
     }
 
     #[test]
-    fn chromium_quiet_synthesis_adds_both_flags_without_clobbering() {
+    fn chromium_quiet_synthesis_never_injects_force_uninstall() {
         let rule = resolved(&app(
             "Chrome",
             AppSource::Registry,
@@ -1020,17 +1010,25 @@ mod tests {
                 &["--uninstall", "--channel=stable"],
             ))
             .unwrap();
-        assert_eq!(
-            once,
-            r"C:\Chrome\setup.exe --uninstall --channel=stable --force-uninstall"
-        );
+        assert_eq!(once, r"C:\Chrome\setup.exe --uninstall --channel=stable");
         let twice = rule
+            .synthesize_quiet(&parsed(
+                r"C:\Chrome\setup.exe",
+                &["--uninstall", "--channel=stable"],
+            ))
+            .unwrap();
+        assert_eq!(twice, once);
+        let explicit_force = rule
             .synthesize_quiet(&parsed(
                 r"C:\Chrome\setup.exe",
                 &["--uninstall", "--channel=stable", "--force-uninstall"],
             ))
             .unwrap();
-        assert_eq!(twice, once);
+        assert_eq!(
+            explicit_force.matches("--force-uninstall").count(),
+            1,
+            "an explicitly recorded force switch is preserved exactly once"
+        );
     }
 
     #[test]
@@ -1132,22 +1130,39 @@ mod tests {
                 &["/I{11111111-2222-3333-4444-555555555555}"],
             ))
             .unwrap();
+        let program = crate::command::pinned_msiexec();
         assert_eq!(
             once,
-            "msiexec.exe /x {11111111-2222-3333-4444-555555555555} /qn /norestart"
+            format!(
+                "{} /X{{11111111-2222-3333-4444-555555555555}} /qn /norestart",
+                program.display()
+            )
         );
         let twice = rule
             .synthesize_quiet(&parsed(
                 "msiexec.exe",
                 &[
-                    "/x",
-                    "{11111111-2222-3333-4444-555555555555}",
+                    "/X{11111111-2222-3333-4444-555555555555}",
                     "/qn",
                     "/norestart",
                 ],
             ))
             .unwrap();
         assert_eq!(twice, once);
+
+        let spaced = rule
+            .synthesize_quiet(&parsed(
+                "msiexec.exe",
+                &["/i", "{11111111-2222-3333-4444-555555555555}", "/quiet"],
+            ))
+            .unwrap();
+        assert_eq!(
+            spaced,
+            format!(
+                "{} /X {{11111111-2222-3333-4444-555555555555}} /quiet /qn /norestart",
+                program.display()
+            )
+        );
 
         let no_guid = rule
             .synthesize_quiet(&parsed("setup.exe", &["/qn"]))
@@ -1282,16 +1297,6 @@ mod tests {
             quiet_command_base(&entry, &fs, &[]),
             Some(r#""C:\Demo\unins000.exe" /CUSTOM_QUIET"#)
         );
-    }
-
-    #[test]
-    fn guid_extraction_scans_past_non_guid_braces() {
-        let text = r#"setup.exe --note "{not-a-guid}" /X{AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE}"#;
-        assert_eq!(
-            extract_guid(text).as_deref(),
-            Some("{AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE}")
-        );
-        assert_eq!(extract_guid(r#"setup.exe "{not-a-guid}""#), None);
     }
 
     #[test]

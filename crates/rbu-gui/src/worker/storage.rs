@@ -489,7 +489,7 @@ fn measure_with_limits(
         if Instant::now() >= deadline {
             let mut usage = fast;
             usage.partial = true;
-            return Some(usage);
+            return (usage.files > 0).then_some(usage);
         }
         return measure_with_budget_mode(plan, owners, cancelled, budget, true, Some(deadline))
             .map(|(usage, _)| usage);
@@ -510,8 +510,7 @@ fn measure_with_budget_mode(
     }
     let mut count = Counter::default();
     if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
-        count.usage.partial = true;
-        return Some((count.finish(), true));
+        return None;
     }
 
     for (index, (root, role)) in plan.roots.iter().enumerate() {
@@ -520,7 +519,7 @@ fn measure_with_budget_mode(
         }
         if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
             count.usage.partial = true;
-            return Some((count.finish(), true));
+            return finish_measurement(count, true);
         }
         let shared = owners
             .get(&normalize_path_key(root))
@@ -597,15 +596,20 @@ fn measure_with_budget_mode(
             }
             if time_hit {
                 count.usage.partial = true;
-                return Some((count.finish(), true));
+                return finish_measurement(count, true);
             }
             if budget_hit {
                 count.usage.partial = true;
-                return Some((count.finish(), false));
+                return finish_measurement(count, false);
             }
         }
     }
-    Some((count.finish(), false))
+    finish_measurement(count, false)
+}
+
+fn finish_measurement(count: Counter, timed_out: bool) -> Option<(DiskUsage, bool)> {
+    let usage = count.finish();
+    (!usage.partial || usage.files > 0).then_some((usage, timed_out))
 }
 
 fn worker_count(plans: &[Plan]) -> usize {
@@ -1820,18 +1824,41 @@ mod tests {
         }
         let plan = root_plan("app", &root);
         let owners = HashMap::new();
-        let timed_out =
-            measure_with_limits(&plan, &owners, &|| false, MAX_ENTRIES, Duration::ZERO).unwrap();
         assert!(
-            timed_out.partial,
-            "an expired budget returns a partial usage"
+            measure_with_limits(&plan, &owners, &|| false, MAX_ENTRIES, Duration::ZERO).is_none(),
+            "an expired budget with no measurements is unknown, not zero bytes"
         );
-        assert_eq!(timed_out.files, 0);
+        let partial = measure_with_budget(&plan, &owners, &|| false, 1).unwrap();
+        assert!(partial.partial);
+        assert!(partial.files > 0);
         let complete =
             measure_with_limits(&plan, &owners, &|| false, MAX_ENTRIES, time_cap_for(true))
                 .unwrap();
         assert_eq!(complete.files, 64);
         assert!(!complete.partial);
+    }
+
+    #[test]
+    fn unreadable_root_is_unknown_but_a_readable_empty_root_is_zero() {
+        let temp = tempfile::tempdir().unwrap();
+        let app = temp.path().join("App");
+        std::fs::create_dir_all(&app).unwrap();
+        let empty_plan = root_plan("empty", &app);
+        let owners = HashMap::new();
+        let empty = measure(&empty_plan, &owners, &|| false).unwrap();
+        assert_eq!(empty.files, 0);
+        assert!(!empty.partial);
+        assert_eq!(empty.private(), 0);
+
+        let missing = temp.path().join("Missing");
+        let mixed = Plan {
+            id: "mixed".into(),
+            roots: vec![(app, Kind::Program), (missing, Kind::Data)],
+        };
+        assert!(
+            measure(&mixed, &owners, &|| false).is_none(),
+            "an inaccessible root must not be reported as 0 B"
+        );
     }
 
     #[cfg(windows)]

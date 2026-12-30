@@ -107,6 +107,44 @@ pub(super) fn show(ui: &mut Ui, wizard: &mut WizardState, elevated: bool) -> boo
                 "If a backup fails, RBU stops the entire cleanup before deleting any leftovers. This choice is saved.",
             );
         }
+        ui.add_space(8.0);
+        ui.label(
+            RichText::new("Leftover scan depth")
+                .size(12.0)
+                .color(tokens.text),
+        );
+        ui.add_space(2.0);
+        let depth = wizard.options.junk_scan_depth;
+        if let Some(picked) = crate::ui::segmented_toggle(
+            ui,
+            depth,
+            &[
+                (
+                    JunkScanDepth::Safe,
+                    "Safe",
+                    "Only exact install folders and exact uninstall/software registry keys",
+                ),
+                (
+                    JunkScanDepth::Moderate,
+                    "Moderate",
+                    "The standard AppData, shortcut, task and publisher coverage",
+                ),
+                (
+                    JunkScanDepth::Advanced,
+                    "Advanced",
+                    "Also check Common Files, shell folders and saved-game locations (review only)",
+                ),
+            ],
+        ) {
+            wizard.options.junk_scan_depth = picked;
+        }
+        ui.label(
+            RichText::new(
+                "Advanced locations are always listed for review, never auto-selected. Saved games stay opt-in.",
+            )
+            .size(11.5)
+            .color(tokens.text_muted),
+        );
     });
 
     if !force {
@@ -252,5 +290,88 @@ pub(super) fn actions(ui: &mut Ui, wizard: &mut WizardState, commands: &Sender<G
     }
     if ghost_button(ui, "Cancel").clicked() {
         wizard.close();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::state::settings::ThemeSetting;
+    use crate::test_support::{paint, texts, THEMES};
+
+    #[test]
+    fn leftover_depth_options_render_in_both_themes() {
+        for theme_setting in THEMES {
+            let mut wizard = WizardState::default();
+            let shapes = paint(1280.0, 800.0, theme_setting, |ui| {
+                let _ = show(ui, &mut wizard, false);
+            });
+            let labels: Vec<String> = texts(&shapes).into_iter().map(|(text, _)| text).collect();
+            for expected in ["Leftover scan depth", "Safe", "Moderate", "Advanced"] {
+                assert!(
+                    labels.iter().any(|label| label == expected),
+                    "{theme_setting:?}: missing {expected:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn clicking_advanced_depth_updates_wizard_options() {
+        let ctx = egui::Context::default();
+        crate::theme::install_fonts(&ctx);
+        let mut applied_theme = None;
+        let mut applied_dark = None;
+        crate::theme::apply(
+            &ctx,
+            ThemeSetting::Light,
+            &mut applied_theme,
+            &mut applied_dark,
+        );
+        ctx.all_styles_mut(|style| style.animation_time = 0.0);
+        let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1280.0, 800.0));
+        let mut wizard = WizardState::default();
+        let mut full = None;
+        for _ in 0..4 {
+            full = Some(ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(rect),
+                    ..Default::default()
+                },
+                |ui| {
+                    let _ = show(ui, &mut wizard, false);
+                },
+            ));
+        }
+        let full = full.expect("warm-up frames");
+        let pos = texts(&full.shapes)
+            .into_iter()
+            .find(|(text, _)| text == "Advanced")
+            .map(|(_, rect)| rect.center())
+            .expect("Advanced option paints");
+        let click = |pressed: bool| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        for events in [
+            vec![egui::Event::PointerMoved(pos)],
+            vec![click(true)],
+            vec![click(false)],
+            vec![],
+        ] {
+            let _ = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(rect),
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    let _ = show(ui, &mut wizard, false);
+                },
+            );
+        }
+        assert_eq!(wizard.options.junk_scan_depth, JunkScanDepth::Advanced);
     }
 }

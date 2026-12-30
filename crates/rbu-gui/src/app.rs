@@ -3,8 +3,9 @@ use std::sync::mpsc::{Receiver, Sender};
 use std::time::{Duration, Instant};
 
 use egui::{Key, Modifiers};
-use rbu_core::ProviderFailure;
+use rbu_core::{CancellationToken, PortableFolderConfig, ProviderFailure};
 
+use crate::fixture::{self, Screen};
 use crate::persist::PersistService;
 use crate::state::dead_registry::{DeadRegistryState, DeadRegistryTarget};
 use crate::state::export::ExportState;
@@ -58,7 +59,7 @@ pub struct RbuApp {
     event_rx: Receiver<GuiEvent>,
     icons: IconCache,
     icon_service: IconService,
-    update_rx: Receiver<UpdateInfo>,
+    update_rx: Receiver<update::CheckResult>,
     update: Option<UpdateInfo>,
     update_ui: UpdateUiState,
     app_icon: egui::TextureHandle,
@@ -70,6 +71,7 @@ pub struct RbuApp {
     applied_theme: Option<ThemeSetting>,
     applied_dark: Option<bool>,
     scanning: bool,
+    scan_cancel: CancellationToken,
     engine_ready: bool,
     elevated: bool,
     warnings: Vec<String>,
@@ -100,7 +102,7 @@ pub struct RbuApp {
     sidebar_collapsed: bool,
     inspector_width: f32,
     classic_bcu_row_tint: bool,
-    custom_portable_folders: Vec<std::path::PathBuf>,
+    custom_portable_folders: Vec<PortableFolderConfig>,
     settings_modal_open: bool,
     inspector_last_app: Option<String>,
     treemap_height: f32,
@@ -165,9 +167,39 @@ pub struct RbuApp {
     started_at: Instant,
     /// Inspector already requested the deeper re-measure for this app id.
     inspector_partial_requested: Option<String>,
+    /// Deterministic fixture mode: no worker, icon service, or persistence.
+    fixture: bool,
 }
 
 const REVEAL_FALLBACK: Duration = Duration::from_millis(1_200);
+
+/// Services the live constructor spawns and the fixture constructor stubs.
+struct Wired {
+    command_tx: Sender<GuiCommand>,
+    event_rx: Receiver<GuiEvent>,
+    icon_service: IconService,
+    update_rx: Receiver<update::CheckResult>,
+    app_icon: egui::TextureHandle,
+    fixture: bool,
+    scan_cancel: CancellationToken,
+}
+
+fn load_app_icon(ctx: &egui::Context) -> egui::TextureHandle {
+    let data = eframe::icon_data::from_png_bytes(include_bytes!("../../../assets/rbu-64.png"))
+        .expect("bundled UI icon is a valid PNG");
+    ctx.load_texture(
+        "app-icon",
+        egui::ColorImage::from_rgba_unmultiplied(
+            [data.width as usize, data.height as usize],
+            &data.rgba,
+        ),
+        egui::TextureOptions {
+            wrap_mode: egui::TextureWrapMode::ClampToEdge,
+            mipmap_mode: Some(egui::TextureFilter::Linear),
+            ..egui::TextureOptions::LINEAR
+        },
+    )
+}
 
 /// The persisted UI state, applied before the first frame so the worker's
 /// later `Ready` event never has to overwrite (and possibly revert) it.
@@ -184,7 +216,7 @@ struct SavedUiState {
     sidebar_collapsed: bool,
     inspector_width: f32,
     classic_bcu_row_tint: bool,
-    custom_portable_folders: Vec<std::path::PathBuf>,
+    custom_portable_folders: Vec<PortableFolderConfig>,
     treemap_height: f32,
     group_by: GroupBy,
     collapsed_groups: BTreeSet<String>,
@@ -349,7 +381,6 @@ impl RbuApp {
         launch_error: Option<String>,
     ) -> Self {
         let saved = SavedUiState::from_persisted(state);
-        let saved_context_menu = saved.context_menu_enabled;
         let started_at = Instant::now();
         let mut applied_theme = None;
         let mut applied_dark = None;
@@ -360,27 +391,56 @@ impl RbuApp {
             &mut applied_dark,
         );
         cc.egui_ctx.request_repaint_after(REVEAL_FALLBACK);
-        theme::install_fonts(&cc.egui_ctx);
-        let (command_tx, event_rx) = worker::spawn(cc.egui_ctx.clone());
+        theme::install_fonts_async(&cc.egui_ctx);
+        let scan_cancel = CancellationToken::new();
+        let (command_tx, event_rx) = worker::spawn(cc.egui_ctx.clone(), scan_cancel.clone());
         let icon_service = IconService::spawn(cc.egui_ctx.clone());
         let update_rx = update::spawn_check(cc.egui_ctx.clone());
-        let app_icon = {
-            let data =
-                eframe::icon_data::from_png_bytes(include_bytes!("../../../assets/rbu-64.png"))
-                    .expect("bundled UI icon is a valid PNG");
-            cc.egui_ctx.load_texture(
-                "app-icon",
-                egui::ColorImage::from_rgba_unmultiplied(
-                    [data.width as usize, data.height as usize],
-                    &data.rgba,
-                ),
-                egui::TextureOptions {
-                    wrap_mode: egui::TextureWrapMode::ClampToEdge,
-                    mipmap_mode: Some(egui::TextureFilter::Linear),
-                    ..egui::TextureOptions::LINEAR
-                },
-            )
-        };
+        let app_icon = load_app_icon(&cc.egui_ctx);
+        Self::assemble(
+            saved,
+            restore,
+            window,
+            target,
+            launch_error,
+            Wired {
+                command_tx,
+                event_rx,
+                icon_service,
+                update_rx,
+                app_icon,
+                fixture: false,
+                scan_cancel,
+            },
+            applied_theme,
+            applied_dark,
+            started_at,
+        )
+    }
+
+    /// Shared field initialization for live and fixture instances.
+    #[allow(clippy::too_many_arguments)]
+    fn assemble(
+        saved: SavedUiState,
+        restore: Option<RestartState>,
+        window: Option<WindowPlacement>,
+        target: Option<std::path::PathBuf>,
+        launch_error: Option<String>,
+        wired: Wired,
+        applied_theme: Option<ThemeSetting>,
+        applied_dark: Option<bool>,
+        started_at: Instant,
+    ) -> Self {
+        let Wired {
+            command_tx,
+            event_rx,
+            icon_service,
+            update_rx,
+            app_icon,
+            fixture,
+            scan_cancel,
+        } = wired;
+        let saved_context_menu = saved.context_menu_enabled;
         Self {
             model: saved.model,
             theme: saved.theme,
@@ -403,6 +463,7 @@ impl RbuApp {
             applied_theme,
             applied_dark,
             scanning: false,
+            scan_cancel,
             engine_ready: false,
             exit: crate::app::ExitChoice::Stay,
             worker_lost: false,
@@ -475,7 +536,91 @@ impl RbuApp {
             revealed: false,
             started_at,
             inspector_partial_requested: None,
+            fixture,
         }
+    }
+
+    /// Build the app with deterministic fixture data. No worker, icon service,
+    /// update check, or persistence channel is created; the caller installs the
+    /// fonts (the renderer does so synchronously) and applies no host state.
+    pub fn fixture(ctx: &egui::Context, screen: Screen, theme: ThemeSetting) -> Self {
+        let mut state = fixture::persisted_state(screen);
+        state.theme = theme;
+        let saved = SavedUiState::from_persisted(state);
+        let started_at = Instant::now();
+        let mut applied_theme = None;
+        let mut applied_dark = None;
+        theme::apply(ctx, saved.theme, &mut applied_theme, &mut applied_dark);
+
+        let (command_tx, command_rx) = std::sync::mpsc::channel();
+        drop(command_rx);
+        let (event_tx, event_rx) = std::sync::mpsc::channel();
+        drop(event_tx);
+        let (request_tx, request_rx) =
+            std::sync::mpsc::channel::<crate::worker::icons::IconRequest>();
+        drop(request_rx);
+        let (result_tx, result_rx) = std::sync::mpsc::channel::<crate::worker::icons::IconResult>();
+        drop(result_tx);
+        let (update_tx, update_rx) = std::sync::mpsc::channel::<update::CheckResult>();
+        drop(update_tx);
+
+        let mut app = Self::assemble(
+            saved,
+            None,
+            None,
+            None,
+            None,
+            Wired {
+                command_tx,
+                event_rx,
+                icon_service: IconService {
+                    requests: request_tx,
+                    results: result_rx,
+                },
+                update_rx,
+                app_icon: load_app_icon(ctx),
+                fixture: true,
+                scan_cancel: CancellationToken::new(),
+            },
+            applied_theme,
+            applied_dark,
+            started_at,
+        );
+        app.model = fixture::apps_model();
+        app.apps_loaded = true;
+        app.engine_ready = true;
+        match screen {
+            Screen::AppsMain => {
+                app.tab = Tab::Applications;
+                app.show_treemap = true;
+            }
+            Screen::AppsInspector => {
+                app.tab = Tab::Applications;
+                app.show_treemap = false;
+                app.model.focus(fixture::CATALOG_APP_ID);
+            }
+            Screen::Startup => {
+                app.tab = Tab::Startup;
+                app.show_treemap = false;
+                app.startup = fixture::startup();
+            }
+            Screen::WizardProgress => {
+                app.tab = Tab::Applications;
+                app.show_treemap = false;
+                app.wizard = fixture::wizard_progress();
+            }
+            Screen::WizardLeftovers => {
+                app.tab = Tab::Applications;
+                app.show_treemap = false;
+                app.wizard = fixture::wizard_leftovers();
+            }
+            Screen::Settings => {
+                app.tab = Tab::Applications;
+                app.show_treemap = false;
+                app.settings_modal_open = true;
+            }
+        }
+        app
     }
 
     fn set_status(&mut self, text: impl Into<String>) {
@@ -497,7 +642,11 @@ impl RbuApp {
     /// Starts an application rescan, rolling the busy flag back if the worker
     /// channel is gone so idle frames are not scheduled forever.
     fn request_rescan(&mut self, bypass_cache: bool) {
+        if self.fixture {
+            return;
+        }
         self.scanning = true;
+        let cancel = self.new_scan_cancel();
         self.windows_features_loading = false;
         self.windows_updates_loading = false;
         if self
@@ -506,11 +655,53 @@ impl RbuApp {
                 include_windows_features: self.model.filters.show_windows_features,
                 include_windows_updates: self.model.filters.show_windows_updates,
                 bypass_cache,
+                cancel,
             })
             .is_err()
         {
             self.scanning = false;
             self.set_error("The engine worker is not running.");
+        }
+    }
+
+    pub(super) fn cancel_scan(&mut self) {
+        if self.scanning {
+            self.scan_cancel.abort();
+            self.set_status("Cancelling scan…");
+        }
+    }
+
+    fn new_scan_cancel(&mut self) -> CancellationToken {
+        let token = CancellationToken::new();
+        self.scan_cancel = token.clone();
+        token
+    }
+
+    pub(super) fn request_portable_folder_rescan(&mut self) -> bool {
+        let cancel = self.new_scan_cancel();
+        if self
+            .command_tx
+            .send(GuiCommand::UpdatePortableFolders {
+                folders: self.custom_portable_folders.clone(),
+                cancel,
+            })
+            .is_err()
+        {
+            self.set_error("The engine worker is not running.");
+            return false;
+        }
+        true
+    }
+
+    pub(super) fn remove_dead_registry_entries(&mut self, app_ids: Vec<String>) {
+        let cancel = self.new_scan_cancel();
+        if self
+            .command_tx
+            .send(GuiCommand::RemoveDeadRegistryEntries { app_ids, cancel })
+            .is_err()
+        {
+            self.dead_registry
+                .on_failed("The worker is not running.".into());
         }
     }
 
@@ -664,7 +855,13 @@ impl RbuApp {
         self.sync_hidden_view();
         self.drain_icon_results(&ctx);
         while let Ok(info) = self.update_rx.try_recv() {
-            self.update = Some(info);
+            match info {
+                Ok(info) => self.update = info,
+                Err(message) => {
+                    tracing::warn!(%message);
+                    self.warnings.push(message);
+                }
+            }
         }
         theme::apply_to_frame(
             ui,
@@ -768,6 +965,9 @@ impl eframe::App for RbuApp {
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        if self.fixture {
+            return;
+        }
         // The close frame normally flushes, but an exit path that never sees one
         // must still persist whatever the last frame changed.
         self.record_wizard_history();
@@ -862,6 +1062,7 @@ mod tests {
             kill_locking: true,
             quiet: false,
             backup_registry: false,
+            junk_scan_depth: rbu_core::JunkScanDepth::Advanced,
             notes: BTreeMap::from([("app-1".to_owned(), "keep".to_owned())]),
             hidden_app_ids: BTreeSet::from(["hidden-1".to_owned()]),
             protected_ids: BTreeSet::from(["protected-1".to_owned()]),
@@ -895,6 +1096,7 @@ mod tests {
                 kill_locking: true,
                 restore_point: false,
                 backup_registry: false,
+                junk_scan_depth: rbu_core::JunkScanDepth::Advanced,
             }
         );
         assert_eq!(

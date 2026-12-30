@@ -1,8 +1,11 @@
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::Arc;
 use std::thread;
 
-use crate::state::settings::{save_state, PersistedState};
+use rbu_core::ports::ElevationService;
+
+use crate::state::settings::{save_state_with_elevation, PersistedState};
 
 pub enum PersistMessage {
     Save(PersistedState),
@@ -19,6 +22,10 @@ pub struct PersistService {
 
 impl PersistService {
     pub fn spawn(path: PathBuf) -> Self {
+        Self::spawn_with_elevation(path, Arc::new(rbu_win32::Win32Elevation::new()))
+    }
+
+    pub fn spawn_with_elevation(path: PathBuf, elevation: Arc<dyn ElevationService>) -> Self {
         let (sender, receiver) = mpsc::channel();
         let (error_sender, errors) = mpsc::channel();
         let writer_path = path.clone();
@@ -26,12 +33,18 @@ impl PersistService {
             while let Ok(message) = receiver.recv() {
                 match message {
                     PersistMessage::Save(state) => {
-                        if let Err(error) = save_state(&writer_path, &state) {
+                        if let Err(error) =
+                            save_state_with_elevation(&writer_path, &state, elevation.as_ref())
+                        {
                             let _ = error_sender.send(error);
                         }
                     }
                     PersistMessage::Flush(state, done) => {
-                        let _ = done.send(save_state(&writer_path, &state));
+                        let _ = done.send(save_state_with_elevation(
+                            &writer_path,
+                            &state,
+                            elevation.as_ref(),
+                        ));
                     }
                     PersistMessage::Shutdown => break,
                 }

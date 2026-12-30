@@ -60,9 +60,54 @@ pub fn is_rbu_context_menu_command(command: &str) -> bool {
         && context_menu_command(path).as_deref() == Some(command)
 }
 
+/// Compare the complete command, including the installation directory.
+pub fn owns_context_menu_command(exe: &Path, command: &str) -> bool {
+    is_rbu_context_menu_command(command)
+        && context_menu_command(exe).is_some_and(|expected| expected.eq_ignore_ascii_case(command))
+}
+
+fn other_installation(registry: &dyn RegistryReader, exe: &Path) -> bool {
+    let Some(parent) = exe.parent() else {
+        return true;
+    };
+    for hive in [RegistryHive::Hkcu, RegistryHive::Hklm] {
+        for (path, name) in [
+            (r"Software\RBU", "OwnedPathEntry"),
+            (
+                r"Software\Microsoft\Windows\CurrentVersion\Uninstall\{7E2A9C4B-3F6D-4A18-9B57-2D8E6F1C0A93}_is1",
+                "InstallLocation",
+            ),
+        ] {
+            let key = RegistryKey::new(hive, RegistryView::Native64, path);
+            match registry.try_string_value(&key, name) {
+                Ok(Some(dir))
+                    if !dir.is_empty()
+                        && crate::util::normalize_path_key(Path::new(&dir))
+                            != crate::util::normalize_path_key(parent) =>
+                {
+                    return true
+                }
+                Err(e) if !matches!(e.code, 2 | 3) => return true,
+                _ => {}
+            }
+        }
+    }
+    CONTEXT_MENU_VERB_PATHS.iter().any(|verb| {
+        let Some(key) = context_menu_verb_key(verb) else {
+            return true;
+        };
+        match registry.try_string_value(&key.child("command"), "") {
+            Ok(Some(command)) => !owns_context_menu_command(exe, &command),
+            Err(e) => !matches!(e.code, 2 | 3),
+            _ => false,
+        }
+    })
+}
+
 /// Remove only RBU's three context-menu verbs whose command still matches
 /// RBU's exact quoted format. Returns how many verbs were removed.
 pub fn remove_rbu_context_menu_verbs(
+    exe: &Path,
     registry: &dyn RegistryReader,
     writer: &dyn RegistryWriter,
 ) -> Result<usize, String> {
@@ -77,7 +122,7 @@ pub fn remove_rbu_context_menu_verbs(
         let Some(command) = command else {
             continue;
         };
-        if !is_rbu_context_menu_command(&command) {
+        if !owns_context_menu_command(exe, &command) {
             continue;
         }
         writer
@@ -107,7 +152,7 @@ pub const GUI_STATE_FILE: &str = "gui-state.json";
 pub const GUI_STATE_TEMP_FILE: &str = "gui-state.json.tmp";
 pub const UNINSTALL_HISTORY_FILE: &str = "uninstall-history.json";
 pub const UNINSTALL_HISTORY_TEMP_FILE: &str = "uninstall-history.json.tmp";
-pub const SIGNATURE_CACHE_FILE: &str = "sig-cache.v1";
+pub const SIGNATURE_CACHE_FILE: &str = "sig-cache.v2";
 pub const STORAGE_CACHE_FILE: &str = "storage-cache.json";
 pub const STORAGE_CACHE_TEMP_FILE: &str = "storage-cache.json.tmp";
 pub const STAGING_DIR_NAME: &str = "staging";
@@ -211,12 +256,12 @@ pub fn backups_root_in(local_appdata: &Path) -> PathBuf {
     local_root_in(local_appdata).join(BACKUPS_DIR_NAME)
 }
 
-/// `%LOCALAPPDATA%\rbu\sig-cache.v1` for an explicit `%LOCALAPPDATA%` base.
+/// `%LOCALAPPDATA%\rbu\sig-cache.v2` for an explicit `%LOCALAPPDATA%` base.
 pub fn signature_cache_path_in(local_appdata: &Path) -> PathBuf {
     local_root_in(local_appdata).join(SIGNATURE_CACHE_FILE)
 }
 
-/// `%LOCALAPPDATA%\rbu\sig-cache.v1`, the optional signature cache.
+/// `%LOCALAPPDATA%\rbu\sig-cache.v2`, the optional signature cache.
 pub fn signature_cache_path() -> Option<PathBuf> {
     rbu_local_dir().map(|root| root.join(SIGNATURE_CACHE_FILE))
 }
@@ -331,13 +376,14 @@ impl CleanupRoots {
     ///
     /// A dry run previews the same target list without changing the filesystem.
     pub fn cleanup(&self, mode: CleanupMode, dry_run: bool) -> SelfCleanReport {
-        self.cleanup_with_registry(mode, dry_run, None, None)
+        self.cleanup_with_registry(Path::new(""), mode, dry_run, None, None)
     }
 
     /// Like [`Self::cleanup`], also removing RBU's opt-in HKCU context-menu
     /// verbs in `--all` mode when they still carry RBU's exact command format.
     pub fn cleanup_with_registry(
         &self,
+        exe: &Path,
         mode: CleanupMode,
         dry_run: bool,
         registry: Option<&dyn RegistryReader>,
@@ -347,8 +393,32 @@ impl CleanupRoots {
         let local_root = local_root_in(&self.local_appdata);
         let mut entries = Vec::new();
 
+        let shared = registry.is_some_and(|r| other_installation(r, exe));
         match mode {
+            mode if shared => {
+                entries.push(CleanupEntry {
+                    path: local_root,
+                    category: FootprintCategory::UserData,
+                    existed: true,
+                    removed: false,
+                    error: Some(
+                        "Shared RBU data preserved. Another installation may own it.".into(),
+                    ),
+                });
+                if mode == CleanupMode::All {
+                    if let (Some(registry), Some(writer)) = (registry, writer) {
+                        clean_context_menu_verbs(exe, registry, writer, dry_run, &mut entries);
+                    }
+                }
+            }
             CleanupMode::CacheOnly => {
+                clean_file(
+                    &local_root.join("sig-cache.v1"),
+                    &local_root,
+                    FootprintCategory::RuntimeCache,
+                    dry_run,
+                    &mut entries,
+                );
                 clean_file(
                     &signature_cache_path_in(&self.local_appdata),
                     &local_root,
@@ -406,7 +476,7 @@ impl CleanupRoots {
                     &mut entries,
                 );
                 if let (Some(registry), Some(writer)) = (registry, writer) {
-                    clean_context_menu_verbs(registry, writer, dry_run, &mut entries);
+                    clean_context_menu_verbs(exe, registry, writer, dry_run, &mut entries);
                 }
             }
         }
@@ -427,6 +497,7 @@ impl CleanupRoots {
 /// RBU's expected quoted format. Parent `shell`, `*`, `Directory`, `lnkfile`
 /// and unrelated subkeys are never touched.
 fn clean_context_menu_verbs(
+    exe: &Path,
     registry: &dyn RegistryReader,
     writer: &dyn RegistryWriter,
     dry_run: bool,
@@ -442,7 +513,7 @@ fn clean_context_menu_verbs(
             Ok(None) => continue,
             Err(_) => continue,
         };
-        if !is_rbu_context_menu_command(&command) {
+        if !owns_context_menu_command(exe, &command) {
             continue;
         }
         let display = PathBuf::from(format!(r"HKCU\Software\Classes\{verb}"));
@@ -772,7 +843,7 @@ mod tests {
         );
         assert_eq!(
             signature_cache_path_in(local),
-            Path::new(r"C:\Users\ana\AppData\Local\rbu\sig-cache.v1")
+            Path::new(r"C:\Users\ana\AppData\Local\rbu\sig-cache.v2")
         );
         assert_eq!(
             storage_cache_path_in(local),
@@ -1094,13 +1165,18 @@ mod tests {
                 mismatched_key.clone(),
                 vec![string_value(
                     "",
-                    r#""C:\Other\other.exe" --target-path "%1""#,
+                    r#""C:\Other\rbu-gui.exe" --target-path "%1""#,
                 )],
             )
             .with_key(unrelated_key, vec![string_value("", &owned_command)]);
         let roots = roots();
         let writer = RecordingWriter::default();
+        let saved = gui_state_path_in(&roots.roots.appdata);
+        let backup = backups_root_in(&roots.roots.local_appdata).join("other.reg");
+        write(&saved, "other");
+        write(&backup, "backup");
         let dry = roots.roots.cleanup_with_registry(
+            Path::new(owned),
             CleanupMode::All,
             true,
             Some(&registry),
@@ -1120,11 +1196,14 @@ mod tests {
         }));
 
         let report = roots.roots.cleanup_with_registry(
+            Path::new(owned),
             CleanupMode::All,
             false,
             Some(&registry),
             Some(&writer),
         );
+        assert!(saved.exists() && backup.exists());
+        assert!(report.has_failures());
         let deleted = writer.0.lock().unwrap();
         assert_eq!(
             deleted.len(),

@@ -82,7 +82,7 @@ const
   OwnedPathValueName = 'OwnedPathEntry';
   SignatureCacheFile = 'sig-cache.v1';
   StorageCacheFile = 'storage-cache.json';
-  UpdateTempPrefix = 'rbu-update-';
+  CurrentSignatureCacheFile = 'sig-cache.v2';
   ReparsePointAttribute = $400;
 
 var
@@ -426,6 +426,12 @@ begin
 
   Entry := ExpandConstant('{app}');
   OwnedEntry := ReadOwnedPathEntry(RootKey);
+  // Never claim or remove another installation's PATH entry.
+  if (OwnedEntry <> '') and (not SamePathEntry(OwnedEntry, Entry)) then
+  begin
+    Log('Leaving another RBU installation PATH entry intact');
+    Exit;
+  end;
   NewValue := Value;
   NewOwnedEntry := OwnedEntry;
 
@@ -445,12 +451,6 @@ begin
   begin
     if Trim(OwnedEntry) = '' then
     begin
-      NewOwnedEntry := '';
-    end
-    else if not SamePathEntry(OwnedEntry, Entry) then
-    begin
-      if PathContains(NewValue, OwnedEntry) then
-        NewValue := RemovePathEntry(NewValue, OwnedEntry);
       NewOwnedEntry := '';
     end;
 
@@ -598,62 +598,19 @@ begin
     RemoveDir(Path);
 end;
 
-procedure RemoveOwnedTempEntries(const Root: String);
+function OtherInstall(const Root: Integer): Boolean;
 var
-  FindRec: TFindRec;
-  EntryName, EntryPath: String;
+  Dir, Tasks: String;
+  HasTasks: Boolean;
 begin
-  if Root = '' then
-    Exit;
-  if not FindFirst(AddBackslash(Root) + UpdateTempPrefix + '*', FindRec) then
-    Exit;
-  try
-    repeat
-      EntryName := FindRec.Name;
-      if (Length(EntryName) > Length(UpdateTempPrefix)) and
-         (CompareText(Copy(EntryName, 1, Length(UpdateTempPrefix)), UpdateTempPrefix) = 0) then
-      begin
-        EntryPath := AddBackslash(Root) + EntryName;
-        if (FindRec.Attributes and ReparsePointAttribute) <> 0 then
-        begin
-          if (FindRec.Attributes and FILE_ATTRIBUTE_DIRECTORY) <> 0 then
-          begin
-            if not RemoveDir(EntryPath) then
-              Log('Could not remove updater reparse entry: ' + EntryPath);
-          end
-          else if not DeleteFile(EntryPath) then
-            Log('Could not remove updater reparse entry: ' + EntryPath);
-        end
-        else if (FindRec.Attributes and FILE_ATTRIBUTE_DIRECTORY) <> 0 then
-          RemoveOwnedTree(EntryPath)
-        else
-          DeleteFile(EntryPath);
-      end;
-    until not FindNext(FindRec);
-  finally
-    FindClose(FindRec);
-  end;
+  Dir := ReadOwnedPathEntry(Root);
+  Result := (Dir <> '') and (not SamePathEntry(Dir, ExpandConstant('{app}')));
+  if Result then Exit;
+  if ReadPreviousInstall(Root, RbuUninstallKey, Dir, Tasks, HasTasks) then
+    Result := (Dir <> '') and (not SamePathEntry(Dir, ExpandConstant('{app}')));
 end;
 
-procedure CleanupLegacyTempUpdaters;
-var
-  LocalTemp: String;
-begin
-  // Never sweep shared/elevated %TMP% (e.g. C:\Windows\Temp) from Pascal Script
-  // without handle pinning. Only clean the current user's LocalAppData\Temp
-  // when running unelevated.
-  if IsAdminInstallMode or IsAdmin then
-    Exit;
-  LocalTemp := AddBackslash(ExpandConstant('{localappdata}')) + 'Temp';
-  if IsReparsePoint(LocalTemp) then
-  begin
-    Log('Refusing to clean a reparse-point Temp root: ' + LocalTemp);
-    Exit;
-  end;
-  RemoveOwnedTempEntries(LocalTemp);
-end;
-
-procedure CleanupExplorerContextMenu;
+procedure CleanupExplorerContextMenu(var SharedData: Boolean);
 var
   Verbs: array[0..2] of String;
   I: Integer;
@@ -668,9 +625,13 @@ begin
     SubKey := Verbs[I];
     if RegQueryStringValue(HKCU, SubKey + '\command', '', CommandValue) then
     begin
-      if CompareText(Trim(CommandValue), ExpectedCommand) = 0 then
-        RegDeleteKeyIncludingSubkeys(HKCU, SubKey);
-    end;
+      if CompareText(CommandValue, ExpectedCommand) = 0 then
+        RegDeleteKeyIncludingSubkeys(HKCU, SubKey)
+      else
+        SharedData := True;
+    end
+    else if RegKeyExists(HKCU, SubKey) then
+      SharedData := True;
   end;
 end;
 
@@ -684,7 +645,8 @@ begin
     Log('Refusing to clean a reparse-point Local AppData root: ' + LocalRoot)
   else
   begin
-    RemoveOwnedTree(LocalRoot + '\staging');
+    // Only the updater can establish whether a staging lease is abandoned.
+    DeleteFile(LocalRoot + '\' + CurrentSignatureCacheFile);
     DeleteFile(LocalRoot + '\' + SignatureCacheFile);
     DeleteFile(LocalRoot + '\' + StorageCacheFile);
     DeleteFile(LocalRoot + '\' + StorageCacheFile + '.tmp');
@@ -716,7 +678,7 @@ end;
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
 var
   LocalRoot, RoamingRoot: String;
-  PurgeData: Boolean;
+  PurgeData, SharedData: Boolean;
 begin
   if CurUninstallStep <> usUninstall then
     Exit;
@@ -726,8 +688,13 @@ begin
   else
     ReconcilePath(HKCU, EnvironmentKeyHKCU, False);
 
-  CleanupExplorerContextMenu;
-  CleanupLegacyTempUpdaters;
+  SharedData := OtherInstall(HKCU) or OtherInstall(HKLM);
+  CleanupExplorerContextMenu(SharedData);
+  if SharedData then
+  begin
+    Log('Preserving shared RBU settings, caches and backups');
+    Exit;
+  end;
 
   LocalRoot := RbuLocalRoot;
   RoamingRoot := RbuRoamingRoot;
@@ -743,15 +710,22 @@ begin
       PurgeData := True;
   end;
 
+  CleanupRuntimeLeftovers;
   if PurgeData then
   begin
-    RemoveOwnedTree(RoamingRoot);
-    RemoveOwnedTree(LocalRoot);
-  end
-  else
-  begin
-    CleanupRuntimeLeftovers;
-    RemoveEmptyOwnedDir(RoamingRoot);
-    RemoveEmptyOwnedDir(LocalRoot);
+    if not IsReparsePoint(RoamingRoot) then
+    begin
+      DeleteFile(RoamingRoot + '\gui-state.json');
+      DeleteFile(RoamingRoot + '\uninstall-history.json');
+      RemoveOwnedTree(RoamingRoot + '\logs');
+    end;
+    if not IsReparsePoint(LocalRoot) then
+    begin
+      RemoveOwnedTree(LocalRoot + '\backups');
+      RemoveOwnedTree(LocalRoot + '\startup-backups');
+      RemoveOwnedTree(LocalRoot + '\logs');
+    end;
   end;
+  RemoveEmptyOwnedDir(RoamingRoot);
+  RemoveEmptyOwnedDir(LocalRoot);
 end;

@@ -59,11 +59,13 @@ pub use heuristics::InstallerHeuristics;
 pub use hooks::{run_hook, validate_hook, HookConfig, HookOutcome, HookPhase};
 pub use junk::{
     CleanupEngine, CleanupOptions, CleanupReport, CleanupResult, CleanupStatus, CleanupSummary,
-    JunkCandidate, JunkFailure, JunkKind, JunkReport, JunkScanner, ScheduledOnRebootSummary,
+    JunkCandidate, JunkFailure, JunkKind, JunkReport, JunkScanDepth, JunkScanner,
+    ScanWarningReason, ScheduledOnRebootSummary,
 };
 pub use model::{
     AppEntry, AppSource, Architecture, CertificateStatus, DiscoveryReport, InstallerType,
-    ProviderFailure, QuietSupport,
+    LocalUninstallerCandidate, PortableFolderConfig, ProviderFailure, QuietSupport, SignatureInfo,
+    PORTABLE_DEFAULT_DEPTH, PORTABLE_MAX_DEPTH,
 };
 pub use paths::SystemPaths;
 pub use ports::{

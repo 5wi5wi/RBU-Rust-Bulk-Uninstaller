@@ -1,4 +1,4 @@
-use rbu_core::JunkReport;
+use rbu_core::{JunkReport, JunkScanDepth};
 
 use crate::cli::ScanJunkArgs;
 use crate::context::Context;
@@ -29,7 +29,9 @@ pub fn run(args: ScanJunkArgs, context: &Context) -> Result<ExitStatus, CommandE
         .into_iter()
         .filter(|entry| entry.id != app.id)
         .collect();
-    let report = context.junk_scanner().scan(&uninstalled, &remaining);
+    let report = context
+        .junk_scanner(args.junk_depth)
+        .scan(&uninstalled, &remaining);
     let candidates: Vec<_> = report
         .candidates
         .into_iter()
@@ -44,7 +46,14 @@ pub fn run(args: ScanJunkArgs, context: &Context) -> Result<ExitStatus, CommandE
         return output::print_json(&report, true).map(|()| ExitStatus::Success);
     }
 
-    let mut text = String::from("CONFIDENCE\tREVIEW\tKIND\tDISPLAY\tTARGET\tSIZE\tREASON\n");
+    for failure in &report.failures {
+        eprintln!("warning: {}: {}", failure.label, failure.message);
+    }
+    output::print_text(&render_text(&report, args.junk_depth)).map(|()| ExitStatus::Success)
+}
+
+fn render_text(report: &JunkReport, depth: JunkScanDepth) -> String {
+    let mut text = String::from("CONFIDENCE\tREVIEW\tKIND\tDISPLAY\tTARGET\tSIZE\tMATCH\tREASON\n");
     for candidate in &report.candidates {
         let target = candidate
             .path
@@ -59,7 +68,7 @@ pub fn run(args: ScanJunkArgs, context: &Context) -> Result<ExitStatus, CommandE
             })
             .unwrap_or_default();
         text.push_str(&format!(
-            "{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
+            "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
             candidate.confidence.label(),
             if candidate.requires_review {
                 "review"
@@ -73,12 +82,67 @@ pub fn run(args: ScanJunkArgs, context: &Context) -> Result<ExitStatus, CommandE
                 .size_bytes
                 .map(|size| size.to_string())
                 .unwrap_or_else(|| "-".into()),
+            output::cell(&candidate.match_reason),
             output::cell(&candidate.reasons.join("; ")),
         ));
     }
-    for failure in &report.failures {
-        eprintln!("warning: {}: {}", failure.label, failure.message);
+    text.push_str(&format!(
+        "\n{} candidate(s) at {} depth\n",
+        report.candidates.len(),
+        depth
+    ));
+    text
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rbu_core::{JunkCandidate, JunkKind};
+
+    fn candidate() -> JunkCandidate {
+        JunkCandidate {
+            id: "junk:test".into(),
+            app_ids: vec!["app".into()],
+            kind: JunkKind::InstallDirectory,
+            path: Some(std::path::PathBuf::from(r"C:\Program Files\Demo")),
+            registration: None,
+            curated: None,
+            registry_key: None,
+            target: None,
+            display: "Demo".into(),
+            size_bytes: Some(1024),
+            file_count: Some(1),
+            contents: None,
+            confidence: rbu_core::ConfidenceLevel::VeryGood,
+            match_reason: "Exact install directory of Demo.".into(),
+            exact_auto_select: true,
+            hard_blocked: false,
+            reasons: vec!["exact install location of removed app".into()],
+            selected_by_default: true,
+            requires_review: false,
+            public_launcher: false,
+            manual_only: false,
+            reparse_point: false,
+        }
     }
-    text.push_str(&format!("\n{} candidate(s)\n", report.candidates.len()));
-    output::print_text(&text).map(|()| ExitStatus::Success)
+
+    #[test]
+    fn text_output_names_the_depth_and_match_reason() {
+        let report = JunkReport {
+            candidates: vec![candidate()],
+            failures: Vec::new(),
+        };
+        let text = render_text(&report, JunkScanDepth::Advanced);
+        assert!(text.contains("MATCH"), "{text}");
+        assert!(text.contains("Exact install directory of Demo."), "{text}");
+        assert!(text.contains("1 candidate(s) at advanced depth"), "{text}");
+    }
+
+    #[test]
+    fn json_always_serializes_match_reason_even_when_empty() {
+        let mut candidate = candidate();
+        candidate.match_reason.clear();
+        let json = serde_json::to_string(&candidate).unwrap();
+        assert!(json.contains("\"match_reason\":\"\""), "{json}");
+    }
 }

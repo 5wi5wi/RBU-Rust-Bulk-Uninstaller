@@ -23,14 +23,16 @@ pub(super) const PUBLISHER_MIN: f32 = 64.0;
 pub(super) const PUBLISHER_MAX: f32 = 480.0;
 pub(super) const VERSION_MIN: f32 = 64.0;
 pub(super) const VERSION_MAX: f32 = 480.0;
-pub(super) const SIZE_MIN: f32 = 64.0;
-pub(super) const SIZE_INITIAL: f32 = 90.0;
+/// `~999.9 MB` in 11.5px mono plus the 18px right gutter, with font slack.
+pub(super) const SIZE_MIN: f32 = 104.0;
+pub(super) const SIZE_INITIAL: f32 = 112.0;
 pub(super) const SIZE_MAX: f32 = 480.0;
 /// Right-hand gutter between the right-aligned Size and the Install date cell.
 /// Shared with the history table so both size columns line up.
 pub(crate) const SIZE_GUTTER: f32 = 18.0;
-pub(super) const INSTALL_DATE_MIN: f32 = 64.0;
-pub(super) const INSTALL_DATE_INITIAL: f32 = 88.0;
+/// `~2026-12-31` in 11.5px mono, with font slack.
+pub(super) const INSTALL_DATE_MIN: f32 = 88.0;
+pub(super) const INSTALL_DATE_INITIAL: f32 = 96.0;
 pub(super) const INSTALL_DATE_MAX: f32 = 480.0;
 /// Wide enough for `Windows feature` plus pill padding and cell air.
 pub(super) const SOURCE_MIN: f32 = 120.0;

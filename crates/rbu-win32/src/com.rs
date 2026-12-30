@@ -6,8 +6,15 @@
 //! worker also owns the reused `IShellLinkW` instance and its scratch buffer.
 
 use std::cell::RefCell;
+use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::sync::mpsc::{self, Sender};
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
+use windows::Win32::Foundation::{HANDLE, WAIT_FAILED};
+use windows::Win32::System::Threading::{CreateEventW, SetEvent, INFINITE};
+use windows::Win32::UI::WindowsAndMessaging::{
+    DispatchMessageW, MsgWaitForMultipleObjectsEx, PeekMessageW, TranslateMessage, MSG,
+    MWMO_INPUTAVAILABLE, PM_REMOVE, QS_ALLINPUT, WM_QUIT,
+};
 
 use windows::core::{IUnknown, Interface};
 use windows::Win32::Foundation::{S_FALSE, S_OK};
@@ -19,10 +26,8 @@ use windows::Win32::UI::Shell::{IShellLinkW, ShellLink};
 
 use crate::error::Win32Error;
 
-/// Balances a successful `CoInitializeEx` on the thread that owns it when the
-/// worker exits normally. Release builds abort on panic, so the OS reclaims the
-/// apartment instead of running this guard.
-pub(crate) struct ApartmentGuard;
+/// Thread-affine, including when a job unwinds.
+pub(crate) struct ApartmentGuard(std::marker::PhantomData<std::rc::Rc<()>>);
 
 impl Drop for ApartmentGuard {
     fn drop(&mut self) {
@@ -35,11 +40,17 @@ impl Drop for ApartmentGuard {
 
 /// Initializes an STA on the calling (fresh) thread; the guard uninitializes.
 pub(crate) fn init_apartment() -> Result<ApartmentGuard, Win32Error> {
+    init_with(COINIT_APARTMENTTHREADED)
+}
+pub(crate) fn init_mta() -> Result<ApartmentGuard, Win32Error> {
+    init_with(windows::Win32::System::Com::COINIT_MULTITHREADED)
+}
+fn init_with(mode: windows::Win32::System::Com::COINIT) -> Result<ApartmentGuard, Win32Error> {
     // SAFETY: callers use this only on a fresh thread that has not yet joined
     // an apartment, so `CoInitializeEx` cannot race a conflicting mode.
-    let result = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+    let result = unsafe { CoInitializeEx(None, mode) };
     if result == S_OK || result == S_FALSE {
-        return Ok(ApartmentGuard);
+        return Ok(ApartmentGuard(std::marker::PhantomData));
     }
     Err(Win32Error::Windows {
         code: result.0,
@@ -54,37 +65,78 @@ pub(crate) fn init_apartment() -> Result<ApartmentGuard, Win32Error> {
 /// reply channel, so dropping it (panic or shutdown) unblocks the caller.
 type Job = Box<dyn FnOnce() + Send + 'static>;
 
-/// Lazily start the STA worker and return its job sender.
-fn worker() -> Result<&'static Sender<Job>, Win32Error> {
-    static WORKER: OnceLock<Result<Sender<Job>, String>> = OnceLock::new();
+struct Worker {
+    jobs: Sender<Job>,
+    ready: Arc<OwnedHandle>,
+}
+
+fn pump_messages() -> bool {
+    let mut msg = MSG::default();
+    // Bound a batch so that a busy UI cannot starve the job queue.
+    for _ in 0..64 {
+        // SAFETY: messages are retrieved and dispatched on the owning STA.
+        unsafe {
+            if !PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                break;
+            }
+            if msg.message == WM_QUIT {
+                return false;
+            }
+            let _ = TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+    }
+    true
+}
+
+fn worker() -> Result<&'static Worker, Win32Error> {
+    static WORKER: OnceLock<Result<Worker, String>> = OnceLock::new();
     WORKER
         .get_or_init(|| {
             let (sender, receiver) = mpsc::channel::<Job>();
-            let spawned = std::thread::Builder::new()
+            // SAFETY: transfer sole ownership of a new unnamed auto-reset event.
+            let ready = Arc::new(unsafe {
+                OwnedHandle::from_raw_handle(
+                    CreateEventW(None, false, false, None)
+                        .map_err(|e| e.to_string())?
+                        .0,
+                )
+            });
+            let event = ready.clone();
+            std::thread::Builder::new()
                 .name("rbu-com-sta".into())
                 .spawn(move || {
-                    // SAFETY: this is a fresh thread that has not called any
-                    // COM API, so it cannot already be in an apartment. The
-                    // guard releases the apartment when the loop exits.
-                    let result = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
-                    if result != S_OK && result != S_FALSE {
-                        // Drop queued jobs so every waiting caller observes a
-                        // closed reply channel instead of blocking forever.
-                        drop(receiver);
-                        return;
+                    let Ok(_guard) = init_apartment() else { return };
+                    let handles = [HANDLE(event.as_raw_handle())];
+                    while pump_messages() {
+                        match receiver.try_recv() {
+                            Ok(job) => {
+                                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(job));
+                            }
+                            Err(mpsc::TryRecvError::Disconnected) => break,
+                            Err(mpsc::TryRecvError::Empty) => {
+                                // SAFETY: event remains alive and messages are pumped above.
+                                let result = unsafe {
+                                    MsgWaitForMultipleObjectsEx(
+                                        Some(&handles),
+                                        INFINITE,
+                                        QS_ALLINPUT,
+                                        MWMO_INPUTAVAILABLE,
+                                    )
+                                };
+                                if result == WAIT_FAILED {
+                                    break;
+                                }
+                            }
+                        }
                     }
-                    let _guard = ApartmentGuard;
-                    while let Ok(job) = receiver.recv() {
-                        // In unwinding builds (tests) a panicking job must not
-                        // take the whole worker down; dropping its reply channel
-                        // propagates the failure. Release builds abort on panic.
-                        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(job));
-                    }
-                });
-            match spawned {
-                Ok(_) => Ok(sender),
-                Err(error) => Err(format!("failed to spawn COM STA thread: {error}")),
-            }
+                    SHELL_LINK.with(|link| drop(link.take()));
+                })
+                .map_err(|e| e.to_string())?;
+            Ok(Worker {
+                jobs: sender,
+                ready,
+            })
         })
         .as_ref()
         .map_err(|message| Win32Error::Message(message.clone()))
@@ -100,9 +152,15 @@ where
     let job: Job = Box::new(move || {
         let _ = reply.send(work());
     });
-    worker()?
+    let worker = worker()?;
+    worker
+        .jobs
         .send(job)
         .map_err(|_| Win32Error::Message("COM STA thread is not running".into()))?;
+    // SAFETY: the worker owns the event for its entire lifetime.
+    unsafe {
+        SetEvent(HANDLE(worker.ready.as_raw_handle()))?;
+    }
     response
         .recv()
         .map_err(|_| Win32Error::Message("COM STA work did not complete".into()))?
@@ -206,5 +264,30 @@ mod tests {
         })
         .unwrap();
         assert_eq!(first, second, "the same buffer allocation is reused");
+    }
+
+    #[test]
+    fn sta_pumps_messages_between_jobs() {
+        use windows::Win32::Foundation::{LPARAM, WPARAM};
+        use windows::Win32::UI::WindowsAndMessaging::{PostThreadMessageW, PM_NOREMOVE, WM_APP};
+        let posted = with_sta(|| {
+            // SAFETY: post a private message without pointers to this STA only.
+            unsafe {
+                let id = windows::Win32::System::Threading::GetCurrentThreadId();
+                PostThreadMessageW(id, WM_APP + 17, WPARAM(0), LPARAM(0))?;
+            }
+            Ok(true)
+        })
+        .unwrap();
+        assert!(posted);
+        assert!(with_sta(|| {
+            let mut msg = MSG::default();
+            // SAFETY: msg is a valid out parameter on this thread.
+            Ok(
+                !unsafe { PeekMessageW(&mut msg, None, WM_APP + 17, WM_APP + 17, PM_NOREMOVE) }
+                    .as_bool(),
+            )
+        })
+        .unwrap());
     }
 }

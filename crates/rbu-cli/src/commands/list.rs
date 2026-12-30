@@ -20,12 +20,17 @@ pub fn run(args: ListArgs, context: &Context) -> Result<ExitStatus, CommandError
     }
 
     let options = list_discovery_options(&args, context.verifies_signatures());
+    let portable = args.portable.folder_configs();
     let report = context
-        .discovery_with_options(
+        .discovery_with_portable(
+            &portable,
             options.include_windows_features,
             options.include_windows_updates,
         )
         .discover();
+    if context.scan_cancelled() {
+        return Err(CommandError::fatal("Scan cancelled.", args.json));
+    }
     for failure in &report.failures {
         eprintln!("warning: {}: {}", failure.provider, failure.message);
     }
@@ -210,6 +215,7 @@ mod tests {
             unsigned_only: false,
             sort: None,
             desc: false,
+            portable: Default::default(),
             json: false,
         }
     }
@@ -467,5 +473,53 @@ mod tests {
         );
         assert!(!updates.include_windows_features);
         assert!(updates.include_windows_updates);
+    }
+
+    #[test]
+    fn signature_status_distinguishes_revocation_policy() {
+        assert_eq!(
+            serde_json::to_value(CertificateStatus::Valid).unwrap(),
+            "valid_offline"
+        );
+        assert_eq!(
+            serde_json::to_value(CertificateStatus::ValidWithRevocation).unwrap(),
+            "valid_with_revocation"
+        );
+        assert_eq!(
+            serde_json::from_str::<CertificateStatus>(r#""valid""#).unwrap(),
+            CertificateStatus::Valid
+        );
+    }
+
+    #[test]
+    fn json_app_entries_include_signature_identity_fields() {
+        let unsigned = app("unsigned", "Unsigned");
+        let mut signed = app("signed", "Signed");
+        signed.certificate_status = CertificateStatus::Tampered;
+        signed.certificate_signer = Some("Contoso Ltd".to_owned());
+        signed.certificate_catalog_signed = true;
+        let report = rbu_core::DiscoveryReport {
+            apps: vec![signed, unsigned],
+            failures: Vec::new(),
+        };
+
+        let json = serde_json::to_string(&report).expect("serialize report");
+        assert!(
+            json.contains(r#""certificate_status":"tampered""#),
+            "{json}"
+        );
+        assert!(
+            json.contains(r#""certificate_signer":"Contoso Ltd""#),
+            "{json}"
+        );
+        assert!(
+            json.contains(r#""certificate_catalog_signed":true"#),
+            "{json}"
+        );
+        assert!(json.contains(r#""certificate_signer":null"#), "{json}");
+        assert!(
+            json.contains(r#""certificate_catalog_signed":false"#),
+            "{json}"
+        );
     }
 }

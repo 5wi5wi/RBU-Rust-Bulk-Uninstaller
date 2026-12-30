@@ -241,6 +241,7 @@ pub(super) fn show(
 
     if queue_finished {
         let failed_count = wizard.failed_results().count();
+        let skipped_count = wizard.skipped_results().count();
         let succeeded = wizard.succeeded_count();
         let dead_failed = wizard.dead_registry_failed_ids(dead);
         if failed_count > 0 {
@@ -271,7 +272,41 @@ pub(super) fn show(
                 }
             });
             ui.add_space(6.0);
-        } else if succeeded == 0 {
+        }
+        if skipped_count > 0 {
+            let message = if succeeded == 0 && failed_count == 0 {
+                format!(
+                    "{skipped_count} uninstall(s) were skipped. No applications were uninstalled; leftovers were not scanned."
+                )
+            } else {
+                format!("{skipped_count} uninstall(s) were skipped.")
+            };
+            notice(ui, Tone::Warning, &message);
+            ui.add_space(4.0);
+            card(ui, |ui| {
+                for result in wizard.skipped_results() {
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(format!(
+                                "{} — {}",
+                                result.display_name,
+                                result.message.as_deref().unwrap_or("skipped")
+                            ))
+                            .size(12.0)
+                            .color(tokens.text_muted),
+                        )
+                        .truncate(),
+                    )
+                    .on_hover_text(format!(
+                        "{} — {}",
+                        result.display_name,
+                        result.message.as_deref().unwrap_or("skipped")
+                    ));
+                }
+            });
+            ui.add_space(6.0);
+        }
+        if failed_count == 0 && skipped_count == 0 && succeeded == 0 {
             notice(
                 ui,
                 Tone::Warning,
@@ -357,39 +392,53 @@ pub(super) fn show(
 
     if !wizard.results.is_empty() {
         ui.add_space(8.0);
-        card(ui, |ui| {
-            section_title(ui, "Results");
-            ui.add_space(4.0);
-            egui::Grid::new("wizard-results")
-                .num_columns(3)
-                .spacing([12.0, 4.0])
-                .show(ui, |ui| {
-                    for result in &wizard.results {
-                        // A result without a message still needs a tooltip: an
-                        // empty string pops an empty tooltip frame.
-                        let tooltip = result
-                            .message
-                            .as_deref()
-                            .filter(|message| !message.is_empty())
-                            .unwrap_or_else(|| status_label(result.status));
-                        badge(
-                            ui,
-                            status_label(result.status),
-                            status_tone(result.status),
-                            tooltip,
-                        );
-                        ui.label(&result.display_name);
-                        ui.label(
-                            RichText::new(result_detail(result))
-                                .size(11.0)
-                                .color(tokens.text_muted),
-                        );
-                        ui.end_row();
-                    }
-                });
-        });
+        results_card(ui, wizard);
     }
     remove_dead
+}
+
+fn results_card(ui: &mut Ui, wizard: &WizardState) {
+    let tokens = *theme::tokens(ui);
+    card(ui, |ui| {
+        section_title(ui, "Results");
+        ui.add_space(4.0);
+        let spacing = 12.0;
+        let column_width = ((ui.available_width() - spacing * 2.0) / 3.0).max(1.0);
+        egui::Grid::new("wizard-results")
+            .num_columns(3)
+            .spacing([spacing, 4.0])
+            .max_col_width(column_width)
+            .show(ui, |ui| {
+                for result in &wizard.results {
+                    // A result without a message still needs a tooltip: an
+                    // empty string pops an empty tooltip frame.
+                    let tooltip = result
+                        .message
+                        .as_deref()
+                        .filter(|message| !message.is_empty())
+                        .unwrap_or_else(|| status_label(result.status));
+                    badge(
+                        ui,
+                        status_label(result.status),
+                        status_tone(result.status),
+                        tooltip,
+                    );
+                    ui.add(egui::Label::new(&result.display_name).truncate())
+                        .on_hover_text(&result.display_name);
+                    let detail = result_detail(result);
+                    let label = ui.add(
+                        egui::Label::new(
+                            RichText::new(&detail).size(11.0).color(tokens.text_muted),
+                        )
+                        .truncate(),
+                    );
+                    if !detail.is_empty() {
+                        label.on_hover_text(detail);
+                    }
+                    ui.end_row();
+                }
+            });
+    });
 }
 
 #[cfg(test)]
@@ -569,5 +618,126 @@ mod tests {
             rx.try_recv(),
             Ok(GuiCommand::QueueControl(QueueControl::Abort))
         ));
+    }
+
+    fn completed_wizard(result: QueueResult) -> WizardState {
+        let mut wizard = WizardState::default();
+        wizard.open(vec![AppEntry::new(
+            result.app_id.clone(),
+            result.display_name.clone(),
+            AppSource::Registry,
+        )]);
+        wizard.begin_options();
+        wizard.start();
+        wizard.apply_event(rbu_core::QueueEvent::Started {
+            total: 1,
+            dry_run: false,
+        });
+        wizard.apply_event(rbu_core::QueueEvent::AppFinished {
+            result: result.clone(),
+        });
+        wizard.apply_event(rbu_core::QueueEvent::Finished {
+            summary: rbu_core::QueueSummary {
+                results: vec![result],
+                aborted: false,
+            },
+        });
+        wizard
+    }
+
+    #[test]
+    fn results_card_never_widens_past_the_wizard_column() {
+        use crate::state::settings::ThemeSetting;
+        use crate::test_support::{paint, text_past, texts, THEMES};
+        use crate::ui::wizard_ui::WIZARD_MAX_WIDTH;
+        use rbu_core::{InstallerType, QueueItemStatus, QueueResult};
+        let long_path = format!(
+            r"uninstaller not found: C:\{}Uninstall App.exe",
+            r"very-long-folder-name\".repeat(12)
+        );
+        assert!(long_path.len() > 260);
+        for theme in THEMES {
+            for (width, height) in [(1280.0, 800.0), (960.0, 600.0)] {
+                let result = QueueResult {
+                    app_id: "demo".into(),
+                    display_name: "Example Agent".into(),
+                    installer_type: InstallerType::Unknown,
+                    status: QueueItemStatus::Failed,
+                    exit_code: None,
+                    attempts: 1,
+                    message: Some(long_path.clone()),
+                };
+                let mut wizard = completed_wizard(result);
+                let (commands, _rx) = std::sync::mpsc::channel();
+                let shapes = paint(width, height, theme, |ui| {
+                    ui.set_min_size(ui.available_size());
+                    crate::ui::wizard_ui::show(ui, &mut wizard, &commands, false, &BTreeSet::new());
+                });
+                let labels = texts(&shapes);
+                let results = labels
+                    .iter()
+                    .find(|(text, _)| text == "Results")
+                    .expect("results heading paints")
+                    .1;
+                let tokens = theme::tokens_for(theme == ThemeSetting::Dark);
+                let card = shapes
+                    .iter()
+                    .filter_map(|clipped| match &clipped.shape {
+                        egui::Shape::Rect(rect)
+                            if rect.fill == tokens.surface
+                                && rect.stroke.color == tokens.border
+                                && rect.rect.contains(results.center()) =>
+                        {
+                            Some(rect.rect)
+                        }
+                        _ => None,
+                    })
+                    .min_by(|left, right| left.width().total_cmp(&right.width()))
+                    .expect("results card paints");
+                let column_width = width.min(WIZARD_MAX_WIDTH);
+                assert!(
+                    card.width() <= column_width + 0.5,
+                    "{theme:?} {width}x{height}: results card escaped the {column_width}px column: {card:?}"
+                );
+                let column_left = (width - column_width) * 0.5;
+                let column_right = column_left + column_width;
+                assert!(
+                    text_past(&shapes, column_right).is_empty(),
+                    "{theme:?} {width}x{height}: text escaped the wizard column"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn skipped_results_render_as_a_neutral_notice_not_a_failure() {
+        use crate::test_support::{paint, texts, THEMES};
+        use rbu_core::{InstallerType, QueueItemStatus, QueueResult};
+        let mut skipped = QueueResult::new(
+            "demo",
+            "Example Agent",
+            InstallerType::Unknown,
+            QueueItemStatus::Skipped,
+        );
+        skipped.message = Some("Already removed by earlier uninstall in this queue".into());
+        for theme in THEMES {
+            let mut wizard = completed_wizard(skipped.clone());
+            let (commands, _rx) = std::sync::mpsc::channel();
+            let labels = texts(&paint(960.0, 600.0, theme, |ui| {
+                ui.set_min_size(ui.available_size());
+                crate::ui::wizard_ui::show(ui, &mut wizard, &commands, false, &BTreeSet::new());
+            }));
+            assert!(
+                labels.iter().any(|(text, _)| text.contains("were skipped")),
+                "{theme:?}: skipped summary is missing"
+            );
+            assert!(labels.iter().any(|(text, _)| {
+                text.contains("Already removed by earlier uninstall in this queue")
+            }));
+            assert!(!labels
+                .iter()
+                .any(|(text, _)| text.contains("uninstall(s) failed")));
+            assert!(!labels.iter().any(|(text, _)| text.contains("no exit code")));
+        }
     }
 }

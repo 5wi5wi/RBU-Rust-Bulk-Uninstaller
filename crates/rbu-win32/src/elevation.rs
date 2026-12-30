@@ -103,7 +103,8 @@ impl ElevationService for Win32Elevation {
         // SAFETY: `GetCurrentProcess` returns a pseudo-handle that needs no
         // closing, and `token` is a valid out pointer.
         if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) }.is_err() {
-            return false;
+            // Unknown elevation must fail closed for cache/persistence I/O.
+            return true;
         }
         let token = OwnedHandle(token);
 
@@ -121,7 +122,7 @@ impl ElevationService for Win32Elevation {
             )
         };
 
-        result.is_ok() && elevation.TokenIsElevated != 0
+        elevation_result(result, elevation.TokenIsElevated)
     }
 
     fn relaunch_elevated(&self, program: &Path, args: &[String]) -> Result<(), ElevationError> {
@@ -151,6 +152,14 @@ impl ElevationService for Win32Elevation {
 
     fn spawn_elevated(&self, program: &Path, args: &[String]) -> Result<(), ElevationError> {
         run_as(program, args).map(drop)
+    }
+}
+
+fn elevation_result(result: windows::core::Result<()>, token_is_elevated: u32) -> bool {
+    match result {
+        Ok(()) => token_is_elevated != 0,
+        // Unknown elevation must fail closed for cache/persistence I/O.
+        Err(_) => true,
     }
 }
 
@@ -252,5 +261,15 @@ mod tests {
     #[test]
     fn elevation_check_does_not_panic() {
         let _ = Win32Elevation::new().is_elevated();
+    }
+
+    #[test]
+    fn failed_elevation_query_fails_closed() {
+        let failed = Err(windows::core::Error::from(
+            windows::Win32::Foundation::E_FAIL,
+        ));
+        assert!(elevation_result(failed, 0));
+        assert!(!elevation_result(Ok(()), 0));
+        assert!(elevation_result(Ok(()), 1));
     }
 }

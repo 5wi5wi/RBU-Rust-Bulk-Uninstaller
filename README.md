@@ -83,6 +83,7 @@ gh attestation verify <file> -R 5wi5wi/RBU-Rust-Bulk-Uninstaller
 ### Uninstall & cleanup
 
 - **Inno Setup install:** Uninstall RBU from Windows Settings, or run the uninstaller with `/VERYSILENT /PURGEDATA` for a silent uninstall that also removes saved settings, history, logs, and `.reg` backups.
+- When another RBU installation is registered or owns an Explorer command or PATH marker, cleanup preserves shared user data. Only the updater reclaims abandoned update sessions.
 - **Portable / Scoop:** `rbu self-clean --dry-run` previews removals. Run `rbu self-clean --yes` (or `--cache-only`) to clear RBU caches and temp files, including `storage-cache.json`, or `rbu self-clean --all --yes` to remove all saved RBU user data too.
 
 ## Quick Start
@@ -103,6 +104,8 @@ Open a file, folder, or shortcut directly with `rbu-gui.exe --target-path <path>
 | `Esc` | Cancel **Target Window** or close active modal |
 
 ### CLI
+
+**Signature checks.** GUI background checks and `--verify-signatures` use offline Authenticode verification, including Windows catalogs. The JSON status `valid_offline` excludes revocation checks. Add `--verify-revocation` to request Windows chain revocation checks, which may contact certificate authorities. Successful checks report `valid_with_revocation`. `unsigned` means no signature was found, while `unchecked` means no verdict was obtained. Rescan if an inspected executable changes before launch.
 
 **Windows commands.** RBU runs native EXE uninstallers. Bare names resolve only to an EXE in System32 or PATH. WinGet and Chocolatey require their native executables. Scoop installations with only a CMD or PowerShell shim are skipped. BAT, CMD, PS1 and MSI files cannot be launched directly. MSI removals use msiexec.exe. For a trusted custom hook, explicitly name an interpreter EXE and review the command before approving it in the wizard.
 

@@ -279,53 +279,90 @@ impl CleanupEngine {
                 JunkKind::TaskFolder | JunkKind::RegisteredApplication | JunkKind::EmptyRegistryKey
             ) || candidate.registration.is_some()
             {
-                if !self.options.reviewed_user_data
-                    || !self.options.allow_questionable
-                    || self.options.min_confidence > ConfidenceLevel::Questionable
-                    || candidate.manual_only
-                    || candidate.hard_blocked
-                    || !matches!(choice, CleanupChoice::Whole)
-                    || candidate.registry_key.is_some()
-                    || candidate.path.is_some()
-                    || !candidate.registration.as_ref().is_some_and(|r| {
-                        r.matches(app, candidate, remaining)
-                            && r.current(self.registry.as_ref(), self.tasks.as_deref()) == Ok(true)
-                    })
+                let curated_value = candidate
+                    .curated
+                    .as_ref()
+                    .is_some_and(|evidence| evidence.family.is_value());
+                let exact_curated =
+                    curated_value && candidate.exact_auto_select && !candidate.requires_review;
+                let eligible = if exact_curated {
+                    !candidate.manual_only
+                        && !candidate.hard_blocked
+                        && matches!(choice, CleanupChoice::Whole)
+                        && candidate.registry_key.is_none()
+                        && candidate.path.is_none()
+                        && candidate.confidence >= self.options.min_confidence
+                        && (candidate.confidence != ConfidenceLevel::Questionable
+                            || self.options.allow_questionable)
+                } else {
+                    self.options.reviewed_user_data
+                        && self.options.allow_questionable
+                        && self.options.min_confidence <= ConfidenceLevel::Questionable
+                        && !candidate.manual_only
+                        && !candidate.hard_blocked
+                        && matches!(choice, CleanupChoice::Whole)
+                        && candidate.registry_key.is_none()
+                        && candidate.path.is_none()
+                };
+                let curated_ok = match &candidate.curated {
+                    Some(evidence) if evidence.family.is_value() => {
+                        safety.assess_curated_value(app, evidence)
+                    }
+                    Some(_) => Err("curated registry value evidence is invalid".into()),
+                    None if !curated_value => Ok(()),
+                    None => Err("curated registry value evidence is missing".into()),
+                };
+                let registration = candidate.registration.as_ref();
+                let current =
+                    registration.map(|r| r.current(self.registry.as_ref(), self.tasks.as_deref()));
+                if !eligible
+                    || curated_ok.is_err()
+                    || !registration.is_some_and(|r| r.matches(app, candidate, remaining))
                 {
                     report.results.push(skip(
                         candidate,
                         "Registration changed or could not be verified. Scan again.",
                     ));
-                } else {
+                } else if matches!(current, Some(Ok(true))) {
                     selected.push(candidate.clone());
+                } else if matches!(current, Some(Ok(false)))
+                    && registration.is_some_and(|r| {
+                        matches!(r.already_absent(self.registry.as_ref()), Ok(true))
+                    })
+                {
+                    report.results.push(cleaned(candidate, "already absent"));
+                } else {
+                    report.results.push(skip(
+                        candidate,
+                        "Registration changed or could not be verified. Scan again.",
+                    ));
                 }
                 continue;
             }
             let mut fresh = crate::safety::FolderPreview::default();
             let assessment = match (&candidate.registry_key, &candidate.path) {
                 (Some(key), _) if candidate.kind.is_registry() => {
-                    let role = match candidate.kind {
-                        JunkKind::UninstallRegistryKey => RegistryRole::UninstallKey,
-                        _ => RegistryRole::AppKey,
-                    };
-                    safety.assess_registry(app, key, role)
+                    if let Some(evidence) = &candidate.curated {
+                        if evidence.family.is_key() {
+                            safety.assess_curated_registry(app, key, evidence)
+                        } else {
+                            crate::safety::SafetyAssessment {
+                                level: ConfidenceLevel::Bad,
+                                hard_blocked: true,
+                                reasons: vec!["curated registry value must not target a key".into()],
+                                stats: None,
+                            }
+                        }
+                    } else {
+                        let role = match candidate.kind {
+                            JunkKind::UninstallRegistryKey => RegistryRole::UninstallKey,
+                            _ => RegistryRole::AppKey,
+                        };
+                        safety.assess_registry(app, key, role)
+                    }
                 }
                 (_, Some(path)) => {
-                    let role = PathRole::Shortcut {
-                        target: candidate.target.clone(),
-                    };
-                    let role = if matches!(
-                        candidate.kind,
-                        JunkKind::StartMenuShortcut | JunkKind::DesktopShortcut
-                    ) {
-                        role
-                    } else if candidate.kind == JunkKind::InstallDirectory {
-                        PathRole::InstallDirectory
-                    } else if candidate.kind == JunkKind::PublisherDirectory {
-                        PathRole::PublisherDirectory
-                    } else {
-                        PathRole::AppDataDirectory
-                    };
+                    let role = cleanup_path_role(candidate);
                     safety.assess_with_preview(
                         app,
                         path,
@@ -348,6 +385,12 @@ impl CleanupEngine {
                     candidate,
                     "application data requires explicit selection",
                 ));
+                continue;
+            }
+            if candidate.kind == JunkKind::GameDataDirectory && !self.options.reviewed_user_data {
+                report
+                    .results
+                    .push(skip(candidate, "saved data requires explicit selection"));
                 continue;
             }
             if candidate.requires_review
@@ -446,6 +489,95 @@ impl CleanupEngine {
             return report;
         }
 
+        let mut reconciled_registry = Vec::new();
+        selected.retain(|candidate| {
+            if !candidate.kind.is_registry() || candidate.registration.is_some() {
+                return true;
+            }
+            let Some(key) = candidate.registry_key.as_ref() else {
+                return true;
+            };
+            if matches!(self.registry.key_exists(key), Ok(false)) {
+                reconciled_registry.push(candidate.clone());
+                false
+            } else {
+                true
+            }
+        });
+        for candidate in reconciled_registry {
+            report.results.push(cleaned(&candidate, "already absent"));
+        }
+
+        // Curated entries and registrations are re-read immediately before the
+        // backup snapshot. A changed key or value is skipped, never exported
+        // and deleted blindly.
+        let mut verified = Vec::with_capacity(selected.len());
+        for candidate in selected {
+            if candidate.curated.is_none() && candidate.registration.is_none() {
+                verified.push(candidate);
+                continue;
+            }
+            let Some(app) = uninstalled
+                .iter()
+                .find(|app| candidate.app_ids.iter().any(|id| id == &app.id))
+            else {
+                report.results.push(skip(
+                    &candidate,
+                    "source application is no longer in the uninstall list",
+                ));
+                continue;
+            };
+            if let Some(evidence) = &candidate.curated {
+                if evidence.family.is_key() {
+                    if let Err(reason) =
+                        curated_key_check(&safety, self.registry.as_ref(), app, &candidate)
+                    {
+                        report.results.push(skip(
+                            &candidate,
+                            &format!("Curated registry key changed. Scan again. {reason}"),
+                        ));
+                        continue;
+                    }
+                } else if let Err(reason) = safety.assess_curated_value(app, evidence) {
+                    report.results.push(skip(
+                        &candidate,
+                        &format!("Curated registry evidence changed. Scan again. {reason}"),
+                    ));
+                    continue;
+                }
+            }
+            if let Some(registration) = candidate.registration.as_ref() {
+                if !registration.matches(app, &candidate, remaining) {
+                    report.results.push(skip(
+                        &candidate,
+                        "Registration changed or could not be verified. Scan again.",
+                    ));
+                    continue;
+                }
+                match registration.current(self.registry.as_ref(), self.tasks.as_deref()) {
+                    Ok(true) => {}
+                    Ok(false)
+                        if matches!(
+                            registration.already_absent(self.registry.as_ref()),
+                            Ok(true)
+                        ) =>
+                    {
+                        report.results.push(cleaned(&candidate, "already absent"));
+                        continue;
+                    }
+                    _ => {
+                        report.results.push(skip(
+                            &candidate,
+                            "Registration changed or could not be verified. Scan again.",
+                        ));
+                        continue;
+                    }
+                }
+            }
+            verified.push(candidate);
+        }
+        let selected = verified;
+
         let registry_keys: Vec<RegistryKey> = selected
             .iter()
             .filter_map(|candidate| candidate.registry_key.clone())
@@ -531,7 +663,19 @@ impl CleanupEngine {
                     continue;
                 }
             }
-            let recheck = safety.assess_registry(app, key, role);
+            let recheck = if let Some(evidence) = &candidate.curated {
+                if evidence.family.is_key() {
+                    safety.assess_curated_registry(app, key, evidence)
+                } else {
+                    report.results.push(skip(
+                        candidate,
+                        "curated registry value must never be deleted as a key",
+                    ));
+                    continue;
+                }
+            } else {
+                safety.assess_registry(app, key, role)
+            };
             if recheck.hard_blocked {
                 report.results.push(skip(
                     candidate,
@@ -539,17 +683,45 @@ impl CleanupEngine {
                 ));
                 continue;
             }
+            if candidate
+                .curated
+                .as_ref()
+                .is_some_and(|evidence| evidence.family.is_key())
+            {
+                if let Err(reason) =
+                    curated_key_check(&safety, self.registry.as_ref(), app, candidate)
+                {
+                    report.results.push(skip(
+                        candidate,
+                        &format!("Curated registry key changed. Nothing deleted. {reason}"),
+                    ));
+                    continue;
+                }
+            }
             report.results.push(
-                if candidate.kind == JunkKind::AppRegistryKey
+                if candidate.curated.is_none()
+                    && candidate.kind == JunkKind::AppRegistryKey
                     && crate::safety::is_direct_software_child(&key.path)
                 {
                     match self.registry_writer.delete_empty_key(key) {
                         Ok(()) => cleaned(candidate, "empty registry key deleted"),
+                        Err(error)
+                            if error.is_not_found()
+                                && matches!(self.registry.key_exists(key), Ok(false)) =>
+                        {
+                            cleaned(candidate, "already absent")
+                        }
                         Err(error) => failed(candidate, error.to_string()),
                     }
                 } else {
                     match self.registry_writer.delete_tree(key) {
                         Ok(()) => cleaned(candidate, "registry key deleted"),
+                        Err(error)
+                            if error.is_not_found()
+                                && matches!(self.registry.key_exists(key), Ok(false)) =>
+                        {
+                            cleaned(candidate, "already absent")
+                        }
                         Err(error) => failed(candidate, error.to_string()),
                     }
                 },
@@ -616,14 +788,16 @@ impl CleanupEngine {
             let Some(path) = &candidate.path else {
                 continue;
             };
-            if let Err(reason) = crate::safety::checked_local_path(self.fs.as_ref(), path) {
+            if let Err(reason) = crate::safety::checked_path_for_role(
+                self.fs.as_ref(),
+                path,
+                &cleanup_path_role(candidate),
+            ) {
                 report.results.push(skip(candidate, &reason));
                 continue;
             }
-            if !self.fs.exists(path) {
-                report
-                    .results
-                    .push(skip(candidate, "path no longer exists"));
+            if !self.fs.may_exist(path) {
+                report.results.push(cleaned(candidate, "already absent"));
                 continue;
             }
             if candidate.kind == JunkKind::PublisherDirectory
@@ -679,6 +853,10 @@ impl CleanupEngine {
                 }
                 Err(error) => error,
             };
+            if outcome.is_not_found() && self.safely_absent(path) {
+                report.results.push(cleaned(candidate, "already absent"));
+                continue;
+            }
 
             // Finish the ordinary deletion strategy before considering the
             // reboot fallback: a permanent retry may still remove the item.
@@ -701,6 +879,10 @@ impl CleanupEngine {
                         continue;
                     }
                     Err(retry) => {
+                        if retry.is_not_found() && self.safely_absent(path) {
+                            report.results.push(cleaned(candidate, "already absent"));
+                            continue;
+                        }
                         failure_message = format!("{outcome}; permanent retry failed: {retry}");
                         final_error = retry;
                     }
@@ -758,6 +940,12 @@ impl CleanupEngine {
                 status: CleanupStatus::Skipped,
                 message: "Path changed. Scan again before cleaning.".into(),
             };
+            if self.safely_absent(&path) {
+                result.status = CleanupStatus::Cleaned;
+                result.message = "already absent".into();
+                report.results.push(result);
+                continue;
+            }
             if path.starts_with(root)
                 && path != root
                 && crate::safety::checked_local_path(self.fs.as_ref(), &path).is_ok()
@@ -773,8 +961,13 @@ impl CleanupEngine {
                         result.message = "deleted permanently".into();
                     }
                     Err(error) => {
-                        result.status = CleanupStatus::Failed;
-                        result.message = error.to_string();
+                        if error.is_not_found() && self.safely_absent(&path) {
+                            result.status = CleanupStatus::Cleaned;
+                            result.message = "already absent".into();
+                        } else {
+                            result.status = CleanupStatus::Failed;
+                            result.message = error.to_string();
+                        }
                     }
                 }
             } else {
@@ -873,6 +1066,58 @@ impl CleanupEngine {
         }
         let base = crate::footprint::backups_root_in(self.paths.local_appdata.as_ref()?);
         Some(base.join(time::OffsetDateTime::now_utc().unix_timestamp().to_string()))
+    }
+
+    fn safely_absent(&self, path: &std::path::Path) -> bool {
+        !self.fs.may_exist(path)
+            && !path
+                .ancestors()
+                .any(|ancestor| self.fs.is_reparse_point(ancestor))
+    }
+}
+
+fn curated_key_check(
+    safety: &SafetyEngine<'_>,
+    reader: &dyn RegistryReader,
+    app: &AppEntry,
+    candidate: &JunkCandidate,
+) -> Result<(), String> {
+    let evidence = candidate
+        .curated
+        .as_ref()
+        .ok_or("missing curated registry evidence")?;
+    let key = candidate
+        .registry_key
+        .as_ref()
+        .ok_or("missing curated registry key")?;
+    if !evidence.family.is_key() || evidence.key != *key {
+        return Err("curated registry evidence does not match the key".into());
+    }
+    let assessment = safety.assess_curated_registry(app, key, evidence);
+    if assessment.hard_blocked {
+        return Err(assessment.reasons.join("; "));
+    }
+    let install_key = safety.curated_install_key(app, evidence)?;
+    crate::safety::verify_curated_key_live(reader, evidence, &install_key)
+}
+
+fn cleanup_path_role(candidate: &JunkCandidate) -> PathRole {
+    match candidate.kind {
+        JunkKind::StartMenuShortcut
+        | JunkKind::DesktopShortcut
+        | JunkKind::QuickLaunchShortcut
+        | JunkKind::SendToShortcut => PathRole::Shortcut {
+            target: candidate.target.clone(),
+        },
+        JunkKind::InstallDirectory => PathRole::InstallDirectory,
+        JunkKind::PublisherDirectory => PathRole::PublisherDirectory,
+        JunkKind::CommonFilesDirectory => PathRole::CommonFilesApp,
+        JunkKind::StartMenuFolder => PathRole::StartMenuFolder,
+        JunkKind::DesktopFolder => PathRole::DesktopFolder,
+        JunkKind::QuickLaunchFolder => PathRole::QuickLaunchFolder,
+        JunkKind::SendToFolder => PathRole::SendToFolder,
+        JunkKind::GameDataDirectory => PathRole::UserGamesData,
+        _ => PathRole::AppDataDirectory,
     }
 }
 

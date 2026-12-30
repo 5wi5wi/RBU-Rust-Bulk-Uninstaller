@@ -1,11 +1,16 @@
 //! Narrow, review-only targets. Shared registry roots never become tree candidates.
-use super::{JunkCandidate, JunkFailure, JunkKind, JunkReport, JunkScanner};
+use super::{JunkCandidate, JunkFailure, JunkKind, JunkReport, JunkScanner, ScanWarningReason};
+use std::path::PathBuf;
+
 use crate::model::AppEntry;
 use crate::ports::{
     RegistryHive, RegistryKey, RegistryReader, RegistryValue, RegistryValueKind, RegistryView,
     RegistryWriter,
 };
-use crate::safety::{shared_data_name, ConfidenceLevel};
+use crate::safety::{
+    capabilities_base, capabilities_correlates, shared_data_name, ConfidenceLevel,
+    CuratedRegistryEvidence, CuratedRegistryFamily,
+};
 use crate::util::{app_name_variants, normalize_name_key, stable_id};
 
 pub trait TaskFolders: Send + Sync {
@@ -18,7 +23,17 @@ const URLS: &str = r"Software\Microsoft\Windows\Shell\Associations\UrlAssociatio
 const PACKAGES: &str = r"software\classes\local settings\software\microsoft\windows\currentversion\appmodel\repository\packages\";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Registration(Target, String);
+pub struct Registration(Target, String, Option<CuratedValue>);
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct CuratedValue {
+    family: CuratedRegistryFamily,
+    exact: bool,
+    review: bool,
+    reason: String,
+    app_registry_key: Option<RegistryKey>,
+    evidence: CuratedRegistryEvidence,
+}
 
 fn still_installed(name: &str, remaining: &[AppEntry]) -> bool {
     let product = normalize_name_key(name);
@@ -48,6 +63,26 @@ enum Target {
 
 fn key(hive: RegistryHive, path: impl Into<String>) -> RegistryKey {
     RegistryKey::new(hive, RegistryView::Native64, path)
+}
+
+fn registry_hive(hive: RegistryHive) -> &'static str {
+    match hive {
+        RegistryHive::Hklm => "hklm",
+        RegistryHive::Hkcu => "hkcu",
+    }
+}
+
+fn registry_view(view: RegistryView) -> &'static str {
+    match view {
+        RegistryView::Native64 => "native64",
+        RegistryView::Native32 => "native32",
+    }
+}
+
+fn same_raw_value(left: &RegistryValue, right: &RegistryValue) -> bool {
+    left.name.eq_ignore_ascii_case(&right.name)
+        && left.raw_type == right.raw_type
+        && left.raw_bytes == right.raw_bytes
 }
 
 // A user-entered name can only identify a single leaf, never a namespace.
@@ -122,6 +157,37 @@ fn stale_target(value: &RegistryValue, product: &str) -> bool {
 }
 
 impl Registration {
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn curated_value(
+        family: CuratedRegistryFamily,
+        app: &AppEntry,
+        key: RegistryKey,
+        value: RegistryValue,
+        install_dir: PathBuf,
+        exact: bool,
+        review: bool,
+        reason: String,
+    ) -> Self {
+        let evidence = CuratedRegistryEvidence {
+            family,
+            install_dir,
+            key: key.clone(),
+            values: vec![value.clone()],
+        };
+        Self(
+            Target::Stale(key, value),
+            app.display_name.clone(),
+            Some(CuratedValue {
+                family,
+                exact,
+                review,
+                reason,
+                app_registry_key: app.registry_key.clone(),
+                evidence,
+            }),
+        )
+    }
+
     pub(super) fn backup(&self) -> Option<(&RegistryKey, Option<&RegistryValue>)> {
         match &self.0 {
             Target::Empty(k) => Some((k, None)),
@@ -156,9 +222,14 @@ impl Registration {
             && candidate.id == expected.id
             && candidate.display == expected.display
             && candidate.app_ids == expected.app_ids
+            && candidate.confidence == expected.confidence
+            && candidate.exact_auto_select == expected.exact_auto_select
+            && candidate.requires_review == expected.requires_review
+            && candidate.selected_by_default == expected.selected_by_default
+            && candidate.curated == expected.curated
     }
 
-    fn candidate(&self, app: &AppEntry) -> JunkCandidate {
+    pub(super) fn candidate(&self, app: &AppEntry) -> JunkCandidate {
         let prefix = |k: &RegistryKey| {
             let hive = if k.hive == RegistryHive::Hkcu {
                 "HKCU"
@@ -177,19 +248,24 @@ impl Registration {
                 JunkKind::RegisteredApplication,
                 format!(r"{} → {}", prefix(k), v.name),
                 {
-                    let version = v
-                        .as_str()
-                        .and_then(|path| path.split('\\').nth_back(2))
-                        .and_then(|id| id.split('_').nth(1))
-                        .filter(|s| {
-                            !s.is_empty() && s.chars().all(|ch| ch.is_ascii_digit() || ch == '.')
-                        })
-                        .map(|s| format!(" {s}"))
-                        .unwrap_or_default();
-                    format!(
-                        "Old registration for {}{}. Its target is missing. Only this value will be removed.",
-                        app.display_name, version
-                    )
+                    if let Some(curated) = &self.2 {
+                        curated.reason.clone()
+                    } else {
+                        let version = v
+                            .as_str()
+                            .and_then(|path| path.split('\\').nth_back(2))
+                            .and_then(|id| id.split('_').nth(1))
+                            .filter(|s| {
+                                !s.is_empty()
+                                    && s.chars().all(|ch| ch.is_ascii_digit() || ch == '.')
+                            })
+                            .map(|s| format!(" {s}"))
+                            .unwrap_or_default();
+                        format!(
+                            "Old registration for {}{}. Its target is missing. Only this value will be removed.",
+                            app.display_name, version
+                        )
+                    }
                 },
             ),
             Target::Folder(n) => (
@@ -199,23 +275,48 @@ impl Registration {
                     .into(),
             ),
         };
+        let id = match &self.0 {
+            Target::Stale(key, value) => {
+                let key_path = key.path.to_ascii_lowercase();
+                let value_name = value.name.to_ascii_lowercase();
+                stable_id(
+                    "junk",
+                    &[
+                        kind.tag(),
+                        registry_hive(key.hive),
+                        registry_view(key.view),
+                        &key_path,
+                        &value_name,
+                    ],
+                )
+            }
+            _ => stable_id("junk", &[kind.tag(), &display.to_lowercase()]),
+        };
+        let curated = self.2.as_ref();
         JunkCandidate {
-            id: stable_id("junk", &[kind.tag(), &display.to_lowercase()]),
+            id,
             app_ids: vec![app.id.clone()],
             kind,
             display,
             registration: Some(self.clone()),
+            curated: curated.map(|value| value.evidence.clone()),
             registry_key: None,
             path: None,
             target: None,
             size_bytes: None,
             file_count: None,
             contents: None,
-            confidence: ConfidenceLevel::Questionable,
+            confidence: if curated.is_some_and(|value| value.exact) {
+                ConfidenceLevel::Good
+            } else {
+                ConfidenceLevel::Questionable
+            },
+            match_reason: reason.clone(),
+            exact_auto_select: curated.is_some_and(|value| value.exact),
             hard_blocked: false,
             reasons: vec![reason],
-            selected_by_default: false,
-            requires_review: true,
+            selected_by_default: curated.is_some_and(|value| value.exact && !value.review),
+            requires_review: curated.is_none_or(|value| value.review),
             public_launcher: false,
             manual_only: false,
             reparse_point: false,
@@ -245,13 +346,46 @@ impl Registration {
                     && reader.values(k).map_err(|e| e.to_string())?.is_empty())
             }
             Target::Stale(k, v) => {
+                if let Some(curated) = &self.2 {
+                    let present = match reader.values(k) {
+                        Ok(values) => values.iter().any(|value| same_raw_value(value, v)),
+                        Err(error) if error.is_not_found() => false,
+                        Err(error) => return Err(error.to_string()),
+                    };
+                    if !present {
+                        return Ok(false);
+                    }
+                    if curated.family == CuratedRegistryFamily::RegisteredApplications {
+                        let base = capabilities_base(v).ok_or("Invalid registration")?;
+                        for hive in [RegistryHive::Hkcu, RegistryHive::Hklm] {
+                            let target = RegistryKey::new(hive, k.view, base.clone());
+                            match reader.key_exists(&target) {
+                                Ok(true) => {
+                                    if !capabilities_correlates(
+                                        curated.app_registry_key.as_ref(),
+                                        &base,
+                                    ) {
+                                        return Ok(false);
+                                    }
+                                }
+                                Ok(false) => {}
+                                Err(error) => return Err(error.to_string()),
+                            }
+                        }
+                    }
+                    return Ok(true);
+                }
                 let path = v.as_str().ok_or("Invalid registration")?;
                 for hive in [RegistryHive::Hkcu, RegistryHive::Hklm] {
                     if exists(&key(hive, path))? {
                         return Ok(false);
                     }
                 }
-                Ok(reader.values(k).map_err(|e| e.to_string())?.contains(v))
+                match reader.values(k) {
+                    Ok(values) => Ok(values.iter().any(|value| same_raw_value(value, v))),
+                    Err(error) if error.is_not_found() => Ok(false),
+                    Err(error) => Err(error.to_string()),
+                }
             }
         }
     }
@@ -266,8 +400,17 @@ impl Registration {
         if still_installed(&self.1, remaining) {
             return Err("Application is installed again. Scan again.".into());
         }
-        if !self.current(reader, tasks)? {
-            return Err("Registration changed. Scan again.".into());
+        match self.current(reader, tasks) {
+            Ok(true) => {}
+            Ok(false) => {
+                if self.already_absent(reader)? {
+                    return Ok(());
+                }
+                return Err("Registration changed. Scan again.".into());
+            }
+            Err(message) => {
+                return Err(message);
+            }
         }
         match &self.0 {
             Target::Empty(k) => writer.delete_empty_key(k),
@@ -279,6 +422,31 @@ impl Registration {
             }
         }
         .map_err(|e| e.to_string())
+    }
+
+    pub(super) fn already_absent(&self, reader: &dyn RegistryReader) -> Result<bool, String> {
+        match &self.0 {
+            Target::Folder(_) => Ok(false),
+            Target::Empty(key) => match reader.key_exists(key) {
+                Ok(exists) => Ok(!exists),
+                Err(error) => Err(error.to_string()),
+            },
+            Target::Stale(key, value) => match reader.values(key) {
+                Ok(values) => {
+                    if self.2.is_some() {
+                        // A changed value with the same name is not "already
+                        // absent": leave it alone and ask for a new scan.
+                        Ok(!values
+                            .iter()
+                            .any(|actual| actual.name.eq_ignore_ascii_case(&value.name)))
+                    } else {
+                        Ok(!values.iter().any(|actual| same_raw_value(actual, value)))
+                    }
+                }
+                Err(error) if error.is_not_found() => Ok(true),
+                Err(error) => Err(error.to_string()),
+            },
+        }
     }
 }
 
@@ -292,9 +460,12 @@ impl JunkScanner {
         tasks: &dyn TaskFolders,
         report: &mut JunkReport,
     ) {
+        if self.depth == crate::junk::JunkScanDepth::Safe {
+            return;
+        }
         let name = &app.display_name;
         if specific(name) && !still_installed(name, remaining) {
-            let registration = Registration(Target::Folder(name.clone()), name.clone());
+            let registration = Registration(Target::Folder(name.clone()), name.clone(), None);
             self.offer_registration(registration, tasks, app, report);
         }
     }
@@ -306,13 +477,23 @@ impl JunkScanner {
         app: &AppEntry,
         report: &mut JunkReport,
     ) {
+        let candidate = registration.candidate(app);
+        if report
+            .candidates
+            .iter()
+            .any(|existing| existing.id == candidate.id)
+        {
+            return;
+        }
         match registration.current(self.registry.as_ref(), Some(tasks)) {
-            Ok(true) => report.candidates.push(registration.candidate(app)),
+            Ok(true) => report.candidates.push(candidate),
             Ok(false) => (),
-            Err(message) => report.failures.push(JunkFailure {
-                label: registration.candidate(app).display,
+            Err(message) => report.failures.push(JunkFailure::warning(
+                "Startup registrations",
+                registration.candidate(app).display,
+                ScanWarningReason::Other,
                 message,
-            }),
+            )),
         }
     }
 
@@ -324,6 +505,9 @@ impl JunkScanner {
         tasks: &dyn TaskFolders,
         report: &mut JunkReport,
     ) {
+        if self.depth == crate::junk::JunkScanDepth::Safe {
+            return;
+        }
         let name = app.display_name.as_str();
         if !specific(name) || still_installed(name, remaining) {
             return;
@@ -345,10 +529,20 @@ impl JunkScanner {
                         .map(|v| Target::Stale(root.clone(), v)),
                 ),
                 Err(e) if matches!(e.code, 2 | 3) => (),
-                Err(e) => report.failures.push(JunkFailure {
-                    label: REGISTERED.into(),
-                    message: e.to_string(),
-                }),
+                Err(e) => report.failures.push(JunkFailure::warning(
+                    if hive == RegistryHive::Hklm {
+                        "Registry (Machine)"
+                    } else {
+                        "Registry (User)"
+                    },
+                    REGISTERED,
+                    if e.is_access_denied() {
+                        ScanWarningReason::AccessDenied
+                    } else {
+                        ScanWarningReason::IoError
+                    },
+                    e.to_string(),
+                )),
             }
         }
         if product
@@ -363,7 +557,7 @@ impl JunkScanner {
             }
         }
         for target in targets {
-            let registration = Registration(target, name.to_owned());
+            let registration = Registration(target, name.to_owned(), None);
             self.offer_registration(registration, tasks, app, report);
         }
     }
@@ -373,7 +567,7 @@ impl JunkScanner {
 mod tests {
     use super::*;
     use crate::model::AppSource;
-    use crate::ports::RegistryError;
+    use crate::ports::{RegistryData, RegistryError};
 
     struct EmptyRegistry;
     impl RegistryReader for EmptyRegistry {
@@ -404,11 +598,48 @@ mod tests {
 
     #[test]
     fn remove_refuses_a_reinstalled_application() {
-        let registration = Registration(Target::Folder("Demo".into()), "Demo".into());
+        let registration = Registration(Target::Folder("Demo".into()), "Demo".into(), None);
         let app = AppEntry::new("id", "Demo", AppSource::Orphaned);
         let error = registration
             .remove(&EmptyRegistry, &NoWriter, Some(&NoTasks), &[app])
             .unwrap_err();
         assert!(error.contains("installed again"), "{error}");
+    }
+
+    #[test]
+    fn stale_value_error_from_the_other_hive_is_not_reconciled() {
+        struct DeniedHive;
+        impl RegistryReader for DeniedHive {
+            fn subkeys(&self, _: &RegistryKey) -> Result<Vec<String>, RegistryError> {
+                Ok(Vec::new())
+            }
+            fn values(&self, _: &RegistryKey) -> Result<Vec<RegistryValue>, RegistryError> {
+                Ok(Vec::new())
+            }
+            fn key_exists(&self, key: &RegistryKey) -> Result<bool, RegistryError> {
+                if key.path == r"Software\Denied" {
+                    Err(RegistryError::new(5, "access is denied"))
+                } else {
+                    Ok(false)
+                }
+            }
+        }
+        let value = RegistryValue::new(
+            "Demo",
+            RegistryValueKind::String,
+            RegistryData::String(r"Software\Denied".into()),
+        );
+        let registration = Registration(
+            Target::Stale(
+                key(RegistryHive::Hkcu, r"Software\RegisteredApplications"),
+                value,
+            ),
+            "Demo".into(),
+            None,
+        );
+        let error = registration
+            .remove(&DeniedHive, &NoWriter, Some(&NoTasks), &[])
+            .unwrap_err();
+        assert!(error.contains("access is denied"), "{error}");
     }
 }

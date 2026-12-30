@@ -112,7 +112,8 @@ fn check_latest(
             json,
         )
     })?;
-    Ok(parse_latest_release(&body, current))
+    parse_latest_release(&body, current)
+        .map_err(|error| CommandError::fatal(format!("update check failed: {error}"), json))
 }
 
 /// Detect architecture, install mode, and scope of the running copy.

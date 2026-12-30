@@ -63,7 +63,7 @@ pub fn resolve_redirect(
 ///
 /// This is the only URL parser the update path uses; [`super::assets`] and the
 /// redirect check call it so the host rules cannot drift apart.
-pub(crate) fn split_absolute_https(url: &str) -> Result<(&str, &str), RedirectError> {
+pub fn split_absolute_https(url: &str) -> Result<(&str, &str), RedirectError> {
     let Some(rest) = url.strip_prefix("https://") else {
         return Err(RedirectError::NotHttps(url.to_owned()));
     };

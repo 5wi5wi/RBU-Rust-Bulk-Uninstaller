@@ -54,6 +54,7 @@ impl RbuApp {
             inspector_width: self.inspector_width,
             classic_bcu_row_tint: self.classic_bcu_row_tint,
             custom_portable_folders: self.custom_portable_folders.clone(),
+            junk_scan_depth: self.wizard_prefs.junk_scan_depth,
             treemap_height: self.treemap_height,
             group_by: self.group_by,
             collapsed_groups: self.collapsed_groups.clone(),
@@ -217,6 +218,9 @@ impl RbuApp {
     }
 
     pub(super) fn flush_persist(&mut self, closing: bool) {
+        if self.fixture {
+            return;
+        }
         if let Some(error) = self
             .persist
             .as_ref()
@@ -254,7 +258,6 @@ const WINDOW_SAVE_DEBOUNCE: Duration = Duration::from_millis(600);
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::state::settings::load_state;
     use crate::state::wizard::WizardState;
     use rbu_core::{AppEntry, AppSource};
 
@@ -266,6 +269,7 @@ mod tests {
             kill_locking: true,
             restore_point: false,
             backup_registry: false,
+            junk_scan_depth: rbu_core::JunkScanDepth::Advanced,
         }
     }
 
@@ -281,15 +285,22 @@ mod tests {
             kill_locking: toggled.kill_locking,
             create_restore_point: toggled.restore_point,
             backup_registry: toggled.backup_registry,
+            junk_scan_depth: toggled.junk_scan_depth,
             ..PersistedState::default()
         };
-        let service = PersistService::spawn(path.clone());
+        let service = PersistService::spawn_with_elevation(
+            path.clone(),
+            std::sync::Arc::new(crate::test_support::FakeElevation(true)),
+        );
         service.save(saved.clone());
         // The window-closing path writes synchronously after the queued save.
         service.save_now(&saved).unwrap();
 
         // A fresh launch reads the file back...
-        let loaded = load_state(&path);
+        let loaded = crate::state::settings::load_state_with_elevation(
+            &path,
+            &crate::test_support::FakeElevation(true),
+        );
         assert!(loaded.warning.is_none());
         let restored = WizardPreferences::from_persisted(&loaded.state);
         assert_eq!(restored, toggled);
@@ -311,7 +322,10 @@ mod tests {
     fn synchronous_flush_wins_over_queued_saves() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("gui-state.json");
-        let service = PersistService::spawn(path.clone());
+        let service = PersistService::spawn_with_elevation(
+            path.clone(),
+            std::sync::Arc::new(crate::test_support::FakeElevation(true)),
+        );
         let stale = PersistedState::default();
         let newest = PersistedState {
             quiet: false,
@@ -324,7 +338,14 @@ mod tests {
         // synchronous write must not be overwritten by it afterwards.
         service.save(stale);
         service.save_now(&newest).unwrap();
-        assert_eq!(load_state(&path).state, newest);
+        assert_eq!(
+            crate::state::settings::load_state_with_elevation(
+                &path,
+                &crate::test_support::FakeElevation(true),
+            )
+            .state,
+            newest
+        );
     }
 
     #[test]

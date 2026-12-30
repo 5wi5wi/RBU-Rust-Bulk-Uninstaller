@@ -138,39 +138,68 @@ impl OptionalFeatureSource for Win32OptionalFeatures {
         if let Some(features) = cached_features() {
             return Ok(features);
         }
-        let (sender, receiver) = mpsc::sync_channel(1);
-        std::thread::Builder::new()
-            .name("rbu-wmi-optional-features".into())
-            .spawn(move || {
-                let result = com::init_apartment()
-                    .map_err(|error| ProviderError::new("windows-feature", error))
-                    .and_then(|_guard| query_optional_features());
-                let _ = sender.send(result);
-            })
-            .map_err(|error| {
-                ProviderError::new(
-                    "windows-feature",
-                    format!("failed to start WMI feature query: {error}"),
-                )
-            })?;
+        static BUSY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        let features = bounded_query(&BUSY, QUERY_TIMEOUT, |deadline| {
+            let _guard = com::init_mta().map_err(|e| ProviderError::new("windows-feature", e))?;
+            query_optional_features(deadline)
+        })?;
+        cache_features(features.clone());
+        Ok(features)
+    }
+}
 
-        match receiver.recv_timeout(QUERY_TIMEOUT) {
-            Ok(result) => {
-                if let Ok(features) = &result {
-                    cache_features(features.clone());
-                }
-                result
-            }
-            Err(mpsc::RecvTimeoutError::Timeout) => Err(ProviderError::new(
-                "windows-feature",
-                "WMI optional feature query timed out",
-            )),
-            Err(mpsc::RecvTimeoutError::Disconnected) => Err(ProviderError::new(
-                "windows-feature",
-                "WMI optional feature query ended unexpectedly",
-            )),
+fn timeout() -> ProviderError {
+    ProviderError::new("windows-feature", "WMI optional feature query timed out")
+}
+
+fn remaining(deadline: Instant) -> Result<Duration, ProviderError> {
+    deadline
+        .checked_duration_since(Instant::now())
+        .filter(|d| !d.is_zero())
+        .ok_or_else(timeout)
+}
+
+/// The worker retains the slot even when the caller has stopped waiting.
+/// A blocked COM call cannot be killed safely. Discard its result on return.
+fn bounded_query<T: Send + 'static>(
+    busy: &'static std::sync::atomic::AtomicBool,
+    budget: Duration,
+    query: impl FnOnce(Instant) -> Result<T, ProviderError> + Send + 'static,
+) -> Result<T, ProviderError> {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    struct Slot(&'static AtomicBool);
+    impl Drop for Slot {
+        fn drop(&mut self) {
+            self.0.store(false, Ordering::Release);
         }
     }
+    if busy.swap(true, Ordering::Acquire) {
+        return Err(ProviderError::new(
+            "windows-feature",
+            "WMI optional feature query already running",
+        ));
+    }
+    let slot = Slot(busy);
+    let deadline = Instant::now() + budget;
+    let (sender, receiver) = mpsc::sync_channel(1);
+    std::thread::Builder::new()
+        .name("rbu-wmi-optional-features".into())
+        .spawn(move || {
+            let result = remaining(deadline).and_then(|_| query(deadline));
+            drop(slot);
+            let _ = sender.send(result);
+        })
+        .map_err(|e| ProviderError::new("windows-feature", e))?;
+    let result = receiver
+        .recv_timeout(remaining(deadline)?)
+        .map_err(|e| match e {
+            mpsc::RecvTimeoutError::Timeout => timeout(),
+            mpsc::RecvTimeoutError::Disconnected => {
+                ProviderError::new("windows-feature", "WMI worker stopped")
+            }
+        })?;
+    remaining(deadline)?;
+    result
 }
 
 fn cached_features() -> Option<Vec<OptionalFeatureInfo>> {
@@ -192,13 +221,14 @@ fn cache_features(features: Vec<OptionalFeatureInfo>) {
     });
 }
 
-fn query_optional_features() -> Result<Vec<OptionalFeatureInfo>, ProviderError> {
+fn query_optional_features(deadline: Instant) -> Result<Vec<OptionalFeatureInfo>, ProviderError> {
     // SAFETY: standard in-proc COM activation of the documented WMI locator
     // class; no outer interface is supplied and the returned IUnknown is owned.
     let locator_unknown: IUnknown =
         unsafe { CoCreateInstance(&WBEM_LOCATOR_CLSID, None::<&IUnknown>, CLSCTX_INPROC_SERVER) }
             .map_err(|error| ProviderError::new("windows-feature", error.message()))?;
     let locator_unknown_raw = OwnedCom(locator_unknown.into_raw());
+    remaining(deadline)?;
     let mut locator_raw = std::ptr::null_mut();
     // SAFETY: `locator_unknown_raw` is a live COM IUnknown pointer; we must
     // QueryInterface for IID_IWbemLocator before dispatching through
@@ -213,6 +243,7 @@ fn query_optional_features() -> Result<Vec<OptionalFeatureInfo>, ProviderError> 
     let locator = OwnedCom(locator_raw);
 
     let namespace = BSTR::from(r"ROOT\CIMV2");
+    remaining(deadline)?;
     let mut services = std::ptr::null_mut();
     // SAFETY: `locator` is a live IWbemLocator obtained via QueryInterface; all
     // optional BSTR pointers are null and `services` is a valid out pointer.
@@ -234,6 +265,7 @@ fn query_optional_features() -> Result<Vec<OptionalFeatureInfo>, ProviderError> 
         return Err(wmi_error("ConnectServer", hr));
     }
     let services = OwnedCom(services);
+    remaining(deadline)?;
     // SAFETY: `services` is a live interface pointer; ManuallyDrop borrows it
     // only for CoSetProxyBlanket, and OwnedCom retains the single ownership.
     let proxy = std::mem::ManuallyDrop::new(unsafe { IUnknown::from_raw(services.0) });
@@ -254,6 +286,7 @@ fn query_optional_features() -> Result<Vec<OptionalFeatureInfo>, ProviderError> 
     .map_err(|error| ProviderError::new("windows-feature", error.message()))?;
 
     let language = BSTR::from("WQL");
+    remaining(deadline)?;
     let query = BSTR::from("SELECT Name, Caption, InstallState FROM Win32_OptionalFeature");
     let mut enumerator = std::ptr::null_mut();
     // SAFETY: `services` is a live IWbemServices and the query BSTRs live
@@ -277,14 +310,19 @@ fn query_optional_features() -> Result<Vec<OptionalFeatureInfo>, ProviderError> 
 
     let mut features = Vec::new();
     loop {
+        let wait_ms = remaining(deadline)?
+            .as_millis()
+            .clamp(1, NEXT_TIMEOUT_MS as u128) as i32;
         let mut object = std::ptr::null_mut();
         let mut returned = 0u32;
         // SAFETY: `enumerator` is a live IEnumWbemClassObject, and `object` /
         // `returned` are valid out pointers.
         let hr = unsafe {
             let vtable = *(enumerator.0 as *const *const EnumWbemClassObjectVtable);
-            ((*vtable).next)(enumerator.0, NEXT_TIMEOUT_MS, 1, &mut object, &mut returned)
+            ((*vtable).next)(enumerator.0, wait_ms, 1, &mut object, &mut returned)
         };
+        let object = OwnedCom(object);
+        remaining(deadline)?;
         if failed(hr) {
             return Err(wmi_error("Next", hr));
         }
@@ -294,15 +332,19 @@ fn query_optional_features() -> Result<Vec<OptionalFeatureInfo>, ProviderError> 
                 "WMI optional feature enumeration timed out",
             ));
         }
-        if hr == WBEM_S_FALSE || hr != 0 || returned == 0 || object.is_null() {
+        if hr == WBEM_S_FALSE && returned == 0 {
             break;
         }
-        let object = OwnedCom(object);
+        if hr != 0 || returned != 1 || object.0.is_null() {
+            return Err(wmi_error("Incomplete Next", hr));
+        }
         let Some(name) = read_property(object.0, "Name")? else {
             continue;
         };
+        remaining(deadline)?;
         let state = read_property(object.0, "InstallState")?
             .and_then(|value| value.trim().parse::<i32>().ok());
+        remaining(deadline)?;
         features.push(OptionalFeatureInfo {
             name,
             caption: read_property(object.0, "Caption")?,
@@ -374,6 +416,30 @@ mod tests {
         assert_eq!(
             WBEM_LOCATOR_CLSID,
             GUID::from_u128(0x4590f811_1d3a_11d0_891f_00aa004b2e24)
+        );
+    }
+
+    #[test]
+    fn slow_source_keeps_one_worker_and_recovers() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        static BUSY: AtomicBool = AtomicBool::new(false);
+        let (resume, wait) = mpsc::channel();
+        let result = bounded_query(&BUSY, Duration::from_millis(100), move |_| {
+            let _ = wait.recv_timeout(Duration::from_secs(5));
+            Ok(vec![1])
+        });
+        assert!(result.is_err());
+        for _ in 0..20 {
+            assert!(bounded_query(&BUSY, Duration::from_secs(1), |_| Ok(42)).is_err());
+        }
+        resume.send(()).unwrap();
+        let end = Instant::now() + Duration::from_secs(3);
+        while BUSY.load(Ordering::Acquire) && Instant::now() < end {
+            std::thread::yield_now();
+        }
+        assert_eq!(
+            bounded_query(&BUSY, Duration::from_secs(1), |_| Ok(42)).unwrap(),
+            42
         );
     }
 }

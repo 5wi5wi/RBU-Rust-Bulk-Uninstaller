@@ -4,7 +4,7 @@ use std::path::PathBuf;
 use rbu_core::util::{format_bytes, InstallOwnerIndex};
 use rbu_core::{
     AppEntry, AppSource, Architecture, CertificateStatus, InstallerType, QuietSupport,
-    RegistryHive, RegistryView,
+    RegistryHive, RegistryView, SignatureInfo,
 };
 use time::Date;
 
@@ -604,14 +604,23 @@ impl AppListModel {
 
     /// Apply one background Authenticode result without touching the manual
     /// `verifying` spinner. Returns `true` when the visible state changed.
-    pub fn apply_background_signature(&mut self, app_id: &str, status: CertificateStatus) -> bool {
+    pub fn apply_background_signature(
+        &mut self,
+        app_id: &str,
+        info: impl Into<SignatureInfo>,
+    ) -> bool {
+        let info = info.into().normalized();
         let Some(index) = self.apps.iter().position(|app| app.id == app_id) else {
             return false;
         };
-        if self.apps[index].certificate_status == status {
+        let app = &mut self.apps[index];
+        if app.certificate_status == info.status
+            && app.certificate_signer == info.signer
+            && app.certificate_catalog_signed == info.catalog_signed
+        {
             return false;
         }
-        self.apps[index].certificate_status = status;
+        app.apply_signature_info(info);
         self.invalidate_candidates();
         if self.filters.unsigned_only || self.sort.key == SortKey::Certificate {
             self.recompute();
@@ -960,13 +969,14 @@ impl AppListModel {
     }
 
     /// Apply one on-demand Authenticode result without rescanning the list.
-    pub fn set_certificate_status(&mut self, id: &str, status: CertificateStatus) -> bool {
+    pub fn set_certificate_status(&mut self, id: &str, info: impl Into<SignatureInfo>) -> bool {
+        let info = info.into().normalized();
         self.verifying.remove(id);
         {
             let Some(app) = self.apps.iter_mut().find(|app| app.id == id) else {
                 return false;
             };
-            app.certificate_status = status;
+            app.apply_signature_info(info);
         }
         self.invalidate_candidates();
         if self.filters.unsigned_only || self.sort.key == SortKey::Certificate {
@@ -1210,8 +1220,10 @@ pub fn format_date(date: Option<Date>) -> String {
 
 pub fn certificate_label(status: CertificateStatus) -> &'static str {
     match status {
-        CertificateStatus::Valid => "Signed",
+        CertificateStatus::Valid => "Signed (offline)",
+        CertificateStatus::ValidWithRevocation => "Signed (revocation checked)",
         CertificateStatus::Invalid => "Invalid signature",
+        CertificateStatus::Tampered => "Tampered",
         CertificateStatus::Unsigned => "Unsigned",
         CertificateStatus::Unchecked => "Unchecked",
     }
@@ -1363,6 +1375,7 @@ mod tests {
     use crate::state::sort::{SortKey, SortSpec};
     use rbu_core::{
         AppEntry, AppSource, CertificateStatus, RegistryHive, RegistryKey, RegistryView,
+        SignatureInfo,
     };
 
     fn app(name: &str) -> AppEntry {
@@ -2199,6 +2212,38 @@ mod tests {
     }
 
     #[test]
+    fn signature_details_are_stored_and_cleared_when_a_result_is_unsigned() {
+        let mut model = model();
+        let info = SignatureInfo {
+            status: CertificateStatus::Valid,
+            signer: Some("Contoso Ltd".to_owned()),
+            catalog_signed: true,
+        };
+        assert!(model.set_certificate_status("Beta", info));
+        let beta = model.app("Beta").expect("fixture app");
+        assert_eq!(beta.certificate_signer.as_deref(), Some("Contoso Ltd"));
+        assert!(beta.certificate_catalog_signed);
+
+        assert!(model.apply_background_signature(
+            "Beta",
+            SignatureInfo {
+                status: CertificateStatus::Tampered,
+                signer: Some("Contoso Ltd".to_owned()),
+                catalog_signed: true,
+            },
+        ));
+        let beta = model.app("Beta").expect("fixture app");
+        assert_eq!(beta.certificate_status, CertificateStatus::Tampered);
+        assert_eq!(beta.certificate_signer.as_deref(), Some("Contoso Ltd"));
+        assert!(beta.certificate_catalog_signed);
+
+        assert!(model.set_certificate_status("Beta", CertificateStatus::Unsigned));
+        let beta = model.app("Beta").expect("fixture app");
+        assert_eq!(beta.certificate_signer, None);
+        assert!(!beta.certificate_catalog_signed);
+    }
+
+    #[test]
     fn certificate_status_recompute_honors_unsigned_only_filter() {
         let mut model = model();
         model.filters.unsigned_only = true;
@@ -2227,8 +2272,8 @@ mod tests {
             .find(|app| app.id == "Alpha")
             .expect("the fixture Alpha")
             .certificate_status = CertificateStatus::Invalid;
-        // Beta stays Unchecked. Ascending ranks: Valid < Invalid < Unsigned
-        // < Unchecked, so Alpha (Invalid) precedes Beta (Unchecked).
+        // Beta stays Unchecked. Ascending ranks: Valid < Invalid < Tampered
+        // < Unsigned < Unchecked, so Alpha (Invalid) precedes Beta (Unchecked).
         model.sort = crate::state::sort::SortSpec {
             key: SortKey::Certificate,
             ascending: true,

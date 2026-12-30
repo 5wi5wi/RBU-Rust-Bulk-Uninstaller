@@ -6,7 +6,7 @@ use crate::command::resolve_executable;
 use crate::model::AppEntry;
 use crate::ports::{FileSystem, SignatureVerifier};
 
-/// Fills [`AppEntry::certificate_status`] from the uninstaller executable.
+/// Fills the certificate fields from the uninstaller executable.
 pub struct SignatureVerification {
     fs: Arc<dyn FileSystem>,
     verifier: Arc<dyn SignatureVerifier>,
@@ -27,7 +27,7 @@ impl SignatureVerification {
             let Some(path) = resolve_executable(command, self.fs.as_ref()) else {
                 return;
             };
-            app.certificate_status = self.verifier.verify(&path);
+            app.apply_signature_info(self.verifier.verify_detailed(&path));
         });
     }
 }
@@ -35,7 +35,7 @@ impl SignatureVerification {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::CertificateStatus;
+    use crate::model::{CertificateStatus, SignatureInfo};
     use crate::test_support::InMemoryFileSystem;
     use std::path::{Path, PathBuf};
     use std::sync::Mutex;
@@ -47,8 +47,16 @@ mod tests {
 
     impl SignatureVerifier for RecordingVerifier {
         fn verify(&self, path: &Path) -> CertificateStatus {
+            self.verify_detailed(path).status
+        }
+
+        fn verify_detailed(&self, path: &Path) -> SignatureInfo {
             self.seen.lock().unwrap().push(path.to_path_buf());
-            CertificateStatus::Valid
+            SignatureInfo {
+                status: CertificateStatus::Valid,
+                signer: Some("Contoso Ltd".to_owned()),
+                catalog_signed: true,
+            }
         }
     }
 
@@ -65,6 +73,8 @@ mod tests {
         SignatureVerification::new(fs, verifier.clone()).apply(&mut apps);
 
         assert_eq!(apps[0].certificate_status, CertificateStatus::Valid);
+        assert_eq!(apps[0].certificate_signer.as_deref(), Some("Contoso Ltd"));
+        assert!(apps[0].certificate_catalog_signed);
         assert_eq!(
             verifier.seen.lock().unwrap().as_slice(),
             &[PathBuf::from(r"C:\Apps\quiet.exe")]

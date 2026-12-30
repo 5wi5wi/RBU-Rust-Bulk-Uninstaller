@@ -3,9 +3,9 @@ use std::path::PathBuf;
 
 use rbu_core::util::{normalize_path_key, path_is_within};
 use rbu_core::{
-    AppEntry, CleanupStatus, ConfidenceLevel, JunkCandidate, JunkFailure, JunkKind, LockingProcess,
-    QueueEvent, QueueItemStatus, QueueResult, QueueSummary, RegistryHive, StartupScope,
-    SystemPaths, UninstallOptions,
+    AppEntry, CleanupStatus, ConfidenceLevel, JunkCandidate, JunkFailure, JunkKind, JunkScanDepth,
+    LockingProcess, QueueEvent, QueueItemStatus, QueueResult, QueueSummary, RegistryHive,
+    StartupScope, SystemPaths, UninstallOptions,
 };
 use serde::{Deserialize, Serialize};
 
@@ -54,6 +54,8 @@ pub struct WizardOptions {
     /// Per-app silent flags captured when the run opened, so the Review step,
     /// the queue and a resumed session all see the same overrides.
     pub quiet_overrides: BTreeMap<String, String>,
+    /// How broadly the post-uninstall and rescan leftover passes search.
+    pub junk_scan_depth: JunkScanDepth,
 }
 
 impl Default for WizardOptions {
@@ -68,6 +70,7 @@ impl Default for WizardOptions {
             pre_uninstall_command: String::new(),
             post_uninstall_command: String::new(),
             quiet_overrides: BTreeMap::new(),
+            junk_scan_depth: JunkScanDepth::Moderate,
         }
     }
 }
@@ -102,6 +105,7 @@ pub struct WizardPreferences {
     pub kill_locking: bool,
     pub restore_point: bool,
     pub backup_registry: bool,
+    pub junk_scan_depth: JunkScanDepth,
 }
 
 impl Default for WizardPreferences {
@@ -119,6 +123,7 @@ impl WizardPreferences {
             kill_locking: state.kill_locking,
             restore_point: state.create_restore_point,
             backup_registry: state.backup_registry,
+            junk_scan_depth: state.junk_scan_depth,
         }
     }
 
@@ -129,6 +134,7 @@ impl WizardPreferences {
             kill_locking: options.kill_locking,
             restore_point: options.restore_point,
             backup_registry: options.backup_registry,
+            junk_scan_depth: options.junk_scan_depth,
         }
     }
 
@@ -144,6 +150,7 @@ impl WizardPreferences {
             pre_uninstall_command: String::new(),
             post_uninstall_command: String::new(),
             quiet_overrides: BTreeMap::new(),
+            junk_scan_depth: self.junk_scan_depth,
         }
     }
 
@@ -154,6 +161,7 @@ impl WizardPreferences {
         options.kill_locking = options.mode != UninstallMode::Force && self.kill_locking;
         options.restore_point = self.restore_point;
         options.backup_registry = self.backup_registry;
+        options.junk_scan_depth = self.junk_scan_depth;
     }
 }
 
@@ -496,10 +504,16 @@ impl WizardState {
         self.results.iter().filter(|result| {
             matches!(
                 result.status,
-                QueueItemStatus::Unconfirmed
-                    | QueueItemStatus::Failed
-                    | QueueItemStatus::TimedOut
-                    | QueueItemStatus::Skipped
+                QueueItemStatus::Unconfirmed | QueueItemStatus::Failed | QueueItemStatus::TimedOut
+            )
+        })
+    }
+
+    pub fn skipped_results(&self) -> impl Iterator<Item = &QueueResult> {
+        self.results.iter().filter(|result| {
+            matches!(
+                result.status,
+                QueueItemStatus::Skipped | QueueItemStatus::Cancelled | QueueItemStatus::DryRun
             )
         })
     }
@@ -590,7 +604,7 @@ impl WizardState {
             .collect()
     }
 
-    /// Failed or skipped apps that can be cleaned up as dead registry entries.
+    /// Failed apps that can be cleaned up as dead registry entries.
     pub fn dead_registry_failed_ids(&self, dead: &BTreeSet<String>) -> Vec<String> {
         let mut ids: Vec<String> = self
             .results
@@ -598,7 +612,7 @@ impl WizardState {
             .filter(|result| {
                 matches!(
                     result.status,
-                    QueueItemStatus::Failed | QueueItemStatus::TimedOut | QueueItemStatus::Skipped
+                    QueueItemStatus::Failed | QueueItemStatus::TimedOut
                 )
             })
             .map(|result| result.app_id.clone())
@@ -1629,7 +1643,10 @@ pub fn sample_candidate(
         requires_review: false,
         public_launcher: false,
         registration: None,
+        curated: None,
         confidence,
+        match_reason: "Matched the removed application.".into(),
+        exact_auto_select: false,
         hard_blocked: false,
         reasons: Vec::new(),
         selected_by_default: true,
@@ -1741,7 +1758,8 @@ mod tests {
         assert!(timestamp > 0);
 
         let dir = tempfile::tempdir().unwrap();
-        let mut history = UninstallHistory::load(dir.path().join("uninstall-history.json"));
+        let mut history =
+            UninstallHistory::load_for_test(dir.path().join("uninstall-history.json"));
         history.record(entries).unwrap();
         (wizard, dir, history, backup, timestamp)
     }
@@ -2036,6 +2054,7 @@ mod tests {
                 kill_locking: !preference,
                 restore_point: preference,
                 backup_registry: !preference,
+                junk_scan_depth: rbu_core::JunkScanDepth::Advanced,
             };
             let mut wizard = WizardState::default();
             wizard.open_with_options(vec![app("a")], prefs.options());
@@ -2054,12 +2073,14 @@ mod tests {
             kill_locking: true,
             restore_point: false,
             backup_registry: false,
+            junk_scan_depth: rbu_core::JunkScanDepth::Advanced,
         };
         let state = PersistedState {
             quiet: prefs.quiet,
             kill_locking: prefs.kill_locking,
             create_restore_point: prefs.restore_point,
             backup_registry: prefs.backup_registry,
+            junk_scan_depth: prefs.junk_scan_depth,
             ..PersistedState::default()
         };
         assert_eq!(WizardPreferences::from_persisted(&state), prefs);
@@ -2078,6 +2099,10 @@ mod tests {
     fn plain_open_keeps_the_built_in_defaults() {
         let mut wizard = WizardState::default();
         wizard.open(vec![app("a")]);
+        assert_eq!(
+            wizard.options.junk_scan_depth,
+            rbu_core::JunkScanDepth::Moderate
+        );
         assert_eq!(wizard.options, WizardOptions::default());
         assert!(wizard.options.restore_point);
         assert!(!wizard.options.kill_locking);
@@ -2688,8 +2713,10 @@ mod tests {
             result: skipped.clone(),
         });
         assert!(wizard.queue_finished());
-        // Skips are surfaced with the failures so the Review step shows them.
-        assert_eq!(wizard.failed_results().count(), 1);
+        // Skipped apps are not failures; they stay visible through their own
+        // outcome group and never trip the failure banner.
+        assert_eq!(wizard.failed_results().count(), 0);
+        assert_eq!(wizard.skipped_results().count(), 1);
         wizard.apply_event(QueueEvent::Finished {
             summary: QueueSummary {
                 results: vec![skipped],
@@ -2702,7 +2729,7 @@ mod tests {
             wizard.results[0].message.as_deref(),
             Some("uninstaller executable missing")
         );
-        assert!(wizard.has_failures());
+        assert!(!wizard.has_failures());
     }
 
     #[test]
@@ -2722,10 +2749,10 @@ mod tests {
         wizard.apply_event(QueueEvent::AppFinished {
             result: result("c", QueueItemStatus::Skipped),
         });
-        assert_eq!(wizard.dead_registry_failed_ids(&dead), vec!["a", "c"]);
+        assert_eq!(wizard.dead_registry_failed_ids(&dead), vec!["a"]);
         let only_c: std::collections::BTreeSet<String> =
             ["c"].into_iter().map(String::from).collect();
-        assert_eq!(wizard.dead_registry_failed_ids(&only_c), vec!["c"]);
+        assert!(wizard.dead_registry_failed_ids(&only_c).is_empty());
     }
 
     #[test]
@@ -3070,7 +3097,7 @@ mod tests {
         assert_eq!(entry.reclaimed_bytes, 1_500);
         assert_eq!(entry.backup_dir.as_deref(), Some(backup.as_path()));
 
-        let reloaded = UninstallHistory::load(dir.path().join("uninstall-history.json"));
+        let reloaded = UninstallHistory::load_for_test(dir.path().join("uninstall-history.json"));
         assert_eq!(reloaded.entries().len(), 1);
         assert_eq!(
             reloaded.entries()[0].outcome,
@@ -3142,6 +3169,7 @@ mod tests {
             kill_locking: true,
             restore_point: false,
             backup_registry: false,
+            junk_scan_depth: rbu_core::JunkScanDepth::Advanced,
         };
         let mut options = WizardOptions {
             mode: UninstallMode::Native,

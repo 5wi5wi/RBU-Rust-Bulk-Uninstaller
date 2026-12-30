@@ -41,11 +41,9 @@ impl Default for SizeLimits {
 /// Estimate the total byte size of regular files under `root`.
 ///
 /// Returns `Some(bytes)` only when the walk completes within `limits`.
-/// Returns `None` for a missing, non-directory or reparse-point root, an
-/// unreadable root, when an entry/depth cap is exceeded, or when a file size
-/// or aggregate exceeds the plausible ceiling. Unreadable subdirectories are
-/// skipped after their already-counted siblings, keeping the partial total
-/// rather than failing the whole estimate.
+/// Returns `None` for a missing, non-directory or reparse-point root, any
+/// unreadable directory, when an entry/depth cap is exceeded, or when a file
+/// size or aggregate exceeds the plausible ceiling.
 pub fn estimate_directory_size(
     fs: &dyn FileSystem,
     root: &Path,
@@ -57,14 +55,10 @@ pub fn estimate_directory_size(
 
     let mut total: u64 = 0;
     let mut entries_seen: usize = 0;
-    let mut stack: Vec<(PathBuf, u16, bool)> = vec![(root.to_path_buf(), 0, true)];
+    let mut stack: Vec<(PathBuf, u16)> = vec![(root.to_path_buf(), 0)];
 
-    while let Some((dir, depth, is_root)) = stack.pop() {
-        let entries = match fs.read_dir_meta(&dir) {
-            Ok(entries) => entries,
-            Err(_) if is_root => return None,
-            Err(_) => continue,
-        };
+    while let Some((dir, depth)) = stack.pop() {
+        let entries = fs.read_dir_meta(&dir).ok()?;
         for entry in entries {
             entries_seen = entries_seen.saturating_add(1);
             if entries_seen > limits.max_entries {
@@ -78,7 +72,7 @@ pub fn estimate_directory_size(
                 if child_depth > limits.max_depth {
                     return None;
                 }
-                stack.push((entry.path, child_depth, false));
+                stack.push((entry.path, child_depth));
             } else if entry.is_file {
                 let size = plausible_bytes(entry.file_size)?;
                 let next = total.checked_add(size).and_then(plausible_bytes)?;
@@ -341,7 +335,7 @@ mod tests {
     }
 
     #[test]
-    fn missing_non_directory_and_unreadable_roots_return_none_subdirs_are_skipped() {
+    fn missing_non_directory_and_unreadable_directories_return_none() {
         let mut fs = MockFs::default();
         fs.dir(r"X:\Root");
         fs.file(r"X:\Root", "ok.bin", 12);
@@ -350,8 +344,8 @@ mod tests {
         fs.unreadable(r"X:\Root\locked");
         assert_eq!(
             estimate_directory_size(&fs, Path::new(r"X:\Root"), SizeLimits::default()),
-            Some(12),
-            "an unreadable subdirectory is skipped but the root result survives"
+            None,
+            "an unreadable subdirectory must not collapse into a partial total"
         );
         assert_eq!(
             estimate_directory_size(&fs, Path::new(r"X:\Root\ok.bin"), SizeLimits::default()),
@@ -368,6 +362,13 @@ mod tests {
             estimate_directory_size(&fs, Path::new(r"X:\LockedRoot"), SizeLimits::default()),
             None,
             "an unreadable root fails the estimate"
+        );
+        let mut empty = MockFs::default();
+        empty.dir(r"X:\Empty");
+        assert_eq!(
+            estimate_directory_size(&empty, Path::new(r"X:\Empty"), SizeLimits::default()),
+            Some(0),
+            "a genuinely empty readable directory is known to be 0 bytes"
         );
     }
 

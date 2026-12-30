@@ -6,8 +6,7 @@
 use std::path::{Component, Path, PathBuf};
 
 use rbu_core::footprint::{
-    context_menu_command, context_menu_verb_key, is_rbu_context_menu_command,
-    CONTEXT_MENU_VERB_PATHS,
+    context_menu_command, context_menu_verb_key, owns_context_menu_command, CONTEXT_MENU_VERB_PATHS,
 };
 use rbu_core::ports::{RegistryHive, RegistryKey, RegistryReader, RegistryView, RegistryWriter};
 use windows::Win32::System::Registry::REG_SZ as WIN32_REG_SZ;
@@ -117,12 +116,23 @@ fn verb_root_path(verb: &str) -> String {
 /// Write the three per-user verbs for `exe`, or cleanly remove only RBU-owned
 /// ones when `enabled` is false.
 pub fn set_context_menu(exe: &Path, enabled: bool) -> Result<(), String> {
+    let exe = canonical_gui_exe_path(exe)?;
     if !enabled {
-        remove_rbu_context_menu()
+        remove_for(&exe)
             .map(|_| ())
             .map_err(|error| error.to_string())
     } else {
-        let exe = canonical_gui_exe_path(exe)?;
+        let reader = Win32Registry::new();
+        for verb in CONTEXT_MENU_VERB_PATHS {
+            let key = context_menu_verb_key(verb).ok_or("Unknown context menu verb")?;
+            if reader
+                .try_string_value(&key.child("command"), "")
+                .map_err(|e| e.message)?
+                .is_some_and(|existing| !owns_context_menu_command(&exe, &existing))
+            {
+                return Err("Another installation owns the Explorer command.".into());
+            }
+        }
         let command = context_menu_command(&exe)
             .ok_or_else(|| "could not format the RBU context menu command".to_owned())?;
         for verb in CONTEXT_MENU_VERB_PATHS {
@@ -156,6 +166,7 @@ pub fn set_context_menu(exe: &Path, enabled: bool) -> Result<(), String> {
 
 /// True when every RBU verb still holds a command in RBU's exact format.
 pub fn context_menu_enabled() -> Result<bool, Win32Error> {
+    let exe = std::env::current_exe()?.with_file_name("rbu-gui.exe");
     let reader = Win32Registry::new();
     for verb in CONTEXT_MENU_VERB_PATHS {
         let Some(key) = context_menu_verb_key(verb) else {
@@ -164,7 +175,10 @@ pub fn context_menu_enabled() -> Result<bool, Win32Error> {
         let command = reader
             .try_string_value(&key.child("command"), "")
             .map_err(to_registry_error)?;
-        if !command.as_deref().is_some_and(is_rbu_context_menu_command) {
+        if !command
+            .as_deref()
+            .is_some_and(|cmd| owns_context_menu_command(&exe, cmd))
+        {
             return Ok(false);
         }
     }
@@ -175,9 +189,12 @@ pub fn context_menu_enabled() -> Result<bool, Win32Error> {
 /// quoted format. Never touches parent `shell`, `*`, `Directory`, `lnkfile`,
 /// or any key that is not RBU-owned. Returns the number of verbs removed.
 pub fn remove_rbu_context_menu() -> Result<usize, Win32Error> {
+    remove_for(&std::env::current_exe()?.with_file_name("rbu-gui.exe"))
+}
+fn remove_for(exe: &Path) -> Result<usize, Win32Error> {
     let reader = Win32Registry::new();
     let writer = Win32RegistryWriter::new();
-    rbu_core::footprint::remove_rbu_context_menu_verbs(&reader, &writer)
+    rbu_core::footprint::remove_rbu_context_menu_verbs(exe, &reader, &writer)
         .map_err(Win32Error::Message)
 }
 
@@ -191,6 +208,7 @@ pub fn context_menu_command_for(exe: &Path) -> Result<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rbu_core::footprint::is_rbu_context_menu_command;
 
     #[test]
     fn validates_rbu_gui_paths_and_formats_the_exact_quoted_command() {

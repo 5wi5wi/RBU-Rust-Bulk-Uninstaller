@@ -5,6 +5,7 @@ mod contents;
 
 use super::*;
 use crate::state::wizard::LeftoverGroup;
+use rbu_core::JunkFailure;
 
 /// What a manual-review row asked for this frame.
 ///
@@ -151,6 +152,7 @@ pub(super) fn toolbar(ui: &mut Ui, wizard: &mut WizardState) {
 
 /// Returns true while no results list should be shown.
 fn finder(ui: &mut Ui, wizard: &mut WizardState, commands: &Sender<GuiCommand>) -> bool {
+    let tokens = *theme::tokens(ui);
     if wizard.leftovers.is_empty() {
         search_heading(ui, wizard);
     }
@@ -158,6 +160,7 @@ fn finder(ui: &mut Ui, wizard: &mut WizardState, commands: &Sender<GuiCommand>) 
         ui.label("Enter the name of an app you already removed.");
         ui.label("RBU checks app data, backups, launchers, registry entries and empty Task Scheduler folders.");
         ui.add_space(8.0);
+        let depth = wizard.options.junk_scan_depth;
         let name = wizard.finder_name.as_mut().expect("finder open");
         let input = ui.add(
             egui::TextEdit::singleline(name)
@@ -181,7 +184,10 @@ fn finder(ui: &mut Ui, wizard: &mut WizardState, commands: &Sender<GuiCommand>) 
                 .inner;
             if ready && (enter || find.clicked()) {
                 if commands
-                    .send(GuiCommand::FindLeftovers(name.trim().to_owned()))
+                    .send(GuiCommand::FindLeftovers {
+                        name: name.trim().to_owned(),
+                        depth,
+                    })
                     .is_ok()
                 {
                     wizard.leftover_scanning = true;
@@ -208,9 +214,7 @@ fn finder(ui: &mut Ui, wizard: &mut WizardState, commands: &Sender<GuiCommand>) 
         if wizard.leftover_failures.is_empty() {
             ui.label("No matching leftovers found in the locations checked.");
         } else {
-            for failure in &wizard.leftover_failures {
-                notice(ui, Tone::Warning, &failure.message);
-            }
+            failure_warning(ui, &wizard.leftover_failures, &tokens);
         }
         if secondary_button(ui, "Close").clicked() {
             wizard.close();
@@ -380,16 +384,7 @@ pub(super) fn show(
                 "No apps uninstalled successfully, so leftovers were not scanned.",
             );
         } else if !wizard.leftover_failures.is_empty() {
-            notice(
-                ui,
-                Tone::Warning,
-                "No matches in the locations checked. The scan was incomplete.",
-            );
-            ScrollArea::vertical().max_height(150.0).show(ui, |ui| {
-                for failure in &wizard.leftover_failures {
-                    ui.label(format!("{}: {}", failure.label, failure.message));
-                }
-            });
+            failure_warning(ui, &wizard.leftover_failures, &tokens);
         } else if wizard.startup_review.is_some() {
             ui.label("No matching leftovers found in the locations checked.");
         } else if !wizard.linked_startup.is_empty() {
@@ -433,6 +428,12 @@ pub(super) fn show(
                 rbu_core::JunkKind::InstallDirectory
                     | rbu_core::JunkKind::PublisherDirectory
                     | rbu_core::JunkKind::AppDataDirectory
+                    | rbu_core::JunkKind::CommonFilesDirectory
+                    | rbu_core::JunkKind::StartMenuFolder
+                    | rbu_core::JunkKind::DesktopFolder
+                    | rbu_core::JunkKind::QuickLaunchFolder
+                    | rbu_core::JunkKind::SendToFolder
+                    | rbu_core::JunkKind::GameDataDirectory
             )
         })
         .count();
@@ -587,6 +588,16 @@ pub(super) fn show(
                 ui.horizontal_top(|ui| {
                     ui.add_space(16.0 + ui.spacing().item_spacing.x);
                     ui.vertical(|ui| {
+                        if !candidate.match_reason.trim().is_empty() {
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(candidate.match_reason.trim())
+                                        .size(11.5)
+                                        .color(tokens.text_muted),
+                                )
+                                .wrap(),
+                            );
+                        }
                         if candidate.hard_blocked
                             && candidate.contents.is_none()
                             && candidate.file_count.is_none()
@@ -595,6 +606,12 @@ pub(super) fn show(
                                 rbu_core::JunkKind::InstallDirectory
                                     | rbu_core::JunkKind::AppDataDirectory
                                     | rbu_core::JunkKind::PublisherDirectory
+                                    | rbu_core::JunkKind::CommonFilesDirectory
+                                    | rbu_core::JunkKind::StartMenuFolder
+                                    | rbu_core::JunkKind::DesktopFolder
+                                    | rbu_core::JunkKind::QuickLaunchFolder
+                                    | rbu_core::JunkKind::SendToFolder
+                                    | rbu_core::JunkKind::GameDataDirectory
                             )
                         {
                             if let Some(path) = &candidate.path {
@@ -620,18 +637,7 @@ pub(super) fn show(
     }
     if !wizard.leftover_failures.is_empty() {
         ui.add_space(2.0);
-        notice(
-            ui,
-            Tone::Warning,
-            "Some leftover locations could not be scanned.",
-        );
-        for failure in &wizard.leftover_failures {
-            ui.label(
-                RichText::new(format!("{}: {}", failure.label, failure.message))
-                    .size(11.0)
-                    .color(tokens.warning),
-            );
-        }
+        failure_warning(ui, &wizard.leftover_failures, &tokens);
     }
     if let Some((id, index)) = entry_toggle {
         wizard.toggle_entry(&id, index);
@@ -673,10 +679,13 @@ pub(super) fn rescan_button(ui: &mut Ui, wizard: &mut WizardState, commands: &Se
             )
             .clicked()
     {
-        let command = wizard
-            .finder_name
-            .clone()
-            .map_or(GuiCommand::RescanLeftovers, GuiCommand::FindLeftovers);
+        let command = match wizard.finder_name.clone() {
+            Some(name) => GuiCommand::FindLeftovers {
+                name,
+                depth: wizard.options.junk_scan_depth,
+            },
+            None => GuiCommand::RescanLeftovers,
+        };
         if commands.send(command).is_ok() {
             wizard.request_leftover_rescan();
         } else {
@@ -820,6 +829,63 @@ fn folder_summary(items: &[rbu_core::JunkCandidate]) -> Option<String> {
             format_size(Some(bytes))
         )
     })
+}
+
+fn warning_summary(failures: &[JunkFailure]) -> &'static str {
+    if !failures.is_empty() && failures.iter().all(JunkFailure::requires_administrator) {
+        "Some machine-wide locations require administrator privileges to scan"
+    } else {
+        "Some leftover locations could not be scanned."
+    }
+}
+
+fn warning_headline(failure: &JunkFailure) -> String {
+    let reason = failure
+        .reason
+        .map(|reason| reason.label())
+        .unwrap_or("scan failed");
+    match failure.scope.as_deref() {
+        Some(scope) => format!("{} ({scope}) — {reason}", failure.label),
+        None => format!("{} — {reason}", failure.label),
+    }
+}
+
+fn failure_warning(ui: &mut Ui, failures: &[JunkFailure], tokens: &theme::Tokens) {
+    if failures.is_empty() {
+        return;
+    }
+    notice(ui, Tone::Warning, warning_summary(failures));
+    egui::CollapsingHeader::new(
+        RichText::new(format!("Details ({})", failures.len()))
+            .size(11.5)
+            .color(tokens.text),
+    )
+    .id_salt("leftover-scan-warning-details")
+    .default_open(false)
+    .show_background(false)
+    .show(ui, |ui| {
+        for failure in failures {
+            ui.add(
+                egui::Label::new(
+                    RichText::new(warning_headline(failure))
+                        .size(11.5)
+                        .color(tokens.warning),
+                )
+                .wrap(),
+            );
+            let reason = failure.reason.map(|reason| reason.label()).unwrap_or("");
+            if !failure.message.is_empty() && !failure.message.eq_ignore_ascii_case(reason) {
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(&failure.message)
+                            .size(11.0)
+                            .color(tokens.text_muted),
+                    )
+                    .wrap(),
+                );
+            }
+        }
+    });
 }
 
 fn show_details(
@@ -1026,10 +1092,10 @@ fn apply_manual_request(
 
 #[cfg(test)]
 mod tests {
-    use super::{disable_task_blocked, show};
+    use super::{disable_task_blocked, show, warning_summary};
     use crate::state::settings::ThemeSetting;
     use crate::state::wizard::{sample_candidate, WizardState};
-    use crate::test_support::texts;
+    use crate::test_support::{clipped_text, paint, texts, THEMES};
     use crate::worker::GuiCommand;
     use egui::{Context, Event, FullOutput, Modifiers, PointerButton, Pos2, RawInput, Rect, Vec2};
     use rbu_core::{ConfidenceLevel, JunkKind, StartupScope};
@@ -1222,6 +1288,72 @@ mod tests {
     }
 
     #[test]
+    fn leftover_scan_warnings_collapse_and_expand_with_scoped_details() {
+        use rbu_core::{JunkFailure, ScanWarningReason};
+        let machine_failures = vec![
+            JunkFailure::warning(
+                "Machine",
+                "Task Scheduler",
+                ScanWarningReason::RequiresAdministrator,
+                "Access is denied.",
+            ),
+            JunkFailure::warning(
+                "Machine",
+                "HKLM Run",
+                ScanWarningReason::AccessDenied,
+                "Access is denied.",
+            ),
+        ];
+        assert_eq!(
+            warning_summary(&machine_failures),
+            "Some machine-wide locations require administrator privileges to scan"
+        );
+        assert_eq!(
+            warning_summary(&[JunkFailure::warning(
+                "Files",
+                "C:\\Example",
+                ScanWarningReason::IoError,
+                "disk error",
+            )]),
+            "Some leftover locations could not be scanned."
+        );
+
+        let mut wizard = WizardState::default();
+        wizard.on_leftovers(
+            vec![sample_candidate(
+                "kept",
+                JunkKind::InstallDirectory,
+                ConfidenceLevel::Good,
+                false,
+            )],
+            machine_failures,
+        );
+        let ctx = context();
+        let (commands, _received) = mpsc::channel();
+        let collapsed = render(&ctx, &mut wizard, &commands);
+        let labels = texts(&collapsed.shapes);
+        assert!(labels.iter().any(|(text, _)| {
+            text == "Some machine-wide locations require administrator privileges to scan"
+        }));
+        assert!(labels.iter().any(|(text, _)| text == "Details (2)"));
+        assert!(!labels
+            .iter()
+            .any(|(text, _)| text == "Task Scheduler (Machine) — requires administrator"));
+
+        let details = text_center(&collapsed.shapes, "Details (2)");
+        let _ = click(&ctx, &mut wizard, &commands, details);
+        let expanded = render(&ctx, &mut wizard, &commands);
+        let labels = texts(&expanded.shapes);
+        assert!(labels
+            .iter()
+            .any(|(text, _)| text == "Task Scheduler (Machine) — requires administrator"));
+        assert!(labels
+            .iter()
+            .any(|(text, _)| text == "HKLM Run (Machine) — access denied"));
+        assert!(labels.iter().any(|(text, _)| text == "Access is denied."));
+    }
+
+    #[test]
     fn finder_only_requests_a_search_and_direct_review_needs_no_unlock() {
         let ctx = context();
         let (commands, received) = mpsc::channel();
@@ -1231,9 +1363,10 @@ mod tests {
         let output = render(&ctx, &mut wizard, &commands);
         let button = text_center(&output.shapes, "Find leftovers");
         let _ = click(&ctx, &mut wizard, &commands, button);
-        assert!(
-            matches!(received.try_recv(),Ok(GuiCommand::FindLeftovers(name)) if name=="Editor")
-        );
+        assert!(matches!(
+            received.try_recv(),
+            Ok(GuiCommand::FindLeftovers { name, .. }) if name == "Editor"
+        ));
         let mut c = sample_candidate(
             "local",
             JunkKind::AppDataDirectory,
@@ -1982,6 +2115,37 @@ mod tests {
                 delete_on_reboot, ..
             } => assert!(!delete_on_reboot),
             _ => panic!("unexpected command"),
+        }
+    }
+
+    #[test]
+    fn match_reason_is_visible_in_both_themes_and_narrow_layouts() {
+        let reason = "Exact install directory of Contoso Studio 2026; reviewed before deleting.";
+        for theme_setting in THEMES {
+            for (width, height) in [(1280.0, 800.0), (960.0, 600.0)] {
+                let mut candidate = path_candidate(
+                    "junk:reason",
+                    r"C:\Program Files\Contoso Studio 2026",
+                    ConfidenceLevel::Good,
+                    false,
+                );
+                candidate.match_reason = reason.into();
+                let mut wizard = leftover_wizard(vec![candidate]);
+                let (commands, _received) = mpsc::channel();
+                let shapes = paint(width, height, theme_setting, |ui| {
+                    show(ui, &mut wizard, &commands, false);
+                });
+                let labels = texts(&shapes);
+                assert!(
+                    labels.iter().any(|(text, _)| text == reason),
+                    "{theme_setting:?} at {width}x{height}: match_reason was not painted"
+                );
+                assert!(
+                    clipped_text(&shapes).is_empty(),
+                    "{theme_setting:?} at {width}x{height}: {:?}",
+                    clipped_text(&shapes)
+                );
+            }
         }
     }
 }
