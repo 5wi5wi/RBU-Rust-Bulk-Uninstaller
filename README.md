@@ -83,7 +83,7 @@ gh attestation verify <file> -R 5wi5wi/RBU-Rust-Bulk-Uninstaller
 ### Uninstall & cleanup
 
 - **Inno Setup install:** Uninstall RBU from Windows Settings, or run the uninstaller with `/VERYSILENT /PURGEDATA` for a silent uninstall that also removes saved settings, history, logs, and `.reg` backups.
-- **Portable / Scoop:** `rbu self-clean --dry-run` previews removals. Run `rbu self-clean` (or `--cache-only`) to clear RBU caches and temp files, including `storage-cache.json`, or `rbu self-clean --all --yes` to remove all saved RBU user data too.
+- **Portable / Scoop:** `rbu self-clean --dry-run` previews removals. Run `rbu self-clean --yes` (or `--cache-only`) to clear RBU caches and temp files, including `storage-cache.json`, or `rbu self-clean --all --yes` to remove all saved RBU user data too.
 
 ## Quick Start
 
@@ -104,6 +104,10 @@ Open a file, folder, or shortcut directly with `rbu-gui.exe --target-path <path>
 
 ### CLI
 
+**Windows commands.** RBU runs native EXE uninstallers. Bare names resolve only to an EXE in System32 or PATH. WinGet and Chocolatey require their native executables. Scoop installations with only a CMD or PowerShell shim are skipped. BAT, CMD, PS1 and MSI files cannot be launched directly. MSI removals use msiexec.exe. For a trusted custom hook, explicitly name an interpreter EXE and review the command before approving it in the wizard.
+
+**Script migration.** Preview with `--dry-run`, then replace it with `--yes` to authorize `uninstall`, `startup enable/disable/delete`, `dead-registry`, `program-files --remove` or `self-clean`. Missing confirmation exits with code 2 without a prompt. Keep the same mode for both runs. The CLI defaults to `--quiet` and skips apps without a silent command. Use `--interactive` to run the vendor's normal uninstaller. Pipes and `--json` affect only output. Skips return code 3 even during preview. Review the `plan` and cleanup report before running. Windows components need elevation and reboot cleanup also needs administrator rights. Vendor-specific requirements and live locks can still change the outcome.
+
 Run `rbu --help` or `rbu <command> --help` for full options.
 
 ```powershell
@@ -118,12 +122,12 @@ rbu list --include-features --include-updates
 rbu uninstall "winget:Git.Git" --dry-run
 
 # Quiet uninstall with restore point and leftover cleanup
-rbu uninstall "winget:Git.Git" --quiet --restore-point --remove-junk good
+rbu uninstall "winget:Git.Git" --yes --quiet --restore-point --remove-junk good
 # Review the dry run before including settings and personal files.
 rbu uninstall "winget:Git.Git" --dry-run --remove-junk good --include-app-data
 
 # Register locked leftovers for deletion at next reboot (elevated, requires --remove-junk)
-rbu uninstall "winget:Git.Git" --quiet --remove-junk good --delete-on-reboot
+rbu uninstall "winget:Git.Git" --yes --quiet --remove-junk good --delete-on-reboot
 
 # Run a reusable .rbul preset (preview first)
 rbu uninstall --preset .\cleanup.rbul --dry-run --json
@@ -141,6 +145,8 @@ rbu export apps.json
 rbu restore-point create --description "before cleanup"
 rbu update --check
 ```
+
+For portable updates, JSON reports `handed_off: true` when the helper starts. The CLI leaves `applied` false until installation can be confirmed. On a subsequent `rbu update --check --json`, `last_portable_result` shows the last recorded outcome for that installation, if available.
 
 **Exit codes:** `0` success · `1` failure/aborted · `2` usage error · `3` partial success · `4` reboot required.
 
@@ -168,21 +174,21 @@ has an `entry.txt` with the original location and enabled state.
 
 ## Building from Source
 
-Requires Windows 10/11, Rust 1.92+ (MSVC), Visual Studio 2022 C++ Build Tools + Windows SDK, and Inno Setup 6.3+ (optional, for installers).
+Requires Windows 10/11, Rust 1.92+ (MSVC), Visual Studio 2022 C++ Build Tools + Windows SDK, and PowerShell. Installer builds download a portable copy of Inno Setup 6.7.1 and verify the pinned SHA-256 before extraction.
 
 ```powershell
 git clone https://github.com/5wi5wi/RBU-Rust-Bulk-Uninstaller.git
 cd RBU-Rust-Bulk-Uninstaller
 
-cargo build --release
-cargo test --workspace
+cargo build --locked --release --target x86_64-pc-windows-msvc
+cargo test --workspace --locked
 ```
 
-Binaries are written to `target\release\rbu-gui.exe` and `target\release\rbu.exe`. To build release packages into `dist\`:
+Use the same target for compilation and packaging. For ARM64 replace `x86_64` with `aarch64` in both the target triple and the source directory. To build release packages into `dist\`:
 
 ```powershell
-.\scripts\package.ps1 -Target x86_64-pc-windows-msvc
-.\scripts\build-installer.ps1 -Target x86_64-pc-windows-msvc
+.\scripts\package.ps1 -Target x86_64-pc-windows-msvc -SourceDir .\target\x86_64-pc-windows-msvc\release
+.\scripts\build-installer.ps1 -Target x86_64-pc-windows-msvc -SourceDir .\target\x86_64-pc-windows-msvc\release
 ```
 
 ---

@@ -269,3 +269,33 @@ fn reboot_fallback_requires_leftover_cleanup() {
         String::from_utf8_lossy(&output.stderr)
     );
 }
+
+#[test]
+fn destructive_commands_refuse_unconfirmed_pipes_and_json() {
+    for mut args in [
+        vec!["uninstall", "astra_no_command"],
+        vec!["startup", "delete", "demo"],
+        vec!["startup", "disable", "demo"],
+        vec!["startup", "enable", "demo"],
+        vec!["dead-registry"],
+        vec!["program-files", "--remove"],
+        vec!["self-clean"],
+    ] {
+        let text = run(&args);
+        assert_eq!(code(&text), 2, "{args:?}");
+        assert!(String::from_utf8_lossy(&text.stderr).contains("--yes"));
+        args.push("--json");
+        let json = run(&args);
+        assert_eq!(code(&json), 2, "{args:?}");
+        let value: serde_json::Value = serde_json::from_slice(&json.stdout).unwrap();
+        assert!(value["error"].as_str().unwrap().contains("--yes"));
+    }
+}
+
+#[test]
+fn cli_resource_matches_current_release_and_architecture() {
+    let path = std::path::Path::new(env!("CARGO_BIN_EXE_rbu"));
+    let arch = rbu_core::update::Arch::detect().unwrap();
+    rbu_win32::update::portable_identity(path, arch, env!("CARGO_PKG_VERSION")).unwrap();
+    assert!(rbu_win32::update::portable_identity(path, arch, "999.99.99").is_err());
+}

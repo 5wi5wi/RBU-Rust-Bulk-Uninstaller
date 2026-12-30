@@ -88,30 +88,14 @@ pub fn force_eligibility(app: &AppEntry, is_protected: bool) -> Result<(), Force
     {
         return Err(ForceIneligibility::NoInstallLocation);
     }
-    if app.install_location.as_deref().is_some_and(|path| {
-        let key = crate::util::normalize_path_key(path);
-        crate::safety::lexical_path_reason(path).is_some() || is_shared_or_system_root(&key)
-    }) {
+    if app
+        .install_location
+        .as_deref()
+        .is_some_and(|path| crate::safety::lexical_path_reason(path).is_some())
+    {
         return Err(ForceIneligibility::SharedSystemLocation);
     }
     Ok(())
-}
-
-/// Exact shared/system roots must never be fed to the leftover cleaner as an
-/// app install directory: removing one could wipe unrelated software or Windows.
-fn is_shared_or_system_root(normalized_key: &str) -> bool {
-    let bytes = normalized_key.as_bytes();
-    let drive_root =
-        bytes.len() == 3 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' && bytes[2] == b'\\';
-    drive_root
-        || matches!(
-            normalized_key,
-            r"c:\program files"
-                | r"c:\program files (x86)"
-                | r"c:\windows"
-                | r"c:\programdata"
-                | r"c:\program files\common files"
-        )
 }
 
 /// Options controlling one Force Uninstall run.
@@ -153,6 +137,8 @@ pub struct ForceDeps {
     pub paths: SystemPaths,
 }
 
+type BackupRecorder = Arc<dyn Fn(&AppEntry, &std::path::Path) -> Result<(), String> + Send + Sync>;
+
 /// Sequential Force Uninstall state machine. Force never runs a vendor
 /// uninstaller; hooks and removal stages are still cooperatively cancellable.
 pub struct ForceQueue {
@@ -160,6 +146,7 @@ pub struct ForceQueue {
     installed_apps: Vec<AppEntry>,
     options: ForceOptions,
     deps: ForceDeps,
+    recorder: Option<BackupRecorder>,
     discovery: Option<Arc<DiscoveryEngine>>,
     reviewed: HashMap<String, FolderPreview>,
     control_rx: Receiver<QueueControl>,
@@ -196,6 +183,7 @@ impl ForceQueue {
                 installed_apps,
                 options,
                 deps,
+                recorder: None,
                 discovery: None,
                 reviewed: HashMap::new(),
                 control_rx,
@@ -219,6 +207,12 @@ impl ForceQueue {
         self
     }
 
+    /// Persist the export before any process termination or removal.
+    pub fn with_backup_recorder(mut self, recorder: BackupRecorder) -> Self {
+        self.recorder = Some(recorder);
+        self
+    }
+
     pub fn run(self) -> QueueSummary {
         let Self {
             apps,
@@ -227,10 +221,12 @@ impl ForceQueue {
             deps,
             control_rx,
             event_tx,
+            recorder,
             discovery,
             reviewed,
         } = self;
         let shared = Arc::new(ForceShared {
+            recorder,
             discovery,
             reviewed: Mutex::new(reviewed),
             events: Mutex::new(event_tx),
@@ -539,7 +535,17 @@ fn force_remove_stages(
             &app_root,
             &registry_keys,
         ) {
-            Ok(backup) => messages.push(format!("registry backup: {}", backup.directory.display())),
+            Ok(backup) => {
+                if let Some(record) = &shared.recorder {
+                    if let Err(error) = record(app, &backup.directory) {
+                        return ForceStageOutcome::Failed(format!(
+                            "Backup at {}. History write failed, nothing removed. {error}",
+                            backup.directory.display()
+                        ));
+                    }
+                }
+                messages.push(format!("registry backup: {}", backup.directory.display()));
+            }
             Err(error) => {
                 return ForceStageOutcome::Failed(format!(
                     "registry backup failed, nothing deleted: {error}"
@@ -569,7 +575,7 @@ fn force_remove_stages(
                 if let Some(stop) = stage_stop(check_force(shared, token, &app.id)) {
                     return stop;
                 }
-                if let Err(error) = shared.deps.process_control.terminate(process.pid) {
+                if let Err(error) = shared.deps.process_control.terminate(&process) {
                     return ForceStageOutcome::Failed(format!(
                         "could not terminate {} ({}): {error}",
                         process.name, process.pid
@@ -852,6 +858,7 @@ fn result_for(
 }
 
 struct ForceShared {
+    recorder: Option<BackupRecorder>,
     discovery: Option<Arc<DiscoveryEngine>>,
     reviewed: Mutex<HashMap<String, FolderPreview>>,
     events: Mutex<Sender<QueueEvent>>,
@@ -903,7 +910,11 @@ impl ForceShared {
                         lock(&self.terminate_requests).insert(app_id);
                     }
                 }
-                Ok(QueueControl::AllowKill { .. } | QueueControl::Retry { .. }) => {}
+                Ok(
+                    QueueControl::AllowKill { .. }
+                    | QueueControl::DenyKill { .. }
+                    | QueueControl::Retry { .. },
+                ) => {}
                 Err(TryRecvError::Empty | TryRecvError::Disconnected) => break,
             }
         }
@@ -1242,7 +1253,7 @@ mod tests {
             Ok(Vec::new())
         }
 
-        fn terminate(&self, _pid: u32) -> Result<(), RunnerError> {
+        fn terminate(&self, _process: &LockingProcess) -> Result<(), RunnerError> {
             Ok(())
         }
     }

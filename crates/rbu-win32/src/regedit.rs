@@ -220,8 +220,17 @@ fn open_verified_backup_file(
     if is_reparse(&handle_meta) || !handle_meta.is_file() {
         return Err(format!("{} is not a plain file", verified.file));
     }
-    let mut bytes = Vec::new();
-    handle
+    if handle_meta.len() != verified.bytes {
+        return Err(format!(
+            "byte length mismatch for {}: expected {}, got {}",
+            verified.file,
+            verified.bytes,
+            handle_meta.len()
+        ));
+    }
+    let mut bytes = Vec::with_capacity(verified.bytes as usize);
+    (&mut handle)
+        .take(verified.bytes.saturating_add(1))
         .read_to_end(&mut bytes)
         .map_err(|error| format!("could not read {}: {error}", verified.file))?;
     if bytes.len() as u64 != verified.bytes {
@@ -239,10 +248,25 @@ fn open_verified_backup_file(
             verified.file, verified.sha256
         ));
     }
+    let reg_path = reg_exe_compatible_path(&canonical_path);
     Ok(VerifiedBackupFileGuard {
-        path: canonical_path,
+        path: reg_path,
         _handle: handle,
     })
+}
+
+/// `reg.exe import` can reject `\\?\C:\...` verbatim prefixes on standard-length
+/// drive paths. Strip `\\?\` when the plain path stays under MAX_PATH while the
+/// verified file handle remains pinned in `VerifiedBackupFileGuard`.
+fn reg_exe_compatible_path(canonical: &Path) -> PathBuf {
+    let text = canonical.to_string_lossy();
+    if let Some(stripped) = text.strip_prefix(r"\\?\").filter(|rest| {
+        let b = rest.as_bytes();
+        b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':' && rest.len() < 260
+    }) {
+        return PathBuf::from(stripped);
+    }
+    canonical.to_path_buf()
 }
 
 /// Verify one manifest-listed `.reg` file and return its canonical path.
@@ -281,6 +305,17 @@ pub fn import_verified_registry_backup(
 /// a time.
 pub fn import_verified_backup(verified: &VerifiedBackup) -> RegistryImport {
     let mut report = RegistryImport::default();
+    if verified.files.len() > MAX_BACKUP_FILES {
+        report.failures = verified
+            .files
+            .iter()
+            .map(|file| RegistryImportFailure {
+                path: file.path.clone(),
+                message: "Too many backup files. Nothing imported.".into(),
+            })
+            .collect();
+        return report;
+    }
     for file in &verified.files {
         let path = verified.directory.join(&file.file);
         match import_verified_registry_backup(&verified.directory, file) {
@@ -302,6 +337,16 @@ pub fn import_verified_backup(verified: &VerifiedBackup) -> RegistryImport {
 /// cannot become a command.
 pub fn import_registry_backups(files: &[PathBuf]) -> RegistryImport {
     let mut report = RegistryImport::default();
+    if files.len() > MAX_BACKUP_FILES {
+        report.failures = files
+            .iter()
+            .map(|path| RegistryImportFailure {
+                path: path.clone(),
+                message: "Too many backup files. Nothing imported.".into(),
+            })
+            .collect();
+        return report;
+    }
     if files.is_empty() {
         return report;
     }
@@ -319,7 +364,7 @@ pub fn import_registry_backups(files: &[PathBuf]) -> RegistryImport {
         }
     };
 
-    for path in files.iter().take(MAX_BACKUP_FILES) {
+    for path in files {
         if let Err(message) = validate_backup_file(path) {
             report.failures.push(RegistryImportFailure {
                 path: path.clone(),
@@ -327,9 +372,42 @@ pub fn import_registry_backups(files: &[PathBuf]) -> RegistryImport {
             });
             continue;
         }
+        // Hold a read-only no-follow handle across `reg.exe import` so a
+        // concurrent writer cannot replace or truncate the legacy `.reg` file
+        // between validation and import.
+        let canonical = match fs::canonicalize(path) {
+            Ok(canonical) => canonical,
+            Err(error) => {
+                report.failures.push(RegistryImportFailure {
+                    path: path.clone(),
+                    message: format!("could not canonicalize backup file: {error}"),
+                });
+                continue;
+            }
+        };
+        let _pinned = match open_verified_handle(&canonical).and_then(|file| {
+            let meta = file.metadata()?;
+            if is_reparse(&meta) || !meta.is_file() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "backup target is not a plain file",
+                ));
+            }
+            Ok(file)
+        }) {
+            Ok(file) => file,
+            Err(error) => {
+                report.failures.push(RegistryImportFailure {
+                    path: path.clone(),
+                    message: format!("could not pin backup file: {error}"),
+                });
+                continue;
+            }
+        };
+        let reg_path = reg_exe_compatible_path(&canonical);
         let status = Command::new(&program)
             .arg("import")
-            .arg(path)
+            .arg(&reg_path)
             .creation_flags(CREATE_NO_WINDOW)
             .status();
         match status {
@@ -578,5 +656,11 @@ mod tests {
             sha256: verified.sha256.clone(),
         };
         assert!(verify_backup_file_for_import(root, &wrong_len).is_err());
+    }
+
+    #[test]
+    fn oversized_import_has_no_partial_success() {
+        let report = import_registry_backups(&vec![PathBuf::from("unused.reg"); 513]);
+        assert_eq!((report.imported, report.failures.len()), (0, 513));
     }
 }

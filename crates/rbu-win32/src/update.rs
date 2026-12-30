@@ -23,7 +23,10 @@ pub fn lock_payload(path: &Path, expected: &str) -> Result<LockedPayload, String
     use windows::Win32::Storage::FileSystem::{
         FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
     };
-    if !path.is_absolute() || !rbu_core::junk::is_lowercase_sha256_hex(expected) {
+    if !path.is_absolute()
+        || !crate::storage::is_local_disk_path(path)
+        || !rbu_core::junk::is_lowercase_sha256_hex(expected)
+    {
         return Err("Invalid update path or digest".into());
     }
     let mut handles = LockedPayload(Vec::new());
@@ -250,37 +253,82 @@ pub fn launch_installer_checked(
     }
 }
 
-/// Remove leftover updater staging from earlier runs.
-///
-/// Best effort by design: a locked or in-use entry is skipped silently, and the
-/// count of removed entries is returned for logging. Entries that are not updater
-/// staging are never touched, and the helper script belonging to `current_pid` is
-/// kept so a running apply is not disturbed.
-pub fn cleanup_stale_update_temp_in(root: &Path, current_pid: u32) -> usize {
-    let Ok(entries) = std::fs::read_dir(root) else {
+const SESSION_MARKER: &str = ".rbu-session";
+const LEASE_BYTES: &[u8] = b"RBU update v1\n";
+
+/// Open with no read sharing until the last owner releases the verified download.
+#[derive(Clone, Debug)]
+pub struct UpdateSession(std::sync::Arc<std::fs::File>);
+
+impl UpdateSession {
+    pub fn begin(dir: &Path) -> Result<Self, String> {
+        use std::{io::Write, os::windows::fs::OpenOptionsExt};
+        let mut lease = std::fs::OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .share_mode(4)
+            .open(dir.join(SESSION_MARKER))
+            .map_err(|e| e.to_string())?;
+        lease
+            .write_all(LEASE_BYTES)
+            .and_then(|()| lease.sync_all())
+            .map_err(|e| e.to_string())?;
+        Ok(Self(std::sync::Arc::new(lease)))
+    }
+
+    /// The detached helper owns cleanup from now on. A sweep must never race it.
+    pub fn handoff(&self) -> Result<(), String> {
+        use std::io::Write;
+        (&*self.0)
+            .write_all(b"handed off\n")
+            .and_then(|()| self.0.sync_all())
+            .map_err(|e| e.to_string())
+    }
+}
+
+/// A name or PID alone cannot prove abandonment. Require an unlocked,
+/// untransferred session marker and claim its directory by renaming it.
+pub fn cleanup_stale_update_temp_in(root: &Path, _current_pid: u32) -> usize {
+    use std::{io::Read, os::windows::fs::OpenOptionsExt};
+    if !crate::storage::safe_local_dir(root) {
+        return 0;
+    }
+    let Ok(items) = std::fs::read_dir(root) else {
         return 0;
     };
-    let own_script_prefix = format!("{APPLY_PREFIX}{current_pid}-");
-    let mut removed = 0;
-    for entry in entries.flatten() {
-        let name = entry.file_name();
-        let Some(name) = name.to_str() else {
-            continue;
-        };
-        if !is_update_temp_entry(name) || name.starts_with(&own_script_prefix) {
+    let mut count = 0;
+    for item in items.flatten() {
+        let path = item.path();
+        if !item.file_name().to_string_lossy().starts_with(TEMP_PREFIX)
+            || !crate::storage::safe_local_dir(&path)
+        {
             continue;
         }
-        let path = entry.path();
-        let ok = match entry.file_type() {
-            Ok(kind) if kind.is_dir() => std::fs::remove_dir_all(&path).is_ok(),
-            Ok(_) => std::fs::remove_file(&path).is_ok(),
-            Err(_) => false,
+        let Ok(file) = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .custom_flags(windows::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT.0)
+            .open(path.join(SESSION_MARKER))
+        else {
+            continue;
         };
-        if ok {
-            removed += 1;
+        let mut bytes = Vec::new();
+        if file
+            .take(LEASE_BYTES.len() as u64 + 1)
+            .read_to_end(&mut bytes)
+            .is_err()
+            || bytes != LEASE_BYTES
+        {
+            continue;
+        }
+        let mut claimed = item.file_name();
+        claimed.push(".discard");
+        let claimed = root.join(claimed);
+        if std::fs::rename(&path, &claimed).is_ok() && std::fs::remove_dir_all(&claimed).is_ok() {
+            count += 1;
         }
     }
-    removed
+    count
 }
 
 /// Remove leftover updater staging from the private `%LOCALAPPDATA%` root.
@@ -318,9 +366,41 @@ impl Drop for StagingGuard {
     }
 }
 
-/// A PowerShell literal: single quotes, with embedded quotes doubled.
+/// A PowerShell 5.1-safe string literal.
+///
+/// Windows PowerShell 5.1 treats Unicode single quotes (U+2018..=U+201B) as
+/// equivalent single-quoted string delimiters, so any occurrence is emitted as
+/// concatenated `[char]0xNNNN` expressions rather than embedded raw inside `'...'`.
 fn ps_literal(path: &Path) -> String {
-    format!("'{}'", path.to_string_lossy().replace('\'', "''"))
+    let text = path.to_string_lossy();
+    let has_special = text.chars().any(|ch| {
+        matches!(ch, '\u{2018}' | '\u{2019}' | '\u{201A}' | '\u{201B}') || ch.is_control()
+    });
+    if !has_special {
+        return format!("'{}'", text.replace('\'', "''"));
+    }
+    let mut parts: Vec<String> = Vec::new();
+    let mut chunk = String::new();
+    let flush = |chunk: &mut String, parts: &mut Vec<String>| {
+        if !chunk.is_empty() {
+            parts.push(format!("'{}'", chunk.replace('\'', "''")));
+            chunk.clear();
+        }
+    };
+    for ch in text.chars() {
+        if matches!(ch, '\u{2018}' | '\u{2019}' | '\u{201A}' | '\u{201B}') || ch.is_control() {
+            flush(&mut chunk, &mut parts);
+            parts.push(format!("[char]0x{:04X}", ch as u32));
+        } else {
+            chunk.push(ch);
+        }
+    }
+    flush(&mut chunk, &mut parts);
+    if parts.is_empty() {
+        "''".to_owned()
+    } else {
+        format!("({})", parts.join(" + "))
+    }
 }
 
 /// Only names from the release packaging script are accepted.
@@ -355,7 +435,16 @@ $target = {target}
 {gui_line}$swapped = $false
 $expected = @{{{manifest}}}
 $streams = @{{}}
+$token = [Guid]::NewGuid().ToString('N')
+$work = Join-Path $target ('.rbu-swap-' + $token)
+$committed = New-Object System.Collections.Stack
+$owned = $false
+$stagingSafe = $false
+$preserve = $false
+$mutex = New-Object System.Threading.Mutex($false,'Local\RBU-Portable-{target_key}')
 try {{
+    try {{ $owned = $mutex.WaitOne(0) }} catch [Threading.AbandonedMutexException] {{ $owned = $true }}
+    if (-not $owned) {{ throw 'Another update is applying' }}
     $deadline = [DateTime]::UtcNow.AddSeconds({wait})
     while ([DateTime]::UtcNow -lt $deadline) {{
         if (-not (Get-Process -Id $targetPid -ErrorAction SilentlyContinue)) {{ break }}
@@ -367,6 +456,7 @@ try {{
     foreach ($dir in @($staged,$target)) {{
         if ((Get-Item -LiteralPath $dir -Force).Attributes -band [IO.FileAttributes]::ReparsePoint) {{ throw 'Unsafe directory' }}
     }}
+    $stagingSafe = $true
     foreach ($name in $expected.Keys) {{
         $file = Join-Path $staged $name
         $dest = Join-Path $target $name
@@ -378,17 +468,58 @@ try {{
         if ((Get-FileHash -InputStream $stream -Algorithm SHA256).Hash -ne $expected[$name]) {{ throw 'Staged update changed' }}
         $stream.Position = 0
     }}
-    foreach ($name in $expected.Keys) {{
-        $destination = [IO.File]::Open((Join-Path $target $name),'Create','Write','None')
-        try {{ $streams[$name].CopyTo($destination) }} finally {{ $destination.Dispose() }}
+    [void][IO.Directory]::CreateDirectory($work)
+    $names = @($expected.Keys | Sort-Object)
+    foreach ($name in $names) {{
+        $destination = [IO.File]::Open((Join-Path $work $name),'CreateNew','Write','None')
+        try {{ $streams[$name].CopyTo($destination); $destination.Flush($true) }} finally {{ $destination.Dispose() }}
+    }}
+    foreach ($name in $names) {{
+        $dest = Join-Path $target $name
+        $ready = Join-Path $work $name
+        $old = $ready + '.old'
+        if ((Get-FileHash -LiteralPath $ready -Algorithm SHA256).Hash -ne $expected[$name]) {{ throw 'Copy verification failed' }}
+        if ([IO.File]::Exists($dest)) {{
+            [IO.File]::Replace($ready,$dest,$old)
+        }} else {{
+            [IO.File]::Move($ready,$dest)
+        }}
+        $committed.Push($name)
     }}
     $swapped = $true
-}}
-finally {{
-    foreach ($stream in $streams.Values) {{ $stream.Dispose() }}
-    Remove-Item -LiteralPath (Split-Path -Parent $staged) -Recurse -Force -ErrorAction SilentlyContinue
+}} catch {{
+    $failure = $_
+    while ($committed.Count -gt 0) {{
+        $name = $committed.Pop()
+        $dest = Join-Path $target $name
+        $old = (Join-Path $work $name) + '.old'
+        try {{
+            if ([IO.File]::Exists($old)) {{ [IO.File]::Replace($old,$dest,($old+'.failed')) }}
+            else {{ [IO.File]::Delete($dest) }}
+        }} catch {{ $preserve = $true }}
     }}
+    throw $failure
+}} finally {{
+    foreach ($stream in $streams.Values) {{ $stream.Dispose() }}
+    if ($owned) {{
+        $outcome = if ($swapped) {{'applied'}} elseif ($preserve) {{'rollback_failed'}} else {{'not_applied'}}
+        try {{
+            $status = Join-Path $target '.rbu-portable.status'
+            $pending = $status + '.' + $token
+            $output = [IO.File]::Open($pending,'CreateNew','Write','None')
+            try {{ $bytes = [Text.Encoding]::ASCII.GetBytes($outcome); $output.Write($bytes,0,$bytes.Length); $output.Flush($true) }} finally {{ $output.Dispose() }}
+            if ([IO.File]::Exists($status)) {{ [IO.File]::Replace($pending,$status,($pending+'.previous')); [IO.File]::Delete($pending+'.previous') }}
+            else {{ [IO.File]::Move($pending,$status) }}
+        }} catch {{ Write-Warning 'Cannot save portable update result' }}
+        if (-not $preserve) {{ Remove-Item -LiteralPath $work -Recurse -Force -ErrorAction SilentlyContinue }}
+        if ($stagingSafe) {{ Remove-Item -LiteralPath (Split-Path -Parent $staged) -Recurse -Force -ErrorAction SilentlyContinue }}
+        $mutex.ReleaseMutex()
+    }}
+    $mutex.Dispose()
+}}
 {relaunch_block}"#,
+        target_key =
+            rbu_core::util::stable_path_id("swap", &[&rbu_core::util::normalize_path_key(target)]),
         staged = ps_literal(staged),
         target = ps_literal(target),
         gui_line = gui_line,
@@ -398,16 +529,98 @@ finally {{
 }
 
 fn powershell() -> PathBuf {
-    let root = std::env::var("SystemRoot").unwrap_or_else(|_| "C:\\Windows".to_owned());
-    Path::new(&root)
-        .join("System32")
+    crate::process::system32_dir()
+        .unwrap_or_else(|_| PathBuf::from(r"C:\Windows\System32"))
         .join("WindowsPowerShell")
         .join("v1.0")
         .join("powershell.exe")
 }
 
+/// Only expose the fixed result vocabulary, never arbitrary file contents.
+pub fn last_portable_result() -> Option<String> {
+    let file = std::env::current_exe()
+        .ok()?
+        .parent()?
+        .join(".rbu-portable.status");
+    let status = crate::plain_file::read_state(&file).ok()?;
+    matches!(
+        status.as_str(),
+        "applied" | "not_applied" | "rollback_failed"
+    )
+    .then_some(status)
+}
+
+/// Check the PE machine and the Windows file version without running the binary.
+pub fn portable_identity(
+    path: &Path,
+    arch: rbu_core::update::Arch,
+    version: &str,
+) -> Result<(), String> {
+    use std::io::{Read, Seek, SeekFrom};
+    use std::os::windows::ffi::OsStrExt;
+    use windows::core::{w, PCWSTR};
+    use windows::Win32::Storage::FileSystem::{
+        GetFileVersionInfoSizeW, GetFileVersionInfoW, VerQueryValueW, VS_FIXEDFILEINFO,
+    };
+    let mut file = std::fs::File::open(path).map_err(|e| e.to_string())?;
+    let mut header = [0u8; 64];
+    file.read_exact(&mut header).map_err(|e| e.to_string())?;
+    let offset = u32::from_le_bytes(header[60..64].try_into().unwrap());
+    file.seek(SeekFrom::Start(u64::from(offset)))
+        .map_err(|e| e.to_string())?;
+    let mut pe = [0u8; 6];
+    file.read_exact(&mut pe).map_err(|e| e.to_string())?;
+    let machine = match arch {
+        rbu_core::update::Arch::X86_64 => 0x8664,
+        rbu_core::update::Arch::Aarch64 => 0xaa64,
+    };
+    if &header[..2] != b"MZ"
+        || &pe[..4] != b"PE\0\0"
+        || u16::from_le_bytes([pe[4], pe[5]]) != machine
+    {
+        return Err("Wrong portable executable architecture".into());
+    }
+    let wide: Vec<_> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+    let name = PCWSTR(wide.as_ptr());
+    // SAFETY: name points into the live NUL-terminated path.
+    let len = unsafe { GetFileVersionInfoSizeW(name, None) };
+    if len == 0 || len > 4 * 1024 * 1024 {
+        return Err("Missing executable version".into());
+    }
+    let mut buffer = vec![0u32; (len as usize).div_ceil(4)];
+    let mut ptr = std::ptr::null_mut();
+    let mut size = 0;
+    // SAFETY: aligned storage covers len bytes. The queried root remains live
+    // in the buffer until the fixed header has been copied.
+    let fixed = unsafe {
+        GetFileVersionInfoW(name, None, len, buffer.as_mut_ptr().cast())
+            .map_err(|e| e.to_string())?;
+        if !VerQueryValueW(buffer.as_ptr().cast(), w!("\\"), &mut ptr, &mut size).as_bool()
+            || ptr.is_null()
+            || (size as usize) < std::mem::size_of::<VS_FIXEDFILEINFO>()
+        {
+            return Err("Invalid executable version".into());
+        }
+        ptr.cast::<VS_FIXEDFILEINFO>().read_unaligned()
+    };
+    let got = format!(
+        "{}.{}.{}",
+        fixed.dwFileVersionMS >> 16,
+        fixed.dwFileVersionMS & 65535,
+        fixed.dwFileVersionLS >> 16
+    );
+    if fixed.dwSignature != 0xfeef04bd
+        || fixed.dwFileVersionLS & 65535 != 0
+        || Some(got) != rbu_core::update::Version::parse(version).map(|v| v.to_string())
+    {
+        return Err("Wrong portable executable version".into());
+    }
+    Ok(())
+}
+
 /// Send the manifest in the process arguments, never in a mutable helper file.
 pub fn spawn_portable_update(
+    plan: &rbu_core::update::UpdatePlan,
     staged: &Path,
     target: &Path,
     relaunch: bool,
@@ -433,6 +646,16 @@ pub fn spawn_portable_update(
         return Err(Win32Error::Message(
             "Incomplete or unexpected portable package".into(),
         ));
+    }
+    if !crate::storage::safe_local_dir(target) || !crate::storage::safe_local_dir(staged) {
+        return Err(Win32Error::Message(
+            "Unsafe portable update location".into(),
+        ));
+    }
+    for name in ["rbu.exe", "rbu-gui.exe"] {
+        let path = staged.join(name);
+        let _locked = lock_payload(&path, &files[name]).map_err(Win32Error::Message)?;
+        portable_identity(&path, plan.arch, &plan.version).map_err(Win32Error::Message)?;
     }
     let script = portable_update_script(staged, target, relaunch, pid, files);
     spawn_powershell_helper(&script)
@@ -674,12 +897,16 @@ mod tests {
         std::fs::create_dir(root.join("not-rbu")).expect("foreign dir");
         std::fs::write(root.join("rbu-update"), b"no dash").expect("near miss file");
 
-        let removed = cleanup_stale_update_temp_in(root, 4242);
-
-        assert_eq!(removed, 3, "two staging dirs and the stale helper");
-        assert!(!root.join("rbu-update-0.3.1-abc").exists());
-        assert!(!root.join("rbu-update-0.3.2-def").exists());
-        assert!(!root.join("apply-999-dead.ps1").exists());
+        let active = root.join("rbu-update-0.3.2-def");
+        let lease = UpdateSession::begin(&active).unwrap();
+        let old = root.join("rbu-update-0.3.1-abc");
+        drop(UpdateSession::begin(&old).unwrap());
+        assert_eq!(cleanup_stale_update_temp_in(root, 4242), 1);
+        assert!(active.exists() && !old.exists());
+        lease.handoff().unwrap();
+        drop(lease);
+        assert_eq!(cleanup_stale_update_temp_in(root, 4242), 0);
+        assert!(active.exists() && root.join("apply-999-dead.ps1").exists());
         assert!(
             root.join("apply-4242-beef.ps1").exists(),
             "the running helper must survive"
@@ -783,5 +1010,90 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn locked_second_file_rolls_back_first_then_retry_succeeds() {
+        use std::{fs, os::windows::fs::OpenOptionsExt};
+        let temp = tempfile::tempdir().unwrap();
+        let target = temp.path().join("live");
+        fs::create_dir(&target).unwrap();
+        let names = ["rbu-gui.exe", "rbu.exe"];
+        let mut hashes = std::collections::BTreeMap::new();
+        for name in names {
+            fs::write(target.join(name), b"before").unwrap();
+            hashes.insert(name.to_owned(), rbu_core::update::sha256_bytes(b"after"));
+        }
+        for scenario in ["locked", "timeout", "success"] {
+            let staged = temp.path().join(scenario).join("staged");
+            fs::create_dir_all(&staged).unwrap();
+            for name in names {
+                fs::write(staged.join(name), b"after").unwrap();
+            }
+            let held = (scenario == "locked").then(|| {
+                fs::OpenOptions::new()
+                    .read(true)
+                    .share_mode(1)
+                    .open(target.join("rbu.exe"))
+                    .unwrap()
+            });
+            let mut script =
+                portable_update_script(&staged, &target, false, 2_000_000_000, &hashes);
+            if scenario == "timeout" {
+                script = script
+                    .replace("AddSeconds(60)", "AddSeconds(0)")
+                    .replace("2000000000", &std::process::id().to_string());
+            }
+            let output = std::process::Command::new(powershell())
+                .args(["-NoProfile", "-NonInteractive", "-Command", &script])
+                .output()
+                .unwrap();
+            drop(held);
+            assert_eq!(
+                output.status.success(),
+                scenario == "success",
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            let expected = if scenario == "success" {
+                "after"
+            } else {
+                "before"
+            };
+            for name in names {
+                assert_eq!(fs::read_to_string(target.join(name)).unwrap(), expected);
+            }
+            assert_eq!(
+                fs::read_to_string(target.join(".rbu-portable.status")).unwrap(),
+                if scenario == "success" {
+                    "applied"
+                } else {
+                    "not_applied"
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn portable_identity_rejects_mismatched_metadata() {
+        let path = std::env::current_exe().unwrap();
+        let arch = rbu_core::update::Arch::detect().unwrap();
+        let other = if arch == rbu_core::update::Arch::X86_64 {
+            rbu_core::update::Arch::Aarch64
+        } else {
+            rbu_core::update::Arch::X86_64
+        };
+        assert!(portable_identity(&path, other, "0.8.0")
+            .unwrap_err()
+            .contains("architecture"));
+        assert!(portable_identity(&path, arch, "999.99.99").is_err());
+    }
+
+    #[test]
+    fn ps_literal_neutralizes_unicode_single_quotes() {
+        let path = Path::new("C:\\Users\\Alice\u{2019}s PC\\rbu");
+        let literal = ps_literal(path);
+        assert!(!literal.contains('\u{2019}'), "{literal}");
+        assert!(literal.contains("[char]0x2019"), "{literal}");
     }
 }

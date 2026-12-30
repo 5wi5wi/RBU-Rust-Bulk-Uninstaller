@@ -128,6 +128,7 @@ impl FakeControl {
     fn with_process(pid: u32) -> Arc<Self> {
         Arc::new(Self {
             processes: vec![LockingProcess {
+                started_at: 1,
                 pid,
                 name: "locked.exe".into(),
             }],
@@ -146,8 +147,8 @@ impl ProcessControl for FakeControl {
         Ok(self.processes.clone())
     }
 
-    fn terminate(&self, pid: u32) -> Result<(), RunnerError> {
-        self.killed.lock().unwrap().push(pid);
+    fn terminate(&self, process: &LockingProcess) -> Result<(), RunnerError> {
+        self.killed.lock().unwrap().push(process.pid);
         if let Some(control) = self.abort_on_kill.lock().unwrap().take() {
             let _ = control.send(QueueControl::Abort);
         }
@@ -649,4 +650,34 @@ fn force_removal_accepts_an_8_3_short_path_install_location() {
     assert_eq!(launcher.launched().len(), 2);
     assert_eq!(remover.calls()[0].0, app.install_location.clone().unwrap());
     assert_eq!(writer.deleted(), vec![key]);
+}
+
+#[test]
+fn failed_history_write_after_force_export_prevents_removal() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let app = force_app(root, "ContosoEditor");
+    let writer = FakeRegistryWriter::new();
+    let remover = FakeRemover::new();
+    let deps = force_deps(
+        root,
+        FakeLauncher::new([LaunchBehavior::Exit(0)]),
+        FakeControl::with_process(42),
+        FakeRegistry::new(app.registry_key.clone().unwrap()),
+        writer.clone(),
+        remover.clone(),
+    );
+    let (queue, _events) = ForceQueue::new(vec![app.clone()], vec![app], force_options(root), deps);
+    let summary = queue
+        .with_backup_recorder(Arc::new(|_, dir| {
+            assert!(dir.join("manifest.json").is_file());
+            Err("history unavailable".into())
+        }))
+        .run();
+    assert!(summary.results[0]
+        .message
+        .as_deref()
+        .unwrap()
+        .contains("history unavailable"));
+    assert!(remover.calls().is_empty() && writer.deleted().is_empty());
 }

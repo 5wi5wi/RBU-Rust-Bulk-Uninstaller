@@ -268,4 +268,22 @@ mod tests {
         )
         .is_none());
     }
+
+    #[test]
+    fn generated_versions_require_exactly_three_numeric_fields() {
+        for i in 0..256 {
+            let text = format!("{i}.{}.{}", 255 - i, i * i);
+            assert_eq!(
+                Version::parse(&format!("v{text}")).unwrap().to_string(),
+                text
+            );
+            for bad in [
+                format!("{text}.0"),
+                format!("{text}-beta"),
+                format!("v{text}/"),
+            ] {
+                assert!(Version::parse(&bad).is_none());
+            }
+        }
+    }
 }

@@ -99,6 +99,9 @@ pub struct ListArgs {
 
 #[derive(Debug, Args)]
 pub struct UninstallArgs {
+    /// Authorize changes. Omit for read-only operations and --dry-run.
+    #[arg(long)]
+    pub yes: bool,
     #[arg(
         value_name = "APP_ID_OR_LIST_FILE",
         required_unless_present = "preset",
@@ -111,8 +114,12 @@ pub struct UninstallArgs {
     /// Only uninstall selected apps discovered from this source.
     #[arg(long, value_parser = parse_source, value_name = "SOURCE")]
     pub source: Option<AppSource>,
-    #[arg(long)]
+    /// Only run silent commands (default). Never fall back to a vendor dialog.
+    #[arg(long, conflicts_with = "interactive")]
     pub quiet: bool,
+    /// Explicitly allow a vendor uninstaller UI, including for redirected output.
+    #[arg(long)]
+    pub interactive: bool,
     #[arg(
         long,
         value_parser = parse_confidence,
@@ -182,6 +189,9 @@ pub struct StartupListArgs {
 
 #[derive(Debug, Args)]
 pub struct StartupMutateArgs {
+    /// Authorize changes. Omit for read-only operations and --dry-run.
+    #[arg(long)]
+    pub yes: bool,
     #[arg(required = true, value_name = "ENTRY_ID")]
     pub ids: Vec<String>,
     #[arg(long)]
@@ -198,6 +208,9 @@ pub struct ExportArgs {
 
 #[derive(Debug, Args)]
 pub struct DeadRegistryArgs {
+    /// Authorize changes. Omit for read-only operations and --dry-run.
+    #[arg(long)]
+    pub yes: bool,
     /// Report what would be removed without writing a backup or deleting a key.
     #[arg(long)]
     pub dry_run: bool,
@@ -207,6 +220,9 @@ pub struct DeadRegistryArgs {
 
 #[derive(Debug, Args)]
 pub struct ProgramFilesArgs {
+    /// Authorize changes. Omit for read-only operations and --dry-run.
+    #[arg(long)]
+    pub yes: bool,
     /// Remove selected folders. Empty directories are removed non-recursively
     /// without the Recycle Bin and only while they are still empty.
     #[arg(long)]
@@ -245,7 +261,7 @@ pub struct SelfCleanArgs {
     /// Remove all RBU user data, logs/history, registry backups, caches, and temp files.
     #[arg(long, conflicts_with = "cache_only")]
     pub all: bool,
-    /// Confirm the full wipe requested by --all.
+    /// Authorize cache cleanup or the full wipe requested by --all.
     #[arg(long)]
     pub yes: bool,
     #[arg(long)]

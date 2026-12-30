@@ -94,6 +94,11 @@ fn disk_path(path: &Path) -> Option<&str> {
     .then_some(text)
 }
 
+/// Check the DOS device mapping before any file or directory probe.
+pub(crate) fn is_local_disk_path(path: &Path) -> bool {
+    disk_path(path).is_some_and(|text| fixed_drive(text.as_bytes()[0]))
+}
+
 fn fixed_drive(letter: u8) -> bool {
     let drive = [letter as u16, b':' as u16, 0];
     let mut target = [0u16; 512];

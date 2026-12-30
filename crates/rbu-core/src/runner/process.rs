@@ -159,6 +159,8 @@ pub trait ProcessLauncher: Send + Sync {
 /// A process holding files in an installation directory.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LockingProcess {
+    /// Restart Manager creation FILETIME in 100 ns units.
+    pub started_at: u64,
     pub pid: u32,
     pub name: String,
 }
@@ -166,7 +168,7 @@ pub struct LockingProcess {
 /// Finds and terminates processes that lock an installation directory.
 pub trait ProcessControl: Send + Sync {
     fn find_locking(&self, path: &Path) -> Result<Vec<LockingProcess>, RunnerError>;
-    fn terminate(&self, pid: u32) -> Result<(), RunnerError>;
+    fn terminate(&self, process: &LockingProcess) -> Result<(), RunnerError>;
 }
 
 /// Delay abstraction so retry timing is deterministic in tests.

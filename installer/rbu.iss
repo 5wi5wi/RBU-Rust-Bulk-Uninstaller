@@ -1,18 +1,14 @@
-#if VER < EncodeVer(6,3,0)
-  #error Inno Setup 6.3 or newer is required to compile this script.
+#if VER != EncodeVer(6,7,1)
+  #error Build with Inno Setup 6.7.1 using scripts/build-installer.ps1.
 #endif
-
-; RBU - Rust Bulk Uninstaller
-; Build with scripts/build-installer.ps1, or pass the defines to ISCC directly.
-
 #ifndef AppVersion
-  #define AppVersion "0.8.0"
+  #error AppVersion is required.
 #endif
 #ifndef Arch
-  #define Arch "x64"
+  #error Arch is required.
 #endif
 #ifndef SourceDir
-  #define SourceDir "..\target\release"
+  #error SourceDir is required.
 #endif
 #ifndef OutputDir
   #define OutputDir "..\dist"
@@ -25,6 +21,7 @@
 AppId={{7E2A9C4B-3F6D-4A18-9B57-2D8E6F1C0A93}
 AppName=RBU - Rust Bulk Uninstaller
 AppVersion={#AppVersion}
+VersionInfoVersion={#AppVersion}.0
 AppPublisher=RBU contributors
 AppPublisherURL=https://github.com/5wi5wi/RBU-Rust-Bulk-Uninstaller
 AppSupportURL=https://github.com/5wi5wi/RBU-Rust-Bulk-Uninstaller
@@ -84,6 +81,7 @@ const
   RbuRegistryKey = 'Software\RBU';
   OwnedPathValueName = 'OwnedPathEntry';
   SignatureCacheFile = 'sig-cache.v1';
+  StorageCacheFile = 'storage-cache.json';
   UpdateTempPrefix = 'rbu-update-';
   ReparsePointAttribute = $400;
 
@@ -639,17 +637,41 @@ end;
 
 procedure CleanupLegacyTempUpdaters;
 var
-  EnvTemp, LocalTemp: String;
+  LocalTemp: String;
 begin
-  EnvTemp := GetEnv('TMP');
-  if EnvTemp = '' then
-    EnvTemp := GetEnv('TEMP');
+  // Never sweep shared/elevated %TMP% (e.g. C:\Windows\Temp) from Pascal Script
+  // without handle pinning. Only clean the current user's LocalAppData\Temp
+  // when running unelevated.
+  if IsAdminInstallMode or IsAdmin then
+    Exit;
   LocalTemp := AddBackslash(ExpandConstant('{localappdata}')) + 'Temp';
-  if EnvTemp = '' then
-    EnvTemp := LocalTemp;
-  RemoveOwnedTempEntries(EnvTemp);
-  if CompareText(EnvTemp, LocalTemp) <> 0 then
-    RemoveOwnedTempEntries(LocalTemp);
+  if IsReparsePoint(LocalTemp) then
+  begin
+    Log('Refusing to clean a reparse-point Temp root: ' + LocalTemp);
+    Exit;
+  end;
+  RemoveOwnedTempEntries(LocalTemp);
+end;
+
+procedure CleanupExplorerContextMenu;
+var
+  Verbs: array[0..2] of String;
+  I: Integer;
+  SubKey, CommandValue, ExpectedCommand: String;
+begin
+  Verbs[0] := 'Software\Classes\*\shell\RBUUninstall';
+  Verbs[1] := 'Software\Classes\Directory\shell\RBUUninstall';
+  Verbs[2] := 'Software\Classes\lnkfile\shell\RBUUninstall';
+  ExpectedCommand := '"' + RemoveBackslashUnlessRoot(ExpandConstant('{app}')) + '\rbu-gui.exe" --target-path "%1"';
+  for I := 0 to 2 do
+  begin
+    SubKey := Verbs[I];
+    if RegQueryStringValue(HKCU, SubKey + '\command', '', CommandValue) then
+    begin
+      if CompareText(Trim(CommandValue), ExpectedCommand) = 0 then
+        RegDeleteKeyIncludingSubkeys(HKCU, SubKey);
+    end;
+  end;
 end;
 
 procedure CleanupRuntimeLeftovers;
@@ -664,6 +686,8 @@ begin
   begin
     RemoveOwnedTree(LocalRoot + '\staging');
     DeleteFile(LocalRoot + '\' + SignatureCacheFile);
+    DeleteFile(LocalRoot + '\' + StorageCacheFile);
+    DeleteFile(LocalRoot + '\' + StorageCacheFile + '.tmp');
   end;
   if IsReparsePoint(RoamingRoot) then
     Log('Refusing to clean a reparse-point Roaming AppData root: ' + RoamingRoot)
@@ -702,6 +726,7 @@ begin
   else
     ReconcilePath(HKCU, EnvironmentKeyHKCU, False);
 
+  CleanupExplorerContextMenu;
   CleanupLegacyTempUpdaters;
 
   LocalRoot := RbuLocalRoot;

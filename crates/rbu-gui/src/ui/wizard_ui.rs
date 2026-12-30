@@ -710,10 +710,12 @@ mod tests {
             let mut wizard = WizardState::default();
             wizard.open(sample_apps());
             let requested_at = Instant::now();
-            wizard.consent = Some(ConsentPrompt {
+            wizard.consent.push_back(ConsentPrompt {
+                request_id: 1,
                 app_id: "alpha".into(),
                 display_name: "Alpha Suite".into(),
                 processes: vec![rbu_core::runner::LockingProcess {
+                    started_at: 1,
                     name: "alpha.exe".into(),
                     pid: 4242,
                 }],
@@ -1205,6 +1207,11 @@ mod tests {
         let mut wizard = WizardState::default();
         wizard.open(sample_apps());
         wizard.start();
+        wizard.close();
+        assert!(wizard.open, "the running queue must keep its wizard");
+        wizard.apply_event(rbu_core::QueueEvent::Finished {
+            summary: Default::default(),
+        });
         wizard.step = WizardStep::Done;
         let (commands, _rx) = mpsc::channel();
         let dead = BTreeSet::new();

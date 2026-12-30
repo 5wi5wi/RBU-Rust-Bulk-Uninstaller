@@ -613,7 +613,7 @@ impl<'a> XmlParser<'a> {
                     for line in text.lines() {
                         let line = line.trim();
                         if !line.is_empty() {
-                            push_plain_entry(doc, line);
+                            push_plain_entry(doc, line)?;
                         }
                     }
                 }
@@ -838,62 +838,59 @@ impl<'a> XmlParser<'a> {
             record_ignored(doc, label.clone(), ignored_field_reason(field));
         }
 
+        let reject_if_exclude = |reason: String| -> Result<(), String> {
+            if draft.exclude {
+                Err(format!(
+                    "Refusing .bcul list: exclusion rule {label:?} cannot be enforced ({reason})"
+                ))
+            } else {
+                Ok(())
+            }
+        };
+
         let Some(target) = target else {
-            record_ignored(
-                doc,
-                label,
-                "incomplete filter rule ignored (missing comparison target)".into(),
-            );
+            let reason = "incomplete filter rule ignored (missing comparison target)".to_string();
+            reject_if_exclude(reason.clone())?;
+            record_ignored(doc, label, reason);
             return Ok(());
         };
         if is_unsafe_field(target) {
-            record_ignored(
-                doc,
-                label,
-                format!(
-                    "{target} target skipped for safety; .bcul commands/scripts are never read or executed"
-                ),
+            let reason = format!(
+                "{target} target skipped for safety; .bcul commands/scripts are never read or executed"
             );
+            reject_if_exclude(reason.clone())?;
+            record_ignored(doc, label, reason);
             return Ok(());
         }
         let Some(target_field) = classify_target(target) else {
-            record_ignored(
-                doc,
-                label,
-                format!("unsupported comparison target {target} ignored"),
-            );
+            let reason = format!("unsupported comparison target {target} ignored");
+            reject_if_exclude(reason.clone())?;
+            record_ignored(doc, label, reason);
             return Ok(());
         };
         let Some(method) = method else {
-            record_ignored(
-                doc,
-                label,
-                "incomplete filter rule ignored (missing comparison method)".into(),
-            );
+            let reason = "incomplete filter rule ignored (missing comparison method)".to_string();
+            reject_if_exclude(reason.clone())?;
+            record_ignored(doc, label, reason);
             return Ok(());
         };
         if canonical_ident(method) == "regex" {
-            record_ignored(
-                doc,
-                label,
-                "Regex comparison rules are unsupported by this build; rule ignored".into(),
-            );
+            let reason =
+                "Regex comparison rules are unsupported by this build; rule ignored".to_string();
+            reject_if_exclude(reason.clone())?;
+            record_ignored(doc, label, reason);
             return Ok(());
         }
         let Some(method) = classify_method(method) else {
-            record_ignored(
-                doc,
-                label,
-                format!("unsupported comparison method {method} ignored"),
-            );
+            let reason = format!("unsupported comparison method {method} ignored");
+            reject_if_exclude(reason.clone())?;
+            record_ignored(doc, label, reason);
             return Ok(());
         };
         let Some(text) = text else {
-            record_ignored(
-                doc,
-                label,
-                "incomplete filter rule ignored (missing filter text)".into(),
-            );
+            let reason = "incomplete filter rule ignored (missing filter text)".to_string();
+            reject_if_exclude(reason.clone())?;
+            record_ignored(doc, label, reason);
             return Ok(());
         };
         doc.rules.push(SafeRule {
@@ -989,7 +986,7 @@ impl<'a> XmlParser<'a> {
                     for line in text.lines() {
                         let line = line.trim();
                         if !line.is_empty() {
-                            push_plain_entry(doc, line);
+                            push_plain_entry(doc, line)?;
                         }
                     }
                 }
@@ -1042,7 +1039,7 @@ impl<'a> XmlParser<'a> {
                         | "key" | "registrykeyname" | "staticname" | "ratingid" => {
                             let value = self.read_optional_trimmed(&name, self_closing)?;
                             if !value.is_empty() {
-                                push_plain_entry(doc, &value);
+                                push_plain_entry(doc, &value)?;
                                 child_entries += 1;
                             }
                         }
@@ -1060,7 +1057,7 @@ impl<'a> XmlParser<'a> {
             for line in direct_text.lines() {
                 let line = line.trim();
                 if !line.is_empty() {
-                    push_plain_entry(doc, line);
+                    push_plain_entry(doc, line)?;
                 }
             }
         }
@@ -1139,15 +1136,19 @@ fn parse_bool(raw: &str, field: &str) -> Result<bool, String> {
     }
 }
 
-fn push_plain_entry(doc: &mut ParsedBcul, value: &str) {
+fn push_plain_entry(doc: &mut ParsedBcul, value: &str) -> Result<(), String> {
     let value = value.trim().trim_start_matches('\u{feff}').trim();
     if value.is_empty() {
-        return;
+        return Ok(());
     }
     doc.entry_count += 1;
-    if doc.entry_count <= MAX_BCUL_ENTRIES {
-        doc.plain_entries.push(value.to_string());
+    if doc.entry_count > MAX_BCUL_ENTRIES {
+        return Err(format!(
+            ".bcul file contains too many entries (maximum is {MAX_BCUL_ENTRIES})"
+        ));
     }
+    doc.plain_entries.push(value.to_string());
+    Ok(())
 }
 
 fn decode_entities(raw: &str) -> Result<String, String> {
@@ -1443,5 +1444,16 @@ mod tests {
         assert_eq!(result.unmatched_rules, vec!["amp"]);
         let result = import_bcul(b"<UninstallList/>", &apps()).unwrap();
         assert_eq!(result, BculImportResult::default());
+    }
+
+    #[test]
+    fn unsupported_exclude_rule_fails_closed() {
+        let xml = filter_xml(&format!(
+            "{}{}",
+            simple_filter("all", "DisplayName", "Contains", "o", false),
+            simple_filter("exclude regex", "DisplayName", "Regex", "Contoso.*", true),
+        ));
+        let error = import_bcul(xml.as_bytes(), &apps()).unwrap_err();
+        assert!(error.contains("exclusion rule"), "{error}");
     }
 }

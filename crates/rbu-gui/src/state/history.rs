@@ -20,7 +20,7 @@ pub const HISTORY_FILE: &str = rbu_core::footprint::UNINSTALL_HISTORY_FILE;
 ///
 /// A run writes one file per registry key; the cap keeps a hand-edited folder
 /// from turning one confirmation into an unbounded import.
-pub const BACKUP_FILE_LIMIT: usize = 64;
+pub const BACKUP_FILE_LIMIT: usize = rbu_core::junk::MAX_BACKUP_FILES;
 
 /// How a recorded removal ended.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -30,6 +30,7 @@ pub enum RemovalOutcome {
     Uninstalled,
     /// A dead uninstall registry key was deleted; no app bytes were reclaimed.
     DeadEntryRemoved,
+    BackupCreated,
     /// The app uninstalled, but at least one of its leftover candidates failed.
     PartialCleanup,
     /// Locked leftovers are queued for deletion at the next reboot, so no
@@ -42,6 +43,7 @@ impl RemovalOutcome {
     pub fn label(self) -> &'static str {
         match self {
             Self::Uninstalled => "Uninstalled",
+            Self::BackupCreated => "Backup saved",
             Self::DeadEntryRemoved => "Dead entry removed",
             Self::PartialCleanup => "Partial cleanup",
             Self::RebootScheduled => "Reboot scheduled",
@@ -58,10 +60,28 @@ impl RemovalOutcome {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BackupRecord {
+    pub stage: String,
+    pub directory: PathBuf,
+    pub owners: Vec<String>,
+}
+
+pub fn operation_id() -> u64 {
+    use std::hash::BuildHasher;
+    std::collections::hash_map::RandomState::new()
+        .hash_one(std::process::id())
+        .max(1)
+}
+
 /// One completed removal. `timestamp` is UTC Unix seconds; the UI renders it.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct UninstallHistoryEntry {
+    pub operation_id: u64,
+    pub app_id: String,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub backups: Vec<BackupRecord>,
     pub timestamp: u64,
     pub display_name: String,
     pub publisher: Option<String>,
@@ -139,6 +159,8 @@ pub fn history_path() -> PathBuf {
 /// One cached backup folder: canonical files plus its manifest trust state.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BackupFolder {
+    pub scope: String,
+    pub others: Vec<BackupFolder>,
     pub directory: PathBuf,
     pub files: Vec<PathBuf>,
     pub health: rbu_core::junk::BackupHealth,
@@ -154,6 +176,8 @@ pub fn inspect_backup_folder(directory: &Path) -> Option<BackupFolder> {
         BackupHealth::Verified => {
             let verified = verify_backup_directory(directory).ok()?;
             (!verified.files.is_empty()).then(|| BackupFolder {
+                scope: String::new(),
+                others: vec![],
                 directory: verified.directory,
                 files: verified.files.into_iter().map(|file| file.path).collect(),
                 health: BackupHealth::Verified,
@@ -162,11 +186,20 @@ pub fn inspect_backup_folder(directory: &Path) -> Option<BackupFolder> {
         BackupHealth::LegacyUnverified => {
             let (root, files) = legacy_backup_files(directory).ok()?;
             Some(BackupFolder {
+                scope: String::new(),
+                others: vec![],
                 directory: root,
                 files,
                 health: BackupHealth::LegacyUnverified,
             })
         }
+        BackupHealth::Invalid(message) if message.contains("files skipped") => Some(BackupFolder {
+            directory: directory.to_owned(),
+            files: vec![],
+            scope: String::new(),
+            others: vec![],
+            health: BackupHealth::Invalid(message),
+        }),
         BackupHealth::Invalid(_) => None,
     }
 }
@@ -193,7 +226,9 @@ pub fn backup_reg_files(directory: &Path) -> Vec<PathBuf> {
         })
         .collect();
     files.sort();
-    files.truncate(BACKUP_FILE_LIMIT);
+    if files.len() > BACKUP_FILE_LIMIT {
+        return Vec::new();
+    }
     files
 }
 
@@ -223,7 +258,7 @@ pub fn format_timestamp(seconds: u64) -> String {
 }
 
 pub fn load_history(path: &Path) -> HistoryLoad {
-    match fs::read_to_string(path) {
+    match rbu_win32::plain_file::read_state(path) {
         Ok(text) => match serde_json::from_str::<HistoryFile>(&text) {
             Ok(mut file) => {
                 let warning = (file.version > HISTORY_VERSION).then(|| {
@@ -262,27 +297,20 @@ pub fn load_history(path: &Path) -> HistoryLoad {
 /// (`MoveFileExW` with `MOVEFILE_REPLACE_EXISTING`), so an interrupted save
 /// cannot truncate the history that was already on disk.
 pub fn save_history(path: &Path, entries: &[UninstallHistoryEntry]) -> Result<(), String> {
-    let parent = path
-        .parent()
-        .ok_or_else(|| "Uninstall history path has no parent directory".to_string())?;
-    fs::create_dir_all(parent).map_err(|error| error.to_string())?;
+    let lock = rbu_win32::plain_file::StateLock::acquire(path).map_err(|e| e.to_string())?;
+    write_history(&lock, entries)
+}
+
+fn write_history(
+    lock: &rbu_win32::plain_file::StateLock<'_>,
+    entries: &[UninstallHistoryEntry],
+) -> Result<(), String> {
     let file = HistoryFile {
         version: HISTORY_VERSION,
         entries: entries.iter().take(HISTORY_LIMIT).cloned().collect(),
     };
     let json = serde_json::to_vec_pretty(&file).map_err(|error| error.to_string())?;
-    let temporary = path.with_extension("json.tmp");
-    fs::write(&temporary, json).map_err(|error| error.to_string())?;
-    if let Err(error) = fs::rename(&temporary, path) {
-        // A reader that still holds the file open can block the replace; fall
-        // back to remove-then-rename so the log is at least persisted.
-        let _ = fs::remove_file(path);
-        if let Err(fallback) = fs::rename(&temporary, path) {
-            let _ = fs::remove_file(&temporary);
-            return Err(format!("{error} ({fallback})"));
-        }
-    }
-    Ok(())
+    lock.replace(&json).map_err(|e| e.to_string())
 }
 
 /// Loaded history plus the file it belongs to.
@@ -323,17 +351,44 @@ impl UninstallHistory {
         &self.entries
     }
 
-    /// Prepend a completed batch (newest first) and persist it.
+    /// Read under the writer lock so a stale window cannot drop another run.
+    fn latest(&self) -> Result<Vec<UninstallHistoryEntry>, String> {
+        let latest = load_history(&self.path);
+        if let Some(message) = latest.warning {
+            return Err(message);
+        }
+        Ok(if !self.path.try_exists().map_err(|e| e.to_string())? {
+            self.entries.clone()
+        } else {
+            latest.entries
+        })
+    }
+
     pub fn record(&mut self, batch: Vec<UninstallHistoryEntry>) -> Result<(), String> {
         if batch.is_empty() {
             return Ok(());
         }
-        // The batch arrives in completion order; reverse it so the last removal
-        // lands at the top and pruning always drops the oldest entries.
-        let mut entries: Vec<UninstallHistoryEntry> = batch.into_iter().rev().collect();
-        entries.extend(self.entries.iter().cloned());
-        entries.truncate(HISTORY_LIMIT);
-        save_history(&self.path, &entries)?;
+        let lock =
+            rbu_win32::plain_file::StateLock::acquire(&self.path).map_err(|e| e.to_string())?;
+        let mut entries = self.latest()?;
+        for mut entry in batch {
+            if entry.operation_id != 0 && !entry.app_id.is_empty() {
+                if let Some(index) = entries.iter().position(|old| {
+                    old.operation_id == entry.operation_id && old.app_id == entry.app_id
+                }) {
+                    let old = entries.remove(index);
+                    for backup in old.backups {
+                        if !entry.backups.contains(&backup) {
+                            entry.backups.push(backup);
+                        }
+                    }
+                    entry.backup_dir = entry.backup_dir.or(old.backup_dir);
+                }
+            }
+            entries.insert(0, entry);
+            entries.truncate(HISTORY_LIMIT);
+        }
+        write_history(&lock, &entries)?;
         self.entries = entries;
         self.generation = self.generation.wrapping_add(1);
         Ok(())
@@ -341,27 +396,19 @@ impl UninstallHistory {
 
     /// Promotes entries recorded for one wizard run to `RebootScheduled`.
     ///
-    /// Identity choice: entries carry no unique id, so an entry is identified
-    /// by the `(timestamp, display_name)` pair — the timestamp `take_history`
-    /// assigned to that run and the name the history row shows. Every entry
-    /// matching the pair is promoted in place; no entry is created, and
-    /// `reclaimed_bytes`, `backup_dir`, publisher, version, source and
-    /// display name are preserved. Idempotent: when nothing changes (no
-    /// match, or already `RebootScheduled`) this returns `Ok(0)` without
-    /// bumping the generation or saving. Otherwise it persists the updated log
-    /// via [`save_history`], then installs the entries and bumps the generation,
-    /// returning the number of entries changed. A failed save leaves the
-    /// in-memory entries and generation untouched so the caller can retry.
     pub fn mark_reboot_scheduled(
         &mut self,
-        timestamp: u64,
-        display_names: &[String],
+        operation_id: u64,
+        app_ids: &[String],
     ) -> Result<usize, String> {
-        let mut entries = self.entries.clone();
+        let lock =
+            rbu_win32::plain_file::StateLock::acquire(&self.path).map_err(|e| e.to_string())?;
+        let mut entries = self.latest()?;
         let mut changed = 0;
         for entry in &mut entries {
-            if entry.timestamp == timestamp
-                && display_names.contains(&entry.display_name)
+            if operation_id != 0
+                && entry.operation_id == operation_id
+                && app_ids.contains(&entry.app_id)
                 && entry.outcome != RemovalOutcome::RebootScheduled
             {
                 entry.outcome = RemovalOutcome::RebootScheduled;
@@ -371,7 +418,7 @@ impl UninstallHistory {
         if changed == 0 {
             return Ok(0);
         }
-        save_history(&self.path, &entries)?;
+        write_history(&lock, &entries)?;
         self.entries = entries;
         self.generation = self.generation.wrapping_add(1);
         Ok(changed)
@@ -477,6 +524,9 @@ mod tests {
     fn entry(name: &str, timestamp: u64, bytes: u64) -> UninstallHistoryEntry {
         UninstallHistoryEntry {
             timestamp,
+            operation_id: timestamp,
+            app_id: name.into(),
+            backups: vec![],
             display_name: name.to_owned(),
             publisher: Some("Example Publisher".to_owned()),
             version: Some("1.2.3".to_owned()),
@@ -573,14 +623,11 @@ mod tests {
         assert!(history.warning().is_some());
         assert_eq!(history.total_reclaimed(), 0);
 
-        // The next completed removal rewrites a healthy file.
         let mut history = history;
-        history.record(vec![entry("Recovered", 1, 42)]).unwrap();
+        assert!(history.record(vec![entry("Recovered", 1, 42)]).is_err());
         assert_eq!(
-            load_history(&dir.path().join("uninstall-history.json"))
-                .entries
-                .len(),
-            1
+            std::fs::read_to_string(dir.path().join("uninstall-history.json")).unwrap(),
+            "{not json"
         );
     }
 
@@ -679,7 +726,12 @@ mod tests {
         for index in 0..BACKUP_FILE_LIMIT + 5 {
             std::fs::write(dir.path().join(format!("{index:03}.reg")), b"x").unwrap();
         }
-        assert_eq!(backup_reg_files(dir.path()).len(), BACKUP_FILE_LIMIT);
+        assert!(backup_reg_files(dir.path()).is_empty());
+        let folder = super::inspect_backup_folder(dir.path()).unwrap();
+        assert!(
+            folder.files.is_empty()
+                && matches!(folder.health, rbu_core::junk::BackupHealth::Invalid(_))
+        );
     }
 
     #[test]
@@ -958,5 +1010,81 @@ mod tests {
         assert!(history.entries().is_empty());
         assert_eq!(history.generation(), generation.wrapping_add(1));
         assert!(load_history(&path).entries.is_empty());
+    }
+
+    #[test]
+    fn concurrent_instances_do_not_merge_same_name_or_second() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("history.json");
+        let a = UninstallHistory::load(path.clone());
+        let b = UninstallHistory::load(path.clone());
+        std::thread::scope(|s| {
+            for (mut history, id) in [(a, "one"), (b, "two")] {
+                s.spawn(move || {
+                    history
+                        .record(vec![UninstallHistoryEntry {
+                            app_id: id.into(),
+                            ..entry("Same", 100, 1)
+                        }])
+                        .unwrap()
+                });
+            }
+        });
+        let mut history = UninstallHistory::load(path.clone());
+        assert_eq!(history.entries().len(), 2);
+        assert_eq!(
+            history.mark_reboot_scheduled(100, &["two".into()]).unwrap(),
+            1
+        );
+        for row in UninstallHistory::load(path).entries() {
+            assert_eq!(
+                row.outcome == RemovalOutcome::RebootScheduled,
+                row.app_id == "two"
+            );
+        }
+    }
+
+    #[test]
+    fn early_force_backup_survives_failure_and_a_second_stage() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut history = store(dir.path());
+        let force = super::BackupRecord {
+            stage: "Force".into(),
+            directory: dir.path().join("first"),
+            owners: vec!["Demo".into()],
+        };
+        history
+            .record(vec![UninstallHistoryEntry {
+                backups: vec![force.clone()],
+                backup_dir: Some(force.directory.clone()),
+                outcome: RemovalOutcome::BackupCreated,
+                ..entry("Demo", 42, 0)
+            }])
+            .unwrap();
+        let mut reopened = store(dir.path());
+        reopened
+            .record(vec![UninstallHistoryEntry {
+                outcome: RemovalOutcome::Failed,
+                ..entry("Demo", 42, 0)
+            }])
+            .unwrap();
+        assert_eq!(
+            reopened.entries()[0].backup_dir.as_ref(),
+            Some(&force.directory)
+        );
+        let cleanup = super::BackupRecord {
+            stage: "Cleanup".into(),
+            directory: dir.path().join("second"),
+            owners: vec!["Demo".into(), "Other".into()],
+        };
+        history
+            .record(vec![UninstallHistoryEntry {
+                backups: vec![cleanup.clone()],
+                ..entry("Demo", 42, 0)
+            }])
+            .unwrap();
+        let reloaded = store(dir.path());
+        assert_eq!(reloaded.entries().len(), 1);
+        assert_eq!(reloaded.entries()[0].backups, vec![cleanup, force]);
     }
 }

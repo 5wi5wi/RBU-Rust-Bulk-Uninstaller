@@ -357,13 +357,10 @@ fn is_share_root(key: &str) -> bool {
     parts.next().is_none()
 }
 
-/// Lexical deny checks that do not depend on the host's system paths.
-///
-/// Every destructive path is checked with this before the safety engine
-/// canonicalizes or probes it, so device aliases, ADS, short names, traversal,
-/// and well-known Windows roots are refused even without a populated
-/// [`crate::paths::SystemPaths`].
-pub(crate) fn lexical_path_reason(path: &Path) -> Option<String> {
+/// Lexical syntax checks (drive root, device namespace, UNC, traversal, ADS,
+/// reserved device names) without directory-root blocks. Shared between
+/// shortcut validation and full directory lexical validation.
+pub(crate) fn lexical_path_syntax_reason(path: &Path) -> Option<String> {
     let raw = path.to_string_lossy();
     let trimmed = raw.trim();
     if trimmed.is_empty()
@@ -383,25 +380,8 @@ pub(crate) fn lexical_path_reason(path: &Path) -> Option<String> {
     {
         return Some("candidate path is a device-namespace path".into());
     }
-    if let Some(rest) = normalized_separators.strip_prefix(r"\\") {
-        let mut parts = rest.split('\\');
-        let server = parts.next().unwrap_or_default();
-        let share = parts.next().unwrap_or_default();
-        if server.is_empty() || share.is_empty() || parts.all(|part| part.is_empty()) {
-            return Some("candidate path is a UNC share root".into());
-        }
-        if is_local_unc_server(server) {
-            return Some("candidate path is a loopback or local-host UNC share".into());
-        }
-        if share.ends_with('$') {
-            return Some("candidate path is an administrative or hidden UNC share".into());
-        }
-        for component in rest.split('\\').filter(|component| !component.is_empty()) {
-            if let Some(reason) = unsafe_path_component_reason(component) {
-                return Some(reason.into());
-            }
-        }
-        return None;
+    if normalized_separators.starts_with(r"\\") {
+        return Some("UNC paths are not local drive paths".into());
     }
     if normalized_separators.starts_with('\\') {
         return Some("candidate path is root-relative".into());
@@ -418,7 +398,29 @@ pub(crate) fn lexical_path_reason(path: &Path) -> Option<String> {
             return Some(reason.into());
         }
     }
+    let key = crate::util::normalize_path_key(Path::new(&normalized_separators));
+    if key
+        .split('\\')
+        .filter(|segment| !segment.is_empty())
+        .nth(1)
+        .is_none()
+    {
+        return Some("candidate is a drive root".into());
+    }
+    None
+}
 
+/// Lexical deny checks that do not depend on the host's system paths.
+///
+/// Every destructive path is checked with this before the safety engine
+/// canonicalizes or probes it, so device aliases, ADS, short names, traversal,
+/// and well-known Windows roots are refused even without a populated
+/// [`crate::paths::SystemPaths`].
+pub(crate) fn lexical_path_reason(path: &Path) -> Option<String> {
+    if let Some(reason) = lexical_path_syntax_reason(path) {
+        return Some(reason);
+    }
+    let normalized_separators = path.to_string_lossy().replace('/', "\\");
     let key = crate::util::normalize_path_key(Path::new(&normalized_separators));
     let mapped_segments: Vec<&str> = key
         .split('\\')
@@ -465,10 +467,15 @@ pub(crate) fn lexical_path_reason(path: &Path) -> Option<String> {
             None => return Some("candidate is a Program Files root".into()),
             Some("common files") => return Some("candidate is in shared Common Files".into()),
             Some("windowsapps") => return Some("candidate is inside WindowsApps".into()),
+            Some("microsoft") => {
+                return Some("candidate is inside protected Microsoft folder".into())
+            }
             Some(
-                "epic games" | "steam" | "gog galaxy" | "ubisoft" | "electronic arts" | "microsoft"
-                | "google" | "mozilla" | "adobe" | "nvidia" | "apple",
-            ) => return Some("candidate is a shared Program Files vendor root".into()),
+                "epic games" | "steam" | "gog galaxy" | "ubisoft" | "electronic arts" | "google"
+                | "mozilla" | "adobe" | "nvidia" | "apple",
+            ) if segments.len() == 2 => {
+                return Some("candidate is a shared Program Files vendor root".into());
+            }
             _ => {}
         },
         "programdata" => {
@@ -481,13 +488,6 @@ pub(crate) fn lexical_path_reason(path: &Path) -> Option<String> {
                     "microsoft"
                         | "package cache"
                         | "chocolatey"
-                        | "epic"
-                        | "apple"
-                        | "google"
-                        | "mozilla"
-                        | "nvidia"
-                        | "adobe"
-                        | "steam"
                         | "scoop"
                         | "winget"
                         | "usoshared"
@@ -496,10 +496,28 @@ pub(crate) fn lexical_path_reason(path: &Path) -> Option<String> {
             }) {
                 return Some("candidate is a shared ProgramData child".into());
             }
+            if segments.len() == 2
+                && segments.get(1).is_some_and(|child| {
+                    matches!(
+                        *child,
+                        "epic" | "apple" | "google" | "mozilla" | "nvidia" | "adobe" | "steam"
+                    )
+                })
+            {
+                return Some("candidate is a shared ProgramData child".into());
+            }
         }
         "users" => {
             if segments.len() <= 2 {
                 return Some("candidate is the Users or a user profile root".into());
+            }
+            if segments[1] == "public"
+                && matches!(
+                    segments[2],
+                    "documents" | "desktop" | "downloads" | "pictures" | "videos" | "music"
+                )
+            {
+                return Some("candidate is inside protected public user data".into());
             }
             if segments.len() == 3
                 && matches!(segments[2], "ntuser.dat" | "ntuser.ini" | "ntuser.pol")
@@ -507,19 +525,6 @@ pub(crate) fn lexical_path_reason(path: &Path) -> Option<String> {
                 return Some("candidate is a protected user profile file".into());
             }
             let user_subfolder = segments[2];
-            if user_subfolder == "public" {
-                if segments.len() == 3 {
-                    return Some("candidate is the shared Public profile root".into());
-                }
-                if segments.get(3).is_some_and(|leaf| {
-                    matches!(
-                        *leaf,
-                        "documents" | "desktop" | "downloads" | "pictures" | "videos" | "music"
-                    )
-                }) {
-                    return Some("candidate is inside protected public user data".into());
-                }
-            }
             if matches!(
                 user_subfolder,
                 "documents" | "desktop" | "downloads" | "pictures" | "videos" | "music"
@@ -540,11 +545,12 @@ pub(crate) fn lexical_path_reason(path: &Path) -> Option<String> {
                 && matches!(segments[3], "local" | "locallow" | "roaming")
             {
                 match (segments[4], segments.len()) {
-                    (
-                        "microsoft" | "packages" | "windows" | "google" | "mozilla" | "adobe"
-                        | "nvidia" | "steam",
-                        _,
-                    ) => return Some("candidate is a shared AppData child".into()),
+                    ("microsoft" | "packages" | "windows", _) => {
+                        return Some("candidate is a shared AppData child".into());
+                    }
+                    ("google" | "mozilla" | "adobe" | "nvidia" | "steam", 5) => {
+                        return Some("candidate is a shared AppData child".into());
+                    }
                     ("programs", 5) => {
                         return Some("candidate is the shared Programs root".into());
                     }
@@ -567,22 +573,6 @@ pub(crate) fn lexical_path_reason(path: &Path) -> Option<String> {
         return Some("candidate is a shared Steam launcher or library root".into());
     }
     None
-}
-
-fn is_local_unc_server(server: &str) -> bool {
-    let lower = server.trim_matches(['[', ']']).to_ascii_lowercase();
-    if matches!(
-        lower.as_str(),
-        "localhost" | "." | "127.0.0.1" | "::1" | "0.0.0.0" | "::"
-    ) || lower.ends_with(".localhost")
-    {
-        return true;
-    }
-    static COMPUTER_NAME: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
-    COMPUTER_NAME
-        .get_or_init(|| std::env::var("COMPUTERNAME").ok())
-        .as_deref()
-        .is_some_and(|name| lower == name.to_ascii_lowercase())
 }
 
 fn unsafe_path_component_reason(component: &str) -> Option<&'static str> {
@@ -774,10 +764,10 @@ mod tests {
         );
     }
 
+    #[cfg(windows)]
     #[test]
     fn blocks_share_roots_and_device_namespace_paths() {
-        let temp = tempfile::TempDir::new().unwrap();
-        let paths = SystemPaths::for_test(temp.path());
+        let paths = SystemPaths::for_test(Path::new(r"C:\Fixture"));
         let fs = InMemoryFileSystem::new();
         let remaining = [];
         let safety = SafetyEngine::new(&fs, &paths, &remaining);
@@ -798,8 +788,8 @@ mod tests {
             );
         }
 
-        // Device-namespace spellings of protected trees must not slip through.
-        let system32 = paths.windows_dir.as_ref().unwrap().join("System32");
+        // Exercise Windows syntax independently of the host temp directory.
+        let system32 = Path::new(r"C:\Windows\System32");
         let verbatim = PathBuf::from(format!(r"\\?\{}", system32.display()));
         let device = PathBuf::from(format!(r"\\.\{}", system32.display()));
         for path in [
@@ -816,9 +806,9 @@ mod tests {
             );
         }
 
-        // A normal folder on a share stays eligible, so network installs work.
+        // A share can also resolve back to this machine under another name.
         assert!(
-            !safety
+            safety
                 .assess_path(
                     &app,
                     Path::new(r"\\server\share\Demo"),
@@ -842,5 +832,77 @@ mod tests {
         let safety = SafetyEngine::new(&fs, &paths, &remaining);
         let report = safety.assess_path(&app, &install, &PathRole::InstallDirectory);
         assert!(report.hard_blocked);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn real_windows_shortcuts_are_allowed_while_vendor_roots_stay_depth_scoped() {
+        let mut paths = SystemPaths::for_test(Path::new(r"C:\Fixture"));
+        paths.desktop_user = Some(PathBuf::from(r"C:\Users\alice\Desktop"));
+        paths.desktop_public = Some(PathBuf::from(r"C:\Users\Public\Desktop"));
+        paths.start_menu_user = Some(PathBuf::from(
+            r"C:\Users\alice\AppData\Roaming\Microsoft\Windows\Start Menu\Programs",
+        ));
+        paths.start_menu_common = Some(PathBuf::from(
+            r"C:\ProgramData\Microsoft\Windows\Start Menu\Programs",
+        ));
+        let fs = InMemoryFileSystem::new();
+        let safety = SafetyEngine::new(&fs, &paths, &[]);
+        let app = AppEntry::new("a", "Demo", AppSource::Registry);
+
+        for shortcut in [
+            r"C:\Users\alice\Desktop\Demo.lnk",
+            r"C:\Users\Public\Desktop\Demo.lnk",
+            r"C:\Users\alice\AppData\Roaming\Microsoft\Windows\Start Menu\Programs\Demo.lnk",
+            r"C:\ProgramData\Microsoft\Windows\Start Menu\Programs\Demo.lnk",
+        ] {
+            assert!(
+                !safety
+                    .assess_path(
+                        &app,
+                        Path::new(shortcut),
+                        &PathRole::Shortcut {
+                            target: Some(PathBuf::from(r"C:\Program Files\Demo\demo.exe")),
+                        },
+                    )
+                    .hard_blocked,
+                "{shortcut} should be allowed as a Shortcut"
+            );
+            assert!(
+                safety
+                    .assess_path(&app, Path::new(shortcut), &PathRole::Other)
+                    .hard_blocked,
+                "{shortcut} must stay blocked for non-Shortcut roles"
+            );
+        }
+
+        // Vendor root itself stays blocked, while a child app folder is allowed.
+        assert!(
+            safety
+                .assess_path(
+                    &app,
+                    Path::new(r"C:\Program Files\Google"),
+                    &PathRole::InstallDirectory
+                )
+                .hard_blocked
+        );
+        assert!(
+            !safety
+                .assess_path(
+                    &app,
+                    Path::new(r"C:\Program Files\Google\Chrome"),
+                    &PathRole::InstallDirectory,
+                )
+                .hard_blocked
+        );
+        assert!(
+            safety
+                .assess_path(
+                    &app,
+                    Path::new(r"C:\Users\Public\Documents"),
+                    &PathRole::Other
+                )
+                .hard_blocked
+        );
     }
 }

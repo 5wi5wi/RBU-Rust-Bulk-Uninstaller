@@ -174,7 +174,8 @@ impl ProgramFilesScanner {
                     if engine.pre_filter_unclaimed(&entry.path).is_some() {
                         return None;
                     }
-                    let normalized = engine.normalize(&entry.path);
+                    let normalized =
+                        crate::safety::checked_local_path(self.fs.as_ref(), &entry.path).ok()?;
                     if normalized != entry.path
                         && (self.fs.is_reparse_point(&normalized)
                             || engine.pre_filter_unclaimed(&normalized).is_some())
@@ -298,6 +299,13 @@ impl ProgramFilesScanner {
         );
         targets
             .map(|(path, reviewed)| {
+                let Ok(normalized) = crate::safety::checked_local_path(self.fs.as_ref(), path)
+                else {
+                    return ProgramFilesDeletion::failed(
+                        path.clone(),
+                        "folder is unavailable or resolves through a reparse point",
+                    );
+                };
                 if !self.fs.is_dir(path) {
                     return ProgramFilesDeletion::failed(path.clone(), "folder no longer exists");
                 }
@@ -305,16 +313,6 @@ impl ProgramFilesScanner {
                     return ProgramFilesDeletion::failed(
                         path.clone(),
                         "folder is not a direct child of Program Files",
-                    );
-                }
-                if crate::safety::lexical_path_reason(path).is_some()
-                    || path
-                        .ancestors()
-                        .any(|ancestor| self.fs.is_reparse_point(ancestor))
-                {
-                    return ProgramFilesDeletion::failed(
-                        path.clone(),
-                        "folder is or resolves through a reparse point",
                     );
                 }
                 let Ok(services) = &services else {
@@ -329,15 +327,13 @@ impl ProgramFilesScanner {
                         "folder belongs to a registered service or driver",
                     );
                 }
-                if engine.pre_filter_unclaimed(path).is_some()
-                    || self.fs.canonicalize(path).is_err()
-                {
+                if engine.pre_filter_unclaimed(path).is_some() {
                     return ProgramFilesDeletion::failed(
                         path.clone(),
                         "folder failed the safety review",
                     );
                 }
-                let normalized = engine.normalize(path);
+
                 if engine.pre_filter_unclaimed(&normalized).is_some()
                     || !self.is_direct_child_of_root(&normalized)
                 {

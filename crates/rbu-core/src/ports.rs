@@ -375,6 +375,15 @@ pub trait FileSystem: Send + Sync {
         false
     }
 
+    /// Called only for absolute drive paths, before probing any component.
+    fn local_tree(&self, path: &Path) -> bool {
+        path.ancestors()
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .all(|p| !self.is_reparse_point(p))
+    }
+
     /// Resolve a path without the `\\?\` prefix. Defaults to the input.
     fn canonicalize(&self, path: &Path) -> io::Result<PathBuf> {
         Ok(path.to_path_buf())

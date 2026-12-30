@@ -66,6 +66,17 @@ fn recycle(path: &Path) -> Result<RemoveOutcome, Win32Error> {
             error.message
         ))
     })?;
+    // Pin the drive root and every ancestor without FILE_SHARE_DELETE so no
+    // junction can be swapped into the parent chain while IFileOperation runs.
+    // Release only the target handle because Shell moves the target into
+    // `$Recycle.Bin`.
+    let mut pins = open_pinned_chain(path).map_err(|error| {
+        Win32Error::Message(format!(
+            "refusing redirected cleanup path: {}",
+            error.message
+        ))
+    })?;
+    let _target_pin = pins.pop();
     let wide = to_wide(path);
     // SAFETY: `wide` is null-terminated and lives for the call. The returned
     // shell item is reference-counted and owned locally.
@@ -85,7 +96,8 @@ fn recycle(path: &Path) -> Result<RemoveOutcome, Win32Error> {
     }
     // SAFETY: `operation` is still live; the out pointer is valid.
     let aborted: BOOL = unsafe { operation.GetAnyOperationsAborted()? };
-    finish_recycle(aborted.as_bool(), path.exists())
+    drop(pins);
+    finish_recycle(aborted.as_bool(), std::fs::symlink_metadata(path).is_ok())
 }
 
 /// Decide the outcome once `IFileOperation` has run.

@@ -21,6 +21,9 @@ use windows::Win32::System::Variant::{VariantClear, VariantToStringAlloc, VARIAN
 use crate::com;
 
 const WBEM_LOCATOR_CLSID: GUID = GUID::from_u128(0x4590f811_1d3a_11d0_891f_00aa004b2e24);
+const WBEM_LOCATOR_IID: GUID = GUID::from_u128(0xdc12a687_737f_11cf_884d_00aa004b2e24);
+const WBEM_S_FALSE: i32 = 1;
+const WBEM_S_TIMEDOUT: i32 = 0x0004_0004;
 const WBEM_FLAG_RETURN_IMMEDIATELY: i32 = 0x10;
 const WBEM_FLAG_FORWARD_ONLY: i32 = 0x20;
 const QUERY_TIMEOUT: Duration = Duration::from_millis(6000);
@@ -195,13 +198,24 @@ fn query_optional_features() -> Result<Vec<OptionalFeatureInfo>, ProviderError> 
     let locator_unknown: IUnknown =
         unsafe { CoCreateInstance(&WBEM_LOCATOR_CLSID, None::<&IUnknown>, CLSCTX_INPROC_SERVER) }
             .map_err(|error| ProviderError::new("windows-feature", error.message()))?;
-    let locator = OwnedCom(locator_unknown.into_raw());
+    let locator_unknown_raw = OwnedCom(locator_unknown.into_raw());
+    let mut locator_raw = std::ptr::null_mut();
+    // SAFETY: `locator_unknown_raw` is a live COM IUnknown pointer; we must
+    // QueryInterface for IID_IWbemLocator before dispatching through
+    // WbemLocatorVtable rather than assuming IUnknown shares its vtable.
+    let hr = unsafe {
+        let vtable = *(locator_unknown_raw.0 as *const *const IUnknownVtable);
+        ((*vtable).query_interface)(locator_unknown_raw.0, &WBEM_LOCATOR_IID, &mut locator_raw)
+    };
+    if failed(hr) || locator_raw.is_null() {
+        return Err(wmi_error("QueryInterface(IWbemLocator)", hr));
+    }
+    let locator = OwnedCom(locator_raw);
 
     let namespace = BSTR::from(r"ROOT\CIMV2");
     let mut services = std::ptr::null_mut();
-    // SAFETY: `locator` is a live IWbemLocator; all optional BSTR pointers are
-    // null and `services` is a valid out pointer. The vtable's first method
-    // after IUnknown is ConnectServer.
+    // SAFETY: `locator` is a live IWbemLocator obtained via QueryInterface; all
+    // optional BSTR pointers are null and `services` is a valid out pointer.
     let hr = unsafe {
         let vtable = *(locator.0 as *const *const WbemLocatorVtable);
         ((*vtable).connect_server)(
@@ -216,7 +230,7 @@ fn query_optional_features() -> Result<Vec<OptionalFeatureInfo>, ProviderError> 
             &mut services,
         )
     };
-    if failed(hr) {
+    if failed(hr) || services.is_null() {
         return Err(wmi_error("ConnectServer", hr));
     }
     let services = OwnedCom(services);
@@ -256,7 +270,7 @@ fn query_optional_features() -> Result<Vec<OptionalFeatureInfo>, ProviderError> 
             &mut enumerator,
         )
     };
-    if failed(hr) {
+    if failed(hr) || enumerator.is_null() {
         return Err(wmi_error("ExecQuery", hr));
     }
     let enumerator = OwnedCom(enumerator);
@@ -274,7 +288,13 @@ fn query_optional_features() -> Result<Vec<OptionalFeatureInfo>, ProviderError> 
         if failed(hr) {
             return Err(wmi_error("Next", hr));
         }
-        if hr != 0 || returned == 0 || object.is_null() {
+        if hr == WBEM_S_TIMEDOUT {
+            return Err(ProviderError::new(
+                "windows-feature",
+                "WMI optional feature enumeration timed out",
+            ));
+        }
+        if hr == WBEM_S_FALSE || hr != 0 || returned == 0 || object.is_null() {
             break;
         }
         let object = OwnedCom(object);

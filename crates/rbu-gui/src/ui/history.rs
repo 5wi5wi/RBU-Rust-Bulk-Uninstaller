@@ -490,6 +490,26 @@ fn backup_strip(
     commands: &Sender<GuiCommand>,
     restore_blocked: bool,
 ) {
+    if let Some(folder) = state.selected.and_then(|i| state.backups.get_mut(&i)) {
+        if !folder.others.is_empty()
+            && ui
+                .add_enabled(!state.restoring, egui::Button::new("Next backup stage"))
+                .clicked()
+        {
+            let mut rest = std::mem::take(&mut folder.others);
+            let next = rest.remove(0);
+            rest.push(std::mem::replace(folder, next));
+            folder.others = rest;
+            state.restore_armed = false;
+        }
+        if !folder.scope.is_empty() {
+            ui.label(format!("Restores the entire set · {}", folder.scope));
+        }
+    }
+    if let Some(BackupHealth::Invalid(message)) = state.selected_health() {
+        ui.colored_label(ui.visuals().warn_fg_color, message);
+        return;
+    }
     let Some((directory, files)) = state.selected_backup() else {
         return;
     };
@@ -669,7 +689,7 @@ fn header_label(ui: &mut egui::Ui, text: &str, tokens: &theme::Tokens, right: bo
 fn outcome_cell(ui: &mut egui::Ui, outcome: RemovalOutcome, tokens: &theme::Tokens) {
     // Exception-only badges: a normal removal stays quiet text.
     match outcome {
-        RemovalOutcome::Uninstalled => {
+        RemovalOutcome::BackupCreated | RemovalOutcome::Uninstalled => {
             ui.label(
                 RichText::new(outcome.label())
                     .size(11.0)
@@ -865,6 +885,7 @@ mod tests {
             reclaimed_bytes: bytes,
             outcome,
             backup_dir: None,
+            ..Default::default()
         }
     }
 

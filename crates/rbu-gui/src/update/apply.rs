@@ -40,6 +40,7 @@ fn launch_installer(prepared: &PreparedUpdate, elevated: bool) -> Result<(), Str
     // rbu-win32 owns the decision: an all-users update from an unelevated process
     // goes through ShellExecuteExW + `runas` so Windows raises the UAC prompt
     // instead of CreateProcess failing with ERROR_ELEVATION_REQUIRED.
+    prepared.session.handoff()?;
     rbu_win32::launch_installer_checked(&prepared.payload, prepared.scope, elevated, true)
         .map(drop)
         .map_err(launch_error_message)?;
@@ -67,7 +68,9 @@ fn launch_portable(prepared: &PreparedUpdate, elevated: bool) -> Result<(), Stri
         .map_err(|error| format!("could not create {}: {error}", staged.display()))?;
     let summary = extract_zip(&prepared.payload, &staged)
         .map_err(|error| format!("could not unpack the update archive: {error}"))?;
+    prepared.session.handoff()?;
     rbu_win32::spawn_portable_update(
+        &prepared.plan,
         &staged,
         &prepared.target_dir,
         true,
@@ -112,6 +115,7 @@ mod tests {
         let payload = temp_dir.join("rbu.zip");
         std::fs::write(&payload, b"not a zip").expect("payload");
         let prepared = PreparedUpdate {
+            session: rbu_win32::update::UpdateSession::begin(&temp_dir).unwrap(),
             expected: rbu_core::update::sha256_bytes(b"not a zip"),
             plan: rbu_core::update::UpdatePlan {
                 version: "0.5.0".into(),

@@ -6,12 +6,17 @@ use std::mem::size_of;
 use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::UNIX_EPOCH;
 
 use rbu_core::model::CertificateStatus;
-use rbu_core::ports::SignatureVerifier;
+use rbu_core::ports::{ElevationService, SignatureVerifier};
 use rbu_core::util::normalize_path_key;
+
+use crate::elevation::Win32Elevation;
+
+const MAX_SIG_CACHE_BYTES: u64 = 4 * 1024 * 1024;
+const MAX_SIG_CACHE_ENTRIES: usize = 8192;
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{
     HANDLE, HWND, TRUST_E_NOSIGNATURE, TRUST_E_PROVIDER_UNKNOWN, TRUST_E_SUBJECT_FORM_UNKNOWN,
@@ -30,11 +35,25 @@ struct CachedSignature {
 }
 
 /// WinVerifyTrust-backed verifier with in-memory + optional on-disk cache.
-#[derive(Debug, Default)]
 pub struct Win32SignatureVerifier {
     cache: Mutex<HashMap<String, CachedSignature>>,
     cache_path: Option<PathBuf>,
+    elevation: Arc<dyn ElevationService>,
     dirty: AtomicBool,
+}
+
+impl std::fmt::Debug for Win32SignatureVerifier {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Win32SignatureVerifier")
+            .field("cache_path", &self.cache_path)
+            .finish()
+    }
+}
+
+impl Default for Win32SignatureVerifier {
+    fn default() -> Self {
+        Self::with_cache_path(None)
+    }
 }
 
 impl Win32SignatureVerifier {
@@ -44,10 +63,21 @@ impl Win32SignatureVerifier {
     }
 
     pub fn with_cache_path(cache_path: Option<PathBuf>) -> Self {
-        let cache = cache_path.as_deref().map(load_cache).unwrap_or_default();
+        Self::with_cache_path_and_elevation(cache_path, Arc::new(Win32Elevation::new()))
+    }
+
+    pub fn with_cache_path_and_elevation(
+        cache_path: Option<PathBuf>,
+        elevation: Arc<dyn ElevationService>,
+    ) -> Self {
+        let cache = cache_path
+            .as_deref()
+            .map(|path| load_cache(path, elevation.as_ref()))
+            .unwrap_or_default();
         Self {
             cache: Mutex::new(cache),
             cache_path,
+            elevation,
             dirty: AtomicBool::new(false),
         }
     }
@@ -60,7 +90,7 @@ impl Win32SignatureVerifier {
             return;
         };
         if let Ok(cache) = self.cache.lock() {
-            save_cache(path, &cache);
+            save_cache(path, &cache, self.elevation.as_ref());
         }
     }
 }
@@ -97,6 +127,9 @@ impl SignatureVerifier for Win32SignatureVerifier {
 
         let status = verify_file(path);
         if let Ok(mut cache) = self.cache.lock() {
+            if cache.len() >= MAX_SIG_CACHE_ENTRIES && !cache.contains_key(&key) {
+                cache.clear();
+            }
             cache.insert(
                 key,
                 CachedSignature {
@@ -111,12 +144,17 @@ impl SignatureVerifier for Win32SignatureVerifier {
     }
 }
 
-fn load_cache(path: &Path) -> HashMap<String, CachedSignature> {
-    let Ok(contents) = std::fs::read_to_string(path) else {
+fn load_cache(path: &Path, elevation: &dyn ElevationService) -> HashMap<String, CachedSignature> {
+    let Ok(bytes) =
+        crate::plain_file::read_bounded_file_with_elevation(path, MAX_SIG_CACHE_BYTES, elevation)
+    else {
+        return HashMap::new();
+    };
+    let Ok(contents) = String::from_utf8(bytes) else {
         return HashMap::new();
     };
     let mut map = HashMap::new();
-    for line in contents.lines() {
+    for line in contents.lines().take(MAX_SIG_CACHE_ENTRIES) {
         let mut parts = line.split('\t');
         let (Some(len_s), Some(mtime_s), Some(status_s), Some(key)) =
             (parts.next(), parts.next(), parts.next(), parts.next())
@@ -142,12 +180,20 @@ fn load_cache(path: &Path) -> HashMap<String, CachedSignature> {
     map
 }
 
-fn save_cache(path: &Path, cache: &HashMap<String, CachedSignature>) {
-    if let Some(parent) = path.parent() {
-        let _ = std::fs::create_dir_all(parent);
-    }
-    let mut out = String::with_capacity(cache.len() * 96);
-    for (key, entry) in cache {
+fn save_cache(
+    path: &Path,
+    cache: &HashMap<String, CachedSignature>,
+    elevation: &dyn ElevationService,
+) {
+    let Some(parent) = path.parent() else {
+        return;
+    };
+    let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+        return;
+    };
+    let temp_path = parent.join(format!("{name}.{}.tmp", std::process::id()));
+    let mut out = String::with_capacity(cache.len().min(MAX_SIG_CACHE_ENTRIES) * 96);
+    for (key, entry) in cache.iter().take(MAX_SIG_CACHE_ENTRIES) {
         out.push_str(&format!(
             "{}\t{}\t{}\t{}\n",
             entry.len,
@@ -156,7 +202,12 @@ fn save_cache(path: &Path, cache: &HashMap<String, CachedSignature>) {
             key
         ));
     }
-    let _ = std::fs::write(path, out);
+    let _ = crate::plain_file::write_atomic_file_with_elevation(
+        path,
+        &temp_path,
+        out.as_bytes(),
+        elevation,
+    );
 }
 
 fn status_code(status: CertificateStatus) -> u8 {
@@ -267,6 +318,29 @@ mod tests {
         );
     }
 
+    struct Unelevated;
+    impl ElevationService for Unelevated {
+        fn is_elevated(&self) -> bool {
+            false
+        }
+
+        fn relaunch_elevated(
+            &self,
+            _exe: &Path,
+            _args: &[String],
+        ) -> Result<(), rbu_core::ElevationError> {
+            Err(rbu_core::ElevationError::Failed("test stub".into()))
+        }
+
+        fn spawn_elevated(
+            &self,
+            _exe: &Path,
+            _args: &[String],
+        ) -> Result<(), rbu_core::ElevationError> {
+            Err(rbu_core::ElevationError::Failed("test stub".into()))
+        }
+    }
+
     #[test]
     fn on_disk_cache_roundtrips_and_invalidates_on_size_change() {
         // A per-test TempDir keeps parallel/repeated runs from sharing a cache
@@ -293,10 +367,13 @@ mod tests {
                 status: CertificateStatus::Valid,
             },
         );
-        save_cache(&cache_file, &seed);
+        save_cache(&cache_file, &seed, &Unelevated);
         assert!(cache_file.is_file(), "seed cache must be written");
 
-        let verifier = Win32SignatureVerifier::with_cache_path(Some(cache_file.clone()));
+        let verifier = Win32SignatureVerifier::with_cache_path_and_elevation(
+            Some(cache_file.clone()),
+            Arc::new(Unelevated),
+        );
         assert_eq!(verifier.verify(&target), CertificateStatus::Valid);
 
         // A different file length is a deterministic invalidation input: it

@@ -271,6 +271,7 @@ mod tests {
 
     fn args() -> ProgramFilesArgs {
         ProgramFilesArgs {
+            yes: false,
             remove: false,
             all: false,
             path: Vec::new(),

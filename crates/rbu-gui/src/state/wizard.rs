@@ -83,7 +83,7 @@ impl WizardOptions {
         UninstallOptions {
             quiet: self.quiet,
             create_restore_point: self.restore_point,
-            auto_kill_locking_processes: self.kill_locking,
+            auto_kill_locking_processes: self.mode != UninstallMode::Force && self.kill_locking,
             quiet_overrides: self.quiet_overrides.clone(),
             parallel_non_msi: self.parallel_non_msi.clamp(1, 4),
             ..UninstallOptions::default()
@@ -151,7 +151,7 @@ impl WizardPreferences {
     /// `quiet_overrides` and every other option the run already carries.
     pub fn apply_to(self, options: &mut WizardOptions) {
         options.quiet = self.quiet;
-        options.kill_locking = self.kill_locking;
+        options.kill_locking = options.mode != UninstallMode::Force && self.kill_locking;
         options.restore_point = self.restore_point;
         options.backup_registry = self.backup_registry;
     }
@@ -159,6 +159,7 @@ impl WizardPreferences {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ConsentPrompt {
+    pub request_id: u64,
     pub app_id: String,
     pub display_name: String,
     pub processes: Vec<LockingProcess>,
@@ -242,7 +243,7 @@ pub struct WizardState {
     pub results: Vec<QueueResult>,
     pub total: usize,
     pub finished: usize,
-    pub consent: Option<ConsentPrompt>,
+    pub consent: std::collections::VecDeque<ConsentPrompt>,
     pub leftovers: Vec<JunkCandidate>,
     pub leftover_failures: Vec<JunkFailure>,
     pub leftover_selected: BTreeSet<String>,
@@ -271,6 +272,8 @@ pub struct WizardState {
     pub error: Option<String>,
     /// The queue run currently owns the worker (until its terminal Finished event).
     pub queue_running: bool,
+    pub run_id: u64,
+    pub confirm_abort: bool,
     /// Apps whose native uninstaller is running now (parallel workers can overlap).
     pub active_running_apps: BTreeMap<String, std::time::Instant>,
     /// Apps currently sleeping in their automatic retry wait.
@@ -281,11 +284,9 @@ pub struct WizardState {
     pub did_execute_apps: bool,
     /// The finished run was already appended to the Uninstall History log.
     history_recorded: bool,
-    /// Timestamp `take_history` assigned to this run's entries, so a later
-    /// reboot-scheduling follow-up can promote those exact entries.
-    history_timestamp: Option<u64>,
-    /// Display names queued for a `RebootScheduled` promotion, with the
-    /// recorded run's timestamp, until the app consumes them.
+    /// Operation key assigned to the persisted rows.
+    history_operation: Option<u64>,
+    /// Operation and installation IDs awaiting a persisted reboot status.
     pending_reboot_history_update: Option<(u64, Vec<String>)>,
     /// Force-mode pre-hook failures keyed by app id, synthesized into results.
     force_hook_failures: BTreeMap<String, String>,
@@ -321,7 +322,7 @@ impl Default for WizardState {
             results: Vec::new(),
             total: 0,
             finished: 0,
-            consent: None,
+            consent: Default::default(),
             leftovers: Vec::new(),
             leftover_failures: Vec::new(),
             leftover_selected: BTreeSet::new(),
@@ -340,12 +341,14 @@ impl Default for WizardState {
             aborted: false,
             error: None,
             queue_running: false,
+            run_id: 0,
+            confirm_abort: false,
             active_running_apps: BTreeMap::new(),
             retrying_apps: BTreeSet::new(),
             did_modify_apps: false,
             did_execute_apps: false,
             history_recorded: false,
-            history_timestamp: None,
+            history_operation: None,
             pending_reboot_history_update: None,
             force_hook_failures: BTreeMap::new(),
             manual_retry_counts: BTreeMap::new(),
@@ -365,7 +368,7 @@ impl WizardState {
     /// applied afterwards — including one restored from an elevation restart
     /// snapshot — still wins over the seed.
     pub fn open_with_options(&mut self, apps: Vec<AppEntry>, options: WizardOptions) {
-        if apps.is_empty() {
+        if self.operation_pending() || apps.is_empty() {
             return;
         }
         self.open = true;
@@ -380,13 +383,16 @@ impl WizardState {
         self.protected_skipped.clear();
         self.force_skipped.clear();
         self.options = options;
+        if self.is_force() {
+            self.options.kill_locking = false;
+        }
         self.clear_force_review();
         self.log.clear();
         self.log_copied_at = None;
         self.results.clear();
         self.total = 0;
         self.finished = 0;
-        self.consent = None;
+        self.consent.clear();
         self.leftovers.clear();
         self.leftover_failures.clear();
         self.partial.clear();
@@ -407,7 +413,7 @@ impl WizardState {
         self.did_modify_apps = false;
         self.did_execute_apps = false;
         self.history_recorded = false;
-        self.history_timestamp = None;
+        self.history_operation = None;
         self.pending_reboot_history_update = None;
         self.force_hook_failures.clear();
         self.manual_retry_counts.clear();
@@ -416,6 +422,9 @@ impl WizardState {
     }
 
     pub fn open_startup_review(&mut self, name: String) {
+        if self.operation_pending() {
+            return;
+        }
         *self = Self {
             open: true,
             step: WizardStep::Leftovers,
@@ -426,6 +435,9 @@ impl WizardState {
     }
 
     pub fn open_finder(&mut self) {
+        if self.operation_pending() {
+            return;
+        }
         *self = Self {
             open: true,
             step: WizardStep::Leftovers,
@@ -436,11 +448,11 @@ impl WizardState {
     }
 
     pub fn close(&mut self) {
-        if self.cleanup_pending && self.confirm_startup.is_some() {
+        if self.queue_running || (self.cleanup_pending && self.confirm_startup.is_some()) {
             return;
         }
         self.open = false;
-        self.consent = None;
+        self.consent.clear();
     }
 
     /// True when the wizard closed after an executed run and no background step still runs.
@@ -458,6 +470,26 @@ impl WizardState {
     /// own repaint, so an open but idle wizard must not hold a frame timer.
     pub fn is_busy(&self) -> bool {
         self.leftover_scanning || self.cleanup_pending
+    }
+
+    pub fn operation_pending(&self) -> bool {
+        self.queue_running || self.is_busy() || self.manual.values().any(ManualAction::is_busy)
+    }
+
+    pub fn worker_failed(&mut self, message: String) {
+        self.queue_running = false;
+        self.confirm_abort = false;
+        self.aborted = true;
+        self.cleanup_pending = false;
+        self.confirm_startup = None;
+        self.manual.clear();
+        self.active_running_apps.clear();
+        self.retrying_apps.clear();
+        self.retry_pending.clear();
+        self.terminate_requested.clear();
+        self.consent.clear();
+        self.clear_force_review();
+        self.on_leftover_failure(message);
     }
 
     pub fn failed_results(&self) -> impl Iterator<Item = &QueueResult> {
@@ -595,6 +627,9 @@ impl WizardState {
     pub fn set_mode(&mut self, mode: UninstallMode) {
         if self.options.mode != mode {
             self.options.mode = mode;
+            if self.is_force() {
+                self.options.kill_locking = false;
+            }
             self.clear_force_review();
         }
     }
@@ -653,6 +688,8 @@ impl WizardState {
         self.log_copied_at = None;
         self.aborted = false;
         self.error = None;
+        self.run_id = crate::state::history::operation_id();
+        self.confirm_abort = false;
         self.queue_running = true;
         self.did_execute_apps = true;
         self.active_running_apps.clear();
@@ -738,27 +775,24 @@ impl WizardState {
                 ));
             }
             QueueEvent::AppAwaitingKillConsent {
+                request_id,
+                requested_at,
                 app_id,
                 display_name,
                 processes,
                 timeout_ms,
             } => {
-                self.consent = Some(ConsentPrompt {
+                self.consent.push_back(ConsentPrompt {
+                    request_id,
                     app_id,
                     display_name,
                     processes,
                     timeout_ms,
-                    requested_at: std::time::Instant::now(),
+                    requested_at,
                 });
             }
             QueueEvent::AppKillingProcesses { app_id, processes } => {
-                if self
-                    .consent
-                    .as_ref()
-                    .is_some_and(|prompt| prompt.app_id == app_id)
-                {
-                    self.consent = None;
-                }
+                self.consent.retain(|prompt| prompt.app_id != app_id);
                 self.log.push(format!(
                     "Ending {} locking process(es) for {}",
                     processes.len(),
@@ -766,13 +800,7 @@ impl WizardState {
                 ));
             }
             QueueEvent::AppFinished { result } => {
-                if self
-                    .consent
-                    .as_ref()
-                    .is_some_and(|prompt| prompt.app_id == result.app_id)
-                {
-                    self.consent = None;
-                }
+                self.consent.retain(|prompt| prompt.app_id != result.app_id);
                 let replaced = self
                     .results
                     .iter()
@@ -805,6 +833,7 @@ impl WizardState {
                 let skipped = summary.skipped();
                 self.results = summary.results;
                 self.queue_running = false;
+                self.confirm_abort = false;
                 self.active_running_apps.clear();
                 self.retrying_apps.clear();
                 self.retry_pending.clear();
@@ -814,7 +843,7 @@ impl WizardState {
                 self.did_modify_apps |= succeeded > 0 || reboot_required > 0;
                 self.aborted = summary.aborted;
                 self.finished = self.results.len();
-                self.consent = None;
+                self.consent.clear();
                 self.log.push(format!(
                     "Finished: {succeeded} succeeded, {reboot_required} reboot required, {failed} failed, {skipped} skipped"
                 ));
@@ -992,8 +1021,8 @@ impl WizardState {
         // results stay on screen. Its newly scheduled owners also queue a
         // history promotion: those entries were already recorded.
         if self.history_recorded && self.cleanup.is_some() {
-            if let Some(timestamp) = self.history_timestamp {
-                let mut names: Vec<String> = Vec::new();
+            if let Some(operation) = self.history_operation {
+                let mut ids: Vec<String> = Vec::new();
                 for result in &report.results {
                     if result.status != CleanupStatus::ScheduledOnReboot {
                         continue;
@@ -1011,23 +1040,23 @@ impl WizardState {
                         else {
                             continue;
                         };
-                        if !names.contains(&owner.display_name) {
-                            names.push(owner.display_name.clone());
+                        if !ids.contains(&owner.app_id) {
+                            ids.push(owner.app_id.clone());
                         }
                     }
                 }
-                if !names.is_empty() {
+                if !ids.is_empty() {
                     match &mut self.pending_reboot_history_update {
-                        Some((pending_timestamp, pending_names))
-                            if *pending_timestamp == timestamp =>
+                        Some((pending_operation, pending_ids))
+                            if *pending_operation == operation =>
                         {
-                            for name in names {
-                                if !pending_names.contains(&name) {
-                                    pending_names.push(name);
+                            for id in ids {
+                                if !pending_ids.contains(&id) {
+                                    pending_ids.push(id);
                                 }
                             }
                         }
-                        pending => *pending = Some((timestamp, names)),
+                        pending => *pending = Some((operation, ids)),
                     }
                 }
             }
@@ -1220,7 +1249,10 @@ impl WizardState {
         let backup_dir = self.cleanup_backup_dir.clone();
 
         let timestamp = now_seconds();
-        self.history_timestamp = Some(timestamp);
+        if self.run_id == 0 {
+            self.run_id = crate::state::history::operation_id();
+        }
+        self.history_operation = Some(self.run_id);
         self.results
             .iter()
             .filter_map(|result| {
@@ -1258,6 +1290,17 @@ impl WizardState {
                     _ => return None,
                 };
                 Some(UninstallHistoryEntry {
+                    operation_id: self.run_id,
+                    app_id: result.app_id.clone(),
+                    backups: backup_dir
+                        .iter()
+                        .filter(|_| backed_up.contains(&result.app_id))
+                        .map(|dir| crate::state::history::BackupRecord {
+                            stage: "Cleanup".into(),
+                            directory: dir.clone(),
+                            owners: backed_up.iter().cloned().collect(),
+                        })
+                        .collect(),
                     timestamp,
                     display_name: result.display_name.clone(),
                     publisher: app.and_then(|app| app.publisher.clone()),
@@ -1694,7 +1737,7 @@ mod tests {
         assert_eq!(entries[0].outcome, RemovalOutcome::PartialCleanup);
         assert_eq!(entries[0].backup_dir.as_deref(), Some(backup.as_path()));
         assert_eq!(entries[0].reclaimed_bytes, 1_500);
-        let timestamp = entries[0].timestamp;
+        let timestamp = entries[0].operation_id;
         assert!(timestamp > 0);
 
         let dir = tempfile::tempdir().unwrap();
@@ -1891,6 +1934,7 @@ mod tests {
     fn consent_countdown_decays_with_time() {
         let requested_at = std::time::Instant::now();
         let prompt = ConsentPrompt {
+            request_id: 1,
             app_id: "demo".into(),
             display_name: "Demo".into(),
             processes: Vec::new(),
@@ -3571,5 +3615,29 @@ mod tests {
         assert!(!wizard.can_execute());
         wizard.open(vec![app("a")]);
         assert!(wizard.approved_commands.is_none());
+    }
+
+    #[test]
+    fn concurrent_prompts_keep_their_own_deadlines_and_force_forgets_auto_kill() {
+        let mut wizard = WizardState::default();
+        wizard.options.kill_locking = true;
+        wizard.set_mode(UninstallMode::Force);
+        assert!(!wizard.options.kill_locking);
+        let now = std::time::Instant::now();
+        for (request_id, app_id) in [(1, "one"), (2, "two")] {
+            wizard.apply_event(QueueEvent::AppAwaitingKillConsent {
+                request_id,
+                requested_at: now,
+                app_id: app_id.into(),
+                display_name: app_id.into(),
+                processes: vec![],
+                timeout_ms: request_id * 1000,
+            });
+        }
+        let later = now + std::time::Duration::from_secs(1);
+        assert_eq!(wizard.consent[0].remaining_seconds(later), 0);
+        wizard.consent.retain(|p| p.remaining_seconds(later) > 0);
+        assert_eq!(wizard.consent[0].request_id, 2);
+        assert_eq!(wizard.consent[0].remaining_seconds(later), 1);
     }
 }

@@ -125,11 +125,20 @@ pub(super) fn show(
             .any(|id| wizard.can_terminate_app(id) || wizard.stop_pending(id));
     if !queue_finished && !single_native {
         ui.horizontal(|ui| {
-            if danger_button(ui, "Abort")
+            if wizard.confirm_abort {
+                ui.label("Stopping can leave partial installations.");
+                if secondary_button(ui, "Keep running").clicked() {
+                    wizard.confirm_abort = false;
+                }
+                if danger_button(ui, "Confirm abort").clicked() {
+                    wizard.confirm_abort = false;
+                    let _ = commands.send(GuiCommand::QueueControl(QueueControl::Abort));
+                }
+            } else if danger_button(ui, "Abort")
                 .on_hover_text("Stop the current operation and cancel remaining apps. This can leave partial installations.")
                 .clicked()
             {
-                let _ = commands.send(GuiCommand::QueueControl(QueueControl::Abort));
+                wizard.confirm_abort = true;
             }
             // SkipCurrent is consumed by whichever worker polls first.
             if !wizard.is_force()
@@ -507,5 +516,58 @@ mod tests {
             result_detail(&result(Some(3), Some("blocked by policy"))),
             "blocked by policy"
         );
+    }
+
+    #[test]
+    fn group_abort_requires_a_second_click_and_can_be_cancelled() {
+        let mut wizard = WizardState::default();
+        wizard.open(vec![
+            AppEntry::new("one", "One", AppSource::Registry),
+            AppEntry::new("two", "Two", AppSource::Registry),
+        ]);
+        wizard.start();
+        let ctx = egui::Context::default();
+        crate::theme::install_fonts(&ctx);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut draw = |events| {
+            let frame = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(740., 540.),
+                    )),
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    let _ = show(ui, &mut wizard, &tx, &BTreeSet::new());
+                },
+            );
+            crate::test_support::texts(&frame.shapes)
+        };
+        draw(vec![]);
+        for button in ["Abort", "Keep running", "Abort", "Confirm abort"] {
+            let pos = draw(vec![])
+                .into_iter()
+                .find(|(t, _)| t == button)
+                .unwrap_or_else(|| panic!("missing {button}"))
+                .1
+                .center();
+            let click = |pressed| egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: Modifiers::NONE,
+            };
+            draw(vec![egui::Event::PointerMoved(pos), click(true)]);
+            draw(vec![click(false)]);
+            if button != "Confirm abort" {
+                assert!(rx.try_recv().is_err());
+            }
+        }
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(GuiCommand::QueueControl(QueueControl::Abort))
+        ));
     }
 }

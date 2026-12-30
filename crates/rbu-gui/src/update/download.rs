@@ -40,6 +40,7 @@ impl fmt::Display for PrepareError {
 /// A verified download that is ready to be applied.
 #[derive(Clone, Debug)]
 pub struct PreparedUpdate {
+    pub(super) session: rbu_win32::update::UpdateSession,
     pub(super) expected: String,
     pub plan: UpdatePlan,
     pub scope: InstallScope,
@@ -74,6 +75,7 @@ pub fn prepare(
     // pre-create it (or a junction) ahead of the download.
     let staging_root = rbu_core::staging::staging_root()
         .ok_or_else(|| failed("could not resolve %LOCALAPPDATA% for update staging"))?;
+    rbu_win32::cleanup_stale_update_temp();
     let temp_dir = rbu_core::staging::create_staged_dir(
         &staging_root,
         &format!("{}{version}", rbu_core::footprint::UPDATE_TEMP_PREFIX),
@@ -87,6 +89,7 @@ pub fn prepare(
     // staging directory; only the verified success path below disarms it.
     let staging_guard = StagingGuard::new(temp_dir.clone());
 
+    let session = rbu_win32::update::UpdateSession::begin(&temp_dir).map_err(failed)?;
     let payload = temp_dir.join(&file_name);
     download_file(
         &plan.download.browser_download_url,
@@ -104,6 +107,7 @@ pub fn prepare(
 
     staging_guard.keep();
     Ok(PreparedUpdate {
+        session,
         expected,
         plan,
         scope: target.scope,

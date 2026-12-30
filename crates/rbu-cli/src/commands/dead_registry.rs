@@ -46,19 +46,18 @@ pub fn run(args: DeadRegistryArgs, context: &Context) -> Result<ExitStatus, Comm
         eprintln!("warning: {}: {}", failure.provider, failure.message);
     }
 
-    if !args.dry_run {
-        report
-            .check_registry()
-            .map_err(|why| CommandError::fatal(why, args.json))?;
-    }
+    report
+        .check_registry()
+        .map_err(|why| CommandError::fatal(why, args.json))?;
     let entries: Vec<AppEntry> = report
         .apps
         .into_iter()
         .filter(|app| is_dead_registry_entry(app, context.fs.as_ref()))
         .collect();
+    let backup = backup_directory(context);
     let build = |removals: Vec<RemovalView>| DeadRegistryOutput {
         dry_run: args.dry_run,
-        backup_directory: backup_directory(context),
+        backup_directory: backup.clone(),
         entries: entries.iter().map(entry_view).collect(),
         removals,
     };
@@ -68,17 +67,17 @@ pub fn run(args: DeadRegistryArgs, context: &Context) -> Result<ExitStatus, Comm
         return Ok(ExitStatus::Success);
     }
 
-    if args.dry_run {
-        render(&build(Vec::new()), args.json)?;
-        return Ok(ExitStatus::Success);
-    }
-
-    let Some(backup) = backup_directory(context) else {
+    let Some(backup) = backup.as_deref() else {
         return Err(CommandError::fatal(
             "could not resolve %LOCALAPPDATA% for the mandatory .reg backup; nothing was removed",
             args.json,
         ));
     };
+
+    if args.dry_run {
+        render(&build(Vec::new()), args.json)?;
+        return Ok(ExitStatus::Success);
+    }
 
     // `remove_dead_registry_entries` re-validates every entry and writes the
     // `.reg` export before touching the key, so a failed backup keeps the key.
@@ -88,7 +87,7 @@ pub fn run(args: DeadRegistryArgs, context: &Context) -> Result<ExitStatus, Comm
         context.registry.as_ref(),
         context.registry_writer.as_ref(),
         context.writer.as_ref(),
-        &backup,
+        backup,
     );
     let failed = removals.iter().any(|result| result.error.is_some());
     render(

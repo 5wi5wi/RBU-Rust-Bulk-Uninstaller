@@ -616,14 +616,8 @@ impl CleanupEngine {
             let Some(path) = &candidate.path else {
                 continue;
             };
-            if crate::safety::lexical_path_reason(path).is_some()
-                || path
-                    .ancestors()
-                    .any(|ancestor| self.fs.is_reparse_point(ancestor))
-            {
-                report
-                    .results
-                    .push(skip(candidate, "candidate resolved to a reparse point"));
+            if let Err(reason) = crate::safety::checked_local_path(self.fs.as_ref(), path) {
+                report.results.push(skip(candidate, &reason));
                 continue;
             }
             if !self.fs.exists(path) {
@@ -766,7 +760,7 @@ impl CleanupEngine {
             };
             if path.starts_with(root)
                 && path != root
-                && !path.ancestors().any(|p| self.fs.is_reparse_point(p))
+                && crate::safety::checked_local_path(self.fs.as_ref(), &path).is_ok()
                 && pick.unchanged(self.fs.as_ref(), &path, index)
             {
                 match self.remover.remove(&path, DeleteMode::RecycleBin) {

@@ -6,7 +6,7 @@ impl RbuApp {
     pub(super) fn modal_open(&self) -> bool {
         !self.onboarding_completed
             || self.wizard.open
-            || self.wizard.consent.is_some()
+            || !self.wizard.consent.is_empty()
             || self.note_editor.is_some()
             || !self.startup.delete_targets.is_empty()
             || self.dead_registry.open
@@ -191,6 +191,8 @@ mod tests {
             applied_dark: None,
             scanning: false,
             engine_ready: false,
+            exit: crate::app::ExitChoice::Stay,
+            worker_lost: false,
             elevated: false,
             warnings: Vec::new(),
             provider_failures: Vec::new(),
@@ -419,6 +421,9 @@ mod tests {
         let mut history = UninstallHistory::load(path);
         history
             .record(vec![UninstallHistoryEntry {
+                operation_id: 100,
+                app_id: "Target".into(),
+                backups: vec![],
                 timestamp: 100,
                 display_name: "Target".into(),
                 publisher: None,

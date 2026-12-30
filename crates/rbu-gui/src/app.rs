@@ -37,7 +37,16 @@ struct StatusMessage {
     at: Instant,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ExitChoice {
+    Stay,
+    Ask,
+    Wait,
+}
+
 pub struct RbuApp {
+    exit: ExitChoice,
+    worker_lost: bool,
     model: AppListModel,
     theme: ThemeSetting,
     /// Theme chosen in the UI and applied at the start of the next frame.
@@ -265,6 +274,72 @@ impl SavedUiState {
 }
 
 impl RbuApp {
+    fn operation_pending(&self) -> bool {
+        self.wizard.operation_pending()
+            || self.startup.busy
+            || self.startup.batch_pending
+            || self.tools.program_files.deleting
+            || self.tools.restore.busy
+            || self.dead_registry.busy
+            || self.history_ui.restoring
+    }
+
+    fn request_exit(&mut self) {
+        self.exit = if self.operation_pending() {
+            ExitChoice::Ask
+        } else {
+            ExitChoice::Wait
+        };
+    }
+
+    fn abort_and_wait(&mut self) {
+        if self.wizard.queue_running
+            && self
+                .command_tx
+                .send(GuiCommand::QueueControl(rbu_core::QueueControl::Abort))
+                .is_ok()
+        {
+            self.exit = ExitChoice::Wait;
+        } else {
+            self.exit = ExitChoice::Stay;
+        }
+    }
+
+    fn handle_exit(&mut self, ctx: &egui::Context, requested: bool) -> bool {
+        if requested {
+            self.request_exit();
+            if self.operation_pending() {
+                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            }
+        }
+        if self.exit == ExitChoice::Ask {
+            egui::Modal::new(egui::Id::new("confirm-exit")).show(ctx, |ui| {
+                ui.heading("Close RBU?");
+                ui.label("Wait for the current operation to finish and save its history.");
+                if ui.button("Stay in RBU").clicked() {
+                    self.exit = ExitChoice::Stay;
+                }
+                if ui.button("Finish and close").clicked() {
+                    self.exit = ExitChoice::Wait;
+                }
+                if self.wizard.queue_running {
+                    ui.label("Aborting may leave partial installations.");
+                    if ui.button("Abort queue and close").clicked() {
+                        self.abort_and_wait();
+                    }
+                }
+            });
+        }
+        if self.exit != ExitChoice::Wait || self.operation_pending() {
+            return false;
+        }
+        self.wizard.close();
+        if !requested {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        }
+        true
+    }
+
     pub fn new(
         cc: &eframe::CreationContext<'_>,
         restore: Option<RestartState>,
@@ -329,6 +404,8 @@ impl RbuApp {
             applied_dark,
             scanning: false,
             engine_ready: false,
+            exit: crate::app::ExitChoice::Stay,
+            worker_lost: false,
             elevated: false,
             warnings: Vec::new(),
             provider_failures: Vec::new(),
@@ -527,7 +604,7 @@ impl RbuApp {
         if self.history.is_none() {
             return;
         }
-        let Some((timestamp, display_names)) = self.wizard.pending_reboot_history_update().cloned()
+        let Some((operation, app_ids)) = self.wizard.pending_reboot_history_update().cloned()
         else {
             return;
         };
@@ -535,7 +612,7 @@ impl RbuApp {
             .history
             .as_mut()
             .expect("checked above")
-            .mark_reboot_scheduled(timestamp, &display_names);
+            .mark_reboot_scheduled(operation, &app_ids);
         match result {
             Ok(changed) => {
                 self.wizard.clear_reboot_history_update();
@@ -636,6 +713,7 @@ impl RbuApp {
         }
 
         self.show_overlays(&ctx);
+        let closing = self.handle_exit(&ctx, closing);
 
         // Closing the wizard happens inside this frame; record it before the
         // frame ends so a quick window close cannot drop the entry.
@@ -692,7 +770,12 @@ impl eframe::App for RbuApp {
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         // The close frame normally flushes, but an exit path that never sees one
         // must still persist whatever the last frame changed.
+        self.record_wizard_history();
         self.flush_persist(true);
+        let _ = self.command_tx.send(GuiCommand::Shutdown);
+        if let Some(writer) = &self.persist {
+            let _ = writer.sender.send(crate::persist::PersistMessage::Shutdown);
+        }
     }
 }
 

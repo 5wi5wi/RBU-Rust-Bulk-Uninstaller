@@ -48,20 +48,37 @@ impl Default for Win32RebootDeleter {
 
 impl RebootDeleter for Win32RebootDeleter {
     fn schedule(&self, path: &Path) -> Result<(), RebootDeleteError> {
-        if !path.is_absolute() {
+        if !path.is_absolute()
+            || path
+                .components()
+                .any(|c| matches!(c, Component::ParentDir | Component::CurDir))
+            || !crate::storage::is_local_disk_path(path)
+        {
             return Err(RebootDeleteError::new(
                 RebootDeleteErrorKind::InvalidPath,
                 0,
                 format!(
-                    "scheduling a delete on reboot needs an absolute path, got {}",
+                    "scheduling a delete on reboot needs an absolute local path without traversal, got {}",
                     path.display()
                 ),
             ));
         }
-        // Probe without following a reparse point: a missing path is distinct
-        // from a missing token, while a junction/symlink is queued itself.
+        // Probe without following reparse points on the leaf or any ancestor:
+        // smss.exe processes PendingFileRenameOperations as SYSTEM at boot and
+        // follows ancestor junctions.
         match std::fs::symlink_metadata(path) {
-            Ok(_) => {}
+            Ok(meta) => {
+                if is_reparse_point(&meta) {
+                    return Err(RebootDeleteError::new(
+                        RebootDeleteErrorKind::InvalidPath,
+                        0,
+                        format!(
+                            "refusing to schedule a reparse point for delete on reboot: {}",
+                            path.display()
+                        ),
+                    ));
+                }
+            }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                 return Err(RebootDeleteError::new(
                     RebootDeleteErrorKind::NotFound,
@@ -77,8 +94,43 @@ impl RebootDeleter for Win32RebootDeleter {
                 ));
             }
         }
+        for ancestor in path.ancestors().skip(1) {
+            if ancestor.as_os_str().is_empty() {
+                break;
+            }
+            match std::fs::symlink_metadata(ancestor) {
+                Ok(meta) if is_reparse_point(&meta) => {
+                    return Err(RebootDeleteError::new(
+                        RebootDeleteErrorKind::InvalidPath,
+                        0,
+                        format!(
+                            "refusing to schedule reboot delete through reparse ancestor: {}",
+                            ancestor.display()
+                        ),
+                    ));
+                }
+                Ok(_) => {}
+                Err(error) => {
+                    return Err(RebootDeleteError::new(
+                        RebootDeleteErrorKind::Io,
+                        error.raw_os_error().unwrap_or(0),
+                        error.to_string(),
+                    ));
+                }
+            }
+        }
         if !self.elevated {
             return Err(RebootDeleteError::requires_elevation());
+        }
+        if is_user_writable_boot_path(path) {
+            return Err(RebootDeleteError::new(
+                RebootDeleteErrorKind::InvalidPath,
+                0,
+                format!(
+                    "refusing to schedule SYSTEM reboot delete inside a user-profile or temp path: {}",
+                    path.display()
+                ),
+            ));
         }
 
         let wide = to_wide(path);
@@ -105,6 +157,27 @@ impl RebootDeleter for Win32RebootDeleter {
             RebootDeleteError::new(kind, code, message)
         })
     }
+}
+
+fn is_reparse_point(meta: &std::fs::Metadata) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+    meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+}
+
+fn is_user_writable_boot_path(path: &Path) -> bool {
+    let key = rbu_core::util::normalize_path_key(path);
+    let mut segments = key.split('\\').filter(|s| !s.is_empty()).skip(1);
+    let Some(first) = segments.next() else {
+        return true;
+    };
+    if first == "users" {
+        return true;
+    }
+    if first == "windows" && segments.next() == Some("temp") {
+        return true;
+    }
+    false
 }
 
 fn normalize_win32_code(code: i32) -> i32 {
@@ -218,7 +291,7 @@ mod tests {
     }
 
     #[test]
-    fn a_reparse_point_reaches_the_elevation_gate_instead_of_being_refused() {
+    fn a_reparse_point_is_refused_before_elevation_and_move_file_ex() {
         let temp = tempfile::TempDir::new().expect("temp dir");
         let target = temp.path().join("target.txt");
         std::fs::write(&target, b"keep").expect("target fixture");
@@ -229,10 +302,9 @@ mod tests {
 
         let error = Win32RebootDeleter { elevated: false }
             .schedule(&link)
-            .expect_err("unelevated call must stop before MoveFileExW");
+            .expect_err("reparse point must be refused before MoveFileExW");
 
-        assert!(error.is_elevation_required());
-        assert_eq!(error.kind, RebootDeleteErrorKind::RequiresElevation);
+        assert_eq!(error.kind, RebootDeleteErrorKind::InvalidPath);
     }
 
     #[test]

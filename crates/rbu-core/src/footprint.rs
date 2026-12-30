@@ -349,13 +349,6 @@ impl CleanupRoots {
 
         match mode {
             CleanupMode::CacheOnly => {
-                clean_tree(
-                    &staging_root_in(&self.local_appdata),
-                    &local_root,
-                    FootprintCategory::TempUpdater,
-                    dry_run,
-                    &mut entries,
-                );
                 clean_file(
                     &signature_cache_path_in(&self.local_appdata),
                     &local_root,
@@ -391,7 +384,6 @@ impl CleanupRoots {
                     dry_run,
                     &mut entries,
                 );
-                clean_legacy_temp_entries(&self.temp, dry_run, &mut entries);
                 if !dry_run {
                     // Remove only empty RBU-owned directories; never touch parents.
                     remove_dir_if_empty(&local_root);
@@ -413,7 +405,6 @@ impl CleanupRoots {
                     dry_run,
                     &mut entries,
                 );
-                clean_legacy_temp_entries(&self.temp, dry_run, &mut entries);
                 if let (Some(registry), Some(writer)) = (registry, writer) {
                     clean_context_menu_verbs(registry, writer, dry_run, &mut entries);
                 }
@@ -612,69 +603,6 @@ fn clean_tree(
     }
 }
 
-fn clean_legacy_temp_entries(temp_root: &Path, dry_run: bool, entries: &mut Vec<CleanupEntry>) {
-    let Ok(dir) = fs::read_dir(temp_root) else {
-        return;
-    };
-    let mut paths: Vec<PathBuf> = dir
-        .flatten()
-        .map(|entry| entry.path())
-        .filter(|path| {
-            path.parent() == Some(temp_root)
-                && path
-                    .file_name()
-                    .and_then(|name| name.to_str())
-                    .is_some_and(is_legacy_update_temp_entry)
-        })
-        .collect();
-    paths.sort();
-    for path in paths {
-        match fs::symlink_metadata(&path) {
-            Err(error) => {
-                let missing = error.kind() == io::ErrorKind::NotFound;
-                entries.push(CleanupEntry {
-                    path,
-                    category: FootprintCategory::TempUpdater,
-                    existed: !missing,
-                    removed: false,
-                    error: if missing {
-                        None
-                    } else {
-                        Some(error.to_string())
-                    },
-                });
-            }
-            Ok(metadata) => {
-                let result = if is_reparse_point(&metadata) {
-                    Err(io::Error::new(
-                        io::ErrorKind::InvalidInput,
-                        "refusing to traverse a reparse point",
-                    ))
-                } else if dry_run {
-                    Ok(())
-                } else if metadata.is_dir() {
-                    remove_tree(&path)
-                } else if metadata.is_file() {
-                    fs::remove_file(&path)
-                } else {
-                    Err(io::Error::new(
-                        io::ErrorKind::InvalidInput,
-                        "unsupported filesystem entry",
-                    ))
-                };
-                entries.push(CleanupEntry {
-                    path,
-                    category: FootprintCategory::TempUpdater,
-                    existed: true,
-                    removed: !dry_run && result.is_ok(),
-                    error: result.err().map(|error| error.to_string()),
-                });
-            }
-        }
-    }
-}
-
-/// Reject paths outside the exact owned root and paths containing `..`.
 fn is_within_owned(path: &Path, owner_root: &Path) -> bool {
     path.is_absolute()
         && owner_root.is_absolute()
@@ -726,9 +654,26 @@ fn remove_tree(path: &Path) -> io::Result<()> {
             "expected a directory",
         ));
     }
+    // Only the updater can establish that a session was abandoned.
+    if path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(is_update_temp_entry)
+    {
+        return Err(io::Error::other("update staging reserved for the updater"));
+    }
+    let mut reserved_updater_entry = false;
     for entry in fs::read_dir(path)? {
         let entry = entry?;
         let child = entry.path();
+        if child
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(is_update_temp_entry)
+        {
+            reserved_updater_entry = true;
+            continue;
+        }
         let child_metadata = fs::symlink_metadata(&child)?;
         if is_reparse_point(&child_metadata) {
             return Err(io::Error::new(
@@ -737,7 +682,13 @@ fn remove_tree(path: &Path) -> io::Result<()> {
             ));
         }
         if child_metadata.is_dir() {
-            remove_tree(&child)?;
+            match remove_tree(&child) {
+                Ok(()) => {}
+                Err(error) if error.to_string().contains("update staging reserved") => {
+                    reserved_updater_entry = true;
+                }
+                Err(error) => return Err(error),
+            }
         } else if child_metadata.is_file() {
             fs::remove_file(&child)?;
         } else {
@@ -746,6 +697,9 @@ fn remove_tree(path: &Path) -> io::Result<()> {
                 "unsupported filesystem entry",
             ));
         }
+    }
+    if reserved_updater_entry {
+        return Err(io::Error::other("update staging reserved for the updater"));
     }
     fs::remove_dir(path)
 }
@@ -901,8 +855,8 @@ mod tests {
         assert!(!sig_cache.exists());
         assert!(!storage_cache.exists());
         assert!(!storage_cache_tmp.exists());
-        assert!(!helper.exists());
-        assert!(!legacy.exists());
+        assert!(helper.exists() && staged.exists());
+        assert!(legacy.exists());
         assert!(!state_tmp.exists());
         assert!(!history_tmp.exists());
         assert!(backup.exists(), "backups are user data");
@@ -940,7 +894,7 @@ mod tests {
     }
 
     #[test]
-    fn all_cleanup_removes_every_owned_root_and_legacy_temp_entry() {
+    fn all_cleanup_preserves_unverified_temp_entries() {
         let roots = roots();
         let roaming_rbu = roaming_root_in(&roots.roots.appdata);
         let local_rbu = local_root_in(&roots.roots.local_appdata);
@@ -978,7 +932,7 @@ mod tests {
         assert_eq!(report.failed, 0, "{report:?}");
         assert!(!roaming_rbu.exists());
         assert!(!local_rbu.exists());
-        assert!(!roots.roots.temp.join("rbu-update-1").exists());
+        assert!(roots.roots.temp.join("rbu-update-1").exists());
         assert!(roots.roots.temp.join("rbu-update-").exists());
         assert!(roots.roots.temp.join("apply-1-abc.ps1").exists());
         assert!(roaming_keep.exists());
@@ -1039,7 +993,7 @@ mod tests {
         assert_eq!(report.failed, 0);
         assert!(entry_for(&report, &roaming_root_in(&roots.roots.appdata)).existed);
         assert!(entry_for(&report, &local_root_in(&roots.roots.local_appdata)).existed);
-        assert!(entry_for(&report, &legacy).existed);
+        assert!(!report.entries.iter().any(|e| e.path == legacy));
         assert!(state.exists());
         assert!(cache.exists());
         assert!(legacy.exists());

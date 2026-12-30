@@ -44,6 +44,8 @@ struct UpdateOutput {
     scope: Option<&'static str>,
     sha256: Option<String>,
     applied: bool,
+    handed_off: bool,
+    last_portable_result: Option<String>,
 }
 
 /// Where this `rbu.exe` lives, which decides what an update replaces.
@@ -80,7 +82,7 @@ pub fn run(args: UpdateArgs, _context: &Context) -> Result<ExitStatus, CommandEr
     let applied = apply(&plan, &target, &user_agent, args.json)?;
     let mut output = plan_output(current, &info, &target, &plan);
     output.sha256 = Some(applied.digest.clone());
-    output.applied = true;
+    output.handed_off = true;
     render(&output, args.json)?;
     if !args.json {
         output::print_text(&format!("{}\n", applied.message))?;
@@ -170,6 +172,8 @@ fn plan_output(
         scope: Some(scope_label(target.scope)),
         sha256: None,
         applied: false,
+        handed_off: false,
+        last_portable_result: rbu_win32::update::last_portable_result(),
     }
 }
 
@@ -215,6 +219,7 @@ fn apply(
     let staging_root = rbu_core::staging::staging_root().ok_or_else(|| {
         CommandError::fatal("could not resolve %LOCALAPPDATA% for update staging", json)
     })?;
+    rbu_win32::cleanup_stale_update_temp();
     let staging = rbu_core::staging::create_staged_dir(
         &staging_root,
         &format!(
@@ -234,6 +239,8 @@ fn apply(
     // successful handoff disarms it (the installer needs its payload; the
     // portable helper removes the parent staging dir in its `finally`).
     let staging_guard = rbu_win32::StagingGuard::new(staging.clone());
+    let session = rbu_win32::update::UpdateSession::begin(&staging)
+        .map_err(|why| CommandError::fatal(why, json))?;
     let payload = staging.join(&file_name);
     let written = http_download(
         &plan.download.browser_download_url,
@@ -260,6 +267,9 @@ fn apply(
     }
 
     let _locked = rbu_win32::update::verify_origin(&payload, plan, &expected)
+        .map_err(|why| CommandError::fatal(why, json))?;
+    session
+        .handoff()
         .map_err(|why| CommandError::fatal(why, json))?;
     match plan.kind {
         AssetKind::Installer => {
@@ -303,6 +313,7 @@ fn apply(
             })?;
             // `false`: the CLI must not relaunch itself after the file swap.
             rbu_win32::spawn_portable_update(
+                plan,
                 &staged,
                 &target.dir,
                 false,
@@ -367,11 +378,17 @@ fn print_up_to_date(current: Version, json: bool) -> Result<(), CommandError> {
                 scope: None,
                 sha256: None,
                 applied: false,
+                handed_off: false,
+                last_portable_result: rbu_win32::update::last_portable_result(),
             },
             true,
         );
     }
-    output::print_text(&format!("rbu {current} is up to date\n"))
+    let mut text = format!("rbu {current} is up to date\n");
+    if let Some(result) = rbu_win32::update::last_portable_result() {
+        text.push_str(&format!("Last portable update: {result}\n"));
+    }
+    output::print_text(&text)
 }
 
 fn render(out: &UpdateOutput, json: bool) -> Result<(), CommandError> {
@@ -400,7 +417,10 @@ fn render(out: &UpdateOutput, json: bool) -> Result<(), CommandError> {
     if let Some(digest) = &out.sha256 {
         text.push_str(&format!("  sha256:  {digest}\n"));
     }
-    if !out.applied {
+    if let Some(result) = &out.last_portable_result {
+        text.push_str(&format!("  Last portable update: {result}\n"));
+    }
+    if !out.handed_off {
         text.push_str("\napply with: rbu update --apply\n");
     }
     output::print_text(&text)

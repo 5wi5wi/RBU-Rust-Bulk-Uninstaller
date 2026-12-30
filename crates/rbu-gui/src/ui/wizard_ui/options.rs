@@ -47,7 +47,7 @@ pub(super) fn show(ui: &mut Ui, wizard: &mut WizardState, elevated: bool) -> boo
             ui.add_space(4.0);
             ui.label(
                 RichText::new(
-                    "Entire reviewed folders go to the Recycle Bin. RBU removes registration and linked startup entries without running the vendor uninstaller.",
+                    "Locking processes stay open. Entire reviewed folders go to the Recycle Bin. RBU removes registration and linked startup entries without running the vendor uninstaller.",
                 )
                 .size(11.5)
                 .color(tokens.text_muted),
@@ -152,7 +152,7 @@ pub(super) fn show(ui: &mut Ui, wizard: &mut WizardState, elevated: bool) -> boo
 
     if wizard.options.needs_command_review() {
         use rbu_core::hooks::{resolve_placeholders, validate_hook, HookPhase};
-        let fs = rbu_core::RealFileSystem;
+        let fs = rbu_win32::Win32FileSystem;
         let run = wizard.options.uninstall_options();
         let rights = if elevated {
             "Administrator"
@@ -235,6 +235,7 @@ pub(super) fn actions(ui: &mut Ui, wizard: &mut WizardState, commands: &Sender<G
         if !ids.is_empty()
             && commands
                 .send(GuiCommand::StartUninstall {
+                    run_id: wizard.run_id,
                     app_ids: ids,
                     targets: wizard.apps.clone(),
                     approved: wizard.approved_commands.take(),
@@ -243,7 +244,7 @@ pub(super) fn actions(ui: &mut Ui, wizard: &mut WizardState, commands: &Sender<G
                 })
                 .is_err()
         {
-            wizard.error = Some("The engine worker is not running".into());
+            wizard.worker_failed("The engine worker is not running".into());
         }
     }
     if secondary_button(ui, "Back").clicked() {

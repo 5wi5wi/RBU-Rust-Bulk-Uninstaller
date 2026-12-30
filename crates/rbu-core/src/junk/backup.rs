@@ -91,6 +91,9 @@ impl RegistryBackup {
         keys: &[RegistryKey],
         registrations: &[(&RegistryKey, Option<&RegistryValue>)],
     ) -> Result<Self, RegistryError> {
+        if keys.len() > MAX_BACKUP_FILES {
+            return Err(RegistryError::new(-5, "too many keys for one backup"));
+        }
         let created_unix = time::OffsetDateTime::now_utc().unix_timestamp();
         validate_write_root(backup_root).map_err(|error| RegistryError::new(-2, error))?;
         let mut files = Vec::new();
@@ -98,7 +101,7 @@ impl RegistryBackup {
         for key in keys {
             let mut lines = String::from("Windows Registry Editor Version 5.00\r\n\r\n");
             let mut key_count = 0;
-            export_tree(reader, key, &mut lines, &mut key_count)?;
+            export_tree(reader, key, &mut lines, &mut key_count, 0)?;
             // Keys and view tags come from the registry, so the file name must
             // be derived only from the path-safe stable hash.
             let name = format!(
@@ -351,6 +354,12 @@ fn parse_v2_manifest(bytes: &[u8]) -> Result<BackupManifest, String> {
             manifest.version
         ));
     }
+    if manifest.entries.len() > MAX_BACKUP_FILES {
+        return Err(format!(
+            "{} backup files exceed the limit of {MAX_BACKUP_FILES}. No files imported.",
+            manifest.entries.len()
+        ));
+    }
     let mut seen = std::collections::BTreeSet::new();
     for entry in &manifest.entries {
         validate_manifest_file_name(&entry.file)?;
@@ -469,17 +478,24 @@ pub fn inspect_backup_directory(directory: &Path) -> BackupHealth {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
         Err(error) => return BackupHealth::Invalid(error.to_string()),
     };
-    let has_reg = fs::read_dir(&root).ok().is_some_and(|entries| {
-        entries.flatten().any(|entry| {
-            entry
-                .file_name()
-                .to_string_lossy()
-                .to_ascii_lowercase()
-                .ends_with(".reg")
-        })
+    let count = fs::read_dir(&root).ok().map_or(0, |entries| {
+        entries
+            .flatten()
+            .filter(|entry| {
+                entry
+                    .path()
+                    .extension()
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("reg"))
+            })
+            .count()
     });
-    if !has_reg {
+    if count == 0 {
         return BackupHealth::Invalid("no .reg backups in folder".into());
+    }
+    if count > MAX_BACKUP_FILES {
+        return BackupHealth::Invalid(format!(
+            "{count} files skipped. Restore limit is {MAX_BACKUP_FILES}."
+        ));
     }
     let Some(manifest_bytes) = manifest_bytes else {
         return BackupHealth::LegacyUnverified;
@@ -539,7 +555,10 @@ pub fn legacy_backup_files(directory: &Path) -> Result<(PathBuf, Vec<PathBuf>), 
     }
     files.sort();
     if files.len() > MAX_BACKUP_FILES {
-        files.truncate(MAX_BACKUP_FILES);
+        return Err(format!(
+            "{} backup files exceed the limit of {MAX_BACKUP_FILES}. No files imported.",
+            files.len()
+        ));
     }
     if files.is_empty() {
         return Err("no .reg backups were found".into());
@@ -552,7 +571,14 @@ fn export_tree(
     key: &RegistryKey,
     output: &mut String,
     count: &mut usize,
+    depth: usize,
 ) -> Result<(), RegistryError> {
+    if depth > 64 {
+        return Err(RegistryError::new(
+            -5,
+            "registry tree exceeds backup depth limit",
+        ));
+    }
     *count += 1;
     if *count > MAX_KEYS {
         return Err(RegistryError::new(
@@ -570,7 +596,7 @@ fn export_tree(
     let mut children = reader.subkeys(key)?;
     children.sort();
     for child in children {
-        export_tree(reader, &key.child(&child), output, count)?;
+        export_tree(reader, &key.child(&child), output, count, depth + 1)?;
     }
     Ok(())
 }
@@ -1326,5 +1352,37 @@ mod tests {
         }
         assert_eq!(bytes[0], bytes[2]);
         assert_ne!(bytes[0], bytes[1]);
+    }
+
+    #[test]
+    fn astra_legacy_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        for n in 1..=513 {
+            fs::write(dir.path().join(format!("{n}.reg")), b"x").unwrap();
+            if n == 511 || n == 512 {
+                assert_eq!(legacy_backup_files(dir.path()).unwrap().1.len(), n);
+            }
+        }
+        assert!(legacy_backup_files(dir.path()).unwrap_err().contains("513"));
+    }
+
+    #[test]
+    fn deep_registry_tree_stops_before_writing() {
+        let root = RegistryKey::new(RegistryHive::Hkcu, RegistryView::Native64, r"SOFTWARE\Demo");
+        let mut key = root.clone();
+        let mut registry = MockRegistry::new().with_key(key.clone(), vec![]);
+        for _ in 0..70 {
+            key = key.child("deep");
+            registry = registry.with_key(key.clone(), vec![]);
+        }
+        let writer = MemoryWriter::default();
+        let temp = tempfile::tempdir().unwrap();
+        assert!(
+            RegistryBackup::build(&registry, &writer, temp.path(), &[root])
+                .unwrap_err()
+                .to_string()
+                .contains("depth")
+        );
+        assert!(writer.files.lock().unwrap().is_empty());
     }
 }

@@ -332,7 +332,7 @@ impl JunkScanner {
             None => None,
         };
         let display = display_for(&path);
-        let reparse_point = self.fs.is_reparse_point(&path);
+        let reparse_point = !assessment.hard_blocked && self.fs.is_reparse_point(&path);
         let manual_only = kind.is_manual_only();
         let review_data = kind == JunkKind::AppDataDirectory
             || self.paths.local_low().is_some_and(|root| {

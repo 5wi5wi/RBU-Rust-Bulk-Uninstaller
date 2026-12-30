@@ -179,8 +179,10 @@ fn extract_with_limits(
         summary.files += 1;
     }
 
-    if !staging.join(REQUIRED_BINARY).is_file() {
-        return Err(ExtractError::MissingBinary(REQUIRED_BINARY.to_owned()));
+    for required in [REQUIRED_BINARY, "rbu.exe"] {
+        if !summary.digests.contains_key(required) || !staging.join(required).is_file() {
+            return Err(ExtractError::MissingBinary(required.to_owned()));
+        }
     }
     Ok(summary)
 }
@@ -479,7 +481,7 @@ mod tests {
         // budget must follow the bytes actually read, never the declaration.
         let dir = tempfile::tempdir().expect("temp dir");
         let zip_path = dir.path().join("liar.zip");
-        write_zip(&zip_path, &[("rbu-gui.exe", b"gui")]);
+        write_zip(&zip_path, &[("rbu-gui.exe", b"gui"), ("rbu.exe", b"cli")]);
         patch_declared_uncompressed_size(&zip_path, 1024 * 1024 * 1024);
         let mut archive = ZipArchive::new(File::open(&zip_path).expect("open")).expect("zip");
         let declared = archive.by_index(0).expect("entry").size();
@@ -494,7 +496,7 @@ mod tests {
             files: 16,
         };
         let summary = extract_with_limits(&zip_path, &staging, limits).expect("tiny archive");
-        assert_eq!(summary.bytes, 3);
+        assert_eq!(summary.bytes, 6);
         assert_eq!(fs::read(staging.join("rbu-gui.exe")).unwrap(), b"gui");
     }
 
@@ -547,5 +549,15 @@ mod tests {
         ] {
             assert!(is_safe_entry_path(name), "rejected {name:?}");
         }
+    }
+
+    #[test]
+    fn astra_gui_only() {
+        let temp = tempfile::tempdir().unwrap();
+        let zip = temp.path().join("gui.zip");
+        write_zip(&zip, &[("rbu-gui.exe", b"gui")]);
+        assert!(
+            matches!(extract_zip(&zip,&temp.path().join("stage")),Err(ExtractError::MissingBinary(name)) if name=="rbu.exe")
+        );
     }
 }

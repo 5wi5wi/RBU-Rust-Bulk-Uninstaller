@@ -163,7 +163,7 @@ impl RbuApp {
         }
         let other_overlay = !self.onboarding_completed
             || self.wizard.open
-            || self.wizard.consent.is_some()
+            || !self.wizard.consent.is_empty()
             || self.note_editor.is_some()
             || !self.startup.delete_targets.is_empty()
             || self.dead_registry.open

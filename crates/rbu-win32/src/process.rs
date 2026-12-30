@@ -205,84 +205,16 @@ impl Drop for OwnedHandle {
     }
 }
 
-const DEFAULT_PATHEXT: &str = ".EXE;.CMD;.BAT;.COM";
-
 fn resolve_program(program: &Path) -> Result<PathBuf, Win32Error> {
-    if program.components().count() > 1 {
-        return Ok(program.to_path_buf());
+    let resolved = rbu_core::command::resolve_native_program(program, &crate::Win32FileSystem)
+        .map_err(Win32Error::Message)?;
+    if resolved.components().count() == 1 || !resolved.is_file() {
+        return Err(Win32Error::Message(format!(
+            "cannot resolve executable '{}'",
+            program.display()
+        )));
     }
-
-    let names = candidate_names(program);
-    let mut directories: Vec<PathBuf> = Vec::new();
-    if let Ok(root) = std::env::var("SystemRoot") {
-        directories.push(Path::new(&root).join("System32"));
-    }
-    if let Some(path) = std::env::var_os("PATH") {
-        directories.extend(std::env::split_paths(&path));
-    }
-
-    for name in &names {
-        for directory in &directories {
-            let candidate = directory.join(name);
-            if candidate.is_file() {
-                return Ok(candidate);
-            }
-        }
-    }
-
-    Err(Win32Error::Message(format!(
-        "cannot resolve executable '{}'",
-        program.display()
-    )))
-}
-
-/// Names to probe for a bare program: the exact name, then PATHEXT expansions.
-///
-/// Synthesized WinGet/Scoop/Chocolatey commands (`winget uninstall ...`) carry
-/// no extension, so probing the bare name alone never finds `winget.exe` or
-/// `scoop.cmd`.
-fn candidate_names(program: &Path) -> Vec<PathBuf> {
-    let mut names = vec![program.to_path_buf()];
-    if program.extension().is_none() {
-        for extension in pathext_extensions() {
-            let mut name = program.as_os_str().to_owned();
-            name.push(extension);
-            names.push(PathBuf::from(name));
-        }
-    }
-    names
-}
-
-fn pathext_extensions() -> Vec<String> {
-    pathext_extensions_from(std::env::var("PATHEXT").ok().as_deref())
-}
-
-fn pathext_extensions_from(raw: Option<&str>) -> Vec<String> {
-    let mut extensions: Vec<String> = Vec::new();
-    for part in raw.unwrap_or(DEFAULT_PATHEXT).split(';') {
-        let part = part.trim();
-        if part.is_empty() {
-            continue;
-        }
-        let extension = if part.starts_with('.') {
-            part.to_string()
-        } else {
-            format!(".{part}")
-        };
-        if !extensions
-            .iter()
-            .any(|existing| existing.eq_ignore_ascii_case(&extension))
-        {
-            extensions.push(extension);
-        }
-    }
-    if extensions.is_empty() {
-        return DEFAULT_PATHEXT
-            .split(';')
-            .map(std::string::ToString::to_string)
-            .collect();
-    }
-    extensions
+    Ok(resolved)
 }
 
 fn wide(value: &str) -> Vec<u16> {
@@ -422,7 +354,48 @@ fn parse_environment_units(units: &[u16]) -> Vec<(OsString, OsString)> {
     entries
 }
 
-/// Resolve a bare executable name under `%SystemRoot%\System32`.
+/// Resolve the Windows System32 directory through `GetSystemDirectoryW` rather
+/// than trusting the mutable `SystemRoot` environment variable.
+pub(crate) fn system32_dir() -> Result<PathBuf, Win32Error> {
+    use windows::Win32::System::SystemInformation::GetSystemDirectoryW;
+
+    let mut buffer = vec![0u16; 260];
+    loop {
+        // SAFETY: `buffer` is writable for `buffer.len()` UTF-16 code units.
+        let written = unsafe { GetSystemDirectoryW(Some(&mut buffer)) } as usize;
+        if written == 0 {
+            return Err(Win32Error::Message(
+                "GetSystemDirectoryW failed to resolve System32".into(),
+            ));
+        }
+        if written < buffer.len() {
+            return Ok(PathBuf::from(OsString::from_wide(&buffer[..written])));
+        }
+        buffer.resize(written + 1, 0);
+    }
+}
+
+/// Resolve the Windows directory through `GetWindowsDirectoryW`.
+pub(crate) fn windows_dir() -> Result<PathBuf, Win32Error> {
+    use windows::Win32::System::SystemInformation::GetWindowsDirectoryW;
+
+    let mut buffer = vec![0u16; 260];
+    loop {
+        // SAFETY: `buffer` is writable for `buffer.len()` UTF-16 code units.
+        let written = unsafe { GetWindowsDirectoryW(Some(&mut buffer)) } as usize;
+        if written == 0 {
+            return Err(Win32Error::Message(
+                "GetWindowsDirectoryW failed to resolve Windows directory".into(),
+            ));
+        }
+        if written < buffer.len() {
+            return Ok(PathBuf::from(OsString::from_wide(&buffer[..written])));
+        }
+        buffer.resize(written + 1, 0);
+    }
+}
+
+/// Resolve a bare executable name under Windows `System32`.
 pub fn system32_executable(name: &str) -> Result<PathBuf, Win32Error> {
     if name.is_empty() || name.contains('/') || name.contains('\\') || name.contains("..") {
         return Err(Win32Error::Message(format!(
@@ -430,15 +403,15 @@ pub fn system32_executable(name: &str) -> Result<PathBuf, Win32Error> {
         )));
     }
 
-    let root = std::env::var("SystemRoot").unwrap_or_else(|_| "C:\\Windows".to_string());
-    let candidate = Path::new(&root).join("System32").join(name);
+    let dir = system32_dir()?;
+    let candidate = dir.join(name);
     if candidate.is_file() {
         Ok(candidate)
     } else {
         Err(Win32Error::Message(format!(
             "{} was not found under {}",
             name,
-            candidate.parent().unwrap_or(Path::new("")).display()
+            dir.display()
         )))
     }
 }
@@ -712,9 +685,9 @@ mod tests {
     }
 
     #[test]
-    fn resolves_bare_name_through_pathext() {
+    fn resolves_bare_name_as_exe() {
         // Synthesized WinGet/Scoop/Chocolatey commands carry no extension.
-        let resolved = resolve_program(Path::new("cmd")).expect("PATHEXT should resolve cmd");
+        let resolved = resolve_program(Path::new("cmd")).expect("should resolve cmd.exe");
         assert!(resolved.is_file());
         assert!(
             resolved
@@ -728,38 +701,27 @@ mod tests {
     }
 
     #[test]
-    fn candidate_names_only_expand_extensionless_programs() {
-        let bare = candidate_names(Path::new("winget"));
-        assert!(bare
-            .iter()
-            .any(|name| name.to_string_lossy().eq_ignore_ascii_case("winget.exe")));
-        assert!(bare
-            .iter()
-            .any(|name| name.to_string_lossy().eq_ignore_ascii_case("winget.cmd")));
-        assert_eq!(
-            candidate_names(Path::new("winget.exe")),
-            vec![PathBuf::from("winget.exe")]
-        );
-    }
-
-    #[test]
-    fn pathext_defaults_and_normalizes() {
-        assert_eq!(
-            pathext_extensions_from(None),
-            vec![".EXE", ".CMD", ".BAT", ".COM"]
-        );
-        assert_eq!(
-            pathext_extensions_from(Some("exe;.BAT;;.exe")),
-            vec![".exe", ".BAT"],
-            "each extension is dotted and duplicates are dropped"
-        );
+    fn rejects_script_shims_even_when_present() {
+        let dir = tempfile::tempdir().unwrap();
+        let shim = dir.path().join("scoop.cmd");
+        std::fs::write(&shim, b"").unwrap();
+        assert!(resolve_program(&shim).is_err());
+        assert!(resolve_program(&dir.path().join("scoop")).is_err());
     }
 
     #[test]
     fn system32_executable_stays_under_system32() {
         let resolved = system32_executable("cmd.exe").expect("cmd.exe should resolve");
         let root = Path::new(&std::env::var("SystemRoot").unwrap()).join("System32");
-        assert!(resolved.starts_with(&root));
+        assert!(
+            resolved
+                .to_string_lossy()
+                .to_ascii_lowercase()
+                .starts_with(&root.to_string_lossy().to_ascii_lowercase()),
+            "{} should start with {}",
+            resolved.display(),
+            root.display()
+        );
         assert!(resolved.is_file());
     }
 

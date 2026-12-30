@@ -59,18 +59,18 @@ impl RbuApp {
                     self.pending_storage.clear();
                     self.windows_features_loading = false;
                     self.windows_updates_loading = false;
-                    if self.scanning
-                        || self.startup.loading
-                        || self.startup.busy
-                        || self.startup.batch_pending
-                    {
-                        self.scanning = false;
-                        self.startup.loading = false;
-                        self.startup.busy = false;
-                        self.startup.batch_pending = false;
-                        self.set_error("The engine worker is not running.");
+                    if self.worker_lost {
+                        break;
                     }
-                    break;
+                    self.worker_lost = true;
+                    self.engine_ready = false;
+                    self.exit = ExitChoice::Stay;
+                    let message =
+                        "The engine worker stopped. Restart RBU before continuing.".to_owned();
+                    if self.wizard.open || self.wizard.operation_pending() {
+                        self.wizard.worker_failed(message.clone());
+                    }
+                    GuiEvent::OperationFailed(message)
                 }
             };
             match event {
@@ -354,10 +354,15 @@ impl RbuApp {
                         self.set_error(message);
                     }
                 }
-                GuiEvent::Queue(event) => {
+                GuiEvent::QueueFinished(id, summary, scanning) => {
+                    if !self.wizard.queue_running || self.wizard.run_id != id {
+                        continue;
+                    }
+                    let event = rbu_core::QueueEvent::Finished { summary };
                     let notify = self.completion_decision(&event);
-                    if self.wizard.open {
-                        self.wizard.apply_event(event);
+                    self.wizard.apply_event(event);
+                    if scanning {
+                        self.wizard.on_leftover_scanning();
                     }
                     if let Some(decision) = notify {
                         rbu_win32::notify_uninstall_complete(
@@ -367,13 +372,22 @@ impl RbuApp {
                         );
                     }
                 }
+                GuiEvent::Queue(id, event) => {
+                    if !self.wizard.queue_running || self.wizard.run_id != id {
+                        continue;
+                    }
+                    let _ = self.completion_decision(&event);
+                    self.wizard.apply_event(event);
+                }
                 GuiEvent::ForceReviewed { request, result } => {
                     if self.wizard.force_request == Some(request) && self.wizard.is_force() {
                         self.wizard.force_review = Some(result);
                     }
                 }
-                GuiEvent::UninstallFailed(message) => {
-                    self.wizard.on_leftover_failure(message);
+                GuiEvent::UninstallFailed(id, message) => {
+                    if self.wizard.queue_running && self.wizard.run_id == id {
+                        self.wizard.worker_failed(message);
+                    }
                 }
                 GuiEvent::HookAppFailed {
                     app_id,
@@ -393,9 +407,6 @@ impl RbuApp {
                     } else {
                         tracing::info!(message, "uninstall hook message");
                     }
-                }
-                GuiEvent::LeftoverScanning => {
-                    self.wizard.on_leftover_scanning();
                 }
                 GuiEvent::LeftoversReady {
                     candidates,
@@ -609,7 +620,7 @@ impl RbuApp {
                 GuiEvent::UpdateFailed(message) => {
                     self.update_ui.on_failed(message);
                 }
-                GuiEvent::UpdateApplied => {
+                GuiEvent::UpdateHandedOff => {
                     // The updater owns the binaries now; exit before it replaces them.
                     self.flush_persist(true);
                     ctx.send_viewport_cmd(egui::ViewportCommand::Close);
@@ -721,6 +732,8 @@ mod tests {
             applied_dark: None,
             scanning: false,
             engine_ready: false,
+            exit: crate::app::ExitChoice::Stay,
+            worker_lost: false,
             elevated: false,
             warnings: Vec::new(),
             provider_failures: Vec::new(),
@@ -2573,5 +2586,79 @@ mod tests {
             command_rx.try_recv().is_err(),
             "one request per inspector focus"
         );
+    }
+
+    #[test]
+    fn close_button_and_alt_f4_defer_shutdown_until_the_queue_finishes() {
+        let ctx = egui::Context::default();
+        for native in [true, false] {
+            let (mut app, tx, commands) = test_app_with_commands(&ctx);
+            app.wizard.open = true;
+            app.wizard.queue_running = true;
+            app.wizard.run_id = 2;
+            if !native {
+                app.request_exit();
+            }
+            let output = ctx.run_ui(egui::RawInput::default(), |ui| {
+                assert!(!app.handle_exit(ui.ctx(), native));
+            });
+            assert_eq!(app.exit, ExitChoice::Ask);
+            if native {
+                assert!(output.viewport_output.values().any(|v| v
+                    .commands
+                    .iter()
+                    .any(|c| matches!(c, egui::ViewportCommand::CancelClose))));
+            }
+            assert!(commands.try_recv().is_err());
+            app.exit = ExitChoice::Stay;
+            assert!(!app.handle_exit(&ctx, false));
+            app.abort_and_wait();
+            assert!(matches!(
+                commands.try_recv(),
+                Ok(GuiCommand::QueueControl(rbu_core::QueueControl::Abort))
+            ));
+            tx.send(GuiEvent::QueueFinished(1, Default::default(), false))
+                .unwrap();
+            app.drain_events(&ctx);
+            assert!(app.wizard.queue_running);
+            assert!(!app.handle_exit(&ctx, false));
+            tx.send(GuiEvent::QueueFinished(2, Default::default(), false))
+                .unwrap();
+            app.drain_events(&ctx);
+            assert!(app.handle_exit(&ctx, false));
+        }
+    }
+
+    #[test]
+    fn lost_worker_releases_queue_and_all_wizard_modes() {
+        let ctx = egui::Context::default();
+        for mode in 0..4 {
+            let (mut app, tx) = test_app(&ctx);
+            match mode {
+                0 => app.wizard.open = true,
+                1 => {
+                    app.wizard.open = true;
+                    app.wizard.set_mode(UninstallMode::Force);
+                }
+                2 => app.wizard.open_startup_review("demo".into()),
+                _ => app.wizard.open_finder(),
+            }
+            app.wizard.queue_running = mode < 2;
+            app.wizard.cleanup_pending = mode == 2;
+            app.wizard.leftover_scanning = mode == 3;
+            app.wizard.apply_event(QueueEvent::AppAwaitingKillConsent {
+                request_id: 1,
+                requested_at: Instant::now(),
+                app_id: "demo".into(),
+                display_name: "Demo".into(),
+                processes: vec![],
+                timeout_ms: 5000,
+            });
+            drop(tx);
+            app.drain_events(&ctx);
+            assert!(!app.operation_pending());
+            assert!(app.wizard.error.is_some() && app.wizard.consent.is_empty());
+            assert!(app.status.as_ref().unwrap().error);
+        }
     }
 }

@@ -17,6 +17,32 @@ use crate::cli::Command;
 use crate::context::Context;
 use crate::exit::{CommandError, ExitStatus};
 
+/// Check before initializing Windows services or touching updater staging.
+pub fn confirm(command: &Command) -> Result<(), CommandError> {
+    use crate::cli::StartupCommand;
+    let (yes, preview, json) = match command {
+        Command::Uninstall(a) => (a.yes, a.dry_run, a.json),
+        Command::DeadRegistry(a) => (a.yes, a.dry_run, a.json),
+        Command::ProgramFiles(a) if a.remove => (a.yes, a.dry_run, a.json),
+        Command::SelfClean(a) => (a.yes, a.dry_run, a.json),
+        Command::Startup(a) => match &a.command {
+            StartupCommand::List(_) => return Ok(()),
+            StartupCommand::Enable(a) | StartupCommand::Disable(a) | StartupCommand::Delete(a) => {
+                (a.yes, a.dry_run, a.json)
+            }
+        },
+        _ => return Ok(()),
+    };
+    if yes || preview {
+        return Ok(());
+    }
+    Err(CommandError {
+        message: "Changes require --yes. Preview first with --dry-run.".into(),
+        usage: true,
+        json,
+    })
+}
+
 pub fn run(command: Command, context: &Context) -> Result<ExitStatus, CommandError> {
     match command {
         Command::List(args) => list::run(args, context),

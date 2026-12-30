@@ -163,6 +163,10 @@ pub fn read_bounded_file_with_elevation(
     elevation: &dyn ElevationService,
 ) -> io::Result<Vec<u8>> {
     cache_io_allowed(elevation)?;
+    read_plain(path, max_bytes)
+}
+
+fn read_plain(path: &Path, max_bytes: u64) -> io::Result<Vec<u8>> {
     if !path.is_absolute()
         || path
             .components()
@@ -263,6 +267,117 @@ pub fn write_atomic_file_with_elevation(
         let _ = std::fs::remove_file(temp_path);
     }
     result
+}
+
+const STATE_LIMIT: u64 = 32 * 1024 * 1024;
+
+/// Keep ancestors pinned against replacement for the duration of a state transaction.
+fn state_parents(path: &Path, create: bool) -> io::Result<Vec<File>> {
+    if !crate::storage::is_local_disk_path(path) || path.file_name().is_none() {
+        return Err(refused("Expected a plain local state file"));
+    }
+    let mut pins = Vec::new();
+    for dir in path
+        .ancestors()
+        .skip(1)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+    {
+        let open = || {
+            OpenOptions::new()
+                .access_mode(FILE_READ_ATTRIBUTES.0)
+                .share_mode((FILE_SHARE_READ | FILE_SHARE_WRITE).0)
+                .custom_flags(
+                    (FILE_FLAG_OPEN_REPARSE_POINT
+                        | FILE_FLAG_OPEN_NO_RECALL
+                        | FILE_FLAG_BACKUP_SEMANTICS)
+                        .0,
+                )
+                .open(dir)
+        };
+        let pin = match open() {
+            Err(e) if create && e.kind() == io::ErrorKind::NotFound => {
+                if let Err(e) = std::fs::create_dir(dir) {
+                    if e.kind() != io::ErrorKind::AlreadyExists {
+                        return Err(e);
+                    }
+                }
+                open()?
+            }
+            result => result?,
+        };
+        checked_attributes(&pin, true)?;
+        pins.push(pin);
+    }
+    Ok(pins)
+}
+
+pub fn read_state(path: &Path) -> io::Result<String> {
+    let _pins = state_parents(path, false)?;
+    String::from_utf8(read_plain(path, STATE_LIMIT)?)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
+}
+
+/// A stable sidecar lock serializes read/merge/replace across RBU processes.
+pub struct StateLock<'a> {
+    path: &'a Path,
+    _lock: File,
+    _parents: Vec<File>,
+}
+impl<'a> StateLock<'a> {
+    pub fn acquire(path: &'a Path) -> io::Result<Self> {
+        let parents = state_parents(path, true)?;
+        let mut name = path.as_os_str().to_owned();
+        name.push(".lock");
+        let lock = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .share_mode((FILE_SHARE_READ | FILE_SHARE_WRITE).0)
+            .custom_flags((FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_OPEN_NO_RECALL).0)
+            .open(name)?;
+        checked_attributes(&lock, false)?;
+        lock.lock()?;
+        validate_leaf(path)?;
+        Ok(Self {
+            path,
+            _lock: lock,
+            _parents: parents,
+        })
+    }
+
+    pub fn replace(&self, bytes: &[u8]) -> io::Result<()> {
+        if bytes.len() as u64 > STATE_LIMIT {
+            return Err(refused("state file too large"));
+        }
+        self.write_with(|f| f.write_all(bytes))
+    }
+
+    fn write_with(&self, write: impl FnOnce(&mut File) -> io::Result<()>) -> io::Result<()> {
+        use std::hash::BuildHasher;
+        let nonce = std::collections::hash_map::RandomState::new().hash_one(std::process::id());
+        let temp = self.path.with_extension(format!("{nonce:016x}.tmp"));
+        let mut file = OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .share_mode(0)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0)
+            .open(&temp)?;
+        let result = (|| {
+            checked_attributes(&file, false)?;
+            write(&mut file)?;
+            file.sync_all()?;
+            drop(file);
+            validate_leaf(self.path)?;
+            std::fs::rename(&temp, self.path)
+        })();
+        if result.is_err() {
+            let _ = remove_plain_file(&temp);
+        }
+        result
+    }
 }
 
 #[cfg(test)]
@@ -416,5 +531,32 @@ mod tests {
         assert_eq!(write_error.kind(), io::ErrorKind::PermissionDenied);
         assert!(!path.exists());
         assert!(!temp.exists());
+    }
+
+    #[test]
+    fn state_survives_full_disk_denied_write_and_locked_destination() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("settings.json");
+        let tx = StateLock::acquire(&path).unwrap();
+        tx.replace(b"old").unwrap();
+        for code in [112, 5] {
+            assert!(tx
+                .write_with(|f| {
+                    f.write_all(b"partial")?;
+                    Err(io::Error::from_raw_os_error(code))
+                })
+                .is_err());
+            assert_eq!(read_state(&path).unwrap(), "old");
+        }
+        let held = OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ.0)
+            .open(&path)
+            .unwrap();
+        assert!(tx.replace(b"new").is_err());
+        drop(held);
+        assert_eq!(read_state(&path).unwrap(), "old");
+        tx.replace(b"new").unwrap();
+        assert_eq!(read_state(&path).unwrap(), "new");
     }
 }

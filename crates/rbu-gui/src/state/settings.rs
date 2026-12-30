@@ -1,5 +1,4 @@
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
@@ -443,7 +442,7 @@ pub fn state_path() -> PathBuf {
 }
 
 pub fn load_state(path: &Path) -> LoadOutcome {
-    match fs::read_to_string(path) {
+    match rbu_win32::plain_file::read_state(path) {
         Ok(text) => match serde_json::from_str::<PersistedState>(&text) {
             Ok(mut state) if state.version <= STATE_VERSION => {
                 state.sanitize_layout();
@@ -476,23 +475,13 @@ pub fn load_state(path: &Path) -> LoadOutcome {
 }
 
 pub fn save_state(path: &Path, state: &PersistedState) -> Result<(), String> {
-    let parent = path
-        .parent()
-        .ok_or_else(|| "GUI state path has no parent directory".to_string())?;
-    fs::create_dir_all(parent).map_err(|error| error.to_string())?;
-    let json = serde_json::to_vec_pretty(state).map_err(|error| error.to_string())?;
-    let temporary = path.with_extension("json.tmp");
-    fs::write(&temporary, json).map_err(|error| error.to_string())?;
-    if let Err(error) = fs::rename(&temporary, path) {
-        // A reader that still holds the file open can block the replace; fall
-        // back to remove-then-rename so the state is at least persisted.
-        let _ = fs::remove_file(path);
-        if let Err(fallback) = fs::rename(&temporary, path) {
-            let _ = fs::remove_file(&temporary);
-            return Err(format!("{error} ({fallback})"));
-        }
+    // Settings use the last successfully committed snapshot.
+    let tx = rbu_win32::plain_file::StateLock::acquire(path).map_err(|e| e.to_string())?;
+    if let Some(warning) = load_state(path).warning {
+        return Err(warning);
     }
-    Ok(())
+    let json = serde_json::to_vec_pretty(state).map_err(|e| e.to_string())?;
+    tx.replace(&json).map_err(|e| e.to_string())
 }
 
 #[cfg(test)]
@@ -1363,5 +1352,32 @@ mod tests {
         assert!(SearchEngine::ALL
             .iter()
             .any(|engine| engine.label() == "Google"));
+    }
+
+    #[test]
+    fn concurrent_settings_writes_leave_one_complete_snapshot() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("settings.json");
+        std::thread::scope(|s| {
+            for theme in [ThemeSetting::Light, ThemeSetting::Dark] {
+                let path = &path;
+                s.spawn(move || {
+                    save_state(
+                        path,
+                        &PersistedState {
+                            theme,
+                            ..Default::default()
+                        },
+                    )
+                    .unwrap()
+                });
+            }
+        });
+        let result = load_state(&path);
+        assert!(result.warning.is_none());
+        assert!(matches!(
+            result.state.theme,
+            ThemeSetting::Dark | ThemeSetting::Light
+        ));
     }
 }

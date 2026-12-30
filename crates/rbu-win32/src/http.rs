@@ -294,10 +294,22 @@ fn content_length(request: &Handle) -> u64 {
 
 /// Follow redirects manually, validating every hop against the origin.
 fn fetch(session: &Handle, url: &str) -> Result<Exchange, Win32Error> {
+    fetch_with(
+        url,
+        |next| open_request(session, next),
+        |exchange| location_header(&exchange.request),
+    )
+}
+
+fn fetch_with<T>(
+    url: &str,
+    mut request: impl FnMut(&str) -> Result<(T, u16), Win32Error>,
+    location_header: impl Fn(&T) -> Result<String, Win32Error>,
+) -> Result<T, Win32Error> {
     let mut current = url.to_owned();
     let mut followed = 0usize;
     loop {
-        let (exchange, status) = open_request(session, &current)?;
+        let (exchange, status) = request(&current)?;
         if (200..300).contains(&status) {
             return Ok(exchange);
         }
@@ -306,7 +318,7 @@ fn fetch(session: &Handle, url: &str) -> Result<Exchange, Win32Error> {
                 "the release server answered with HTTP {status}"
             )));
         }
-        let location = location_header(&exchange.request)?;
+        let location = location_header(&exchange)?;
         // `resolve_redirect` also enforces the hop cap, so a redirect chain that
         // never ends still terminates with a clear error.
         current = resolve_redirect(url, &location, followed)
@@ -357,6 +369,12 @@ fn stream_body(
             )))
         })?;
         if read == 0 {
+            if total != 0 && downloaded != total {
+                return Err(Win32Error::Message(format!(
+                    "download interrupted: expected {total} bytes, got {downloaded}"
+                ))
+                .into());
+            }
             return Ok(downloaded);
         }
         if read as u64 > max_bytes.saturating_sub(downloaded) {
@@ -757,5 +775,66 @@ mod tests {
             .expect("absolute same-origin hop"),
             "https://github.com/5wi5wi/RBU-Rust-Bulk-Uninstaller/releases/download/v0.4.0/rbu.zip"
         );
+    }
+
+    #[test]
+    fn loopback_stream_rejects_truncation_and_accepts_complete_retry() {
+        use std::net::{TcpListener, TcpStream};
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("download");
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        for length in [2, 4] {
+            let mut sender = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+            let (mut reader, _) = listener.accept().unwrap();
+            reader
+                .set_read_timeout(Some(Duration::from_secs(3)))
+                .unwrap();
+            sender.write_all(&b"data"[..length]).unwrap();
+            drop(sender);
+            let result = copy_to_file(
+                &mut |buf| reader.read(&mut buf[..1]).map_err(Win32Error::from),
+                &path,
+                4,
+                8,
+                &|| false,
+                &mut |_, _| {},
+            );
+            if length == 2 {
+                assert!(result.is_err());
+                assert!(!path.exists());
+            } else {
+                assert_eq!(result.unwrap(), 4);
+                assert_eq!(std::fs::read(&path).unwrap(), b"data");
+            }
+        }
+    }
+
+    #[test]
+    fn local_transport_validates_each_hop_before_requesting_it() {
+        let cdn = "https://objects.githubusercontent.com/asset/1";
+        let mut calls = Vec::new();
+        fetch_with(
+            RELEASE_URL,
+            |url| {
+                calls.push(url.to_owned());
+                Ok(((), if url == RELEASE_URL { 302 } else { 200 }))
+            },
+            |_| Ok(cdn.into()),
+        )
+        .unwrap();
+        assert_eq!(calls, [RELEASE_URL, cdn]);
+        for status in [302, 503] {
+            let mut count = 0;
+            let response = fetch_with(
+                RELEASE_URL,
+                |_| {
+                    count += 1;
+                    Ok(((), status))
+                },
+                |_| Ok("https://example.invalid/file".into()),
+            );
+            assert!(response.is_err());
+            assert_eq!(count, 1);
+        }
     }
 }

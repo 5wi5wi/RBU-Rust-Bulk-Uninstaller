@@ -150,10 +150,13 @@ impl GuiRuntime {
     /// Lazily discover one opted-in Windows component provider without
     /// re-running the application providers or paying for the other component.
     pub fn discover_windows_component(
-        &self,
+        &mut self,
         source: AppSource,
     ) -> Option<rbu_core::DiscoveryReport> {
         let provider = windows_component_provider(source, &self.registry, &self.paths)?;
+        let include_features = self.include_windows_features || source == AppSource::WindowsFeature;
+        let include_updates = self.include_windows_updates || source == AppSource::WindowsUpdate;
+        self.set_windows_component_filters(include_features, include_updates);
         let options = DiscoveryOptions {
             verify_signatures: false,
             scan_orphans: false,

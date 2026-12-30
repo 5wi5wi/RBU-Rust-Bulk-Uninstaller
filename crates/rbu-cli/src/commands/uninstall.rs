@@ -1,5 +1,4 @@
 use std::collections::{HashMap, HashSet};
-use std::io::IsTerminal;
 use std::path::Path;
 
 use rbu_core::{
@@ -15,7 +14,19 @@ use crate::exit::{CommandError, ExitStatus};
 use crate::output;
 
 #[derive(Serialize)]
+struct ActionPlan {
+    app_id: String,
+    requires_admin: bool,
+    blocked: Option<String>,
+    cleanup: Option<ConfidenceLevel>,
+    include_app_data: bool,
+    reboot_cleanup_requires_admin: bool,
+}
+
+#[derive(Serialize)]
 struct UninstallOutput {
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    plan: Vec<ActionPlan>,
     uninstall: QueueSummary,
     cleanup: Option<CleanupView>,
     junk: Option<JunkReport>,
@@ -179,99 +190,110 @@ pub fn run(args: UninstallArgs, context: &Context) -> Result<ExitStatus, Command
         }
     }
 
-    let interactive = std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
-    let options = uninstall_options(&args, interactive);
-
-    let (eligible, noninteractive_skipped): (Vec<_>, Vec<_>) = if args.dry_run || interactive {
-        (selected.clone(), Vec::new())
-    } else {
-        selected.iter().cloned().partition(can_run_noninteractive)
-    };
-    let dry_run_quirks = args.dry_run.then(|| quirk_outputs(&eligible));
-
-    let had_eligible = !eligible.is_empty();
-    let mut summary = if had_eligible {
-        run_queue(eligible, options, context.runner_deps(), args.json)?
-    } else {
+    let options = uninstall_options(&args);
+    let dry_run_quirks = args.dry_run.then(|| quirk_outputs(&selected));
+    let admin: HashSet<_> = selected
+        .iter()
+        .filter(|a| a.source.requires_elevation())
+        .map(|a| a.id.clone())
+        .collect();
+    let summary = if selected.is_empty() {
         QueueSummary::default()
+    } else {
+        run_queue(selected, options, context.runner_deps(), args.json)?
     };
-    for app in noninteractive_skipped {
-        if !args.json {
-            eprintln!(
-                "skipping {}: no silent uninstall command in non-interactive mode",
-                app.display_name
-            );
-        }
-        let mut result = QueueResult::new(
-            app.id,
-            app.display_name,
-            app.installer_type,
-            QueueItemStatus::Skipped,
-        );
-        result.message = Some("no silent uninstall command in non-interactive mode".into());
-        summary.results.push(result);
-    }
+    let plan: Vec<_> = summary
+        .results
+        .iter()
+        .map(|r| {
+            let eligible = job_statuses(args.dry_run)(r.status);
+            ActionPlan {
+                app_id: r.app_id.clone(),
+                requires_admin: admin.contains(&r.app_id),
+                blocked: (r.status == QueueItemStatus::Skipped)
+                    .then(|| r.message.clone())
+                    .flatten(),
+                cleanup: args.remove_junk.filter(|_| eligible),
+                include_app_data: eligible && args.include_app_data,
+                reboot_cleanup_requires_admin: eligible && args.delete_on_reboot,
+            }
+        })
+        .collect();
 
+    let mut cleanup_error: Option<String> = None;
     let cleanup = if let Some(level) = args.remove_junk {
         let current = if args.dry_run {
-            None
+            Ok(None)
         } else {
-            Some(
-                context
-                    .discovery()
-                    .discover()
-                    .into_owners()
-                    .map_err(|message| {
-                        CommandError::fatal(
-                            format!("Uninstall finished. Cleanup skipped. {message}"),
-                            args.json,
-                        )
-                    })?,
-            )
+            context
+                .discovery_with_options(include_windows_features, include_windows_updates)
+                .discover()
+                .into_owners()
+                .map(Some)
+                .map_err(|message| format!("Uninstall finished. Cleanup skipped. {message}"))
         };
-        let (uninstalled, previous) = junk_partition(&discovered.apps, &summary, args.dry_run);
-        let mut remaining = current.unwrap_or(previous);
-        for old in &uninstalled {
-            if let Some(live) = remaining.iter().find(|row| row.id == old.id) {
-                if !old.same_target(live)
-                    || !rbu_core::is_dead_registry_entry(live, context.fs.as_ref())
-                {
-                    return Err(CommandError::fatal(
-                        format!(
-                            "Cleanup skipped. {} is still registered or has changed. Scan again.",
-                            old.display_name
-                        ),
-                        args.json,
-                    ));
+        match current {
+            Err(message) => {
+                cleanup_error = Some(message);
+                None
+            }
+            Ok(current) => {
+                let (uninstalled, previous) =
+                    junk_partition(&discovered.apps, &summary, args.dry_run);
+                let mut remaining = current.unwrap_or(previous);
+                for old in &uninstalled {
+                    if let Some(live) = remaining.iter().find(|row| row.id == old.id) {
+                        if !old.same_target(live)
+                            || !rbu_core::is_dead_registry_entry(live, context.fs.as_ref())
+                        {
+                            cleanup_error = Some(format!(
+                                "Cleanup skipped. {} is still registered or has changed. Scan again.",
+                                old.display_name
+                            ));
+                            break;
+                        }
+                        remaining.retain(|a| a.id != old.id);
+                    }
                 }
-                remaining.retain(|a| a.id != old.id);
+                if cleanup_error.is_none() {
+                    Some(run_cleanup(
+                        level,
+                        args.dry_run,
+                        args.delete_on_reboot,
+                        args.include_app_data,
+                        &uninstalled,
+                        &remaining,
+                        context,
+                    ))
+                } else {
+                    None
+                }
             }
         }
-        Some(run_cleanup(
-            level,
-            args.dry_run,
-            args.delete_on_reboot,
-            args.include_app_data,
-            &uninstalled,
-            &remaining,
-            context,
-        ))
     } else {
         None
     };
     let junk = cleanup.as_ref().map(|(_, report)| report.clone());
     let cleanup_report = cleanup.map(|(cleanup, _)| cleanup);
 
-    let status = status_for(
+    let mut status = status_for(
         &summary,
         cleanup_report.as_ref(),
         args.dry_run,
         preset_status,
     );
+    if cleanup_error.is_some() {
+        status = if summary.succeeded() > 0 || summary.reboot_required() > 0 {
+            ExitStatus::Partial
+        } else {
+            ExitStatus::Failure
+        };
+    }
 
     if args.json {
         output::print_json(
             &UninstallOutput {
+                plan,
                 uninstall: summary,
                 cleanup: cleanup_report.map(|report| CleanupView {
                     summary: report.summary(),
@@ -280,12 +302,25 @@ pub fn run(args: UninstallArgs, context: &Context) -> Result<ExitStatus, Command
                 junk,
                 preset: preset_output,
                 quirks: dry_run_quirks,
-                error: None,
+                error: cleanup_error,
             },
             true,
         )?;
     } else {
+        for item in &plan {
+            eprintln!(
+                "{}  admin={}  cleanup={}  app-data={}  reboot-cleanup-admin={}",
+                output::cell(&item.app_id),
+                item.requires_admin,
+                item.cleanup.map_or("none", |level| level.label()),
+                item.include_app_data,
+                item.reboot_cleanup_requires_admin
+            );
+        }
         print_text_summary(&summary, cleanup_report.as_ref(), dry_run_quirks.as_deref())?;
+        if let Some(message) = cleanup_error {
+            eprintln!("error: {message}");
+        }
     }
     Ok(status)
 }
@@ -319,6 +354,7 @@ fn print_ambiguous_preset(ambiguous: &[rbu_core::AmbiguousPresetMatch]) {
 
 fn blocked_preset_output(loaded: &LoadedPresetSelection) -> UninstallOutput {
     UninstallOutput {
+        plan: Vec::new(),
         uninstall: QueueSummary::default(),
         cleanup: None,
         junk: None,
@@ -468,10 +504,6 @@ fn resolve_targets(targets: &[String], json: bool) -> Result<Vec<String>, Comman
     Ok(targets.to_vec())
 }
 
-fn can_run_noninteractive(app: &rbu_core::AppEntry) -> bool {
-    app.source == rbu_core::AppSource::AppX || app.quiet_uninstall_string.is_some()
-}
-
 fn select_preset_apps(
     preset: &rbu_core::RbulPreset,
     apps: &[rbu_core::AppEntry],
@@ -607,10 +639,11 @@ fn load_preset_selection(
 /// Translate the command-line flags into the queue options the core runner
 /// understands. `--kill-locking` is the CLI spelling of the GUI's
 /// `kill_locking` wizard option.
-fn uninstall_options(args: &UninstallArgs, interactive: bool) -> UninstallOptions {
+fn uninstall_options(args: &UninstallArgs) -> UninstallOptions {
     UninstallOptions {
         dry_run: args.dry_run,
-        quiet: args.quiet || !interactive,
+        quiet: args.quiet || !args.interactive,
+        silent_only: !args.interactive,
         create_restore_point: args.restore_point,
         auto_kill_locking_processes: args.kill_locking,
         ..UninstallOptions::default()
@@ -632,8 +665,10 @@ fn run_queue(
             print_progress(&event);
         }
         match event {
-            QueueEvent::AppAwaitingKillConsent { .. } => {
-                let _ = control.send(QueueControl::SkipCurrent);
+            QueueEvent::AppAwaitingKillConsent {
+                app_id, request_id, ..
+            } => {
+                let _ = control.send(QueueControl::DenyKill { app_id, request_id });
                 if !json {
                     eprintln!("  locking processes detected; skipping (non-interactive)");
                 }
@@ -834,9 +869,6 @@ fn status_for(
     if preset.missing > 0 {
         return ExitStatus::Partial;
     }
-    if dry_run {
-        return ExitStatus::Success;
-    }
     if summary.skipped() > 0 {
         return ExitStatus::Partial;
     }
@@ -1009,6 +1041,7 @@ mod tests {
         );
 
         let json = serde_json::to_value(UninstallOutput {
+            plan: Vec::new(),
             uninstall: summary,
             cleanup: None,
             junk: None,
@@ -1026,6 +1059,23 @@ mod tests {
             .contains("/VERYSILENT"));
 
         assert!(quirk_outputs(&[plain]).is_empty());
+    }
+
+    #[test]
+    fn preview_counts_only_blocked_targets_as_skips() {
+        let mut summary = QueueSummary {
+            results: vec![result("ok", QueueItemStatus::DryRun)],
+            aborted: false,
+        };
+        assert_eq!(summary.skipped(), 0);
+        summary
+            .results
+            .push(result("astra_no_command", QueueItemStatus::Skipped));
+        assert_eq!(summary.skipped(), 1);
+        assert_eq!(
+            status_for(&summary, None, true, PresetResolutionSummary::default()),
+            ExitStatus::Partial
+        );
     }
 
     #[test]
@@ -1066,21 +1116,10 @@ mod tests {
     }
 
     #[test]
-    fn noninteractive_allows_appx_without_quiet_string() {
-        let mut appx = app("appx");
-        appx.source = rbu_core::AppSource::AppX;
-        assert!(can_run_noninteractive(&appx));
-
-        let mut registry = app("registry");
-        registry.source = rbu_core::AppSource::Registry;
-        assert!(!can_run_noninteractive(&registry));
-        registry.quiet_uninstall_string = Some("uninstall.exe /S".into());
-        assert!(can_run_noninteractive(&registry));
-    }
-
-    #[test]
     fn kill_locking_maps_onto_the_queue_option() {
         let mut args = UninstallArgs {
+            yes: false,
+            interactive: false,
             targets: vec!["app-1".into()],
             preset: None,
             source: None,
@@ -1093,29 +1132,27 @@ mod tests {
             dry_run: false,
             json: false,
         };
-        assert!(!uninstall_options(&args, true).auto_kill_locking_processes);
+        assert!(!uninstall_options(&args).auto_kill_locking_processes);
 
         args.kill_locking = true;
-        assert!(uninstall_options(&args, true).auto_kill_locking_processes);
+        assert!(uninstall_options(&args).auto_kill_locking_processes);
     }
 
     #[test]
-    fn noninteractive_runs_force_quiet_mode() {
-        let args = UninstallArgs {
-            targets: vec!["app-1".into()],
-            preset: None,
-            source: None,
-            quiet: false,
-            remove_junk: None,
-            include_app_data: false,
-            restore_point: false,
-            kill_locking: false,
-            delete_on_reboot: false,
-            dry_run: false,
-            json: false,
-        };
-        assert!(!uninstall_options(&args, true).quiet);
-        assert!(uninstall_options(&args, false).quiet);
+    fn output_and_preview_do_not_select_execution_mode() {
+        let mut args = plain_uninstall_args();
+        for interactive in [true, false] {
+            for json in [true, false] {
+                for dry_run in [true, false] {
+                    args.interactive = interactive;
+                    args.json = json;
+                    args.dry_run = dry_run;
+                    let options = uninstall_options(&args);
+                    assert_eq!(options.quiet, !interactive);
+                    assert_eq!(options.silent_only, !interactive);
+                }
+            }
+        }
     }
 
     #[test]
@@ -1602,6 +1639,8 @@ mod tests {
 
     fn plain_uninstall_args() -> UninstallArgs {
         UninstallArgs {
+            yes: false,
+            interactive: false,
             targets: vec!["app-1".into()],
             preset: None,
             source: None,
