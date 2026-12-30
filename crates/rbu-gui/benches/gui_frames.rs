@@ -278,6 +278,7 @@ impl Frame {
                             collapsed_groups: &BTreeSet::new(),
                             column_visibility:
                                 rbu_gui::state::table_prefs::ColumnVisibility::default(),
+                            column_order: rbu_gui::state::table_prefs::ColumnOrder::default(),
                             inspector_open: false,
                             hover_sync: &mut hover_sync,
                             classic_row_tint: false,
