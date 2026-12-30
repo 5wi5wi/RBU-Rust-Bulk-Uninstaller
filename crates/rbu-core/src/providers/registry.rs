@@ -1,4 +1,5 @@
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
 use rayon::prelude::*;
@@ -11,7 +12,7 @@ use crate::util::{expand_env_vars, parse_install_date, stable_id};
 const UNINSTALL_ROOT: &str = r"Software\Microsoft\Windows\CurrentVersion\Uninstall";
 
 /// Reads conventional uninstall entries from both registry views of HKLM and
-/// HKCU. Access-denied roots are skipped.
+/// HKCU. Keep visible entries when another root is unavailable.
 pub struct RegistryAppProvider {
     registry: Arc<dyn RegistryReader>,
 }
@@ -28,6 +29,11 @@ impl AppProvider for RegistryAppProvider {
     }
 
     fn discover(&self) -> Result<Vec<AppEntry>, ProviderError> {
+        Ok(self.discover_report().apps)
+    }
+
+    fn discover_report(&self) -> crate::model::DiscoveryReport {
+        let unreadable = AtomicUsize::new(0);
         const ROOTS: [(&str, crate::ports::RegistryHive, &str, RegistryView); 4] = [
             (
                 "hklm",
@@ -55,18 +61,17 @@ impl AppProvider for RegistryAppProvider {
             ),
         ];
 
-        let root_results: Vec<Result<Vec<AppEntry>, ProviderError>> = ROOTS
+        let root_results: Vec<Vec<AppEntry>> = ROOTS
             .par_iter()
             .map(|&(hive_tag, hive, view_tag, view)| {
                 let root = RegistryKey::new(hive, view, UNINSTALL_ROOT);
                 let subkeys = match self.registry.subkeys(&root) {
                     Ok(subkeys) => subkeys,
-                    Err(error) if error.is_access_denied() => {
-                        tracing::debug!(path = %root.path, "skipping access-denied uninstall root");
-                        return Ok(Vec::new());
-                    }
+                    Err(error) if error.is_not_found() => return Vec::new(),
                     Err(error) => {
-                        return Err(ProviderError::new("registry", error));
+                        tracing::warn!(path = %root.path, %error, "unreadable uninstall root");
+                        unreadable.fetch_add(1, Ordering::Relaxed);
+                        return Vec::new();
                     }
                 };
 
@@ -83,27 +88,63 @@ impl AppProvider for RegistryAppProvider {
                                 }
                                 Some(app)
                             }
-                            Err(error) if error.is_access_denied() => {
-                                tracing::debug!(path = %key.path, "skipping access-denied uninstall key");
-                                None
-                            }
                             Err(error) => {
+                                unreadable.fetch_add(1, Ordering::Relaxed);
                                 tracing::warn!(path = %key.path, error = %error, "failed to read uninstall key");
                                 None
                             }
                         }
                     })
                     .collect();
-                Ok(apps)
+                apps
             })
             .collect();
 
-        let mut apps = Vec::new();
-        for result in root_results {
-            apps.extend(result?);
+        let count = unreadable.into_inner();
+        let mut report = crate::model::DiscoveryReport {
+            apps: root_results.into_iter().flatten().collect(),
+            failures: Vec::new(),
+        };
+        if count != 0 {
+            report.failures.push(crate::model::ProviderFailure {
+                provider: self.name().into(),
+                message: format!(
+                    "{count} unreadable uninstall roots or keys. Ownership cannot be verified."
+                ),
+            });
         }
-        Ok(apps)
+        report
     }
+}
+
+/// Re-read the exact registry view without reusing derived quiet commands.
+pub(crate) fn verify_registration(
+    app: &AppEntry,
+    reader: &dyn RegistryReader,
+) -> Result<(), String> {
+    let Some(key) = &app.registry_key else {
+        return Ok(());
+    };
+    let old = app
+        .owners()
+        .iter()
+        .find(|row| row.registry_key.as_ref() == Some(key))
+        .ok_or("Missing original registration. Rescan Applications.")?;
+    let values = reader.values(key).map_err(|error| error.to_string())?;
+    let current = entry_from_values(key, &values, "", "")
+        .ok_or("Uninstall registration disappeared. Rescan Applications.")?;
+    if current.display_name != old.display_name
+        || current.version != old.version
+        || current.publisher != old.publisher
+        || current.install_location != old.install_location
+        || current.uninstall_string != old.uninstall_string
+        || current.quiet_uninstall_string != old.quiet_uninstall_string
+        || current.is_system_component != old.is_system_component
+        || current.installer_type != old.installer_type
+    {
+        return Err("Uninstall registration changed. Rescan Applications.".into());
+    }
+    Ok(())
 }
 
 fn entry_from_values(
@@ -468,7 +509,7 @@ mod tests {
     }
 
     #[test]
-    fn skips_access_denied_roots_and_keys() {
+    fn reports_access_denied_roots_and_keys_without_losing_readable_rows() {
         let denied = RegistryKey::new(RegistryHive::Hkcu, RegistryView::Native32, UNINSTALL_ROOT);
         let registry = MockRegistry::new()
             .with_failure(denied, crate::ports::RegistryError::new(5, "denied"))
@@ -482,9 +523,10 @@ mod tests {
                 RegistryKey::new(RegistryHive::Hklm, RegistryView::Native32, UNINSTALL_ROOT),
                 crate::ports::RegistryError::new(5, "denied"),
             );
-        let apps = provider(registry).discover().unwrap();
-        assert_eq!(apps.len(), 1);
-        assert_eq!(apps[0].display_name, "Good");
+        let report = provider(registry).discover_report();
+        assert_eq!(report.apps.len(), 1);
+        assert_eq!(report.apps[0].display_name, "Good");
+        assert!(report.check_owners().unwrap_err().contains("registry"));
     }
 
     #[test]

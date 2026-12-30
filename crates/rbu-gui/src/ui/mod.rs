@@ -1188,7 +1188,7 @@ pub fn quiet_tone(support: rbu_core::QuietSupport) -> Tone {
 pub fn status_tone(status: QueueItemStatus) -> Tone {
     match status {
         QueueItemStatus::Succeeded | QueueItemStatus::DryRun => Tone::Success,
-        QueueItemStatus::RebootRequired => Tone::Warning,
+        QueueItemStatus::Unconfirmed | QueueItemStatus::RebootRequired => Tone::Warning,
         QueueItemStatus::Failed | QueueItemStatus::TimedOut => Tone::Danger,
         QueueItemStatus::Skipped | QueueItemStatus::Cancelled | QueueItemStatus::Pending => {
             Tone::Neutral
@@ -1202,6 +1202,7 @@ pub fn status_label(status: QueueItemStatus) -> &'static str {
         QueueItemStatus::Pending => "Pending",
         QueueItemStatus::Running => "Running",
         QueueItemStatus::Succeeded => "Succeeded",
+        QueueItemStatus::Unconfirmed => "Removal unconfirmed",
         QueueItemStatus::RebootRequired => "Reboot required",
         QueueItemStatus::Failed => "Failed",
         QueueItemStatus::TimedOut => "Timed out",

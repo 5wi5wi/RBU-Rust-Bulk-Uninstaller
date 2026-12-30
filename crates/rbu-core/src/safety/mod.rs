@@ -299,8 +299,9 @@ impl<'a> SafetyEngine<'a> {
     pub(crate) fn inspect_unclaimed_tree(
         &self,
         path: &Path,
+        contents: &mut FolderPreview,
     ) -> std::io::Result<score::TreeInspection> {
-        score::inspect_directory_tree(self.fs, path, &PathRole::Other, None)
+        score::inspect_directory_tree(self.fs, path, &PathRole::Other, Some(contents))
     }
 
     /// Assess a path that no installed app claims, using manual-review scoring.

@@ -689,35 +689,19 @@ fn run_one_inner(shared: &Arc<Shared>, index: usize, app: &AppEntry, token: &Can
                     ExitDisposition::Success
                     | ExitDisposition::Reboot
                     | ExitDisposition::Cancelled => {
-                        if disposition == ExitDisposition::Success {
-                            if let Some(grace) = quirk
-                                .map(|rule| rule.process_behavior.async_detach_grace)
-                                .filter(|grace| !grace.is_zero())
-                            {
-                                let _ = wait_for_removal(
-                                    shared,
-                                    app,
-                                    grace,
-                                    known_uninstaller.as_deref(),
-                                );
-                                if shared.aborted() {
-                                    let result = result_for(
-                                        app,
-                                        QueueItemStatus::Cancelled,
-                                        attempt,
-                                        Some("queue aborted".into()),
-                                    );
-                                    finish_result(shared, index, result);
-                                    return;
-                                }
-                            }
-                        }
                         let status = match disposition {
-                            ExitDisposition::Success => QueueItemStatus::Succeeded,
+                            ExitDisposition::Success => {
+                                let grace=quirk.map(|rule| rule.process_behavior.async_detach_grace).unwrap_or_default();
+                                let removed=wait_for_removal(shared,app,grace,known_uninstaller.as_deref());
+                                if shared.aborted(){QueueItemStatus::Cancelled}
+                                else if removed { QueueItemStatus::Succeeded }
+                                else {QueueItemStatus::Unconfirmed}
+                            },
                             ExitDisposition::Reboot => QueueItemStatus::RebootRequired,
                             _ => QueueItemStatus::Cancelled,
                         };
                         let message = match status {
+                            QueueItemStatus::Unconfirmed => Some("Process finished, but removal could not be confirmed. Cleanup deferred. Rescan Applications.".into()),
                             QueueItemStatus::RebootRequired => Some("reboot required".into()),
                             QueueItemStatus::Cancelled => {
                                 Some("uninstall cancelled by user or installer".into())
@@ -1031,9 +1015,13 @@ fn run_appx(shared: &Arc<Shared>, index: usize, app: &AppEntry, token: &Cancella
 }
 
 fn command_for(app: &AppEntry, shared: &Shared) -> Result<(CommandSpec, bool), String> {
-    let override_tokens = if shared.options.quiet {
-        shared
-            .options
+    effective_command(app,&shared.options,shared.deps.fs.as_ref())
+}
+
+/// Resolve the same argv for user review and actual launch.
+pub fn effective_command(app:&AppEntry,options:&UninstallOptions,fs:&dyn FileSystem)->Result<(CommandSpec,bool),String>{
+    let override_tokens = if options.quiet {
+        options
             .quiet_overrides
             .get(&app.id)
             .and_then(|extra| quiet_override_tokens(extra).ok())
@@ -1042,8 +1030,8 @@ fn command_for(app: &AppEntry, shared: &Shared) -> Result<(CommandSpec, bool), S
     } else {
         Vec::new()
     };
-    let (raw, interactive) = if shared.options.quiet {
-        let raw = quirks::quiet_command_base(app, shared.deps.fs.as_ref(), &override_tokens)
+    let (raw, interactive) = if options.quiet {
+        let raw = quirks::quiet_command_base(app, fs, &override_tokens)
             .ok_or_else(|| "no uninstall command".to_string())?;
         let interactive = app
             .quiet_uninstall_string
@@ -1060,7 +1048,7 @@ fn command_for(app: &AppEntry, shared: &Shared) -> Result<(CommandSpec, bool), S
         return Err("no uninstall command".into());
     };
 
-    let parsed = validate_uninstall_command(raw, shared.deps.fs.as_ref())
+    let parsed = validate_uninstall_command(raw, fs)
         .map_err(|error| format!("unsafe uninstall command: {error}"))?;
     if !parsed.program_exists
         && parsed.program.components().count() > 1
@@ -1075,7 +1063,7 @@ fn command_for(app: &AppEntry, shared: &Shared) -> Result<(CommandSpec, bool), S
     let working_directory = app
         .install_location
         .as_ref()
-        .filter(|path| shared.deps.fs.is_dir(path))
+        .filter(|path| fs.is_dir(path))
         .cloned();
     let mut spec = CommandSpec::from_parsed(&parsed);
     spec.working_directory = working_directory;
@@ -1084,7 +1072,7 @@ fn command_for(app: &AppEntry, shared: &Shared) -> Result<(CommandSpec, bool), S
     // straight into argv, never through a shell, and they turn the interactive
     // fallback into a silent invocation.
     let mut overridden = false;
-    if shared.options.quiet && !override_tokens.is_empty() {
+    if options.quiet && !override_tokens.is_empty() {
         spec.push_arguments(override_tokens);
         overridden = true;
     }
@@ -1280,31 +1268,19 @@ fn wait_for_removal(
     false
 }
 
-/// A non-zero exit still counts as removed only when at least one reliable
-/// ownership signal was checked and every known signal is now absent.
+/// An exact registration identifies one product. A shared installer can
+/// legitimately survive its removal. Without a registration require the
+/// concrete, non-system executable to disappear.
 fn removal_verified(
     app: &AppEntry,
     registry: &dyn RegistryReader,
     fs: &dyn FileSystem,
     uninstaller: Option<&Path>,
 ) -> bool {
-    let mut checked = false;
-    if let Some(key) = app.registry_key.as_ref() {
-        checked = true;
-        match registry.key_exists(key) {
-            Ok(false) => {}
-            Ok(true) | Err(_) => return false,
-        }
+    if let Some(key)=app.registry_key.as_ref() {
+        return matches!(registry.key_exists(key), Ok(false));
     }
-    if let Some(path) =
-        uninstaller.filter(|path| !path.as_os_str().is_empty() && !is_system_uninstaller(path))
-    {
-        checked = true;
-        if fs.exists(path) {
-            return false;
-        }
-    }
-    checked
+    uninstaller.is_some_and(|path| !path.as_os_str().is_empty() && !is_system_uninstaller(path) && !fs.may_exist(path))
 }
 
 fn dry_run_result(app: &AppEntry, shared: &Shared) -> QueueResult {

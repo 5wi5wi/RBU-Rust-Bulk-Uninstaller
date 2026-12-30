@@ -409,10 +409,15 @@ const PERSONAL_FILE_KINDS: &[(&str, &str)] = &[
     ("gz", "archive"),
 ];
 
-fn personal_data_finding(preview: &FolderPreview) -> Option<String> {
-    const SHALLOW_DEPTH: usize = 4;
+pub(crate) fn personal_extension(extension: &str) -> bool {
+    PERSONAL_FILE_KINDS
+        .iter()
+        .any(|(known, _)| *known == extension)
+}
+
+pub(crate) fn personal_data_finding(preview: &FolderPreview) -> Option<String> {
     for entry in &preview.entries {
-        if entry.depth > SHALLOW_DEPTH || entry.bytes.is_none() {
+        if entry.bytes.is_none() {
             continue;
         }
         let Some(extension) = Path::new(&entry.name)

@@ -78,6 +78,11 @@ struct MemoryWriter {
 }
 
 impl FileWriter for MemoryWriter {
+        fn verify_backup(&self,root:&Path,manifest:&[u8])->std::io::Result<()>{
+            let files=self.files.lock().unwrap();
+            assert_eq!(files[&root.join("manifest.json")],manifest);
+            Ok(())
+        }
     fn create_dir_all(&self, _path: &Path) -> std::io::Result<()> {
         Ok(())
     }

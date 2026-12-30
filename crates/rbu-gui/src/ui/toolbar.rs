@@ -679,7 +679,7 @@ pub fn show(ui: &mut Ui, bar: CommandBar) -> ToolbarOutput {
                 )
             } else {
                 force.on_hover_text(
-                    "Skip the vendor uninstaller and remove only detected leftovers (confirmation required)",
+                    "Skip the vendor uninstaller and remove entire reviewed installation folders (confirmation required)",
                 )
             };
             if force.clicked() {

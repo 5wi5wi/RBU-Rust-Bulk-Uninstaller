@@ -123,7 +123,7 @@ fn substitute_placeholders(value: &str, app: &AppEntry, phase: HookPhase) -> Str
         .replace("{phase}", phase.as_str())
 }
 
-fn resolve_placeholders(spec: &CommandSpec, app: &AppEntry, phase: HookPhase) -> CommandSpec {
+pub fn resolve_placeholders(spec: &CommandSpec, app: &AppEntry, phase: HookPhase) -> CommandSpec {
     let mut resolved = spec.clone();
     resolved.arguments = resolved
         .arguments

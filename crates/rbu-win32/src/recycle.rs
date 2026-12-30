@@ -34,6 +34,20 @@ impl Win32FileRemover {
 }
 
 impl FileRemover for Win32FileRemover {
+    fn remove_empty_dir(&self, path: &Path) -> Result<RemoveOutcome, RemoveError> {
+        let pins = open_pinned_chain(path)?;
+        let target = pins
+            .last()
+            .ok_or_else(|| RemoveError::new(5, "invalid target"))?;
+        if !target.metadata().map_err(to_io_remove_error)?.is_dir() {
+            return Err(RemoveError::new(5, "expected an empty directory"));
+        }
+        // FileDispositionInfo rejects nonempty directories. No traversal, no
+        // changes to read-only flags, no recursive fallback on error.
+        set_handle_info(target, &FILE_DISPOSITION_INFO { DeleteFile: true }, path)?;
+        Ok(RemoveOutcome::PermanentlyDeleted)
+    }
+
     fn remove(&self, path: &Path, mode: DeleteMode) -> Result<RemoveOutcome, RemoveError> {
         match mode {
             DeleteMode::Permanent => remove_permanent(path),
@@ -241,6 +255,11 @@ fn delete_handle_tree(handle: std::fs::File, path: &Path) -> Result<(), RemoveEr
     mark_delete(&handle, path)?;
     drop(handle);
     Ok(())
+}
+
+/// Delete only the file already opened and authenticated by the restart reader.
+pub fn consume_handoff(file:&std::fs::File,path:&Path)->Result<(),RemoveError>{
+    set_handle_info(file,&FILE_DISPOSITION_INFO{DeleteFile:true},path)
 }
 
 fn mark_delete(handle: &std::fs::File, path: &Path) -> Result<(), RemoveError> {
@@ -593,5 +612,21 @@ mod tests {
                 "code {code:#010x} must be a sharing violation"
             );
         }
+    }
+
+    #[test]
+    fn empty_only_never_removes_new_contents() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let dir = root.join("Reviewed");
+        std::fs::create_dir(&dir).unwrap();
+        let file = dir.join("work.pdf");
+        std::fs::write(&file, b"keep").unwrap();
+        let remover = super::Win32FileRemover::new();
+        assert!(rbu_core::FileRemover::remove_empty_dir(&remover, &dir).is_err());
+        assert_eq!(std::fs::read(&file).unwrap(), b"keep");
+        std::fs::remove_file(file).unwrap();
+        rbu_core::FileRemover::remove_empty_dir(&remover, &dir).unwrap();
+        assert!(!dir.exists());
     }
 }

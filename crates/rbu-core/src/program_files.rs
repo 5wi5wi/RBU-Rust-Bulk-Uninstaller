@@ -27,6 +27,18 @@ pub struct ProgramFilesCandidate {
     pub reasons: Vec<String>,
     pub selected_by_default: bool,
     pub empty: bool,
+    /// The bounded tree actually inspected, never supplied by a JSON client.
+    #[serde(skip)]
+    pub contents: Option<Arc<crate::safety::FolderPreview>>,
+}
+
+impl ProgramFilesCandidate {
+    /// Bulk selection must not implicitly approve personal files.
+    pub fn contains_personal_files(&self) -> bool {
+        self.contents
+            .as_deref()
+            .is_some_and(|tree| crate::junk::personal_data_finding(tree).is_some())
+    }
 }
 
 /// A folder that could not be inspected.
@@ -173,7 +185,8 @@ impl ProgramFilesScanner {
                 };
 
                 let _inspect_span = tracing::info_span!("directory_content_inspection").entered();
-                let inspection = match engine.inspect_unclaimed_tree(&normalized) {
+                let mut contents = crate::safety::FolderPreview::default();
+                let inspection = match engine.inspect_unclaimed_tree(&normalized, &mut contents) {
                     Ok(inspection) => inspection,
                     Err(error) => {
                         return Some(Err(ProgramFilesFailure {
@@ -215,6 +228,7 @@ impl ProgramFilesScanner {
                     reasons,
                     selected_by_default: empty,
                     empty,
+                    contents: Some(Arc::new(contents)),
                 }))
             })
             .collect();
@@ -234,15 +248,44 @@ impl ProgramFilesScanner {
         report
     }
 
-    /// Remove folders the caller selected, after re-checking every safety rule.
-    ///
-    /// Each target must still be a direct child of one of the scanned roots, a
-    /// real folder rather than a reparse point, and unclaimed by the installed
-    /// applications that remain. A target that fails any check is reported and
-    /// left on disk; nothing is deleted before its own check passes.
+    /// A path alone is never permission to recursively remove a tree.
     pub fn delete(
         &self,
-        targets: &[PathBuf],
+        paths: &[PathBuf],
+        remaining: &[AppEntry],
+        remover: &dyn FileRemover,
+        mode: DeleteMode,
+    ) -> Vec<ProgramFilesDeletion> {
+        self.execute(
+            paths.iter().map(|p| (p, None)),
+            ConfidenceLevel::VeryGood,
+            remaining,
+            remover,
+            mode,
+        )
+    }
+
+    pub fn delete_reviewed(
+        &self,
+        targets: &[ProgramFilesCandidate],
+        floor: ConfidenceLevel,
+        remaining: &[AppEntry],
+        remover: &dyn FileRemover,
+        mode: DeleteMode,
+    ) -> Vec<ProgramFilesDeletion> {
+        self.execute(
+            targets.iter().map(|t| (&t.path, Some(t))),
+            floor,
+            remaining,
+            remover,
+            mode,
+        )
+    }
+
+    fn execute<'a>(
+        &self,
+        targets: impl Iterator<Item = (&'a PathBuf, Option<&'a ProgramFilesCandidate>)>,
+        floor: ConfidenceLevel,
         remaining: &[AppEntry],
         remover: &dyn FileRemover,
         mode: DeleteMode,
@@ -254,8 +297,7 @@ impl ProgramFilesScanner {
             &self.normalized_roots,
         );
         targets
-            .iter()
-            .map(|path| {
+            .map(|(path, reviewed)| {
                 if !self.fs.is_dir(path) {
                     return ProgramFilesDeletion::failed(path.clone(), "folder no longer exists");
                 }
@@ -287,13 +329,61 @@ impl ProgramFilesScanner {
                         "folder belongs to a registered service or driver",
                     );
                 }
-                if engine.assess_unclaimed(path).hard_blocked {
+                if engine.pre_filter_unclaimed(path).is_some()
+                    || self.fs.canonicalize(path).is_err()
+                {
                     return ProgramFilesDeletion::failed(
                         path.clone(),
                         "folder failed the safety review",
                     );
                 }
-                match remover.remove(path, mode) {
+                let normalized = engine.normalize(path);
+                if engine.pre_filter_unclaimed(&normalized).is_some()
+                    || !self.is_direct_child_of_root(&normalized)
+                {
+                    return ProgramFilesDeletion::failed(
+                        path.clone(),
+                        "resolved folder failed the safety review",
+                    );
+                }
+                let mut contents = crate::safety::FolderPreview::default();
+                let Ok(inspection) = engine.inspect_unclaimed_tree(&normalized, &mut contents)
+                else {
+                    return ProgramFilesDeletion::failed(
+                        path.clone(),
+                        "cannot read folder contents",
+                    );
+                };
+                let assessment = engine.score_unclaimed(&normalized, &inspection);
+                let confidence = if inspection.empty {
+                    ConfidenceLevel::VeryGood
+                } else {
+                    assessment.level
+                };
+                let matches = match reviewed {
+                    Some(old) => {
+                        old.empty == inspection.empty
+                            && old.confidence == confidence
+                            && old.contents.as_deref() == Some(&contents)
+                    }
+                    None => inspection.empty,
+                };
+                if assessment.hard_blocked
+                    || confidence == ConfidenceLevel::Bad
+                    || confidence < floor
+                    || !matches
+                {
+                    return ProgramFilesDeletion::failed(
+                        path.clone(),
+                        "folder or safety assessment changed; scan and review again",
+                    );
+                }
+                let result = if inspection.empty {
+                    remover.remove_empty_dir(path)
+                } else {
+                    remover.remove(path, mode)
+                };
+                match result {
                     Ok(outcome) => ProgramFilesDeletion {
                         path: path.clone(),
                         outcome: Some(outcome),
@@ -682,6 +772,13 @@ mod tests {
     }
 
     impl FileRemover for RecordingRemover {
+        fn remove_empty_dir(&self, path: &Path) -> Result<RemoveOutcome, RemoveError> {
+            self.calls
+                .lock()
+                .unwrap()
+                .push((path.to_owned(), DeleteMode::Permanent));
+            self.outcome.clone()
+        }
         fn remove(&self, path: &Path, mode: DeleteMode) -> Result<RemoveOutcome, RemoveError> {
             self.calls.lock().unwrap().push((path.to_path_buf(), mode));
             self.outcome.clone()
@@ -693,23 +790,24 @@ mod tests {
         let (_temp, paths, root) = fixture();
         let target = root.join("Leftover");
         let fs = Arc::new(InMemoryFileSystem::new().with_dir(&target));
-        let remover = RecordingRemover::new(Ok(RemoveOutcome::Recycled));
+        let remover = RecordingRemover::new(Ok(RemoveOutcome::PermanentlyDeleted));
         let scanner = ProgramFilesScanner::with_roots(fs, &paths, vec![root]);
-
         let deletions = scanner.delete(
             std::slice::from_ref(&target),
             &[],
             &remover,
             DeleteMode::RecycleBin,
         );
-
         assert_eq!(deletions.len(), 1);
         assert_eq!(deletions[0].path, target);
-        assert_eq!(deletions[0].outcome, Some(RemoveOutcome::Recycled));
+        assert_eq!(
+            deletions[0].outcome,
+            Some(RemoveOutcome::PermanentlyDeleted)
+        );
         assert!(deletions[0].error.is_none());
         assert_eq!(
             *remover.calls.lock().unwrap(),
-            [(target, DeleteMode::RecycleBin)]
+            [(target, DeleteMode::Permanent)]
         );
     }
 
@@ -892,5 +990,74 @@ mod tests {
 
         assert_eq!(deletions[0].error.as_deref(), Some("file is in use"));
         assert!(deletions[0].outcome.is_none());
+    }
+
+    #[test]
+    fn astra_program_changed() {
+        let root = PathBuf::from("C:/Program Files");
+        let target = root.join("AcmeStudio");
+        let paths = SystemPaths {
+            program_files: Some(root.clone()),
+            ..Default::default()
+        };
+        let fs = Arc::new(InMemoryFileSystem::new().with_dir(&target));
+        let scanner = ProgramFilesScanner::with_roots(fs.clone(), &paths, vec![root]);
+        let before = scanner.scan(&[]);
+        assert!(before.candidates[0].selected_by_default);
+        let _ = fs
+            .as_ref()
+            .clone()
+            .with_file(target.join("work.pdf"), vec![1, 2, 3]);
+        let after = scanner.scan(&[]);
+        assert!(!after.candidates[0].selected_by_default);
+        assert!(after.candidates[0].confidence < ConfidenceLevel::Good);
+        let remover = RecordingRemover::new(Ok(RemoveOutcome::Recycled));
+        let result = scanner.delete_reviewed(
+            &before.candidates,
+            ConfidenceLevel::Good,
+            &[],
+            &remover,
+            DeleteMode::RecycleBin,
+        );
+        assert!(
+            scanner.delete(&[target], &[], &remover, DeleteMode::RecycleBin)[0]
+                .error
+                .is_some()
+        );
+        assert!(result[0].error.is_some());
+        assert!(remover.calls.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn reviewed_folders_require_unchanged_tree_owner_and_floor() {
+        let root = PathBuf::from("C:/Program Files");
+        let target = root.join("Example Studio");
+        let paths = SystemPaths {
+            program_files: Some(root.clone()),
+            ..Default::default()
+        };
+        let open = |name: &str| {
+            ProgramFilesScanner::with_roots(
+                Arc::new(InMemoryFileSystem::new().with_file(target.join(name), vec![1])),
+                &paths,
+                vec![root.clone()],
+            )
+        };
+        let first = open("old.bin");
+        let items = first.scan(&[]).candidates;
+        assert_eq!(items.len(), 1);
+        let remover = RecordingRemover::new(Ok(RemoveOutcome::Recycled));
+        let attempt = |scanner: &ProgramFilesScanner, owners: &[AppEntry], floor| {
+            scanner.delete_reviewed(&items, floor, owners, &remover, DeleteMode::RecycleBin)[0]
+                .error
+                .is_none()
+        };
+        let floor = ConfidenceLevel::Questionable;
+        assert!(!attempt(&open("new.bin"), &[], floor));
+        assert!(!attempt(&first, &[], ConfidenceLevel::Good));
+        assert!(!attempt(&first, &[app_installed_at(target.clone())], floor));
+        assert!(remover.calls.lock().unwrap().is_empty());
+        assert!(attempt(&first, &[], floor));
+        assert_eq!(remover.calls.lock().unwrap().len(), 1);
     }
 }

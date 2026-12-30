@@ -178,6 +178,21 @@ pub(crate) fn show_with_icons(
         .max_height((ui.available_height() - reserve).max(48.0))
         .show(ui, |ui| match step {
             WizardStep::Review => {
+                if wizard.is_force() && !wizard.apps.is_empty() && wizard.force_request.is_none() {
+                    use std::sync::atomic::{AtomicU64, Ordering};
+                    static NEXT: AtomicU64 = AtomicU64::new(1);
+                    let request = NEXT.fetch_add(1, Ordering::Relaxed);
+                    wizard.force_request = Some(request);
+                    if commands
+                        .send(GuiCommand::ReviewForce {
+                            request,
+                            apps: wizard.apps.clone(),
+                        })
+                        .is_err()
+                    {
+                        wizard.force_review = Some(Err("The engine worker is not running".into()));
+                    }
+                }
                 output.restart =
                     review::show(ui, wizard, elevated, dead, &mut output.remove_dead, icons)
             }
@@ -548,7 +563,7 @@ mod tests {
             wizard.open(sample_apps());
             if force {
                 wizard.set_mode(UninstallMode::Force);
-                wizard.force_confirmed = true;
+                wizard.confirm_test_review();
             }
             let frame = |wizard: &mut WizardState, events| {
                 ctx.run_ui(

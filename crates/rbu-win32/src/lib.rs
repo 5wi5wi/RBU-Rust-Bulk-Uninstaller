@@ -261,6 +261,7 @@ pub use context_menu::{
     remove_rbu_context_menu, set_context_menu,
 };
 pub use elevation::Win32Elevation;
+pub use recycle::consume_handoff;
 pub use error::Win32Error;
 pub use file_dialog::{save_export_file, ExportFileFormat};
 pub use file_system::Win32FileSystem;

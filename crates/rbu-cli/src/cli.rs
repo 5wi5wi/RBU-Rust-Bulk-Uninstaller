@@ -207,7 +207,8 @@ pub struct DeadRegistryArgs {
 
 #[derive(Debug, Args)]
 pub struct ProgramFilesArgs {
-    /// Remove the selected folders instead of only listing them.
+    /// Remove selected folders. Empty directories are removed non-recursively
+    /// without the Recycle Bin and only while they are still empty.
     #[arg(long)]
     pub remove: bool,
     /// With `--remove`, remove every reported folder rather than the default selection.

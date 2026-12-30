@@ -305,6 +305,11 @@ impl OrphanScanner {
                 &normalized_roots,
                 app.uninstall_string.as_deref(),
             );
+            self.claim_command_parent(
+                &mut claimed,
+                &normalized_roots,
+                app.quiet_uninstall_string.as_deref(),
+            );
             self.claim_command_parent(&mut claimed, &normalized_roots, app.display_icon.as_deref());
         }
 
@@ -332,7 +337,7 @@ impl OrphanScanner {
             candidates.extend(self.read_candidate_entries(root, Some(MAX_CUSTOM_ROOT_ENTRIES)));
         }
 
-        candidates.retain(|(path, name, candidate)| {
+        let eligible = |(path, name, candidate): &(PathBuf, String, String)| {
             if !self.fs.is_dir(path) || self.fs.is_reparse_point(path) {
                 return false;
             }
@@ -343,14 +348,46 @@ impl OrphanScanner {
                 return false;
             }
             !is_claimed_path(candidate, &claimed_set, &claimed_sorted)
-        });
-
-        let orphans = candidates
+        };
+        candidates.retain(eligible);
+        let mut roots: Vec<_> = candidates
             .into_par_iter()
-            .filter_map(|(path, name, candidate)| {
-                if !self.contains_executable(&path, 2) {
-                    return None;
+            .flat_map_iter(|parent| {
+                let Ok(entries) = self.fs.read_dir_meta(&parent.0) else {
+                    return Vec::new();
+                };
+                let mut children = Vec::new();
+                for entry in entries.iter().filter(|e| e.is_dir && !e.is_reparse_point) {
+                    let Ok(files) = self.fs.read_dir_meta(&entry.path) else {
+                        return Vec::new();
+                    };
+                    if files.iter().any(is_executable) {
+                        let Some(name) = entry.path.file_name().and_then(|n| n.to_str()) else {
+                            return Vec::new();
+                        };
+                        children.push((
+                            entry.path.clone(),
+                            name.to_owned(),
+                            normalize_path_key(&entry.path),
+                        ));
+                    }
                 }
+                // Never promote a multi-product container, even if a child is filtered out.
+                if children.len() > 1 {
+                    children.retain(eligible);
+                    children
+                } else if !children.is_empty() || entries.iter().any(is_executable) {
+                    vec![parent]
+                } else {
+                    Vec::new()
+                }
+            })
+            .collect();
+        let mut seen = HashSet::new();
+        roots.retain(|(_, _, key)| seen.insert(key.clone()));
+        let orphans = roots
+            .into_iter()
+            .map(|(path, name, candidate)| {
                 let mut app = AppEntry::new(
                     stable_id("orphan", &[&candidate]),
                     name,
@@ -359,7 +396,7 @@ impl OrphanScanner {
                 app.install_location = Some(path);
                 app.is_orphaned = true;
                 app.installer_type = InstallerType::Unknown;
-                Some(app)
+                app
             })
             .collect();
 
@@ -437,30 +474,15 @@ impl OrphanScanner {
         }
         candidates
     }
+}
 
-    fn contains_executable(&self, directory: &Path, depth: u8) -> bool {
-        if depth == 0 || self.fs.is_reparse_point(directory) {
-            return false;
-        }
-        let Ok(entries) = self.fs.read_dir_meta(directory) else {
-            return false;
-        };
-        if entries.iter().any(|entry| {
-            entry.is_file
-                && !entry.is_reparse_point
-                && entry
-                    .path
-                    .extension()
-                    .and_then(|extension| extension.to_str())
-                    .is_some_and(|extension| extension.eq_ignore_ascii_case("exe"))
-        }) {
-            return true;
-        }
-        entries
-            .iter()
-            .filter(|entry| entry.is_dir && !entry.is_reparse_point)
-            .any(|entry| self.contains_executable(&entry.path, depth - 1))
-    }
+fn is_executable(entry: &crate::ports::DirEntryMeta) -> bool {
+    entry.is_file
+        && !entry.is_reparse_point
+        && entry
+            .path
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("exe"))
 }
 
 fn is_generic_directory(name: &str) -> bool {
@@ -1178,5 +1200,29 @@ mod tests {
             &claimed,
             &sorted
         ));
+    }
+
+    #[test]
+    fn astra_orphan_group() {
+        let dir = TempDir::new().unwrap();
+        let base = dir.path().join("Portable");
+        for name in [
+            "AcmeSuite/Editor/unins000.exe",
+            "AcmeSuite/Viewer/uninstall.exe",
+            "Other/level1/level2/uninstall.exe",
+        ] {
+            let path = base.join(name);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, b"MZ").unwrap();
+        }
+        let apps = custom_scanner(dir.path(), vec![base.clone()])
+            .discover(&[])
+            .unwrap();
+        assert_eq!(apps.len(), 2);
+        for child in ["Editor", "Viewer"] {
+            assert!(apps
+                .iter()
+                .any(|app| app.install_location == Some(base.join("AcmeSuite").join(child))));
+        }
     }
 }

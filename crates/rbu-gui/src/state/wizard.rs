@@ -73,6 +73,11 @@ impl Default for WizardOptions {
 }
 
 impl WizardOptions {
+    pub fn needs_command_review(&self) -> bool {
+        !self.pre_uninstall_command.trim().is_empty() || !self.post_uninstall_command.trim().is_empty()
+            || (self.mode!=UninstallMode::Force && self.quiet && !self.quiet_overrides.is_empty())
+    }
+
     pub fn uninstall_options(&self) -> UninstallOptions {
         UninstallOptions {
             quiet: self.quiet,
@@ -226,7 +231,10 @@ pub struct WizardState {
     pub options: WizardOptions,
     /// Explicit opt-in recorded on the Force Review step. Never persisted and
     /// never defaulted to true; reset whenever a run opens or changes mode.
+    pub approved_commands: Option<WizardOptions>,
     pub force_confirmed: bool,
+    pub force_request: Option<u64>,
+    pub force_review: Option<Result<BTreeMap<String, String>, String>>,
     pub log: Vec<String>,
     /// When the running log was last copied, for the brief confirmation label.
     pub log_copied_at: Option<std::time::Instant>,
@@ -303,7 +311,10 @@ impl Default for WizardState {
             protected_skipped: Vec::new(),
             force_skipped: Vec::new(),
             options: WizardOptions::default(),
+            approved_commands:None,
             force_confirmed: false,
+            force_request: None,
+            force_review: None,
             log: Vec::new(),
             log_copied_at: None,
             results: Vec::new(),
@@ -368,7 +379,7 @@ impl WizardState {
         self.protected_skipped.clear();
         self.force_skipped.clear();
         self.options = options;
-        self.force_confirmed = false;
+        self.clear_force_review();
         self.log.clear();
         self.log_copied_at = None;
         self.results.clear();
@@ -452,7 +463,7 @@ impl WizardState {
         self.results.iter().filter(|result| {
             matches!(
                 result.status,
-                QueueItemStatus::Failed | QueueItemStatus::TimedOut | QueueItemStatus::Skipped
+                QueueItemStatus::Unconfirmed | QueueItemStatus::Failed | QueueItemStatus::TimedOut | QueueItemStatus::Skipped
             )
         })
     }
@@ -463,7 +474,7 @@ impl WizardState {
             .filter(|result| {
                 matches!(
                     result.status,
-                    QueueItemStatus::Succeeded | QueueItemStatus::RebootRequired
+                    QueueItemStatus::Succeeded
                 )
             })
             .count()
@@ -567,9 +578,17 @@ impl WizardState {
         ids
     }
 
+    pub fn clear_force_review(&mut self) {
+        self.approved_commands=None;
+        self.force_request = None;
+        self.force_review = None;
+        self.force_confirmed = false;
+    }
+
     pub fn remove_app(&mut self, index: usize) {
         if index < self.apps.len() {
             self.apps.remove(index);
+            self.clear_force_review();
         }
     }
 
@@ -577,7 +596,7 @@ impl WizardState {
     pub fn set_mode(&mut self, mode: UninstallMode) {
         if self.options.mode != mode {
             self.options.mode = mode;
-            self.force_confirmed = false;
+            self.clear_force_review();
         }
     }
 
@@ -588,7 +607,22 @@ impl WizardState {
     /// Start is allowed for native runs, or for Force once the Review checkbox
     /// was explicitly checked.
     pub fn can_start(&self) -> bool {
-        !self.apps.is_empty() && (!self.is_force() || self.force_confirmed)
+        !self.apps.is_empty()
+            && (!self.is_force()
+                || (self.force_confirmed
+                    && self.force_request.is_some()
+                    && matches!(&self.force_review,Some(Ok(details)) if details.len()==self.apps.len() && self.apps.iter().all(|app|details.contains_key(&app.id)))))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn confirm_test_review(&mut self) {
+        self.force_request = Some(1);
+        self.force_review = Some(Ok(self
+            .apps
+            .iter()
+            .map(|app| (app.id.clone(), "reviewed".into()))
+            .collect()));
+        self.force_confirmed = true;
     }
 
     pub fn begin_options(&mut self) {
@@ -598,11 +632,16 @@ impl WizardState {
     }
 
     pub fn back_to_review(&mut self) {
+        self.approved_commands=None;
         self.step = WizardStep::Review;
     }
 
+    pub fn can_execute(&self)->bool{
+        self.can_start() && (!self.options.needs_command_review() || self.approved_commands.as_ref()==Some(&self.options))
+    }
+
     pub fn start(&mut self) -> Vec<String> {
-        if !self.can_start() {
+        if !self.can_execute() {
             return Vec::new();
         }
         self.step = WizardStep::Running;
@@ -1186,7 +1225,8 @@ impl WizardState {
             .filter_map(|result| {
                 let app = self.apps.iter().find(|app| app.id == result.app_id);
                 let (outcome, reclaimed_bytes) = match result.status {
-                    QueueItemStatus::Succeeded | QueueItemStatus::RebootRequired => {
+                    QueueItemStatus::RebootRequired => (RemovalOutcome::RebootScheduled,0),
+                    QueueItemStatus::Succeeded => {
                         // The footprint includes caches and personal data that can
                         // survive the uninstall. Count only program bytes here.
                         let estimated = app
@@ -1512,7 +1552,7 @@ pub fn leftover_scan_inputs(
         .filter(|result| {
             matches!(
                 result.status,
-                QueueItemStatus::Succeeded | QueueItemStatus::RebootRequired
+                QueueItemStatus::Succeeded
             )
         })
         .map(|result| result.app_id.as_str())
@@ -3087,6 +3127,20 @@ mod tests {
     }
 
     #[test]
+    fn force_requires_fresh_review_for_the_exact_selection() {
+        let mut wizard = WizardState::default();
+        wizard.open(vec![app("a"), app("b")]);
+        wizard.set_mode(UninstallMode::Force);
+        wizard.force_confirmed = true;
+        assert!(!wizard.can_start());
+        wizard.confirm_test_review();
+        assert!(wizard.can_start());
+        wizard.remove_app(0);
+        assert!(wizard.force_request.is_none());
+        assert!(!wizard.can_start());
+    }
+
+    #[test]
     fn force_mode_starts_unchecked_and_requires_explicit_confirmation() {
         let mut wizard = WizardState::default();
         let options = WizardOptions {
@@ -3102,7 +3156,7 @@ mod tests {
         wizard.begin_options();
         assert_eq!(wizard.step, WizardStep::Review);
 
-        wizard.force_confirmed = true;
+        wizard.confirm_test_review();
         wizard.begin_options();
         assert_eq!(wizard.step, WizardStep::Options);
         assert_eq!(wizard.start(), vec!["a".to_string()]);
@@ -3120,12 +3174,12 @@ mod tests {
             ..WizardOptions::default()
         };
         wizard.open_with_options(vec![app("a")], force.clone());
-        wizard.force_confirmed = true;
+        wizard.confirm_test_review();
         wizard.close();
         wizard.open_with_options(vec![app("b")], force);
         assert!(!wizard.force_confirmed, "a fresh run starts unchecked");
 
-        wizard.force_confirmed = true;
+        wizard.confirm_test_review();
         wizard.set_mode(UninstallMode::Native);
         assert!(!wizard.force_confirmed);
         assert!(!wizard.is_force());
@@ -3145,7 +3199,7 @@ mod tests {
                 ..WizardOptions::default()
             },
         );
-        wizard.force_confirmed = true;
+        wizard.confirm_test_review();
         wizard.start();
         wizard.on_leftover_scanning();
         assert_eq!(wizard.step, WizardStep::Running);
@@ -3187,7 +3241,7 @@ mod tests {
                 ..WizardOptions::default()
             },
         );
-        wizard.force_confirmed = true;
+        wizard.confirm_test_review();
         wizard.start();
         wizard.on_pre_hook_failed(
             "alpha".into(),
@@ -3399,7 +3453,7 @@ mod tests {
                 ..WizardOptions::default()
             },
         );
-        wizard.force_confirmed = true;
+        wizard.confirm_test_review();
         wizard.start();
         assert!(wizard.queue_running);
         wizard.apply_event(QueueEvent::Started {
@@ -3508,4 +3562,19 @@ mod tests {
         wizard.on_leftovers(Vec::new(), Vec::new());
         assert_ne!(wizard.step, WizardStep::Leftovers);
     }
+
+    #[test]
+    fn loaded_commands_need_fresh_consent_for_current_options(){
+        let mut wizard=WizardState::default();
+        wizard.open(vec![app("a")]);
+        wizard.options.pre_uninstall_command="before.exe".into();
+        assert!(wizard.start().is_empty());
+        wizard.approved_commands=Some(wizard.options.clone());
+        assert!(wizard.can_execute());
+        wizard.options.post_uninstall_command="after.exe".into();
+        assert!(!wizard.can_execute());
+        wizard.open(vec![app("a")]);
+        assert!(wizard.approved_commands.is_none());
+    }
+
 }

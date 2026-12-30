@@ -46,6 +46,11 @@ pub fn run(args: DeadRegistryArgs, context: &Context) -> Result<ExitStatus, Comm
         eprintln!("warning: {}: {}", failure.provider, failure.message);
     }
 
+    if !args.dry_run {
+        report
+            .check_registry()
+            .map_err(|why| CommandError::fatal(why, args.json))?;
+    }
     let entries: Vec<AppEntry> = report
         .apps
         .into_iter()

@@ -144,6 +144,16 @@ fn remove_one(
     };
     result.backup_path = Some(backup.directory.join(&entry.file));
 
+    // Backup may take time. Compare both raw commands and registration fields
+    // again immediately before deletion, even if the old executable is gone.
+    if let Err(error) = crate::providers::registry::verify_registration(app, reader) {
+        result.error = Some(error);
+        return result;
+    }
+    if !is_dead_registry_entry(app, fs) {
+        result.error = Some("uninstaller is present again; rescan applications".into());
+        return result;
+    }
     if let Err(error) = writer.delete_tree(key) {
         result.error = Some(registry_error(&error));
     }
@@ -205,9 +215,9 @@ fn uninstaller_missing(app: &AppEntry, fs: &dyn FileSystem) -> bool {
 fn command_missing(command: &str, fs: &dyn FileSystem) -> bool {
     let parsed = parse_command(command, fs);
     if parsed.program.as_os_str().is_empty() {
-        return true;
+        return false;
     }
-    if parsed.program_exists {
+    if parsed.program_exists || fs.may_exist(&parsed.program) {
         return false;
     }
     // A bare command is resolved through PATH and may still work; only a
@@ -250,6 +260,13 @@ mod tests {
         app
     }
 
+    fn recorded_values() -> Vec<RegistryValue> {
+        vec![
+            string_value("DisplayName", "Ghost Game"),
+            string_value("UninstallString", r"C:\Games\Gone\unins000.exe"),
+        ]
+    }
+
     #[derive(Default)]
     struct RecordingWriter {
         deleted: Arc<Mutex<Vec<RegistryKey>>>,
@@ -280,6 +297,11 @@ mod tests {
     }
 
     impl FileWriter for MemoryWriter {
+        fn verify_backup(&self,root:&Path,manifest:&[u8])->std::io::Result<()>{
+            let files=self.files.lock().unwrap();
+            assert_eq!(files[&root.join("manifest.json")],manifest);
+            Ok(())
+        }
         fn create_dir_all(&self, _path: &Path) -> std::io::Result<()> {
             Ok(())
         }
@@ -427,7 +449,7 @@ mod tests {
             RegistryView::Native32,
             &format!(r"{UNINSTALL_ROOT}\Gone"),
         );
-        let registry = MockRegistry::new().with_key(key.clone(), vec![]);
+        let registry = MockRegistry::new().with_key(key.clone(), recorded_values());
         let writer = RecordingWriter::default();
         let files = MemoryWriter::default();
         let results = remove_dead_registry_entries(
@@ -457,8 +479,7 @@ mod tests {
         const INNO_KEY: &str = "{823CC7C2-4138-46DE-9110-F6B0958B3F8F}_is1";
         let root = RegistryKey::new(RegistryHive::Hklm, RegistryView::Native32, UNINSTALL_ROOT);
         let key = root.child(INNO_KEY);
-        let registry = MockRegistry::new()
-            .with_key(key.clone(), vec![string_value("DisplayName", "Ghost Game")]);
+        let registry = MockRegistry::new().with_key(key.clone(), recorded_values());
         let registry_writer = RecordingWriter::default();
         let temp = tempfile::TempDir::new().unwrap();
 
@@ -484,7 +505,7 @@ mod tests {
             "backup directory must sit directly below the backup root"
         );
         let name = directory.file_name().unwrap().to_str().unwrap();
-        assert_eq!(name, stable_path_id("dead", &["reg:test"]));
+        assert!(name.starts_with(&stable_path_id("dead", &["reg:test"])));
         assert!(!name.contains(':'), "{name}");
 
         let bytes = std::fs::read(backup_path).unwrap();
@@ -506,5 +527,67 @@ mod tests {
         assert!(text.contains("WOW6432Node"), "{text}");
         assert!(text.contains(INNO_KEY), "{text}");
         assert!(text.contains("DisplayName"), "{text}");
+    }
+
+    #[test]
+    fn changed_registration_is_preserved() {
+        let key = key(
+            RegistryHive::Hkcu,
+            RegistryView::Native64,
+            &format!(r"{UNINSTALL_ROOT}\Gone"),
+        );
+        let registry = MockRegistry::new().with_key(
+            key.clone(),
+            vec![
+                string_value("DisplayName", "Ghost Game"),
+                string_value("UninstallString", "C:/New/setup.exe"),
+            ],
+        );
+        let writer = RecordingWriter::default();
+        let mut old = app(key);
+        old.uninstall_string = Some("C:/Old/removed.exe".into());
+        let results = remove_dead_registry_entries(
+            &[old],
+            &InMemoryFileSystem::new().with_file("C:/New/setup.exe", b"MZ"),
+            &registry,
+            &writer,
+            &MemoryWriter::default(),
+            Path::new("C:/Backup"),
+        );
+        assert!(results[0].error.is_some());
+        assert!(writer.deleted.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn quiet_only_change_preserves_registration() {
+        let key = key(
+            RegistryHive::Hkcu,
+            RegistryView::Native64,
+            &format!(r"{UNINSTALL_ROOT}\Gone"),
+        );
+        let mut old = app(key.clone());
+        old.uninstall_string = Some("C:/Old/removed.exe".into());
+        let registry = MockRegistry::new().with_key(
+            key,
+            vec![
+                string_value("DisplayName", "Ghost Game"),
+                string_value("UninstallString", "C:/Old/removed.exe"),
+                string_value("QuietUninstallString", "C:/New/setup.exe /S"),
+            ],
+        );
+        let writer = RecordingWriter::default();
+        let results = remove_dead_registry_entries(
+            &[old],
+            &InMemoryFileSystem::new(),
+            &registry,
+            &writer,
+            &MemoryWriter::default(),
+            Path::new("C:/Backup"),
+        );
+        assert!(results[0]
+            .error
+            .as_ref()
+            .is_some_and(|message| message.contains("changed")));
+        assert!(writer.deleted.lock().unwrap().is_empty());
     }
 }

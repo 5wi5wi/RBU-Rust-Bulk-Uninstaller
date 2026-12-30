@@ -36,7 +36,7 @@ pub struct GuiRuntime {
     pub registry_writer: Arc<dyn RegistryWriter>,
     pub remover: Arc<dyn FileRemover>,
     pub writer: Arc<dyn FileWriter>,
-    pub discovery: DiscoveryEngine,
+    pub discovery: Arc<DiscoveryEngine>,
     custom_portable_folders: Vec<PathBuf>,
     include_windows_features: bool,
     include_windows_updates: bool,
@@ -85,7 +85,7 @@ impl GuiRuntime {
             registry_writer,
             remover,
             writer,
-            discovery,
+            discovery: Arc::new(discovery),
             custom_portable_folders: Vec::new(),
             include_windows_features: false,
             include_windows_updates: false,
@@ -136,7 +136,7 @@ impl GuiRuntime {
     }
 
     fn rebuild_discovery(&mut self) {
-        self.discovery = build_discovery_engine(
+        self.discovery = Arc::new(build_discovery_engine(
             &self.fs,
             &self.registry,
             &self.signature_verifier,
@@ -144,7 +144,7 @@ impl GuiRuntime {
             &self.custom_portable_folders,
             self.include_windows_features,
             self.include_windows_updates,
-        );
+        ));
     }
 
     /// Lazily discover one opted-in Windows component provider without

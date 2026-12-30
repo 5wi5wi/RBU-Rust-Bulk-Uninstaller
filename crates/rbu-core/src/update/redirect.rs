@@ -45,11 +45,12 @@ pub fn resolve_redirect(
     if followed >= MAX_REDIRECT_HOPS {
         return Err(RedirectError::TooManyHops);
     }
-    let (origin_host, _) = split_absolute_https(origin)?;
-    let (host, _) = split_absolute_https(location)?;
-    if !is_trusted_host(host) && !host.eq_ignore_ascii_case(origin_host) {
-        return Err(RedirectError::UntrustedHost(host.to_owned()));
-    }
+    split_absolute_https(origin)?;
+    let (host,path) = split_absolute_https(location)?;
+    let feed=origin==super::RELEASE_API_URL && location==origin;
+    let asset=super::is_trusted_download_url(origin) && (location==origin ||
+        (is_trusted_host(host) && !host.eq_ignore_ascii_case("github.com") && path.len()>1));
+    if !feed && !asset {return Err(RedirectError::UntrustedHost(host.to_owned()));}
     Ok(location.to_owned())
 }
 
@@ -116,7 +117,8 @@ mod tests {
 
     #[test]
     fn accepts_github_and_its_asset_hosts() {
-        assert!(resolve_redirect(FEED, RELEASE, 0).is_ok());
+        assert!(resolve_redirect(FEED, RELEASE, 0).is_err());
+        assert!(resolve_redirect(RELEASE,&RELEASE.replace("/download/","/other/"),0).is_err());
         assert!(resolve_redirect(RELEASE, ASSET, 0).is_ok());
         assert!(resolve_redirect(
             RELEASE,

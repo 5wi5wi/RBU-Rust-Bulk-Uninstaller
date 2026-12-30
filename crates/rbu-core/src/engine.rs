@@ -4,7 +4,7 @@ use rayon::prelude::*;
 
 use crate::dedupe::dedupe;
 use crate::heuristics::InstallerHeuristics;
-use crate::model::{AppEntry, DiscoveryReport, ProviderFailure};
+use crate::model::{DiscoveryReport, ProviderFailure};
 use crate::paths::SystemPaths;
 use crate::ports::{
     AppProvider, AppxPackageSource, FileSystem, MsiProductSource, OptionalFeatureSource,
@@ -159,25 +159,20 @@ impl DiscoveryEngine {
     }
 
     pub fn discover(&self) -> DiscoveryReport {
-        let results: Vec<Result<Vec<AppEntry>, crate::error::ProviderError>> = self
+        let results: Vec<DiscoveryReport> = self
             .providers
             .par_iter()
             .map(|provider| {
                 let _span = tracing::info_span!("provider", name = provider.name()).entered();
-                provider.discover()
+                provider.discover_report()
             })
             .collect();
 
         let mut apps = Vec::new();
         let mut failures = Vec::new();
         for result in results {
-            match result {
-                Ok(mut discovered) => apps.append(&mut discovered),
-                Err(error) => failures.push(ProviderFailure {
-                    provider: error.provider.to_string(),
-                    message: error.message,
-                }),
-            }
+            apps.extend(result.apps);
+            failures.extend(result.failures);
         }
 
         if self.options.scan_orphans {
@@ -197,6 +192,13 @@ impl DiscoveryEngine {
             let _span = tracing::info_span!("dedupe").entered();
             dedupe(apps)
         };
+        // Preserve the raw registration for a later compare-before-delete even
+        // when there was no grouping. Heuristics may synthesize a quiet command.
+        for app in &mut apps {
+            if app.registry_key.is_some() && app.originals.is_none() {
+                app.originals = Some(Arc::from([app.clone()]));
+            }
+        }
         if let Some(heuristics) = &self.heuristics {
             let _span = tracing::info_span!("heuristics").entered();
             heuristics.apply_all(&mut apps);
@@ -224,7 +226,7 @@ mod tests {
 
     use super::*;
     use crate::error::ProviderError;
-    use crate::model::CertificateStatus;
+    use crate::model::{AppEntry, CertificateStatus};
     use crate::ports::{AppxPackageInfo, MsiProduct, OptionalFeatureInfo, WindowsUpdateInfo};
     use crate::test_support::{dword_value, string_value, InMemoryFileSystem, MockRegistry};
 

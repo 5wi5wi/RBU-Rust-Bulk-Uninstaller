@@ -34,7 +34,7 @@ impl RemainingIndex {
         let mut registry_by_bucket: HashMap<(RegistryHive, RegistryView), RegistryPrefixIndex> =
             HashMap::new();
 
-        for app in remaining {
+        for app in remaining.iter().flat_map(AppEntry::owners) {
             if let Some(location) = app.install_location.as_deref() {
                 let normalized = normalize_path_key(location);
                 if is_specific_install_root(&normalized) {
@@ -49,9 +49,13 @@ impl RemainingIndex {
                 }
             }
 
-            for command in [app.uninstall_string.as_deref(), app.display_icon.as_deref()]
-                .into_iter()
-                .flatten()
+            for command in [
+                app.uninstall_string.as_deref(),
+                app.quiet_uninstall_string.as_deref(),
+                app.display_icon.as_deref(),
+            ]
+            .into_iter()
+            .flatten()
             {
                 let Some(parent) = exe_path_from_command(command)
                     .and_then(|exe| exe.parent().map(|p| p.to_path_buf()))
@@ -334,5 +338,18 @@ mod tests {
                 &PathRole::AppDataDirectory
             )
             .is_none());
+    }
+
+    #[test]
+    fn hidden_owner_quiet_command_still_claims_its_folder() {
+        let mut visible = AppEntry::new("one", "Acme", AppSource::Registry);
+        let mut hidden = AppEntry::new("two", "Acme", AppSource::Registry);
+        hidden.quiet_uninstall_string = Some("C:/Program Files/AcmeTools/unins.exe /S".into());
+        hidden.is_system_component = true;
+        visible.originals = Some(std::sync::Arc::from([visible.clone(), hidden]));
+        let index = RemainingIndex::new(&[visible]);
+        assert!(index
+            .path_conflict(r"c:\program files\acmetools", &PathRole::InstallDirectory)
+            .is_some());
     }
 }

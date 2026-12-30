@@ -91,6 +91,11 @@ pub fn run(args: UninstallArgs, context: &Context) -> Result<ExitStatus, Command
         eprintln!("warning: {}: {}", failure.provider, failure.message);
     }
 
+    if args.remove_junk.is_some() {
+        discovered
+            .check_owners()
+            .map_err(|message| CommandError::fatal(message, args.json))?;
+    }
     let mut preset_output = None;
     let mut preset_status = PresetResolutionSummary::default();
     let mut selected = if let Some(path) = args.preset.as_deref() {
@@ -208,13 +213,47 @@ pub fn run(args: UninstallArgs, context: &Context) -> Result<ExitStatus, Command
     }
 
     let cleanup = if let Some(level) = args.remove_junk {
+        let current = if args.dry_run {
+            None
+        } else {
+            Some(
+                context
+                    .discovery()
+                    .discover()
+                    .into_owners()
+                    .map_err(|message| {
+                        CommandError::fatal(
+                            format!("Uninstall finished. Cleanup skipped. {message}"),
+                            args.json,
+                        )
+                    })?,
+            )
+        };
+        let (uninstalled, previous) = junk_partition(&discovered.apps, &summary, args.dry_run);
+        let mut remaining = current.unwrap_or(previous);
+        for old in &uninstalled {
+            if let Some(live) = remaining.iter().find(|row| row.id == old.id) {
+                if !old.same_target(live)
+                    || !rbu_core::is_dead_registry_entry(live, context.fs.as_ref())
+                {
+                    return Err(CommandError::fatal(
+                        format!(
+                            "Cleanup skipped. {} is still registered or has changed. Scan again.",
+                            old.display_name
+                        ),
+                        args.json,
+                    ));
+                }
+                remaining.retain(|a| a.id != old.id);
+            }
+        }
         Some(run_cleanup(
             level,
             args.dry_run,
             args.delete_on_reboot,
             args.include_app_data,
-            &discovered.apps,
-            &summary,
+            &uninstalled,
+            &remaining,
             context,
         ))
     } else {
@@ -664,6 +703,7 @@ fn queue_status_label(status: QueueItemStatus) -> &'static str {
         QueueItemStatus::Pending => "pending",
         QueueItemStatus::Running => "running",
         QueueItemStatus::Succeeded => "succeeded",
+        QueueItemStatus::Unconfirmed => "removal unconfirmed",
         QueueItemStatus::RebootRequired => "reboot required",
         QueueItemStatus::Failed => "failed",
         QueueItemStatus::TimedOut => "timed out",
@@ -688,7 +728,7 @@ fn job_statuses(dry_run: bool) -> impl Fn(QueueItemStatus) -> bool {
     move |status| {
         matches!(
             status,
-            QueueItemStatus::Succeeded | QueueItemStatus::RebootRequired
+            QueueItemStatus::Succeeded
         ) || (dry_run && status == QueueItemStatus::DryRun)
     }
 }
@@ -721,12 +761,11 @@ fn run_cleanup(
     dry_run: bool,
     delete_on_reboot: bool,
     include_app_data: bool,
-    apps: &[rbu_core::AppEntry],
-    summary: &QueueSummary,
+    uninstalled: &[rbu_core::AppEntry],
+    remaining: &[rbu_core::AppEntry],
     context: &Context,
 ) -> (CleanupReport, JunkReport) {
-    let (uninstalled, remaining) = junk_partition(apps, summary, dry_run);
-    let junk = context.junk_scanner().scan(&uninstalled, &remaining);
+    let junk = context.junk_scanner().scan(uninstalled, remaining);
 
     let backup_root = context
         .paths
@@ -756,7 +795,7 @@ fn run_cleanup(
         options,
     )
     .with_reboot_deleter(context.reboot_deleter())
-    .run(&junk.candidates, &uninstalled, &remaining);
+    .run(&junk.candidates, uninstalled, remaining);
     (cleanup, junk)
 }
 
@@ -921,14 +960,14 @@ mod tests {
                 .iter()
                 .map(|app| app.id.as_str())
                 .collect::<Vec<_>>(),
-            ["ok", "reboot"]
+            ["ok"]
         );
         assert_eq!(
             remaining
                 .iter()
                 .map(|app| app.id.as_str())
                 .collect::<Vec<_>>(),
-            ["failed", "skipped"]
+            ["reboot", "failed", "skipped"]
         );
     }
 

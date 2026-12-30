@@ -398,7 +398,7 @@ pub fn show(
                     ui.label(
                         RichText::new(
                             "Finds direct child folders that no installed app claims. \
-                             Empty folders are selected by default; review everything else.",
+                             Empty folders are selected by default and removed without the Recycle Bin only if still empty. Other folders go to the Recycle Bin.",
                         )
                         .size(12.0)
                         .color(tokens.text_muted),
@@ -706,11 +706,7 @@ fn deletion_summary(ui: &mut egui::Ui, deletions: &[FolderDeletion], tokens: &th
     let failed: Vec<&FolderDeletion> = deletions.iter().filter(|d| d.error.is_some()).collect();
     let removed = deletions.len().saturating_sub(failed.len());
     if failed.is_empty() {
-        notice(
-            ui,
-            Tone::Success,
-            &format!("Moved {removed} folder(s) to the Recycle Bin."),
-        );
+        notice(ui, Tone::Success, &format!("Removed {removed} folder(s)."));
     } else {
         notice(
             ui,

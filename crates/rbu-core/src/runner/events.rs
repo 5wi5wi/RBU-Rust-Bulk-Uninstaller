@@ -14,6 +14,8 @@ pub enum QueueItemStatus {
     Pending,
     Running,
     Succeeded,
+    /// Process exited successfully, but installation ownership could not be cleared.
+    Unconfirmed,
     RebootRequired,
     Failed,
     TimedOut,
@@ -83,7 +85,7 @@ impl QueueSummary {
     }
 
     pub fn failed(&self) -> usize {
-        self.count(QueueItemStatus::Failed) + self.count(QueueItemStatus::TimedOut)
+        self.count(QueueItemStatus::Failed) + self.count(QueueItemStatus::TimedOut) + self.count(QueueItemStatus::Unconfirmed)
     }
 
     pub fn skipped(&self) -> usize {

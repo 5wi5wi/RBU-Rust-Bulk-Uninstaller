@@ -36,6 +36,11 @@ pub fn run(args: ProgramFilesArgs, context: &Context) -> Result<ExitStatus, Comm
     for failure in &discovered.failures {
         eprintln!("warning: {}: {}", failure.provider, failure.message);
     }
+    if args.remove || args.dry_run {
+        discovered
+            .check_owners()
+            .map_err(|error| CommandError::fatal(error, args.json))?;
+    }
     let remaining = discovered.apps;
 
     let scanner = rbu_core::ProgramFilesScanner::new(context.fs.clone(), &context.paths)
@@ -43,13 +48,41 @@ pub fn run(args: ProgramFilesArgs, context: &Context) -> Result<ExitStatus, Comm
     let report = scanner.scan(&remaining);
     let targets = select_targets(&report.candidates, &args);
 
+    for requested in &args.path {
+        if !targets.iter().any(|target| same_path(requested, target)) {
+            return Err(CommandError::fatal(
+                format!(
+                    "Not a reviewed, unclaimed folder at the requested confidence: {}",
+                    requested.display()
+                ),
+                args.json,
+            ));
+        }
+    }
+    let reviewed: Vec<_> = report
+        .candidates
+        .iter()
+        .filter(|item| targets.contains(&item.path))
+        .cloned()
+        .collect();
     let mode = if args.permanent {
         DeleteMode::Permanent
     } else {
         DeleteMode::RecycleBin
     };
     let deletions = if args.remove && !args.dry_run {
-        scanner.delete(&targets, &remaining, context.remover.as_ref(), mode)
+        let current = context
+            .discovery()
+            .discover()
+            .into_owners()
+            .map_err(|error| CommandError::fatal(error, args.json))?;
+        scanner.delete_reviewed(
+            &reviewed,
+            args.min_confidence,
+            &current,
+            context.remover.as_ref(),
+            mode,
+        )
     } else {
         Vec::new()
     };
@@ -104,22 +137,36 @@ fn validate(args: &ProgramFilesArgs) -> Result<(), CommandError> {
     Ok(())
 }
 
+fn same_path(left: &std::path::Path, right: &std::path::Path) -> bool {
+    left == right
+        || left
+            .to_str()
+            .zip(right.to_str())
+            .is_some_and(|(a, b)| a.eq_ignore_ascii_case(b))
+}
+
 /// The folders a removal run would touch.
 ///
 /// Explicit `--path` targets win; otherwise the default selection is the empty
 /// folders, and `--all` widens that to every folder at or above the confidence
 /// floor.
 fn select_targets(candidates: &[ProgramFilesCandidate], args: &ProgramFilesArgs) -> Vec<PathBuf> {
-    if !args.path.is_empty() {
-        return args.path.clone();
-    }
     if !args.remove && !args.dry_run {
         return Vec::new();
     }
     candidates
         .iter()
         .filter(|candidate| candidate.confidence >= args.min_confidence)
-        .filter(|candidate| args.all || candidate.selected_by_default)
+        .filter(|candidate| candidate.confidence != rbu_core::ConfidenceLevel::Bad)
+        .filter(|candidate| {
+            if args.path.is_empty() {
+                candidate.selected_by_default || (args.all && !candidate.contains_personal_files())
+            } else {
+                args.path
+                    .iter()
+                    .any(|requested| same_path(requested, &candidate.path))
+            }
+        })
         .map(|candidate| candidate.path.clone())
         .collect()
 }
@@ -174,7 +221,7 @@ fn render(
 
     if output.remove || output.dry_run {
         text.push_str(&format!(
-            "\n{} target(s), {} mode{}\n",
+            "\n{} target(s), {} mode{} (empty folders use non-recursive removal only, without the Recycle Bin)\n",
             output.targets.len(),
             output.delete_mode,
             if output.dry_run { " (dry run)" } else { "" },
@@ -217,6 +264,7 @@ mod tests {
             confidence,
             reasons: vec!["test".into()],
             selected_by_default: selected,
+            contents: None,
             empty: selected,
         }
     }
@@ -264,7 +312,8 @@ mod tests {
         options.remove = true;
         options.all = true;
         options.min_confidence = ConfidenceLevel::Bad;
-        assert_eq!(select_targets(&candidates, &options).len(), 3);
+        // Even the lowest requested floor must not opt in to blocked folders.
+        assert_eq!(select_targets(&candidates, &options).len(), 2);
 
         options.min_confidence = ConfidenceLevel::Questionable;
         assert_eq!(select_targets(&candidates, &options).len(), 2);
@@ -279,15 +328,22 @@ mod tests {
     }
 
     #[test]
-    fn explicit_paths_win_over_the_scanned_selection() {
-        let candidates = vec![candidate("Empty", ConfidenceLevel::VeryGood, true)];
+    fn explicit_paths_require_a_scanned_candidate_and_respect_the_floor() {
+        let candidates = vec![
+            candidate("Empty", ConfidenceLevel::VeryGood, true),
+            candidate("Chosen", ConfidenceLevel::Questionable, false),
+        ];
         let mut options = args();
         options.remove = true;
+        options.path = vec![PathBuf::from(r"c:\Program Files\Unknown")];
+        assert!(select_targets(&candidates, &options).is_empty());
         options.path = vec![PathBuf::from(r"c:\Program Files\Chosen")];
-        assert_eq!(
-            select_targets(&candidates, &options),
-            [PathBuf::from(r"c:\Program Files\Chosen")]
-        );
+        assert!(select_targets(&candidates, &options).is_empty());
+        options.min_confidence = ConfidenceLevel::Questionable;
+        assert_eq!(select_targets(&candidates, &options), options.path);
+        options.remove = false;
+        options.dry_run = true;
+        assert_eq!(select_targets(&candidates, &options), options.path);
     }
 
     #[test]

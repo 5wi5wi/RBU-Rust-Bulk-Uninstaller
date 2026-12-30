@@ -209,7 +209,7 @@ pub fn show(
                         force.on_disabled_hover_text(reason)
                     } else {
                         force.on_hover_text(
-                            "Skip the vendor uninstaller and remove only detected leftovers",
+                            "Skip the vendor uninstaller and remove entire reviewed installation folders",
                         )
                     };
                     if force.clicked() {

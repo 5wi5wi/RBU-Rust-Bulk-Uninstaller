@@ -18,6 +18,38 @@ use windows::Win32::UI::Shell::{
 };
 use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 
+/// Bind the handoff to this user (DPAPI default scope) and terminal session.
+pub fn restart_envelope(input:&[u8], protect:bool)->Result<Vec<u8>,String>{
+    use windows::Win32::Security::{TokenSessionId,Cryptography::{CRYPT_INTEGER_BLOB,CryptProtectData,CryptUnprotectData,CRYPTPROTECT_UI_FORBIDDEN}};
+    use windows::Win32::Foundation::{LocalFree,HLOCAL};
+    let mut raw=HANDLE::default();
+    let mut session=0u32;
+    let mut returned=0;
+    // SAFETY: valid current process pseudo-handle and writable token slot.
+    unsafe { OpenProcessToken(GetCurrentProcess(),TOKEN_QUERY,&mut raw) }.map_err(|e|e.to_string())?;
+    let token=OwnedHandle(raw);
+    // SAFETY: TokenSessionId writes a DWORD into the sized session buffer.
+    unsafe{GetTokenInformation(token.0,TokenSessionId,Some((&mut session as *mut u32).cast()),4,&mut returned)}.map_err(|e|e.to_string())?;
+    let context=format!("RBU restart v1 / {session}");
+    let blob=|bytes:&[u8]| CRYPT_INTEGER_BLOB{cbData:bytes.len() as u32,pbData:bytes.as_ptr().cast_mut()};
+    let data=blob(input);
+    let extra=blob(context.as_bytes());
+    let mut result=CRYPT_INTEGER_BLOB::default();
+    // SAFETY: both immutable input buffers live through the synchronous call.
+    // On success DPAPI transfers a LocalAlloc buffer, released exactly once.
+    unsafe {
+        if protect {
+            CryptProtectData(&data,PCWSTR::null(),Some(&extra),None,None,CRYPTPROTECT_UI_FORBIDDEN,&mut result)
+        } else {
+            CryptUnprotectData(&data,None,Some(&extra),None,None,CRYPTPROTECT_UI_FORBIDDEN,&mut result)
+        }.map_err(|e|e.to_string())?;
+        if result.pbData.is_null(){return Err("Empty restart envelope".into());}
+        let bytes=std::slice::from_raw_parts(result.pbData,result.cbData as usize).to_vec();
+        let _=LocalFree(Some(HLOCAL(result.pbData.cast())));
+        Ok(bytes)
+    }
+}
+
 /// UAC adapter backed by the process token and ShellExecuteExW.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct Win32Elevation;

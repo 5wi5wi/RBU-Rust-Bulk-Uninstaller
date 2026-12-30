@@ -1,16 +1,14 @@
 use std::collections::{BTreeMap, HashMap};
-use std::path::{Component, Path};
+use std::path::Path;
 
-use crate::model::{
-    AppEntry, AppSource, Architecture, CertificateStatus, InstallerType, QuietSupport,
-};
+use crate::model::{AppEntry, AppSource, Architecture, InstallerType};
 use crate::util::{normalize_name_key, normalize_path_key};
 
 /// Merge applications that describe the same installation.
 ///
 /// Entries are grouped by MSI product code, a specific install location, or
 /// the `(name, publisher, version)` triplet. The entry with the highest source
-/// priority becomes canonical and missing fields are filled from the others.
+/// priority supplies one execution record. Only presentation metadata is combined.
 pub fn dedupe(apps: Vec<AppEntry>) -> Vec<AppEntry> {
     if apps.len() < 2 {
         return apps;
@@ -39,7 +37,7 @@ pub fn dedupe(apps: Vec<AppEntry>) -> Vec<AppEntry> {
     let mut groups = {
         let mut groups = UnionFind::new(apps.len());
         let mut product_codes: HashMap<String, usize> = HashMap::with_capacity(apps.len());
-        let mut locations: HashMap<&str, usize> = HashMap::with_capacity(apps.len());
+        let mut locations: HashMap<(&str, &str), usize> = HashMap::with_capacity(apps.len());
         let mut identities: HashMap<(&str, &str, &str), usize> = HashMap::with_capacity(apps.len());
         let mut name_versions: HashMap<(&str, &str), Vec<usize>> = HashMap::new();
 
@@ -62,7 +60,7 @@ pub fn dedupe(apps: Vec<AppEntry>) -> Vec<AppEntry> {
             }
 
             if let Some(location) = mergeable_locations[index].as_deref() {
-                match locations.entry(location) {
+                match locations.entry((location, &keys[index].0)) {
                     std::collections::hash_map::Entry::Occupied(entry) => {
                         groups.union(index, *entry.get());
                     }
@@ -119,15 +117,93 @@ pub fn dedupe(apps: Vec<AppEntry>) -> Vec<AppEntry> {
     for (index, app) in apps.into_iter().enumerate() {
         buckets.entry(groups.find(index)).or_default().push(app);
     }
-    buckets.into_values().map(merge_group).collect()
+    // Check whole components, not just the two rows that produced an edge.
+    // A row with unknown architecture/path must not bridge incompatible installs.
+    let mut result = Vec::new();
+    for mut rows in buckets.into_values() {
+        if rows.len() == 1 || !compatible_group(&rows) {
+            result.append(&mut rows);
+        } else {
+            result.push(merge_group(rows));
+        }
+    }
+    result
+}
+
+fn compatible_group(rows: &[AppEntry]) -> bool {
+    fn consistent<T: PartialEq>(mut values: impl Iterator<Item = T>) -> bool {
+        let Some(first) = values.next() else {
+            return true;
+        };
+        values.all(|other| other == first)
+    }
+    if !consistent(
+        rows.iter()
+            .filter_map(|a| a.install_location.as_deref().map(normalize_path_key)),
+    ) || !consistent(
+        rows.iter()
+            .map(|a| a.architecture)
+            .filter(|a| *a != Architecture::Neutral),
+    ) || !consistent(rows.iter().filter_map(msi_product_code))
+    {
+        return false;
+    }
+    // Hidden MSI records may describe the payload of a visible Burn bundle.
+    // They can restrict safety but never supply its commands or registration.
+    let visible = rows.iter().filter(|a| !a.is_system_component);
+    if !consistent(visible.clone().filter_map(|a| a.registry_key.as_ref()))
+        || !consistent(
+            rows.iter()
+                .filter(|a| a.is_system_component)
+                .filter_map(|a| a.registry_key.as_ref()),
+        )
+    {
+        return false;
+    }
+    let defined = |s: &str| !s.trim().is_empty();
+    if !consistent(
+        visible
+            .clone()
+            .filter_map(|a| a.publisher.as_deref())
+            .filter(|s| defined(s))
+            .map(normalize_name_key),
+    ) || !consistent(
+        visible
+            .clone()
+            .filter_map(|a| a.version.as_deref())
+            .filter(|s| defined(s))
+            .map(str::trim),
+    ) {
+        return false;
+    }
+    if rows.iter().all(|a| msi_product_code(a).is_some()) {
+        return true;
+    }
+    let executable = visible.filter(|a| {
+        a.uninstaller_command()
+            .is_some_and(|s| !crate::util::is_launcher_protocol(s))
+    });
+    consistent(executable.map(|a| (&a.uninstall_string, &a.quiet_uninstall_string)))
 }
 
 fn merge_group(mut group: Vec<AppEntry>) -> AppEntry {
+    let same_msi = group.iter().all(|a| msi_product_code(a).is_some());
     group.sort_by(|a, b| {
         // A visible, user-facing entry is the app's primary identity. Hidden
         // SystemComponent/update registrations only enrich it with metadata.
         a.is_system_component
             .cmp(&b.is_system_component)
+            .then_with(|| {
+                let concrete = |a: &AppEntry| {
+                    a.uninstaller_command()
+                        .is_some_and(|s| !crate::util::is_launcher_protocol(s))
+                };
+                if same_msi {
+                    std::cmp::Ordering::Equal
+                } else {
+                    concrete(b).cmp(&concrete(a))
+                }
+            })
             .then_with(|| source_priority(b.source).cmp(&source_priority(a.source)))
             .then_with(|| a.id.cmp(&b.id))
     });
@@ -139,7 +215,6 @@ fn merge_group(mut group: Vec<AppEntry>) -> AppEntry {
             || app.source == AppSource::Msi
             || app.installer_type == InstallerType::Msi
     });
-    let visible_winner = !all_system_components;
     let mut merged = group[0].clone();
     // The MSI provider falls back to the raw `{GUID}` product code when the
     // Windows Installer API reports no name; another member of the group (a
@@ -155,10 +230,6 @@ fn merge_group(mut group: Vec<AppEntry>) -> AppEntry {
     }
 
     for other in group.iter().skip(1) {
-        // Behavior-bearing fields of a hidden SystemComponent correlate must
-        // never replace the visible winner's uninstaller or safety class.
-        let hidden_system_correlate = visible_winner && other.is_system_component;
-
         fill(&mut merged.publisher, &other.publisher);
         fill(&mut merged.version, &other.version);
         if other.install_date.is_some()
@@ -168,7 +239,11 @@ fn merge_group(mut group: Vec<AppEntry>) -> AppEntry {
             merged.install_date = other.install_date;
             merged.install_date_estimated = other.install_date_estimated;
         }
-        fill(&mut merged.install_location, &other.install_location);
+        // Preserve the established visible Burn / hidden MSI display, which
+        // is always ineligible for Force. Do not infer a directory for other commands.
+        if group_has_msi_registration && other.is_system_component && !merged.is_system_component {
+            fill(&mut merged.install_location, &other.install_location);
+        }
         fill(&mut merged.display_icon, &other.display_icon);
         fill(&mut merged.provider_icon, &other.provider_icon);
         fill(&mut merged.custom_note, &other.custom_note);
@@ -178,29 +253,6 @@ fn merge_group(mut group: Vec<AppEntry>) -> AppEntry {
                 (Some(a), Some(b)) => Some(a.max(b)),
                 (None, size) | (size, None) => size,
             };
-        if merged.architecture == Architecture::Neutral
-            && other.architecture != Architecture::Neutral
-        {
-            merged.architecture = other.architecture;
-        }
-
-        if !hidden_system_correlate {
-            fill(&mut merged.uninstall_string, &other.uninstall_string);
-            fill(
-                &mut merged.quiet_uninstall_string,
-                &other.quiet_uninstall_string,
-            );
-            merge_quiet_support(&mut merged.quiet_support, other.quiet_support);
-            fill(&mut merged.registry_key, &other.registry_key);
-
-            if installer_priority(other.installer_type) > installer_priority(merged.installer_type)
-            {
-                merged.installer_type = other.installer_type;
-            }
-            if merged.certificate_status == CertificateStatus::Unchecked {
-                merged.certificate_status = other.certificate_status;
-            }
-        }
     }
 
     merged.is_system_component = all_system_components;
@@ -214,23 +266,7 @@ fn merge_group(mut group: Vec<AppEntry>) -> AppEntry {
         merged.source = game.source;
     }
 
-    // A launcher protocol URI is a fallback, not a real uninstaller. Prefer the
-    // concrete command contributed by another member of the merged group.
-    if merged
-        .uninstall_string
-        .as_deref()
-        .is_some_and(crate::util::is_launcher_protocol)
-    {
-        if let Some(command) = group
-            .iter()
-            .filter(|app| !app.is_system_component || !visible_winner)
-            .filter_map(|app| app.uninstall_string.as_deref())
-            .find(|command| !crate::util::is_launcher_protocol(command))
-        {
-            merged.uninstall_string = Some(command.to_owned());
-        }
-    }
-
+    merged.originals = Some(group.into());
     merged
 }
 
@@ -283,39 +319,6 @@ fn source_priority(source: AppSource) -> u8 {
     }
 }
 
-fn merge_quiet_support(current: &mut QuietSupport, candidate: QuietSupport) {
-    if quiet_support_rank(candidate) > quiet_support_rank(*current) {
-        *current = candidate;
-    }
-}
-
-fn quiet_support_rank(support: QuietSupport) -> u8 {
-    match support {
-        QuietSupport::Supported => 3,
-        QuietSupport::Uncertain => 2,
-        QuietSupport::Unsupported => 1,
-        QuietSupport::Unknown => 0,
-    }
-}
-
-fn installer_priority(installer: InstallerType) -> u8 {
-    match installer {
-        InstallerType::Msi => 12,
-        InstallerType::Burn => 11,
-        InstallerType::InnoSetup => 10,
-        InstallerType::Nsis => 9,
-        InstallerType::InstallShield => 8,
-        InstallerType::Squirrel => 7,
-        InstallerType::AppX => 6,
-        InstallerType::Winget => 5,
-        InstallerType::Chocolatey => 4,
-        InstallerType::Scoop => 3,
-        InstallerType::Steam => 2,
-        InstallerType::Portable => 1,
-        InstallerType::Unknown => 0,
-    }
-}
-
 fn mergeable_location(path: &Path) -> Option<String> {
     let key = normalize_path_key(path);
     const GENERIC_LOCATIONS: [&str; 6] = [
@@ -329,9 +332,9 @@ fn mergeable_location(path: &Path) -> Option<String> {
     if GENERIC_LOCATIONS.contains(&key.as_str()) {
         return None;
     }
-    let named_components = path
-        .components()
-        .filter(|component| matches!(component, Component::Normal(_)))
+    let named_components = key
+        .split('\\')
+        .filter(|part| !part.is_empty() && !part.ends_with(':'))
         .count();
     (named_components >= 2).then_some(key)
 }
@@ -784,5 +787,46 @@ mod tests {
 
         let merged = dedupe(vec![visible, msi]);
         assert_eq!(merged.len(), 2);
+    }
+
+    #[test]
+    fn astra_two_architectures() {
+        let mut a = AppEntry::new("a", "Demo", AppSource::Registry);
+        a.version = Some("1.0".into());
+        a.publisher = Some("Publisher".into());
+        let mut b = a.clone();
+        b.id = "b".into();
+        a.architecture = Architecture::X64;
+        b.architecture = Architecture::X86;
+        a.install_location = Some("C:/Program Files/Demo".into());
+        b.install_location = Some("C:/Program Files (x86)/Demo".into());
+        a.uninstall_string = Some("a.exe".into());
+        b.quiet_uninstall_string = Some("b.exe /S".into());
+        let mut bridge = a.clone();
+        bridge.id = "bridge".into();
+        bridge.architecture = Architecture::Neutral;
+        bridge.install_location = None;
+        bridge.uninstall_string = None;
+        for input in [
+            vec![a.clone(), b.clone()],
+            vec![b.clone(), a.clone()],
+            vec![bridge.clone(), b.clone(), a.clone()],
+            vec![a.clone(), bridge, b.clone()],
+        ] {
+            let list = dedupe(input);
+            assert!(list.contains(&a));
+            assert!(list.contains(&b));
+        }
+    }
+
+    #[test]
+    fn astra_two_shared_products() {
+        let mut a = AppEntry::new("a", "Editor", AppSource::Registry);
+        let mut b = AppEntry::new("b", "Viewer", AppSource::Registry);
+        a.install_location = Some("C:/Program Files/AcmeSuite".into());
+        b.install_location = a.install_location.clone();
+        a.uninstall_string = Some("editor.exe".into());
+        b.uninstall_string = Some("viewer.exe".into());
+        assert_eq!(dedupe(vec![a, b]).len(), 2);
     }
 }

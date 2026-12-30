@@ -522,6 +522,15 @@ impl CleanupEngine {
                 JunkKind::UninstallRegistryKey => RegistryRole::UninstallKey,
                 _ => RegistryRole::AppKey,
             };
+            // The uninstall key may have been reused while backup was running.
+            if role == RegistryRole::UninstallKey && app.originals.is_some() {
+                if let Err(message) =
+                    crate::providers::registry::verify_registration(app, self.registry.as_ref())
+                {
+                    report.results.push(skip(candidate, &message));
+                    continue;
+                }
+            }
             let recheck = safety.assess_registry(app, key, role);
             if recheck.hard_blocked {
                 report.results.push(skip(

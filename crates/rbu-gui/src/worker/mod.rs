@@ -58,7 +58,14 @@ pub enum GuiCommand {
     LoadWindowsComponent {
         source: AppSource,
     },
+    ReviewForce {
+        request: u64,
+        apps: Vec<AppEntry>,
+    },
     StartUninstall {
+        targets:Vec<AppEntry>,
+        approved:Option<WizardOptions>,
+        review: Option<u64>,
         app_ids: Vec<String>,
         options: WizardOptions,
     },
@@ -223,6 +230,10 @@ pub enum GuiEvent {
         failures: Vec<StartupMutationFailure>,
     },
     Queue(QueueEvent),
+    ForceReviewed {
+        request: u64,
+        result: Result<BTreeMap<String, String>, String>,
+    },
     UninstallFailed(String),
     /// A Force-mode app was skipped because its pre-uninstall hook failed.
     HookAppFailed {
@@ -403,22 +414,12 @@ fn same_removed_entry(
     force: bool,
     fs: &dyn FileSystem,
 ) -> bool {
-    current.id == removed.id
-        && current.source == removed.source
-        && current.version == removed.version
-        && current.registry_key == removed.registry_key
-        && current.install_location == removed.install_location
-        && current.uninstall_string == removed.uninstall_string
-        && current.quiet_uninstall_string == removed.quiet_uninstall_string
+    current.same_target(removed)
         && (force || (current.uninstall_string.is_some() && is_dead_registry_entry(current, fs)))
 }
 
 fn complete_inventory(report: rbu_core::DiscoveryReport) -> Result<Vec<AppEntry>, String> {
-    if report.apps.is_empty() || !report.failures.is_empty() {
-        Err("RBU could not check every app source. Rescan Applications before searching for leftovers.".into())
-    } else {
-        Ok(report.apps)
-    }
+    report.into_owners()
 }
 
 fn find_removed_data(
@@ -447,6 +448,7 @@ fn run_worker(ctx: Context, commands: Receiver<GuiCommand>, events: Sender<GuiEv
         runtime.fs.clone(),
     );
     let mut enrichment_generation: u64 = 0;
+    let mut force_review = None;
     let state_path = state_path();
     let history_path = state_path.with_file_name(HISTORY_FILE);
     let mut warnings = runtime.warnings();
@@ -479,7 +481,9 @@ fn run_worker(ctx: Context, commands: Receiver<GuiCommand>, events: Sender<GuiEv
 
     let mut last_apps: Vec<AppEntry> = Vec::new();
     let mut cleanup_context: Option<CleanupContext> = None;
-    let discovery_loaded = true;
+    // Retain the exact snapshots sent to the modal. A new application
+    // generation invalidates any outstanding approval.
+    let mut folder_review: Option<(u64, ProgramFilesReport)> = None;
     scan(
         &runtime,
         &ctx,
@@ -490,7 +494,6 @@ fn run_worker(ctx: Context, commands: Receiver<GuiCommand>, events: Sender<GuiEv
         &mut enrichment_generation,
         false,
     );
-    let _ = discovery_loaded;
 
     // Initial history snapshot and updater-temp cleanup run after the first
     // scan so the app list and background enrichment are started immediately.
@@ -679,11 +682,7 @@ fn run_worker(ctx: Context, commands: Receiver<GuiCommand>, events: Sender<GuiEv
             }
             GuiCommand::FindLeftovers(name) => {
                 cleanup_context = None;
-                let scan = if discovery_loaded {
-                    find_removed_data(&runtime, &name)
-                } else {
-                    Err("Wait for the application scan to finish.".to_owned())
-                };
+                let scan = find_removed_data(&runtime, &name);
                 let report = match scan {
                     Ok((app, report, remaining)) => {
                         cleanup_context = Some(CleanupContext {
@@ -715,38 +714,62 @@ fn run_worker(ctx: Context, commands: Receiver<GuiCommand>, events: Sender<GuiEv
                 );
             }
             GuiCommand::ScanProgramFilesCleanup => {
-                if !discovery_loaded {
-                    emit(
-                        &ctx,
-                        &events,
-                        GuiEvent::ProgramFilesFailed(
-                            "Wait for the application scan to finish before cleaning Program Files"
-                                .into(),
-                        ),
-                    );
-                    continue;
-                }
-                let report = ProgramFilesScanner::new(runtime.fs.clone(), &runtime.paths)
-                    .with_services(runtime.registry.clone())
-                    .scan(&last_apps);
+                folder_review = None;
+                let report = match runtime.discovery.discover().into_owners() {
+                    Ok(owners) => ProgramFilesScanner::new(runtime.fs.clone(), &runtime.paths)
+                        .with_services(runtime.registry.clone())
+                        .scan(&owners),
+                    Err(message) => {
+                        emit(&ctx, &events, GuiEvent::ProgramFilesFailed(message));
+                        continue;
+                    }
+                };
+                folder_review = Some((enrichment_generation, report.clone()));
                 emit(&ctx, &events, GuiEvent::ProgramFilesReady(report));
             }
             GuiCommand::DeleteProgramFilesFolders { paths } => {
-                if !discovery_loaded {
+                let Some((_, reviewed)) = folder_review
+                    .take()
+                    .filter(|(generation, _)| *generation == enrichment_generation)
+                else {
                     emit(
                         &ctx,
                         &events,
                         GuiEvent::ProgramFilesFailed(
-                            "Wait for the application scan to finish before deleting folders"
-                                .into(),
+                            "Application list changed. Scan folders again.".into(),
+                        ),
+                    );
+                    continue;
+                };
+                let selected: Vec<_> = reviewed
+                    .candidates
+                    .into_iter()
+                    .filter(|item| {
+                        paths.contains(&item.path) && crate::state::tools::is_selectable(item)
+                    })
+                    .collect();
+                if selected.len() != paths.len() || selected.is_empty() {
+                    emit(
+                        &ctx,
+                        &events,
+                        GuiEvent::ProgramFilesFailed(
+                            "Selection unavailable. Scan folders again.".into(),
                         ),
                     );
                     continue;
                 }
-                let deletions = delete_program_files(&runtime, &last_apps, &paths);
+                let owners = match runtime.discovery.discover().into_owners() {
+                    Ok(owners) => owners,
+                    Err(message) => {
+                        emit(&ctx, &events, GuiEvent::ProgramFilesFailed(message));
+                        continue;
+                    }
+                };
+                let deletions = delete_program_files(&runtime, &owners, &selected);
                 let report = ProgramFilesScanner::new(runtime.fs.clone(), &runtime.paths)
                     .with_services(runtime.registry.clone())
-                    .scan(&last_apps);
+                    .scan(&owners);
+                folder_review = Some((enrichment_generation, report.clone()));
                 emit(
                     &ctx,
                     &events,
@@ -862,7 +885,45 @@ fn run_worker(ctx: Context, commands: Receiver<GuiCommand>, events: Sender<GuiEv
                     },
                 );
             }
-            GuiCommand::StartUninstall { app_ids, options } => {
+            GuiCommand::ReviewForce { request, apps } => {
+                force_review = None;
+                let result = runtime
+                    .discovery
+                    .discover()
+                    .into_owners()
+                    .and_then(|owners| {
+                        let mut trees = std::collections::HashMap::new();
+                        let mut details = BTreeMap::new();
+                        for app in &apps {
+                            let tree = rbu_core::force::review_force(
+                                app,
+                                &owners,
+                                runtime.fs.as_ref(),
+                                &runtime.paths,
+                                &protected_ids,
+                            )
+                            .map_err(|why| format!("{} — {why}", app.display_name))?;
+                            details.insert(
+                                app.id.clone(),
+                                format!(
+                                    "{} files. {}",
+                                    tree.entries.len() as u64 - tree.subfolders,
+                                    rbu_core::force::executable_summary(&tree)
+                                ),
+                            );
+                            trees.insert(app.id.clone(), tree);
+                        }
+                        force_review = Some((request, enrichment_generation, apps, trees));
+                        Ok(details)
+                    });
+                emit(&ctx, &events, GuiEvent::ForceReviewed { request, result });
+            }
+            GuiCommand::StartUninstall {
+                targets,approved,
+                app_ids,
+                options,
+                review,
+            } => {
                 let apps: Vec<AppEntry> = app_ids
                     .iter()
                     .filter_map(|id| last_apps.iter().find(|app| &app.id == id).cloned())
@@ -875,7 +936,40 @@ fn run_worker(ctx: Context, commands: Receiver<GuiCommand>, events: Sender<GuiEv
                     );
                     continue;
                 }
+                let live=runtime.discovery.discover();
+                if (options.needs_command_review() && approved.as_ref()!=Some(&options))
+                    || apps.len()!=app_ids.len() || apps.len()!=targets.len()
+                    || live.check_owners().is_err()
+                    || apps.iter().zip(&targets).any(|(app,selected)|{
+                        let mut matches=live.apps.iter().filter(|row|row.id==app.id);
+                        protected_ids.contains(&app.id) || !app.same_target(selected)
+                        || !matches.next().is_some_and(|row|app.same_target(row)) || matches.next().is_some()
+                    }){
+                    emit(&ctx,&events,GuiEvent::UninstallFailed("Selection, protection, inventory or commands changed. Rescan and review before starting.".into()));
+                    continue;
+                }
                 if options.mode == UninstallMode::Force {
+                    let Some((_, _, _, trees)) =
+                        force_review
+                            .take()
+                            .filter(|(request, generation, selected, _)| {
+                                Some(*request) == review
+                                    && *generation == enrichment_generation
+                                    && apps.len() == app_ids.len()
+                                    && apps.len() == selected.len()
+                                    && apps.iter().zip(selected).all(|(a, b)| a.same_target(b))
+                            })
+                    else {
+                        emit(
+                            &ctx,
+                            &events,
+                            GuiEvent::UninstallFailed(
+                                "Selection or inventory changed. Review Force Uninstall again."
+                                    .into(),
+                            ),
+                        );
+                        continue;
+                    };
                     // Force Uninstall never launches a native uninstaller, but
                     // it runs through its own cancellable queue so Abort and
                     // Terminate Hung stay live during Force hooks and removal.
@@ -932,6 +1026,7 @@ fn run_worker(ctx: Context, commands: Receiver<GuiCommand>, events: Sender<GuiEv
                     let startup_before = runtime.startup.list().entries;
                     let (queue, queue_events) =
                         ForceQueue::new(eligible, installed_apps, force_options, force_deps);
+                    let queue = queue.with_review(runtime.discovery.clone(), trees);
                     let handle = thread::spawn(move || queue.run());
                     active = Some(ActiveQueue {
                         startup_before,
@@ -1218,7 +1313,33 @@ fn run_worker(ctx: Context, commands: Receiver<GuiCommand>, events: Sender<GuiEv
                         }
                     }
                 } else {
-                    &context.remaining
+                    // For a real cleanup use the live owner set, including any
+                    // reinstallation, even if it reused the old registry ID.
+                    match runtime.discovery.discover().into_owners() {
+                        Ok(mut apps) => {
+                            if let Some(live) = apps.iter().find(|app| {
+                                context.uninstalled.iter().any(|old| {
+                                    old.id == app.id
+                                        && !same_removed_entry(app, old, false, runtime.fs.as_ref())
+                                })
+                            }) {
+                                emit(&ctx,&events,GuiEvent::CleanupFailed(format!(
+                                    "{} is registered again or has changed. Scan again before cleanup.", live.display_name)));
+                                continue;
+                            }
+                            apps.retain(|app| {
+                                !context.uninstalled.iter().any(|old| {
+                                    same_removed_entry(app, old, false, runtime.fs.as_ref())
+                                })
+                            });
+                            refreshed = apps;
+                            &refreshed
+                        }
+                        Err(message) => {
+                            emit(&ctx, &events, GuiEvent::CleanupFailed(message));
+                            continue;
+                        }
+                    }
                 };
                 let min_confidence = selected
                     .iter()
@@ -1423,6 +1544,26 @@ fn run_worker(ctx: Context, commands: Receiver<GuiCommand>, events: Sender<GuiEv
                     .iter()
                     .filter_map(|id| last_apps.iter().find(|app| &app.id == id).cloned())
                     .collect();
+                let current = runtime.discovery.discover();
+                if let Err(message) = current.check_registry() {
+                    emit(&ctx, &events, GuiEvent::OperationFailed(message));
+                    continue;
+                }
+                if apps.len() != app_ids.len()
+                    || !apps
+                        .iter()
+                        .all(|app| current.apps.iter().any(|row| row.same_target(app)))
+                {
+                    emit(
+                        &ctx,
+                        &events,
+                        GuiEvent::OperationFailed(
+                            "Registration changed. Rescan Applications before removing entries."
+                                .into(),
+                        ),
+                    );
+                    continue;
+                }
                 let Some(backup_root) = runtime.dead_registry_backup_root() else {
                     emit(
                         &ctx,
@@ -1586,14 +1727,15 @@ fn discard_prepared_update(slot: &Mutex<Option<PreparedUpdate>>) {
 fn delete_program_files(
     runtime: &GuiRuntime,
     remaining: &[AppEntry],
-    paths: &[PathBuf],
+    targets: &[rbu_core::ProgramFilesCandidate],
 ) -> Vec<FolderDeletion> {
     // The scanner owns the direct-child, reparse-point and unclaimed checks, so
     // the GUI and the CLI cannot drift apart about what may be deleted.
     ProgramFilesScanner::new(runtime.fs.clone(), &runtime.paths)
         .with_services(runtime.registry.clone())
-        .delete(
-            paths,
+        .delete_reviewed(
+            targets,
+            ConfidenceLevel::Questionable,
             remaining,
             runtime.remover.as_ref(),
             DeleteMode::RecycleBin,
@@ -1887,6 +2029,10 @@ fn signature_failure(app_id: String, message: String) -> GuiEvent {
 /// so no spinner is stranded; everything else stays a generic failure.
 fn busy_rejection(command: GuiCommand, message: &str) -> GuiEvent {
     match command {
+        GuiCommand::ReviewForce { request, .. } => GuiEvent::ForceReviewed {
+            request,
+            result: Err(message.to_owned()),
+        },
         GuiCommand::RemoveLinkedStartup { .. } => GuiEvent::CleanupFailed(message.to_owned()),
         GuiCommand::VerifySignature { app_id } => signature_failure(app_id, message.to_owned()),
         GuiCommand::ResolveWindowTarget => GuiEvent::WindowTargetResolved {

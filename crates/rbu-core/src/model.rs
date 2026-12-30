@@ -168,6 +168,10 @@ pub struct AppEntry {
     pub provider_icon: Option<String>,
     pub registry_key: Option<RegistryKey>,
     pub custom_note: Option<String>,
+    /// Original provider rows, before grouping and synthesized quiet commands.
+    /// Used for ownership and revalidation only. Never accept these from JSON.
+    #[serde(skip)]
+    pub(crate) originals: Option<std::sync::Arc<[AppEntry]>>,
 }
 
 impl AppEntry {
@@ -210,7 +214,42 @@ impl AppEntry {
             provider_icon: None,
             registry_key: None,
             custom_note: None,
+            originals: None,
         }
+    }
+
+    pub(crate) fn owners(&self) -> &[Self] {
+        self.originals
+            .as_deref()
+            .unwrap_or_else(|| std::slice::from_ref(self))
+    }
+
+    /// Compare operation identity, ignoring background size, icon and signature updates.
+    pub fn same_target(&self, other: &Self) -> bool {
+        self.matches_row(other)
+            && self.owners().len() == other.owners().len()
+            && self.owners().iter().all(|row| {
+                other
+                    .owners()
+                    .iter()
+                    .any(|current| row.matches_row(current))
+            })
+    }
+
+    pub fn matches_row(&self, other: &Self) -> bool {
+        self.id == other.id
+            && self.source == other.source
+            && self.display_name == other.display_name
+            && self.publisher == other.publisher
+            && self.version == other.version
+            && self.registry_key == other.registry_key
+            && self.install_location == other.install_location
+            && self.architecture == other.architecture
+            && self.uninstall_string == other.uninstall_string
+            && self.quiet_uninstall_string == other.quiet_uninstall_string
+            && self.installer_type == other.installer_type
+            && self.is_system_component == other.is_system_component
+            && self.msi_registered == other.msi_registered
     }
 
     /// The command RBU would actually run, preferring the silent form.
@@ -307,6 +346,50 @@ fn app_path_drive(path: &std::path::Path) -> Option<char> {
 pub struct DiscoveryReport {
     pub apps: Vec<AppEntry>,
     pub failures: Vec<ProviderFailure>,
+}
+
+impl DiscoveryReport {
+    pub fn check_registry(&self) -> Result<(), String> {
+        if self
+            .failures
+            .iter()
+            .any(|failure| failure.provider == "registry")
+        {
+            return Err(
+                "Registry scan incomplete. Rescan Applications before removing entries.".into(),
+            );
+        }
+        Ok(())
+    }
+
+    /// Optional OS components have no application-directory ownership. Treat
+    /// unknown sources conservatively and keep the readable rows for display.
+    pub fn check_owners(&self) -> Result<(), String> {
+        let missing: Vec<_> = self
+            .failures
+            .iter()
+            .filter(|f| !matches!(f.provider.as_str(), "windows-feature" | "windows-update"))
+            .map(|f| f.provider.as_str())
+            .collect();
+        if !missing.is_empty() {
+            return Err(format!(
+                "Incomplete application inventory ({}). Rescan Applications before cleanup.",
+                missing.join(", ")
+            ));
+        }
+        if self.apps.is_empty() {
+            return Err(
+                "No installed applications could be verified. Rescan Applications before cleanup."
+                    .into(),
+            );
+        }
+        Ok(())
+    }
+
+    pub fn into_owners(self) -> Result<Vec<AppEntry>, String> {
+        self.check_owners()?;
+        Ok(self.apps)
+    }
 }
 
 /// A provider that failed without aborting the rest of discovery.
@@ -475,5 +558,28 @@ mod tests {
         let value = serde_json::to_value(&app).unwrap();
         assert!(value.get("disk_usage").is_none());
         assert_eq!(value["estimated_size_bytes"], 120_202_633_974u64);
+    }
+
+    #[test]
+    fn ownership_requires_application_sources_and_original_rows() {
+        let mut row = AppEntry::new("a", "Example", AppSource::Registry);
+        let mut changed = row.clone();
+        changed.quiet_uninstall_string = Some("new.exe /S".into());
+        let mut current = row.clone();
+        current.originals = Some(std::sync::Arc::from([changed]));
+        row.originals = Some(std::sync::Arc::from([row.clone()]));
+        assert!(!row.same_target(&current));
+        let mut report = DiscoveryReport {
+            apps: vec![row],
+            failures: vec![ProviderFailure {
+                provider: "windows-update".into(),
+                message: "offline".into(),
+            }],
+        };
+        assert!(report.check_owners().is_ok());
+        assert!(report.check_registry().is_ok());
+        report.failures[0].provider = "registry".into();
+        assert!(report.check_registry().is_err());
+        assert!(report.into_owners().is_err());
     }
 }
