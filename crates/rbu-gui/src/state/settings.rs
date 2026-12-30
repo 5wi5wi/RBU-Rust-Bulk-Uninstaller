@@ -367,6 +367,9 @@ pub struct PersistedState {
     /// Opt-in per-user Explorer "Uninstall with RBU" context menu (HKCU only).
     #[serde(default)]
     pub context_menu_enabled: bool,
+    /// Opt-in: automatically request administrator privileges on every launch.
+    #[serde(default)]
+    pub run_as_admin_by_default: bool,
 }
 
 impl PersistedState {
@@ -447,6 +450,7 @@ impl Default for PersistedState {
             onboarding_completed: false,
             app_tags: BTreeMap::new(),
             context_menu_enabled: false,
+            run_as_admin_by_default: false,
         }
     }
 }
@@ -1529,5 +1533,25 @@ mod tests {
         assert!(loaded.warning.is_none());
         assert_eq!(loaded.state, state);
         assert_eq!(loaded.state.column_order, custom_order);
+    }
+
+    #[test]
+    fn run_as_admin_by_default_defaults_to_false_for_legacy_state_and_roundtrips() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("gui-state.json");
+        std::fs::write(&path, r#"{"version":1}"#).unwrap();
+        let legacy = load_for_test(&path);
+        assert!(legacy.warning.is_none());
+        assert!(!legacy.state.run_as_admin_by_default);
+
+        let state = PersistedState {
+            run_as_admin_by_default: true,
+            ..PersistedState::default()
+        };
+        save_for_test(&path, &state).unwrap();
+        let loaded = load_for_test(&path);
+        assert!(loaded.warning.is_none());
+        assert_eq!(loaded.state, state);
+        assert!(loaded.state.run_as_admin_by_default);
     }
 }

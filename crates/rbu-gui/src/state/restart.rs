@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 use rbu_core::{AppEntry, ElevationError, ElevationService};
 use serde::{Deserialize, Serialize};
 
+use crate::state::cli_args::{CliArgs, NO_AUTO_ELEVATE_FLAG, TARGET_FLAG};
 use crate::state::filters::Filters;
 use crate::state::settings::{Tab, ThemeSetting};
 use crate::state::sort::SortSpec;
@@ -12,6 +13,52 @@ use crate::state::view_model::AppListModel;
 use crate::state::wizard::{WizardOptions, WizardState, WizardStep};
 
 pub const RESTORE_FLAG: &str = "--restore-state";
+
+/// Result of attempting automatic startup elevation when the user enabled
+/// "Always launch as administrator".
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AutoElevateOutcome {
+    /// Already elevated, disabled by preference, or suppressed by a launch flag.
+    NotNeeded,
+    /// Elevated sibling process was launched; the current unelevated process should exit.
+    Elevated,
+    /// User dismissed the UAC prompt; continue running unelevated.
+    Cancelled,
+    /// Elevation could not be started; continue running unelevated with a notice.
+    Failed(String),
+}
+
+/// Relaunch `program` with administrator rights before the GUI window opens
+/// when the user opted into automatic elevation.
+///
+/// Always forwards `--no-auto-elevate` so a restricted environment where the
+/// child still lands unelevated can never enter an infinite relaunch loop.
+pub fn try_auto_elevate(
+    run_as_admin_by_default: bool,
+    args: &CliArgs,
+    program: &Path,
+    elevation: &dyn ElevationService,
+) -> AutoElevateOutcome {
+    if !run_as_admin_by_default
+        || args.no_auto_elevate
+        || args.restore_state.is_some()
+        || args.fixture
+        || args.render_screens.is_some()
+        || elevation.is_elevated()
+    {
+        return AutoElevateOutcome::NotNeeded;
+    }
+    let mut forward = vec![NO_AUTO_ELEVATE_FLAG.to_owned()];
+    if let Some(target) = &args.target_path {
+        forward.push(TARGET_FLAG.to_owned());
+        forward.push(target.to_string_lossy().into_owned());
+    }
+    match elevation.spawn_elevated(program, &forward) {
+        Ok(()) => AutoElevateOutcome::Elevated,
+        Err(ElevationError::Cancelled) => AutoElevateOutcome::Cancelled,
+        Err(error) => AutoElevateOutcome::Failed(error.to_string()),
+    }
+}
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -469,5 +516,135 @@ mod tests {
         apply_after_scan(&mut model, &mut wizard, &mut pending);
         assert!(!wizard.open);
         assert!(pending.is_none());
+    }
+
+    #[test]
+    fn auto_elevate_respects_preference_guards_and_forwards_target_path() {
+        struct ElevatedMock {
+            elevated: bool,
+            result: Result<(), ElevationError>,
+            calls: Mutex<Vec<(PathBuf, Vec<String>)>>,
+        }
+        impl ElevationService for ElevatedMock {
+            fn is_elevated(&self) -> bool {
+                self.elevated
+            }
+            fn relaunch_elevated(&self, _: &Path, _: &[String]) -> Result<(), ElevationError> {
+                unreachable!()
+            }
+            fn spawn_elevated(
+                &self,
+                program: &Path,
+                args: &[String],
+            ) -> Result<(), ElevationError> {
+                self.calls
+                    .lock()
+                    .unwrap()
+                    .push((program.to_path_buf(), args.to_vec()));
+                self.result.clone()
+            }
+        }
+
+        let program = PathBuf::from(r"C:\RBU\rbu-gui.exe");
+        let plain = CliArgs::default();
+
+        // Disabled preference -> NotNeeded.
+        let mock = ElevatedMock {
+            elevated: false,
+            result: Ok(()),
+            calls: Mutex::new(Vec::new()),
+        };
+        assert_eq!(
+            try_auto_elevate(false, &plain, &program, &mock),
+            AutoElevateOutcome::NotNeeded
+        );
+        assert!(mock.calls.lock().unwrap().is_empty());
+
+        // Already elevated -> NotNeeded.
+        let mock = ElevatedMock {
+            elevated: true,
+            result: Ok(()),
+            calls: Mutex::new(Vec::new()),
+        };
+        assert_eq!(
+            try_auto_elevate(true, &plain, &program, &mock),
+            AutoElevateOutcome::NotNeeded
+        );
+
+        // --no-auto-elevate, --restore-state, --fixture, and --render-screens suppress relaunch.
+        for suppressed in [
+            CliArgs {
+                no_auto_elevate: true,
+                ..CliArgs::default()
+            },
+            CliArgs {
+                restore_state: Some(PathBuf::from(r"C:\tmp\state.json")),
+                ..CliArgs::default()
+            },
+            CliArgs {
+                fixture: true,
+                ..CliArgs::default()
+            },
+            CliArgs {
+                render_screens: Some(PathBuf::from(r"C:\tmp\shots")),
+                ..CliArgs::default()
+            },
+        ] {
+            let mock = ElevatedMock {
+                elevated: false,
+                result: Ok(()),
+                calls: Mutex::new(Vec::new()),
+            };
+            assert_eq!(
+                try_auto_elevate(true, &suppressed, &program, &mock),
+                AutoElevateOutcome::NotNeeded
+            );
+            assert!(mock.calls.lock().unwrap().is_empty());
+        }
+
+        // Enabled + unelevated with target path -> forwards both flags and returns Elevated.
+        let with_target = CliArgs {
+            target_path: Some(PathBuf::from(r"C:\Apps\Demo.exe")),
+            ..CliArgs::default()
+        };
+        let mock = ElevatedMock {
+            elevated: false,
+            result: Ok(()),
+            calls: Mutex::new(Vec::new()),
+        };
+        assert_eq!(
+            try_auto_elevate(true, &with_target, &program, &mock),
+            AutoElevateOutcome::Elevated
+        );
+        assert_eq!(
+            mock.calls.lock().unwrap()[0].1,
+            vec![
+                NO_AUTO_ELEVATE_FLAG.to_owned(),
+                TARGET_FLAG.to_owned(),
+                r"C:\Apps\Demo.exe".to_owned()
+            ]
+        );
+
+        // Cancelled UAC prompt -> Cancelled without panic.
+        let mock = ElevatedMock {
+            elevated: false,
+            result: Err(ElevationError::Cancelled),
+            calls: Mutex::new(Vec::new()),
+        };
+        assert_eq!(
+            try_auto_elevate(true, &plain, &program, &mock),
+            AutoElevateOutcome::Cancelled
+        );
+
+        // Other error -> Failed.
+        let mock = ElevatedMock {
+            elevated: false,
+            result: Err(ElevationError::Failed("denied".into())),
+            calls: Mutex::new(Vec::new()),
+        };
+        assert_eq!(
+            try_auto_elevate(true, &plain, &program, &mock),
+            AutoElevateOutcome::Failed("elevation failed: denied".into())
+        );
     }
 }

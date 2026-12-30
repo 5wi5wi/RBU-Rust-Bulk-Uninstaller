@@ -45,6 +45,9 @@ pub struct SettingsModalOutput {
     /// Keep cleaned leftovers restorable from Uninstall History.
     pub quarantine_leftovers: bool,
     pub context_menu_enabled: bool,
+    pub run_as_admin_by_default: bool,
+    /// User clicked "Restart as admin now" inside Settings.
+    pub restart_as_admin: bool,
     /// "Add folder…" was clicked; the app asks the worker to open the native
     /// folder picker.
     pub add_folder: bool,
@@ -147,6 +150,7 @@ struct SettingsDraft {
     completion_chime: bool,
     quarantine_leftovers: bool,
     context_menu_enabled: bool,
+    run_as_admin_by_default: bool,
 }
 
 fn hook_error(command: &str) -> Option<String> {
@@ -226,6 +230,8 @@ fn show_general(
     ui: &mut Ui,
     draft: &mut SettingsDraft,
     dirty: &mut bool,
+    elevated: bool,
+    restart_as_admin: &mut bool,
     tokens: &crate::theme::Tokens,
 ) {
     let palette = *tokens;
@@ -324,6 +330,35 @@ fn show_general(
         "Current user only. No administrator rights; turns off cleanly.",
         &palette,
     );
+
+    section_divider(ui, &palette);
+
+    section_title(ui, "Privileges");
+    ui.add_space(6.0);
+    if toggle_row(
+        ui,
+        &mut draft.run_as_admin_by_default,
+        "Always launch as administrator",
+        "Request administrator privileges automatically on every launch. Declining the Windows UAC prompt continues in standard mode.",
+    ) {
+        *dirty = true;
+    }
+    helper_text(
+        ui,
+        "Prompts for Windows administrator approval when RBU starts. Declining opens RBU in standard mode.",
+        &palette,
+    );
+    if draft.run_as_admin_by_default && !elevated {
+        ui.add_space(6.0);
+        if ui
+            .horizontal(|ui| secondary_button(ui, "Restart as admin now"))
+            .inner
+            .on_hover_text("Relaunch this session with administrator rights immediately")
+            .clicked()
+        {
+            *restart_as_admin = true;
+        }
+    }
 }
 
 fn show_uninstall(
@@ -689,10 +724,14 @@ fn show_category(
     add_folder_pending: bool,
     add_folder: &mut bool,
     folders_changed: &mut bool,
+    elevated: bool,
+    restart_as_admin: &mut bool,
     tokens: &crate::theme::Tokens,
 ) {
     match category {
-        SettingsCategory::General => show_general(ui, draft, dirty, tokens),
+        SettingsCategory::General => {
+            show_general(ui, draft, dirty, elevated, restart_as_admin, tokens)
+        }
         SettingsCategory::Uninstall => show_uninstall(ui, draft, dirty, tokens),
         SettingsCategory::LeftoversSafety => show_leftovers_safety(ui, draft, dirty, tokens),
         SettingsCategory::PortableHooks => {
@@ -721,6 +760,8 @@ fn show_content(
     add_folder_pending: bool,
     add_folder: &mut bool,
     folders_changed: &mut bool,
+    elevated: bool,
+    restart_as_admin: &mut bool,
 ) {
     let tokens = *theme::tokens(ui);
     ui.spacing_mut().scroll = theme::gutter_scroll_style();
@@ -747,6 +788,8 @@ fn show_content(
                         add_folder_pending,
                         add_folder,
                         folders_changed,
+                        elevated,
+                        restart_as_admin,
                         &tokens,
                     );
                 });
@@ -770,6 +813,8 @@ pub fn show(
     completion_chime: &mut bool,
     quarantine_leftovers: &mut bool,
     context_menu_enabled: &mut bool,
+    run_as_admin_by_default: &mut bool,
+    elevated: bool,
     theme: ThemeSetting,
 ) -> SettingsModalOutput {
     let pre_draft_id = Id::new(SETTINGS_MODAL_ID).with("pre-hook-draft");
@@ -792,6 +837,8 @@ pub fn show(
             completion_chime: *completion_chime,
             quarantine_leftovers: *quarantine_leftovers,
             context_menu_enabled: *context_menu_enabled,
+            run_as_admin_by_default: *run_as_admin_by_default,
+            restart_as_admin: false,
             add_folder: false,
             folders_changed: false,
         };
@@ -816,6 +863,7 @@ pub fn show(
         completion_chime: *completion_chime,
         quarantine_leftovers: *quarantine_leftovers,
         context_menu_enabled: *context_menu_enabled,
+        run_as_admin_by_default: *run_as_admin_by_default,
     };
     let category_id = active_category_id();
     let mut category = ctx
@@ -824,6 +872,7 @@ pub fn show(
     let mut dirty = false;
     let mut add_folder = false;
     let mut folders_changed = false;
+    let mut restart_as_admin = false;
     let mut close_clicked = false;
     let size = modal_size(ctx.content_rect());
     // The 1px frame stroke is part of egui's frame size, so keep the painted
@@ -904,6 +953,8 @@ pub fn show(
                             add_folder_pending,
                             &mut add_folder,
                             &mut folders_changed,
+                            elevated,
+                            &mut restart_as_admin,
                         );
                     } else {
                         ui.allocate_ui_with_layout(
@@ -958,6 +1009,8 @@ pub fn show(
                                             add_folder_pending,
                                             &mut add_folder,
                                             &mut folders_changed,
+                                            elevated,
+                                            &mut restart_as_admin,
                                         );
                                     },
                                 );
@@ -1011,6 +1064,7 @@ pub fn show(
         *completion_chime = draft.completion_chime;
         *quarantine_leftovers = draft.quarantine_leftovers;
         *context_menu_enabled = draft.context_menu_enabled;
+        *run_as_admin_by_default = draft.run_as_admin_by_default;
     }
     if close_requested || close_clicked {
         *open = false;
@@ -1037,6 +1091,8 @@ pub fn show(
         completion_chime: *completion_chime,
         quarantine_leftovers: *quarantine_leftovers,
         context_menu_enabled: *context_menu_enabled,
+        run_as_admin_by_default: *run_as_admin_by_default,
+        restart_as_admin,
         add_folder,
         folders_changed,
     }
@@ -1079,6 +1135,7 @@ mod tests {
         let mut chime = false;
         let mut quarantine = true;
         let mut context_menu = false;
+        let mut run_as_admin = false;
         show(
             ctx,
             open,
@@ -1094,6 +1151,8 @@ mod tests {
             &mut chime,
             &mut quarantine,
             &mut context_menu,
+            &mut run_as_admin,
+            false,
             ThemeSetting::System,
         )
     }
@@ -1541,6 +1600,7 @@ mod tests {
         let mut chime = false;
         let mut quarantine = true;
         let mut context_menu = false;
+        let mut run_as_admin = false;
         let mut output = SettingsModalOutput::default();
         let mut paint =
             |events: Vec<egui::Event>, output: &mut SettingsModalOutput, quarantine: &mut bool| {
@@ -1566,6 +1626,8 @@ mod tests {
                             &mut chime,
                             &mut *quarantine,
                             &mut context_menu,
+                            &mut run_as_admin,
+                            false,
                             ThemeSetting::Light,
                         );
                     },
@@ -1715,6 +1777,7 @@ mod tests {
                     let mut chime = true;
                     let mut context_menu = false;
                     let mut quarantine = true;
+                    let mut run_as_admin = false;
                     let _ = show(
                         ui.ctx(),
                         &mut open,
@@ -1730,6 +1793,8 @@ mod tests {
                         &mut chime,
                         &mut quarantine,
                         &mut context_menu,
+                        &mut run_as_admin,
+                        false,
                         theme,
                     );
                 });
@@ -1862,6 +1927,7 @@ mod tests {
                         ..Default::default()
                     },
                     |ui| {
+                        let mut run_as_admin = false;
                         output = show(
                             ui.ctx(),
                             &mut open,
@@ -1877,6 +1943,8 @@ mod tests {
                             &mut chime,
                             &mut quarantine,
                             &mut context_menu,
+                            &mut run_as_admin,
+                            false,
                             ThemeSetting::Light,
                         );
                     },
@@ -2043,6 +2111,7 @@ mod tests {
                         ..Default::default()
                     },
                     |ui| {
+                        let mut run_as_admin = false;
                         output = show(
                             ui.ctx(),
                             &mut open,
@@ -2058,6 +2127,8 @@ mod tests {
                             &mut chime,
                             &mut quarantine,
                             &mut context_menu,
+                            &mut run_as_admin,
+                            false,
                             ThemeSetting::Light,
                         );
                     },
@@ -2182,6 +2253,7 @@ mod tests {
                         ..Default::default()
                     },
                     |ui| {
+                        let mut run_as_admin = false;
                         output = show(
                             ui.ctx(),
                             &mut open,
@@ -2197,6 +2269,8 @@ mod tests {
                             &mut chime,
                             &mut quarantine,
                             &mut context_menu,
+                            &mut run_as_admin,
+                            false,
                             ThemeSetting::Light,
                         );
                     },
@@ -2281,6 +2355,7 @@ mod tests {
                 let mut chime = false;
                 let mut context_menu = false;
                 let mut quarantine = true;
+                let mut run_as_admin = false;
                 ctx.run_ui(
                     egui::RawInput {
                         screen_rect: Some(egui::Rect::from_min_size(
@@ -2307,6 +2382,8 @@ mod tests {
                             &mut chime,
                             &mut quarantine,
                             &mut context_menu,
+                            &mut run_as_admin,
+                            false,
                             theme_setting,
                         );
                     },
@@ -3265,5 +3342,126 @@ mod tests {
         }
         run(Vec::new());
         assert!(!open, "clicking the backdrop must close the Settings modal");
+    }
+
+    #[test]
+    fn privileges_section_renders_toggles_and_shows_restart_button_when_unelevated() {
+        for theme_setting in THEMES {
+            for (run_as_admin_initial, elevated, expect_button) in [
+                (false, false, false),
+                (true, false, true),
+                (true, true, false),
+            ] {
+                let ctx = Context::default();
+                crate::theme::install_fonts(&ctx);
+                let mut applied_theme = None;
+                let mut applied_dark = None;
+                crate::theme::apply(&ctx, theme_setting, &mut applied_theme, &mut applied_dark);
+                ctx.all_styles_mut(|style| style.animation_time = 0.0);
+                preselect_category(&ctx, SettingsCategory::General);
+                let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(960.0, 720.0));
+                let mut open = true;
+                let mut prefs = WizardPreferences::default();
+                let mut tint = false;
+                let mut engine = SearchEngine::default();
+                let mut folders = Vec::new();
+                let mut parallel = 1usize;
+                let mut pre = String::new();
+                let mut post = String::new();
+                let mut flash = true;
+                let mut chime = false;
+                let mut quarantine = true;
+                let mut context_menu = false;
+                let mut run_as_admin = run_as_admin_initial;
+                let mut run = |events: Vec<egui::Event>| {
+                    let mut output = SettingsModalOutput::default();
+                    let full = ctx.run_ui(
+                        egui::RawInput {
+                            screen_rect: Some(rect),
+                            events,
+                            ..Default::default()
+                        },
+                        |ui| {
+                            output = show(
+                                ui.ctx(),
+                                &mut open,
+                                &mut prefs,
+                                &mut tint,
+                                &mut engine,
+                                &mut folders,
+                                false,
+                                &mut parallel,
+                                &mut pre,
+                                &mut post,
+                                &mut flash,
+                                &mut chime,
+                                &mut quarantine,
+                                &mut context_menu,
+                                &mut run_as_admin,
+                                elevated,
+                                theme_setting,
+                            );
+                        },
+                    );
+                    (full, output)
+                };
+                for _ in 0..3 {
+                    let _ = run(Vec::new());
+                }
+                let (before, _) = run(Vec::new());
+                let card = modal_card(&before.shapes);
+                let pointer =
+                    egui::Pos2::new(card.right() - 90.0, card.top() + HEADER_HEIGHT + 90.0);
+                let scroll = egui::Event::MouseWheel {
+                    unit: egui::MouseWheelUnit::Point,
+                    delta: egui::vec2(0.0, -400.0),
+                    phase: egui::TouchPhase::Move,
+                    modifiers: egui::Modifiers::NONE,
+                };
+                for _ in 0..3 {
+                    let _ = run(vec![egui::Event::PointerMoved(pointer), scroll.clone()]);
+                }
+                let (after, _) = run(vec![egui::Event::PointerMoved(pointer)]);
+                let labels: Vec<String> = texts(&after.shapes)
+                    .into_iter()
+                    .map(|(text, _)| text)
+                    .collect();
+                assert!(
+                    labels.iter().any(|label| label == "Privileges"),
+                    "{theme_setting:?}: missing Privileges header: {labels:?}"
+                );
+                assert!(
+                    labels
+                        .iter()
+                        .any(|label| label == "Always launch as administrator"),
+                    "{theme_setting:?}: missing Always launch as administrator toggle: {labels:?}"
+                );
+                assert!(
+                    clipped_text(&after.shapes).is_empty(),
+                    "{theme_setting:?}: clipped text in Privileges section: {:?}",
+                    clipped_text(&after.shapes)
+                );
+                let button_pos = texts(&after.shapes)
+                    .into_iter()
+                    .find(|(text, _)| text == "Restart as admin now")
+                    .map(|(_, rect)| rect.center());
+                assert_eq!(
+                    button_pos.is_some(),
+                    expect_button,
+                    "{theme_setting:?}: run_as_admin={run_as_admin_initial}, elevated={elevated}"
+                );
+                if let Some(pos) = button_pos {
+                    let mut triggered = false;
+                    for events in click_events(pos) {
+                        let (_, out) = run(events);
+                        triggered |= out.restart_as_admin;
+                    }
+                    assert!(
+                        triggered,
+                        "{theme_setting:?}: clicking Restart as admin now must set restart_as_admin"
+                    );
+                }
+            }
+        }
     }
 }

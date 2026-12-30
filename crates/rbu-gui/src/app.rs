@@ -156,6 +156,8 @@ pub struct RbuApp {
     /// Store cleaned leftovers in a restorable quarantine batch (persisted
     /// `PersistedState::quarantine_leftovers`; Settings wires the toggle).
     quarantine_leftovers: bool,
+    /// Opt-in: request administrator privileges automatically on every launch.
+    run_as_admin_by_default: bool,
     /// First painted frame has revealed the native viewport.
     revealed: bool,
     /// Creation time for the fallback reveal deadline.
@@ -225,6 +227,7 @@ struct SavedUiState {
     onboarding_completed: bool,
     context_menu_enabled: bool,
     quarantine_leftovers: bool,
+    run_as_admin_by_default: bool,
 }
 
 impl SavedUiState {
@@ -263,6 +266,7 @@ impl SavedUiState {
             app_tags,
             context_menu_enabled,
             quarantine_leftovers,
+            run_as_admin_by_default,
             ..
         } = state;
         let mut model = AppListModel::default();
@@ -302,6 +306,7 @@ impl SavedUiState {
             onboarding_completed,
             context_menu_enabled,
             quarantine_leftovers,
+            run_as_admin_by_default,
         }
     }
 }
@@ -468,6 +473,7 @@ impl RbuApp {
             pending_target: target,
             context_menu_enabled: saved_context_menu,
             quarantine_leftovers: saved.quarantine_leftovers,
+            run_as_admin_by_default: saved.run_as_admin_by_default,
             revealed: false,
             started_at,
             inspector_partial_requested: None,
