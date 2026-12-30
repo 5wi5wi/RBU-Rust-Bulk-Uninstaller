@@ -90,8 +90,9 @@ struct Release {
 
 /// Accept only release pages on RBU's own repository.
 pub fn valid_release_url(url: &str) -> bool {
-    url.strip_prefix(RELEASES_URL).and_then(|path|path.strip_prefix("tag/v"))
-       .is_some_and(|s|Version::parse(s).is_some_and(|version|version.to_string()==s))
+    url.strip_prefix(RELEASES_URL)
+        .and_then(|path| path.strip_prefix("tag/v"))
+        .is_some_and(|s| Version::parse(s).is_some_and(|version| version.to_string() == s))
 }
 
 /// Parse a GitHub "latest release" payload, keeping it only when it is a
@@ -102,7 +103,11 @@ pub fn parse_latest_release(json: &str, current: Version) -> Option<UpdateInfo> 
         return None;
     }
     let latest = Version::parse(&release.tag_name)?;
-    if release.tag_name!=format!("v{latest}") || release.html_url!=format!("{RELEASES_URL}tag/v{latest}"){return None;}
+    if release.tag_name != format!("v{latest}")
+        || release.html_url != format!("{RELEASES_URL}tag/v{latest}")
+    {
+        return None;
+    }
     (latest > current).then_some(UpdateInfo {
         latest,
         html_url: release.html_url,
@@ -256,8 +261,11 @@ mod tests {
     }
 
     #[test]
-    fn release_tag_must_match_page(){
-        assert!(parse_latest_release(&release_json("v0.4.0",RELEASE_URL,false,false),version("0.1.0")).is_none());
+    fn release_tag_must_match_page() {
+        assert!(parse_latest_release(
+            &release_json("v0.4.0", RELEASE_URL, false, false),
+            version("0.1.0")
+        )
+        .is_none());
     }
-
 }

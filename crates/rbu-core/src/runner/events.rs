@@ -85,7 +85,9 @@ impl QueueSummary {
     }
 
     pub fn failed(&self) -> usize {
-        self.count(QueueItemStatus::Failed) + self.count(QueueItemStatus::TimedOut) + self.count(QueueItemStatus::Unconfirmed)
+        self.count(QueueItemStatus::Failed)
+            + self.count(QueueItemStatus::TimedOut)
+            + self.count(QueueItemStatus::Unconfirmed)
     }
 
     pub fn skipped(&self) -> usize {

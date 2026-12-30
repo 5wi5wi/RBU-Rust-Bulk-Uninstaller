@@ -49,10 +49,13 @@ pub fn run() -> eframe::Result {
     let parsed = state::cli_args::parse_cli_args(std::env::args_os().skip(1));
     let (restore, target, launch_error) = match parsed {
         Ok(args) => {
-            let restore=args.restore_state.as_deref().and_then(state::restart::load_once);
+            let restore = args
+                .restore_state
+                .as_deref()
+                .and_then(state::restart::load_once);
             let error=(args.restore_state.is_some() && restore.is_none()).then(||"Invalid or expired restart state, or different Windows account. Select the apps again.".to_string());
-            (restore,args.target_path,error)
-        },
+            (restore, args.target_path, error)
+        }
         Err(error) => (None, None, Some(format!("Ignored command line: {error}"))),
     };
     // The window is created before the engine worker exists, so its placement is

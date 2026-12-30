@@ -49,8 +49,10 @@ pub enum ExtractError {
     Zip(#[from] zip::result::ZipError),
 }
 
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct ExtractSummary {
+    /// Hash bytes as they leave the verified archive, before the helper ever opens a path.
+    pub digests: std::collections::BTreeMap<String, String>,
     pub files: usize,
     pub bytes: u64,
 }
@@ -170,7 +172,8 @@ fn extract_with_limits(
         if let Some(parent) = target.parent() {
             fs::create_dir_all(parent)?;
         }
-        let copied = copy_entry_budgeted(&mut entry, &target, remaining)?;
+        let (copied, digest) = copy_entry_budgeted(&mut entry, &target, remaining)?;
+        summary.digests.insert(name, digest);
         remaining -= copied;
         summary.bytes = summary.bytes.saturating_add(copied);
         summary.files += 1;
@@ -191,15 +194,28 @@ fn copy_entry_budgeted<R: Read + ?Sized>(
     entry: &mut R,
     target: &Path,
     remaining: u64,
-) -> Result<u64, ExtractError> {
-    let mut output = File::create(target)?;
-    let copied = io::copy(&mut entry.take(remaining.saturating_add(1)), &mut output)?;
+) -> Result<(u64, String), ExtractError> {
+    use std::io::Write;
+    let mut output = File::create_new(target)?;
+    let mut input = entry.take(remaining.saturating_add(1));
+    let mut hash = super::Sha256Digest::new();
+    let mut buffer = vec![0u8; 65536];
+    let mut copied = 0u64;
+    loop {
+        let n = input.read(&mut buffer)?;
+        if n == 0 {
+            break;
+        }
+        output.write_all(&buffer[..n])?;
+        hash.update(&buffer[..n]);
+        copied += n as u64;
+    }
     if copied > remaining {
         drop(output);
         let _ = fs::remove_file(target);
         return Err(ExtractError::TooLarge);
     }
-    Ok(copied)
+    Ok((copied, hash.finish_hex()))
 }
 
 #[cfg(test)]

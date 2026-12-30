@@ -393,7 +393,7 @@ fn app(
     let mut entry = AppEntry::new(id, id, source);
     // Normal success fixtures model an unregistered product, even where
     // the shared mock launcher leaves its own executable on disk.
-    entry.registry_key=Some(uninstall_key(id));
+    entry.registry_key = Some(uninstall_key(id));
     entry.installer_type = installer_type;
     entry.install_location = Some(dir.to_path_buf());
     entry.uninstall_string = Some(format!("\"{}\" /uninstall", exe.display()));
@@ -795,15 +795,36 @@ fn windows_components_require_elevation_before_launch() {
 
 #[test]
 fn astra_zero_with_registration_and_setup_remaining() {
-    for present in [true,false] {
-        let dir=tempfile::tempdir().unwrap();
-        let mut item=chromium_app(dir.path(),"chromium");
-        let key=uninstall_key("chromium");
-        item.registry_key=Some(key.clone());
-        let registry=if present {FakeRegistry::empty().with_key(key)} else {FakeRegistry::empty()};
-        let result=run(vec![item],base_options(),deps_with_registry(FakeLauncher::new([Behavior::Exit(0)]),FakeRestore::ok(),FakeControl::empty(),FakeAppx::new(),registry));
-        assert_eq!(result.results[0].exit_code,Some(0));
-        assert_eq!(result.results[0].status,if present{QueueItemStatus::Unconfirmed}else{QueueItemStatus::Succeeded});
+    for present in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut item = chromium_app(dir.path(), "chromium");
+        let key = uninstall_key("chromium");
+        item.registry_key = Some(key.clone());
+        let registry = if present {
+            FakeRegistry::empty().with_key(key)
+        } else {
+            FakeRegistry::empty()
+        };
+        let result = run(
+            vec![item],
+            base_options(),
+            deps_with_registry(
+                FakeLauncher::new([Behavior::Exit(0)]),
+                FakeRestore::ok(),
+                FakeControl::empty(),
+                FakeAppx::new(),
+                registry,
+            ),
+        );
+        assert_eq!(result.results[0].exit_code, Some(0));
+        assert_eq!(
+            result.results[0].status,
+            if present {
+                QueueItemStatus::Unconfirmed
+            } else {
+                QueueItemStatus::Succeeded
+            }
+        );
         assert!(dir.path().join("setup.exe").exists());
     }
 }

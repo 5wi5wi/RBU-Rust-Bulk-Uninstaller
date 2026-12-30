@@ -151,35 +151,70 @@ pub(super) fn show(ui: &mut Ui, wizard: &mut WizardState, elevated: bool) -> boo
     }
 
     if wizard.options.needs_command_review() {
-        use rbu_core::hooks::{validate_hook,resolve_placeholders,HookPhase};
-        let fs=rbu_core::RealFileSystem;
-        let run=wizard.options.uninstall_options();
-        let rights=if elevated {"Administrator"} else {"Standard user"};
+        use rbu_core::hooks::{resolve_placeholders, validate_hook, HookPhase};
+        let fs = rbu_core::RealFileSystem;
+        let run = wizard.options.uninstall_options();
+        let rights = if elevated {
+            "Administrator"
+        } else {
+            "Standard user"
+        };
         ui.strong(format!("Custom commands · {rights}"));
-        let mut valid=true;
+        let mut valid = true;
         for app in &wizard.apps {
             ui.label(&app.display_name);
-            for (phase,raw) in [(HookPhase::Pre,&wizard.options.pre_uninstall_command),(HookPhase::Post,&wizard.options.post_uninstall_command)]{
-                match validate_hook(Some(raw),&fs){
-                    Ok(Some(spec))=>{ui.monospace(format!("{}  {}",phase.as_str(),resolve_placeholders(&spec,app,phase).command_line()));}
-                    Ok(None)=>{}
-                    Err(message)=>{valid=false;ui.label(message);}
+            for (phase, raw) in [
+                (HookPhase::Pre, &wizard.options.pre_uninstall_command),
+                (HookPhase::Post, &wizard.options.post_uninstall_command),
+            ] {
+                match validate_hook(Some(raw), &fs) {
+                    Ok(Some(spec)) => {
+                        ui.monospace(format!(
+                            "{}  {}",
+                            phase.as_str(),
+                            resolve_placeholders(&spec, app, phase).command_line()
+                        ));
+                    }
+                    Ok(None) => {}
+                    Err(message) => {
+                        valid = false;
+                        ui.label(message);
+                    }
                 }
             }
             if !force {
-                match rbu_core::runner::effective_command(app,&run,&fs){
-                    Ok((spec,_))=>{ui.monospace(spec.command_line());}
-                    Err(message) if wizard.options.quiet_overrides.contains_key(&app.id)=>{valid=false;ui.label(message);}
-                    Err(_)=>{ui.label("Managed by Windows or no native command available.");}
+                match rbu_core::runner::effective_command(app, &run, &fs) {
+                    Ok((spec, _)) => {
+                        ui.monospace(spec.command_line());
+                    }
+                    Err(message) if wizard.options.quiet_overrides.contains_key(&app.id) => {
+                        valid = false;
+                        ui.label(message);
+                    }
+                    Err(_) => {
+                        ui.label("Managed by Windows or no native command available.");
+                    }
                 }
             }
         }
-        let approved=wizard.approved_commands.as_ref()==Some(&wizard.options);
-        if !approved || !valid {wizard.approved_commands=None;}
-        if fluent_checkbox_row(ui,approved && valid,"Allow these custom commands for this run",valid).clicked() && valid{
-            wizard.approved_commands=(!approved).then(||wizard.options.clone());
+        let approved = wizard.approved_commands.as_ref() == Some(&wizard.options);
+        if !approved || !valid {
+            wizard.approved_commands = None;
         }
-    } else {wizard.approved_commands=None;}
+        if fluent_checkbox_row(
+            ui,
+            approved && valid,
+            "Allow these custom commands for this run",
+            valid,
+        )
+        .clicked()
+            && valid
+        {
+            wizard.approved_commands = (!approved).then(|| wizard.options.clone());
+        }
+    } else {
+        wizard.approved_commands = None;
+    }
     restart
 }
 
@@ -201,8 +236,8 @@ pub(super) fn actions(ui: &mut Ui, wizard: &mut WizardState, commands: &Sender<G
             && commands
                 .send(GuiCommand::StartUninstall {
                     app_ids: ids,
-                    targets:wizard.apps.clone(),
-                    approved:wizard.approved_commands.take(),
+                    targets: wizard.apps.clone(),
+                    approved: wizard.approved_commands.take(),
                     review: wizard.force_request,
                     options: wizard.options.clone(),
                 })

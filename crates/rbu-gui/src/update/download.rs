@@ -40,6 +40,7 @@ impl fmt::Display for PrepareError {
 /// A verified download that is ready to be applied.
 #[derive(Clone, Debug)]
 pub struct PreparedUpdate {
+    pub(super) expected: String,
     pub plan: UpdatePlan,
     pub scope: InstallScope,
     pub target_dir: PathBuf,
@@ -97,11 +98,13 @@ pub fn prepare(
 
     // Any unverified byte is deleted, including the manifest being unusable:
     // returning the error drops `staging_guard`, which removes `temp_dir`.
-    verify_download(&plan, &payload, &file_name)?;
+    let expected = verify_download(&plan, &payload, &file_name)?;
+    let _locked = rbu_win32::update::verify_origin(&payload, &plan, &expected).map_err(failed)?;
     ensure_not_cancelled(cancel, &payload)?;
 
     staging_guard.keep();
     Ok(PreparedUpdate {
+        expected,
         plan,
         scope: target.scope,
         target_dir: target.dir.clone(),
@@ -133,11 +136,16 @@ fn asset_file_name(plan: &UpdatePlan) -> Result<String, PrepareError> {
     Ok(name.to_owned())
 }
 
-fn verify_download(plan: &UpdatePlan, payload: &Path, file_name: &str) -> Result<(), PrepareError> {
+fn verify_download(
+    plan: &UpdatePlan,
+    payload: &Path,
+    file_name: &str,
+) -> Result<String, PrepareError> {
     let expected = expected_digest_from(plan, file_name)?;
     let actual = sha256_file(payload)
         .map_err(|error| failed(format!("could not hash {}: {error}", payload.display())))?;
-    verify_hashed(payload, file_name, &expected, &actual)
+    verify_hashed(payload, file_name, &expected, &actual)?;
+    Ok(expected)
 }
 
 fn expected_digest_from(plan: &UpdatePlan, file_name: &str) -> Result<String, PrepareError> {

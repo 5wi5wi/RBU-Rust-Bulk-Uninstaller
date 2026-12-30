@@ -725,12 +725,15 @@ impl ShortcutError {
 pub trait FileWriter: Send + Sync {
     /// Production storage must reserve a fresh operation directory and
     /// validate its durable contents before any destructive registry work.
-    fn reserve_backup(&self, root:&Path)->io::Result<PathBuf>{
+    fn reserve_backup(&self, root: &Path) -> io::Result<PathBuf> {
         self.create_dir_all(root)?;
         Ok(root.to_owned())
     }
-    fn verify_backup(&self, _root:&Path, _manifest:&[u8])->io::Result<()>{
-        Err(io::Error::new(io::ErrorKind::Unsupported,"backup verification unavailable"))
+    fn verify_backup(&self, _root: &Path, _manifest: &[u8]) -> io::Result<()> {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "backup verification unavailable",
+        ))
     }
 
     fn create_dir_all(&self, path: &Path) -> io::Result<()>;
@@ -741,17 +744,28 @@ pub trait FileWriter: Send + Sync {
 pub struct RealFileWriter;
 
 impl FileWriter for RealFileWriter {
-    fn reserve_backup(&self, root:&Path)->io::Result<PathBuf>{
-        let parent=root.parent().filter(|_| root.is_absolute()).ok_or_else(||io::Error::new(io::ErrorKind::InvalidInput,"absolute backup path required"))?;
-        let prefix=root.file_name().and_then(|n|n.to_str()).ok_or_else(||io::Error::new(io::ErrorKind::InvalidInput,"invalid backup name"))?;
-        crate::staging::create_staged_dir(parent,prefix)
+    fn reserve_backup(&self, root: &Path) -> io::Result<PathBuf> {
+        let parent = root
+            .parent()
+            .filter(|_| root.is_absolute())
+            .ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidInput, "absolute backup path required")
+            })?;
+        let prefix = root
+            .file_name()
+            .and_then(|n| n.to_str())
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "invalid backup name"))?;
+        crate::staging::create_staged_dir(parent, prefix)
     }
 
-    fn verify_backup(&self,root:&Path,manifest:&[u8])->io::Result<()> {
-        let expected:crate::junk::BackupManifest=serde_json::from_slice(manifest)?;
-        let checked=crate::junk::verify_backup_directory(root).map_err(io::Error::other)?;
-        if checked.created_unix!=expected.created_unix || checked.entries!=expected.entries {
-            return Err(io::Error::new(io::ErrorKind::InvalidData,"backup manifest changed"));
+    fn verify_backup(&self, root: &Path, manifest: &[u8]) -> io::Result<()> {
+        let expected: crate::junk::BackupManifest = serde_json::from_slice(manifest)?;
+        let checked = crate::junk::verify_backup_directory(root).map_err(io::Error::other)?;
+        if checked.created_unix != expected.created_unix || checked.entries != expected.entries {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "backup manifest changed",
+            ));
         }
         Ok(())
     }

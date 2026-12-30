@@ -160,10 +160,10 @@ impl RegistryBackup {
         let manifest_bytes = serde_json::to_vec_pretty(&manifest)
             .map_err(|error| RegistryError::new(-1, error.to_string()))?;
 
-        let directory=writer
+        let directory = writer
             .reserve_backup(backup_root)
             .map_err(|error| RegistryError::new(-2, error.to_string()))?;
-        let backup_root=directory.as_path();
+        let backup_root = directory.as_path();
         reject_reparse_chain(backup_root).map_err(|error| RegistryError::new(-2, error))?;
         for (name, bytes) in &files {
             validate_manifest_file_name(name).map_err(|error| RegistryError::new(-3, error))?;
@@ -175,11 +175,12 @@ impl RegistryBackup {
             .write(&backup_root.join(BACKUP_MANIFEST_FILE), &manifest_bytes)
             .map_err(|error| RegistryError::new(-4, error.to_string()))?;
 
-        writer.verify_backup(backup_root,&manifest_bytes).map_err(|error|RegistryError::new(-5,format!("backup verification failed: {error}")))?;
-        Ok(Self {
-            directory,
-            entries,
-        })
+        writer
+            .verify_backup(backup_root, &manifest_bytes)
+            .map_err(|error| {
+                RegistryError::new(-5, format!("backup verification failed: {error}"))
+            })?;
+        Ok(Self { directory, entries })
     }
 }
 
@@ -709,9 +710,9 @@ mod tests {
     }
 
     impl FileWriter for MemoryWriter {
-        fn verify_backup(&self,root:&Path,manifest:&[u8])->std::io::Result<()>{
-            let files=self.files.lock().unwrap();
-            assert_eq!(files[&root.join("manifest.json")],manifest);
+        fn verify_backup(&self, root: &Path, manifest: &[u8]) -> std::io::Result<()> {
+            let files = self.files.lock().unwrap();
+            assert_eq!(files[&root.join("manifest.json")], manifest);
             Ok(())
         }
         fn create_dir_all(&self, _path: &Path) -> std::io::Result<()> {
@@ -1075,13 +1076,14 @@ mod tests {
         let registry =
             MockRegistry::new().with_key(key.clone(), vec![string_value("Name", "Acme")]);
         let backup_root = dir.join("run-backup");
-        let backup_root=RegistryBackup::build(
+        let backup_root = RegistryBackup::build(
             &registry,
             &crate::ports::RealFileWriter,
             &backup_root,
             std::slice::from_ref(&key),
         )
-        .unwrap().directory;
+        .unwrap()
+        .directory;
         let reg_name = std::fs::read_dir(&backup_root)
             .unwrap()
             .flatten()
@@ -1296,28 +1298,33 @@ mod tests {
     }
 
     #[test]
-    fn astra_reused_root(){
-        let dir=tempfile::tempdir().unwrap();
-        let root=dir.path().join("run-123");
-        let jobs=["First","Second","First"].map(|name|{
-            let root=root.clone();
-            std::thread::spawn(move||{
-                let key=RegistryKey::new(RegistryHive::Hkcu,RegistryView::Native64,format!(r"Software\{name}"));
-                let registry=MockRegistry::new().with_key(key.clone(),vec![string_value("Name",name)]);
-                RegistryBackup::build(&registry,&crate::ports::RealFileWriter,&root,&[key]).unwrap()
+    fn astra_reused_root() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("run-123");
+        let jobs = ["First", "Second", "First"].map(|name| {
+            let root = root.clone();
+            std::thread::spawn(move || {
+                let key = RegistryKey::new(
+                    RegistryHive::Hkcu,
+                    RegistryView::Native64,
+                    format!(r"Software\{name}"),
+                );
+                let registry =
+                    MockRegistry::new().with_key(key.clone(), vec![string_value("Name", name)]);
+                RegistryBackup::build(&registry, &crate::ports::RealFileWriter, &root, &[key])
+                    .unwrap()
             })
         });
-        let backups=jobs.map(|job|job.join().unwrap());
-        let mut directories=std::collections::HashSet::new();
-        let mut bytes=Vec::new();
+        let backups = jobs.map(|job| job.join().unwrap());
+        let mut directories = std::collections::HashSet::new();
+        let mut bytes = Vec::new();
         for backup in backups {
             assert!(directories.insert(backup.directory.clone()));
-            let restored=verify_backup_directory(&backup.directory).unwrap();
-            assert_eq!(restored.entries,backup.entries);
+            let restored = verify_backup_directory(&backup.directory).unwrap();
+            assert_eq!(restored.entries, backup.entries);
             bytes.push(fs::read(&restored.files[0].path).unwrap());
         }
-        assert_eq!(bytes[0],bytes[2]);
-        assert_ne!(bytes[0],bytes[1]);
+        assert_eq!(bytes[0], bytes[2]);
+        assert_ne!(bytes[0], bytes[1]);
     }
-
 }

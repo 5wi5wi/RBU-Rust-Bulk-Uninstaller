@@ -158,12 +158,31 @@ impl InstallerQuirkRule {
         }
         if self.id == "chromium" {
             // setup.exe and --uninstall alone are also used by unrelated products.
-            let family = |value:&str| value.split(|c:char| !c.is_ascii_alphanumeric()).any(|part|
-                matches!(part,"chrome"|"chromium"|"msedge"|"edgewebview"|"brave"|"bravesoftware"|"vivaldi"|"opera"));
+            let family = |value: &str| {
+                value
+                    .split(|c: char| !c.is_ascii_alphanumeric())
+                    .any(|part| {
+                        matches!(
+                            part,
+                            "chrome"
+                                | "chromium"
+                                | "msedge"
+                                | "edgewebview"
+                                | "brave"
+                                | "bravesoftware"
+                                | "vivaldi"
+                                | "opera"
+                        )
+                    })
+            };
             let name = app.display_name.to_ascii_lowercase();
             let command = command_search_text(app);
-            let path=command.split("setup.exe").next().unwrap_or_default();
-            if !(family(&name) || family(path) || name.starts_with("microsoft edge") || path.contains(r"microsoft\edge\")) {
+            let path = command.split("setup.exe").next().unwrap_or_default();
+            if !(family(&name)
+                || family(path)
+                || name.starts_with("microsoft edge")
+                || path.contains(r"microsoft\edge\"))
+            {
                 return false;
             }
         }
@@ -1291,10 +1310,13 @@ mod tests {
 
     #[test]
     fn crosscheck_unrelated_setup() {
-        for command in [r"C:\Editor\setup.exe --uninstall",r"C:\Operations\setup.exe --uninstall --force-uninstall",r"C:\Editor\setup.exe --uninstall --open=chrome"] {
-            let item=app("Editor",AppSource::Registry,command);
-            assert!(!resolve_quirk(&item).is_some_and(|rule|rule.id=="chromium"));
+        for command in [
+            r"C:\Editor\setup.exe --uninstall",
+            r"C:\Operations\setup.exe --uninstall --force-uninstall",
+            r"C:\Editor\setup.exe --uninstall --open=chrome",
+        ] {
+            let item = app("Editor", AppSource::Registry, command);
+            assert!(!resolve_quirk(&item).is_some_and(|rule| rule.id == "chromium"));
         }
     }
-
 }

@@ -67,7 +67,7 @@ Download the latest release from [GitHub Releases](https://github.com/5wi5wi/RBU
 
 - **Installer:** Supports per-user (no admin) or all-users installs, optional shortcuts, and adding `rbu` to `PATH`.
 - **Portable:** Extract and run `rbu-gui.exe` or `rbu.exe`.
-- **Updates:** Built-in updater verifies every download against `SHA256SUMS.txt` over HTTPS.
+- **Updates:** Automatic installation checks SHA-256 and the GitHub build attestation for the exact release workflow and tag. It requires an authenticated GitHub CLI in the standard Program Files directory. If verification fails or the verifier is unavailable, the updater stops before installation.
 
 > [!WARNING]
 > Release binaries are not code-signed yet, so Windows SmartScreen may warn on first run. Verify the download hash against `SHA256SUMS.txt` before proceeding.

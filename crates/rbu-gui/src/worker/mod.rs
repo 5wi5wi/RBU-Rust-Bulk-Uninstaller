@@ -63,8 +63,8 @@ pub enum GuiCommand {
         apps: Vec<AppEntry>,
     },
     StartUninstall {
-        targets:Vec<AppEntry>,
-        approved:Option<WizardOptions>,
+        targets: Vec<AppEntry>,
+        approved: Option<WizardOptions>,
         review: Option<u64>,
         app_ids: Vec<String>,
         options: WizardOptions,
@@ -919,7 +919,8 @@ fn run_worker(ctx: Context, commands: Receiver<GuiCommand>, events: Sender<GuiEv
                 emit(&ctx, &events, GuiEvent::ForceReviewed { request, result });
             }
             GuiCommand::StartUninstall {
-                targets,approved,
+                targets,
+                approved,
                 app_ids,
                 options,
                 review,
@@ -936,15 +937,19 @@ fn run_worker(ctx: Context, commands: Receiver<GuiCommand>, events: Sender<GuiEv
                     );
                     continue;
                 }
-                let live=runtime.discovery.discover();
-                if (options.needs_command_review() && approved.as_ref()!=Some(&options))
-                    || apps.len()!=app_ids.len() || apps.len()!=targets.len()
+                let live = runtime.discovery.discover();
+                if (options.needs_command_review() && approved.as_ref() != Some(&options))
+                    || apps.len() != app_ids.len()
+                    || apps.len() != targets.len()
                     || live.check_owners().is_err()
-                    || apps.iter().zip(&targets).any(|(app,selected)|{
-                        let mut matches=live.apps.iter().filter(|row|row.id==app.id);
-                        protected_ids.contains(&app.id) || !app.same_target(selected)
-                        || !matches.next().is_some_and(|row|app.same_target(row)) || matches.next().is_some()
-                    }){
+                    || apps.iter().zip(&targets).any(|(app, selected)| {
+                        let mut matches = live.apps.iter().filter(|row| row.id == app.id);
+                        protected_ids.contains(&app.id)
+                            || !app.same_target(selected)
+                            || !matches.next().is_some_and(|row| app.same_target(row))
+                            || matches.next().is_some()
+                    })
+                {
                     emit(&ctx,&events,GuiEvent::UninstallFailed("Selection, protection, inventory or commands changed. Rescan and review before starting.".into()));
                     continue;
                 }

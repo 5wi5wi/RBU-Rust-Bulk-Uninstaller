@@ -14,6 +14,123 @@ pub use rbu_core::footprint::{
     is_update_temp_entry, UPDATE_APPLY_PREFIX as APPLY_PREFIX, UPDATE_TEMP_PREFIX as TEMP_PREFIX,
 };
 
+/// Prevent replacement while an installer or archive reader reopens the verified path.
+#[derive(Debug)]
+pub struct LockedPayload(Vec<std::fs::File>);
+
+pub fn lock_payload(path: &Path, expected: &str) -> Result<LockedPayload, String> {
+    use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+    use windows::Win32::Storage::FileSystem::{
+        FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
+    };
+    if !path.is_absolute() || !rbu_core::junk::is_lowercase_sha256_hex(expected) {
+        return Err("Invalid update path or digest".into());
+    }
+    let mut handles = LockedPayload(Vec::new());
+    for dir in path
+        .ancestors()
+        .skip(1)
+        .filter(|dir| dir.parent().is_some())
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+    {
+        let file = std::fs::OpenOptions::new()
+            .access_mode(0x80)
+            .share_mode(3)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS.0 | FILE_FLAG_OPEN_REPARSE_POINT.0)
+            .open(dir)
+            .map_err(|e| format!("Cannot pin update directory {}: {e}", dir.display()))?;
+        let meta = file.metadata().map_err(|e| e.to_string())?;
+        if !meta.is_dir() || meta.file_attributes() & 0x400 != 0 {
+            return Err("Unsafe update directory".into());
+        }
+        handles.0.push(file);
+    }
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .share_mode(1)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0)
+        .open(path)
+        .map_err(|e| format!("Cannot pin update file: {e}"))?;
+    let meta = file.metadata().map_err(|e| e.to_string())?;
+    if !meta.is_file() || meta.file_attributes() & 0x400 != 0 {
+        return Err("Unsafe update file".into());
+    }
+    handles.0.push(file);
+    if rbu_core::update::sha256_file(path).map_err(|e| e.to_string())? != expected {
+        return Err("Update content changed. Download again.".into());
+    }
+    Ok(handles)
+}
+
+fn attestation_arguments(version: &str) -> Result<Vec<String>, String> {
+    let repo = env!("CARGO_PKG_REPOSITORY")
+        .strip_prefix("https://github.com/")
+        .ok_or("Unknown release repository")?;
+    if rbu_core::update::Version::parse(version).is_none_or(|v| v.to_string() != version) {
+        return Err("Invalid release version".into());
+    }
+    Ok(vec![
+        "--repo".into(),
+        repo.into(),
+        "--signer-workflow".into(),
+        format!("{repo}/.github/workflows/release.yml"),
+        "--source-ref".into(),
+        format!("refs/tags/v{version}"),
+        "--deny-self-hosted-runners".into(),
+    ])
+}
+
+/// Verify provenance independently of the checksum file. Never resolve a
+/// verifier via PATH or the download folder.
+pub fn verify_origin(
+    path: &Path,
+    plan: &rbu_core::update::UpdatePlan,
+    expected: &str,
+) -> Result<LockedPayload, String> {
+    use rbu_core::update::{select_assets, Arch};
+    if plan.arch != Arch::detect().map_err(|e| e.to_string())?
+        || path.file_name() != Some(std::ffi::OsStr::new(&plan.download.name))
+        || select_assets(
+            &[plan.download.clone(), plan.checksums.clone()],
+            &plan.version,
+            plan.arch,
+            plan.kind,
+        )
+        .as_ref()
+        .ok()
+            != Some(plan)
+    {
+        return Err("Update does not match this repository, version, architecture or asset".into());
+    }
+    let locked = lock_payload(path, expected)?;
+    let folder =
+        crate::known_folders::known_folder_path(&windows::Win32::UI::Shell::FOLDERID_ProgramFiles)
+            .map_err(|e| e.to_string())?;
+    let verifier = folder.join(r"GitHub CLI\gh.exe");
+    let result = std::process::Command::new(&verifier)
+        .args(["attestation", "verify"])
+        .arg(path)
+        .args(attestation_arguments(&plan.version)?)
+        .current_dir(verifier.parent().ok_or("Missing verifier directory")?)
+        .env("GH_HOST", "github.com")
+        .env("GH_PROMPT_DISABLED", "1")
+        .env("GH_NO_UPDATE_NOTIFIER", "1")
+        .stdin(std::process::Stdio::null())
+        .output()
+        .map_err(|e| {
+            format!(
+                "GitHub CLI is required to verify release provenance ({}): {e}",
+                verifier.display()
+            )
+        })?;
+    if !result.status.success() {
+        return Err("GitHub build attestation unavailable or invalid. Check GitHub CLI authentication and the release workflow. Update refused.".into());
+    }
+    Ok(locked)
+}
+
 /// How long the file swap waits for the old GUI to exit.
 pub const PORTABLE_WAIT_SECONDS: u32 = 60;
 
@@ -206,14 +323,19 @@ fn ps_literal(path: &Path) -> String {
     format!("'{}'", path.to_string_lossy().replace('\'', "''"))
 }
 
-/// The detached helper that replaces a portable copy once the old process exits.
-///
-/// Windows locks running executables, so the copy happens after the process is
-/// gone. Everything is a single-quoted literal, and the script is run with
-/// `-File` so no shell ever parses a path. When `relaunch` is true, the helper
-/// relaunches the updated GUI only after every staged entry copied successfully;
-/// when it is false (the CLI), there is no relaunch at all.
-pub fn portable_update_script(staged: &Path, target: &Path, relaunch: bool, pid: u32) -> String {
+/// Only names from the release packaging script are accepted.
+fn portable_update_script(
+    staged: &Path,
+    target: &Path,
+    relaunch: bool,
+    pid: u32,
+    files: &std::collections::BTreeMap<String, String>,
+) -> String {
+    let manifest = files
+        .iter()
+        .map(|(name, digest)| format!("'{}'='{digest}'", name.replace('\'', "''")))
+        .collect::<Vec<_>>()
+        .join(";");
     let gui_line = if relaunch {
         format!("$gui = {}\n", ps_literal(&target.join("rbu-gui.exe")))
     } else {
@@ -231,6 +353,8 @@ $targetPid = {pid}
 $staged = {staged}
 $target = {target}
 {gui_line}$swapped = $false
+$expected = @{{{manifest}}}
+$streams = @{{}}
 try {{
     $deadline = [DateTime]::UtcNow.AddSeconds({wait})
     while ([DateTime]::UtcNow -lt $deadline) {{
@@ -238,15 +362,32 @@ try {{
         Start-Sleep -Milliseconds 200
     }}
 
-    Get-ChildItem -LiteralPath $staged -Force | ForEach-Object {{
-        Copy-Item -LiteralPath $_.FullName -Destination $target -Recurse -Force
+    if (Get-Process -Id $targetPid -ErrorAction SilentlyContinue) {{ throw 'Application still running' }}
+    if (@(Get-ChildItem -LiteralPath $staged -Force).Count -ne $expected.Count) {{ throw 'Unexpected files' }}
+    foreach ($dir in @($staged,$target)) {{
+        if ((Get-Item -LiteralPath $dir -Force).Attributes -band [IO.FileAttributes]::ReparsePoint) {{ throw 'Unsafe directory' }}
+    }}
+    foreach ($name in $expected.Keys) {{
+        $file = Join-Path $staged $name
+        $dest = Join-Path $target $name
+        foreach ($candidate in @($file,$dest)) {{
+            if ((Test-Path -LiteralPath $candidate) -and ((Get-Item -LiteralPath $candidate -Force).Attributes -band [IO.FileAttributes]::ReparsePoint)) {{ throw 'Unsafe file' }}
+        }}
+        $stream = [IO.File]::Open($file,'Open','Read','Read')
+        $streams[$name] = $stream
+        if ((Get-FileHash -InputStream $stream -Algorithm SHA256).Hash -ne $expected[$name]) {{ throw 'Staged update changed' }}
+        $stream.Position = 0
+    }}
+    foreach ($name in $expected.Keys) {{
+        $destination = [IO.File]::Open((Join-Path $target $name),'Create','Write','None')
+        try {{ $streams[$name].CopyTo($destination) }} finally {{ $destination.Dispose() }}
     }}
     $swapped = $true
 }}
 finally {{
+    foreach ($stream in $streams.Values) {{ $stream.Dispose() }}
     Remove-Item -LiteralPath (Split-Path -Parent $staged) -Recurse -Force -ErrorAction SilentlyContinue
-    Remove-Item -LiteralPath $MyInvocation.MyCommand.Path -Force -ErrorAction SilentlyContinue
-}}
+    }}
 {relaunch_block}"#,
         staged = ps_literal(staged),
         target = ps_literal(target),
@@ -265,22 +406,38 @@ fn powershell() -> PathBuf {
         .join("powershell.exe")
 }
 
-/// Write the file-swap script and start it detached. Returns the script path.
+/// Send the manifest in the process arguments, never in a mutable helper file.
 pub fn spawn_portable_update(
     staged: &Path,
     target: &Path,
     relaunch: bool,
     pid: u32,
-) -> Result<PathBuf, Win32Error> {
-    let script = portable_update_script(staged, target, relaunch, pid);
-    let script_path = write_powershell_helper(&format!("{APPLY_PREFIX}{pid}"), &script)?;
-    spawn_powershell_helper(&script_path)?;
-    Ok(script_path)
+    summary: &rbu_core::update::ExtractSummary,
+) -> Result<(), Win32Error> {
+    let files = &summary.digests;
+    if !files.contains_key("rbu.exe")
+        || !files.contains_key("rbu-gui.exe")
+        || files.len() != summary.files
+        || files.iter().any(|(name, digest)| {
+            !matches!(
+                name.as_str(),
+                "rbu.exe"
+                    | "rbu-gui.exe"
+                    | "README.md"
+                    | "LICENSE-MIT"
+                    | "LICENSE-APACHE"
+                    | "SHA256SUMS.txt"
+            ) || !rbu_core::junk::is_lowercase_sha256_hex(digest)
+        })
+    {
+        return Err(Win32Error::Message(
+            "Incomplete or unexpected portable package".into(),
+        ));
+    }
+    let script = portable_update_script(staged, target, relaunch, pid, files);
+    spawn_powershell_helper(&script)
 }
 
-/// The detached helper that removes an installer update's staging directory
-/// after Setup exits. The installer runs from that directory, so it cannot be
-/// removed before Setup releases the executable.
 pub fn installer_update_cleanup_script(staging: &Path) -> String {
     format!(
         r#"# RBU installer update cleanup helper.
@@ -294,48 +451,23 @@ while ([DateTime]::UtcNow -lt $deadline) {{
     if (-not (Test-Path -LiteralPath $staging)) {{ break }}
     Start-Sleep -Milliseconds 500
 }}
-Remove-Item -LiteralPath $MyInvocation.MyCommand.Path -Force -ErrorAction SilentlyContinue
 "#,
         staging = ps_literal(staging),
     )
 }
 
-/// Write and start the detached cleanup helper for an installer update.
-pub fn spawn_installer_update_cleanup(staging: &Path, pid: u32) -> Result<PathBuf, Win32Error> {
-    let script = installer_update_cleanup_script(staging);
-    let script_path = write_powershell_helper(&format!("{APPLY_PREFIX}{pid}"), &script)?;
-    spawn_powershell_helper(&script_path)?;
-    Ok(script_path)
+pub fn spawn_installer_update_cleanup(staging: &Path, _pid: u32) -> Result<(), Win32Error> {
+    spawn_powershell_helper(&installer_update_cleanup_script(staging))
 }
 
-fn write_powershell_helper(prefix: &str, script: &str) -> Result<PathBuf, Win32Error> {
-    let root = rbu_core::staging::staging_root().ok_or_else(|| {
-        Win32Error::Message("could not resolve %LOCALAPPDATA% for the updater script".into())
-    })?;
-    // PowerShell 5.1 reads a BOM-less script as ANSI, which mangles non-ASCII
-    // user names in the paths above.
-    let mut body = Vec::with_capacity(script.len() + 3);
-    body.extend_from_slice(&[0xEF, 0xBB, 0xBF]);
-    body.extend_from_slice(script.as_bytes());
-    Ok(rbu_core::staging::write_new_staged_file(
-        &root, prefix, ".ps1", &body,
-    )?)
-}
-
-fn spawn_powershell_helper(script_path: &Path) -> Result<(), Win32Error> {
-    let program = powershell();
-    let script_arg = script_path.as_os_str();
-    let arguments: [&OsStr; 8] = [
+fn spawn_powershell_helper(script: &str) -> Result<(), Win32Error> {
+    let args = [
         OsStr::new("-NoProfile"),
         OsStr::new("-NonInteractive"),
-        OsStr::new("-ExecutionPolicy"),
-        OsStr::new("Bypass"),
-        OsStr::new("-WindowStyle"),
-        OsStr::new("Hidden"),
-        OsStr::new("-File"),
-        script_arg,
+        OsStr::new("-Command"),
+        OsStr::new(script),
     ];
-    spawn_detached(&program, &arguments)?;
+    spawn_detached(&powershell(), &args)?;
     Ok(())
 }
 
@@ -379,6 +511,7 @@ mod tests {
             Path::new(r"C:\Users\ana\AppData\Local\Programs\RBU"),
             true,
             4242,
+            &Default::default(),
         );
         assert!(script.contains("$targetPid = 4242"));
         assert!(script.contains(r"$staged = 'C:\Temp\rbu-update-0.4.0\staged'"));
@@ -395,13 +528,14 @@ mod tests {
             Path::new(r"C:\Users\ana\AppData\Local\Programs\RBU"),
             false,
             4242,
+            &Default::default(),
         );
         assert!(!script.contains("Start-Process"), "{script}");
         assert!(!script.contains("$gui"), "{script}");
         // The swap itself is unchanged: wait for the old pid, copy, clean up.
         assert!(script.contains("$targetPid = 4242"));
         assert!(script.contains("AddSeconds(60)"));
-        assert!(script.contains("Copy-Item"));
+        assert!(script.contains(".CopyTo("));
         assert!(script.contains("Remove-Item"));
     }
 
@@ -412,6 +546,7 @@ mod tests {
             Path::new(r"C:\Temp\o'brien\rbu"),
             true,
             7,
+            &Default::default(),
         );
         assert!(script.contains(r"$target = 'C:\Temp\o''brien\rbu'"));
         assert!(script.contains(r"$gui = 'C:\Temp\o''brien\rbu\rbu-gui.exe'"));
@@ -425,11 +560,12 @@ mod tests {
             Path::new(r"C:\Users\ana\AppData\Local\Programs\RBU"),
             true,
             4242,
+            &Default::default(),
         );
         let failed = script.find("$swapped = $false").expect("swap flag");
-        let copy = script.find("Copy-Item").expect("copy step");
+        let copy = script.find(".CopyTo(").expect("copy step");
         let copied = script.find("$swapped = $true").expect("swap success");
-        let cleanup = script.find("finally").expect("cleanup");
+        let cleanup = script.rfind("finally").expect("cleanup");
         let relaunch = script.find("Start-Process").expect("relaunch step");
         assert!(failed < copy && copy < copied, "{script}");
         assert!(copied < cleanup && cleanup < relaunch, "{script}");
@@ -448,7 +584,7 @@ mod tests {
             r"$staging = 'C:\Users\o''brien\AppData\Local\rbu\staging\rbu-update-0.7.2-deadbeef'"
         ));
         assert!(script.contains("Remove-Item -LiteralPath $staging -Recurse -Force"));
-        assert!(script.contains("$MyInvocation.MyCommand.Path"));
+        assert!(!script.contains("$MyInvocation.MyCommand.Path"));
         assert!(!script.contains("rbu\\staging'"));
     }
 
@@ -584,5 +720,68 @@ mod tests {
         StagingGuard::new(staging.clone()).keep();
 
         assert!(staging.exists(), "a kept guard must leave its directory");
+    }
+
+    #[test]
+    fn verifier_is_bound_to_release_workflow_and_tag() {
+        let flags = attestation_arguments("0.8.1").unwrap();
+        assert!(flags[3].ends_with("/.github/workflows/release.yml"));
+        assert_eq!(flags[5], "refs/tags/v0.8.1");
+        assert!(attestation_arguments("0.8.1/other").is_err());
+    }
+
+    #[test]
+    fn prepared_update_rejects_replaced_or_missing_payload() {
+        let dir = tempfile::tempdir().unwrap();
+        for name in ["setup.exe", "portable.zip"] {
+            let path = dir.path().join(name);
+            let digest = rbu_core::update::sha256_bytes(b"approved");
+            std::fs::write(&path, b"approved").unwrap();
+            let guard = lock_payload(&path, &digest).unwrap();
+            assert!(std::fs::write(&path, b"changed").is_err());
+            drop(guard);
+            std::fs::write(&path, b"changed").unwrap();
+            assert!(lock_payload(&path, &digest).is_err());
+            std::fs::remove_file(&path).unwrap();
+            assert!(lock_payload(&path, &digest).is_err());
+        }
+    }
+
+    #[test]
+    fn portable_handoff_checks_all_bytes_before_writing_either_binary() {
+        use std::fs;
+        for changed in [true, false] {
+            let sandbox = tempfile::tempdir().unwrap();
+            let target = sandbox.path().join("old");
+            let staged = sandbox.path().join("operation").join("staged");
+            fs::create_dir(&target).unwrap();
+            fs::create_dir_all(&staged).unwrap();
+            let mut hashes = std::collections::BTreeMap::new();
+            for name in ["rbu.exe", "rbu-gui.exe"] {
+                fs::write(target.join(name), b"old").unwrap();
+                fs::write(staged.join(name), b"new").unwrap();
+                hashes.insert(name.to_string(), rbu_core::update::sha256_bytes(b"new"));
+            }
+            if changed {
+                fs::write(staged.join("rbu.exe"), b"bad").unwrap();
+            }
+            let script = portable_update_script(&staged, &target, false, 2_000_000_000, &hashes);
+            let output = std::process::Command::new(powershell())
+                .args(["-NoProfile", "-NonInteractive", "-Command", &script])
+                .output()
+                .unwrap();
+            assert_eq!(
+                output.status.success(),
+                !changed,
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            for name in ["rbu.exe", "rbu-gui.exe"] {
+                assert_eq!(
+                    fs::read(target.join(name)).unwrap(),
+                    if changed { b"old" } else { b"new" }
+                );
+            }
+        }
     }
 }

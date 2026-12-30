@@ -258,8 +258,8 @@ fn delete_handle_tree(handle: std::fs::File, path: &Path) -> Result<(), RemoveEr
 }
 
 /// Delete only the file already opened and authenticated by the restart reader.
-pub fn consume_handoff(file:&std::fs::File,path:&Path)->Result<(),RemoveError>{
-    set_handle_info(file,&FILE_DISPOSITION_INFO{DeleteFile:true},path)
+pub fn consume_handoff(file: &std::fs::File, path: &Path) -> Result<(), RemoveError> {
+    set_handle_info(file, &FILE_DISPOSITION_INFO { DeleteFile: true }, path)
 }
 
 fn mark_delete(handle: &std::fs::File, path: &Path) -> Result<(), RemoveError> {

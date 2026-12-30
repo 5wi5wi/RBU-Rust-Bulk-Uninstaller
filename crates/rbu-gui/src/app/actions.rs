@@ -675,7 +675,7 @@ impl RbuApp {
             selected: self.model.selected.iter().cloned().collect(),
             focused: self.model.focused.clone(),
             wizard: self.wizard.open.then(|| WizardResume {
-                targets:self.wizard.apps.clone(),
+                targets: self.wizard.apps.clone(),
                 app_ids: self.wizard.apps.iter().map(|app| app.id.clone()).collect(),
                 step: self.wizard.step,
                 options: self.wizard.options.clone(),

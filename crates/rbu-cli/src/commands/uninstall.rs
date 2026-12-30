@@ -726,10 +726,8 @@ fn cleanup_status_label(status: rbu_core::CleanupStatus) -> &'static str {
 
 fn job_statuses(dry_run: bool) -> impl Fn(QueueItemStatus) -> bool {
     move |status| {
-        matches!(
-            status,
-            QueueItemStatus::Succeeded
-        ) || (dry_run && status == QueueItemStatus::DryRun)
+        matches!(status, QueueItemStatus::Succeeded)
+            || (dry_run && status == QueueItemStatus::DryRun)
     }
 }
 

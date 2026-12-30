@@ -30,7 +30,7 @@ pub struct RestartState {
 #[serde(default)]
 pub struct WizardResume {
     pub app_ids: Vec<String>,
-    pub targets:Vec<AppEntry>,
+    pub targets: Vec<AppEntry>,
     pub step: WizardStep,
     pub options: WizardOptions,
 }
@@ -53,36 +53,70 @@ where
 /// The file is created with `create_new` under an unguessable name, so a
 /// pre-created file or symlink in the staging directory cannot be hijacked.
 pub fn write_handoff(root: &Path, state: &RestartState) -> Result<PathBuf, String> {
-    let json=serde_json::to_vec(state).map_err(|error|error.to_string())?;
-    if json.len()>MAX_HANDOFF/2{return Err("Selection too large for restart".into());}
-    let bytes=rbu_win32::elevation::restart_envelope(&json,true)?;
-    let prefix=format!("restart-{}",rbu_core::update::sha256_bytes(&bytes));
-    rbu_core::staging::write_new_staged_file(root,&prefix,".bin",&bytes).map_err(|e|e.to_string())
+    let json = serde_json::to_vec(state).map_err(|error| error.to_string())?;
+    if json.len() > MAX_HANDOFF / 2 {
+        return Err("Selection too large for restart".into());
+    }
+    let bytes = rbu_win32::elevation::restart_envelope(&json, true)?;
+    let prefix = format!("restart-{}", rbu_core::update::sha256_bytes(&bytes));
+    rbu_core::staging::write_new_staged_file(root, &prefix, ".bin", &bytes)
+        .map_err(|e| e.to_string())
 }
 
-const MAX_HANDOFF:usize=4*1024*1024;
+const MAX_HANDOFF: usize = 4 * 1024 * 1024;
 
-pub fn load_once(path:&Path)->Option<RestartState>{
-    load_in(&rbu_core::staging::staging_root()?,path)
+pub fn load_once(path: &Path) -> Option<RestartState> {
+    load_in(&rbu_core::staging::staging_root()?, path)
 }
 
-fn load_in(root:&Path,path:&Path)->Option<RestartState>{
-    use std::os::windows::fs::{MetadataExt,OpenOptionsExt};
+fn load_in(root: &Path, path: &Path) -> Option<RestartState> {
     use std::io::Read;
-    if !root.is_absolute() || path.parent()?!=root || root.ancestors().any(|dir|fs::symlink_metadata(dir).map_or(true,|m|!m.is_dir() || m.file_attributes()&0x400!=0)){return None}
-    let (digest,token)=path.file_name()?.to_str()?.strip_prefix("restart-")?.strip_suffix(".bin")?.split_once('-')?;
-    if digest.len()!=64 || token.len()!=16 || !token.bytes().all(|c|c.is_ascii_hexdigit()){return None}
+    use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+    if !root.is_absolute()
+        || path.parent()? != root
+        || root.ancestors().any(|dir| {
+            fs::symlink_metadata(dir)
+                .map_or(true, |m| !m.is_dir() || m.file_attributes() & 0x400 != 0)
+        })
+    {
+        return None;
+    }
+    let (digest, token) = path
+        .file_name()?
+        .to_str()?
+        .strip_prefix("restart-")?
+        .strip_suffix(".bin")?
+        .split_once('-')?;
+    if digest.len() != 64 || token.len() != 16 || !token.bytes().all(|c| c.is_ascii_hexdigit()) {
+        return None;
+    }
     // GENERIC_READ | DELETE, OPEN_REPARSE_POINT, no sharing. Consume this
     // exact handle only after authentication, bounded decoding and parsing.
-    let mut file=fs::OpenOptions::new().access_mode(0x80010000).share_mode(0).custom_flags(0x00200000).open(path).ok()?;
-    let meta=file.metadata().ok()?;
-    if !meta.is_file() || meta.file_attributes()&0x400!=0 || meta.len()>MAX_HANDOFF as u64 || meta.modified().ok()?.elapsed().ok()?.as_secs()>600{return None}
-    let mut bytes=Vec::new();
-    (&mut file).take(MAX_HANDOFF as u64+1).read_to_end(&mut bytes).ok()?;
-    if bytes.len()>MAX_HANDOFF || rbu_core::update::sha256_bytes(&bytes)!=digest{return None}
-    let json=rbu_win32::elevation::restart_envelope(&bytes,false).ok()?;
-    let state=serde_json::from_slice(&json).ok()?;
-    rbu_win32::consume_handoff(&file,path).ok()?;
+    let mut file = fs::OpenOptions::new()
+        .access_mode(0x80010000)
+        .share_mode(0)
+        .custom_flags(0x00200000)
+        .open(path)
+        .ok()?;
+    let meta = file.metadata().ok()?;
+    if !meta.is_file()
+        || meta.file_attributes() & 0x400 != 0
+        || meta.len() > MAX_HANDOFF as u64
+        || meta.modified().ok()?.elapsed().ok()?.as_secs() > 600
+    {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    (&mut file)
+        .take(MAX_HANDOFF as u64 + 1)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    if bytes.len() > MAX_HANDOFF || rbu_core::update::sha256_bytes(&bytes) != digest {
+        return None;
+    }
+    let json = rbu_win32::elevation::restart_envelope(&bytes, false).ok()?;
+    let state = serde_json::from_slice(&json).ok()?;
+    rbu_win32::consume_handoff(&file, path).ok()?;
     Some(state)
 }
 
@@ -109,7 +143,7 @@ fn spawn_restart_in(
     match elevation.spawn_elevated(program, &args) {
         Ok(()) => Ok(()),
         Err(error) => {
-            let _ = load_in(root,&path);
+            let _ = load_in(root, &path);
             Err(error)
         }
     }
@@ -133,7 +167,7 @@ pub fn apply_after_scan(
     wizard: &mut WizardState,
     pending: &mut Option<RestartState>,
 ) -> Option<String> {
-    let state=pending.take()?;
+    let state = pending.take()?;
 
     for id in &state.selected {
         if model.app(id).is_some() {
@@ -147,16 +181,37 @@ pub fn apply_after_scan(
     }
     model.recompute();
 
-    let missing=state.selected.iter().filter(|id|model.app(id).is_none()).count();
-    let warning=(missing>0).then(||format!("{missing} selected apps are no longer available. Review your selection."));
-    let Some(resume)=state.wizard else{return warning};
-    let apps:Vec<_>=resume.app_ids.iter().filter_map(|id|model.app(id).cloned()).collect();
-    if apps.is_empty() || apps.len()!=resume.app_ids.len() || apps.len()!=resume.targets.len()
-        || apps.iter().zip(&resume.targets).any(|(app,old)|model.is_protected(&app.id)||!app.matches_row(old)){
-        return Some("Selection changed, missing or protected after elevation. Select the apps again.".into())
+    let missing = state
+        .selected
+        .iter()
+        .filter(|id| model.app(id).is_none())
+        .count();
+    let warning = (missing > 0).then(|| {
+        format!("{missing} selected apps are no longer available. Review your selection.")
+    });
+    let Some(resume) = state.wizard else {
+        return warning;
+    };
+    let apps: Vec<_> = resume
+        .app_ids
+        .iter()
+        .filter_map(|id| model.app(id).cloned())
+        .collect();
+    if apps.is_empty()
+        || apps.len() != resume.app_ids.len()
+        || apps.len() != resume.targets.len()
+        || apps
+            .iter()
+            .zip(&resume.targets)
+            .any(|(app, old)| model.is_protected(&app.id) || !app.matches_row(old))
+    {
+        return Some(
+            "Selection changed, missing or protected after elevation. Select the apps again."
+                .into(),
+        );
     }
-    wizard.open_with_options(apps,resume.options);
-    wizard.step=WizardStep::Review;
+    wizard.open_with_options(apps, resume.options);
+    wizard.step = WizardStep::Review;
     warning
 }
 
@@ -190,7 +245,8 @@ mod tests {
             selected: vec!["a".into()],
             focused: Some("a".into()),
             wizard: Some(WizardResume {
-                app_ids: vec!["a".into(), "b".into()],targets:vec![app("a"),app("b")],
+                app_ids: vec!["a".into(), "b".into()],
+                targets: vec![app("a"), app("b")],
                 step: WizardStep::Options,
                 options: WizardOptions {
                     quiet: false,
@@ -285,11 +341,11 @@ mod tests {
     #[test]
     fn load_once_returns_state_and_deletes_file() {
         let dir = tempfile::tempdir().unwrap();
-        let state=sample_state();
-        let path=write_handoff(dir.path(),&state).unwrap();
-        assert_eq!(load_in(&dir.path().join("other"),&path),None);
+        let state = sample_state();
+        let path = write_handoff(dir.path(), &state).unwrap();
+        assert_eq!(load_in(&dir.path().join("other"), &path), None);
         assert!(path.exists());
-        assert_eq!(load_in(dir.path(),&path),Some(state));
+        assert_eq!(load_in(dir.path(), &path), Some(state));
         assert!(!path.exists());
     }
 
@@ -318,7 +374,7 @@ mod tests {
             .unwrap()
             .to_string_lossy()
             .starts_with("restart-"));
-        assert_eq!(load_in(dir.path(),&path),Some(state));
+        assert_eq!(load_in(dir.path(), &path), Some(state));
         drop(calls);
         let _ = fs::remove_file(path);
     }
@@ -358,7 +414,8 @@ mod tests {
             selected: vec!["a".into(), "b".into()],
             focused: Some("a".into()),
             wizard: Some(WizardResume {
-                app_ids: vec!["a".into(), "c".into()],targets:vec![app("a"),app("c")],
+                app_ids: vec!["a".into(), "c".into()],
+                targets: vec![app("a"), app("c")],
                 step: WizardStep::Options,
                 options: WizardOptions {
                     quiet: false,
@@ -430,7 +487,8 @@ mod tests {
             let mut wizard = WizardState::default();
             let mut pending = Some(RestartState {
                 wizard: Some(WizardResume {
-                    app_ids: vec!["a".into()],targets:vec![app("a")],
+                    app_ids: vec!["a".into()],
+                    targets: vec![app("a")],
                     step,
                     ..WizardResume::default()
                 }),
@@ -448,7 +506,8 @@ mod tests {
         let mut wizard = WizardState::default();
         let mut pending = Some(RestartState {
             wizard: Some(WizardResume {
-                app_ids: vec!["a".into()],targets:vec![app("a")],
+                app_ids: vec!["a".into()],
+                targets: vec![app("a")],
                 step: WizardStep::Review,
                 ..WizardResume::default()
             }),
@@ -478,5 +537,25 @@ mod tests {
         apply_after_scan(&mut model, &mut wizard, &mut pending);
         assert!(!wizard.open);
         assert!(pending.is_none());
+    }
+
+    #[test]
+    fn modified_restart_file_cannot_resume_or_delete_unrelated_data() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = write_handoff(dir.path(), &sample_state()).unwrap();
+        fs::write(&path, b"unrelated").unwrap();
+        assert_eq!(load_in(dir.path(), &path), None);
+        assert_eq!(fs::read(&path).unwrap(), b"unrelated");
+    }
+
+    #[test]
+    fn changed_command_at_same_id_requires_new_selection() {
+        let mut model = AppListModel::default();
+        let mut changed = app("a");
+        changed.quiet_uninstall_string = Some("changed.exe /S".into());
+        model.set_apps(vec![changed, app("b")]);
+        let mut wizard = WizardState::default();
+        let warning = apply_after_scan(&mut model, &mut wizard, &mut Some(sample_state()));
+        assert!(warning.is_some() && !wizard.open);
     }
 }

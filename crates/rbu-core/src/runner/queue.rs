@@ -672,6 +672,19 @@ fn run_one_inner(shared: &Arc<Shared>, index: usize, app: &AppEntry, token: &Can
             return;
         }
 
+        // The pre-hook or an earlier attempt may have changed the registration.
+        if app.originals.is_some() && app.registry_key.is_some() {
+            if let Err(message) =
+                crate::providers::registry::verify_registration(app, shared.deps.registry.as_ref())
+            {
+                finish_result(
+                    shared,
+                    index,
+                    result_for(app, QueueItemStatus::Unconfirmed, attempt, Some(message)),
+                );
+                return;
+            }
+        }
         attempt += 1;
         shared.emit(QueueEvent::AppStarted {
             app_id: app.id.clone(),
@@ -691,12 +704,25 @@ fn run_one_inner(shared: &Arc<Shared>, index: usize, app: &AppEntry, token: &Can
                     | ExitDisposition::Cancelled => {
                         let status = match disposition {
                             ExitDisposition::Success => {
-                                let grace=quirk.map(|rule| rule.process_behavior.async_detach_grace).unwrap_or_default();
-                                let removed=wait_for_removal(shared,app,grace,known_uninstaller.as_deref());
-                                if shared.aborted(){QueueItemStatus::Cancelled}
-                                else if removed { QueueItemStatus::Succeeded }
-                                else {QueueItemStatus::Unconfirmed}
-                            },
+                                let grace = quirk
+                                    .map(|rule| rule.process_behavior.async_detach_grace)
+                                    .unwrap_or_default();
+                                // An exact key disappearing after a successful process can confirm
+                                // removal even when another product keeps a shared installer.
+                                let evidence = if app.registry_key.is_some() {
+                                    None
+                                } else {
+                                    known_uninstaller.as_deref()
+                                };
+                                let removed = wait_for_removal(shared, app, grace, evidence);
+                                if shared.aborted() {
+                                    QueueItemStatus::Cancelled
+                                } else if removed {
+                                    QueueItemStatus::Succeeded
+                                } else {
+                                    QueueItemStatus::Unconfirmed
+                                }
+                            }
                             ExitDisposition::Reboot => QueueItemStatus::RebootRequired,
                             _ => QueueItemStatus::Cancelled,
                         };
@@ -1015,11 +1041,15 @@ fn run_appx(shared: &Arc<Shared>, index: usize, app: &AppEntry, token: &Cancella
 }
 
 fn command_for(app: &AppEntry, shared: &Shared) -> Result<(CommandSpec, bool), String> {
-    effective_command(app,&shared.options,shared.deps.fs.as_ref())
+    effective_command(app, &shared.options, shared.deps.fs.as_ref())
 }
 
 /// Resolve the same argv for user review and actual launch.
-pub fn effective_command(app:&AppEntry,options:&UninstallOptions,fs:&dyn FileSystem)->Result<(CommandSpec,bool),String>{
+pub fn effective_command(
+    app: &AppEntry,
+    options: &UninstallOptions,
+    fs: &dyn FileSystem,
+) -> Result<(CommandSpec, bool), String> {
     let override_tokens = if options.quiet {
         options
             .quiet_overrides
@@ -1268,19 +1298,31 @@ fn wait_for_removal(
     false
 }
 
-/// An exact registration identifies one product. A shared installer can
-/// legitimately survive its removal. Without a registration require the
-/// concrete, non-system executable to disappear.
+/// A non-zero exit still counts as removed only when at least one reliable
+/// ownership signal was checked and every known signal is now absent.
 fn removal_verified(
     app: &AppEntry,
     registry: &dyn RegistryReader,
     fs: &dyn FileSystem,
     uninstaller: Option<&Path>,
 ) -> bool {
-    if let Some(key)=app.registry_key.as_ref() {
-        return matches!(registry.key_exists(key), Ok(false));
+    let mut checked = false;
+    if let Some(key) = app.registry_key.as_ref() {
+        checked = true;
+        match registry.key_exists(key) {
+            Ok(false) => {}
+            Ok(true) | Err(_) => return false,
+        }
     }
-    uninstaller.is_some_and(|path| !path.as_os_str().is_empty() && !is_system_uninstaller(path) && !fs.may_exist(path))
+    if let Some(path) =
+        uninstaller.filter(|path| !path.as_os_str().is_empty() && !is_system_uninstaller(path))
+    {
+        checked = true;
+        if fs.may_exist(path) {
+            return false;
+        }
+    }
+    checked
 }
 
 fn dry_run_result(app: &AppEntry, shared: &Shared) -> QueueResult {

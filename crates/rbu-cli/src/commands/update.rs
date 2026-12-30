@@ -259,6 +259,8 @@ fn apply(
         ));
     }
 
+    let _locked = rbu_win32::update::verify_origin(&payload, plan, &expected)
+        .map_err(|why| CommandError::fatal(why, json))?;
     match plan.kind {
         AssetKind::Installer => {
             let elevated = Win32Elevation::new().is_elevated();
@@ -293,17 +295,23 @@ fn apply(
                 ));
             }
             let staged = staging.join("staged");
-            extract_zip(&payload, &staged).map_err(|error| {
+            let summary = extract_zip(&payload, &staged).map_err(|error| {
                 CommandError::fatal(
                     format!("could not unpack the update archive: {error}"),
                     json,
                 )
             })?;
             // `false`: the CLI must not relaunch itself after the file swap.
-            rbu_win32::spawn_portable_update(&staged, &target.dir, false, std::process::id())
-                .map_err(|error| {
-                    CommandError::fatal(format!("could not start the file update: {error}"), json)
-                })?;
+            rbu_win32::spawn_portable_update(
+                &staged,
+                &target.dir,
+                false,
+                std::process::id(),
+                &summary,
+            )
+            .map_err(|error| {
+                CommandError::fatal(format!("could not start the file update: {error}"), json)
+            })?;
             staging_guard.keep();
             Ok(Applied {
                 digest,

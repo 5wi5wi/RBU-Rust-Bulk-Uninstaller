@@ -120,11 +120,13 @@ impl RbuApp {
                     self.apps_loaded = true;
                     self.provider_failures = report.failures;
                     self.model.set_apps(report.apps);
-                    if let Some(message)=restart::apply_after_scan(
+                    if let Some(message) = restart::apply_after_scan(
                         &mut self.model,
                         &mut self.wizard,
                         &mut self.pending_restore,
-                    ){self.set_error(message);}
+                    ) {
+                        self.set_error(message);
+                    }
                     // A rescan may have changed install owners: relink the
                     // already-loaded startup entries before the prefetch below.
                     self.refresh_startup_links();

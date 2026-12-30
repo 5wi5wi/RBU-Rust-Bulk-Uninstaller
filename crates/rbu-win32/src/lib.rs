@@ -261,7 +261,6 @@ pub use context_menu::{
     remove_rbu_context_menu, set_context_menu,
 };
 pub use elevation::Win32Elevation;
-pub use recycle::consume_handoff;
 pub use error::Win32Error;
 pub use file_dialog::{save_export_file, ExportFileFormat};
 pub use file_system::Win32FileSystem;
@@ -276,6 +275,7 @@ pub use process::{
     window_target_under_cursor, Win32ProcessLauncher, WindowTarget, WindowTargetError,
 };
 pub use reboot::Win32RebootDeleter;
+pub use recycle::consume_handoff;
 pub use recycle::Win32FileRemover;
 pub use regedit::{
     import_registry_backups, import_verified_backup, import_verified_registry_backup,

@@ -74,8 +74,9 @@ impl Default for WizardOptions {
 
 impl WizardOptions {
     pub fn needs_command_review(&self) -> bool {
-        !self.pre_uninstall_command.trim().is_empty() || !self.post_uninstall_command.trim().is_empty()
-            || (self.mode!=UninstallMode::Force && self.quiet && !self.quiet_overrides.is_empty())
+        !self.pre_uninstall_command.trim().is_empty()
+            || !self.post_uninstall_command.trim().is_empty()
+            || (self.mode != UninstallMode::Force && self.quiet && !self.quiet_overrides.is_empty())
     }
 
     pub fn uninstall_options(&self) -> UninstallOptions {
@@ -311,7 +312,7 @@ impl Default for WizardState {
             protected_skipped: Vec::new(),
             force_skipped: Vec::new(),
             options: WizardOptions::default(),
-            approved_commands:None,
+            approved_commands: None,
             force_confirmed: false,
             force_request: None,
             force_review: None,
@@ -463,7 +464,10 @@ impl WizardState {
         self.results.iter().filter(|result| {
             matches!(
                 result.status,
-                QueueItemStatus::Unconfirmed | QueueItemStatus::Failed | QueueItemStatus::TimedOut | QueueItemStatus::Skipped
+                QueueItemStatus::Unconfirmed
+                    | QueueItemStatus::Failed
+                    | QueueItemStatus::TimedOut
+                    | QueueItemStatus::Skipped
             )
         })
     }
@@ -471,12 +475,7 @@ impl WizardState {
     pub fn succeeded_count(&self) -> usize {
         self.results
             .iter()
-            .filter(|result| {
-                matches!(
-                    result.status,
-                    QueueItemStatus::Succeeded
-                )
-            })
+            .filter(|result| matches!(result.status, QueueItemStatus::Succeeded))
             .count()
     }
 
@@ -579,7 +578,7 @@ impl WizardState {
     }
 
     pub fn clear_force_review(&mut self) {
-        self.approved_commands=None;
+        self.approved_commands = None;
         self.force_request = None;
         self.force_review = None;
         self.force_confirmed = false;
@@ -632,12 +631,14 @@ impl WizardState {
     }
 
     pub fn back_to_review(&mut self) {
-        self.approved_commands=None;
+        self.approved_commands = None;
         self.step = WizardStep::Review;
     }
 
-    pub fn can_execute(&self)->bool{
-        self.can_start() && (!self.options.needs_command_review() || self.approved_commands.as_ref()==Some(&self.options))
+    pub fn can_execute(&self) -> bool {
+        self.can_start()
+            && (!self.options.needs_command_review()
+                || self.approved_commands.as_ref() == Some(&self.options))
     }
 
     pub fn start(&mut self) -> Vec<String> {
@@ -1225,7 +1226,7 @@ impl WizardState {
             .filter_map(|result| {
                 let app = self.apps.iter().find(|app| app.id == result.app_id);
                 let (outcome, reclaimed_bytes) = match result.status {
-                    QueueItemStatus::RebootRequired => (RemovalOutcome::RebootScheduled,0),
+                    QueueItemStatus::RebootRequired => (RemovalOutcome::RebootScheduled, 0),
                     QueueItemStatus::Succeeded => {
                         // The footprint includes caches and personal data that can
                         // survive the uninstall. Count only program bytes here.
@@ -1549,12 +1550,7 @@ pub fn leftover_scan_inputs(
     let succeeded: BTreeSet<&str> = summary
         .results
         .iter()
-        .filter(|result| {
-            matches!(
-                result.status,
-                QueueItemStatus::Succeeded
-            )
-        })
+        .filter(|result| matches!(result.status, QueueItemStatus::Succeeded))
         .map(|result| result.app_id.as_str())
         .collect();
     let uninstalled = all_apps
@@ -2062,9 +2058,9 @@ mod tests {
                 .iter()
                 .map(|app| app.id.as_str())
                 .collect::<Vec<_>>(),
-            vec!["ok", "reboot"]
+            vec!["ok"]
         );
-        assert_eq!(remaining.len(), 2);
+        assert_eq!(remaining.len(), 3);
     }
 
     #[test]
@@ -3564,17 +3560,16 @@ mod tests {
     }
 
     #[test]
-    fn loaded_commands_need_fresh_consent_for_current_options(){
-        let mut wizard=WizardState::default();
+    fn loaded_commands_need_fresh_consent_for_current_options() {
+        let mut wizard = WizardState::default();
         wizard.open(vec![app("a")]);
-        wizard.options.pre_uninstall_command="before.exe".into();
+        wizard.options.pre_uninstall_command = "before.exe".into();
         assert!(wizard.start().is_empty());
-        wizard.approved_commands=Some(wizard.options.clone());
+        wizard.approved_commands = Some(wizard.options.clone());
         assert!(wizard.can_execute());
-        wizard.options.post_uninstall_command="after.exe".into();
+        wizard.options.post_uninstall_command = "after.exe".into();
         assert!(!wizard.can_execute());
         wizard.open(vec![app("a")]);
         assert!(wizard.approved_commands.is_none());
     }
-
 }
