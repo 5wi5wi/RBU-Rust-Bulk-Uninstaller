@@ -218,22 +218,28 @@ pub(super) fn finish_column_drag(
     let Some(mut drag) = load_drag(ui) else {
         return;
     };
-    if crate::ui::column_resize::is_dragging(ui, "applications")
-        || ui.input(|input| input.key_pressed(egui::Key::Escape))
+    let pointer_pos = ui.input(|input| {
+        input
+            .pointer
+            .latest_pos()
+            .or_else(|| input.pointer.interact_pos())
+    });
+    let cancel = crate::ui::column_resize::is_dragging(ui, "applications")
         || column_rects.len() < 2
-    {
+        || ui.input(|input| {
+            input.key_pressed(egui::Key::Escape)
+                || !input.focused
+                || input.pointer.latest_pos().is_none()
+        })
+        || ui.ctx().memory(|memory| memory.top_modal_layer().is_some())
+        || pointer_pos.is_some_and(|pos| !ui.ctx().content_rect().contains(pos));
+    if cancel {
         store_drag(ui, None);
         return;
     }
 
     let primary_down = ui.input(|input| input.pointer.primary_down());
-    let pointer_x = ui.input(|input| {
-        input
-            .pointer
-            .latest_pos()
-            .or_else(|| input.pointer.interact_pos())
-            .map(|pos| pos.x)
-    });
+    let pointer_x = pointer_pos.map(|pos| pos.x);
 
     if let Some(x) = pointer_x {
         if !drag.active && (x - drag.press_x).abs() >= REORDER_DRAG_THRESHOLD {

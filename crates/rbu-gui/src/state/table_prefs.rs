@@ -88,6 +88,21 @@ impl TableColumn {
         }
     }
 
+    pub fn from_id(id: &str) -> Option<Self> {
+        Some(match id {
+            "name" => Self::Name,
+            "publisher" => Self::Publisher,
+            "version" => Self::Version,
+            "size" => Self::Size,
+            "install_date" => Self::InstallDate,
+            "source" => Self::Source,
+            "certificate" => Self::Certificate,
+            "quiet" => Self::Quiet,
+            "boot" => Self::Boot,
+            _ => return None,
+        })
+    }
+
     pub const fn label(self) -> &'static str {
         match self {
             Self::Name => "Name",
@@ -118,20 +133,6 @@ impl TableColumn {
 
     pub const fn right_aligned(self) -> bool {
         matches!(self, Self::Size)
-    }
-
-    const fn ordinal(self) -> u64 {
-        match self {
-            Self::Name => 1,
-            Self::Publisher => 2,
-            Self::Version => 3,
-            Self::Size => 4,
-            Self::InstallDate => 5,
-            Self::Source => 6,
-            Self::Certificate => 7,
-            Self::Quiet => 8,
-            Self::Boot => 9,
-        }
     }
 }
 
@@ -167,15 +168,6 @@ impl ColumnOrder {
 
     pub fn as_slice(&self) -> &[TableColumn] {
         &self.0
-    }
-
-    /// Compact, collision-free fingerprint of this column order for egui IDs.
-    pub fn fingerprint(&self) -> u64 {
-        let mut acc = 0u64;
-        for &column in &self.0 {
-            acc = (acc << 4) | column.ordinal();
-        }
-        acc
     }
 
     /// Reorder `from` into `target_slot` (`0..=visible.len()`) relative to the
@@ -232,8 +224,13 @@ impl Serialize for ColumnOrder {
 
 impl<'de> Deserialize<'de> for ColumnOrder {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let raw = Vec::<TableColumn>::deserialize(deserializer)?;
-        Ok(Self::from_columns(&raw))
+        // Ignore IDs from newer builds instead of rejecting the whole settings file.
+        let raw = Vec::<String>::deserialize(deserializer)?;
+        let columns: Vec<TableColumn> = raw
+            .iter()
+            .filter_map(|id| TableColumn::from_id(id))
+            .collect();
+        Ok(Self::from_columns(&columns))
     }
 }
 
@@ -288,7 +285,7 @@ mod tests {
         assert_eq!(partial.as_slice()[0], TableColumn::Size);
         assert_eq!(partial.as_slice()[1], TableColumn::Boot);
         assert_eq!(partial.as_slice()[2], TableColumn::Name);
-        assert_ne!(partial.fingerprint(), ColumnOrder::default().fingerprint());
+        assert_ne!(partial, ColumnOrder::default());
     }
 
     #[test]
@@ -330,5 +327,15 @@ mod tests {
         assert!(json.contains("\"install_date\""), "{json}");
         let decoded: ColumnOrder = serde_json::from_str(&json).unwrap();
         assert_eq!(decoded, custom);
+    }
+
+    #[test]
+    fn column_order_ignores_unknown_and_duplicate_ids() {
+        let decoded: ColumnOrder =
+            serde_json::from_str(r#"["boot","future_column","name","boot"]"#).unwrap();
+        assert_eq!(
+            decoded,
+            ColumnOrder::from_columns(&[TableColumn::Boot, TableColumn::Name])
+        );
     }
 }

@@ -184,7 +184,6 @@ pub fn show(
         );
         let columns = visible_columns(layout_width, column_visibility, inspector_open);
         let ordered: Vec<TableColumn> = columns.ordered_visible(column_order);
-        let order_fingerprint = column_order.fingerprint();
         let widths = column_widths(layout_width);
         let ctx = ui.ctx().clone();
         // Group header rows and leaf app rows share the virtualized table index
@@ -270,7 +269,7 @@ pub fn show(
                 );
                 ui.scope_builder(egui::UiBuilder::new().max_rect(viewport), |ui| {
                     egui::ScrollArea::horizontal()
-                        .id_salt(("apps-table-hscroll", columns.mask(), order_fingerprint))
+                        .id_salt(("apps-table-hscroll", columns.mask()))
                         .auto_shrink([false, false])
                         .show(ui, |ui| {
                             ui.set_min_width(content_width);
@@ -281,7 +280,7 @@ pub fn show(
                                 pos2(scroll_left + content_width, content_rect.bottom()),
                             );
                             let row_rect = scrolled_rect;
-                            let table_id = ("apps-table", columns.mask(), order_fingerprint);
+                            let table_id = ("apps-table", columns.mask());
                             let mut builder = TableBuilder::new(ui)
                                 .id_salt(table_id)
                                 .striped(false)
@@ -3096,6 +3095,8 @@ mod tests {
         let (requests, _service) = mpsc::channel::<IconRequest>();
         let mut actions = Vec::new();
         let mut hover = HoverSync::default();
+        let custom_order =
+            ColumnOrder::from_columns(&[TableColumn::Boot, TableColumn::Name, TableColumn::Size]);
         let mut run =
             |events: Vec<egui::Event>, actions: &mut Vec<RowAction>| -> egui::FullOutput {
                 let input = egui::RawInput {
@@ -3121,7 +3122,7 @@ mod tests {
                                     group_by: GroupBy::None,
                                     collapsed_groups: &NO_GROUPS,
                                     column_visibility: ColumnVisibility::default(),
-                                    column_order: ColumnOrder::default(),
+                                    column_order: custom_order,
                                     inspector_open: false,
                                     hover_sync: &mut hover,
                                     classic_row_tint: false,
@@ -3189,6 +3190,31 @@ mod tests {
                     if !visibility.boot && visibility.publisher && visibility.certificate
             )),
             "toggling Boot should emit the updated ColumnVisibility"
+        );
+
+        let popup = run(Vec::new(), &mut actions);
+        let reset_center = texts(&popup.shapes)
+            .into_iter()
+            .find(|(text, _)| text == "Reset columns")
+            .map(|(_, rect)| rect.center())
+            .expect("Reset columns button inside the chooser");
+        let _ = run(vec![egui::Event::PointerMoved(reset_center)], &mut actions);
+        for pressed in [true, false] {
+            let _ = run(
+                vec![egui::Event::PointerButton {
+                    pos: reset_center,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: egui::Modifiers::NONE,
+                }],
+                &mut actions,
+            );
+        }
+        assert!(
+            actions
+                .iter()
+                .any(|action| matches!(action, RowAction::SetColumnOrder(order) if *order == ColumnOrder::default())),
+            "Reset columns must restore the default column order"
         );
     }
 
@@ -4372,6 +4398,50 @@ mod tests {
                 .iter()
                 .any(|action| matches!(action, RowAction::Sort(_))),
             "dragging a column header must not also trigger a sort"
+        );
+
+        // A drag cancelled because the pointer left the window must not reorder.
+        actions.clear();
+        let _ = run(
+            vec![egui::Event::PointerMoved(start)],
+            ColumnOrder::default(),
+            &mut actions,
+        );
+        let _ = run(
+            vec![egui::Event::PointerButton {
+                pos: start,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            }],
+            ColumnOrder::default(),
+            &mut actions,
+        );
+        let _ = run(
+            vec![egui::Event::PointerMoved(target)],
+            ColumnOrder::default(),
+            &mut actions,
+        );
+        let _ = run(
+            vec![egui::Event::PointerGone],
+            ColumnOrder::default(),
+            &mut actions,
+        );
+        let _ = run(
+            vec![egui::Event::PointerButton {
+                pos: target,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+            ColumnOrder::default(),
+            &mut actions,
+        );
+        assert!(
+            !actions
+                .iter()
+                .any(|action| matches!(action, RowAction::SetColumnOrder(_))),
+            "a drag whose pointer left the window must be cancelled"
         );
     }
 }

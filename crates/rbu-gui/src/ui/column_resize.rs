@@ -105,7 +105,12 @@ fn read_state(ui: &Ui, key: &'static str) -> ResizeState {
 }
 
 pub(crate) fn is_dragging(ui: &Ui, key: &'static str) -> bool {
-    read_state(ui, key).drag.is_some()
+    let raw = egui::util::id_type_map::RawKey::new::<ResizeState>(state_id(key));
+    ui.data(|data| {
+        data.get_temp_raw(raw)
+            .and_then(|value| value.downcast_ref::<ResizeState>())
+            .is_some_and(|state| state.drag.is_some())
+    })
 }
 
 #[cfg(test)]
