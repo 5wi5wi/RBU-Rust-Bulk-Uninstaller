@@ -1,4 +1,4 @@
-//! Headless software renderer for the five fixture screens.
+//! Headless software renderer for the six fixture screens.
 //!
 //! Each screen runs through the real [`RbuApp::draw`] at a logical 1280×800
 //! viewport, tessellates egui's meshes with the chosen pixels-per-point, and

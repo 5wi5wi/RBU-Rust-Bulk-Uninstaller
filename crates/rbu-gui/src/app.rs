@@ -537,6 +537,11 @@ impl RbuApp {
                 app.show_treemap = false;
                 app.wizard = fixture::wizard_leftovers();
             }
+            Screen::Settings => {
+                app.tab = Tab::Applications;
+                app.show_treemap = false;
+                app.settings_modal_open = true;
+            }
         }
         app
     }

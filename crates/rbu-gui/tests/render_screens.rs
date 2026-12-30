@@ -8,12 +8,13 @@ use std::process::Command;
 
 use rbu_gui::state::cli_args::{RenderDpi, RenderTheme};
 
-const SCREENS: [&str; 5] = [
+const SCREENS: [&str; 6] = [
     "apps-main",
     "apps-inspector",
     "startup",
     "wizard-progress",
     "wizard-leftovers",
+    "settings",
 ];
 
 fn png_dimensions(bytes: &[u8]) -> (u32, u32) {
@@ -61,7 +62,7 @@ fn assert_pngs(dir: &Path, theme: &str, width: u32, height: u32) -> Vec<std::pat
 }
 
 #[test]
-fn cli_renders_the_five_dark_screens_at_100_percent() {
+fn cli_renders_the_six_dark_screens_at_100_percent() {
     let dir = tempfile::tempdir().expect("tempdir");
     let output = Command::new(env!("CARGO_BIN_EXE_rbu-gui"))
         .arg("--render-screens")

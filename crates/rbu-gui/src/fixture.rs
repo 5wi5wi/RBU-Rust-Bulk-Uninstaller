@@ -32,7 +32,7 @@ pub const STARTUP_MISSING_ID: &str = "fixture:startup:missing";
 /// renderer opens `Details (n)`.
 pub const LEFTOVER_WARNING_DETAIL: &str = "Task Scheduler (Machine) — requires administrator";
 
-/// The five screens `--render-screens` emits, in output order.
+/// The six screens `--render-screens` emits, in output order.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Screen {
     AppsMain,
@@ -40,15 +40,17 @@ pub enum Screen {
     Startup,
     WizardProgress,
     WizardLeftovers,
+    Settings,
 }
 
 impl Screen {
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 6] = [
         Self::AppsMain,
         Self::AppsInspector,
         Self::Startup,
         Self::WizardProgress,
         Self::WizardLeftovers,
+        Self::Settings,
     ];
 
     /// File-name stem used as `{stem}-{theme}.png`.
@@ -59,6 +61,7 @@ impl Screen {
             Self::Startup => "startup",
             Self::WizardProgress => "wizard-progress",
             Self::WizardLeftovers => "wizard-leftovers",
+            Self::Settings => "settings",
         }
     }
 }
@@ -772,7 +775,8 @@ mod tests {
                 "apps-inspector",
                 "startup",
                 "wizard-progress",
-                "wizard-leftovers"
+                "wizard-leftovers",
+                "settings"
             ]
         );
         let state = persisted_state(Screen::AppsMain);
