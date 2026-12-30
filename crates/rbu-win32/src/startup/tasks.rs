@@ -13,7 +13,8 @@ use windows::Win32::Security::{GetTokenInformation, IsValidSid, TokenUser, PSID,
 use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER};
 use windows::Win32::System::TaskScheduler::{
     IRegisteredTask, IRegisteredTaskCollection, ITaskFolder, ITaskFolderCollection, ITaskService,
-    TASK_ENUM_HIDDEN,
+    TASK_ENUM_HIDDEN, TASK_LOGON_GROUP, TASK_LOGON_INTERACTIVE_TOKEN, TASK_LOGON_S4U,
+    TASK_LOGON_SERVICE_ACCOUNT, TASK_LOGON_TYPE,
 };
 use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 use windows::Win32::System::Variant::{VARIANT, VT_I4};
@@ -66,6 +67,44 @@ impl TaskStartup {
         .map_err(startup_error)
     }
 
+    /// Capture one task definition into `dir/task.xml` without deleting it.
+    pub(super) fn capture(
+        &self,
+        entry: &StartupEntry,
+        dir: &std::path::Path,
+    ) -> Result<(), StartupError> {
+        let (folder_path, task_name) = split_task_path(&entry.location).ok_or_else(|| {
+            StartupError::new(
+                0,
+                format!("invalid scheduled task path: {}", entry.location),
+            )
+        })?;
+        let reviewed = entry.clone();
+        let dir = dir.to_path_buf();
+        with_sta(move || {
+            let service = connect()?;
+            let folder = service_get_folder(&service, &folder_path)?;
+            let current = folder_get_task(&folder, &task_name)?;
+            let xml = task_xml(&current)?;
+            if parse_command(&xml) != reviewed.command
+                || task_enabled(&current)? != reviewed.enabled
+            {
+                return Err(Win32Error::Message(
+                    "Task command changed. Rescan before removing it.".into(),
+                ));
+            }
+            restore_plan(&xml).map_err(Win32Error::Message)?;
+            super::backup::save_to(
+                &dir,
+                &reviewed,
+                "task.xml",
+                super::backup::utf16(&xml).as_slice(),
+            )?;
+            Ok(())
+        })
+        .map_err(startup_error)
+    }
+
     pub(super) fn delete(
         &self,
         entry: &StartupEntry,
@@ -92,6 +131,7 @@ impl TaskStartup {
                     "Task command changed. Rescan before removing it.".into(),
                 ));
             }
+            restore_plan(&xml).map_err(Win32Error::Message)?;
             super::backup::save(
                 &backup_root,
                 &reviewed,
@@ -122,6 +162,122 @@ impl TaskStartup {
             }
         })
         .map_err(startup_error)
+    }
+}
+
+/// Register a captured XML definition at its original task path. This only
+/// uses Task Scheduler COM; it never writes under `System32\Tasks` directly
+/// and never executes the captured command from this process.
+pub(super) fn restore_task(location: &str, xml: &str) -> Result<(), StartupError> {
+    let (folder_path, task_name) = split_task_path(location)
+        .ok_or_else(|| StartupError::new(0, format!("invalid scheduled task path: {location}")))?;
+    if task_name.chars().any(char::is_control)
+        || task_name == "."
+        || task_name == ".."
+        || task_name.contains(['\\', '/'])
+    {
+        return Err(StartupError::new(0, "invalid scheduled task name"));
+    }
+    let (logon_type, user_id) =
+        restore_plan(xml).map_err(|message| StartupError::new(0, message))?;
+    let xml = xml.to_owned();
+    with_sta(move || {
+        let service = connect()?;
+        let folder = service_get_or_create_folder(&service, &folder_path)?;
+        match folder_get_task(&folder, &task_name) {
+            Ok(existing) => {
+                // A previous restore that completed the registration but lost
+                // its manifest update may have been normalized by Task
+                // Scheduler. Recognize it semantically; anything else is a
+                // conflict and is never overwritten.
+                if registered_task_matches(&existing, &xml)? {
+                    return Ok(());
+                }
+                return Err(Win32Error::Message(
+                    "scheduled task already exists; refusing to overwrite".into(),
+                ));
+            }
+            Err(error) if matches!(error.code(), 2 | 3) => {}
+            Err(error) => return Err(error),
+        }
+        let empty = VARIANT::default();
+        let password = VARIANT::default();
+        let user = user_id
+            .as_deref()
+            .map(VARIANT::from)
+            .unwrap_or_else(VARIANT::default);
+        // SAFETY: `folder` is a live Task Scheduler COM object in this STA, the
+        // task name is one validated component, `xml` is a hash-verified data
+        // string, `user` and `password` are owned VARIANTs that outlive the
+        // call, `logon_type` was derived from the captured XML principal, and
+        // flags is 0 (fail if the task already exists). The returned task is
+        // dropped.
+        unsafe {
+            folder.RegisterTask(
+                &BSTR::from(task_name.as_str()),
+                &BSTR::from(xml.as_str()),
+                0,
+                &user,
+                &password,
+                logon_type,
+                &empty,
+            )
+        }?;
+        match folder_get_task(&folder, &task_name) {
+            Ok(restored) => {
+                if registered_task_matches(&restored, &xml)? {
+                    Ok(())
+                } else {
+                    Err(Win32Error::Message(
+                        "restored task does not match the captured command, enabled state or principal"
+                            .into(),
+                    ))
+                }
+            }
+            Err(error) => Err(error),
+        }
+    })
+    .map_err(startup_error)
+}
+
+fn service_get_or_create_folder(
+    service: &ITaskService,
+    path: &str,
+) -> Result<ITaskFolder, Win32Error> {
+    if path == "\\" {
+        return service_get_folder(service, path);
+    }
+    if !path.starts_with('\\') {
+        return Err(Win32Error::Message("invalid task folder path".into()));
+    }
+    match service_get_folder(service, path) {
+        Ok(folder) => Ok(folder),
+        Err(error) if matches!(error.code(), 2 | 3) => {
+            let mut current = service_get_folder(service, "\\")?;
+            let mut prefix = String::new();
+            for part in path.trim_matches('\\').split('\\') {
+                if part.is_empty() {
+                    continue;
+                }
+                if part == "." || part == ".." || part.chars().any(char::is_control) {
+                    return Err(Win32Error::Message("invalid task folder component".into()));
+                }
+                prefix.push('\\');
+                prefix.push_str(part);
+                current = match service_get_folder(service, &prefix) {
+                    Ok(folder) => folder,
+                    Err(error) if matches!(error.code(), 2 | 3) => {
+                        // SAFETY: `current` is a live Task Scheduler folder in
+                        // this STA, `part` is one validated component, and the
+                        // SDDL VARIANT is an empty default.
+                        unsafe { current.CreateFolder(&BSTR::from(part), &VARIANT::default()) }?
+                    }
+                    Err(error) => return Err(error),
+                };
+            }
+            Ok(current)
+        }
+        Err(error) => Err(error),
     }
 }
 
@@ -642,6 +798,167 @@ fn is_startup_task(xml: &str) -> bool {
         .any(|tag| xml.contains(tag))
 }
 
+fn is_service_account(user: &str) -> bool {
+    matches!(
+        user.trim().to_ascii_lowercase().as_str(),
+        "system"
+            | "nt authority\\system"
+            | "local service"
+            | "nt authority\\local service"
+            | "network service"
+            | "nt authority\\network service"
+            | "localsystem"
+            | "nt authority\\localservice"
+            | "nt authority\\networkservice"
+            | "s-1-5-18"
+            | "s-1-5-19"
+            | "s-1-5-20"
+    )
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TaskLogon {
+    InteractiveToken,
+    S4U,
+    ServiceAccount,
+    Group,
+    Password,
+    InteractiveTokenOrPassword,
+    None,
+    Unknown,
+}
+
+impl TaskLogon {
+    fn parse(value: Option<&str>) -> Self {
+        match value
+            .unwrap_or_default()
+            .trim()
+            .to_ascii_lowercase()
+            .as_str()
+        {
+            "" | "interactivetoken" => Self::InteractiveToken,
+            "s4u" => Self::S4U,
+            "serviceaccount" => Self::ServiceAccount,
+            "group" => Self::Group,
+            "password" => Self::Password,
+            "interactivetokenorpassword" => Self::InteractiveTokenOrPassword,
+            "none" => Self::None,
+            _ => Self::Unknown,
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::InteractiveToken => "InteractiveToken",
+            Self::S4U => "S4U",
+            Self::ServiceAccount => "ServiceAccount",
+            Self::Group => "Group",
+            Self::Password => "Password",
+            Self::InteractiveTokenOrPassword => "InteractiveTokenOrPassword",
+            Self::None => "None",
+            Self::Unknown => "unknown",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct TaskPrincipal {
+    user: Option<String>,
+    logon: TaskLogon,
+}
+
+fn task_principal(xml: &str) -> TaskPrincipal {
+    let logon = TaskLogon::parse(xml_tag(xml, "LogonType").as_deref());
+    let (first, second) = if logon == TaskLogon::Group {
+        ("GroupId", "UserId")
+    } else {
+        ("UserId", "GroupId")
+    };
+    let user = xml_tag(xml, first)
+        .or_else(|| xml_tag(xml, second))
+        .map(|user| user.trim().to_owned())
+        .filter(|user| !user.is_empty());
+    TaskPrincipal { user, logon }
+}
+
+/// Derive the COM registration arguments from the captured task XML. Password
+/// logon types need the user's password, which RBU never has, so capture
+/// rejects those before the task is deleted.
+fn restore_plan(xml: &str) -> Result<(TASK_LOGON_TYPE, Option<String>), String> {
+    let principal = task_principal(xml);
+    let logon = match principal.logon {
+        TaskLogon::InteractiveToken => TASK_LOGON_INTERACTIVE_TOKEN,
+        TaskLogon::S4U => TASK_LOGON_S4U,
+        TaskLogon::ServiceAccount => TASK_LOGON_SERVICE_ACCOUNT,
+        TaskLogon::Group => TASK_LOGON_GROUP,
+        other => {
+            return Err(format!(
+                "scheduled task logon type {} cannot be restored without credentials; the task was not removed",
+                other.label()
+            ))
+        }
+    };
+    match principal.logon {
+        TaskLogon::ServiceAccount => {
+            let Some(user) = principal.user.as_deref() else {
+                return Err(
+                    "scheduled task has no service-account principal; the task was not removed"
+                        .into(),
+                );
+            };
+            if !is_service_account(user) {
+                return Err(format!(
+                    "scheduled task service-account principal {user:?} is not a known service account; the task was not removed"
+                ));
+            }
+        }
+        TaskLogon::S4U | TaskLogon::Group if principal.user.is_none() => {
+            return Err(format!(
+                "scheduled task logon type {} has no captured principal; the task was not removed",
+                principal.logon.label()
+            ));
+        }
+        TaskLogon::S4U | TaskLogon::Group => {}
+        _ => {}
+    }
+    Ok((logon, principal.user))
+}
+
+fn xml_section<'a>(xml: &'a str, tag: &str) -> Option<&'a str> {
+    let start = format!("<{tag}>");
+    let end = format!("</{tag}>");
+    xml.split_once(&start)?
+        .1
+        .split_once(&end)
+        .map(|(section, _)| section)
+}
+
+fn xml_task_enabled(xml: &str) -> bool {
+    xml_section(xml, "Settings")
+        .and_then(|settings| xml_tag(settings, "Enabled"))
+        .is_none_or(|value| !value.trim().eq_ignore_ascii_case("false"))
+}
+
+fn task_definition_matches(left: &str, right: &str) -> bool {
+    let left_principal = task_principal(left);
+    let right_principal = task_principal(right);
+    let principals_match = left_principal.logon == right_principal.logon
+        && match (left_principal.user, right_principal.user) {
+            (None, None) => true,
+            (Some(left), Some(right)) => left.eq_ignore_ascii_case(&right),
+            _ => false,
+        };
+    parse_command(left) == parse_command(right)
+        && xml_task_enabled(left) == xml_task_enabled(right)
+        && principals_match
+}
+
+fn registered_task_matches(task: &IRegisteredTask, expected_xml: &str) -> Result<bool, Win32Error> {
+    let current = task_xml(task)?;
+    Ok(task_definition_matches(&current, expected_xml)
+        && task_enabled(task)? == xml_task_enabled(expected_xml))
+}
+
 fn parse_command(xml: &str) -> String {
     let command = xml_tag(xml, "Command").unwrap_or_default();
     let arguments = xml_tag(xml, "Arguments").unwrap_or_default();
@@ -713,6 +1030,67 @@ mod tests {
             parse_command(xml),
             "\"C:\\Program Files\\App\\app.exe\" --start & --quiet"
         );
+    }
+
+    #[test]
+    fn derives_registration_principal_and_rejects_credential_logon() {
+        let interactive = r#"<Task><Principals><Principal id="Author">
+            <UserId>S-1-5-21-1-2-3-1000</UserId>
+            <LogonType>InteractiveToken</LogonType>
+        </Principal></Principals></Task>"#;
+        let (logon, user) = restore_plan(interactive).unwrap();
+        assert_eq!(logon, TASK_LOGON_INTERACTIVE_TOKEN);
+        assert_eq!(user.as_deref(), Some("S-1-5-21-1-2-3-1000"));
+
+        let service = r#"<Task><Principals><Principal id="Author">
+            <UserId>S-1-5-18</UserId>
+            <LogonType>ServiceAccount</LogonType>
+        </Principal></Principals></Task>"#;
+        let (logon, user) = restore_plan(service).unwrap();
+        assert_eq!(logon, TASK_LOGON_SERVICE_ACCOUNT);
+        assert_eq!(user.as_deref(), Some("S-1-5-18"));
+
+        let password = r#"<Task><Principals><Principal id="Author">
+            <UserId>DOMAIN\User</UserId>
+            <LogonType>Password</LogonType>
+        </Principal></Principals></Task>"#;
+        let error = restore_plan(password).unwrap_err();
+        assert!(error.contains("Password"), "{error}");
+
+        let group = r#"<Task><Principals><Principal id="Author">
+            <GroupId>S-1-5-32-544</GroupId>
+            <LogonType>Group</LogonType>
+        </Principal></Principals></Task>"#;
+        let (logon, user) = restore_plan(group).unwrap();
+        assert_eq!(logon, TASK_LOGON_GROUP);
+        assert_eq!(user.as_deref(), Some("S-1-5-32-544"));
+    }
+
+    #[test]
+    fn semantic_task_match_ignores_xml_formatting_and_detects_real_changes() {
+        let captured = r#"<Task>
+            <Principals><Principal id="Author">
+                <UserId>DOMAIN\User</UserId>
+                <LogonType>InteractiveToken</LogonType>
+            </Principal></Principals>
+            <Actions><Exec>
+                <Command>&quot;C:\Program Files\App\app.exe&quot;</Command>
+                <Arguments>--start</Arguments>
+            </Exec></Actions>
+            <Settings><Enabled>true</Enabled></Settings>
+        </Task>"#;
+        let normalized = r#"<Task version="1.4"><Principals><Principal id="Author"><UserId>domain\user</UserId><LogonType>InteractiveToken</LogonType></Principal></Principals><Actions><Exec><Command>"C:\Program Files\App\app.exe"</Command><Arguments>--start</Arguments></Exec></Actions><Settings><Enabled>true</Enabled></Settings></Task>"#;
+        assert!(task_definition_matches(captured, normalized));
+        assert!(xml_task_enabled(captured));
+
+        let changed_user = normalized.replace("domain\\user", "domain\\other");
+        assert!(!task_definition_matches(captured, &changed_user));
+        let changed_command = normalized.replace("--start", "--start --hidden");
+        assert!(!task_definition_matches(captured, &changed_command));
+        let disabled = normalized.replace("<Enabled>true</Enabled>", "<Enabled>false</Enabled>");
+        assert!(!task_definition_matches(captured, &disabled));
+        let changed_logon = normalized.replace("InteractiveToken", "S4U");
+        assert!(!task_definition_matches(captured, &changed_logon));
     }
 
     #[test]

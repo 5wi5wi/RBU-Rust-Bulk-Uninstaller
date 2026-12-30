@@ -19,7 +19,7 @@ pub(super) fn save(
     root: &Path,
     entry: &StartupEntry,
     filename: &str,
-    mut source: impl io::Read,
+    source: impl io::Read,
 ) -> io::Result<()> {
     fs::create_dir_all(root)?;
     let stamp = SystemTime::now()
@@ -28,6 +28,18 @@ pub(super) fn save(
         .as_nanos();
     let dir = root.join(format!("{stamp}-{}", std::process::id()));
     fs::create_dir(&dir)?;
+    save_to(&dir, entry, filename, source)
+}
+
+/// Write one recovery artifact into an existing, caller-created directory.
+/// Every file is created with `create_new` so an existing artifact is never
+/// overwritten. Used by the unified quarantine batch capture.
+pub(super) fn save_to(
+    dir: &Path,
+    entry: &StartupEntry,
+    filename: &str,
+    mut source: impl io::Read,
+) -> io::Result<()> {
     let mut copy = File::create_new(dir.join(filename))?;
     io::copy(&mut source, &mut copy)?;
     copy.sync_all()?;

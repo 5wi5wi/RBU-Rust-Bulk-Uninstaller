@@ -68,6 +68,7 @@ impl RbuApp {
             onboarding_completed: self.onboarding_completed,
             app_tags: self.model.app_tags_map().clone(),
             context_menu_enabled: self.context_menu_enabled,
+            quarantine_leftovers: self.quarantine_leftovers,
         }
     }
 
@@ -176,6 +177,7 @@ impl RbuApp {
                         .as_deref()
                         .and_then(|path| path.parent())
                         .map(std::path::Path::to_path_buf),
+                    quarantine_dir: None,
                 }
             })
             .collect();

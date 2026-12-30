@@ -7,10 +7,22 @@ mod registry;
 mod targets;
 mod tasks;
 
+use std::fs;
+use std::io::Read as _;
+use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Component, Path, PathBuf};
 
+use rbu_core::junk::VerifiedBackupFile;
+use rbu_core::quarantine::{
+    validate_windows_absolute_path, CapturedStartupFile, PlatformRestoreError, RestoreErrorReason,
+    StartupCapture,
+};
 use rbu_core::{
     StartupEntry, StartupError, StartupListing, StartupScope, StartupStore, SystemPaths,
+};
+use windows::Win32::Storage::FileSystem::{
+    FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
+    FILE_SHARE_DELETE, FILE_SHARE_READ,
 };
 
 pub use folder::startup_file;
@@ -120,6 +132,344 @@ impl StartupStore for Win32StartupStore {
             rbu_core::StartupSource::ScheduledTask => self.tasks.delete(entry, root),
         }
     }
+}
+
+/// Capture one startup entry into `dest_dir` (an existing empty directory
+/// under a quarantine batch's `startup/` folder) using the same recovery
+/// formats as `Win32StartupStore::delete`: `entry.reg` / `item.bin` /
+/// `task.xml` plus `entry.txt`. The entry itself is not deleted and no saved
+/// command or XML is executed.
+pub fn capture_startup_artifact(
+    paths: &SystemPaths,
+    entry: &StartupEntry,
+    dest_dir: &Path,
+) -> Result<StartupCapture, String> {
+    let metadata = fs::symlink_metadata(dest_dir)
+        .map_err(|error| format!("startup capture directory is unavailable: {error}"))?;
+    if !metadata.is_dir() || metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0 {
+        return Err("startup capture directory is not a plain directory".into());
+    }
+    match entry.source {
+        rbu_core::StartupSource::Run | rbu_core::StartupSource::RunOnce => RegistryStartup::new()
+            .capture(entry, dest_dir)
+            .map_err(|error| error.message)?,
+        rbu_core::StartupSource::StartupFolder => StartupFolders::new(paths)
+            .capture(entry, dest_dir)
+            .map_err(|error| error.message)?,
+        rbu_core::StartupSource::ScheduledTask => TaskStartup::new()
+            .capture(entry, dest_dir)
+            .map_err(|error| error.message)?,
+    }
+    let original_path = if entry.source == rbu_core::StartupSource::StartupFolder {
+        Some(
+            startup_file(entry)
+                .to_str()
+                .ok_or_else(|| "startup item path is not valid Unicode".to_string())?
+                .to_string(),
+        )
+    } else {
+        None
+    };
+    let registry_view = if matches!(
+        entry.source,
+        rbu_core::StartupSource::Run | rbu_core::StartupSource::RunOnce
+    ) {
+        Some(
+            registry_view_for(&entry.location)
+                .ok_or_else(|| format!("unknown startup registry location: {}", entry.location))?,
+        )
+    } else {
+        None
+    };
+    let mut files = Vec::new();
+    for item in fs::read_dir(dest_dir).map_err(|error| error.to_string())? {
+        let item = item.map_err(|error| error.to_string())?;
+        let path = item.path();
+        let metadata = fs::symlink_metadata(&path).map_err(|error| error.to_string())?;
+        if !metadata.is_file() || metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0 {
+            return Err("startup capture produced a non-plain file".into());
+        }
+        let bytes = fs::read(&path).map_err(|error| error.to_string())?;
+        files.push(CapturedStartupFile {
+            file: item.file_name().to_string_lossy().into_owned(),
+            bytes: bytes.len() as u64,
+            sha256: rbu_core::update::sha256_bytes(&bytes),
+        });
+    }
+    files.sort_by(|left, right| left.file.cmp(&right.file));
+    Ok(StartupCapture {
+        files,
+        original_path,
+        registry_view,
+    })
+}
+
+fn registry_view_for(location: &str) -> Option<u32> {
+    if location.starts_with("HKLM32\\") || location.starts_with("HKCU32\\") {
+        Some(32)
+    } else if location.starts_with("HKLM64\\") || location.starts_with("HKCU64\\") {
+        Some(64)
+    } else {
+        None
+    }
+}
+
+fn is_reparse(metadata: &fs::Metadata) -> bool {
+    metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0
+}
+
+fn reject_reparse_ancestors(path: &Path) -> Result<(), PlatformRestoreError> {
+    for ancestor in path.ancestors() {
+        if ancestor.as_os_str().is_empty() {
+            continue;
+        }
+        match fs::symlink_metadata(ancestor) {
+            Ok(metadata) => {
+                if is_reparse(&metadata) {
+                    return Err(PlatformRestoreError::new(
+                        RestoreErrorReason::RefusedReparse,
+                        format!("refusing reparse ancestor: {}", ancestor.display()),
+                    ));
+                }
+                if !metadata.is_dir() {
+                    return Err(PlatformRestoreError::new(
+                        RestoreErrorReason::UnsafePath,
+                        format!("ancestor is not a directory: {}", ancestor.display()),
+                    ));
+                }
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Err(PlatformRestoreError::new(
+                    RestoreErrorReason::SourceMissing,
+                    format!("ancestor is missing: {}", ancestor.display()),
+                ))
+            }
+            Err(error) => {
+                return Err(PlatformRestoreError::new(
+                    RestoreErrorReason::Io,
+                    error.to_string(),
+                ))
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Restore a Startup folder artifact to `original_path`, limited to the two
+/// Startup roots for this user/machine. Destination creation is `create_new`
+/// (no overwrite); parents must be plain, existing directories with no reparse
+/// point. A destination already holding identical bytes is a successful no-op.
+pub fn restore_startup_folder_artifact(
+    paths: &SystemPaths,
+    file: &VerifiedBackupFile,
+    original_path: &Path,
+) -> Result<(), PlatformRestoreError> {
+    let allowed: Vec<&Path> = [
+        paths.startup_user.as_deref(),
+        paths.startup_common.as_deref(),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    restore_startup_folder_in(file, original_path, &allowed)
+}
+
+pub(crate) fn restore_startup_folder_in(
+    file: &VerifiedBackupFile,
+    original_path: &Path,
+    allowed_roots: &[&Path],
+) -> Result<(), PlatformRestoreError> {
+    let Some(parent) = original_path.parent() else {
+        return Err(PlatformRestoreError::new(
+            RestoreErrorReason::UnsafePath,
+            "startup path has no parent",
+        ));
+    };
+    let original_str = original_path.to_str().ok_or_else(|| {
+        PlatformRestoreError::new(
+            RestoreErrorReason::UnsafePath,
+            "startup path is not valid Unicode",
+        )
+    })?;
+    validate_windows_absolute_path(original_str).map_err(|error| {
+        PlatformRestoreError::new(RestoreErrorReason::UnsafePath, error.to_string())
+    })?;
+    let allowed = allowed_roots.iter().any(|root| {
+        root.to_str()
+            .is_some_and(|root| root.eq_ignore_ascii_case(&parent.to_string_lossy()))
+    });
+    if !allowed {
+        return Err(PlatformRestoreError::new(
+            RestoreErrorReason::UnsafePath,
+            "startup file target is outside the known Startup folders",
+        ));
+    }
+    reject_reparse_ancestors(parent)?;
+
+    if let Ok(metadata) = fs::symlink_metadata(original_path) {
+        if metadata.is_file() && !is_reparse(&metadata) {
+            let (bytes, sha256) = crate::quarantine::file_digest_for_adapter(original_path)
+                .map_err(|error| {
+                    PlatformRestoreError::new(RestoreErrorReason::Io, error.to_string())
+                })?;
+            if bytes == file.bytes && sha256 == file.sha256 {
+                return Ok(());
+            }
+        }
+        return Err(PlatformRestoreError::conflict(format!(
+            "startup item already exists: {}",
+            original_path.display()
+        )));
+    } else if !matches!(
+        fs::symlink_metadata(original_path),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound
+    ) {
+        return Err(PlatformRestoreError::new(
+            RestoreErrorReason::Io,
+            "could not inspect the startup target",
+        ));
+    }
+
+    // Pin the parent directory against rename/replacement while the new file
+    // is created. The leaf creation itself is CREATE_NEW.
+    let _parent_pin = fs::File::options()
+        .read(true)
+        .share_mode(FILE_SHARE_READ.0)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0 | FILE_FLAG_BACKUP_SEMANTICS.0)
+        .open(parent)
+        .map_err(|error| PlatformRestoreError::new(RestoreErrorReason::Io, error.to_string()))?;
+    let parent_meta = _parent_pin
+        .metadata()
+        .map_err(|error| PlatformRestoreError::new(RestoreErrorReason::Io, error.to_string()))?;
+    if !parent_meta.is_dir() || is_reparse(&parent_meta) {
+        return Err(PlatformRestoreError::new(
+            RestoreErrorReason::RefusedReparse,
+            "startup parent is not a plain directory",
+        ));
+    }
+
+    let mut source = fs::File::options()
+        .read(true)
+        .share_mode(FILE_SHARE_READ.0 | FILE_SHARE_DELETE.0)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0)
+        .open(&file.path)
+        .map_err(|error| PlatformRestoreError::new(RestoreErrorReason::Io, error.to_string()))?;
+    let source_meta = source
+        .metadata()
+        .map_err(|error| PlatformRestoreError::new(RestoreErrorReason::Io, error.to_string()))?;
+    if !source_meta.is_file() || is_reparse(&source_meta) {
+        return Err(PlatformRestoreError::new(
+            RestoreErrorReason::RefusedReparse,
+            "startup artifact is not a plain file",
+        ));
+    }
+    let mut bytes = Vec::new();
+    source
+        .read_to_end(&mut bytes)
+        .map_err(|error| PlatformRestoreError::new(RestoreErrorReason::Io, error.to_string()))?;
+    if bytes.len() as u64 != file.bytes || rbu_core::update::sha256_bytes(&bytes) != file.sha256 {
+        return Err(PlatformRestoreError::new(
+            RestoreErrorReason::IntegrityMismatch,
+            "startup artifact changed after verification",
+        ));
+    }
+    let mut destination = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0)
+        .open(original_path)
+        .map_err(|error| {
+            if error.kind() == std::io::ErrorKind::AlreadyExists {
+                PlatformRestoreError::conflict(format!(
+                    "startup item already exists: {}",
+                    original_path.display()
+                ))
+            } else {
+                PlatformRestoreError::new(RestoreErrorReason::Io, error.to_string())
+            }
+        })?;
+    use std::io::Write as _;
+    let write_result = (|| -> std::io::Result<()> {
+        destination.write_all(&bytes)?;
+        destination.sync_all()
+    })();
+    drop(destination);
+    if let Err(error) = write_result {
+        let _ = fs::remove_file(original_path);
+        return Err(PlatformRestoreError::new(
+            RestoreErrorReason::Io,
+            error.to_string(),
+        ));
+    }
+    Ok(())
+}
+
+fn decode_task_xml(bytes: &[u8]) -> Result<String, String> {
+    if let Some(rest) = bytes.strip_prefix(&[0xFF, 0xFE]) {
+        let (chunks, remainder) = rest.as_chunks::<2>();
+        if !remainder.is_empty() {
+            return Err("task.xml has an odd UTF-16 length".into());
+        }
+        let units: Vec<u16> = chunks
+            .iter()
+            .map(|pair| u16::from_le_bytes(*pair))
+            .collect();
+        String::from_utf16(&units).map_err(|error| error.to_string())
+    } else if let Some(rest) = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]) {
+        String::from_utf8(rest.to_vec()).map_err(|error| error.to_string())
+    } else {
+        String::from_utf8(bytes.to_vec()).map_err(|error| error.to_string())
+    }
+}
+
+/// Register a captured task XML through Task Scheduler COM. The artifact is
+/// re-verified (no-follow pinned read) before being passed to COM as data.
+pub fn restore_startup_task_artifact(
+    file: &VerifiedBackupFile,
+    location: &str,
+) -> Result<(), PlatformRestoreError> {
+    let Some(parent) = file.path.parent() else {
+        return Err(PlatformRestoreError::new(
+            RestoreErrorReason::UnsafePath,
+            "task artifact has no parent",
+        ));
+    };
+    reject_reparse_ancestors(parent)?;
+    let mut source = fs::File::options()
+        .read(true)
+        .share_mode(FILE_SHARE_READ.0 | FILE_SHARE_DELETE.0)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0)
+        .open(&file.path)
+        .map_err(|error| PlatformRestoreError::new(RestoreErrorReason::Io, error.to_string()))?;
+    let metadata = source
+        .metadata()
+        .map_err(|error| PlatformRestoreError::new(RestoreErrorReason::Io, error.to_string()))?;
+    if !metadata.is_file() || is_reparse(&metadata) {
+        return Err(PlatformRestoreError::new(
+            RestoreErrorReason::RefusedReparse,
+            "task artifact is not a plain file",
+        ));
+    }
+    let mut bytes = Vec::new();
+    source
+        .read_to_end(&mut bytes)
+        .map_err(|error| PlatformRestoreError::new(RestoreErrorReason::Io, error.to_string()))?;
+    if bytes.len() as u64 != file.bytes || rbu_core::update::sha256_bytes(&bytes) != file.sha256 {
+        return Err(PlatformRestoreError::new(
+            RestoreErrorReason::IntegrityMismatch,
+            "task artifact changed after verification",
+        ));
+    }
+    let xml = decode_task_xml(&bytes)
+        .map_err(|message| PlatformRestoreError::new(RestoreErrorReason::Corrupt, message))?;
+    tasks::restore_task(location, &xml).map_err(|error| {
+        let reason = if error.message.contains("already exists") {
+            RestoreErrorReason::ConflictExists
+        } else {
+            RestoreErrorReason::Platform
+        };
+        PlatformRestoreError::new(reason, error.message)
+    })
 }
 
 fn merge<const N: usize>(listings: [StartupListing; N]) -> StartupListing {

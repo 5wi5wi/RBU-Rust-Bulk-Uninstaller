@@ -42,6 +42,8 @@ pub struct SettingsModalOutput {
     pub post_uninstall_command: String,
     pub flash_taskbar: bool,
     pub completion_chime: bool,
+    /// Keep cleaned leftovers restorable from Uninstall History.
+    pub quarantine_leftovers: bool,
     pub context_menu_enabled: bool,
     /// "Add folder…" was clicked; the app asks the worker to open the native
     /// folder picker.
@@ -143,6 +145,7 @@ struct SettingsDraft {
     post_uninstall_command: String,
     flash_taskbar: bool,
     completion_chime: bool,
+    quarantine_leftovers: bool,
     context_menu_enabled: bool,
 }
 
@@ -434,6 +437,24 @@ fn show_leftovers_safety(
     helper_text(
         ui,
         "Back up selected registry keys before deletion. Turn off to keep all registry leftovers.",
+        &palette,
+    );
+
+    section_divider(ui, &palette);
+
+    section_title(ui, "Leftover disposal");
+    ui.add_space(6.0);
+    if toggle_row(
+        ui,
+        &mut draft.quarantine_leftovers,
+        "Keep undo copies in Quarantine",
+        "Cleaned leftovers can be restored from Uninstall History. Quarantined copies stay on disk until you restore or delete them.",
+    ) {
+        *dirty = true;
+    }
+    helper_text(
+        ui,
+        "Lets you Restore all from Uninstall History. Quarantined copies use disk space until restored or deleted.",
         &palette,
     );
 
@@ -747,6 +768,7 @@ pub fn show(
     post_uninstall_command: &mut String,
     flash_taskbar: &mut bool,
     completion_chime: &mut bool,
+    quarantine_leftovers: &mut bool,
     context_menu_enabled: &mut bool,
     theme: ThemeSetting,
 ) -> SettingsModalOutput {
@@ -768,6 +790,7 @@ pub fn show(
             post_uninstall_command: post_uninstall_command.clone(),
             flash_taskbar: *flash_taskbar,
             completion_chime: *completion_chime,
+            quarantine_leftovers: *quarantine_leftovers,
             context_menu_enabled: *context_menu_enabled,
             add_folder: false,
             folders_changed: false,
@@ -791,6 +814,7 @@ pub fn show(
         post_uninstall_command: post_draft,
         flash_taskbar: *flash_taskbar,
         completion_chime: *completion_chime,
+        quarantine_leftovers: *quarantine_leftovers,
         context_menu_enabled: *context_menu_enabled,
     };
     let category_id = active_category_id();
@@ -985,6 +1009,7 @@ pub fn show(
         }
         *flash_taskbar = draft.flash_taskbar;
         *completion_chime = draft.completion_chime;
+        *quarantine_leftovers = draft.quarantine_leftovers;
         *context_menu_enabled = draft.context_menu_enabled;
     }
     if close_requested || close_clicked {
@@ -1010,6 +1035,7 @@ pub fn show(
         post_uninstall_command: post_uninstall_command.clone(),
         flash_taskbar: *flash_taskbar,
         completion_chime: *completion_chime,
+        quarantine_leftovers: *quarantine_leftovers,
         context_menu_enabled: *context_menu_enabled,
         add_folder,
         folders_changed,
@@ -1051,6 +1077,7 @@ mod tests {
         let mut post = String::new();
         let mut flash = true;
         let mut chime = false;
+        let mut quarantine = true;
         let mut context_menu = false;
         show(
             ctx,
@@ -1065,6 +1092,7 @@ mod tests {
             &mut post,
             &mut flash,
             &mut chime,
+            &mut quarantine,
             &mut context_menu,
             ThemeSetting::System,
         )
@@ -1484,6 +1512,110 @@ mod tests {
         assert!(open);
     }
 
+    /// The Quarantine undo toggle defaults on, sits in Leftovers & Safety with
+    /// quiet copy, and a click persists the opt-out the wizard captures.
+    #[test]
+    fn clicking_keep_undo_copies_in_quarantine_persists_the_opt_out() {
+        let ctx = Context::default();
+        crate::theme::install_fonts(&ctx);
+        let mut applied_theme = None;
+        let mut applied_dark = None;
+        crate::theme::apply(
+            &ctx,
+            ThemeSetting::Light,
+            &mut applied_theme,
+            &mut applied_dark,
+        );
+        ctx.all_styles_mut(|style| style.animation_time = 0.0);
+        preselect_category(&ctx, SettingsCategory::LeftoversSafety);
+        let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(960.0, 720.0));
+        let mut open = true;
+        let mut prefs = WizardPreferences::default();
+        let mut tint = false;
+        let mut engine = SearchEngine::default();
+        let mut folders = Vec::new();
+        let mut parallel = 1;
+        let mut pre = String::new();
+        let mut post = String::new();
+        let mut flash = true;
+        let mut chime = false;
+        let mut quarantine = true;
+        let mut context_menu = false;
+        let mut output = SettingsModalOutput::default();
+        let mut paint =
+            |events: Vec<egui::Event>, output: &mut SettingsModalOutput, quarantine: &mut bool| {
+                let full = ctx.run_ui(
+                    egui::RawInput {
+                        screen_rect: Some(rect),
+                        events,
+                        ..Default::default()
+                    },
+                    |ui| {
+                        *output = show(
+                            ui.ctx(),
+                            &mut open,
+                            &mut prefs,
+                            &mut tint,
+                            &mut engine,
+                            &mut folders,
+                            false,
+                            &mut parallel,
+                            &mut pre,
+                            &mut post,
+                            &mut flash,
+                            &mut chime,
+                            &mut *quarantine,
+                            &mut context_menu,
+                            ThemeSetting::Light,
+                        );
+                    },
+                );
+                full.shapes
+            };
+        let mut shapes = Vec::new();
+        for _ in 0..6 {
+            shapes = paint(vec![], &mut output, &mut quarantine);
+        }
+        assert!(quarantine, "undo copies are kept by default");
+        let painted = texts(&shapes);
+        for label in [
+            "Keep undo copies in Quarantine",
+            "Lets you Restore all from Uninstall History. Quarantined copies use disk space until restored or deleted.",
+        ] {
+            assert!(
+                painted.iter().any(|(text, _)| text == label),
+                "{label:?} is not painted"
+            );
+        }
+        assert!(clipped_text(&shapes).is_empty());
+        let pos = painted
+            .iter()
+            .find(|(text, _)| text == "Keep undo copies in Quarantine")
+            .expect("toggle label paints")
+            .1
+            .center();
+        let click = |pressed: bool| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let mut dirty_any = false;
+        for events in [
+            vec![egui::Event::PointerMoved(pos)],
+            vec![click(true)],
+            vec![click(false)],
+            vec![],
+        ] {
+            let _ = paint(events, &mut output, &mut quarantine);
+            dirty_any |= output.dirty;
+        }
+        assert!(dirty_any);
+        assert!(!quarantine, "clicking the toggle opts out of Quarantine");
+        assert!(!output.quarantine_leftovers);
+        assert!(open);
+    }
+
     #[test]
     fn escape_closes_the_settings_modal() {
         let ctx = Context::default();
@@ -1582,6 +1714,7 @@ mod tests {
                     let mut flash = true;
                     let mut chime = true;
                     let mut context_menu = false;
+                    let mut quarantine = true;
                     let _ = show(
                         ui.ctx(),
                         &mut open,
@@ -1595,6 +1728,7 @@ mod tests {
                         &mut post,
                         &mut flash,
                         &mut chime,
+                        &mut quarantine,
                         &mut context_menu,
                         theme,
                     );
@@ -1715,6 +1849,7 @@ mod tests {
             let mut flash = true;
             let mut chime = false;
             let mut context_menu = false;
+            let mut quarantine = true;
 
             let mut run = |ctx: &Context,
                            events: Vec<Event>|
@@ -1740,6 +1875,7 @@ mod tests {
                             &mut post,
                             &mut flash,
                             &mut chime,
+                            &mut quarantine,
                             &mut context_menu,
                             ThemeSetting::Light,
                         );
@@ -1895,6 +2031,7 @@ mod tests {
             let mut flash = true;
             let mut chime = false;
             let mut context_menu = false;
+            let mut quarantine = true;
             let mut run = |ctx: &Context,
                            events: Vec<Event>|
              -> (egui::FullOutput, SettingsModalOutput, bool) {
@@ -1919,6 +2056,7 @@ mod tests {
                             &mut post,
                             &mut flash,
                             &mut chime,
+                            &mut quarantine,
                             &mut context_menu,
                             ThemeSetting::Light,
                         );
@@ -2033,6 +2171,7 @@ mod tests {
         let mut flash = true;
         let mut chime = false;
         let mut context_menu = false;
+        let mut quarantine = true;
         let mut run =
             |ctx: &Context, events: Vec<Event>| -> (egui::FullOutput, SettingsModalOutput, bool) {
                 let mut output = SettingsModalOutput::default();
@@ -2056,6 +2195,7 @@ mod tests {
                             &mut post,
                             &mut flash,
                             &mut chime,
+                            &mut quarantine,
                             &mut context_menu,
                             ThemeSetting::Light,
                         );
@@ -2140,6 +2280,7 @@ mod tests {
                 let mut flash = true;
                 let mut chime = false;
                 let mut context_menu = false;
+                let mut quarantine = true;
                 ctx.run_ui(
                     egui::RawInput {
                         screen_rect: Some(egui::Rect::from_min_size(
@@ -2164,6 +2305,7 @@ mod tests {
                             &mut post,
                             &mut flash,
                             &mut chime,
+                            &mut quarantine,
                             &mut context_menu,
                             theme_setting,
                         );

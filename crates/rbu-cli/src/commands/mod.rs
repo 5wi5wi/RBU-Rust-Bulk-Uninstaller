@@ -5,6 +5,7 @@ mod export;
 mod junk;
 mod list;
 mod program_files;
+mod quarantine;
 mod restore_point;
 mod self_clean;
 mod startup;
@@ -29,6 +30,7 @@ pub fn run(command: Command, context: &Context) -> Result<ExitStatus, CommandErr
         Command::RestorePoint(args) => restore_point::run(args, context),
         Command::Update(args) => update::run(args, context),
         Command::SelfClean(args) => self_clean::run(args, context),
+        Command::Quarantine(args) => quarantine::run(args, context),
     }
 }
 

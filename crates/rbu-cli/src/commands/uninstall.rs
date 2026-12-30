@@ -218,6 +218,8 @@ pub fn run(args: UninstallArgs, context: &Context) -> Result<ExitStatus, Command
             args.dry_run,
             args.delete_on_reboot,
             args.include_app_data,
+            args.no_quarantine,
+            args.permanent,
             &discovered.apps,
             &summary,
             context,
@@ -682,6 +684,7 @@ fn cleanup_status_label(status: rbu_core::CleanupStatus) -> &'static str {
     match status {
         rbu_core::CleanupStatus::Cleaned => "cleaned",
         rbu_core::CleanupStatus::Recycled => "recycled",
+        rbu_core::CleanupStatus::Quarantined => "quarantined",
         rbu_core::CleanupStatus::ScheduledOnReboot => "scheduled for reboot",
         rbu_core::CleanupStatus::Skipped => "skipped",
         rbu_core::CleanupStatus::Failed => "failed",
@@ -728,6 +731,8 @@ fn run_cleanup(
     dry_run: bool,
     delete_on_reboot: bool,
     include_app_data: bool,
+    no_quarantine: bool,
+    permanent: bool,
     apps: &[rbu_core::AppEntry],
     summary: &QueueSummary,
     context: &Context,
@@ -748,7 +753,11 @@ fn run_cleanup(
     let options = CleanupOptions {
         min_confidence: level,
         allow_questionable: level <= ConfidenceLevel::Questionable,
-        delete_mode: DeleteMode::RecycleBin,
+        delete_mode: if permanent {
+            DeleteMode::Permanent
+        } else {
+            DeleteMode::RecycleBin
+        },
         delete_on_reboot,
         include_app_data,
         reviewed_user_data: include_app_data,
@@ -756,7 +765,7 @@ fn run_cleanup(
         dry_run,
         ..CleanupOptions::default()
     };
-    let cleanup = CleanupEngine::new(
+    let engine = CleanupEngine::new(
         context.fs.clone(),
         context.registry.clone(),
         context.registry_writer.clone(),
@@ -765,8 +774,18 @@ fn run_cleanup(
         context.paths.clone(),
         options,
     )
-    .with_reboot_deleter(context.reboot_deleter())
-    .run(&junk.candidates, &uninstalled, &remaining);
+    .with_reboot_deleter(context.reboot_deleter());
+    // Quarantine is the default disposal; --no-quarantine keeps the legacy
+    // Recycle Bin path and --permanent bypasses both.
+    let engine = if no_quarantine || permanent {
+        engine
+    } else {
+        engine.with_quarantine(
+            context.quarantine_mover.clone(),
+            context.quarantine_platform.clone(),
+        )
+    };
+    let cleanup = engine.run(&junk.candidates, &uninstalled, &remaining);
     (cleanup, junk)
 }
 
@@ -878,6 +897,9 @@ fn render_text_summary(
         }
         if let Some(directory) = &cleanup.backup_directory {
             text.push_str(&format!("\nregistry backup: {}\n", directory.display()));
+        }
+        if let Some(directory) = &cleanup.quarantine_directory {
+            text.push_str(&format!("quarantine batch: {}\n", directory.display()));
         }
     }
     text
@@ -1064,6 +1086,8 @@ mod tests {
             restore_point: false,
             kill_locking: false,
             delete_on_reboot: false,
+            no_quarantine: false,
+            permanent: false,
             portable: Default::default(),
             dry_run: false,
             json: false,
@@ -1087,6 +1111,8 @@ mod tests {
             restore_point: false,
             kill_locking: false,
             delete_on_reboot: false,
+            no_quarantine: false,
+            permanent: false,
             portable: Default::default(),
             dry_run: false,
             json: false,
@@ -1589,6 +1615,8 @@ mod tests {
             restore_point: false,
             kill_locking: false,
             delete_on_reboot: false,
+            no_quarantine: false,
+            permanent: false,
             portable: Default::default(),
             dry_run: false,
             json: false,
