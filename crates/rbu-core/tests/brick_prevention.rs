@@ -513,6 +513,9 @@ fn force_queue_refuses_hostile_install_locations_without_touching_anything() {
         writer: Arc::new(FailingWriter),
         startup: None,
         paths,
+        quarantine_store: None,
+        quarantine_platform: None,
+        quarantine_captures: None,
     };
     let app = app_at(r"C:\Windows");
     let options = ForceOptions {
@@ -558,6 +561,9 @@ fn force_backup_failure_aborts_before_registry_or_file_removal() {
         writer: Arc::new(FailingWriter),
         startup: None,
         paths,
+        quarantine_store: None,
+        quarantine_platform: None,
+        quarantine_captures: None,
     };
     let options = ForceOptions {
         backup_root: Some(temp.path().join("backups")),

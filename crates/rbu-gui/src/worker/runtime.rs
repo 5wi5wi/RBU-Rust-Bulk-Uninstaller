@@ -24,9 +24,9 @@ use rbu_core::{
 };
 use rbu_win32::{
     Win32AppxPackages, Win32AppxRemover, Win32Elevation, Win32KnownFolders, Win32MsiProducts,
-    Win32OptionalFeatures, Win32ProcessControl, Win32ProcessLauncher, Win32Registry,
-    Win32RegistryWriter, Win32RestorePoint, Win32ShortcutResolver, Win32SignatureVerifier,
-    Win32StartupStore, Win32WindowsUpdates,
+    Win32OptionalFeatures, Win32ProcessControl, Win32ProcessLauncher, Win32QuarantineMover,
+    Win32QuarantinePlatform, Win32Registry, Win32RegistryWriter, Win32RestorePoint,
+    Win32ShortcutResolver, Win32SignatureVerifier, Win32StartupStore, Win32WindowsUpdates,
 };
 
 pub struct GuiRuntime {
@@ -50,6 +50,9 @@ pub struct GuiRuntime {
     pub process_control: Arc<dyn ProcessControl>,
     pub appx_remover: Arc<dyn rbu_core::AppxRemover>,
     pub sleeper: Arc<dyn Sleeper>,
+    pub quarantine_mover: Arc<dyn rbu_core::quarantine::QuarantineMover>,
+    pub quarantine_platform: Arc<dyn rbu_core::quarantine::QuarantinePlatform>,
+    pub quarantine_store: Option<rbu_core::quarantine::QuarantineStore>,
     pub elevation: Arc<dyn ElevationService>,
     /// Kept alongside [`DiscoveryEngine`] so a single row can be verified
     /// on demand without re-running discovery.
@@ -85,6 +88,14 @@ impl GuiRuntime {
 
         let store: Arc<dyn StartupStore> = Arc::new(Win32StartupStore::new(&paths));
         let startup = StartupManager::new(store);
+        let quarantine_mover: Arc<dyn rbu_core::quarantine::QuarantineMover> =
+            Arc::new(Win32QuarantineMover::new());
+        let quarantine_platform: Arc<dyn rbu_core::quarantine::QuarantinePlatform> =
+            Arc::new(Win32QuarantinePlatform::new(&paths));
+        let quarantine_store = paths
+            .local_appdata
+            .as_deref()
+            .map(rbu_core::quarantine::QuarantineStore::from_local_appdata);
 
         let elevation: Arc<dyn ElevationService> = Arc::new(Win32Elevation::new());
         let elevated = elevation.is_elevated();
@@ -110,6 +121,9 @@ impl GuiRuntime {
             process_control: Arc::new(Win32ProcessControl::new()),
             appx_remover: Arc::new(Win32AppxRemover::new()),
             sleeper: Arc::new(SystemSleeper),
+            quarantine_mover,
+            quarantine_platform,
+            quarantine_store,
             elevation,
             signature_verifier: verifier,
             elevated,
@@ -219,9 +233,9 @@ impl GuiRuntime {
         self.junk_scan_depth = depth;
     }
 
-    pub fn cleanup_engine(&self, options: CleanupOptions) -> CleanupEngine {
+    pub fn cleanup_engine(&self, options: CleanupOptions, quarantine: bool) -> CleanupEngine {
         let deleter: Arc<dyn RebootDeleter> = Arc::new(rbu_win32::Win32RebootDeleter::new());
-        CleanupEngine::new(
+        let engine = CleanupEngine::new(
             self.fs.clone(),
             self.registry.clone(),
             self.registry_writer.clone(),
@@ -233,7 +247,15 @@ impl GuiRuntime {
         // The engine only consults it when the caller opted in, so a default
         // run still never touches the reboot path.
         .with_reboot_deleter(deleter)
-        .with_task_folders(Arc::new(rbu_win32::startup::Win32TaskFolders))
+        .with_task_folders(Arc::new(rbu_win32::startup::Win32TaskFolders));
+        if quarantine {
+            engine.with_quarantine(
+                self.quarantine_mover.clone(),
+                self.quarantine_platform.clone(),
+            )
+        } else {
+            engine
+        }
     }
 
     pub fn backup_root(&self) -> Option<PathBuf> {

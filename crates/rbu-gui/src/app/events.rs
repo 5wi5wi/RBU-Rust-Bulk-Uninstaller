@@ -204,7 +204,11 @@ impl RbuApp {
                 GuiEvent::DeadRegistryReady(entries) => {
                     self.model.set_dead_registry(entries);
                 }
-                GuiEvent::HistoryLoaded { history, backups } => {
+                GuiEvent::HistoryLoaded {
+                    history,
+                    backups,
+                    quarantines,
+                } => {
                     // The first snapshot is the initial load: only it auctions
                     // its warning to the banner, later reloads stay silent.
                     let initial = self.history.is_none();
@@ -218,7 +222,9 @@ impl RbuApp {
                     // A reloaded file starts at generation zero again, so the
                     // filter memo must not trust its old fingerprint.
                     self.history_ui.invalidate_view();
-                    self.history_ui.install_backups(backups);
+                    if let Some(history) = self.history.as_ref() {
+                        self.history_ui.install_cache(history, backups, quarantines);
+                    }
                 }
                 GuiEvent::UninstallerPaths(paths) => {
                     self.model.set_uninstaller_paths(paths);
@@ -433,6 +439,87 @@ impl RbuApp {
                         Err(message) => self.set_error(message),
                     }
                 }
+                GuiEvent::QuarantineRestored { directory, result } => {
+                    self.history_ui
+                        .on_quarantine_restored(directory.clone(), result.clone());
+                    match result {
+                        Ok(report) => {
+                            let message = format!(
+                                "Restored {} file(s), {} registry backup(s), {} startup backup(s) from {}",
+                                report.files_restored,
+                                report.registry_restored,
+                                report.startup_restored,
+                                directory.display()
+                            );
+                            if report.has_failures() {
+                                let conflicts = report
+                                    .errors
+                                    .iter()
+                                    .filter(|error| {
+                                        error.reason
+                                            == rbu_core::quarantine::RestoreErrorReason::ConflictExists
+                                    })
+                                    .count();
+                                self.set_error(format!(
+                                    "{message}; {} item(s) could not be restored (conflicts: {})",
+                                    report.errors.len(),
+                                    conflicts
+                                ));
+                            } else {
+                                self.set_status(message);
+                            }
+                            // The manifest's state/restored flags changed on
+                            // disk; ask the worker for a fresh cache.
+                            let _ = self.command_tx.send(GuiCommand::LoadHistory);
+                        }
+                        Err(message) => {
+                            self.set_error(format!(
+                                "Could not restore quarantine batch: {message}"
+                            ));
+                        }
+                    }
+                }
+                GuiEvent::QuarantinePurged { directory, result } => {
+                    self.history_ui
+                        .on_quarantine_purged(directory.clone(), result.clone());
+                    match result {
+                        Ok(report) => {
+                            if report.has_failures() {
+                                self.set_error(format!(
+                                    "Purged {} file(s); {} item(s) could not be deleted",
+                                    report.files_purged,
+                                    report.errors.len()
+                                ));
+                            } else {
+                                // The batch manifest is gone: clear the
+                                // now-stale pointer so later History reloads
+                                // stop offering it.
+                                if let Some(history) = self.history.as_mut() {
+                                    if let Err(error) = history.clear_quarantine_dir(&directory) {
+                                        self.set_error(format!(
+                                            "Quarantine batch purged, but history could not be updated: {error}"
+                                        ));
+                                    }
+                                }
+                                // Drop the selection/cache in the same frame the
+                                // pointer disappears instead of after a repaint.
+                                if let Some(history) = self.history.as_ref() {
+                                    self.history_ui.prune_selection(history);
+                                }
+                                self.set_status(format!(
+                                    "Permanently deleted {} quarantined file(s)",
+                                    report.files_purged
+                                ));
+                                // Entries lost their quarantine pointer and
+                                // nested backups are gone: refresh both caches.
+                                let _ = self.command_tx.send(GuiCommand::LoadHistory);
+                            }
+                        }
+                        Err(message) => {
+                            self.set_error(format!("Could not purge quarantine batch: {message}"));
+                        }
+                    }
+                }
                 GuiEvent::ExportFinished(result) => {
                     self.export.on_finished(result.clone());
                     match result {
@@ -556,7 +643,7 @@ impl RbuApp {
                         self.update_ui.on_failed(message.clone());
                     }
                     if self.history_ui.restoring {
-                        self.history_ui.on_restored(Err(message.clone()));
+                        self.history_ui.on_operation_failed(message.clone());
                     }
                     self.model.verifying.clear();
                     if self.wizard.cleanup_pending {
@@ -779,6 +866,7 @@ mod tests {
             completion_notified: false,
             pending_target: None,
             context_menu_enabled: false,
+            quarantine_leftovers: true,
             revealed: true,
             started_at: Instant::now(),
             inspector_partial_requested: None,
@@ -2655,5 +2743,137 @@ mod tests {
             Ok(_) => panic!("expected RemoveDeadRegistryEntries"),
             Err(error) => panic!("expected RemoveDeadRegistryEntries: {error:?}"),
         }
+    }
+
+    #[test]
+    fn quarantine_restore_event_updates_modal_notice_and_reloads_history() {
+        use crate::state::history::{test_fixture, UninstallHistory, UninstallHistoryEntry};
+        use crate::ui::history::QuarantineOutcome;
+        use rbu_core::quarantine::{BatchState, RestoreReport};
+
+        let ctx = egui::Context::default();
+        let (mut app, event_tx, command_rx) = test_app_with_commands(&ctx);
+        let dir = tempfile::tempdir().unwrap();
+        let batch = test_fixture::write_batch(dir.path(), BatchState::Active);
+        let mut history =
+            UninstallHistory::load_for_test(dir.path().join("uninstall-history.json"));
+        history
+            .record(vec![UninstallHistoryEntry {
+                display_name: "Ghost App".into(),
+                timestamp: 1_700_000_000,
+                quarantine_dir: Some(batch.clone()),
+                ..Default::default()
+            }])
+            .unwrap();
+        app.history = Some(history);
+        app.history_ui.open = true;
+        app.history_ui.restoring = true;
+        app.history_ui.quarantine_restoring = true;
+        let report = RestoreReport {
+            files_restored: 1,
+            registry_restored: 1,
+            ..Default::default()
+        };
+        event_tx
+            .send(GuiEvent::QuarantineRestored {
+                directory: batch.clone(),
+                result: Ok(report.clone()),
+            })
+            .unwrap();
+        app.drain_events(&ctx);
+        assert!(!app.history_ui.restoring && !app.history_ui.quarantine_restoring);
+        assert_eq!(
+            app.history_ui.quarantine_outcome,
+            Some(QuarantineOutcome::Restored {
+                directory: batch,
+                result: Ok(report),
+            })
+        );
+        assert!(
+            matches!(command_rx.try_recv(), Ok(GuiCommand::LoadHistory)),
+            "a restore result must ask the worker to re-inspect the manifest"
+        );
+        assert!(
+            app.status.is_some(),
+            "the result is also summarized in the status line"
+        );
+    }
+
+    #[test]
+    fn quarantine_purge_event_clears_pointer_cache_and_selection() {
+        use crate::state::history::{
+            inspect_quarantine_batch, test_fixture, UninstallHistory, UninstallHistoryEntry,
+        };
+        use rbu_core::quarantine::{BatchState, PurgeReport};
+
+        let ctx = egui::Context::default();
+        let (mut app, event_tx, command_rx) = test_app_with_commands(&ctx);
+        let dir = tempfile::tempdir().unwrap();
+        let batch = test_fixture::write_batch(dir.path(), BatchState::Active);
+        let mut history =
+            UninstallHistory::load_for_test(dir.path().join("uninstall-history.json"));
+        history
+            .record(vec![UninstallHistoryEntry {
+                display_name: "Ghost App".into(),
+                timestamp: 1_700_000_000,
+                quarantine_dir: Some(batch.clone()),
+                ..Default::default()
+            }])
+            .unwrap();
+        let summary = inspect_quarantine_batch(&batch).unwrap();
+        app.history_ui.install_cache(
+            &history,
+            std::collections::BTreeMap::new(),
+            std::collections::BTreeMap::from([(0usize, summary)]),
+        );
+        app.history_ui.select(&history, 0);
+        app.history = Some(history);
+        app.history_ui.open = true;
+        app.history_ui.restoring = true;
+        app.history_ui.purging = true;
+        event_tx
+            .send(GuiEvent::QuarantinePurged {
+                directory: batch.clone(),
+                result: Ok(PurgeReport {
+                    files_purged: 3,
+                    registry_purged: 1,
+                    startup_purged: 1,
+                    errors: Vec::new(),
+                }),
+            })
+            .unwrap();
+        app.drain_events(&ctx);
+        assert!(!app.history_ui.restoring && !app.history_ui.purging);
+        assert!(app
+            .history
+            .as_ref()
+            .unwrap()
+            .entries()
+            .iter()
+            .all(|entry| entry.quarantine_dir.is_none()));
+        assert!(app.history_ui.selected_quarantine().is_none());
+        assert_eq!(
+            app.history_ui.selected, None,
+            "the purged row must not stay selected with a dangling strip"
+        );
+        assert!(app.history_ui.quarantine_outcome.is_some());
+        assert!(
+            matches!(command_rx.try_recv(), Ok(GuiCommand::LoadHistory)),
+            "the purge result must refresh history and both caches"
+        );
+    }
+
+    #[test]
+    fn quarantine_preference_setter_reaches_wizard_options_and_snapshot() {
+        let ctx = egui::Context::default();
+        let (mut app, _event_tx) = test_app(&ctx);
+        assert!(app.wizard_options().quarantine_leftovers);
+        app.set_quarantine_leftovers(false);
+        assert!(app.settings_dirty);
+        assert!(!app.wizard_options().quarantine_leftovers);
+        assert!(!app.snapshot().quarantine_leftovers);
+        app.set_quarantine_leftovers(true);
+        assert!(app.wizard_options().quarantine_leftovers);
+        assert!(app.snapshot().quarantine_leftovers);
     }
 }

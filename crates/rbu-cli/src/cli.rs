@@ -49,6 +49,8 @@ pub enum Command {
     /// Remove RBU's own caches, temp files, or all saved user data.
     #[command(name = "self-clean")]
     SelfClean(SelfCleanArgs),
+    /// List, restore, or purge quarantine batches.
+    Quarantine(QuarantineArgs),
 }
 
 /// Field `--sort` orders the application list by.
@@ -191,6 +193,17 @@ pub struct UninstallArgs {
         requires = "remove_junk"
     )]
     pub delete_on_reboot: bool,
+    /// Keep leftovers out of quarantine and use the legacy Recycle Bin path.
+    /// By default cleaned leftovers are stored in a restorable quarantine batch.
+    #[arg(
+        long = "no-quarantine",
+        requires = "remove_junk",
+        conflicts_with = "permanent"
+    )]
+    pub no_quarantine: bool,
+    /// Delete leftovers permanently instead of quarantining or recycling them.
+    #[arg(long, requires = "remove_junk", conflicts_with = "no_quarantine")]
+    pub permanent: bool,
     #[command(flatten)]
     pub portable: PortableScanArgs,
     #[arg(long)]
@@ -293,6 +306,40 @@ pub struct ProgramFilesArgs {
     /// Delete permanently instead of moving folders to the Recycle Bin.
     #[arg(long)]
     pub permanent: bool,
+    #[arg(long)]
+    pub dry_run: bool,
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct QuarantineArgs {
+    #[command(subcommand)]
+    pub command: QuarantineCommand,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum QuarantineCommand {
+    /// List quarantine batches that have a valid manifest.
+    List(QuarantineListArgs),
+    /// Restore one batch to its original locations.
+    Restore(QuarantineMutationArgs),
+    /// Permanently delete one batch's quarantined payloads.
+    Purge(QuarantineMutationArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct QuarantineListArgs {
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct QuarantineMutationArgs {
+    /// Batch id shown by `rbu quarantine list`.
+    #[arg(value_name = "BATCH_ID")]
+    pub batch_id: String,
+    /// Show what would be restored or purged without changing anything.
     #[arg(long)]
     pub dry_run: bool,
     #[arg(long)]
@@ -439,6 +486,68 @@ mod tests {
         ])
         .unwrap();
         assert!(matches!(cli.command,Command::Uninstall(args) if args.include_app_data));
+    }
+
+    #[test]
+    fn parses_quarantine_and_disposal_flags() {
+        for flag in ["--no-quarantine", "--permanent"] {
+            assert!(
+                Cli::try_parse_from(["rbu", "uninstall", "item", flag]).is_err(),
+                "{flag} requires --remove-junk"
+            );
+            let cli =
+                Cli::try_parse_from(["rbu", "uninstall", "item", "--remove-junk", "good", flag])
+                    .unwrap();
+            match cli.command {
+                Command::Uninstall(args) => {
+                    assert_eq!(args.no_quarantine, flag == "--no-quarantine");
+                    assert_eq!(args.permanent, flag == "--permanent");
+                }
+                _ => panic!("wrong command"),
+            }
+        }
+        assert!(Cli::try_parse_from([
+            "rbu",
+            "uninstall",
+            "item",
+            "--remove-junk",
+            "good",
+            "--no-quarantine",
+            "--permanent"
+        ])
+        .is_err());
+
+        let cli = Cli::try_parse_from(["rbu", "quarantine", "list", "--json"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Command::Quarantine(QuarantineArgs {
+                command: QuarantineCommand::List(QuarantineListArgs { json: true })
+            })
+        ));
+        let cli =
+            Cli::try_parse_from(["rbu", "quarantine", "restore", "batch-1", "--dry-run"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Command::Quarantine(QuarantineArgs {
+                command: QuarantineCommand::Restore(QuarantineMutationArgs {
+                    batch_id,
+                    dry_run: true,
+                    json: false
+                })
+            }) if batch_id == "batch-1"
+        ));
+        let cli = Cli::try_parse_from(["rbu", "quarantine", "purge", "batch-1", "--json"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Command::Quarantine(QuarantineArgs {
+                command: QuarantineCommand::Purge(QuarantineMutationArgs {
+                    batch_id,
+                    json: true,
+                    ..
+                })
+            }) if batch_id == "batch-1"
+        ));
+        assert!(Cli::try_parse_from(["rbu", "quarantine", "restore"]).is_err());
     }
 
     #[test]

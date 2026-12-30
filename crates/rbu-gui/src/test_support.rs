@@ -250,3 +250,21 @@ pub(crate) const THEMES: [ThemeSetting; 2] = [ThemeSetting::Light, ThemeSetting:
 pub(crate) fn is_opaque(color: Color32) -> bool {
     color.a() == 255
 }
+
+/// WCAG 2.x contrast ratio between two opaque colours (ignores alpha).
+pub(crate) fn contrast_ratio(first: Color32, second: Color32) -> f32 {
+    fn luminance(color: Color32) -> f32 {
+        fn channel(value: u8) -> f32 {
+            let value = f32::from(value) / 255.0;
+            if value <= 0.04045 {
+                value / 12.92
+            } else {
+                ((value + 0.055) / 1.055).powf(2.4)
+            }
+        }
+        0.2126 * channel(color.r()) + 0.7152 * channel(color.g()) + 0.0722 * channel(color.b())
+    }
+    let first = luminance(first);
+    let second = luminance(second);
+    (first.max(second) + 0.05) / (first.min(second) + 0.05)
+}

@@ -1252,7 +1252,9 @@ pub fn confidence_tone(confidence: ConfidenceLevel) -> Tone {
 
 pub fn cleanup_status_tone(status: CleanupStatus) -> Tone {
     match status {
-        CleanupStatus::Cleaned | CleanupStatus::Recycled => Tone::Success,
+        CleanupStatus::Cleaned | CleanupStatus::Recycled | CleanupStatus::Quarantined => {
+            Tone::Success
+        }
         CleanupStatus::ScheduledOnReboot => Tone::Warning,
         CleanupStatus::Failed => Tone::Danger,
         CleanupStatus::Skipped | CleanupStatus::DryRun => Tone::Neutral,
@@ -1263,6 +1265,7 @@ pub fn cleanup_status_label(status: CleanupStatus) -> &'static str {
     match status {
         CleanupStatus::Cleaned => "Deleted",
         CleanupStatus::Recycled => "Recycled",
+        CleanupStatus::Quarantined => "Quarantined",
         CleanupStatus::ScheduledOnReboot => "Scheduled for reboot",
         CleanupStatus::Skipped => "Skipped",
         CleanupStatus::Failed => "Failed",

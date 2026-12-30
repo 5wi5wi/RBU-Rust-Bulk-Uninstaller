@@ -84,7 +84,7 @@ impl RegistryBackup {
         Self::build_reviewed(reader, writer, backup_root, keys, &[])
     }
 
-    pub(super) fn build_reviewed(
+    pub(crate) fn build_reviewed(
         reader: &dyn RegistryReader,
         writer: &dyn FileWriter,
         backup_root: &Path,

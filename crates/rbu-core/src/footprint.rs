@@ -112,6 +112,10 @@ pub const STORAGE_CACHE_FILE: &str = "storage-cache.json";
 pub const STORAGE_CACHE_TEMP_FILE: &str = "storage-cache.json.tmp";
 pub const STAGING_DIR_NAME: &str = "staging";
 pub const BACKUPS_DIR_NAME: &str = "backups";
+/// `%LOCALAPPDATA%\rbu\quarantine`: unified quarantine batches. Cache-only
+/// cleanup never touches it; `All` removes it with the rest of `rbu\` like
+/// backups and history.
+pub const QUARANTINE_DIR_NAME: &str = "quarantine";
 pub const UPDATE_TEMP_PREFIX: &str = "rbu-update-";
 pub const UPDATE_APPLY_PREFIX: &str = "apply-";
 pub const RESTART_HANDOFF_PREFIX: &str = "restart-";
@@ -209,6 +213,16 @@ pub fn staging_root() -> Option<PathBuf> {
 /// `%LOCALAPPDATA%\rbu\backups` for an explicit `%LOCALAPPDATA%` base.
 pub fn backups_root_in(local_appdata: &Path) -> PathBuf {
     local_root_in(local_appdata).join(BACKUPS_DIR_NAME)
+}
+
+/// `%LOCALAPPDATA%\rbu\quarantine` for an explicit `%LOCALAPPDATA%` base.
+pub fn quarantine_root_in(local_appdata: &Path) -> PathBuf {
+    local_root_in(local_appdata).join(QUARANTINE_DIR_NAME)
+}
+
+/// `%LOCALAPPDATA%\rbu\quarantine`, home of unified quarantine batches.
+pub fn quarantine_root() -> Option<PathBuf> {
+    rbu_local_dir().map(|root| root.join(QUARANTINE_DIR_NAME))
 }
 
 /// `%LOCALAPPDATA%\rbu\sig-cache.v2` for an explicit `%LOCALAPPDATA%` base.
@@ -817,6 +831,10 @@ mod tests {
             Path::new(r"C:\Users\ana\AppData\Local\rbu\backups")
         );
         assert_eq!(
+            quarantine_root_in(local),
+            Path::new(r"C:\Users\ana\AppData\Local\rbu\quarantine")
+        );
+        assert_eq!(
             signature_cache_path_in(local),
             Path::new(r"C:\Users\ana\AppData\Local\rbu\sig-cache.v2")
         );
@@ -958,6 +976,13 @@ mod tests {
             &staging_root_in(&roots.roots.local_appdata).join("restart-1.json"),
             "{}",
         );
+        write(
+            &quarantine_root_in(&roots.roots.local_appdata)
+                .join("20261230T155021Z-0123456789abcdef")
+                .join("files")
+                .join("file-0001-item.bin"),
+            "payload",
+        );
         write(&storage_cache_path_in(&roots.roots.local_appdata), "{}");
         write(
             &roots.roots.temp.join("rbu-update-1").join("payload.exe"),
@@ -978,6 +1003,7 @@ mod tests {
         assert_eq!(report.failed, 0, "{report:?}");
         assert!(!roaming_rbu.exists());
         assert!(!local_rbu.exists());
+        assert!(!quarantine_root_in(&roots.roots.local_appdata).exists());
         assert!(!roots.roots.temp.join("rbu-update-1").exists());
         assert!(roots.roots.temp.join("rbu-update-").exists());
         assert!(roots.roots.temp.join("apply-1-abc.ps1").exists());
@@ -988,6 +1014,44 @@ mod tests {
         assert!(roots.roots.appdata.exists(), "parent must survive");
         assert!(roots.roots.local_appdata.exists(), "parent must survive");
         assert!(roots.roots.temp.exists(), "parent must survive");
+    }
+
+    #[test]
+    fn cache_only_cleanup_never_removes_quarantine_batches() {
+        let roots = roots();
+        let payload = quarantine_root_in(&roots.roots.local_appdata)
+            .join("20261230T155021Z-0123456789abcdef")
+            .join("files")
+            .join("file-0001-item.bin");
+        write(&payload, "payload");
+
+        let dry_run = roots.roots.cleanup(CleanupMode::CacheOnly, true);
+        assert_eq!(dry_run.failed, 0, "{dry_run:?}");
+        assert!(dry_run.entries.iter().all(|entry| !entry
+            .path
+            .starts_with(quarantine_root_in(&roots.roots.local_appdata))));
+        assert!(payload.exists());
+
+        let report = roots.roots.cleanup(CleanupMode::CacheOnly, false);
+        assert_eq!(report.failed, 0, "{report:?}");
+        assert!(payload.exists(), "cache-only cleanup must keep quarantine");
+    }
+
+    #[test]
+    fn all_cleanup_dry_run_previews_the_quarantine_root() {
+        let roots = roots();
+        let local_rbu = local_root_in(&roots.roots.local_appdata);
+        let payload = quarantine_root_in(&roots.roots.local_appdata)
+            .join("20261230T155021Z-0123456789abcdef")
+            .join("files")
+            .join("file-0001-item.bin");
+        write(&payload, "payload");
+
+        let report = roots.roots.cleanup(CleanupMode::All, true);
+        assert_eq!(report.failed, 0, "{report:?}");
+        assert!(entry_for(&report, &local_rbu).existed);
+        assert!(!entry_for(&report, &local_rbu).removed);
+        assert!(payload.exists(), "dry run must not delete anything");
     }
 
     #[cfg(windows)]

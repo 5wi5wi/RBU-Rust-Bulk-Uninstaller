@@ -169,6 +169,40 @@ impl StartupFolders {
         fs::rename(from, to).map_err(io_error)
     }
 
+    /// Capture a plain Startup item into `dir/item.bin` without deleting it.
+    pub(super) fn capture(
+        &self,
+        entry: &StartupEntry,
+        dir: &std::path::Path,
+    ) -> Result<(), StartupError> {
+        let root = self.root_for(entry)?;
+        let name = validate_name(&entry.name)?;
+        let path = if entry.enabled {
+            root.join(name)
+        } else {
+            root.join(format!("{name}{DISABLED_SUFFIX}"))
+        };
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows::Win32::Foundation::GENERIC_READ;
+        use windows::Win32::Storage::FileSystem::{
+            FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_DELETE, FILE_SHARE_READ,
+        };
+        let file = fs::File::options()
+            .access_mode(GENERIC_READ.0)
+            .share_mode(FILE_SHARE_READ.0 | FILE_SHARE_DELETE.0)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0)
+            .open(&path)
+            .map_err(io_error)?;
+        let meta = file.metadata().map_err(io_error)?;
+        if !meta.is_file() || meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0 {
+            return Err(StartupError::new(
+                0,
+                "Cannot back up a redirected Startup item.",
+            ));
+        }
+        super::backup::save_to(dir, entry, "item.bin", &file).map_err(io_error)
+    }
+
     pub(super) fn delete(
         &self,
         entry: &StartupEntry,

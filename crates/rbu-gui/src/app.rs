@@ -153,6 +153,9 @@ pub struct RbuApp {
     pending_target: Option<std::path::PathBuf>,
     /// Opt-in per-user Explorer context menu verb state.
     context_menu_enabled: bool,
+    /// Store cleaned leftovers in a restorable quarantine batch (persisted
+    /// `PersistedState::quarantine_leftovers`; Settings wires the toggle).
+    quarantine_leftovers: bool,
     /// First painted frame has revealed the native viewport.
     revealed: bool,
     /// Creation time for the fallback reveal deadline.
@@ -221,6 +224,7 @@ struct SavedUiState {
     completion_chime: bool,
     onboarding_completed: bool,
     context_menu_enabled: bool,
+    quarantine_leftovers: bool,
 }
 
 impl SavedUiState {
@@ -258,6 +262,7 @@ impl SavedUiState {
             onboarding_completed,
             app_tags,
             context_menu_enabled,
+            quarantine_leftovers,
             ..
         } = state;
         let mut model = AppListModel::default();
@@ -296,6 +301,7 @@ impl SavedUiState {
             completion_chime,
             onboarding_completed,
             context_menu_enabled,
+            quarantine_leftovers,
         }
     }
 }
@@ -461,6 +467,7 @@ impl RbuApp {
             completion_notified: false,
             pending_target: target,
             context_menu_enabled: saved_context_menu,
+            quarantine_leftovers: saved.quarantine_leftovers,
             revealed: false,
             started_at,
             inspector_partial_requested: None,
@@ -712,7 +719,17 @@ impl RbuApp {
         options.parallel_non_msi = self.parallel_non_msi.clamp(1, 4);
         options.pre_uninstall_command = self.pre_uninstall_command.clone();
         options.post_uninstall_command = self.post_uninstall_command.clone();
+        options.quarantine_leftovers = self.quarantine_leftovers;
         options
+    }
+
+    /// Persists the leftover-disposal choice used by the next run; the
+    /// frame-end flush writes it to `gui-state.json`.
+    pub fn set_quarantine_leftovers(&mut self, enabled: bool) {
+        if self.quarantine_leftovers != enabled {
+            self.quarantine_leftovers = enabled;
+            self.settings_dirty = true;
+        }
     }
 
     /// Applies a queued reboot-scheduling promotion to the recorded history.

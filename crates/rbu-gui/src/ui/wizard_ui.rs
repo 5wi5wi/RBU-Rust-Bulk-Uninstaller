@@ -815,11 +815,12 @@ mod tests {
             aborted: false,
             locked_paths: Vec::new(),
             scheduled_on_reboot_paths: Vec::new(),
+            quarantine_directory: None,
         };
 
         for theme_setting in THEMES {
             let mut wizard = WizardState::default();
-            wizard.cleanup = Some(report.clone());
+            wizard.on_cleanup(report.clone());
             let dead = BTreeSet::new();
             let (commands, _inbox) = std::sync::mpsc::channel();
             let shapes = paint(900.0, 700.0, theme_setting, |ui| {
@@ -834,6 +835,165 @@ mod tests {
                 !labels.iter().any(|label| label == "InstallDirectory"),
                 "{theme_setting:?}: Debug formatting leaked into the UI"
             );
+        }
+    }
+
+    /// The Done screen points at Uninstall History only when the run saved a
+    /// quarantine batch; a legacy run gets no misleading undo line.
+    #[test]
+    fn done_screen_shows_the_undo_line_only_with_a_quarantine_batch() {
+        use crate::state::wizard::WizardState;
+        use crate::test_support::{paint, texts, THEMES};
+        use rbu_core::{
+            CleanupReport, CleanupResult, CleanupStatus, InstallerType, JunkKind, QueueItemStatus,
+            QueueResult,
+        };
+        use std::collections::BTreeSet;
+
+        let report = |quarantine: Option<&str>| CleanupReport {
+            results: vec![CleanupResult {
+                candidate_id: "junk:1".into(),
+                kind: JunkKind::InstallDirectory,
+                display: r"C:\Program Files\Demo".into(),
+                status: CleanupStatus::Quarantined,
+                message: "quarantined".into(),
+            }],
+            backup_directory: None,
+            aborted: false,
+            locked_paths: Vec::new(),
+            scheduled_on_reboot_paths: Vec::new(),
+            quarantine_directory: quarantine.map(std::path::PathBuf::from),
+        };
+        for theme_setting in THEMES {
+            let dead = BTreeSet::new();
+            let (commands, _inbox) = std::sync::mpsc::channel();
+            let mut wizard = WizardState::default();
+            wizard.results = vec![QueueResult {
+                app_id: "demo".into(),
+                display_name: "Demo".into(),
+                installer_type: InstallerType::Unknown,
+                status: QueueItemStatus::Succeeded,
+                exit_code: None,
+                attempts: 1,
+                message: None,
+            }];
+            wizard.on_cleanup(report(Some(
+                r"C:\Users\Test\AppData\Local\rbu\quarantine\20261230T155021Z-0123456789abcdef",
+            )));
+            assert!(wizard.cleanup_quarantine_dir().is_some());
+            let shapes = paint(900.0, 700.0, theme_setting, |ui| {
+                let _ = super::done::show(ui, &mut wizard, &commands, false, &dead);
+            });
+            let labels: Vec<String> = texts(&shapes).into_iter().map(|(text, _)| text).collect();
+            assert!(
+                labels
+                    .iter()
+                    .any(|label| label == "Undo available in Uninstall History"),
+                "{theme_setting:?}: the quarantine undo line is missing: {labels:?}"
+            );
+
+            let mut legacy = WizardState::default();
+            legacy.on_cleanup(report(None));
+            assert!(legacy.cleanup_quarantine_dir().is_none());
+            let shapes = paint(900.0, 700.0, theme_setting, |ui| {
+                let _ = super::done::show(ui, &mut legacy, &commands, false, &dead);
+            });
+            let labels: Vec<String> = texts(&shapes).into_iter().map(|(text, _)| text).collect();
+            assert!(
+                !labels
+                    .iter()
+                    .any(|label| label == "Undo available in Uninstall History"),
+                "{theme_setting:?}: a legacy run must not claim undo is available"
+            );
+
+            // Finder-only cleanups now record a synthetic History entry with
+            // the batch pointer, so the Done screen must offer undo.
+            let mut finder = WizardState::default();
+            finder.finder_name = Some("Demo".into());
+            finder.on_cleanup(report(Some(
+                r"C:\Users\Test\AppData\Local\rbu\quarantine\20261230T155021Z-0123456789abcdef",
+            )));
+            assert!(finder.cleanup_quarantine_dir().is_some());
+            let shapes = paint(900.0, 700.0, theme_setting, |ui| {
+                let _ = super::done::show(ui, &mut finder, &commands, false, &dead);
+            });
+            let labels: Vec<String> = texts(&shapes).into_iter().map(|(text, _)| text).collect();
+            assert!(
+                labels
+                    .iter()
+                    .any(|label| label == "Undo available in Uninstall History"),
+                "{theme_setting:?}: a finder-only cleanup must point at Uninstall History"
+            );
+            assert!(labels.iter().any(|label| label == "Quarantined"));
+        }
+    }
+
+    #[test]
+    fn done_screen_counts_quarantined_and_fits_at_960x600() {
+        use crate::state::wizard::WizardState;
+        use crate::test_support::{clipped_text, paint, texts, THEMES};
+        use rbu_core::{CleanupReport, CleanupResult, CleanupStatus, JunkKind};
+        use std::collections::BTreeSet;
+
+        let result = |id: &str, status: CleanupStatus| CleanupResult {
+            candidate_id: id.into(),
+            kind: JunkKind::InstallDirectory,
+            display: format!(r"C:\Program Files\Demo\{id}"),
+            status,
+            message: "done".into(),
+        };
+        let report = CleanupReport {
+            results: vec![
+                result("a", CleanupStatus::Cleaned),
+                result("b", CleanupStatus::Recycled),
+                result("c", CleanupStatus::Quarantined),
+                result("d", CleanupStatus::ScheduledOnReboot),
+                result("e", CleanupStatus::Failed),
+            ],
+            backup_directory: None,
+            aborted: false,
+            locked_paths: Vec::new(),
+            scheduled_on_reboot_paths: Vec::new(),
+            quarantine_directory: Some(std::path::PathBuf::from(
+                r"C:\Users\Test\AppData\Local\rbu\quarantine\batch-1",
+            )),
+        };
+        for theme_setting in THEMES {
+            let mut wizard = WizardState::default();
+            wizard.on_cleanup(report.clone());
+            let dead = BTreeSet::new();
+            let (commands, _inbox) = std::sync::mpsc::channel();
+            let shapes = paint(960.0, 600.0, theme_setting, |ui| {
+                let _ = super::done::show(ui, &mut wizard, &commands, false, &dead);
+            });
+            let labels: Vec<String> = texts(&shapes).into_iter().map(|(text, _)| text).collect();
+            for expected in [
+                "Deleted",
+                "Recycled",
+                "Quarantined",
+                "Scheduled for reboot",
+                "Failed",
+                "Undo available in Uninstall History",
+            ] {
+                assert!(
+                    labels.iter().any(|label| label == expected),
+                    "{theme_setting:?}: missing {expected:?} in {labels:?}"
+                );
+            }
+            assert!(
+                clipped_text(&shapes).is_empty(),
+                "{theme_setting:?}: Done text is clipped: {:?}",
+                clipped_text(&shapes)
+            );
+            for (text, rect) in texts(&shapes) {
+                assert!(
+                    rect.left() >= -0.5
+                        && rect.right() <= 960.5
+                        && rect.top() >= -0.5
+                        && rect.bottom() <= 600.5,
+                    "{theme_setting:?}: {text:?} paints outside 960x600: {rect:?}"
+                );
+            }
         }
     }
 
@@ -868,6 +1028,7 @@ mod tests {
                 aborted: false,
                 locked_paths: vec![std::path::PathBuf::from(path)],
                 scheduled_on_reboot_paths: Vec::new(),
+                quarantine_directory: None,
             });
 
             let dead = BTreeSet::new();
@@ -1106,6 +1267,7 @@ mod tests {
                 aborted: false,
                 locked_paths: Vec::new(),
                 scheduled_on_reboot_paths: Vec::new(),
+                quarantine_directory: None,
             });
             let dead = BTreeSet::new();
             let (commands, _rx) = std::sync::mpsc::channel();

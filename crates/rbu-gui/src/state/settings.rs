@@ -243,6 +243,12 @@ fn default_backup_registry() -> bool {
     true
 }
 
+/// Legacy settings files predate quarantine; keeping cleaned leftovers in a
+/// restorable batch stays the safe default.
+fn default_quarantine_leftovers() -> bool {
+    true
+}
+
 fn default_sidebar_width() -> f32 {
     SIDEBAR_WIDTH_DEFAULT
 }
@@ -285,6 +291,10 @@ pub struct PersistedState {
     /// `.reg` backup; this only remembers the user's choice.
     #[serde(default = "default_backup_registry")]
     pub backup_registry: bool,
+    /// Store cleaned leftovers in a restorable quarantine batch instead of the
+    /// Recycle Bin. Off keeps the legacy Recycle Bin disposal.
+    #[serde(default = "default_quarantine_leftovers")]
+    pub quarantine_leftovers: bool,
     /// Apps the user chose to keep out of the main list; pruned only by the user.
     #[serde(default)]
     pub hidden_app_ids: BTreeSet<String>,
@@ -413,6 +423,7 @@ impl Default for PersistedState {
             kill_locking: false,
             quiet: true,
             backup_registry: true,
+            quarantine_leftovers: default_quarantine_leftovers(),
             hidden_app_ids: BTreeSet::new(),
             protected_ids: BTreeSet::new(),
             quiet_overrides: BTreeMap::new(),
@@ -813,6 +824,25 @@ mod tests {
         assert!(loaded.state.backup_registry);
         // Every field, not just the four, still matches a fresh install.
         assert_eq!(loaded.state, PersistedState::default());
+    }
+
+    #[test]
+    fn quarantine_leftovers_defaults_on_and_round_trips_opt_out() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("gui-state.json");
+        std::fs::write(&path, r#"{"version":1}"#).unwrap();
+        let legacy = load_for_test(&path);
+        assert!(legacy.warning.is_none());
+        assert!(legacy.state.quarantine_leftovers);
+        assert!(PersistedState::default().quarantine_leftovers);
+
+        let state = PersistedState {
+            quarantine_leftovers: false,
+            ..PersistedState::default()
+        };
+        save_for_test(&path, &state).unwrap();
+        let loaded = load_for_test(&path);
+        assert!(!loaded.state.quarantine_leftovers);
     }
 
     #[test]

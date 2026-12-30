@@ -5,6 +5,7 @@
 //! previous history intact. A missing or malformed file is never fatal — the log
 //! starts empty and the caller surfaces a warning.
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -81,6 +82,10 @@ pub struct UninstallHistoryEntry {
     /// field existed still parses and an untouched entry does not grow a null.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub backup_dir: Option<PathBuf>,
+    /// Quarantine batch directory holding this run's moved leftovers, when the
+    /// run quarantined instead of recycling.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quarantine_dir: Option<PathBuf>,
 }
 
 impl UninstallHistoryEntry {
@@ -173,6 +178,131 @@ pub fn inspect_backup_folder(directory: &Path) -> Option<BackupFolder> {
         }
         BackupHealth::Invalid(_) => None,
     }
+}
+
+/// Worker-inspected summary of one quarantine batch referenced by history.
+///
+/// Built off the UI thread from the validated manifest, so painting never
+/// touches the batch directory or parses its JSON.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QuarantineBatch {
+    pub directory: PathBuf,
+    pub state: rbu_core::quarantine::BatchState,
+    /// Quarantined files/folders still owned by the batch.
+    pub files: usize,
+    pub folders: usize,
+    /// Items disposed to the Recycle Bin, which this batch cannot restore.
+    pub recycle_bin: usize,
+    pub registry: usize,
+    pub startup: usize,
+    /// Bytes held in quarantine (quarantined items only, not Recycle Bin ones).
+    pub bytes: u64,
+    /// Quarantined items not yet marked restored, across every category.
+    pub pending: usize,
+    /// Pre-formatted count line for the strip, so painting does no pluralizing.
+    pub summary: String,
+}
+
+impl QuarantineBatch {
+    /// A batch can be restored while it is not fully restored and work remains.
+    pub fn can_restore(&self) -> bool {
+        self.state != rbu_core::quarantine::BatchState::Restored && self.pending > 0
+    }
+
+    pub fn state_label(&self) -> &'static str {
+        match self.state {
+            rbu_core::quarantine::BatchState::Active => "Active",
+            rbu_core::quarantine::BatchState::PartiallyRestored => "Partially restored",
+            rbu_core::quarantine::BatchState::Restored => "Restored",
+        }
+    }
+}
+
+fn counted(count: usize, singular: &str, plural: &str) -> String {
+    format!("{count} {}", if count == 1 { singular } else { plural })
+}
+
+/// Validate and summarize one batch. Returns `None` when the manifest is
+/// missing, tampered with, or not a valid version-1 batch, so the caller offers
+/// no restore action for it.
+pub fn inspect_quarantine_batch(directory: &Path) -> Option<QuarantineBatch> {
+    use rbu_core::quarantine::{load_manifest, QuarantineDisposition, QuarantineEntryKind};
+    let manifest = load_manifest(directory).ok()?;
+    let mut files = 0usize;
+    let mut folders = 0usize;
+    let mut recycle_bin = 0usize;
+    let mut bytes = 0u64;
+    let mut pending = 0usize;
+    for entry in &manifest.files {
+        if entry.disposition == QuarantineDisposition::RecycleBin {
+            recycle_bin += 1;
+            continue;
+        }
+        bytes = bytes.saturating_add(entry.size_bytes);
+        match entry.kind {
+            QuarantineEntryKind::File => files += 1,
+            QuarantineEntryKind::Directory => folders += 1,
+        }
+        if !entry.restored {
+            pending += 1;
+        }
+    }
+    let registry = manifest.registry_backups.len();
+    let startup = manifest.startup_backups.len();
+    pending += manifest
+        .registry_backups
+        .iter()
+        .filter(|backup| !backup.restored)
+        .count();
+    pending += manifest
+        .startup_backups
+        .iter()
+        .filter(|backup| !backup.restored)
+        .count();
+
+    let mut parts = Vec::new();
+    if files > 0 {
+        parts.push(counted(files, "file", "files"));
+    }
+    if folders > 0 {
+        parts.push(counted(folders, "folder", "folders"));
+    }
+    if registry > 0 {
+        parts.push(counted(registry, "registry backup", "registry backups"));
+    }
+    if startup > 0 {
+        parts.push(counted(startup, "startup item", "startup items"));
+    }
+    if parts.is_empty() {
+        parts.push("No restorable items".to_owned());
+    } else {
+        parts.push(crate::state::view_model::format_size(Some(bytes)));
+    }
+    Some(QuarantineBatch {
+        directory: directory.to_path_buf(),
+        state: manifest.state,
+        files,
+        folders,
+        recycle_bin,
+        registry,
+        startup,
+        bytes,
+        pending,
+        summary: parts.join(" · "),
+    })
+}
+
+/// Quarantine summaries for the History modal, keyed by history index. Runs on
+/// the worker thread beside [`inspect_backup_folder`].
+pub fn quarantine_cache(entries: &[UninstallHistoryEntry]) -> BTreeMap<usize, QuarantineBatch> {
+    entries
+        .iter()
+        .enumerate()
+        .filter_map(|(index, entry)| {
+            let directory = entry.quarantine_dir.as_deref()?;
+            inspect_quarantine_batch(directory).map(|batch| (index, batch))
+        })
+        .collect()
 }
 
 /// `.reg` files under `directory`, sorted by file name and capped at
@@ -414,6 +544,32 @@ impl UninstallHistory {
         Ok(())
     }
 
+    /// Clears `quarantine_dir` from every entry pointing at a purged batch and
+    /// persists the log. Returns how many entries changed; a failed save leaves
+    /// the in-memory entries untouched.
+    pub fn clear_quarantine_dir(&mut self, directory: &Path) -> Result<usize, String> {
+        let target = rbu_core::util::normalize_path_key(directory);
+        let mut entries = self.entries.clone();
+        let mut changed = 0;
+        for entry in &mut entries {
+            if entry
+                .quarantine_dir
+                .as_deref()
+                .is_some_and(|dir| rbu_core::util::normalize_path_key(dir) == target)
+            {
+                entry.quarantine_dir = None;
+                changed += 1;
+            }
+        }
+        if changed == 0 {
+            return Ok(0);
+        }
+        save_history_with_elevation(&self.path, &entries, self.elevation.as_ref())?;
+        self.entries = entries;
+        self.generation = self.generation.wrapping_add(1);
+        Ok(changed)
+    }
+
     pub fn total_reclaimed(&self) -> u64 {
         self.entries
             .iter()
@@ -497,6 +653,145 @@ impl HistoryView {
 }
 
 #[cfg(test)]
+pub(crate) mod test_fixture {
+    //! Hermetic version-1 batch manifests for History/Settings tests. No batch
+    //! payload files are written: `load_manifest` validates metadata only.
+    use super::*;
+    use rbu_core::quarantine::{
+        seal_manifest, BackupFileDigest, BatchState, QuarantineApp, QuarantineDisposition,
+        QuarantineEntryKind, QuarantineFileEntry, QuarantineManifest, RegistryBackupRef,
+        StartupBackupKind, StartupBackupRef, QUARANTINE_MANIFEST_FILE,
+    };
+
+    pub(crate) const BATCH_ID: &str = "20261230T155021Z-0123456789abcdef";
+    const HEX_A: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const HEX_B: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+
+    fn file_entry(
+        id: &str,
+        original_path: &str,
+        rel: &str,
+        size_bytes: u64,
+        kind: QuarantineEntryKind,
+        disposition: QuarantineDisposition,
+        restored: bool,
+    ) -> QuarantineFileEntry {
+        let quarantined = disposition == QuarantineDisposition::Quarantined;
+        QuarantineFileEntry {
+            id: id.to_owned(),
+            original_path: original_path.to_owned(),
+            quarantine_rel_path: rel.to_owned(),
+            kind,
+            size_bytes,
+            disposition,
+            restored,
+            sha256: (quarantined && kind == QuarantineEntryKind::File).then(|| HEX_A.to_owned()),
+            tree_digest: (quarantined && kind == QuarantineEntryKind::Directory)
+                .then(|| HEX_B.to_owned()),
+            source_identity: None,
+            unverified: false,
+        }
+    }
+
+    /// Writes a valid batch under `root` and returns its directory: two
+    /// quarantined files (4 KiB + 2 KiB), one quarantined folder (8 KiB), one
+    /// Recycle Bin file (1000 B), one registry backup and one startup item.
+    pub(crate) fn write_batch(root: &Path, state: BatchState) -> PathBuf {
+        use BatchState::{PartiallyRestored, Restored};
+        let directory = root.join(BATCH_ID);
+        std::fs::create_dir_all(&directory).unwrap();
+        let manifest = QuarantineManifest {
+            version: 1,
+            batch_id: BATCH_ID.to_owned(),
+            created_unix: 1_700_000_000,
+            apps: vec![QuarantineApp {
+                id: "ghost-app".to_owned(),
+                name: "Ghost App".to_owned(),
+            }],
+            files: vec![
+                file_entry(
+                    "file-0001",
+                    r"C:\Program Files\Ghost\ghost.exe",
+                    "files/file-0001-ghost.exe",
+                    4096,
+                    QuarantineEntryKind::File,
+                    QuarantineDisposition::Quarantined,
+                    matches!(state, PartiallyRestored | Restored),
+                ),
+                file_entry(
+                    "file-0002",
+                    r"C:\Program Files\Ghost\data.bin",
+                    "files/file-0002-data.bin",
+                    2048,
+                    QuarantineEntryKind::File,
+                    QuarantineDisposition::Quarantined,
+                    state == Restored,
+                ),
+                file_entry(
+                    "dir-0001",
+                    r"C:\ProgramData\Ghost",
+                    "files/dir-0001-ghost-data",
+                    8192,
+                    QuarantineEntryKind::Directory,
+                    QuarantineDisposition::Quarantined,
+                    state == Restored,
+                ),
+                file_entry(
+                    "file-0003",
+                    r"C:\Users\Test\AppData\Local\Temp\ghost.log",
+                    "",
+                    1000,
+                    QuarantineEntryKind::File,
+                    QuarantineDisposition::RecycleBin,
+                    false,
+                ),
+            ],
+            registry_backups: vec![RegistryBackupRef {
+                id: "reg-0001".to_owned(),
+                rel_path: "registry/reg-0001".to_owned(),
+                manifest_sha256: HEX_A.to_owned(),
+                restored: state == Restored,
+            }],
+            startup_backups: vec![StartupBackupRef {
+                id: "startup-0001".to_owned(),
+                rel_path: "startup/startup-0001".to_owned(),
+                source: StartupBackupKind::StartupFolder,
+                location: "Startup folder".to_owned(),
+                name: "Ghost.lnk".to_owned(),
+                original_path: Some(
+                    r"C:\Users\Test\AppData\Roaming\Microsoft\Windows\Start Menu\Programs\Startup\Ghost.lnk"
+                        .to_owned(),
+                ),
+                registry_view: None,
+                files: vec![
+                    BackupFileDigest {
+                        file: "entry.txt".to_owned(),
+                        bytes: 12,
+                        sha256: HEX_A.to_owned(),
+                    },
+                    BackupFileDigest {
+                        file: "item.bin".to_owned(),
+                        bytes: 34,
+                        sha256: HEX_B.to_owned(),
+                    },
+                ],
+                restored: state == Restored,
+            }],
+            state,
+            integrity: String::new(),
+        };
+        let mut manifest = manifest;
+        seal_manifest(&mut manifest).unwrap();
+        std::fs::write(
+            directory.join(QUARANTINE_MANIFEST_FILE),
+            serde_json::to_vec_pretty(&manifest).unwrap(),
+        )
+        .unwrap();
+        directory
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::{
         backup_reg_files, format_timestamp, now_seconds, save_history_with_elevation, HistoryView,
@@ -514,6 +809,7 @@ mod tests {
             reclaimed_bytes: bytes,
             outcome: RemovalOutcome::Uninstalled,
             backup_dir: None,
+            quarantine_dir: None,
         }
     }
 
@@ -691,6 +987,106 @@ mod tests {
         assert_eq!(loaded.entries[0].display_name, "Legacy App");
         assert_eq!(loaded.entries[0].backup_dir, None);
         assert_eq!(loaded.entries[0].outcome, RemovalOutcome::Uninstalled);
+    }
+
+    /// The quarantine batch folder survives a save/load cycle unchanged, and an
+    /// entry without one keeps serializing without the key.
+    #[test]
+    fn quarantine_directory_round_trips_and_stays_optional() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("uninstall-history.json");
+        let batch = dir.path().join("quarantine").join("batch-1");
+        let entries = vec![
+            UninstallHistoryEntry {
+                quarantine_dir: Some(batch.clone()),
+                ..entry("Quarantined", 1_700_000_000, 10)
+            },
+            entry("Recycled", 1_700_000_100, 10),
+        ];
+        save_for_test(&path, &entries).unwrap();
+
+        let loaded = load_history_for_test(&path);
+        assert!(loaded.warning.is_none());
+        assert_eq!(loaded.entries, entries, "the round trip is lossless");
+        assert_eq!(
+            loaded.entries[0].quarantine_dir.as_deref(),
+            Some(batch.as_path())
+        );
+        assert_eq!(loaded.entries[1].quarantine_dir, None);
+        let json = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(json.matches("quarantine_dir").count(), 1, "{json}");
+    }
+
+    /// A history file written before `quarantine_dir` existed still parses and
+    /// keeps its legacy `.reg` backup folder.
+    #[test]
+    fn legacy_history_without_quarantine_dir_still_loads() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("uninstall-history.json");
+        let backup = dir.path().join("backups").join("run");
+        std::fs::write(
+            &path,
+            format!(
+                r#"{{
+  "version": 1,
+  "entries": [
+    {{
+      "timestamp": 1700000000,
+      "display_name": "Legacy App",
+      "publisher": "Old Publisher",
+      "version": "0.1.0",
+      "source": "Registry",
+      "reclaimed_bytes": 2048,
+      "outcome": "uninstalled",
+      "backup_dir": {:?}
+    }}
+  ]
+}}"#,
+                backup.display().to_string()
+            ),
+        )
+        .unwrap();
+
+        let loaded = load_history_for_test(&path);
+        assert!(loaded.warning.is_none(), "{:?}", loaded.warning);
+        assert_eq!(loaded.entries.len(), 1);
+        assert_eq!(
+            loaded.entries[0].backup_dir.as_deref(),
+            Some(backup.as_path())
+        );
+        assert_eq!(loaded.entries[0].quarantine_dir, None);
+    }
+
+    #[test]
+    fn clear_quarantine_dir_persists_and_keeps_other_entries() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("uninstall-history.json");
+        let batch = dir.path().join("quarantine").join("batch-1");
+        let other = dir.path().join("quarantine").join("batch-2");
+        save_for_test(
+            &path,
+            &[
+                UninstallHistoryEntry {
+                    quarantine_dir: Some(batch.clone()),
+                    ..entry("A", 1, 1)
+                },
+                UninstallHistoryEntry {
+                    quarantine_dir: Some(other.clone()),
+                    ..entry("B", 2, 1)
+                },
+            ],
+        )
+        .unwrap();
+        let mut history = UninstallHistory::load_for_test(path.clone());
+        assert_eq!(history.clear_quarantine_dir(&batch).unwrap(), 1);
+        assert_eq!(history.entries()[0].quarantine_dir, None);
+        assert_eq!(
+            history.entries()[1].quarantine_dir.as_deref(),
+            Some(other.as_path())
+        );
+        let reloaded = load_history_for_test(&path);
+        assert_eq!(reloaded.entries[0].quarantine_dir, None);
+        assert_eq!(history.clear_quarantine_dir(&batch).unwrap(), 0);
     }
 
     #[test]
@@ -1019,5 +1415,92 @@ mod tests {
         assert!(loaded.warning.is_none());
         assert_eq!(loaded.entries, entries);
         assert!(!path.with_extension("json.tmp").exists());
+    }
+
+    #[test]
+    fn quarantine_summary_counts_categories_sizes_and_recycle_bin() {
+        use super::{inspect_quarantine_batch, test_fixture};
+        use rbu_core::quarantine::BatchState;
+        let dir = tempfile::tempdir().unwrap();
+        let batch = test_fixture::write_batch(dir.path(), BatchState::Active);
+        let summary = inspect_quarantine_batch(&batch).expect("fixture manifest is valid");
+        assert_eq!(summary.directory, batch);
+        assert_eq!(summary.state, BatchState::Active);
+        assert_eq!(summary.files, 2);
+        assert_eq!(summary.folders, 1);
+        assert_eq!(summary.recycle_bin, 1);
+        assert_eq!(summary.registry, 1);
+        assert_eq!(summary.startup, 1);
+        assert_eq!(summary.bytes, 4096 + 2048 + 8192);
+        assert_eq!(summary.pending, 5, "Recycle Bin items are not restorable");
+        assert_eq!(
+            summary.summary,
+            "2 files · 1 folder · 1 registry backup · 1 startup item · 14.0 KB"
+        );
+        assert!(summary.can_restore());
+        assert_eq!(summary.state_label(), "Active");
+    }
+
+    #[test]
+    fn restored_and_partial_batches_report_state_and_restorability() {
+        use super::{inspect_quarantine_batch, test_fixture};
+        use rbu_core::quarantine::BatchState;
+        let dir = tempfile::tempdir().unwrap();
+        let partial = inspect_quarantine_batch(&test_fixture::write_batch(
+            dir.path(),
+            BatchState::PartiallyRestored,
+        ))
+        .unwrap();
+        assert_eq!(partial.state_label(), "Partially restored");
+        assert_eq!(
+            partial.pending, 4,
+            "one quarantined file was already restored"
+        );
+        assert!(partial.can_restore(), "a partial batch can be retried");
+
+        let other = tempfile::tempdir().unwrap();
+        let restored = inspect_quarantine_batch(&test_fixture::write_batch(
+            other.path(),
+            BatchState::Restored,
+        ))
+        .unwrap();
+        assert_eq!(restored.state_label(), "Restored");
+        assert_eq!(restored.pending, 0);
+        assert!(!restored.can_restore());
+    }
+
+    #[test]
+    fn tampered_or_missing_manifests_are_not_cached() {
+        use super::{inspect_quarantine_batch, quarantine_cache, test_fixture};
+        use rbu_core::quarantine::BatchState;
+        let dir = tempfile::tempdir().unwrap();
+        let bad = tempfile::tempdir().unwrap();
+        let broken = test_fixture::write_batch(bad.path(), BatchState::Active);
+        let manifest = broken.join("manifest.json");
+        let mut raw: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&manifest).unwrap()).unwrap();
+        raw["files"][0]["size_bytes"] = serde_json::json!(1);
+        std::fs::write(&manifest, serde_json::to_vec(&raw).unwrap()).unwrap();
+        assert!(
+            inspect_quarantine_batch(&broken).is_none(),
+            "an edited field breaks the integrity digest"
+        );
+
+        std::fs::remove_file(&manifest).unwrap();
+        assert!(inspect_quarantine_batch(&broken).is_none());
+        assert!(inspect_quarantine_batch(&bad.path().join("missing")).is_none());
+
+        let valid = test_fixture::write_batch(dir.path(), BatchState::Active);
+        let mut first = entry("Ghost App", 1_700_000_000, 0);
+        first.quarantine_dir = Some(valid);
+        let mut second = entry("Broken Batch", 1_700_000_100, 0);
+        second.quarantine_dir = Some(broken);
+        let legacy = entry("Legacy", 1_700_000_200, 0);
+        let cache = quarantine_cache(&[first, second, legacy]);
+        assert_eq!(
+            cache.keys().copied().collect::<Vec<_>>(),
+            vec![0],
+            "only valid batch manifests are cached"
+        );
     }
 }

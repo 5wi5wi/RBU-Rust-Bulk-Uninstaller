@@ -25,6 +25,7 @@ pub mod ports;
 pub mod presets;
 pub mod program_files;
 pub mod providers;
+pub mod quarantine;
 pub mod quirks;
 pub mod restore;
 pub mod runner;
@@ -53,7 +54,9 @@ pub use error::ProviderError;
 pub use export::{
     app_id_list, csv_bytes, installer_name, json_bytes, parse_app_id_list, source_name,
 };
-pub use footprint::{rbu_local_dir, CleanupMode, CleanupRoots, FootprintCategory, SelfCleanReport};
+pub use footprint::{
+    quarantine_root, rbu_local_dir, CleanupMode, CleanupRoots, FootprintCategory, SelfCleanReport,
+};
 pub use force::{force_eligibility, ForceDeps, ForceIneligibility, ForceOptions, ForceQueue};
 pub use heuristics::InstallerHeuristics;
 pub use hooks::{run_hook, validate_hook, HookConfig, HookOutcome, HookPhase};
@@ -84,6 +87,11 @@ pub use presets::{
 pub use program_files::{
     ProgramFilesCandidate, ProgramFilesDeletion, ProgramFilesFailure, ProgramFilesReport,
     ProgramFilesScanner,
+};
+pub use quarantine::{
+    purge_quarantine_batch, restore_quarantine_batch, QuarantineBatch, QuarantineDisposition,
+    QuarantineError, QuarantineFileEntry, QuarantineManifest, QuarantineMover, QuarantinePlatform,
+    QuarantineStore, RestoreReport,
 };
 pub use quirks::{
     classify_exit, failure_message, infer_installer_type, quiet_command_base, resolve_quirk,

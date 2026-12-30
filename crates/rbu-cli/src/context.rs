@@ -15,9 +15,9 @@ use rbu_core::{
 };
 use rbu_win32::{
     Win32AppxPackages, Win32AppxRemover, Win32Elevation, Win32KnownFolders, Win32MsiProducts,
-    Win32OptionalFeatures, Win32ProcessControl, Win32ProcessLauncher, Win32Registry,
-    Win32RegistryWriter, Win32RestorePoint, Win32ShortcutResolver, Win32SignatureVerifier,
-    Win32StartupStore, Win32WindowsUpdates,
+    Win32OptionalFeatures, Win32ProcessControl, Win32ProcessLauncher, Win32QuarantineMover,
+    Win32QuarantinePlatform, Win32Registry, Win32RegistryWriter, Win32RestorePoint,
+    Win32ShortcutResolver, Win32SignatureVerifier, Win32StartupStore, Win32WindowsUpdates,
 };
 
 pub struct Context {
@@ -37,6 +37,9 @@ pub struct Context {
     pub process_control: Arc<dyn ProcessControl>,
     pub appx_remover: Arc<dyn rbu_core::AppxRemover>,
     pub sleeper: Arc<dyn Sleeper>,
+    pub quarantine_mover: Arc<dyn rbu_core::quarantine::QuarantineMover>,
+    pub quarantine_platform: Arc<dyn rbu_core::quarantine::QuarantinePlatform>,
+    pub quarantine_store: Option<rbu_core::quarantine::QuarantineStore>,
     scan_cancel: CancellationToken,
 }
 
@@ -55,6 +58,14 @@ impl Context {
 
         let store: Arc<dyn StartupStore> = Arc::new(Win32StartupStore::new(&paths));
         let startup = StartupManager::new(store);
+        let quarantine_mover: Arc<dyn rbu_core::quarantine::QuarantineMover> =
+            Arc::new(Win32QuarantineMover::new());
+        let quarantine_platform: Arc<dyn rbu_core::quarantine::QuarantinePlatform> =
+            Arc::new(Win32QuarantinePlatform::new(&paths));
+        let quarantine_store = paths
+            .local_appdata
+            .as_deref()
+            .map(rbu_core::quarantine::QuarantineStore::from_local_appdata);
 
         Self {
             paths,
@@ -73,6 +84,9 @@ impl Context {
             process_control: Arc::new(Win32ProcessControl::new()),
             appx_remover: Arc::new(Win32AppxRemover::new()),
             sleeper: Arc::new(SystemSleeper),
+            quarantine_mover,
+            quarantine_platform,
+            quarantine_store,
             scan_cancel: CancellationToken::new(),
         }
     }

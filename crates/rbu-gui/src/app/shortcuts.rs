@@ -255,6 +255,7 @@ mod tests {
             completion_notified: false,
             pending_target: None,
             context_menu_enabled: false,
+            quarantine_leftovers: true,
             revealed: true,
             started_at: Instant::now(),
             inspector_partial_requested: None,
@@ -430,6 +431,7 @@ mod tests {
                 reclaimed_bytes: 10,
                 outcome: RemovalOutcome::PartialCleanup,
                 backup_dir: None,
+                quarantine_dir: None,
             }])
             .unwrap();
         app.wizard

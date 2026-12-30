@@ -2,6 +2,9 @@ use std::collections::HashSet;
 
 use serde::Serialize;
 
+use rbu_core::quarantine::{QuarantineApp, QuarantineBatch};
+use rbu_core::{StartupEntry, StartupError};
+
 use crate::cli::{StartupArgs, StartupCommand, StartupListArgs, StartupMutateArgs};
 use crate::context::Context;
 use crate::exit::{CommandError, ExitStatus};
@@ -14,6 +17,8 @@ struct StartupOutcome {
     action: &'static str,
     status: &'static str,
     message: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    quarantine_directory: Option<String>,
 }
 
 pub fn run(args: StartupArgs, context: &Context) -> Result<ExitStatus, CommandError> {
@@ -89,23 +94,71 @@ fn mutate(
         ));
     }
 
+    let mut batch: Option<QuarantineBatch> = None;
     let mut outcomes = Vec::new();
     let mut failed = false;
     for entry in entries {
-        let result = match enabled {
-            Some(value) => context.startup.set_enabled(&entry, value, args.dry_run),
-            None => context.startup.delete(&entry, args.dry_run),
-        };
-        let (status, message) = match result {
-            Ok(()) if args.dry_run => ("dry-run", "no change made".to_string()),
-            Ok(()) => ("ok", String::new()),
-            Err(error) => {
-                failed = true;
-                let mut message = error.to_string();
-                if error.is_access_denied() {
-                    message.push_str("; run elevated for machine-wide entries");
+        let (status, message) = match enabled {
+            Some(value) => match context.startup.set_enabled(&entry, value, args.dry_run) {
+                Ok(()) if args.dry_run => ("dry-run", "no change made".to_string()),
+                Ok(()) => ("ok", String::new()),
+                Err(error) => {
+                    failed = true;
+                    ("failed", startup_error_message(error))
                 }
-                ("failed", message)
+            },
+            None if args.dry_run => match context.startup.delete(&entry, true) {
+                Ok(()) => ("dry-run", "no change made".to_string()),
+                Err(error) => {
+                    failed = true;
+                    ("failed", startup_error_message(error))
+                }
+            },
+            None => {
+                let batch = match ensure_batch(&mut batch, context, &entry) {
+                    Ok(batch) => batch,
+                    Err(message) => {
+                        failed = true;
+                        outcomes.push(StartupOutcome {
+                            id: entry.id,
+                            name: entry.name,
+                            action,
+                            status: "failed",
+                            message,
+                            quarantine_directory: None,
+                        });
+                        continue;
+                    }
+                };
+                let backup =
+                    match batch.capture_startup(context.quarantine_platform.as_ref(), &entry) {
+                        Ok(backup) => backup,
+                        Err(error) => {
+                            failed = true;
+                            outcomes.push(StartupOutcome {
+                                id: entry.id,
+                                name: entry.name,
+                                action,
+                                status: "failed",
+                                message: format!("not removed; recovery capture failed: {error}"),
+                                quarantine_directory: None,
+                            });
+                            continue;
+                        }
+                    };
+                match context.startup.delete(&entry, false) {
+                    Ok(()) => ("ok", String::new()),
+                    Err(error) => {
+                        failed = true;
+                        let mut message = startup_error_message(error);
+                        if let Err(discard) = batch.discard_startup_capture(&backup) {
+                            message.push_str(&format!(
+                                "; recovery capture could not be discarded: {discard}"
+                            ));
+                        }
+                        ("failed", message)
+                    }
+                }
             }
         };
         outcomes.push(StartupOutcome {
@@ -114,13 +167,39 @@ fn mutate(
             action,
             status,
             message,
+            quarantine_directory: None,
         });
+    }
+
+    let mut batch_warning = None;
+    let batch_dir = match batch {
+        Some(batch) if batch.manifest().startup_backups.is_empty() => {
+            if let Err(error) = batch.discard_if_empty() {
+                batch_warning = Some(format!(
+                    "warning: empty startup quarantine batch could not be removed: {error}"
+                ));
+            }
+            None
+        }
+        Some(batch) => Some(batch.dir().to_path_buf()),
+        None => None,
+    };
+    if let Some(directory) = &batch_dir {
+        for outcome in &mut outcomes {
+            if outcome.action == "delete" && outcome.status != "dry-run" {
+                outcome.quarantine_directory = Some(directory.display().to_string());
+            }
+        }
+    }
+    if let Some(warning) = batch_warning {
+        eprintln!("{warning}");
     }
 
     if args.json {
         output::print_json(&outcomes, true)?;
     } else {
         let mut text = String::new();
+        let mut printed_quarantine = false;
         for outcome in &outcomes {
             text.push_str(&format!(
                 "{} {}: {} ({})\n",
@@ -128,6 +207,12 @@ fn mutate(
             ));
             if !outcome.message.is_empty() {
                 text.push_str(&format!("  {}\n", outcome.message));
+            }
+            if !printed_quarantine {
+                if let Some(directory) = &outcome.quarantine_directory {
+                    text.push_str(&format!("  quarantine batch: {directory}\n"));
+                    printed_quarantine = true;
+                }
             }
         }
         output::print_text(&text)?;
@@ -138,6 +223,34 @@ fn mutate(
     } else {
         ExitStatus::Success
     })
+}
+
+fn startup_error_message(error: StartupError) -> String {
+    let mut message = error.to_string();
+    if error.is_access_denied() {
+        message.push_str("; run elevated for machine-wide entries");
+    }
+    message
+}
+
+fn ensure_batch<'a>(
+    batch: &'a mut Option<QuarantineBatch>,
+    context: &Context,
+    entry: &StartupEntry,
+) -> Result<&'a mut QuarantineBatch, String> {
+    if batch.is_none() {
+        let store = context.quarantine_store.as_ref().ok_or_else(|| {
+            "quarantine storage is unavailable; startup entry was not removed".to_string()
+        })?;
+        let created = store
+            .create_batch(vec![QuarantineApp {
+                id: entry.id.clone(),
+                name: entry.name.clone(),
+            }])
+            .map_err(|error| format!("could not create a quarantine batch: {error}"))?;
+        *batch = Some(created);
+    }
+    Ok(batch.as_mut().expect("batch was just created"))
 }
 
 /// Explain unknown ids in light of sources that could not be enumerated: an
