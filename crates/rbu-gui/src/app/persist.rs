@@ -59,6 +59,7 @@ impl RbuApp {
             group_by: self.group_by,
             collapsed_groups: self.collapsed_groups.clone(),
             column_visibility: self.column_visibility,
+            column_order: self.column_order,
             window: self.window,
             parallel_non_msi: self.parallel_non_msi,
             pre_uninstall_command: self.pre_uninstall_command.clone(),

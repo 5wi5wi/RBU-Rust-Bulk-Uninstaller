@@ -169,6 +169,12 @@ impl RbuApp {
                         self.settings_dirty = true;
                     }
                 }
+                RowAction::SetColumnOrder(order) => {
+                    if self.column_order != order {
+                        self.column_order = order;
+                        self.settings_dirty = true;
+                    }
+                }
                 RowAction::SetGroupBy(group_by) => {
                     if self.group_by != group_by {
                         self.group_by = group_by;

@@ -10,7 +10,7 @@ use rbu_win32::plain_file::{read_plain_user_file, write_atomic_user_file};
 
 use crate::state::filters::{AppTag, Filters};
 use crate::state::sort::SortSpec;
-use crate::state::table_prefs::{ColumnVisibility, GroupBy};
+use crate::state::table_prefs::{ColumnOrder, ColumnVisibility, GroupBy};
 
 pub const STATE_VERSION: u32 = 1;
 
@@ -338,6 +338,9 @@ pub struct PersistedState {
     /// Per-column visibility toggles for the Applications table.
     #[serde(default)]
     pub column_visibility: ColumnVisibility,
+    /// User-chosen display order of the Applications table columns.
+    #[serde(default)]
+    pub column_order: ColumnOrder,
     #[serde(default)]
     pub window: Option<WindowPlacement>,
     /// Parallel non-MSI uninstaller workers; MSI installers stay serialized.
@@ -434,6 +437,7 @@ impl Default for PersistedState {
             group_by: GroupBy::default(),
             collapsed_groups: BTreeSet::new(),
             column_visibility: ColumnVisibility::default(),
+            column_order: ColumnOrder::default(),
             window: None,
             parallel_non_msi: PARALLEL_NON_MSI_MIN,
             pre_uninstall_command: String::new(),
@@ -525,7 +529,7 @@ mod tests {
         WindowPlacement,
     };
     use crate::state::filters::Filters;
-    use crate::state::table_prefs::{ColumnVisibility, GroupBy};
+    use crate::state::table_prefs::{ColumnOrder, ColumnVisibility, GroupBy};
     use rbu_core::{JunkScanDepth, PortableFolderConfig};
     use rbu_win32::monitor::ScreenRect;
     use std::collections::{BTreeMap, BTreeSet};
@@ -1501,5 +1505,29 @@ mod tests {
             let loaded: PersistedState = serde_json::from_str(&json).unwrap();
             assert_eq!(loaded.junk_scan_depth, depth);
         }
+    }
+
+    #[test]
+    fn column_order_defaults_for_legacy_state_and_roundtrips() {
+        use crate::state::table_prefs::TableColumn;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("gui-state.json");
+        std::fs::write(&path, r#"{"version":1}"#).unwrap();
+        let legacy = load_for_test(&path);
+        assert!(legacy.warning.is_none());
+        assert_eq!(legacy.state.column_order, ColumnOrder::default());
+
+        let custom_order =
+            ColumnOrder::from_columns(&[TableColumn::Boot, TableColumn::Size, TableColumn::Name]);
+        let state = PersistedState {
+            column_order: custom_order,
+            ..PersistedState::default()
+        };
+        save_for_test(&path, &state).unwrap();
+        let loaded = load_for_test(&path);
+        assert!(loaded.warning.is_none());
+        assert_eq!(loaded.state, state);
+        assert_eq!(loaded.state.column_order, custom_order);
     }
 }

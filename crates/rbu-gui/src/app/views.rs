@@ -365,6 +365,7 @@ impl RbuApp {
                 group_by: self.group_by,
                 collapsed_groups: &self.collapsed_groups,
                 column_visibility: self.column_visibility,
+                column_order: self.column_order,
                 inspector_open,
                 hover_sync: &mut self.hover_sync,
                 classic_row_tint: self.classic_bcu_row_tint,

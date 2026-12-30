@@ -16,7 +16,7 @@ use crate::state::settings::{
     PersistedState, SearchEngine, Tab, ThemeSetting, TreemapScale, WindowPlacement,
 };
 use crate::state::sort::source_label;
-use crate::state::table_prefs::{ColumnVisibility, GroupBy, HoverSync};
+use crate::state::table_prefs::{ColumnOrder, ColumnVisibility, GroupBy, HoverSync};
 use crate::state::tools::ToolsState;
 use crate::state::view_model::{format_size, AppListModel};
 use crate::state::wizard::{UninstallMode, WizardOptions, WizardPreferences, WizardState};
@@ -104,6 +104,7 @@ pub struct RbuApp {
     group_by: GroupBy,
     collapsed_groups: BTreeSet<String>,
     column_visibility: ColumnVisibility,
+    column_order: ColumnOrder,
     hover_sync: HoverSync,
     /// Revision-keyed flattened table rows shared by painting and navigation.
     flat_rows: FlatRowsCache,
@@ -215,6 +216,7 @@ struct SavedUiState {
     group_by: GroupBy,
     collapsed_groups: BTreeSet<String>,
     column_visibility: ColumnVisibility,
+    column_order: ColumnOrder,
     parallel_non_msi: usize,
     pre_uninstall_command: String,
     post_uninstall_command: String,
@@ -251,6 +253,7 @@ impl SavedUiState {
             group_by,
             collapsed_groups,
             column_visibility,
+            column_order,
             parallel_non_msi,
             pre_uninstall_command,
             post_uninstall_command,
@@ -290,6 +293,7 @@ impl SavedUiState {
             group_by,
             collapsed_groups,
             column_visibility,
+            column_order,
             parallel_non_msi,
             pre_uninstall_command,
             post_uninstall_command,
@@ -431,6 +435,7 @@ impl RbuApp {
             group_by: saved.group_by,
             collapsed_groups: saved.collapsed_groups,
             column_visibility: saved.column_visibility,
+            column_order: saved.column_order,
             hover_sync: HoverSync::default(),
             flat_rows: FlatRowsCache::default(),
             enrichment_active: false,

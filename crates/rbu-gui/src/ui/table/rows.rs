@@ -1,5 +1,7 @@
 //! One painted table row: the selection column, the icon, and every cell.
 
+use crate::state::table_prefs::TableColumn;
+
 use super::columns::*;
 use super::*;
 
@@ -33,7 +35,7 @@ pub(super) struct RowView<'a> {
     /// Pre-formatted cells, cached by [`AppListModel`] between repaints.
     pub size_text: &'a str,
     pub date_text: &'a str,
-    pub columns: TableColumns,
+    pub ordered_columns: &'a [TableColumn],
     pub table_rect: Rect,
     pub tokens: theme::Tokens,
     pub shift_held: bool,
@@ -189,214 +191,222 @@ pub(super) fn row(
     row.col(|ui| {
         app_icon(ui, view.app, 20.0, icons, icon_requests);
     });
-    row.col(|ui| {
-        name_cell(ui, view.app, view.model);
-    });
-    if view.columns.publisher {
-        row.col(|ui| {
-            match view
-                .app
-                .publisher
-                .as_deref()
-                .filter(|value| !value.trim().is_empty())
-            {
-                Some(publisher) => {
-                    let ranges = if view.model.search_active() {
-                        view.model.highlight_ranges(
-                            crate::state::search_query::SearchField::Publisher,
-                            publisher,
-                        )
-                    } else {
-                        Vec::new()
-                    };
-                    if ranges.is_empty() {
-                        ui.add(
-                            egui::Label::new(
-                                RichText::new(publisher)
-                                    .size(12.0)
-                                    .color(view.tokens.text_muted),
-                            )
-                            .truncate(),
-                        )
-                        .on_hover_text(publisher);
-                    } else {
-                        paint_highlighted_text(
-                            ui,
-                            publisher,
-                            FontId::proportional(12.0),
-                            view.tokens.text_muted,
-                            view.tokens.search_highlight,
-                            &ranges,
-                            ui.available_width(),
-                            16.0,
-                        )
-                        .on_hover_text(publisher);
-                    }
-                }
-                None => {
-                    ui.label(RichText::new("—").size(12.0).color(view.tokens.text_faint));
-                }
+    let mut boot_target = None;
+    for &column in view.ordered_columns {
+        match column {
+            TableColumn::Name => {
+                row.col(|ui| {
+                    name_cell(ui, view.app, view.model);
+                });
             }
-        });
-    }
-    if view.columns.version {
-        row.col(|ui| {
-            match view
-                .app
-                .version
-                .as_deref()
-                .filter(|value| !value.trim().is_empty())
-            {
-                Some(version) => {
-                    let color = view.tokens.text_muted;
-                    // A long dotted version ("26.20.26316.0352") is
-                    // wider than the 104px column minimum. DESIGN.md
-                    // forbids truncating a version mid-number, so
-                    // step down to the 10.5px mono size first and
-                    // clip only a value that still cannot fit.
-                    let available = ui.available_width();
-                    let measured = ui.painter().layout_no_wrap(
-                        version.to_owned(),
-                        FontId::monospace(11.5),
+            TableColumn::Publisher => {
+                row.col(|ui| {
+                    match view
+                        .app
+                        .publisher
+                        .as_deref()
+                        .filter(|value| !value.trim().is_empty())
+                    {
+                        Some(publisher) => {
+                            let ranges = if view.model.search_active() {
+                                view.model.highlight_ranges(
+                                    crate::state::search_query::SearchField::Publisher,
+                                    publisher,
+                                )
+                            } else {
+                                Vec::new()
+                            };
+                            if ranges.is_empty() {
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(publisher)
+                                            .size(12.0)
+                                            .color(view.tokens.text_muted),
+                                    )
+                                    .truncate(),
+                                )
+                                .on_hover_text(publisher);
+                            } else {
+                                paint_highlighted_text(
+                                    ui,
+                                    publisher,
+                                    FontId::proportional(12.0),
+                                    view.tokens.text_muted,
+                                    view.tokens.search_highlight,
+                                    &ranges,
+                                    ui.available_width(),
+                                    16.0,
+                                )
+                                .on_hover_text(publisher);
+                            }
+                        }
+                        None => {
+                            ui.label(RichText::new("—").size(12.0).color(view.tokens.text_faint));
+                        }
+                    }
+                });
+            }
+            TableColumn::Version => {
+                row.col(|ui| {
+                    match view
+                        .app
+                        .version
+                        .as_deref()
+                        .filter(|value| !value.trim().is_empty())
+                    {
+                        Some(version) => {
+                            let color = view.tokens.text_muted;
+                            // A long dotted version ("26.20.26316.0352") is
+                            // wider than the 104px column minimum. DESIGN.md
+                            // forbids truncating a version mid-number, so
+                            // step down to the 10.5px mono size first and
+                            // clip only a value that still cannot fit.
+                            let available = ui.available_width();
+                            let measured = ui.painter().layout_no_wrap(
+                                version.to_owned(),
+                                FontId::monospace(11.5),
+                                color,
+                            );
+                            let response = if measured.size().x <= available {
+                                // Paint the galley we already measured instead of
+                                // shaping the same string a second time.
+                                let (rect, mut response) =
+                                    ui.allocate_exact_size(measured.size(), label_sense(ui));
+                                response.set_intrinsic_size(measured.intrinsic_size());
+                                ui.painter().galley(rect.left_top(), measured, color);
+                                response.widget_info(|| {
+                                    egui::WidgetInfo::labeled(
+                                        egui::WidgetType::Label,
+                                        ui.is_enabled(),
+                                        version,
+                                    )
+                                });
+                                response
+                            } else {
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(version)
+                                            .font(FontId::monospace(10.5))
+                                            .color(color),
+                                    )
+                                    .truncate(),
+                                )
+                            };
+                            response.on_hover_ui(|ui| {
+                                ui.set_max_width(ui.spacing().tooltip_width);
+                                ui.add(egui::Label::new(version));
+                            });
+                        }
+                        None => {
+                            ui.label(RichText::new("—").size(11.5).color(view.tokens.text_faint));
+                        }
+                    }
+                });
+            }
+            TableColumn::Size => {
+                row.col(|ui| {
+                    // Right-aligned numeric cell painted exactly, with the same
+                    // gutter as its header; an RTL label would overshoot the cell
+                    // clip.
+                    let (color, font, text, tip) = match view.app.footprint_bytes() {
+                        Some(_) => (
+                            view.tokens.text,
+                            FontId::monospace(11.5),
+                            view.size_text.to_owned(),
+                            "Estimated installed size. Updates, caches and shared files can change how much space uninstalling will free.",
+                        ),
+                        None => (
+                            view.tokens.text_faint,
+                            FontId::proportional(11.5),
+                            "—".to_owned(),
+                            "No size reported",
+                        ),
+                    };
+                    let galley = ui.painter().layout_no_wrap(text, font, color);
+                    let (rect, response) =
+                        ui.allocate_exact_size(Vec2::new(ui.available_width(), 16.0), Sense::hover());
+                    ui.painter().galley(
+                        pos2(
+                            rect.right() - SIZE_GUTTER - galley.size().x,
+                            rect.center().y - galley.size().y / 2.0,
+                        ),
+                        galley,
                         color,
                     );
-                    let response = if measured.size().x <= available {
-                        // Paint the galley we already measured instead of
-                        // shaping the same string a second time.
-                        let (rect, mut response) =
-                            ui.allocate_exact_size(measured.size(), label_sense(ui));
-                        response.set_intrinsic_size(measured.intrinsic_size());
-                        ui.painter().galley(rect.left_top(), measured, color);
-                        response.widget_info(|| {
-                            egui::WidgetInfo::labeled(
-                                egui::WidgetType::Label,
-                                ui.is_enabled(),
-                                version,
-                            )
+                    if let Some(usage) = view.app.disk_usage {
+                        response.on_hover_ui(|ui| {
+                            use crate::state::view_model::format_size;
+                            ui.strong(if usage.partial {
+                                "Partial measurement"
+                            } else {
+                                "Private space on disk"
+                            });
+                            if usage.partial
+                                && view.app.estimated_size_bytes.is_some_and(|v| v > usage.private())
+                            {
+                                ui.label("The reported estimate is larger than the partial measurement, so it remains in the table.");
+                            }
+                            for (label, bytes) in [
+                                ("Program and other files", usage.program),
+                                ("Likely cache", usage.cache),
+                                ("Likely app data", usage.data),
+                                ("Shared, excluded", usage.shared),
+                            ] {
+                                ui.label(format!("{label}   {}", format_size(Some(bytes))));
+                            }
+                            ui.label("Uninstalling may leave data behind. See app details for the full breakdown.");
                         });
-                        response
                     } else {
-                        ui.add(
-                            egui::Label::new(
-                                RichText::new(version)
-                                    .font(FontId::monospace(10.5))
-                                    .color(color),
-                            )
-                            .truncate(),
-                        )
-                    };
-                    response.on_hover_ui(|ui| {
-                        ui.set_max_width(ui.spacing().tooltip_width);
-                        ui.add(egui::Label::new(version));
-                    });
-                }
-                None => {
-                    ui.label(RichText::new("—").size(11.5).color(view.tokens.text_faint));
-                }
-            }
-        });
-    }
-    row.col(|ui| {
-        // Right-aligned numeric cell painted exactly, with the same
-        // gutter as its header; an RTL label would overshoot the cell
-        // clip.
-        let (color, font, text, tip) = match view.app.footprint_bytes() {
-            Some(_) => (
-                view.tokens.text,
-                FontId::monospace(11.5),
-                view.size_text.to_owned(),
-                "Estimated installed size. Updates, caches and shared files can change how much space uninstalling will free.",
-            ),
-            None => (
-                view.tokens.text_faint,
-                FontId::proportional(11.5),
-                "—".to_owned(),
-                "No size reported",
-            ),
-        };
-        let galley = ui.painter().layout_no_wrap(text, font, color);
-        let (rect, response) =
-            ui.allocate_exact_size(Vec2::new(ui.available_width(), 16.0), Sense::hover());
-        ui.painter().galley(
-            pos2(
-                rect.right() - SIZE_GUTTER - galley.size().x,
-                rect.center().y - galley.size().y / 2.0,
-            ),
-            galley,
-            color,
-        );
-        if let Some(usage) = view.app.disk_usage {
-            response.on_hover_ui(|ui| {
-                use crate::state::view_model::format_size;
-                ui.strong(if usage.partial {
-                    "Partial measurement"
-                } else {
-                    "Private space on disk"
+                        response.on_hover_text(tip);
+                    }
                 });
-                if usage.partial
-                    && view.app.estimated_size_bytes.is_some_and(|v| v > usage.private())
-                {
-                    ui.label("The reported estimate is larger than the partial measurement, so it remains in the table.");
-                }
-                for (label, bytes) in [
-                    ("Program and other files", usage.program),
-                    ("Likely cache", usage.cache),
-                    ("Likely app data", usage.data),
-                    ("Shared, excluded", usage.shared),
-                ] {
-                    ui.label(format!("{label}   {}", format_size(Some(bytes))));
-                }
-                ui.label("Uninstalling may leave data behind. See app details for the full breakdown.");
-            });
-        } else {
-            response.on_hover_text(tip);
-        }
-    });
-    if view.columns.install_date {
-        row.col(|ui| {
-            if view.app.install_date.is_some() {
-                let response = ui.label(mono(ui, view.date_text, view.tokens.text_muted));
-                if view.app.install_date_estimated {
-                    response.on_hover_text(match view.app.source {
-                        AppSource::AppX => "Windows reports when this package was installed or last updated.",
-                        AppSource::Chocolatey | AppSource::Scoop => "Estimated from when the package folder was created. Moving or updating it can change this date.",
-                        AppSource::Steam => "Estimated from when Steam created the local game manifest.",
-                        _ => "Estimated from the last change to the uninstall registry entry. Updates and repairs can change this date.",
-                    });
-                }
-            } else {
-                ui.label(
-                    RichText::new(view.date_text)
-                        .size(11.5)
-                        .color(view.tokens.text_faint),
-                );
             }
-        });
-    }
-    if view.columns.source {
-        row.col(|ui| {
-            source_cell(ui, view.app);
-        });
-    }
-    if view.columns.certificate {
-        row.col(|ui| {
-            certificate_cell(ui, view.app, view.model.is_verifying(view.app_id));
-        });
-    }
-    if view.columns.quiet {
-        row.col(|ui| {
-            quiet_cell(ui, view.app.quiet_support);
-        });
-    }
-    let mut boot_target = None;
-    if view.columns.boot {
-        row.col(|ui| {
-            boot_target = boot_cell(
-                ui,
-                view.model.startup_links().app_links(view.app_id),
-                &view.tokens,
-            );
-        });
+            TableColumn::InstallDate => {
+                row.col(|ui| {
+                    if view.app.install_date.is_some() {
+                        let response = ui.label(mono(ui, view.date_text, view.tokens.text_muted));
+                        if view.app.install_date_estimated {
+                            response.on_hover_text(match view.app.source {
+                                AppSource::AppX => "Windows reports when this package was installed or last updated.",
+                                AppSource::Chocolatey | AppSource::Scoop => "Estimated from when the package folder was created. Moving or updating it can change this date.",
+                                AppSource::Steam => "Estimated from when Steam created the local game manifest.",
+                                _ => "Estimated from the last change to the uninstall registry entry. Updates and repairs can change this date.",
+                            });
+                        }
+                    } else {
+                        ui.label(
+                            RichText::new(view.date_text)
+                                .size(11.5)
+                                .color(view.tokens.text_faint),
+                        );
+                    }
+                });
+            }
+            TableColumn::Source => {
+                row.col(|ui| {
+                    source_cell(ui, view.app);
+                });
+            }
+            TableColumn::Certificate => {
+                row.col(|ui| {
+                    certificate_cell(ui, view.app, view.model.is_verifying(view.app_id));
+                });
+            }
+            TableColumn::Quiet => {
+                row.col(|ui| {
+                    quiet_cell(ui, view.app.quiet_support);
+                });
+            }
+            TableColumn::Boot => {
+                row.col(|ui| {
+                    boot_target = boot_cell(
+                        ui,
+                        view.model.startup_links().app_links(view.app_id),
+                        &view.tokens,
+                    );
+                });
+            }
+        }
     }
     if let Some(entry_id) = boot_target {
         view.actions.push(RowAction::OpenStartupEntry(entry_id));
@@ -1162,6 +1172,7 @@ mod tests {
                                 group_by: GroupBy::None,
                                 collapsed_groups: &BTreeSet::new(),
                                 column_visibility: ColumnVisibility::default(),
+                                column_order: crate::state::table_prefs::ColumnOrder::default(),
                                 inspector_open: false,
                                 hover_sync: &mut hover,
                                 classic_row_tint: false,
