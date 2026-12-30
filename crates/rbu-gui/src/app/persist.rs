@@ -70,6 +70,7 @@ impl RbuApp {
             app_tags: self.model.app_tags_map().clone(),
             context_menu_enabled: self.context_menu_enabled,
             quarantine_leftovers: self.quarantine_leftovers,
+            run_as_admin_by_default: self.run_as_admin_by_default,
         }
     }
 

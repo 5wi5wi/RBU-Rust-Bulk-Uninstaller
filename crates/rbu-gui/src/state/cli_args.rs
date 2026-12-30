@@ -7,6 +7,7 @@ use crate::state::restart::RESTORE_FLAG;
 use crate::state::settings::ThemeSetting;
 
 pub const TARGET_FLAG: &str = "--target-path";
+pub const NO_AUTO_ELEVATE_FLAG: &str = "--no-auto-elevate";
 pub const FIXTURE_FLAG: &str = "--fixture";
 pub const RENDER_SCREENS_FLAG: &str = "--render-screens";
 pub const THEME_FLAG: &str = "--theme";
@@ -52,6 +53,8 @@ impl RenderDpi {
 pub struct CliArgs {
     pub restore_state: Option<PathBuf>,
     pub target_path: Option<PathBuf>,
+    /// Internal guard passed on automatic elevation relaunches to prevent loops.
+    pub no_auto_elevate: bool,
     /// Deterministic interactive fixture mode: no host data, worker, or saves.
     pub fixture: bool,
     /// Headless render directory. Implies fixture mode and never opens a window.
@@ -130,6 +133,11 @@ where
                 .next()
                 .ok_or_else(|| format!("{TARGET_FLAG} requires a path"))?;
             parsed.target_path = Some(validate_path(value, TARGET_FLAG)?);
+        } else if arg.as_os_str() == OsStr::new(NO_AUTO_ELEVATE_FLAG) {
+            if parsed.no_auto_elevate {
+                return Err(format!("duplicate option {NO_AUTO_ELEVATE_FLAG}"));
+            }
+            parsed.no_auto_elevate = true;
         } else if arg.as_os_str() == OsStr::new(FIXTURE_FLAG) {
             if parsed.fixture {
                 return Err(format!("duplicate option {FIXTURE_FLAG}"));
@@ -235,6 +243,20 @@ mod tests {
             CliArgs {
                 restore_state: Some(PathBuf::from(r"C:\tmp\state.json")),
                 target_path: None,
+                ..Default::default()
+            }
+        );
+        assert_eq!(
+            parse_cli_args(args(&[
+                "--no-auto-elevate",
+                "--target-path",
+                r"C:\Apps\Foo.exe"
+            ]))
+            .unwrap(),
+            CliArgs {
+                restore_state: None,
+                target_path: Some(PathBuf::from(r"C:\Apps\Foo.exe")),
+                no_auto_elevate: true,
                 ..Default::default()
             }
         );
@@ -375,6 +397,7 @@ mod tests {
             vec!["--target-path", "--bogus"],
             vec!["--target-path", r"C:\a", "--restore-state", r"C:\b"],
             vec!["--restore-state", r"C:\a", "--restore-state", r"C:\b"],
+            vec!["--no-auto-elevate", "--no-auto-elevate"],
             vec![r"C:\a\..\b"],
         ] {
             let input: Vec<OsString> = bad.iter().map(OsString::from).collect();

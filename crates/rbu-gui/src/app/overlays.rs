@@ -103,6 +103,8 @@ impl RbuApp {
             &mut self.completion_chime,
             &mut requested_quarantine,
             &mut requested_context_menu,
+            &mut self.run_as_admin_by_default,
+            self.elevated,
             self.pending_theme.unwrap_or(self.theme),
         );
         if settings.dirty {
@@ -116,6 +118,7 @@ impl RbuApp {
             self.flash_taskbar = settings.flash_taskbar;
             self.completion_chime = settings.completion_chime;
             self.set_quarantine_leftovers(settings.quarantine_leftovers);
+            self.run_as_admin_by_default = settings.run_as_admin_by_default;
             if self.wizard_prefs.junk_scan_depth != previous_depth
                 && self
                     .command_tx
@@ -154,6 +157,10 @@ impl RbuApp {
                 self.pending_theme = Some(settings.theme);
                 ctx.request_repaint();
             }
+        }
+        if settings.restart_as_admin && !self.elevated && !self.wizard.open {
+            self.settings_modal_open = false;
+            self.restart_elevated();
         }
         if settings.folders_changed {
             self.settings_dirty = true;

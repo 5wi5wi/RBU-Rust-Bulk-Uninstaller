@@ -867,6 +867,7 @@ mod tests {
             pending_target: None,
             context_menu_enabled: false,
             quarantine_leftovers: true,
+            run_as_admin_by_default: false,
             revealed: true,
             started_at: Instant::now(),
             inspector_partial_requested: None,
