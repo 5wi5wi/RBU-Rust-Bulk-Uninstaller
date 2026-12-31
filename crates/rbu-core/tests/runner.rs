@@ -253,12 +253,17 @@ impl ProcessControl for FakeControl {
         if self.uninspectable {
             return Err(RunnerError::wait("restart manager unavailable".to_string()));
         }
+        let key = lock_path_key(path);
         Ok(self
             .locks
             .lock()
             .unwrap()
             .iter()
-            .filter(|(locked_path, _)| locked_path.as_deref().is_none_or(|locked| locked == path))
+            .filter(|(locked_path, _)| {
+                locked_path
+                    .as_deref()
+                    .is_none_or(|locked| lock_path_key(locked) == key)
+            })
             .map(|(_, process)| process.clone())
             .collect())
     }
@@ -274,6 +279,13 @@ impl ProcessControl for FakeControl {
         }
         Ok(())
     }
+}
+
+/// `checked_local_path` canonicalizes install locations, so match 8.3 short
+/// temp paths against their canonical spelling the same way.
+fn lock_path_key(path: &Path) -> String {
+    let canonical = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    rbu_core::util::normalize_path_key(&canonical)
 }
 
 struct FakeAppx {

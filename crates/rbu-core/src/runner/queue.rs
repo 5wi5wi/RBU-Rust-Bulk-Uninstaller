@@ -1600,11 +1600,9 @@ impl Shared {
 
     fn uninstaller_keys(&self, program: &Path) -> Vec<String> {
         let mut keys = vec![normalize_path_key(program)];
-        if let Ok(canonical) = self.deps.fs.canonicalize(program) {
-            let key = normalize_path_key(&canonical);
-            if !keys.contains(&key) {
-                keys.push(key);
-            }
+        let key = canonical_path_key(self.deps.fs.as_ref(), program);
+        if !keys.contains(&key) {
+            keys.push(key);
         }
         keys
     }
@@ -1615,14 +1613,8 @@ impl Shared {
 
     fn uninstaller_was_removed(&self, program: &Path) -> bool {
         let removed = lock(&self.removed_uninstallers);
-        if removed.contains(&normalize_path_key(program)) {
-            return true;
-        }
-        self.deps
-            .fs
-            .canonicalize(program)
-            .ok()
-            .is_some_and(|canonical| removed.contains(&normalize_path_key(&canonical)))
+        removed.contains(&normalize_path_key(program))
+            || removed.contains(&canonical_path_key(self.deps.fs.as_ref(), program))
     }
 
     /// Take the locks the uninstall needs. On failure the reason is returned
@@ -1764,6 +1756,29 @@ impl Shared {
     }
 }
 
+/// Canonicalize the longest existing ancestor so a deleted file keeps the
+/// same key as before deletion, including across Windows 8.3 short paths.
+fn canonical_path_key(fs: &dyn FileSystem, path: &Path) -> String {
+    let mut tail: Vec<std::ffi::OsString> = Vec::new();
+    let mut probe = path.to_path_buf();
+    loop {
+        if let Ok(canonical) = fs.canonicalize(&probe) {
+            let mut full = canonical;
+            for part in tail.iter().rev() {
+                full.push(part);
+            }
+            return normalize_path_key(&full);
+        }
+        let Some(name) = probe.file_name().map(|name| name.to_os_string()) else {
+            return normalize_path_key(path);
+        };
+        tail.push(name);
+        if !probe.pop() {
+            return normalize_path_key(path);
+        }
+    }
+}
+
 enum Consent {
     Allowed,
     Skipped,
@@ -1779,10 +1794,70 @@ fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 
 #[cfg(test)]
 mod tests {
-    use super::{is_silent_argument, removal_verified, InstallerType};
+    use super::{canonical_path_key, is_silent_argument, removal_verified, InstallerType};
     use crate::model::{AppEntry, AppSource};
     use crate::ports::{FileSystem, RegistryReader};
     use crate::test_support::{InMemoryFileSystem, MockRegistry};
+    use crate::util::normalize_path_key;
+    use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    struct ShortPathFs {
+        deleted: AtomicBool,
+    }
+
+    impl FileSystem for ShortPathFs {
+        fn read_dir(&self, _: &Path) -> std::io::Result<Vec<crate::ports::DirEntryInfo>> {
+            Ok(Vec::new())
+        }
+
+        fn read_to_string(&self, _: &Path) -> std::io::Result<String> {
+            Err(std::io::Error::new(std::io::ErrorKind::NotFound, "missing"))
+        }
+
+        fn read_prefix(&self, _: &Path, _: usize) -> std::io::Result<Vec<u8>> {
+            Err(std::io::Error::new(std::io::ErrorKind::NotFound, "missing"))
+        }
+
+        fn exists(&self, path: &Path) -> bool {
+            self.canonicalize(path).is_ok()
+        }
+
+        fn is_dir(&self, path: &Path) -> bool {
+            self.canonicalize(path).is_ok() && path.extension().is_none()
+        }
+
+        fn file_size(&self, _: &Path) -> Option<u64> {
+            None
+        }
+
+        fn canonicalize(&self, path: &Path) -> std::io::Result<PathBuf> {
+            let text = path.to_string_lossy();
+            let Some(rest) = text.strip_prefix(r"C:\Users\RUNNER~1") else {
+                return Err(std::io::Error::new(std::io::ErrorKind::NotFound, "missing"));
+            };
+            if self.deleted.load(Ordering::SeqCst) && rest.ends_with("shared-uninstaller.exe") {
+                return Err(std::io::Error::new(std::io::ErrorKind::NotFound, "deleted"));
+            }
+            Ok(PathBuf::from(format!(r"C:\Users\runneradmin{rest}")))
+        }
+    }
+
+    #[test]
+    fn removed_uninstaller_key_matches_after_deletion_of_short_path() {
+        let fs = ShortPathFs {
+            deleted: AtomicBool::new(false),
+        };
+        let short =
+            PathBuf::from(r"C:\Users\RUNNER~1\AppData\Local\Temp\.tmpX\shared-uninstaller.exe");
+        let long =
+            PathBuf::from(r"C:\Users\runneradmin\AppData\Local\Temp\.tmpX\shared-uninstaller.exe");
+        let before = canonical_path_key(&fs, &short);
+        assert_eq!(before, normalize_path_key(&long));
+        assert_ne!(normalize_path_key(&short), before);
+        fs.deleted.store(true, Ordering::SeqCst);
+        assert_eq!(canonical_path_key(&fs, &short), before);
+    }
 
     #[test]
     fn removal_verification_rejects_missing_evidence() {

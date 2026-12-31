@@ -526,6 +526,14 @@ fn portable_update_script(
     format!(
         r#"# RBU portable update helper.
 $ErrorActionPreference = 'Stop'
+function Get-Sha256Hex($stream) {{
+    $sha = [System.Security.Cryptography.SHA256]::Create()
+    try {{
+        $stream.Position = 0
+        $hash = $sha.ComputeHash($stream)
+    }} finally {{ $sha.Dispose() }}
+    [BitConverter]::ToString($hash).Replace('-', '')
+}}
 $targetPid = {pid}
 $staged = {staged}
 $target = {target}
@@ -562,7 +570,7 @@ try {{
         }}
         $stream = [IO.File]::Open($file,'Open','Read','Read')
         $streams[$name] = $stream
-        if ((Get-FileHash -InputStream $stream -Algorithm SHA256).Hash -ne $expected[$name]) {{ throw 'Staged update changed' }}
+        if ((Get-Sha256Hex $stream) -ne $expected[$name]) {{ throw 'Staged update changed' }}
         $stream.Position = 0
     }}
     [void][IO.Directory]::CreateDirectory($work)
@@ -575,7 +583,9 @@ try {{
         $dest = Join-Path $target $name
         $ready = Join-Path $work $name
         $old = $ready + '.old'
-        if ((Get-FileHash -LiteralPath $ready -Algorithm SHA256).Hash -ne $expected[$name]) {{ throw 'Copy verification failed' }}
+        $readyStream = [IO.File]::OpenRead($ready)
+        try {{ $readyHash = Get-Sha256Hex $readyStream }} finally {{ $readyStream.Dispose() }}
+        if ($readyHash -ne $expected[$name]) {{ throw 'Copy verification failed' }}
         if ([IO.File]::Exists($dest)) {{
             [IO.File]::Replace($ready,$dest,$old)
         }} else {{
@@ -1227,6 +1237,7 @@ mod tests {
             let script = portable_update_script(&staged, &target, false, 2_000_000_000, &hashes);
             let output = std::process::Command::new(powershell())
                 .args(["-NoProfile", "-NonInteractive", "-Command", &script])
+                .env("PSModulePath", "")
                 .output()
                 .unwrap();
             assert_eq!(
@@ -1242,6 +1253,25 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn portable_handoff_script_uses_dotnet_sha256_without_modules() {
+        let mut hashes = std::collections::BTreeMap::new();
+        hashes.insert(
+            "rbu.exe".to_string(),
+            rbu_core::update::sha256_bytes(b"new"),
+        );
+        let script = portable_update_script(
+            Path::new(r"C:\operation\staged"),
+            Path::new(r"C:\Program Files\rbu"),
+            false,
+            10,
+            &hashes,
+        );
+        assert!(!script.contains("Get-FileHash"));
+        assert!(script.contains("[System.Security.Cryptography.SHA256]::Create()"));
+        assert!(script.contains("[BitConverter]::ToString($hash).Replace('-', '')"));
     }
 
     #[test]
