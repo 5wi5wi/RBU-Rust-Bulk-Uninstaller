@@ -4,7 +4,25 @@ updates:
     directory: /
     schedule:
       interval: weekly
+    groups:
+      egui:
+        patterns:
+          - "egui*"
+          - "eframe"
+          - "epaint*"
+          - "ecolor"
+          - "emath"
+      tracing:
+        patterns:
+          - "tracing*"
+      windows:
+        patterns:
+          - "windows*"
   - package-ecosystem: github-actions
     directory: /
     schedule:
       interval: weekly
+    groups:
+      github-actions:
+        patterns:
+          - "*"
