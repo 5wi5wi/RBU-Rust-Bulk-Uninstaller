@@ -14,6 +14,8 @@ pub enum QueueItemStatus {
     Pending,
     Running,
     Succeeded,
+    /// Process exited successfully, but installation ownership could not be cleared.
+    Unconfirmed,
     RebootRequired,
     Failed,
     TimedOut,
@@ -83,13 +85,13 @@ impl QueueSummary {
     }
 
     pub fn failed(&self) -> usize {
-        self.count(QueueItemStatus::Failed) + self.count(QueueItemStatus::TimedOut)
+        self.count(QueueItemStatus::Failed)
+            + self.count(QueueItemStatus::TimedOut)
+            + self.count(QueueItemStatus::Unconfirmed)
     }
 
     pub fn skipped(&self) -> usize {
-        self.count(QueueItemStatus::Skipped)
-            + self.count(QueueItemStatus::Cancelled)
-            + self.count(QueueItemStatus::DryRun)
+        self.count(QueueItemStatus::Skipped) + self.count(QueueItemStatus::Cancelled)
     }
 }
 
@@ -119,6 +121,8 @@ pub enum QueueEvent {
         reason: String,
     },
     AppAwaitingKillConsent {
+        request_id: u64,
+        requested_at: std::time::Instant,
         app_id: String,
         display_name: String,
         processes: Vec<LockingProcess>,
@@ -140,17 +144,30 @@ pub enum QueueEvent {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum QueueControl {
     /// Consent to terminate the listed processes for one app.
-    AllowKill { app_id: String },
+    AllowKill {
+        app_id: String,
+        request_id: u64,
+    },
+    DenyKill {
+        app_id: String,
+        request_id: u64,
+    },
     /// Skip an app that has not started yet.
-    SkipApp { app_id: String },
+    SkipApp {
+        app_id: String,
+    },
     /// Skip the app currently blocking for consent.
     SkipCurrent,
     /// Stop the queue and terminate any running uninstaller.
     Abort,
     /// Re-run a failed application, or skip the current automatic retry wait.
-    Retry { app_id: String },
+    Retry {
+        app_id: String,
+    },
     /// Terminate the hung uninstaller for one application.
-    TerminateHung { app_id: String },
+    TerminateHung {
+        app_id: String,
+    },
 }
 
 /// Channels owned by the caller while the queue runs.

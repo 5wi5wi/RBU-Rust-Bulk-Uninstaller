@@ -34,6 +34,20 @@ impl Win32FileRemover {
 }
 
 impl FileRemover for Win32FileRemover {
+    fn remove_empty_dir(&self, path: &Path) -> Result<RemoveOutcome, RemoveError> {
+        let pins = open_pinned_chain(path)?;
+        let target = pins
+            .last()
+            .ok_or_else(|| RemoveError::new(5, "invalid target"))?;
+        if !target.metadata().map_err(to_io_remove_error)?.is_dir() {
+            return Err(RemoveError::new(5, "expected an empty directory"));
+        }
+        // FileDispositionInfo rejects nonempty directories. No traversal, no
+        // changes to read-only flags, no recursive fallback on error.
+        set_handle_info(target, &FILE_DISPOSITION_INFO { DeleteFile: true }, path)?;
+        Ok(RemoveOutcome::PermanentlyDeleted)
+    }
+
     fn remove(&self, path: &Path, mode: DeleteMode) -> Result<RemoveOutcome, RemoveError> {
         match mode {
             DeleteMode::Permanent => remove_permanent(path),
@@ -52,6 +66,17 @@ fn recycle(path: &Path) -> Result<RemoveOutcome, Win32Error> {
             error.message
         ))
     })?;
+    // Pin the drive root and every ancestor without FILE_SHARE_DELETE so no
+    // junction can be swapped into the parent chain while IFileOperation runs.
+    // Release only the target handle because Shell moves the target into
+    // `$Recycle.Bin`.
+    let pins = open_pinned_chain(path).map_err(|error| {
+        Win32Error::Message(format!(
+            "refusing redirected cleanup path: {}",
+            error.message
+        ))
+    })?;
+    let pins = release_target_pin(pins);
     let wide = to_wide(path);
     // SAFETY: `wide` is null-terminated and lives for the call. The returned
     // shell item is reference-counted and owned locally.
@@ -71,7 +96,14 @@ fn recycle(path: &Path) -> Result<RemoveOutcome, Win32Error> {
     }
     // SAFETY: `operation` is still live; the out pointer is valid.
     let aborted: BOOL = unsafe { operation.GetAnyOperationsAborted()? };
-    finish_recycle(aborted.as_bool(), path.exists())
+    drop(pins);
+    finish_recycle(aborted.as_bool(), std::fs::symlink_metadata(path).is_ok())
+}
+
+/// Keep ancestor pins, but drop the target handle so the Shell can move it.
+fn release_target_pin(mut pins: Vec<std::fs::File>) -> Vec<std::fs::File> {
+    drop(pins.pop());
+    pins
 }
 
 /// Decide the outcome once `IFileOperation` has run.
@@ -241,6 +273,11 @@ fn delete_handle_tree(handle: std::fs::File, path: &Path) -> Result<(), RemoveEr
     mark_delete(&handle, path)?;
     drop(handle);
     Ok(())
+}
+
+/// Delete only the file already opened and authenticated by the restart reader.
+pub fn consume_handoff(file: &std::fs::File, path: &Path) -> Result<(), RemoveError> {
+    set_handle_info(file, &FILE_DISPOSITION_INFO { DeleteFile: true }, path)
 }
 
 fn mark_delete(handle: &std::fs::File, path: &Path) -> Result<(), RemoveError> {
@@ -593,5 +630,38 @@ mod tests {
                 "code {code:#010x} must be a sharing violation"
             );
         }
+    }
+
+    #[test]
+    fn empty_only_never_removes_new_contents() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let dir = root.join("Reviewed");
+        std::fs::create_dir(&dir).unwrap();
+        let file = dir.join("work.pdf");
+        std::fs::write(&file, b"keep").unwrap();
+        let remover = super::Win32FileRemover::new();
+        assert!(rbu_core::FileRemover::remove_empty_dir(&remover, &dir).is_err());
+        assert_eq!(std::fs::read(&file).unwrap(), b"keep");
+        std::fs::remove_file(file).unwrap();
+        rbu_core::FileRemover::remove_empty_dir(&remover, &dir).unwrap();
+        assert!(!dir.exists());
+    }
+
+    #[test]
+    fn recycle_releases_the_target_pin_but_keeps_ancestor_pins() {
+        let temp = tempfile::tempdir().unwrap();
+        let leaf = temp.path().join("leaf.txt");
+        std::fs::write(&leaf, b"payload").unwrap();
+        let pins = release_target_pin(open_pinned_chain(&leaf).unwrap());
+        let opened = std::fs::OpenOptions::new()
+            .access_mode(DELETE.0)
+            .share_mode(FILE_SHARE_READ.0 | FILE_SHARE_WRITE.0 | FILE_SHARE_DELETE.0)
+            .open(&leaf);
+        assert!(opened.is_ok(), "target pin still held: {opened:?}");
+        assert!(
+            !pins.is_empty(),
+            "ancestor pins must remain held while the Shell recycles the leaf"
+        );
     }
 }

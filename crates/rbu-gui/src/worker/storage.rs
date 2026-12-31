@@ -964,7 +964,13 @@ fn split_cached_plans(
         if !force {
             if let Some(entry) = cache.get(&plan.id) {
                 if valid_cached_entry(entry, &plan, version, owners_hash, now) {
-                    hits.push((plan.id.clone(), entry.usage));
+                    hits.push((
+                        plan.id.clone(),
+                        DiskUsage {
+                            cached_at: Some(entry.measured_at),
+                            ..entry.usage
+                        },
+                    ));
                     // A partial cache hit is shown immediately but retried,
                     // never treated as a finished fresh measurement.
                     if !entry.usage.partial {
@@ -1160,6 +1166,22 @@ mod tests {
             allocated: 4096,
             logical: 1024,
         }
+    }
+
+    #[test]
+    fn sparse_file_logical_bytes_do_not_inflate_private_storage() {
+        let mut c = Counter::default();
+        c.add(
+            FileUsage {
+                logical: 1024 * 1024 * 1024,
+                ..file(1, 1)
+            },
+            Kind::Program,
+            false,
+        );
+        let d = c.finish();
+        assert_eq!(d.logical, 1024 * 1024 * 1024);
+        assert_eq!(d.private(), 4096);
     }
 
     #[test]
@@ -1368,6 +1390,36 @@ mod tests {
         assert_eq!(d.files, 1);
         assert!(d.private() > 0);
         assert!(!d.partial);
+    }
+
+    #[test]
+    fn one_registration_owner_measures_its_install_root() {
+        let temp = tempfile::tempdir().unwrap();
+        let paths = SystemPaths::for_test(temp.path());
+        let root = paths.program_files.as_ref().unwrap().join("5KD App");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("app.bin"), vec![7u8; 8192]).unwrap();
+
+        let mut app = AppEntry::new("reg:5kd", "5KD App", AppSource::Registry);
+        app.install_location = Some(root.clone());
+
+        let (single, owners) = plans(std::slice::from_ref(&app), &paths, &|| false);
+        assert_eq!(single.len(), 1);
+        assert_eq!(owners.get(&normalize_path_key(&root)), Some(&Some(0)));
+        let usage = measure(&single[0], &owners, &|| false).unwrap();
+        assert!(usage.private() > 0, "single owner must measure real size");
+
+        let mut duplicate = app.clone();
+        duplicate.id = "reg:5kd-native32".into();
+        let (duplicated, owners) = plans(&[app, duplicate], &paths, &|| false);
+        assert_eq!(duplicated.len(), 2);
+        assert_eq!(owners.get(&normalize_path_key(&root)), Some(&None));
+        let shared = measure(&duplicated[0], &owners, &|| false).unwrap();
+        assert_eq!(
+            shared.private(),
+            0,
+            "duplicate rows share the root and own nothing"
+        );
     }
 
     #[test]
@@ -1736,6 +1788,7 @@ mod tests {
         let (hits, pending) =
             split_cached_plans(vec![plan.clone()], &cache, &versions, 3, now, false);
         assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].1.cached_at, Some(now));
         assert!(
             pending.is_empty(),
             "an unchanged complete entry is not re-walked"

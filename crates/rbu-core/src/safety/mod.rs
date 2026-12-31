@@ -14,8 +14,9 @@ pub(crate) use curated::{
 pub use curated::{
     CuratedRegistryEvidence, CuratedRegistryFamily, CuratedRegistryRoot, CURATED_REGISTRY_ROOTS,
 };
+pub(crate) use paths::lexical_path_reason;
+pub(crate) use paths::lexical_path_syntax_reason;
 pub(crate) use paths::shared_data_name;
-pub(crate) use paths::{lexical_path_reason, lexical_path_reason_for_role};
 pub use registry::empty_key_removal_allowed;
 pub use registry::is_direct_software_child;
 pub use registry::registry_tree_removal_allowed;
@@ -29,6 +30,62 @@ use crate::model::{AppEntry, AppSource};
 use crate::paths::SystemPaths;
 use crate::ports::{FileSystem, RegistryKey};
 
+/// Validate both the spelling and destination before using an install location.
+pub fn checked_local_path(fs: &dyn FileSystem, path: &Path) -> Result<PathBuf, String> {
+    checked_local_path_with(fs, path, lexical_path_reason)
+}
+
+/// Validate a shortcut path without applying directory-root lexical blocks that
+/// would reject real Desktop or Start Menu locations; containment inside the
+/// known Start Menu and Desktop roots is enforced by `PathProtection`.
+pub(crate) fn checked_path_for_role(
+    fs: &dyn FileSystem,
+    path: &Path,
+    role: &PathRole,
+) -> Result<PathBuf, String> {
+    if let Some(reason) = paths::lexical_path_reason_for_role(path, role) {
+        return Err(reason);
+    }
+    if matches!(role, PathRole::Shortcut { .. }) || role.is_advanced_location() {
+        checked_local_shortcut_path(fs, path)
+    } else {
+        checked_local_path(fs, path)
+    }
+}
+
+fn checked_local_shortcut_path(fs: &dyn FileSystem, path: &Path) -> Result<PathBuf, String> {
+    checked_local_path_with(fs, path, lexical_path_syntax_reason)
+}
+
+fn checked_local_path_with(
+    fs: &dyn FileSystem,
+    path: &Path,
+    lexical_check: fn(&Path) -> Option<String>,
+) -> Result<PathBuf, String> {
+    let check = |p: &Path| {
+        if let Some(reason) = lexical_check(p) {
+            return Err(reason);
+        }
+        if !fs.local_tree(p) {
+            return Err("unavailable, non-local or reparse path".into());
+        }
+        Ok(())
+    };
+    check(path)?;
+    let resolved = fs
+        .canonicalize(path)
+        .map_err(|e| format!("cannot resolve path: {e}"))?;
+    let resolved = PathBuf::from(crate::util::strip_win32_namespace(
+        &resolved.to_string_lossy(),
+    ));
+    if resolved != path {
+        check(&resolved)?;
+    }
+    Ok(resolved)
+}
+
+// Only for building the denylist from trusted SystemPaths. Missing protected
+// roots must still be reserved under their configured names.
 fn normalized_path(fs: &dyn FileSystem, path: &Path) -> PathBuf {
     let resolved = if fs.exists(path) {
         fs.canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
@@ -208,18 +265,12 @@ impl<'a> SafetyEngine<'a> {
         role: &PathRole,
         preview: Option<&mut FolderPreview>,
     ) -> SafetyAssessment {
-        if let Some(reason) = paths::lexical_path_reason_for_role(candidate, role) {
-            return SafetyAssessment::blocked(reason);
-        }
         let (normalized, key) = {
             let _span = tracing::info_span!("cheap_pre_filters").entered();
-            if self.fs.is_reparse_point(candidate) {
-                return SafetyAssessment::blocked("candidate is a symlink or junction");
-            }
-            let normalized = self.normalize(candidate);
-            if let Some(reason) = paths::lexical_path_reason_for_role(&normalized, role) {
-                return SafetyAssessment::blocked(reason);
-            }
+            let normalized = match checked_path_for_role(self.fs, candidate, role) {
+                Ok(p) => p,
+                Err(reason) => return SafetyAssessment::blocked(reason),
+            };
             let key = crate::util::normalize_path_key(&normalized);
 
             if let Some(reason) = self.protection.reason_with_key(&key, &normalized, role) {
@@ -238,13 +289,13 @@ impl<'a> SafetyEngine<'a> {
             }
             (normalized, key)
         };
-        let _ = key;
 
         let _inspect_span = tracing::info_span!("directory_content_inspection").entered();
         let install_key = if *role == PathRole::InstallDirectory {
             app.install_location
                 .as_deref()
-                .map(|path| crate::util::normalize_path_key(&normalized_path(self.fs, path)))
+                .and_then(|path| checked_local_path(self.fs, path).ok())
+                .map(|path| crate::util::normalize_path_key(&path))
                 .unwrap_or_default()
         } else {
             String::new()
@@ -341,8 +392,9 @@ impl<'a> SafetyEngine<'a> {
     pub(crate) fn inspect_unclaimed_tree(
         &self,
         path: &Path,
+        contents: &mut FolderPreview,
     ) -> std::io::Result<score::TreeInspection> {
-        score::inspect_directory_tree(self.fs, path, &PathRole::Other, None)
+        score::inspect_directory_tree(self.fs, path, &PathRole::Other, Some(contents))
     }
 
     /// Assess a path that no installed app claims, using manual-review scoring.
@@ -380,7 +432,6 @@ impl<'a> SafetyEngine<'a> {
         }
         assessment
     }
-
     pub(crate) fn curated_install_key(
         &self,
         app: &AppEntry,
@@ -404,10 +455,6 @@ impl<'a> SafetyEngine<'a> {
         evidence: &CuratedRegistryEvidence,
     ) -> Result<(), String> {
         curated::curated_value_assessment(app, evidence, self.paths, &self.shared)
-    }
-
-    pub(crate) fn normalize(&self, path: &Path) -> PathBuf {
-        normalized_path(self.fs, path)
     }
 }
 
@@ -590,5 +637,65 @@ mod tests {
             engine(&fs, &paths, &[]).assess_path(&app("Demo"), &candidate, &PathRole::Other);
 
         assert!(report.hard_blocked, "{report:?}");
+    }
+
+    #[test]
+    fn rejects_nonlocal_before_resolving_and_checks_the_destination() {
+        struct Probe;
+        impl FileSystem for Probe {
+            fn local_tree(&self, p: &Path) -> bool {
+                assert_eq!(p, Path::new(r"D:\Apps\Missing"));
+                true
+            }
+            fn canonicalize(&self, _: &Path) -> std::io::Result<PathBuf> {
+                Err(std::io::ErrorKind::PermissionDenied.into())
+            }
+            fn exists(&self, _: &Path) -> bool {
+                panic!()
+            }
+            fn is_dir(&self, _: &Path) -> bool {
+                panic!()
+            }
+            fn file_size(&self, _: &Path) -> Option<u64> {
+                panic!()
+            }
+            fn read_dir(&self, _: &Path) -> std::io::Result<Vec<crate::ports::DirEntryInfo>> {
+                panic!()
+            }
+            fn read_to_string(&self, _: &Path) -> std::io::Result<String> {
+                panic!()
+            }
+            fn read_prefix(&self, _: &Path, _: usize) -> std::io::Result<Vec<u8>> {
+                panic!()
+            }
+        }
+        for path in [
+            r"\\host\share\Demo",
+            r"//alias/share/demo",
+            r"Apps\demo",
+            r"D:demo",
+            r"D:\Apps\Missing",
+        ] {
+            assert!(checked_local_path(&Probe, Path::new(path)).is_err());
+        }
+        let fs =
+            InMemoryFileSystem::new().with_canonical_alias(r"D:\Apps\Alias", r"\\host\share\Demo");
+        assert!(checked_local_path(&fs, Path::new(r"D:\Apps\Alias")).is_err());
+        assert!(checked_local_path(&fs, Path::new(r"D:\Apps\Demo")).is_ok());
+        let paths = SystemPaths::for_test(Path::new(r"D:\Host"));
+        let safety = engine(&fs, &paths, &[]);
+        for path in [
+            r"D:\Windows\Bin",
+            r"D:\Program Files",
+            r"D:\Host\Windows\Bin",
+            r"D:\Host\Program Files",
+        ] {
+            assert!(
+                safety
+                    .assess_path(&app("Demo"), Path::new(path), &PathRole::InstallDirectory)
+                    .hard_blocked,
+                "{path}"
+            );
+        }
     }
 }

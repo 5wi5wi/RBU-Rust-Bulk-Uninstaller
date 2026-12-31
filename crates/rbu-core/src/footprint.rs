@@ -60,9 +60,54 @@ pub fn is_rbu_context_menu_command(command: &str) -> bool {
         && context_menu_command(path).as_deref() == Some(command)
 }
 
+/// Compare the complete command, including the installation directory.
+pub fn owns_context_menu_command(exe: &Path, command: &str) -> bool {
+    is_rbu_context_menu_command(command)
+        && context_menu_command(exe).is_some_and(|expected| expected.eq_ignore_ascii_case(command))
+}
+
+fn other_installation(registry: &dyn RegistryReader, exe: &Path) -> bool {
+    let Some(parent) = exe.parent() else {
+        return true;
+    };
+    for hive in [RegistryHive::Hkcu, RegistryHive::Hklm] {
+        for (path, name) in [
+            (r"Software\RBU", "OwnedPathEntry"),
+            (
+                r"Software\Microsoft\Windows\CurrentVersion\Uninstall\{7E2A9C4B-3F6D-4A18-9B57-2D8E6F1C0A93}_is1",
+                "InstallLocation",
+            ),
+        ] {
+            let key = RegistryKey::new(hive, RegistryView::Native64, path);
+            match registry.try_string_value(&key, name) {
+                Ok(Some(dir))
+                    if !dir.is_empty()
+                        && crate::util::normalize_path_key(Path::new(&dir))
+                            != crate::util::normalize_path_key(parent) =>
+                {
+                    return true
+                }
+                Err(e) if !matches!(e.code, 2 | 3) => return true,
+                _ => {}
+            }
+        }
+    }
+    CONTEXT_MENU_VERB_PATHS.iter().any(|verb| {
+        let Some(key) = context_menu_verb_key(verb) else {
+            return true;
+        };
+        match registry.try_string_value(&key.child("command"), "") {
+            Ok(Some(command)) => !owns_context_menu_command(exe, &command),
+            Err(e) => !matches!(e.code, 2 | 3),
+            _ => false,
+        }
+    })
+}
+
 /// Remove only RBU's three context-menu verbs whose command still matches
 /// RBU's exact quoted format. Returns how many verbs were removed.
 pub fn remove_rbu_context_menu_verbs(
+    exe: &Path,
     registry: &dyn RegistryReader,
     writer: &dyn RegistryWriter,
 ) -> Result<usize, String> {
@@ -77,7 +122,7 @@ pub fn remove_rbu_context_menu_verbs(
         let Some(command) = command else {
             continue;
         };
-        if !is_rbu_context_menu_command(&command) {
+        if !owns_context_menu_command(exe, &command) {
             continue;
         }
         writer
@@ -345,13 +390,14 @@ impl CleanupRoots {
     ///
     /// A dry run previews the same target list without changing the filesystem.
     pub fn cleanup(&self, mode: CleanupMode, dry_run: bool) -> SelfCleanReport {
-        self.cleanup_with_registry(mode, dry_run, None, None)
+        self.cleanup_with_registry(Path::new(""), mode, dry_run, None, None)
     }
 
     /// Like [`Self::cleanup`], also removing RBU's opt-in HKCU context-menu
     /// verbs in `--all` mode when they still carry RBU's exact command format.
     pub fn cleanup_with_registry(
         &self,
+        exe: &Path,
         mode: CleanupMode,
         dry_run: bool,
         registry: Option<&dyn RegistryReader>,
@@ -361,12 +407,29 @@ impl CleanupRoots {
         let local_root = local_root_in(&self.local_appdata);
         let mut entries = Vec::new();
 
+        let shared = registry.is_some_and(|r| other_installation(r, exe));
         match mode {
+            mode if shared => {
+                entries.push(CleanupEntry {
+                    path: local_root,
+                    category: FootprintCategory::UserData,
+                    existed: true,
+                    removed: false,
+                    error: Some(
+                        "Shared RBU data preserved. Another installation may own it.".into(),
+                    ),
+                });
+                if mode == CleanupMode::All {
+                    if let (Some(registry), Some(writer)) = (registry, writer) {
+                        clean_context_menu_verbs(exe, registry, writer, dry_run, &mut entries);
+                    }
+                }
+            }
             CleanupMode::CacheOnly => {
-                clean_tree(
-                    &staging_root_in(&self.local_appdata),
+                clean_file(
+                    &local_root.join("sig-cache.v1"),
                     &local_root,
-                    FootprintCategory::TempUpdater,
+                    FootprintCategory::RuntimeCache,
                     dry_run,
                     &mut entries,
                 );
@@ -405,7 +468,6 @@ impl CleanupRoots {
                     dry_run,
                     &mut entries,
                 );
-                clean_legacy_temp_entries(&self.temp, dry_run, &mut entries);
                 if !dry_run {
                     // Remove only empty RBU-owned directories; never touch parents.
                     remove_dir_if_empty(&local_root);
@@ -427,9 +489,8 @@ impl CleanupRoots {
                     dry_run,
                     &mut entries,
                 );
-                clean_legacy_temp_entries(&self.temp, dry_run, &mut entries);
                 if let (Some(registry), Some(writer)) = (registry, writer) {
-                    clean_context_menu_verbs(registry, writer, dry_run, &mut entries);
+                    clean_context_menu_verbs(exe, registry, writer, dry_run, &mut entries);
                 }
             }
         }
@@ -450,6 +511,7 @@ impl CleanupRoots {
 /// RBU's expected quoted format. Parent `shell`, `*`, `Directory`, `lnkfile`
 /// and unrelated subkeys are never touched.
 fn clean_context_menu_verbs(
+    exe: &Path,
     registry: &dyn RegistryReader,
     writer: &dyn RegistryWriter,
     dry_run: bool,
@@ -465,7 +527,7 @@ fn clean_context_menu_verbs(
             Ok(None) => continue,
             Err(_) => continue,
         };
-        if !is_rbu_context_menu_command(&command) {
+        if !owns_context_menu_command(exe, &command) {
             continue;
         }
         let display = PathBuf::from(format!(r"HKCU\Software\Classes\{verb}"));
@@ -626,69 +688,6 @@ fn clean_tree(
     }
 }
 
-fn clean_legacy_temp_entries(temp_root: &Path, dry_run: bool, entries: &mut Vec<CleanupEntry>) {
-    let Ok(dir) = fs::read_dir(temp_root) else {
-        return;
-    };
-    let mut paths: Vec<PathBuf> = dir
-        .flatten()
-        .map(|entry| entry.path())
-        .filter(|path| {
-            path.parent() == Some(temp_root)
-                && path
-                    .file_name()
-                    .and_then(|name| name.to_str())
-                    .is_some_and(is_legacy_update_temp_entry)
-        })
-        .collect();
-    paths.sort();
-    for path in paths {
-        match fs::symlink_metadata(&path) {
-            Err(error) => {
-                let missing = error.kind() == io::ErrorKind::NotFound;
-                entries.push(CleanupEntry {
-                    path,
-                    category: FootprintCategory::TempUpdater,
-                    existed: !missing,
-                    removed: false,
-                    error: if missing {
-                        None
-                    } else {
-                        Some(error.to_string())
-                    },
-                });
-            }
-            Ok(metadata) => {
-                let result = if is_reparse_point(&metadata) {
-                    Err(io::Error::new(
-                        io::ErrorKind::InvalidInput,
-                        "refusing to traverse a reparse point",
-                    ))
-                } else if dry_run {
-                    Ok(())
-                } else if metadata.is_dir() {
-                    remove_tree(&path)
-                } else if metadata.is_file() {
-                    fs::remove_file(&path)
-                } else {
-                    Err(io::Error::new(
-                        io::ErrorKind::InvalidInput,
-                        "unsupported filesystem entry",
-                    ))
-                };
-                entries.push(CleanupEntry {
-                    path,
-                    category: FootprintCategory::TempUpdater,
-                    existed: true,
-                    removed: !dry_run && result.is_ok(),
-                    error: result.err().map(|error| error.to_string()),
-                });
-            }
-        }
-    }
-}
-
-/// Reject paths outside the exact owned root and paths containing `..`.
 fn is_within_owned(path: &Path, owner_root: &Path) -> bool {
     path.is_absolute()
         && owner_root.is_absolute()
@@ -740,9 +739,26 @@ fn remove_tree(path: &Path) -> io::Result<()> {
             "expected a directory",
         ));
     }
+    // Only the updater can establish that a session was abandoned.
+    if path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(is_update_temp_entry)
+    {
+        return Err(io::Error::other("update staging reserved for the updater"));
+    }
+    let mut reserved_updater_entry = false;
     for entry in fs::read_dir(path)? {
         let entry = entry?;
         let child = entry.path();
+        if child
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(is_update_temp_entry)
+        {
+            reserved_updater_entry = true;
+            continue;
+        }
         let child_metadata = fs::symlink_metadata(&child)?;
         if is_reparse_point(&child_metadata) {
             return Err(io::Error::new(
@@ -751,7 +767,13 @@ fn remove_tree(path: &Path) -> io::Result<()> {
             ));
         }
         if child_metadata.is_dir() {
-            remove_tree(&child)?;
+            match remove_tree(&child) {
+                Ok(()) => {}
+                Err(error) if error.to_string().contains("update staging reserved") => {
+                    reserved_updater_entry = true;
+                }
+                Err(error) => return Err(error),
+            }
         } else if child_metadata.is_file() {
             fs::remove_file(&child)?;
         } else {
@@ -760,6 +782,9 @@ fn remove_tree(path: &Path) -> io::Result<()> {
                 "unsupported filesystem entry",
             ));
         }
+    }
+    if reserved_updater_entry {
+        return Err(io::Error::other("update staging reserved for the updater"));
     }
     fs::remove_dir(path)
 }
@@ -919,8 +944,8 @@ mod tests {
         assert!(!sig_cache.exists());
         assert!(!storage_cache.exists());
         assert!(!storage_cache_tmp.exists());
-        assert!(!helper.exists());
-        assert!(!legacy.exists());
+        assert!(helper.exists() && staged.exists());
+        assert!(legacy.exists());
         assert!(!state_tmp.exists());
         assert!(!history_tmp.exists());
         assert!(backup.exists(), "backups are user data");
@@ -958,7 +983,7 @@ mod tests {
     }
 
     #[test]
-    fn all_cleanup_removes_every_owned_root_and_legacy_temp_entry() {
+    fn all_cleanup_preserves_unverified_temp_entries() {
         let roots = roots();
         let roaming_rbu = roaming_root_in(&roots.roots.appdata);
         let local_rbu = local_root_in(&roots.roots.local_appdata);
@@ -1004,7 +1029,7 @@ mod tests {
         assert!(!roaming_rbu.exists());
         assert!(!local_rbu.exists());
         assert!(!quarantine_root_in(&roots.roots.local_appdata).exists());
-        assert!(!roots.roots.temp.join("rbu-update-1").exists());
+        assert!(roots.roots.temp.join("rbu-update-1").exists());
         assert!(roots.roots.temp.join("rbu-update-").exists());
         assert!(roots.roots.temp.join("apply-1-abc.ps1").exists());
         assert!(roaming_keep.exists());
@@ -1103,7 +1128,7 @@ mod tests {
         assert_eq!(report.failed, 0);
         assert!(entry_for(&report, &roaming_root_in(&roots.roots.appdata)).existed);
         assert!(entry_for(&report, &local_root_in(&roots.roots.local_appdata)).existed);
-        assert!(entry_for(&report, &legacy).existed);
+        assert!(!report.entries.iter().any(|e| e.path == legacy));
         assert!(state.exists());
         assert!(cache.exists());
         assert!(legacy.exists());
@@ -1204,13 +1229,18 @@ mod tests {
                 mismatched_key.clone(),
                 vec![string_value(
                     "",
-                    r#""C:\Other\other.exe" --target-path "%1""#,
+                    r#""C:\Other\rbu-gui.exe" --target-path "%1""#,
                 )],
             )
             .with_key(unrelated_key, vec![string_value("", &owned_command)]);
         let roots = roots();
         let writer = RecordingWriter::default();
+        let saved = gui_state_path_in(&roots.roots.appdata);
+        let backup = backups_root_in(&roots.roots.local_appdata).join("other.reg");
+        write(&saved, "other");
+        write(&backup, "backup");
         let dry = roots.roots.cleanup_with_registry(
+            Path::new(owned),
             CleanupMode::All,
             true,
             Some(&registry),
@@ -1230,11 +1260,14 @@ mod tests {
         }));
 
         let report = roots.roots.cleanup_with_registry(
+            Path::new(owned),
             CleanupMode::All,
             false,
             Some(&registry),
             Some(&writer),
         );
+        assert!(saved.exists() && backup.exists());
+        assert!(report.has_failures());
         let deleted = writer.0.lock().unwrap();
         assert_eq!(
             deleted.len(),

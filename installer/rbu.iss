@@ -1,18 +1,14 @@
-#if VER < EncodeVer(6,3,0)
-  #error Inno Setup 6.3 or newer is required to compile this script.
+#if VER != EncodeVer(6,7,1)
+  #error Build with Inno Setup 6.7.1 using scripts/build-installer.ps1.
 #endif
-
-; RBU - Rust Bulk Uninstaller
-; Build with scripts/build-installer.ps1, or pass the defines to ISCC directly.
-
 #ifndef AppVersion
-  #define AppVersion "0.8.0"
+  #error AppVersion is required.
 #endif
 #ifndef Arch
-  #define Arch "x64"
+  #error Arch is required.
 #endif
 #ifndef SourceDir
-  #define SourceDir "..\target\release"
+  #error SourceDir is required.
 #endif
 #ifndef OutputDir
   #define OutputDir "..\dist"
@@ -25,6 +21,7 @@
 AppId={{7E2A9C4B-3F6D-4A18-9B57-2D8E6F1C0A93}
 AppName=RBU - Rust Bulk Uninstaller
 AppVersion={#AppVersion}
+VersionInfoVersion={#AppVersion}.0
 AppPublisher=RBU contributors
 AppPublisherURL=https://github.com/5wi5wi/RBU-Rust-Bulk-Uninstaller
 AppSupportURL=https://github.com/5wi5wi/RBU-Rust-Bulk-Uninstaller
@@ -84,7 +81,8 @@ const
   RbuRegistryKey = 'Software\RBU';
   OwnedPathValueName = 'OwnedPathEntry';
   SignatureCacheFile = 'sig-cache.v1';
-  UpdateTempPrefix = 'rbu-update-';
+  StorageCacheFile = 'storage-cache.json';
+  CurrentSignatureCacheFile = 'sig-cache.v2';
   ReparsePointAttribute = $400;
 
 var
@@ -428,6 +426,12 @@ begin
 
   Entry := ExpandConstant('{app}');
   OwnedEntry := ReadOwnedPathEntry(RootKey);
+  // Never claim or remove another installation's PATH entry.
+  if (OwnedEntry <> '') and (not SamePathEntry(OwnedEntry, Entry)) then
+  begin
+    Log('Leaving another RBU installation PATH entry intact');
+    Exit;
+  end;
   NewValue := Value;
   NewOwnedEntry := OwnedEntry;
 
@@ -447,12 +451,6 @@ begin
   begin
     if Trim(OwnedEntry) = '' then
     begin
-      NewOwnedEntry := '';
-    end
-    else if not SamePathEntry(OwnedEntry, Entry) then
-    begin
-      if PathContains(NewValue, OwnedEntry) then
-        NewValue := RemovePathEntry(NewValue, OwnedEntry);
       NewOwnedEntry := '';
     end;
 
@@ -600,56 +598,41 @@ begin
     RemoveDir(Path);
 end;
 
-procedure RemoveOwnedTempEntries(const Root: String);
+function OtherInstall(const Root: Integer): Boolean;
 var
-  FindRec: TFindRec;
-  EntryName, EntryPath: String;
+  Dir, Tasks: String;
+  HasTasks: Boolean;
 begin
-  if Root = '' then
-    Exit;
-  if not FindFirst(AddBackslash(Root) + UpdateTempPrefix + '*', FindRec) then
-    Exit;
-  try
-    repeat
-      EntryName := FindRec.Name;
-      if (Length(EntryName) > Length(UpdateTempPrefix)) and
-         (CompareText(Copy(EntryName, 1, Length(UpdateTempPrefix)), UpdateTempPrefix) = 0) then
-      begin
-        EntryPath := AddBackslash(Root) + EntryName;
-        if (FindRec.Attributes and ReparsePointAttribute) <> 0 then
-        begin
-          if (FindRec.Attributes and FILE_ATTRIBUTE_DIRECTORY) <> 0 then
-          begin
-            if not RemoveDir(EntryPath) then
-              Log('Could not remove updater reparse entry: ' + EntryPath);
-          end
-          else if not DeleteFile(EntryPath) then
-            Log('Could not remove updater reparse entry: ' + EntryPath);
-        end
-        else if (FindRec.Attributes and FILE_ATTRIBUTE_DIRECTORY) <> 0 then
-          RemoveOwnedTree(EntryPath)
-        else
-          DeleteFile(EntryPath);
-      end;
-    until not FindNext(FindRec);
-  finally
-    FindClose(FindRec);
-  end;
+  Dir := ReadOwnedPathEntry(Root);
+  Result := (Dir <> '') and (not SamePathEntry(Dir, ExpandConstant('{app}')));
+  if Result then Exit;
+  if ReadPreviousInstall(Root, RbuUninstallKey, Dir, Tasks, HasTasks) then
+    Result := (Dir <> '') and (not SamePathEntry(Dir, ExpandConstant('{app}')));
 end;
 
-procedure CleanupLegacyTempUpdaters;
+procedure CleanupExplorerContextMenu(var SharedData: Boolean);
 var
-  EnvTemp, LocalTemp: String;
+  Verbs: array[0..2] of String;
+  I: Integer;
+  SubKey, CommandValue, ExpectedCommand: String;
 begin
-  EnvTemp := GetEnv('TMP');
-  if EnvTemp = '' then
-    EnvTemp := GetEnv('TEMP');
-  LocalTemp := AddBackslash(ExpandConstant('{localappdata}')) + 'Temp';
-  if EnvTemp = '' then
-    EnvTemp := LocalTemp;
-  RemoveOwnedTempEntries(EnvTemp);
-  if CompareText(EnvTemp, LocalTemp) <> 0 then
-    RemoveOwnedTempEntries(LocalTemp);
+  Verbs[0] := 'Software\Classes\*\shell\RBUUninstall';
+  Verbs[1] := 'Software\Classes\Directory\shell\RBUUninstall';
+  Verbs[2] := 'Software\Classes\lnkfile\shell\RBUUninstall';
+  ExpectedCommand := '"' + RemoveBackslashUnlessRoot(ExpandConstant('{app}')) + '\rbu-gui.exe" --target-path "%1"';
+  for I := 0 to 2 do
+  begin
+    SubKey := Verbs[I];
+    if RegQueryStringValue(HKCU, SubKey + '\command', '', CommandValue) then
+    begin
+      if CompareText(CommandValue, ExpectedCommand) = 0 then
+        RegDeleteKeyIncludingSubkeys(HKCU, SubKey)
+      else
+        SharedData := True;
+    end
+    else if RegKeyExists(HKCU, SubKey) then
+      SharedData := True;
+  end;
 end;
 
 procedure CleanupRuntimeLeftovers;
@@ -662,8 +645,11 @@ begin
     Log('Refusing to clean a reparse-point Local AppData root: ' + LocalRoot)
   else
   begin
-    RemoveOwnedTree(LocalRoot + '\staging');
+    // Only the updater can establish whether a staging lease is abandoned.
+    DeleteFile(LocalRoot + '\' + CurrentSignatureCacheFile);
     DeleteFile(LocalRoot + '\' + SignatureCacheFile);
+    DeleteFile(LocalRoot + '\' + StorageCacheFile);
+    DeleteFile(LocalRoot + '\' + StorageCacheFile + '.tmp');
   end;
   if IsReparsePoint(RoamingRoot) then
     Log('Refusing to clean a reparse-point Roaming AppData root: ' + RoamingRoot)
@@ -692,7 +678,7 @@ end;
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
 var
   LocalRoot, RoamingRoot: String;
-  PurgeData: Boolean;
+  PurgeData, SharedData: Boolean;
 begin
   if CurUninstallStep <> usUninstall then
     Exit;
@@ -702,7 +688,13 @@ begin
   else
     ReconcilePath(HKCU, EnvironmentKeyHKCU, False);
 
-  CleanupLegacyTempUpdaters;
+  SharedData := OtherInstall(HKCU) or OtherInstall(HKLM);
+  CleanupExplorerContextMenu(SharedData);
+  if SharedData then
+  begin
+    Log('Preserving shared RBU settings, caches and backups');
+    Exit;
+  end;
 
   LocalRoot := RbuLocalRoot;
   RoamingRoot := RbuRoamingRoot;
@@ -712,21 +704,29 @@ begin
     if MsgBox(
       'Also remove RBU saved user data?' + #13#10#13#10 +
       'This removes configuration, notes, tags, hidden and protected lists, ' +
-      'uninstall history, logs, and .reg backups.' + #13#10#13#10 +
+      'uninstall history, logs, quarantine batches, and .reg backups.' + #13#10#13#10 +
       'Choose No to keep this data for a future reinstall.',
       mbConfirmation, MB_YESNO or MB_DEFBUTTON2) = IDYES then
       PurgeData := True;
   end;
 
+  CleanupRuntimeLeftovers;
   if PurgeData then
   begin
-    RemoveOwnedTree(RoamingRoot);
-    RemoveOwnedTree(LocalRoot);
-  end
-  else
-  begin
-    CleanupRuntimeLeftovers;
-    RemoveEmptyOwnedDir(RoamingRoot);
-    RemoveEmptyOwnedDir(LocalRoot);
+    if not IsReparsePoint(RoamingRoot) then
+    begin
+      DeleteFile(RoamingRoot + '\gui-state.json');
+      DeleteFile(RoamingRoot + '\uninstall-history.json');
+      RemoveOwnedTree(RoamingRoot + '\logs');
+    end;
+    if not IsReparsePoint(LocalRoot) then
+    begin
+      RemoveOwnedTree(LocalRoot + '\backups');
+      RemoveOwnedTree(LocalRoot + '\startup-backups');
+      RemoveOwnedTree(LocalRoot + '\quarantine');
+      RemoveOwnedTree(LocalRoot + '\logs');
+    end;
   end;
+  RemoveEmptyOwnedDir(RoamingRoot);
+  RemoveEmptyOwnedDir(LocalRoot);
 end;

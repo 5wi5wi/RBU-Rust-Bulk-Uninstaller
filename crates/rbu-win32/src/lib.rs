@@ -280,6 +280,7 @@ pub use process::{
 pub use process_probe::{measure_gui_startup, GuiProbe, ProbeConfig, ProbeError};
 pub use quarantine::{Win32QuarantineMover, Win32QuarantinePlatform};
 pub use reboot::Win32RebootDeleter;
+pub use recycle::consume_handoff;
 pub use recycle::Win32FileRemover;
 pub use regedit::{
     import_registry_backups, import_verified_backup, import_verified_registry_backup,

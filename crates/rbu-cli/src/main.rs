@@ -56,12 +56,16 @@ fn main() -> ExitCode {
             return ExitCode::from(code as u8);
         }
     };
-    if !matches!(&cli.command, cli::Command::SelfClean(_)) {
-        // `self-clean --dry-run` must not mutate anything, including staging.
-        let _ = rbu_win32::cleanup_stale_update_temp();
+    if let Err(error) = commands::confirm(&cli.command) {
+        if error.json {
+            let _ =
+                output::print_text(&format!("{}\n", serde_json::json!({"error":error.message})));
+        } else {
+            eprintln!("error: {}", error.message);
+        }
+        return ExitCode::from(ExitStatus::Usage.code());
     }
-
-    let context = Context::new(cli.verify_signatures);
+    let context = Context::new(cli.verify_signatures).with_revocation(cli.verify_revocation);
     for (folder, error) in &context.known_folder_failures {
         eprintln!(
             "warning: could not resolve {:?} known folder: {}",

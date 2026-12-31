@@ -137,7 +137,8 @@ pub(super) fn toolbar(ui: &mut Ui, wizard: &mut WizardState) {
         if unavailable > 0 {
             summary.push_str(&format!(" · {unavailable} unavailable"));
         }
-        ui.label(RichText::new(summary).size(11.0).color(tokens.text_muted));
+        ui.label(RichText::new(summary).size(11.0).color(tokens.text_muted))
+            .on_hover_text("Logical file sizes can exceed space freed because of hard links and sparse files.");
     });
     if wizard.leftover_risky_unlocked {
         ui.add_space(6.0);
@@ -765,7 +766,7 @@ pub(super) fn actions(
         if !wizard.partial.is_empty() {
             let mut summary = format!("{} kept", total - count);
             if bytes.is_some() {
-                summary.push_str(&format!(" · {} selected", format_size(bytes)));
+                summary.push_str(&format!(" · {} logical size selected", format_size(bytes)));
             }
             ui.add(
                 egui::Label::new(RichText::new(&summary).size(11.5).color(tokens.text_muted))
@@ -823,7 +824,7 @@ fn folder_summary(items: &[rbu_core::JunkCandidate]) -> Option<String> {
     }
     (folders > 0).then(|| {
         format!(
-            "{} in scanned folders   ·   {} · {} · {}",
+            "{} in scanned folders   ·   {} · {} · {} logical size",
             counted(files + folders, "item"),
             counted(folders, "folder"),
             counted(files, "file"),

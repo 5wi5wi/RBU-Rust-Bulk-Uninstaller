@@ -15,7 +15,11 @@ pub fn run(args: SelfCleanArgs, context: &Context) -> Result<ExitStatus, Command
             args.json,
         ));
     };
+    let owner = std::env::current_exe()
+        .map_err(|e| CommandError::fatal(e.to_string(), args.json))?
+        .with_file_name("rbu-gui.exe");
     let report = roots.cleanup_with_registry(
+        &owner,
         mode,
         args.dry_run,
         Some(context.registry.as_ref()),

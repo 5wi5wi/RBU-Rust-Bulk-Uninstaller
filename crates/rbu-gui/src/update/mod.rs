@@ -81,36 +81,33 @@ pub fn current_version() -> Version {
     Version::parse(env!("CARGO_PKG_VERSION")).expect("rbu-gui version is valid SemVer")
 }
 
-fn check(current: Version) -> Option<UpdateInfo> {
-    let user_agent = format!("RBU/{current}");
-    let body =
-        match rbu_win32::http::http_get(RELEASE_API_URL, &user_agent, TIMEOUT, MAX_BODY_BYTES) {
-            Ok(body) => body,
-            Err(error) => {
-                tracing::debug!(%error, "update check failed");
-                return None;
-            }
-        };
-    let body = match String::from_utf8(body) {
-        Ok(body) => body,
-        Err(error) => {
-            tracing::debug!(%error, "update check body was not valid UTF-8");
-            return None;
-        }
-    };
-    parse_latest_release(&body, current)
+pub type CheckResult = Result<Option<UpdateInfo>, String>;
+fn check(current: Version) -> CheckResult {
+    let body = rbu_win32::http::http_get(
+        RELEASE_API_URL,
+        &format!("RBU/{current}"),
+        TIMEOUT,
+        MAX_BODY_BYTES,
+    )
+    .map_err(|error| format!("Update transport error: {error}"))?;
+    let text =
+        std::str::from_utf8(&body).map_err(|_| "Invalid UTF-8 release response".to_string())?;
+    parse_latest_release(text, current).map_err(|e| format!("Update check failed: {e}"))
 }
 
-pub fn spawn_check(ctx: egui::Context) -> Receiver<UpdateInfo> {
+pub fn spawn_check(ctx: egui::Context) -> Receiver<CheckResult> {
     let (tx, rx) = channel();
-    let current = current_version();
-    std::thread::spawn(move || {
-        if let Some(info) = check(current) {
-            if tx.send(info).is_ok() {
+    let errors = tx.clone();
+    if let Err(error) = std::thread::Builder::new()
+        .name("rbu-update".into())
+        .spawn(move || {
+            if tx.send(check(current_version())).is_ok() {
                 ctx.request_repaint();
             }
-        }
-    });
+        })
+    {
+        let _ = errors.send(Err(format!("Update check unavailable: {error}")));
+    }
     rx
 }
 

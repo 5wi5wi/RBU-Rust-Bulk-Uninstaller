@@ -87,23 +87,8 @@ fn wide(value: &str) -> Vec<u16> {
 /// Only the shapes RBU itself requests are accepted: no userinfo, no port, no
 /// whitespace, and no non-host characters in the authority.
 fn split_https(url: &str) -> Result<(&str, &str), Win32Error> {
-    let rest = url
-        .strip_prefix("https://")
-        .ok_or_else(|| Win32Error::Message(format!("only https URLs are supported: {url}")))?;
-    let slash = rest.find('/').unwrap_or(rest.len());
-    let (authority, path) = rest.split_at(slash);
-    if authority.is_empty()
-        || authority.contains(['@', ':'])
-        || !authority
-            .chars()
-            .all(|character| character.is_ascii_alphanumeric() || matches!(character, '.' | '-'))
-    {
-        return Err(Win32Error::Message(format!(
-            "refusing an unsafe host in {url}"
-        )));
-    }
-    let path = if path.is_empty() { "/" } else { path };
-    Ok((authority, path))
+    rbu_core::update::split_absolute_https(url)
+        .map_err(|error| Win32Error::Message(error.to_string()))
 }
 
 fn session(user_agent: &str, timeout: Duration) -> Result<Handle, Win32Error> {
@@ -233,7 +218,7 @@ fn header_string(request: &Handle, query: u32) -> Result<String, Win32Error> {
     // SAFETY: this is the documented size probe: a null buffer makes WinHTTP
     // report the required byte count in `length` (while returning
     // ERROR_INSUFFICIENT_BUFFER, which is expected here).
-    let _ = unsafe {
+    let probe = unsafe {
         WinHttpQueryHeaders(
             request.0,
             query,
@@ -243,10 +228,15 @@ fn header_string(request: &Handle, query: u32) -> Result<String, Win32Error> {
             &mut index,
         )
     };
+    if let Err(error) = probe {
+        if length == 0
+            || error.code() != windows::Win32::Foundation::ERROR_INSUFFICIENT_BUFFER.to_hresult()
+        {
+            return Err(error.into());
+        }
+    }
     if length == 0 {
-        return Err(Win32Error::Message(
-            "the response has no such header".into(),
-        ));
+        return Ok(String::new());
     }
     let mut buffer = vec![0u16; (length as usize).div_ceil(2)];
     // SAFETY: the buffer was sized from the byte count WinHTTP reported, the
@@ -273,7 +263,7 @@ fn header_string(request: &Handle, query: u32) -> Result<String, Win32Error> {
 /// Read the `Location` header of a redirect response.
 fn location_header(request: &Handle) -> Result<String, Win32Error> {
     let location = header_string(request, WINHTTP_QUERY_LOCATION)
-        .map_err(|_| Win32Error::Message("the redirect response has no Location header".into()))?;
+        .map_err(|error| Win32Error::Message(format!("cannot read redirect Location: {error}")))?;
     if location.is_empty() {
         return Err(Win32Error::Message(
             "the redirect response has an empty Location header".into(),
@@ -282,22 +272,43 @@ fn location_header(request: &Handle) -> Result<String, Win32Error> {
     Ok(location)
 }
 
-/// The final response's `Content-Length`, or 0 when it is missing, invalid,
-/// or the body is chunked. Used for progress reporting only, never as a
-/// trust decision: the byte cap is enforced against bytes actually read.
-fn content_length(request: &Handle) -> u64 {
-    header_string(request, WINHTTP_QUERY_CONTENT_LENGTH)
-        .ok()
-        .and_then(|value| value.trim().parse::<u64>().ok())
-        .unwrap_or(0)
+/// Only an absent Content-Length means that the length is unknown.
+fn content_length(request: &Handle) -> Result<u64, Win32Error> {
+    parse_length(header_string(request, WINHTTP_QUERY_CONTENT_LENGTH))
+}
+
+fn parse_length(header: Result<String, Win32Error>) -> Result<u64, Win32Error> {
+    use windows::Win32::Networking::WinHttp::ERROR_WINHTTP_HEADER_NOT_FOUND;
+    match header {
+        Ok(value) => value
+            .trim()
+            .parse()
+            .map_err(|_| Win32Error::Message("invalid Content-Length header".into())),
+        Err(Win32Error::Windows { code, .. }) if code as u32 == ERROR_WINHTTP_HEADER_NOT_FOUND => {
+            Ok(0)
+        }
+        Err(error) => Err(error),
+    }
 }
 
 /// Follow redirects manually, validating every hop against the origin.
 fn fetch(session: &Handle, url: &str) -> Result<Exchange, Win32Error> {
+    fetch_with(
+        url,
+        |next| open_request(session, next),
+        |exchange| location_header(&exchange.request),
+    )
+}
+
+fn fetch_with<T>(
+    url: &str,
+    mut request: impl FnMut(&str) -> Result<(T, u16), Win32Error>,
+    location_header: impl Fn(&T) -> Result<String, Win32Error>,
+) -> Result<T, Win32Error> {
     let mut current = url.to_owned();
     let mut followed = 0usize;
     loop {
-        let (exchange, status) = open_request(session, &current)?;
+        let (exchange, status) = request(&current)?;
         if (200..300).contains(&status) {
             return Ok(exchange);
         }
@@ -306,7 +317,7 @@ fn fetch(session: &Handle, url: &str) -> Result<Exchange, Win32Error> {
                 "the release server answered with HTTP {status}"
             )));
         }
-        let location = location_header(&exchange.request)?;
+        let location = location_header(&exchange)?;
         // `resolve_redirect` also enforces the hop cap, so a redirect chain that
         // never ends still terminates with a clear error.
         current = resolve_redirect(url, &location, followed)
@@ -357,6 +368,12 @@ fn stream_body(
             )))
         })?;
         if read == 0 {
+            if total != 0 && downloaded != total {
+                return Err(Win32Error::Message(format!(
+                    "download interrupted: expected {total} bytes, got {downloaded}"
+                ))
+                .into());
+            }
             return Ok(downloaded);
         }
         if read as u64 > max_bytes.saturating_sub(downloaded) {
@@ -417,7 +434,7 @@ pub fn http_get(
 ) -> Result<Vec<u8>, Win32Error> {
     let session = session(user_agent, timeout)?;
     let exchange = fetch(&session, url)?;
-    let total = content_length(&exchange.request);
+    let total = content_length(&exchange.request)?;
     let mut body = Vec::new();
     let mut read_chunk = |buffer: &mut [u8]| winhttp_read(&exchange.request, buffer);
     stream_body(
@@ -473,7 +490,7 @@ pub fn http_download_with_progress(
 ) -> Result<u64, DownloadError> {
     let session = session(user_agent, timeout)?;
     let exchange = fetch(&session, url)?;
-    let total = content_length(&exchange.request);
+    let total = content_length(&exchange.request)?;
     let mut progress = progress;
     let mut read_chunk = |buffer: &mut [u8]| winhttp_read(&exchange.request, buffer);
     copy_to_file(
@@ -507,6 +524,9 @@ mod tests {
         for url in [
             "http://api.github.com/repos",
             "https://",
+            "https://github.com/x#fragment",
+            "https://github.com/x y",
+            "https://github.com/x\\file",
             "https://user@github.com/x",
             "https://github.com:443/x",
             "https://git hub.com/x",
@@ -757,5 +777,82 @@ mod tests {
             .expect("absolute same-origin hop"),
             "https://github.com/5wi5wi/RBU-Rust-Bulk-Uninstaller/releases/download/v0.4.0/rbu.zip"
         );
+    }
+
+    #[test]
+    fn loopback_stream_rejects_truncation_and_accepts_complete_retry() {
+        use std::net::{TcpListener, TcpStream};
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("download");
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        for length in [2, 4] {
+            let mut sender = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+            let (mut reader, _) = listener.accept().unwrap();
+            reader
+                .set_read_timeout(Some(Duration::from_secs(3)))
+                .unwrap();
+            sender.write_all(&b"data"[..length]).unwrap();
+            drop(sender);
+            let result = copy_to_file(
+                &mut |buf| reader.read(&mut buf[..1]).map_err(Win32Error::from),
+                &path,
+                4,
+                8,
+                &|| false,
+                &mut |_, _| {},
+            );
+            if length == 2 {
+                assert!(result.is_err());
+                assert!(!path.exists());
+            } else {
+                assert_eq!(result.unwrap(), 4);
+                assert_eq!(std::fs::read(&path).unwrap(), b"data");
+            }
+        }
+    }
+
+    #[test]
+    fn local_transport_validates_each_hop_before_requesting_it() {
+        let cdn = "https://objects.githubusercontent.com/asset/1";
+        let mut calls = Vec::new();
+        fetch_with(
+            RELEASE_URL,
+            |url| {
+                calls.push(url.to_owned());
+                Ok(((), if url == RELEASE_URL { 302 } else { 200 }))
+            },
+            |_| Ok(cdn.into()),
+        )
+        .unwrap();
+        assert_eq!(calls, [RELEASE_URL, cdn]);
+        for status in [302, 503] {
+            let mut count = 0;
+            let response = fetch_with(
+                RELEASE_URL,
+                |_| {
+                    count += 1;
+                    Ok(((), status))
+                },
+                |_| Ok("https://example.invalid/file".into()),
+            );
+            assert!(response.is_err());
+            assert_eq!(count, 1);
+        }
+    }
+
+    #[test]
+    fn header_probe_preserves_transport_errors() {
+        let fail = |code| {
+            Err(Win32Error::Windows {
+                code,
+                message: "probe".into(),
+            })
+        };
+        assert_eq!(parse_length(fail(12150)).unwrap(), 0);
+        assert!(matches!(
+            parse_length(fail(5)),
+            Err(Win32Error::Windows { code: 5, .. })
+        ));
+        assert!(parse_length(Ok("unknown".into())).is_err());
     }
 }

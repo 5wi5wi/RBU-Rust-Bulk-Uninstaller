@@ -4,6 +4,22 @@ use super::*;
 use rbu_core::QueueEvent;
 
 impl RbuApp {
+    // The full inventory starts a new snapshot. Lazy component reports share
+    // its (provider, message) keys until the next complete inventory arrives.
+    fn extend_failures(&mut self, incoming: Vec<ProviderFailure>) {
+        for failure in incoming {
+            if !self.provider_failures.contains(&failure) {
+                self.provider_failures.push(failure);
+            }
+        }
+    }
+
+    pub(super) fn warn_once(&mut self, message: String) {
+        if !self.warnings.contains(&message) {
+            self.warnings.push(message);
+        }
+    }
+
     /// Returns the completion cue once for a non-dry-run finished queue.
     fn completion_decision(&mut self, event: &QueueEvent) -> Option<rbu_win32::NotifyDecision> {
         match event {
@@ -62,18 +78,18 @@ impl RbuApp {
                     self.pending_storage.clear();
                     self.windows_features_loading = false;
                     self.windows_updates_loading = false;
-                    if self.scanning
-                        || self.startup.loading
-                        || self.startup.busy
-                        || self.startup.batch_pending
-                    {
-                        self.scanning = false;
-                        self.startup.loading = false;
-                        self.startup.busy = false;
-                        self.startup.batch_pending = false;
-                        self.set_error("The engine worker is not running.");
+                    if self.worker_lost {
+                        break;
                     }
-                    break;
+                    self.worker_lost = true;
+                    self.engine_ready = false;
+                    self.exit = ExitChoice::Stay;
+                    let message =
+                        "The engine worker stopped. Restart RBU before continuing.".to_owned();
+                    if self.wizard.open || self.wizard.operation_pending() {
+                        self.wizard.worker_failed(message.clone());
+                    }
+                    GuiEvent::OperationFailed(message)
                 }
             };
             match event {
@@ -88,7 +104,9 @@ impl RbuApp {
                     // History arrives separately via HistoryLoaded, loaded by
                     // the worker so this thread does no filesystem I/O.
                     self.persist = Some(PersistService::spawn(state_path));
-                    self.warnings.extend(warnings);
+                    for warning in warnings {
+                        self.warn_once(warning);
+                    }
                     self.elevated = elevated;
                     self.engine_ready = true;
                     if let Some(restore) = &self.pending_restore {
@@ -125,13 +143,16 @@ impl RbuApp {
                 GuiEvent::AppsLoaded(report) => {
                     let count = report.apps.len();
                     self.apps_loaded = true;
-                    self.provider_failures = report.failures;
+                    self.provider_failures.clear();
+                    self.extend_failures(report.failures);
                     self.model.set_apps(report.apps);
-                    restart::apply_after_scan(
+                    if let Some(message) = restart::apply_after_scan(
                         &mut self.model,
                         &mut self.wizard,
                         &mut self.pending_restore,
-                    );
+                    ) {
+                        self.set_error(message);
+                    }
                     // A rescan may have changed install owners: relink the
                     // already-loaded startup entries before the prefetch below.
                     self.refresh_startup_links();
@@ -189,7 +210,7 @@ impl RbuApp {
                         }
                         _ => {}
                     }
-                    self.provider_failures.extend(report.failures);
+                    self.extend_failures(report.failures);
                     self.model.set_apps(report.apps);
                     self.refresh_startup_links();
                     self.icons
@@ -216,7 +237,7 @@ impl RbuApp {
                     self.history = Some(history);
                     if initial {
                         if let Some(warning) = warning {
-                            self.warnings.push(warning);
+                            self.warn_once(warning);
                         }
                     }
                     // A reloaded file starts at generation zero again, so the
@@ -366,10 +387,15 @@ impl RbuApp {
                         self.set_error(message);
                     }
                 }
-                GuiEvent::Queue(event) => {
+                GuiEvent::QueueFinished(id, summary, scanning) => {
+                    if !self.wizard.queue_running || self.wizard.run_id != id {
+                        continue;
+                    }
+                    let event = rbu_core::QueueEvent::Finished { summary };
                     let notify = self.completion_decision(&event);
-                    if self.wizard.open {
-                        self.wizard.apply_event(event);
+                    self.wizard.apply_event(event);
+                    if scanning {
+                        self.wizard.on_leftover_scanning();
                     }
                     if let Some(decision) = notify {
                         rbu_win32::notify_uninstall_complete(
@@ -379,8 +405,22 @@ impl RbuApp {
                         );
                     }
                 }
-                GuiEvent::UninstallFailed(message) => {
-                    self.wizard.on_leftover_failure(message);
+                GuiEvent::Queue(id, event) => {
+                    if !self.wizard.queue_running || self.wizard.run_id != id {
+                        continue;
+                    }
+                    let _ = self.completion_decision(&event);
+                    self.wizard.apply_event(event);
+                }
+                GuiEvent::ForceReviewed { request, result } => {
+                    if self.wizard.force_request == Some(request) && self.wizard.is_force() {
+                        self.wizard.force_review = Some(result);
+                    }
+                }
+                GuiEvent::UninstallFailed(id, message) => {
+                    if self.wizard.queue_running && self.wizard.run_id == id {
+                        self.wizard.worker_failed(message);
+                    }
                 }
                 GuiEvent::HookAppFailed {
                     app_id,
@@ -400,9 +440,6 @@ impl RbuApp {
                     } else {
                         tracing::info!(message, "uninstall hook message");
                     }
-                }
-                GuiEvent::LeftoverScanning => {
-                    self.wizard.on_leftover_scanning();
                 }
                 GuiEvent::LeftoversReady {
                     candidates,
@@ -690,7 +727,7 @@ impl RbuApp {
                 GuiEvent::UpdateFailed(message) => {
                     self.update_ui.on_failed(message);
                 }
-                GuiEvent::UpdateApplied => {
+                GuiEvent::UpdateHandedOff => {
                     // The updater owns the binaries now; exit before it replaces them.
                     self.flush_persist(true);
                     ctx.send_viewport_cmd(egui::ViewportCommand::Close);
@@ -774,7 +811,7 @@ mod tests {
         let (event_tx, event_rx) = std::sync::mpsc::channel::<GuiEvent>();
         let (requests, _request_rx) = std::sync::mpsc::channel::<IconRequest>();
         let (_result_tx, results) = std::sync::mpsc::channel::<IconResult>();
-        let (_update_tx, update_rx) = std::sync::mpsc::channel::<UpdateInfo>();
+        let (_update_tx, update_rx) = std::sync::mpsc::channel::<crate::update::CheckResult>();
         let app = RbuApp {
             model: Default::default(),
             theme: ThemeSetting::System,
@@ -803,6 +840,8 @@ mod tests {
             scanning: false,
             scan_cancel: rbu_core::CancellationToken::new(),
             engine_ready: false,
+            exit: crate::app::ExitChoice::Stay,
+            worker_lost: false,
             elevated: false,
             warnings: Vec::new(),
             provider_failures: Vec::new(),
@@ -1429,6 +1468,42 @@ mod tests {
     }
 
     #[test]
+    fn warnings_deduplicate_within_one_inventory_only() {
+        let ctx = egui::Context::default();
+        let (mut app, tx) = test_app(&ctx);
+        let failure = |name: &str| rbu_core::ProviderFailure {
+            provider: name.into(),
+            message: "busy".into(),
+        };
+        let report = |failures| rbu_core::DiscoveryReport {
+            apps: vec![],
+            failures,
+        };
+        tx.send(GuiEvent::AppsLoaded(report(vec![
+            failure("A"),
+            failure("A"),
+        ])))
+        .unwrap();
+        for _ in 0..2 {
+            tx.send(GuiEvent::WindowsComponentsLoaded {
+                source: AppSource::WindowsFeature,
+                report: report(vec![failure("A"), failure("B")]),
+            })
+            .unwrap();
+        }
+        app.drain_events(&ctx);
+        assert_eq!(app.provider_failures, vec![failure("A"), failure("B")]);
+        tx.send(GuiEvent::ScanStarted).unwrap();
+        tx.send(GuiEvent::AppsLoaded(report(vec![failure("A")])))
+            .unwrap();
+        app.drain_events(&ctx);
+        assert_eq!(app.provider_failures, vec![failure("A")]);
+        app.warn_once("configuration".into());
+        app.warn_once("configuration".into());
+        assert_eq!(app.warnings, ["configuration"]);
+    }
+
+    #[test]
     fn apps_loaded_prefetches_startup_once_and_tab_switch_does_not_double_load() {
         let ctx = egui::Context::default();
         let (mut app, event_tx, command_rx) = test_app_with_commands(&ctx);
@@ -2037,6 +2112,41 @@ mod tests {
         assert!(command_rx.try_recv().is_err());
     }
 
+    #[test]
+    fn preset_skips_protected_apps_even_if_previously_selected() {
+        let (mut app, _, _) = test_app_with_commands(&egui::Context::default());
+        app.model.set_apps(vec![
+            AppEntry::new("x", "X", AppSource::Registry),
+            AppEntry::new("y", "Y", AppSource::Registry),
+        ]);
+        app.model.set_protected(["x".to_string()].into());
+        app.model.selected.insert("y".into());
+        for ids in [vec!["x", "y"], vec!["x"]] {
+            let preset = rbu_core::RbulPreset {
+                version: 1,
+                name: None,
+                filters: Default::default(),
+                apps: ids
+                    .iter()
+                    .map(|id| rbu_core::PresetApp {
+                        id: id.to_string(),
+                        name: id.to_string(),
+                        publisher: None,
+                        source: None,
+                    })
+                    .collect(),
+            };
+            let resolution = rbu_core::resolve_preset(&preset, &app.model.apps);
+            app.apply_loaded_preset(crate::ui::presets_modal::LoadedPreset::from_rbul(
+                preset, resolution,
+            ));
+            assert!(!app.model.selected.contains("x"));
+            assert_eq!(app.model.selected.len(), ids.len() - 1);
+            let (queued, skipped) = app.model.uninstall_candidates();
+            assert_eq!(queued.len(), app.model.selected.len());
+            assert!(skipped.is_empty());
+        }
+    }
     #[test]
     fn applying_preset_selects_only_unambiguous_matches_and_warns_about_ambiguity() {
         let ctx = egui::Context::default();
@@ -2660,6 +2770,80 @@ mod tests {
             command_rx.try_recv().is_err(),
             "one request per inspector focus"
         );
+    }
+
+    #[test]
+    fn close_button_and_alt_f4_defer_shutdown_until_the_queue_finishes() {
+        let ctx = egui::Context::default();
+        for native in [true, false] {
+            let (mut app, tx, commands) = test_app_with_commands(&ctx);
+            app.wizard.open = true;
+            app.wizard.queue_running = true;
+            app.wizard.run_id = 2;
+            if !native {
+                app.request_exit();
+            }
+            let output = ctx.run_ui(egui::RawInput::default(), |ui| {
+                assert!(!app.handle_exit(ui.ctx(), native));
+            });
+            assert_eq!(app.exit, ExitChoice::Ask);
+            if native {
+                assert!(output.viewport_output.values().any(|v| v
+                    .commands
+                    .iter()
+                    .any(|c| matches!(c, egui::ViewportCommand::CancelClose))));
+            }
+            assert!(commands.try_recv().is_err());
+            app.exit = ExitChoice::Stay;
+            assert!(!app.handle_exit(&ctx, false));
+            app.abort_and_wait();
+            assert!(matches!(
+                commands.try_recv(),
+                Ok(GuiCommand::QueueControl(rbu_core::QueueControl::Abort))
+            ));
+            tx.send(GuiEvent::QueueFinished(1, Default::default(), false))
+                .unwrap();
+            app.drain_events(&ctx);
+            assert!(app.wizard.queue_running);
+            assert!(!app.handle_exit(&ctx, false));
+            tx.send(GuiEvent::QueueFinished(2, Default::default(), false))
+                .unwrap();
+            app.drain_events(&ctx);
+            assert!(app.handle_exit(&ctx, false));
+        }
+    }
+
+    #[test]
+    fn lost_worker_releases_queue_and_all_wizard_modes() {
+        let ctx = egui::Context::default();
+        for mode in 0..4 {
+            let (mut app, tx) = test_app(&ctx);
+            match mode {
+                0 => app.wizard.open = true,
+                1 => {
+                    app.wizard.open = true;
+                    app.wizard.set_mode(UninstallMode::Force);
+                }
+                2 => app.wizard.open_startup_review("demo".into()),
+                _ => app.wizard.open_finder(),
+            }
+            app.wizard.queue_running = mode < 2;
+            app.wizard.cleanup_pending = mode == 2;
+            app.wizard.leftover_scanning = mode == 3;
+            app.wizard.apply_event(QueueEvent::AppAwaitingKillConsent {
+                request_id: 1,
+                requested_at: Instant::now(),
+                app_id: "demo".into(),
+                display_name: "Demo".into(),
+                processes: vec![],
+                timeout_ms: 5000,
+            });
+            drop(tx);
+            app.drain_events(&ctx);
+            assert!(!app.operation_pending());
+            assert!(app.wizard.error.is_some() && app.wizard.consent.is_empty());
+            assert!(app.status.as_ref().unwrap().error);
+        }
     }
 
     #[test]

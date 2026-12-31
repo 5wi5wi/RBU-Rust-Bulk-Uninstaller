@@ -9,8 +9,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use crate::command::{
-    normalize_msiexec_uninstall_switch, parse_command, quiet_override_tokens,
-    validate_uninstall_command, CommandArgument, CommandSpec,
+    normalize_msiexec_uninstall_switch, quiet_override_tokens, validate_uninstall_command,
+    CommandArgument, CommandSpec,
 };
 use crate::hooks::{run_hook_cancellable, validate_hook, HookConfig, HookPhase};
 use crate::model::{AppEntry, AppSource, InstallerType};
@@ -20,8 +20,8 @@ use crate::runner::events::{
     QueueControl, QueueEvent, QueueEvents, QueueItemStatus, QueueResult, QueueSummary,
 };
 use crate::runner::process::{
-    AppxRemover, CancelSignal, CancellationToken, LockingProcess, ProcessControl, ProcessLauncher,
-    ProcessOutcome, RunnerError, Sleeper,
+    AppxRemover, CancelSignal, CancellationToken, ProcessControl, ProcessLauncher, ProcessOutcome,
+    RunnerError, Sleeper,
 };
 use crate::util::normalize_path_key;
 
@@ -29,47 +29,29 @@ const POLL_INTERVAL: Duration = Duration::from_millis(250);
 const CONSENT_POLL: Duration = Duration::from_millis(50);
 const MAX_MANUAL_RETRIES: u32 = 3;
 
-/// Argument names that mark a vendor uninstaller as silent. Prefixes (`-`, `/`)
-/// and casing are normalized by [`is_silent_argument`] before matching.
-const SILENT_FLAGS: &[&str] = &[
-    "s",
-    "silent",
-    "quiet",
-    "q",
-    "qn",
-    "qb",
-    "passive",
-    "verysilent",
-    "norestart",
-    "noupdate",
-    "noreboot",
-    "noinstall",
-    "nolicensetool",
-    "suppressmsgboxes",
-    "suppressprompt",
-    "silentuninstall",
-    "uninstallsilent",
-    "hideui",
-    "h",
-    "sall",
-    "force-uninstall",
-];
-
-fn is_silent_argument(argument: &str) -> bool {
-    let token = argument.trim_matches(|ch: char| ch == '"' || ch == '\'');
-    let bare = token.trim_start_matches(['-', '/']);
-    // NSIS is case-sensitive about its slash switch; `-s` remains the
-    // case-insensitive Squirrel/Electron silent flag.
-    if token.starts_with('/') && bare.eq_ignore_ascii_case("s") {
-        return bare == "S";
+/// Only switches understood by this installer count towards queue ordering.
+fn is_silent_argument(kind: InstallerType, argument: &str) -> bool {
+    let arg = argument.trim_matches('"');
+    match kind {
+        InstallerType::Nsis => arg == "/S",
+        InstallerType::InnoSetup => ["/silent", "/verysilent"]
+            .iter()
+            .any(|s| arg.eq_ignore_ascii_case(s)),
+        InstallerType::Squirrel => arg == "-s" || arg == "--silent",
+        InstallerType::Burn => ["/quiet", "-quiet", "/q", "-q"]
+            .iter()
+            .any(|s| arg.eq_ignore_ascii_case(s)),
+        InstallerType::Winget => matches!(arg, "--silent" | "-h"),
+        InstallerType::Chocolatey => matches!(arg, "--yes" | "-y"),
+        InstallerType::Msi => ["/qn", "/quiet"]
+            .iter()
+            .any(|s| arg.eq_ignore_ascii_case(s)),
+        _ => false,
     }
-    let lowered = token.to_ascii_lowercase();
-    let lowered = lowered.trim_start_matches(['-', '/']);
-    SILENT_FLAGS.iter().any(|flag| {
-        lowered == *flag
-            || lowered.starts_with(&format!("{flag}="))
-            || lowered.starts_with(&format!("{flag}:"))
-    })
+}
+
+fn uses_msi_lane(app: &AppEntry) -> bool {
+    quirks::infer_installer_type(app) == InstallerType::Msi
 }
 
 /// Stable launch orders for a queue, with interactive work first.
@@ -81,51 +63,31 @@ pub fn plan_queue_orders(
     options: &UninstallOptions,
     fs: &dyn FileSystem,
 ) -> Vec<usize> {
-    fn silent_tokens(app: &AppEntry, options: &UninstallOptions) -> Option<String> {
-        if !options.quiet {
-            return None;
-        }
-        match options
-            .quiet_overrides
-            .get(&app.id)
-            .and_then(|extra| quiet_override_tokens(extra).ok())
-        {
-            Some(tokens) if !tokens.is_empty() => Some(tokens.join(" ")),
-            _ => None,
-        }
-    }
-
     fn is_loud(app: &AppEntry, options: &UninstallOptions, fs: &dyn FileSystem) -> bool {
-        if quirks::infer_installer_type(app) == InstallerType::Msi
+        if uses_msi_lane(app)
             || app
                 .uninstaller_command()
                 .is_some_and(crate::util::is_launcher_protocol)
         {
             return false;
         }
-        let override_tokens = silent_tokens(app, options);
-        let commands = if options.quiet {
-            [
-                app.quiet_uninstall_string.as_deref(),
-                app.uninstall_string.as_deref(),
-            ]
-        } else {
-            [app.uninstall_string.as_deref(), None]
+        let kind = quirks::infer_installer_type(app);
+        let Ok((spec, _)) = effective_command(app, options, fs) else {
+            return true;
         };
-        commands
-            .into_iter()
-            .flatten()
-            .find(|value| !value.trim().is_empty())
-            .is_none_or(|raw| {
-                let parsed = parse_command(raw, fs);
-                let silent = override_tokens.is_some()
-                    || (!parsed.arguments.is_empty()
-                        && parsed
-                            .arguments
-                            .iter()
-                            .any(|argument| is_silent_argument(argument)));
-                !silent
-            })
+        let has = |flag: &str| {
+            spec.arguments
+                .iter()
+                .any(|arg| arg.as_str().eq_ignore_ascii_case(flag))
+        };
+        let silent = spec
+            .arguments
+            .iter()
+            .any(|arg| is_silent_argument(kind, arg.as_str()))
+            || (quirks::resolve_quirk(app).is_some_and(|rule| rule.id == "chromium")
+                && has("--uninstall")
+                && has("--force-uninstall"));
+        !silent
     }
 
     let mut loud = Vec::new();
@@ -146,6 +108,8 @@ pub fn plan_queue_orders(
 pub struct UninstallOptions {
     pub dry_run: bool,
     pub quiet: bool,
+    /// Reject interactive fallback when the caller requires a silent run.
+    pub silent_only: bool,
     pub create_restore_point: bool,
     pub parallel_non_msi: usize,
     pub timeout: Duration,
@@ -166,6 +130,7 @@ impl Default for UninstallOptions {
         Self {
             dry_run: false,
             quiet: true,
+            silent_only: false,
             create_restore_point: true,
             parallel_non_msi: 1,
             timeout: Duration::from_secs(15 * 60),
@@ -241,7 +206,7 @@ impl UninstallQueue {
             cancellation: CancellationToken::new(),
             skip_current: AtomicBool::new(false),
             skipped: Mutex::new(HashSet::new()),
-            consents: Mutex::new(HashSet::new()),
+            consents: Mutex::new(HashMap::new()),
             retry_requests: Mutex::new(Vec::new()),
             manual_retries: Mutex::new(HashMap::new()),
             retry_queued: Mutex::new(HashSet::new()),
@@ -275,8 +240,9 @@ impl UninstallQueue {
             return shared.finish(&apps, false);
         }
 
-        let executable = apps.iter().any(has_executable_work);
-        if options.create_restore_point && executable {
+        if options.create_restore_point
+            && apps.iter().any(|app| planned_action(app, &shared).is_ok())
+        {
             shared.emit(QueueEvent::RestorePointCreating);
             let description = format!("rbu: uninstall {} application(s)", apps.len());
             match shared.deps.restore_points.create(&description) {
@@ -319,25 +285,12 @@ fn unsupported_launcher_protocol(app: &AppEntry) -> Option<&'static str> {
     }
 }
 
-fn has_executable_work(app: &AppEntry) -> bool {
-    if app.source == AppSource::AppX || app.installer_type == InstallerType::AppX {
-        return true;
-    }
-    app.uninstall_string
-        .as_deref()
-        .is_some_and(|value| !value.trim().is_empty())
-        || app
-            .quiet_uninstall_string
-            .as_deref()
-            .is_some_and(|value| !value.trim().is_empty())
-}
-
 fn run_parallel(shared: &Arc<Shared>, apps: &[AppEntry], order: &[usize]) {
     let mut msi = VecDeque::new();
     let mut others = VecDeque::new();
     for &index in order {
         let app = &apps[index];
-        if quirks::infer_installer_type(app) == InstallerType::Msi {
+        if uses_msi_lane(app) {
             msi.push_back(index);
         } else {
             others.push_back(index);
@@ -582,46 +535,24 @@ fn run_one_inner(shared: &Arc<Shared>, index: usize, app: &AppEntry, token: &Can
         return;
     }
 
-    if let Some(reason) = unsupported_launcher_protocol(app) {
-        let result = result_for(app, QueueItemStatus::Skipped, 0, Some(reason.into()));
-        finish_result(shared, index, result);
-        return;
-    }
-
-    if app.source.requires_elevation() && !shared.deps.elevated && !shared.options.dry_run {
-        let label = match app.source {
-            AppSource::WindowsFeature => "Windows feature removal",
-            AppSource::WindowsUpdate => "Windows update removal",
-            _ => "This uninstall",
-        };
-        let result = result_for(
-            app,
-            QueueItemStatus::Skipped,
-            0,
-            Some(format!(
-                "{label} requires Administrator privileges: restart RBU as administrator"
-            )),
-        );
-        finish_result(shared, index, result);
-        return;
-    }
-
-    if app.source == AppSource::AppX || app.installer_type == InstallerType::AppX {
-        if let Err(message) = run_pre_hook(shared, app, token) {
-            let result = pre_hook_failure_result(shared, app, message);
-            finish_result(shared, index, result);
+    let (mut command, interactive) = match planned_action(app, shared) {
+        Ok(PlannedAction::Native(command, interactive)) => (command, interactive),
+        Ok(PlannedAction::Appx) => {
+            if let Err(message) = run_pre_hook(shared, app, token) {
+                let result = pre_hook_failure_result(shared, app, message);
+                finish_result(shared, index, result);
+                return;
+            }
+            shared.mark_hook_ran(&app.id);
+            run_appx(shared, index, app, token);
             return;
         }
-        shared.mark_hook_ran(&app.id);
-        run_appx(shared, index, app, token);
-        return;
-    }
-
-    let (mut command, interactive) = match command_for(app, shared) {
-        Ok(value) => value,
         Err(message) => {
-            let result = result_for(app, QueueItemStatus::Skipped, 0, Some(message));
-            finish_result(shared, index, result);
+            finish_result(
+                shared,
+                index,
+                result_for(app, QueueItemStatus::Skipped, 0, Some(message)),
+            );
             return;
         }
     };
@@ -676,7 +607,6 @@ fn run_one_inner(shared: &Arc<Shared>, index: usize, app: &AppEntry, token: &Can
     } else {
         shared.options.max_retries + 1
     };
-    let mut last_code = None;
 
     loop {
         shared.poll_controls();
@@ -701,6 +631,19 @@ fn run_one_inner(shared: &Arc<Shared>, index: usize, app: &AppEntry, token: &Can
             return;
         }
 
+        // The pre-hook or an earlier attempt may have changed the registration.
+        if app.originals.is_some() && app.registry_key.is_some() {
+            if let Err(message) =
+                crate::providers::registry::verify_registration(app, shared.deps.registry.as_ref())
+            {
+                finish_result(
+                    shared,
+                    index,
+                    result_for(app, QueueItemStatus::Unconfirmed, attempt, Some(message)),
+                );
+                return;
+            }
+        }
         attempt += 1;
         shared.emit(QueueEvent::AppStarted {
             app_id: app.id.clone(),
@@ -712,41 +655,41 @@ fn run_one_inner(shared: &Arc<Shared>, index: usize, app: &AppEntry, token: &Can
         shared.mark_hook_ran(&app.id);
         match run_process(shared, &app.id, &command, token) {
             Ok(RunOutcome::Exited(code)) => {
-                last_code = Some(code);
                 let disposition = quirks::classify_exit(quirk, code);
                 let failure = match disposition {
                     ExitDisposition::Success
                     | ExitDisposition::Reboot
                     | ExitDisposition::Cancelled => {
-                        if disposition == ExitDisposition::Success {
-                            if let Some(grace) = quirk
-                                .map(|rule| rule.process_behavior.async_detach_grace)
-                                .filter(|grace| !grace.is_zero())
-                            {
-                                let _ = wait_for_removal(
-                                    shared,
-                                    app,
-                                    grace,
-                                    known_uninstaller.as_deref(),
-                                );
+                        let status = match disposition {
+                            ExitDisposition::Success => {
+                                let grace = quirk
+                                    .map(|rule| rule.process_behavior.async_detach_grace)
+                                    .unwrap_or_default();
+                                // An exact key disappearing after a successful process can confirm
+                                // removal even when another product keeps a shared installer.
+                                let evidence = if app.registry_key.is_some() {
+                                    None
+                                } else {
+                                    known_uninstaller.as_deref()
+                                };
+                                let removed = if has_removal_signal(app, evidence) {
+                                    wait_for_removal(shared, app, grace, evidence)
+                                } else {
+                                    true
+                                };
                                 if shared.aborted() {
-                                    let result = result_for(
-                                        app,
-                                        QueueItemStatus::Cancelled,
-                                        attempt,
-                                        Some("queue aborted".into()),
-                                    );
-                                    finish_result(shared, index, result);
-                                    return;
+                                    QueueItemStatus::Cancelled
+                                } else if removed {
+                                    QueueItemStatus::Succeeded
+                                } else {
+                                    QueueItemStatus::Unconfirmed
                                 }
                             }
-                        }
-                        let status = match disposition {
-                            ExitDisposition::Success => QueueItemStatus::Succeeded,
                             ExitDisposition::Reboot => QueueItemStatus::RebootRequired,
                             _ => QueueItemStatus::Cancelled,
                         };
                         let message = match status {
+                            QueueItemStatus::Unconfirmed => Some("Process finished, but removal could not be confirmed. Cleanup deferred. Rescan Applications.".into()),
                             QueueItemStatus::RebootRequired => Some("reboot required".into()),
                             QueueItemStatus::Cancelled => {
                                 Some("uninstall cancelled by user or installer".into())
@@ -889,8 +832,7 @@ fn run_one_inner(shared: &Arc<Shared>, index: usize, app: &AppEntry, token: &Can
                     QueueItemStatus::Failed,
                     attempt,
                     Some("Terminated by user".into()),
-                )
-                .with_exit(last_code.unwrap_or(0));
+                );
                 finish_result(shared, index, result);
                 return;
             }
@@ -957,12 +899,6 @@ fn run_one_inner(shared: &Arc<Shared>, index: usize, app: &AppEntry, token: &Can
                     attempt,
                     Some(error.to_string()),
                 );
-                // A launch that never produced a process has no exit code; only
-                // report the last observed code when the installer actually ran.
-                let result = match last_code {
-                    Some(code) => result.with_exit(code),
-                    None => result,
-                };
                 finish_result(shared, index, result);
                 return;
             }
@@ -1066,10 +1002,54 @@ fn run_appx(shared: &Arc<Shared>, index: usize, app: &AppEntry, token: &Cancella
     }
 }
 
-fn command_for(app: &AppEntry, shared: &Shared) -> Result<(CommandSpec, bool), String> {
-    let override_tokens = if shared.options.quiet {
-        shared
-            .options
+enum PlannedAction {
+    Appx,
+    Native(CommandSpec, bool),
+}
+
+/// Resolve the same static blockers before either preview or execution.
+fn planned_action(app: &AppEntry, shared: &Shared) -> Result<PlannedAction, String> {
+    if let Some(reason) = unsupported_launcher_protocol(app) {
+        return Err(reason.into());
+    }
+    if app.source.requires_elevation() && !shared.deps.elevated {
+        let label = match app.source {
+            AppSource::WindowsFeature => "Windows feature removal",
+            AppSource::WindowsUpdate => "Windows update removal",
+            _ => "This uninstall",
+        };
+        return Err(format!(
+            "{label} requires Administrator privileges: restart RBU as administrator"
+        ));
+    }
+    if app.source == AppSource::AppX || app.installer_type == InstallerType::AppX {
+        return Ok(PlannedAction::Appx);
+    }
+    let (command, interactive) =
+        resolve_for_queue(app, &shared.options, shared.deps.fs.as_ref(), Some(shared))?;
+    if interactive && shared.options.silent_only {
+        return Err("no silent uninstall command".into());
+    }
+    Ok(PlannedAction::Native(command, interactive))
+}
+
+/// Resolve the same argv for user review and actual launch.
+pub fn effective_command(
+    app: &AppEntry,
+    options: &UninstallOptions,
+    fs: &dyn FileSystem,
+) -> Result<(CommandSpec, bool), String> {
+    resolve_for_queue(app, options, fs, None)
+}
+
+fn resolve_for_queue(
+    app: &AppEntry,
+    options: &UninstallOptions,
+    fs: &dyn FileSystem,
+    queue: Option<&Shared>,
+) -> Result<(CommandSpec, bool), String> {
+    let override_tokens = if options.quiet {
+        options
             .quiet_overrides
             .get(&app.id)
             .and_then(|extra| quiet_override_tokens(extra).ok())
@@ -1078,8 +1058,8 @@ fn command_for(app: &AppEntry, shared: &Shared) -> Result<(CommandSpec, bool), S
     } else {
         Vec::new()
     };
-    let (raw, interactive) = if shared.options.quiet {
-        let raw = quirks::quiet_command_base(app, shared.deps.fs.as_ref(), &override_tokens)
+    let (raw, interactive) = if options.quiet {
+        let raw = quirks::quiet_command_base(app, fs, &override_tokens)
             .ok_or_else(|| "no uninstall command".to_string())?;
         let interactive = app
             .quiet_uninstall_string
@@ -1096,13 +1076,13 @@ fn command_for(app: &AppEntry, shared: &Shared) -> Result<(CommandSpec, bool), S
         return Err("no uninstall command".into());
     };
 
-    let parsed = validate_uninstall_command(raw, shared.deps.fs.as_ref())
+    let parsed = validate_uninstall_command(raw, fs)
         .map_err(|error| format!("unsafe uninstall command: {error}"))?;
-    let parsed = if shared.options.quiet {
+    let parsed = if options.quiet {
         let mut normalized = normalize_msiexec_uninstall_switch(&parsed);
         if normalized.program != parsed.program {
-            normalized.program_exists = shared.deps.fs.exists(&normalized.program)
-                && !shared.deps.fs.is_dir(&normalized.program);
+            normalized.program_exists =
+                fs.exists(&normalized.program) && !fs.is_dir(&normalized.program);
         }
         normalized
     } else {
@@ -1112,7 +1092,7 @@ fn command_for(app: &AppEntry, shared: &Shared) -> Result<(CommandSpec, bool), S
         && parsed.program.components().count() > 1
         && !parsed.program.as_os_str().to_string_lossy().contains('%')
     {
-        if shared.uninstaller_was_removed(&parsed.program) {
+        if queue.is_some_and(|shared| shared.uninstaller_was_removed(&parsed.program)) {
             return Err("Already removed by earlier uninstall in this queue".into());
         }
         return Err(format!(
@@ -1124,8 +1104,8 @@ fn command_for(app: &AppEntry, shared: &Shared) -> Result<(CommandSpec, bool), S
     let working_directory = app
         .install_location
         .as_ref()
-        .filter(|path| shared.deps.fs.is_dir(path))
-        .cloned();
+        .and_then(|path| crate::safety::checked_local_path(fs, path).ok())
+        .filter(|path| fs.is_dir(path));
     let mut spec = CommandSpec::from_parsed(&parsed);
     spec.working_directory = working_directory;
     // Quiet overrides only make sense for a silent run: the user is supplying
@@ -1133,7 +1113,7 @@ fn command_for(app: &AppEntry, shared: &Shared) -> Result<(CommandSpec, bool), S
     // straight into argv, never through a shell, and they turn the interactive
     // fallback into a silent invocation.
     let mut overridden = false;
-    if shared.options.quiet && !override_tokens.is_empty() {
+    if options.quiet && !override_tokens.is_empty() {
         spec.push_arguments(override_tokens);
         overridden = true;
     }
@@ -1275,7 +1255,14 @@ fn is_system_uninstaller(path: &Path) -> bool {
     path.file_name()
         .and_then(|name| name.to_str())
         .is_some_and(|name| {
-            name.eq_ignore_ascii_case("msiexec.exe") || name.eq_ignore_ascii_case("msiexec")
+            let stem = name
+                .strip_suffix(".exe")
+                .or_else(|| name.strip_suffix(".EXE"))
+                .unwrap_or(name);
+            matches!(
+                stem.to_ascii_lowercase().as_str(),
+                "msiexec" | "dism" | "wusa" | "winget" | "choco" | "scoop"
+            )
         })
 }
 
@@ -1349,7 +1336,7 @@ fn removal_verified(
         uninstaller.filter(|path| !path.as_os_str().is_empty() && !is_system_uninstaller(path))
     {
         checked = true;
-        if fs.exists(path) {
+        if fs.may_exist(path) {
             return false;
         }
     }
@@ -1357,29 +1344,14 @@ fn removal_verified(
 }
 
 fn dry_run_result(app: &AppEntry, shared: &Shared) -> QueueResult {
-    if let Some(reason) = unsupported_launcher_protocol(app) {
-        return result_for(app, QueueItemStatus::DryRun, 0, Some(reason.into()));
-    }
-    if app.source == AppSource::AppX || app.installer_type == InstallerType::AppX {
-        return result_for(
-            app,
-            QueueItemStatus::DryRun,
-            0,
-            Some(format!(
-                "RemovePackageAsync({})",
-                app.id.trim_start_matches("appx:")
-            )),
-        );
-    }
-    match command_for(app, shared) {
-        Ok((command, _)) => result_for(
-            app,
-            QueueItemStatus::DryRun,
-            0,
-            Some(command.command_line()),
-        ),
-        Err(message) => result_for(app, QueueItemStatus::DryRun, 0, Some(message)),
-    }
+    let message = match planned_action(app, shared) {
+        Ok(PlannedAction::Appx) => {
+            format!("RemovePackageAsync({})", app.id.trim_start_matches("appx:"))
+        }
+        Ok(PlannedAction::Native(command, _)) => command.command_line(),
+        Err(reason) => return result_for(app, QueueItemStatus::Skipped, 0, Some(reason)),
+    };
+    result_for(app, QueueItemStatus::DryRun, 0, Some(message))
 }
 
 fn result_for(
@@ -1391,7 +1363,7 @@ fn result_for(
     QueueResult {
         app_id: app.id.clone(),
         display_name: app.display_name.clone(),
-        installer_type: app.installer_type,
+        installer_type: quirks::infer_installer_type(app),
         status,
         exit_code: None,
         attempts,
@@ -1425,7 +1397,7 @@ struct Shared {
     cancellation: CancellationToken,
     skip_current: AtomicBool,
     skipped: Mutex<HashSet<String>>,
-    consents: Mutex<HashSet<String>>,
+    consents: Mutex<HashMap<(String, u64), bool>>,
     retry_requests: Mutex<Vec<String>>,
     manual_retries: Mutex<HashMap<String, u32>>,
     retry_queued: Mutex<HashSet<usize>>,
@@ -1473,8 +1445,13 @@ impl Shared {
                 Ok(QueueControl::SkipApp { app_id }) => {
                     lock(&self.skipped).insert(app_id);
                 }
-                Ok(QueueControl::AllowKill { app_id }) => {
-                    lock(&self.consents).insert(app_id);
+                Ok(QueueControl::AllowKill { app_id, request_id }) => {
+                    lock(&self.consents)
+                        .entry((app_id, request_id))
+                        .or_insert(true);
+                }
+                Ok(QueueControl::DenyKill { app_id, request_id }) => {
+                    lock(&self.consents).insert((app_id, request_id), false);
                 }
                 Ok(QueueControl::Retry { app_id }) => {
                     lock(&self.retry_requests).push(app_id);
@@ -1520,7 +1497,7 @@ impl Shared {
                 continue;
             };
             let app = &apps[app_index];
-            let is_msi = app.installer_type == InstallerType::Msi;
+            let is_msi = uses_msi_lane(app);
             if lane_msi.is_some_and(|want_msi| want_msi != is_msi) {
                 index += 1;
                 continue;
@@ -1653,13 +1630,18 @@ impl Shared {
     /// of the terminal `AppFinished` event, so the wizard never counts one app
     /// twice.
     fn acquire_locks(&self, app: &AppEntry) -> Result<bool, String> {
-        let Some(location) = app.install_location.as_ref() else {
+        let Some(location) = app
+            .install_location
+            .as_ref()
+            .and_then(|p| crate::safety::checked_local_path(self.deps.fs.as_ref(), p).ok())
+            .filter(|p| self.deps.fs.is_dir(p))
+        else {
             return Ok(false);
         };
         let processes = self
             .deps
             .process_control
-            .find_locking(location)
+            .find_locking(&location)
             .map_err(|error| format!("could not inspect locking processes: {error}"))?;
         if processes.is_empty() {
             return Ok(true);
@@ -1668,7 +1650,12 @@ impl Shared {
         let kill = if self.options.auto_kill_locking_processes {
             true
         } else {
+            static REQUESTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+            let request_id = REQUESTS.fetch_add(1, Ordering::Relaxed);
+            let requested_at = Instant::now();
             self.emit(QueueEvent::AppAwaitingKillConsent {
+                request_id,
+                requested_at,
                 app_id: app.id.clone(),
                 display_name: app.display_name.clone(),
                 processes: processes.clone(),
@@ -1678,7 +1665,7 @@ impl Shared {
                     .as_millis()
                     .min(u128::from(u64::MAX)) as u64,
             });
-            match self.wait_for_consent(app, &processes) {
+            match self.wait_for_consent(app, request_id, requested_at) {
                 Consent::Allowed => true,
                 Consent::Skipped | Consent::TimedOut | Consent::Aborted => {
                     return Err("locking processes were not released".into());
@@ -1692,7 +1679,7 @@ impl Shared {
                 processes: processes.clone(),
             });
             for process in processes {
-                if let Err(error) = self.deps.process_control.terminate(process.pid) {
+                if let Err(error) = self.deps.process_control.terminate(&process) {
                     return Err(format!(
                         "could not terminate {} ({}): {error}",
                         process.name, process.pid
@@ -1703,7 +1690,7 @@ impl Shared {
         let remaining = self
             .deps
             .process_control
-            .find_locking(location)
+            .find_locking(&location)
             .map_err(|error| format!("could not inspect locking processes: {error}"))?;
         if !remaining.is_empty() {
             return Err("locking processes were not released".into());
@@ -1711,8 +1698,8 @@ impl Shared {
         Ok(true)
     }
 
-    fn wait_for_consent(&self, app: &AppEntry, _processes: &[LockingProcess]) -> Consent {
-        let started = Instant::now();
+    fn wait_for_consent(&self, app: &AppEntry, request_id: u64, started: Instant) -> Consent {
+        let key = (app.id.clone(), request_id);
         loop {
             self.poll_controls();
             if self.aborted() {
@@ -1722,11 +1709,16 @@ impl Shared {
             if skip_current || self.is_skipped(&app.id) {
                 return Consent::Skipped;
             }
-            if lock(&self.consents).remove(&app.id) {
-                return Consent::Allowed;
-            }
+            let decision = lock(&self.consents).remove(&key);
             if started.elapsed() >= self.options.consent_timeout {
                 return Consent::TimedOut;
+            }
+            if let Some(allow) = decision {
+                return if allow {
+                    Consent::Allowed
+                } else {
+                    Consent::Skipped
+                };
             }
             self.deps.sleeper.sleep(CONSENT_POLL);
         }
@@ -1746,7 +1738,7 @@ impl Shared {
                 *slot = Some(QueueResult {
                     app_id: app.id.clone(),
                     display_name: app.display_name.clone(),
-                    installer_type: app.installer_type,
+                    installer_type: quirks::infer_installer_type(app),
                     status: if aborted {
                         QueueItemStatus::Cancelled
                     } else {
@@ -1787,7 +1779,7 @@ fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 
 #[cfg(test)]
 mod tests {
-    use super::{is_silent_argument, removal_verified, SILENT_FLAGS};
+    use super::{is_silent_argument, removal_verified, InstallerType};
     use crate::model::{AppEntry, AppSource};
     use crate::ports::{FileSystem, RegistryReader};
     use crate::test_support::{InMemoryFileSystem, MockRegistry};
@@ -1809,29 +1801,27 @@ mod tests {
     }
 
     #[test]
-    fn silent_flags_are_unique_and_accept_slash_or_dash_prefixes() {
-        let mut unique = SILENT_FLAGS.to_vec();
-        unique.sort_unstable();
-        unique.dedup();
-        assert_eq!(
-            unique.len(),
-            SILENT_FLAGS.len(),
-            "SILENT_FLAGS must not contain duplicates"
-        );
-        assert!(
-            SILENT_FLAGS
-                .iter()
-                .all(|flag| !flag.starts_with(['/', '-'])),
-            "prefixes are stripped before matching, so stored flags must not carry them"
-        );
-        for argument in ["/S", "-quiet", "/qn", "--verysilent", "/norestart=1"] {
-            assert!(
-                is_silent_argument(argument),
-                "{argument} must be recognized as a silent flag"
-            );
+    fn crosscheck_queue_silent_markers() {
+        use InstallerType::*;
+        for arg in [
+            "-h",
+            "/norestart",
+            "/S",
+            "/s",
+            "--force-uninstall",
+            "/quiet",
+            "/qn",
+        ] {
+            assert!(!is_silent_argument(Unknown, arg));
         }
-        assert!(!is_silent_argument("/s"));
-        assert!(is_silent_argument("-s"));
-        assert!(!is_silent_argument("/repair"));
+        assert!(is_silent_argument(Nsis, "/S"));
+        assert!(!is_silent_argument(Nsis, "/s"));
+        assert!(is_silent_argument(InnoSetup, "/VERYSILENT"));
+        assert!(!is_silent_argument(InnoSetup, "/norestart"));
+        assert!(is_silent_argument(Squirrel, "-s"));
+        assert!(is_silent_argument(Burn, "/quiet"));
+        assert!(!is_silent_argument(InstallShield, "/s"));
+        assert!(is_silent_argument(Msi, "/qn"));
+        assert!(!is_silent_argument(Msi, "/qb"));
     }
 }

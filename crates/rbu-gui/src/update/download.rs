@@ -40,6 +40,8 @@ impl fmt::Display for PrepareError {
 /// A verified download that is ready to be applied.
 #[derive(Clone, Debug)]
 pub struct PreparedUpdate {
+    pub(super) session: rbu_win32::update::UpdateSession,
+    pub(super) expected: String,
     pub plan: UpdatePlan,
     pub scope: InstallScope,
     pub target_dir: PathBuf,
@@ -73,6 +75,7 @@ pub fn prepare(
     // pre-create it (or a junction) ahead of the download.
     let staging_root = rbu_core::staging::staging_root()
         .ok_or_else(|| failed("could not resolve %LOCALAPPDATA% for update staging"))?;
+    rbu_win32::cleanup_stale_update_temp();
     let temp_dir = rbu_core::staging::create_staged_dir(
         &staging_root,
         &format!("{}{version}", rbu_core::footprint::UPDATE_TEMP_PREFIX),
@@ -86,6 +89,7 @@ pub fn prepare(
     // staging directory; only the verified success path below disarms it.
     let staging_guard = StagingGuard::new(temp_dir.clone());
 
+    let session = rbu_win32::update::UpdateSession::begin(&temp_dir).map_err(failed)?;
     let payload = temp_dir.join(&file_name);
     download_file(
         &plan.download.browser_download_url,
@@ -97,11 +101,14 @@ pub fn prepare(
 
     // Any unverified byte is deleted, including the manifest being unusable:
     // returning the error drops `staging_guard`, which removes `temp_dir`.
-    verify_download(&plan, &payload, &file_name)?;
+    let expected = verify_download(&plan, &payload, &file_name)?;
+    let _locked = rbu_win32::update::verify_origin(&payload, &plan, &expected).map_err(failed)?;
     ensure_not_cancelled(cancel, &payload)?;
 
     staging_guard.keep();
     Ok(PreparedUpdate {
+        session,
+        expected,
         plan,
         scope: target.scope,
         target_dir: target.dir.clone(),
@@ -133,11 +140,16 @@ fn asset_file_name(plan: &UpdatePlan) -> Result<String, PrepareError> {
     Ok(name.to_owned())
 }
 
-fn verify_download(plan: &UpdatePlan, payload: &Path, file_name: &str) -> Result<(), PrepareError> {
+fn verify_download(
+    plan: &UpdatePlan,
+    payload: &Path,
+    file_name: &str,
+) -> Result<String, PrepareError> {
     let expected = expected_digest_from(plan, file_name)?;
     let actual = sha256_file(payload)
         .map_err(|error| failed(format!("could not hash {}: {error}", payload.display())))?;
-    verify_hashed(payload, file_name, &expected, &actual)
+    verify_hashed(payload, file_name, &expected, &actual)?;
+    Ok(expected)
 }
 
 fn expected_digest_from(plan: &UpdatePlan, file_name: &str) -> Result<String, PrepareError> {

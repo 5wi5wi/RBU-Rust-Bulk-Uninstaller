@@ -134,6 +134,9 @@ impl RbuApp {
 
     /// Append the finished wizard run to the history log, once.
     pub(super) fn record_wizard_history(&mut self) {
+        if self.history.is_none() {
+            return;
+        }
         let entries = self.wizard.take_history();
         if entries.is_empty() {
             return;
@@ -158,12 +161,32 @@ impl RbuApp {
         results: &[rbu_core::DeadRegistryRemovalResult],
     ) {
         let timestamp = now_seconds();
+        let operation_id = crate::state::history::operation_id();
         let entries: Vec<UninstallHistoryEntry> = results
             .iter()
             .filter(|result| result.error.is_none())
             .map(|result| {
                 let app = self.model.app(&result.app_id);
                 UninstallHistoryEntry {
+                    operation_id,
+                    app_id: result.app_id.clone(),
+                    backups: result
+                        .backup_path
+                        .as_deref()
+                        .and_then(|file| file.parent())
+                        .map(|dir| crate::state::history::BackupRecord {
+                            stage: "Dead registry".into(),
+                            directory: dir.to_owned(),
+                            owners: results
+                                .iter()
+                                .filter(|r| {
+                                    r.backup_path.as_deref().and_then(|p| p.parent()) == Some(dir)
+                                })
+                                .map(|r| r.app_id.clone())
+                                .collect(),
+                        })
+                        .into_iter()
+                        .collect(),
                     timestamp,
                     display_name: result.display_name.clone(),
                     publisher: app.and_then(|app| app.publisher.clone()),

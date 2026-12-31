@@ -1,18 +1,20 @@
 fn main() {
     println!("cargo:rerun-if-changed=../../assets/rbu.ico");
     println!("cargo:rerun-if-changed=../../assets/rbu.exe.manifest");
-    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
-        return;
-    }
     #[cfg(windows)]
-    embed_resources();
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
+        embed_resources();
+    }
 }
 
 #[cfg(windows)]
 fn embed_resources() {
     winresource::WindowsResource::new()
         .set_icon("../../assets/rbu.ico")
-        .set_manifest_file("../../assets/rbu.exe.manifest")
+        .set_manifest(
+            &include_str!("../../assets/rbu.exe.manifest")
+                .replace("@RBU_VERSION@", concat!(env!("CARGO_PKG_VERSION"), ".0")),
+        )
         .set("ProductName", "RBU - Rust Bulk Uninstaller")
         .set("FileDescription", "RBU - Rust Bulk Uninstaller")
         .set("CompanyName", "RBU contributors")

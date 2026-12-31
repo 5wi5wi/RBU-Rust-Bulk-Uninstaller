@@ -13,10 +13,12 @@ use super::PreparedUpdate;
 /// binaries it owns, and the portable helper waits for this process to end
 /// before it copies over locked executables.
 pub fn apply_update(prepared: &PreparedUpdate, elevated: bool) -> Result<(), String> {
-    let result = match prepared.plan.kind {
-        AssetKind::Installer => launch_installer(prepared, elevated),
-        AssetKind::Portable => launch_portable(prepared, elevated),
-    };
+    let result = rbu_win32::update::lock_payload(&prepared.payload, &prepared.expected).and_then(
+        |_locked| match prepared.plan.kind {
+            AssetKind::Installer => launch_installer(prepared, elevated),
+            AssetKind::Portable => launch_portable(prepared, elevated),
+        },
+    );
     if result.is_err() {
         let _ = fs::remove_dir_all(&prepared.temp_dir);
     }
@@ -38,6 +40,7 @@ fn launch_installer(prepared: &PreparedUpdate, elevated: bool) -> Result<(), Str
     // rbu-win32 owns the decision: an all-users update from an unelevated process
     // goes through ShellExecuteExW + `runas` so Windows raises the UAC prompt
     // instead of CreateProcess failing with ERROR_ELEVATION_REQUIRED.
+    prepared.session.handoff()?;
     rbu_win32::launch_installer_checked(&prepared.payload, prepared.scope, elevated, true)
         .map(drop)
         .map_err(launch_error_message)?;
@@ -57,17 +60,25 @@ fn launch_portable(prepared: &PreparedUpdate, elevated: bool) -> Result<(), Stri
         );
     }
     let staged = prepared.staged_dir();
-    let _ = fs::remove_dir_all(&staged);
+
     // The guard cleans the extracted tree if extraction fails; a failed
     // handoff is cleaned up as a whole by `apply_update`.
     let staging_guard = StagingGuard::new(staged.clone());
-    fs::create_dir_all(&staged)
+    fs::create_dir(&staged)
         .map_err(|error| format!("could not create {}: {error}", staged.display()))?;
-    extract_zip(&prepared.payload, &staged)
+    let summary = extract_zip(&prepared.payload, &staged)
         .map_err(|error| format!("could not unpack the update archive: {error}"))?;
-    rbu_win32::spawn_portable_update(&staged, &prepared.target_dir, true, std::process::id())
-        .map(drop)
-        .map_err(|error| format!("could not start the file update: {error}"))?;
+    prepared.session.handoff()?;
+    rbu_win32::spawn_portable_update(
+        &prepared.plan,
+        &staged,
+        &prepared.target_dir,
+        true,
+        std::process::id(),
+        &summary,
+    )
+    .map(drop)
+    .map_err(|error| format!("could not start the file update: {error}"))?;
     staging_guard.keep();
     Ok(())
 }
@@ -104,6 +115,8 @@ mod tests {
         let payload = temp_dir.join("rbu.zip");
         std::fs::write(&payload, b"not a zip").expect("payload");
         let prepared = PreparedUpdate {
+            session: rbu_win32::update::UpdateSession::begin(&temp_dir).unwrap(),
+            expected: rbu_core::update::sha256_bytes(b"not a zip"),
             plan: rbu_core::update::UpdatePlan {
                 version: "0.5.0".into(),
                 arch: Arch::X86_64,

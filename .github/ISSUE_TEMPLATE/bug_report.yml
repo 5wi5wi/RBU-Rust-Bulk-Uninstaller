@@ -6,13 +6,13 @@ body:
   - type: markdown
     attributes:
       value: |
-        Thanks for reporting a bug. Please search existing issues first and redact personal paths, usernames, and other sensitive information before submitting.
+        For security concerns, follow SECURITY.md and keep sensitive details private. Please search existing issues first and redact personal paths, usernames, and other sensitive information before submitting.
   - type: input
     id: rbu-version
     attributes:
       label: RBU Version
       description: Shown in the title bar or via `rbu --version`.
-      placeholder: "e.g., 0.6.2 (shown in the title bar or via rbu --version)"
+      placeholder: "e.g., 0.8.0 or a development commit SHA"
     validations:
       required: true
   - type: dropdown

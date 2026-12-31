@@ -10,11 +10,6 @@ use crate::safety::{
 };
 use crate::util::{normalize_name_key, normalize_path_key, path_is_within};
 
-const USER_DATA_EXTENSIONS: &[&str] = &[
-    "doc", "docx", "xls", "xlsx", "ppt", "pptx", "pdf", "sqlite", "sqlite3", "db", "sav", "save",
-    "json", "psd", "odt", "ods", "odp", "kdbx", "key", "pem", "p12", "pfx",
-];
-
 /// Score a path against the removed app.
 ///
 /// `key` is the caller's [`normalize_path_key`] of `path`; passing it in avoids
@@ -172,6 +167,7 @@ pub(crate) struct TreeInspection {
     /// A single folder listed more than [`MAX_DIRECTORY_ENTRIES`] entries, so
     /// the walk stopped before the tree was fully reviewed.
     pub oversized: bool,
+    multiple_apps: bool,
     risk: ContentRisk,
     pub stats: Option<(u64, u64)>,
 }
@@ -186,6 +182,11 @@ impl TreeInspection {
     pub(crate) fn block_reason(self) -> Option<&'static str> {
         if self.has_reparse_point {
             return Some("candidate tree contains a symlink or junction; manual review required");
+        }
+        if self.multiple_apps {
+            return Some(
+                "Several subfolders contain programs. Review individual installation folders.",
+            );
         }
         if self.oversized {
             return Some(
@@ -233,6 +234,7 @@ pub(crate) fn inspect_directory_tree(
         empty: false,
         has_reparse_point: state.has_reparse_point,
         oversized: state.oversized,
+        multiple_apps: state.multiple_apps,
         risk: state.risk,
         stats: (state.stats_valid && !state.has_reparse_point && !state.oversized)
             .then_some((state.total_bytes, state.file_count)),
@@ -246,6 +248,8 @@ struct TreeWalkState<'a> {
     stats_valid: bool,
     total_bytes: u64,
     file_count: u64,
+    executables: usize,
+    multiple_apps: bool,
     has_reparse_point: bool,
     oversized: bool,
     risk: ContentRisk,
@@ -266,6 +270,7 @@ fn walk_tree_entries(
     if state.preview.is_some() {
         entries.sort_unstable_by(|a, b| b.is_dir.cmp(&a.is_dir).then_with(|| a.path.cmp(&b.path)));
     }
+    let mut branches = 0;
     for entry in entries {
         if state.budget == 0 {
             state.stats_valid = false;
@@ -301,12 +306,26 @@ fn walk_tree_entries(
                 state.stats_valid = false;
                 return;
             };
+            let before = state.executables;
             walk_tree_entries(fs, children, role, depth + 1, state);
+            if state.executables > before {
+                branches += 1;
+                state.multiple_apps |= branches > 1;
+            }
             if state.has_reparse_point || state.oversized || !state.stats_valid {
                 return;
             }
         } else {
+            if entry
+                .path
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("exe"))
+            {
+                state.executables += 1;
+            }
             inspect_entry(&entry.path, role, &mut state.risk);
+            // Logical bytes per path. Sparse extents and remaining hard links
+            // make this unsuitable as a prediction of freed space.
             state.total_bytes = state.total_bytes.saturating_add(entry.file_size);
             state.file_count += 1;
         }
@@ -375,7 +394,7 @@ fn inspect_entry(path: &Path, role: &PathRole, risk: &mut ContentRisk) {
         .and_then(|extension| extension.to_str())
         .unwrap_or_default()
         .to_lowercase();
-    if USER_DATA_EXTENSIONS.contains(&extension.as_str())
+    if (extension == "json" || crate::junk::personal_extension(&extension))
         && !matches!(role, PathRole::Shortcut { .. })
     {
         risk.user_data = true;

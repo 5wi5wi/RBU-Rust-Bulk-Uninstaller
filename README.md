@@ -51,6 +51,8 @@ https://github.com/user-attachments/assets/6d4133b4-62cc-4216-a092-bf14dd74c99d
 
 ## Safety First
 
+Read the [private reporting guidance](SECURITY.md) before sharing sensitive details. For ordinary fixes, see the [contribution guide](CONTRIBUTING.md).
+
 - **Starts unelevated** by design—elevate only when removing all-users apps, HKLM keys, or creating restore points.
 - **Backups & Recycle Bin:** Registry keys are exported to `.reg` backups with SHA-256 authenticated manifests before deletion; tampered, reparse-point, or unverified legacy backups require explicit confirmation. Files go to the Recycle Bin by default.
 - **Hard guardrails:** System-path denylist, shared-leftover protection, generic-name guards, and strict Force Uninstall blocks for Protected, system, Store/AppX, game-launcher, MSI, and system-root entries.
@@ -67,23 +69,31 @@ Download the latest release from [GitHub Releases](https://github.com/5wi5wi/RBU
 
 - **Installer:** Supports per-user (no admin) or all-users installs, optional shortcuts, and adding `rbu` to `PATH`.
 - **Portable:** Extract and run `rbu-gui.exe` or `rbu.exe`.
-- **Updates:** Built-in updater verifies every download against `SHA256SUMS.txt` over HTTPS.
+- **Updates:** Automatic installation checks SHA-256 and attempts GitHub build attestation for the exact release workflow and tag with the GitHub CLI in the standard Program Files directory. Without `RBU_REQUIRE_ATTESTATION=1`, a missing or unauthenticated CLI skips attestation with a warning. Failed attestation verification, or a missing or unauthenticated CLI when `RBU_REQUIRE_ATTESTATION=1`, refuses the update.
 
 > [!WARNING]
-> Release binaries are not code-signed yet, so Windows SmartScreen may warn on first run. Verify the download hash against `SHA256SUMS.txt` before proceeding.
+> Authenticode signing is optional. Windows SmartScreen may warn about unsigned builds. A checksum detects file changes. Verify provenance with the attestation below.
+
+**Maintainers.** Wait for the main branch CI run, including release tests, to pass on the exact candidate commit before creating a new version tag. Protect release tags from edits and deletion in repository rules. A failed release needs a fresh tag if its commit changes. To sign releases, configure `RBU_SIGNING_PFX` (base64 PFX) and `RBU_SIGNING_PASSWORD` as Actions secrets. Set the repository variable `RBU_REQUIRE_SIGNATURE=true` to block unsigned releases. Signing runs only for tags. The publisher checks the tag again and compares every draft asset digest before publication.
 
 ### Verify release provenance
 
-Release builds are attested with GitHub Artifact Attestations. Verify a downloaded `.zip` or `-setup.exe` asset against this repository:
+Compare the download's SHA-256 with the entry for that exact filename in `SHA256SUMS.txt`. A match checks the local copy. To check the build's origin, verify the attestation against the expected repository, workflow and version tag. Substitute the version and filename you downloaded.
 
-```bash
-gh attestation verify <file> -R 5wi5wi/RBU-Rust-Bulk-Uninstaller
+```powershell
+$tag = 'v0.8.0'
+$asset = 'rbu-0.8.0-x86_64-pc-windows-msvc.zip'
+Get-FileHash -Algorithm SHA256 -LiteralPath $asset
+gh attestation verify $asset -R 5wi5wi/RBU-Rust-Bulk-Uninstaller --signer-workflow 5wi5wi/RBU-Rust-Bulk-Uninstaller/.github/workflows/release.yml --source-ref "refs/tags/$tag"
 ```
+
+If verification fails, stop before installation. The automatic updater only accepts this project's release channel. Authenticode checks on installed uninstallers are separate from release provenance.
 
 ### Uninstall & cleanup
 
-- **Inno Setup install:** Uninstall RBU from Windows Settings, or run the uninstaller with `/VERYSILENT /PURGEDATA` for a silent uninstall that also removes saved settings, history, logs, and `.reg` backups.
-- **Portable / Scoop:** `rbu self-clean --dry-run` previews removals. Run `rbu self-clean` (or `--cache-only`) to clear RBU caches and temp files, including `storage-cache.json`, or `rbu self-clean --all --yes` to remove all saved RBU user data too.
+- **Inno Setup install:** Uninstall RBU from Windows Settings, or run the uninstaller with `/VERYSILENT /PURGEDATA` for a silent uninstall that also removes saved settings, history, logs, quarantined files, and `.reg` backups.
+- When another RBU installation is registered or owns an Explorer command or PATH marker, cleanup preserves shared user data. Only the updater reclaims abandoned update sessions.
+- **Portable / Scoop:** `rbu self-clean --dry-run` previews removals. Run `rbu self-clean --cache-only --yes` to clear RBU caches and temp files, including `storage-cache.json`, or `rbu self-clean --all --yes` to remove all saved RBU user data too.
 
 ## Quick Start
 
@@ -104,6 +114,14 @@ Open a file, folder, or shortcut directly with `rbu-gui.exe --target-path <path>
 
 ### CLI
 
+**Signature checks.** GUI background checks and `--verify-signatures` use offline Authenticode verification, including Windows catalogs. The JSON status `valid` excludes revocation checks; the legacy value `valid_offline` is read as `valid`. Add `--verify-revocation` to request Windows chain revocation checks, which may contact certificate authorities. Successful checks report `valid_with_revocation`. `unsigned` means no signature was found, while `unchecked` means no verdict was obtained. Rescan if an inspected executable changes before launch.
+
+**Windows commands.** RBU runs native EXE uninstallers. Bare names resolve only to an EXE in System32 or PATH. WinGet and Chocolatey require their native executables. Scoop installations with only a CMD or PowerShell shim are skipped. BAT, CMD, PS1 and MSI files cannot be launched directly. MSI removals use msiexec.exe. For a trusted custom hook, explicitly name an interpreter EXE and review the command before approving it in the wizard.
+
+**Script migration.** Preview with `--dry-run`, then replace it with `--yes` to authorize `uninstall`, `startup enable/disable/delete`, `dead-registry`, `program-files --remove` or `self-clean`. Missing confirmation exits with code 2 without a prompt. Keep the same mode for both runs. The CLI defaults to `--quiet` and skips apps without a silent command. Use `--interactive` to run the vendor's normal uninstaller. Pipes and `--json` affect only output. Skips return code 3 even during preview. Review the `plan` and cleanup report before running. Windows components need elevation and reboot cleanup also needs administrator rights. Vendor-specific requirements and live locks can still change the outcome.
+
+Plain `.bcul` lists accept at most 4,096 entries. Oversized imports fail as a whole. Supply an exact installed ID when a name is ambiguous. The GUI excludes protected apps from preset selections.
+
 Run `rbu --help` or `rbu <command> --help` for full options.
 
 ```powershell
@@ -118,12 +136,12 @@ rbu list --include-features --include-updates
 rbu uninstall "winget:Git.Git" --dry-run
 
 # Quiet uninstall with restore point and leftover cleanup
-rbu uninstall "winget:Git.Git" --quiet --restore-point --remove-junk good
+rbu uninstall "winget:Git.Git" --yes --quiet --restore-point --remove-junk good
 # Review the dry run before including settings and personal files.
 rbu uninstall "winget:Git.Git" --dry-run --remove-junk good --include-app-data
 
 # Register locked leftovers for deletion at next reboot (elevated, requires --remove-junk)
-rbu uninstall "winget:Git.Git" --quiet --remove-junk good --delete-on-reboot
+rbu uninstall "winget:Git.Git" --yes --quiet --remove-junk good --delete-on-reboot
 
 # Run a reusable .rbul preset (preview first)
 rbu uninstall --preset .\cleanup.rbul --dry-run --json
@@ -141,6 +159,8 @@ rbu export apps.json
 rbu restore-point create --description "before cleanup"
 rbu update --check
 ```
+
+For portable updates, JSON reports `handed_off: true` when the helper starts. The CLI leaves `applied` false until installation can be confirmed. On a subsequent `rbu update --check --json`, `last_portable_result` shows the last recorded outcome for that installation, if available.
 
 **Exit codes:** `0` success · `1` failure/aborted · `2` usage error · `3` partial success · `4` reboot required.
 
@@ -168,22 +188,33 @@ has an `entry.txt` with the original location and enabled state.
 
 ## Building from Source
 
-Requires Windows 10/11, Rust 1.92+ (MSVC), Visual Studio 2022 C++ Build Tools + Windows SDK, and Inno Setup 6.3+ (optional, for installers).
+Requires Windows 10/11, Rust 1.92+ (MSVC), Visual Studio 2022 C++ Build Tools + Windows SDK, and PowerShell. Installer builds download a portable copy of Inno Setup 6.7.1 and verify the pinned SHA-256 before extraction.
 
 ```powershell
 git clone https://github.com/5wi5wi/RBU-Rust-Bulk-Uninstaller.git
 cd RBU-Rust-Bulk-Uninstaller
 
-cargo build --release
-cargo test --workspace
+cargo build --locked --release --target x86_64-pc-windows-msvc
+cargo test --workspace --locked
 ```
 
-Binaries are written to `target\release\rbu-gui.exe` and `target\release\rbu.exe`. To build release packages into `dist\`:
+Use the same target for compilation and packaging. For ARM64 replace `x86_64` with `aarch64` in both the target triple and the source directory. To build release packages into `dist\`:
 
 ```powershell
-.\scripts\package.ps1 -Target x86_64-pc-windows-msvc
-.\scripts\build-installer.ps1 -Target x86_64-pc-windows-msvc
+.\scripts\package.ps1 -Target x86_64-pc-windows-msvc -SourceDir .\target\x86_64-pc-windows-msvc\release
+.\scripts\build-installer.ps1 -Target x86_64-pc-windows-msvc -SourceDir .\target\x86_64-pc-windows-msvc\release
 ```
+
+### Frame measurements
+
+Run the two 5,000-entry probes independently in the Windows test profile. Each records the median of 12 headless egui frames after warm-up. Measure the peak working set of each test executable separately. Results include layout and shape preparation, excluding GPU presentation.
+
+```powershell
+cargo test --workspace --locked frame_probe_selected_5000 -- --ignored --nocapture --test-threads=1
+cargo test --workspace --locked frame_probe_log_5000 -- --ignored --nocapture --test-threads=1
+```
+
+The live log displays the latest 1,024 messages. Copy log exports the entire run.
 
 ---
 

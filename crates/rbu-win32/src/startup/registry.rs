@@ -10,7 +10,8 @@ use rbu_core::{
 };
 
 use crate::registry::{
-    delete_raw_value, read_raw_value, write_raw_value, Win32Registry, Win32RegistryWriter,
+    delete_raw_value, read_raw_value, write_raw_value, RawRegistryValue, Win32Registry,
+    Win32RegistryWriter,
 };
 
 #[derive(Debug, Default, Clone, Copy)]
@@ -95,75 +96,16 @@ impl RegistryStartup {
                 format!("unknown registry startup location: {}", entry.location),
             )
         })?;
-        let quarantine = quarantine_path(entry.source);
-
-        if enabled {
-            let raw = read_raw_value(location.hive, location.view, quarantine, &entry.name)
-                .map_err(startup_error)?
-                .ok_or_else(|| {
-                    StartupError::new(
-                        2,
-                        format!("disabled startup value not found: {}", entry.name),
-                    )
-                })?;
-            if read_raw_value(location.hive, location.view, location.key_path, &entry.name)
-                .map_err(startup_error)?
-                .is_some()
-            {
-                return Err(StartupError::new(
-                    183,
-                    format!("startup value already exists: {}", entry.name),
-                ));
-            }
-            write_raw_value(
-                location.hive,
-                location.view,
-                location.key_path,
-                &entry.name,
-                raw.kind,
-                &raw.bytes,
-            )
-            .map_err(startup_error)?;
-            if let Err(error) =
-                delete_raw_value(location.hive, location.view, quarantine, &entry.name)
-            {
-                let _ =
-                    delete_raw_value(location.hive, location.view, location.key_path, &entry.name);
-                return Err(startup_error(error));
-            }
-            return Ok(());
-        }
-
-        let raw = read_raw_value(location.hive, location.view, location.key_path, &entry.name)
-            .map_err(startup_error)?
-            .ok_or_else(|| {
-                StartupError::new(2, format!("startup value not found: {}", entry.name))
-            })?;
-        if read_raw_value(location.hive, location.view, quarantine, &entry.name)
-            .map_err(startup_error)?
-            .is_some()
-        {
-            return Err(StartupError::new(
-                183,
-                format!("disabled startup value already exists: {}", entry.name),
-            ));
-        }
-        write_raw_value(
-            location.hive,
-            location.view,
-            quarantine,
+        move_value(
+            &location,
             &entry.name,
-            raw.kind,
-            &raw.bytes,
+            enabled,
+            |view, path| read_raw_value(location.hive, view, path, &entry.name),
+            |view, path, raw| {
+                write_raw_value(location.hive, view, path, &entry.name, raw.kind, &raw.bytes)
+            },
+            |view, path| delete_raw_value(location.hive, view, path, &entry.name),
         )
-        .map_err(startup_error)?;
-        if let Err(error) =
-            delete_raw_value(location.hive, location.view, location.key_path, &entry.name)
-        {
-            let _ = delete_raw_value(location.hive, location.view, quarantine, &entry.name);
-            return Err(startup_error(error));
-        }
-        Ok(())
     }
 
     /// Capture the current value into `dir/entry.reg` without deleting it.
@@ -396,6 +338,76 @@ fn quarantine_path(source: StartupSource) -> &'static str {
     }
 }
 
+/// Retry a partially completed move only if both type and bytes still match.
+fn move_value(
+    location: &Location,
+    name: &str,
+    enabled: bool,
+    read: impl Fn(RegistryView, &str) -> Result<Option<RawRegistryValue>, RegistryError>,
+    write: impl Fn(RegistryView, &str, &RawRegistryValue) -> Result<(), RegistryError>,
+    delete: impl Fn(RegistryView, &str) -> Result<(), RegistryError>,
+) -> Result<(), StartupError> {
+    let active = location.key_path;
+    let disabled = quarantine_path(location.source);
+    let (src, dst) = if enabled {
+        (disabled, active)
+    } else {
+        (active, disabled)
+    };
+    let view = location.view;
+    let raw = read(view, src)
+        .map_err(startup_error)?
+        .ok_or_else(|| StartupError::new(2, format!("Startup source missing: {name}. Rescan.")))?;
+    let created = match read(view, dst).map_err(startup_error)? {
+        None => {
+            write(view, dst, &raw).map_err(startup_error)?;
+            true
+        }
+        Some(existing) if existing == raw => false,
+        Some(_) => {
+            return Err(StartupError::new(
+                183,
+                format!(
+                    "Startup conflict for {name}: destination differs. Both entries preserved."
+                ),
+            ))
+        }
+    };
+    let unchanged = |path: &str| read(view, path).is_ok_and(|v| v.as_ref() == Some(&raw));
+    let state = |path: &str| match read(view, path) {
+        Ok(None) => "absent".to_owned(),
+        Ok(Some(v)) if v == raw => "present (original)".to_owned(),
+        Ok(Some(_)) => "present (changed)".to_owned(),
+        Err(e) => format!("unknown ({}: {})", e.code, e.message),
+    };
+    let conflict = |code, details: String| {
+        StartupError::new(code,format!(
+        "Startup conflict for {name} at {}. {details}. Enabled: {}. Quarantine: {}. Rescan before retrying.",
+        location.label,state(active),state(disabled)))
+    };
+    if !unchanged(src) || !unchanged(dst) {
+        return Err(conflict(183, "Could not verify both values".into()));
+    }
+    if let Err(error) = delete(view, src) {
+        let rollback = if created && unchanged(src) && unchanged(dst) {
+            match delete(view, dst) {
+                Ok(()) => "rollback succeeded".to_owned(),
+                Err(e) => format!("rollback failed ({}: {})", e.code, e.message),
+            }
+        } else {
+            "rollback skipped to preserve pre-existing or changed data".to_owned()
+        };
+        return Err(conflict(
+            error.code,
+            format!(
+                "Source deletion failed ({}: {}). {rollback}",
+                error.code, error.message
+            ),
+        ));
+    }
+    Ok(())
+}
+
 fn missing_key(error: &RegistryError) -> bool {
     error.code == 2 || error.code == 3
 }
@@ -440,5 +452,80 @@ mod tests {
             quarantine_path(StartupSource::Run),
             quarantine_path(StartupSource::RunOnce)
         );
+    }
+
+    #[test]
+    fn double_failure_reports_both_views_and_retry_preserves_raw_data() {
+        use std::cell::{Cell, RefCell};
+        use windows::Win32::System::Registry::REG_EXPAND_SZ;
+        for location in locations() {
+            for enabled in [false, true] {
+                let active = location.key_path;
+                let quarantine = quarantine_path(location.source);
+                let (src, dst) = if enabled {
+                    (quarantine, active)
+                } else {
+                    (active, quarantine)
+                };
+                let raw = RawRegistryValue {
+                    kind: REG_EXPAND_SZ,
+                    bytes: vec![37, 0, 65, 0, 37, 0, 0, 0, 0, 0],
+                };
+                let data = RefCell::new(std::collections::HashMap::from([(
+                    src.to_string(),
+                    raw.clone(),
+                )]));
+                let fail = Cell::new(true);
+                let run = || {
+                    move_value(
+                        &location,
+                        "app",
+                        enabled,
+                        |view, path| {
+                            assert_eq!(view, location.view);
+                            Ok(data.borrow().get(path).cloned())
+                        },
+                        |view, path, v| {
+                            assert_eq!(view, location.view);
+                            assert!(data
+                                .borrow_mut()
+                                .insert(path.to_owned(), v.clone())
+                                .is_none());
+                            Ok(())
+                        },
+                        |view, path| {
+                            assert_eq!(view, location.view);
+                            if fail.get() {
+                                return Err(if path == src {
+                                    RegistryError::new(5, "source denied")
+                                } else {
+                                    RegistryError::new(32, "rollback locked")
+                                });
+                            }
+                            data.borrow_mut().remove(path);
+                            Ok(())
+                        },
+                    )
+                };
+                let error = run().unwrap_err();
+                for text in [
+                    "source denied",
+                    "rollback locked",
+                    "Enabled: present",
+                    "Quarantine: present",
+                ] {
+                    assert!(error.message.contains(text));
+                }
+                assert_eq!(data.borrow().len(), 2);
+                fail.set(false);
+                data.borrow_mut().get_mut(dst).unwrap().bytes.push(1);
+                assert_eq!(run().unwrap_err().code, 183);
+                assert_eq!(data.borrow()[src], raw);
+                data.borrow_mut().get_mut(dst).unwrap().bytes.pop();
+                run().unwrap();
+                assert_eq!(data.borrow().len(), 1);
+                assert_eq!(data.borrow()[dst], raw);
+            }
+        }
     }
 }

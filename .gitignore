@@ -1,0 +1,10 @@
+/target/
+/dist/
+.DS_Store
+Thumbs.db
+*.pdb
+*.tmp
+Desktop.ini
+._*
+*.pfx
+*.p12

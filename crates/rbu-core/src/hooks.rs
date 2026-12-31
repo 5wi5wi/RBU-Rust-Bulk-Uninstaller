@@ -100,9 +100,14 @@ pub fn validate_hook(
     if crate::command::has_unclosed_quote(command) {
         return Err("unclosed quote in hook command".into());
     }
-    let parsed = parse_command(command, fs);
+    let mut parsed = parse_command(command, fs);
     if parsed.program.as_os_str().is_empty() {
         return Err("hook command has no executable program".into());
+    }
+    let native = crate::command::resolve_native_program(&parsed.program, fs)?;
+    if native != parsed.program {
+        parsed.program_exists = fs.exists(&native) && !fs.is_dir(&native);
+        parsed.program = native;
     }
     if !parsed.program_exists
         && parsed.program.components().count() > 1
@@ -113,17 +118,92 @@ pub fn validate_hook(
             parsed.program.display()
         ));
     }
-    Ok(Some(CommandSpec::from_parsed(&parsed)))
+    let spec = CommandSpec::from_parsed(&parsed);
+    if has_untrusted_placeholder(&spec) && evaluates_shell_code(&spec) {
+        return Err(
+            "hook shell/command evaluation cannot interpolate {app_id} or {app_name}; use RBU_APP_ID / RBU_APP_NAME environment variables instead"
+                .into(),
+        );
+    }
+    Ok(Some(spec))
 }
 
-fn substitute_placeholders(value: &str, app: &AppEntry, phase: HookPhase) -> String {
+fn has_untrusted_placeholder(spec: &CommandSpec) -> bool {
+    spec.arguments.iter().any(|argument| {
+        let text = argument.as_str();
+        text.contains("{app_id}") || text.contains("{app_name}")
+    })
+}
+
+fn evaluates_shell_code(spec: &CommandSpec) -> bool {
+    let stem = spec
+        .program
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+    if matches!(stem.as_str(), "cmd" | "mshta" | "wscript" | "cscript") {
+        return true;
+    }
+    if matches!(stem.as_str(), "powershell" | "pwsh") {
+        // `-File script.ps1 {app_id}` passes arguments literally to the script,
+        // whereas `-Command` / `-c` (or default positional script text without
+        // `-File`) evaluates arguments as PowerShell source code.
+        let mut uses_file = false;
+        for arg in &spec.arguments {
+            let lower = arg.as_str().trim().to_ascii_lowercase();
+            if matches!(
+                lower.as_str(),
+                "-c" | "/c" | "-command" | "/command" | "-encodedcommand" | "-enc"
+            ) {
+                return true;
+            }
+            if matches!(lower.as_str(), "-file" | "/file" | "-f") {
+                uses_file = true;
+            }
+        }
+        return !uses_file;
+    }
+    false
+}
+
+fn sanitize_placeholder_value(value: &str) -> String {
     value
-        .replace("{app_id}", &app.id)
-        .replace("{app_name}", &app.display_name)
-        .replace("{phase}", phase.as_str())
+        .chars()
+        .filter(|ch| !matches!(ch, '\0' | '\r' | '\n'))
+        .collect()
 }
 
-fn resolve_placeholders(spec: &CommandSpec, app: &AppEntry, phase: HookPhase) -> CommandSpec {
+/// Single-pass placeholder substitution so untrusted values in `{app_id}`
+/// cannot trigger secondary expansion of `{app_name}` or `{phase}`.
+fn substitute_placeholders(value: &str, app: &AppEntry, phase: HookPhase) -> String {
+    let app_id = sanitize_placeholder_value(&app.id);
+    let app_name = sanitize_placeholder_value(&app.display_name);
+    let phase_str = phase.as_str();
+    let mut out = String::with_capacity(value.len());
+    let mut rest = value;
+    while let Some(pos) = rest.find('{') {
+        out.push_str(&rest[..pos]);
+        let after = &rest[pos..];
+        if let Some(tail) = after.strip_prefix("{app_id}") {
+            out.push_str(&app_id);
+            rest = tail;
+        } else if let Some(tail) = after.strip_prefix("{app_name}") {
+            out.push_str(&app_name);
+            rest = tail;
+        } else if let Some(tail) = after.strip_prefix("{phase}") {
+            out.push_str(phase_str);
+            rest = tail;
+        } else {
+            out.push('{');
+            rest = &after[1..];
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+pub fn resolve_placeholders(spec: &CommandSpec, app: &AppEntry, phase: HookPhase) -> CommandSpec {
     let mut resolved = spec.clone();
     resolved.arguments = resolved
         .arguments
@@ -133,7 +213,12 @@ fn resolve_placeholders(spec: &CommandSpec, app: &AppEntry, phase: HookPhase) ->
                 CommandArgument::Quoted(substitute_placeholders(&value, app, phase))
             }
             CommandArgument::Raw(value) => {
-                CommandArgument::Raw(substitute_placeholders(&value, app, phase))
+                let substituted = substitute_placeholders(&value, app, phase);
+                if substituted != value {
+                    CommandArgument::Quoted(substituted)
+                } else {
+                    CommandArgument::Raw(value)
+                }
             }
         })
         .collect();
@@ -489,5 +574,44 @@ mod tests {
         assert_eq!(error, "hook terminated by user");
         assert_eq!(captured.lock().unwrap().len(), 1);
         assert!(*terminated.lock().unwrap());
+    }
+
+    #[test]
+    fn shell_eval_hooks_reject_untrusted_placeholders_and_substitution_is_single_pass() {
+        let fs = RealFileSystem;
+        assert!(validate_hook(
+            Some(r#""C:\Windows\System32\cmd.exe" /C echo {app_name}"#),
+            &fs,
+        )
+        .is_err());
+        assert!(validate_hook(
+            Some(r#"powershell.exe -Command "Write-Host {app_name}""#),
+            &fs,
+        )
+        .is_err());
+
+        let mut tricky = app();
+        tricky.id = "{app_name}".into();
+        tricky.display_name = "Bad\r\nName".into();
+        let spec = validate_hook(
+            Some(r#"powershell.exe -File C:\hooks\run.ps1 {app_id} {app_name}"#),
+            &fs,
+        )
+        .unwrap()
+        .unwrap();
+        let resolved = resolve_placeholders(&spec, &tricky, HookPhase::Pre);
+        let args: Vec<&str> = resolved
+            .arguments
+            .iter()
+            .map(CommandArgument::as_str)
+            .collect();
+        assert!(
+            args.contains(&"{app_name}"),
+            "must not double-substitute: {args:?}"
+        );
+        assert!(
+            args.contains(&"BadName"),
+            "must strip control chars: {args:?}"
+        );
     }
 }

@@ -38,7 +38,16 @@ struct StatusMessage {
     at: Instant,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ExitChoice {
+    Stay,
+    Ask,
+    Wait,
+}
+
 pub struct RbuApp {
+    exit: ExitChoice,
+    worker_lost: bool,
     model: AppListModel,
     theme: ThemeSetting,
     /// Theme chosen in the UI and applied at the start of the next frame.
@@ -50,7 +59,7 @@ pub struct RbuApp {
     event_rx: Receiver<GuiEvent>,
     icons: IconCache,
     icon_service: IconService,
-    update_rx: Receiver<UpdateInfo>,
+    update_rx: Receiver<update::CheckResult>,
     update: Option<UpdateInfo>,
     update_ui: UpdateUiState,
     app_icon: egui::TextureHandle,
@@ -175,7 +184,7 @@ struct Wired {
     command_tx: Sender<GuiCommand>,
     event_rx: Receiver<GuiEvent>,
     icon_service: IconService,
-    update_rx: Receiver<UpdateInfo>,
+    update_rx: Receiver<update::CheckResult>,
     app_icon: egui::TextureHandle,
     fixture: bool,
     scan_cancel: CancellationToken,
@@ -312,6 +321,72 @@ impl SavedUiState {
 }
 
 impl RbuApp {
+    fn operation_pending(&self) -> bool {
+        self.wizard.operation_pending()
+            || self.startup.busy
+            || self.startup.batch_pending
+            || self.tools.program_files.deleting
+            || self.tools.restore.busy
+            || self.dead_registry.busy
+            || self.history_ui.restoring
+    }
+
+    fn request_exit(&mut self) {
+        self.exit = if self.operation_pending() {
+            ExitChoice::Ask
+        } else {
+            ExitChoice::Wait
+        };
+    }
+
+    fn abort_and_wait(&mut self) {
+        if self.wizard.queue_running
+            && self
+                .command_tx
+                .send(GuiCommand::QueueControl(rbu_core::QueueControl::Abort))
+                .is_ok()
+        {
+            self.exit = ExitChoice::Wait;
+        } else {
+            self.exit = ExitChoice::Stay;
+        }
+    }
+
+    fn handle_exit(&mut self, ctx: &egui::Context, requested: bool) -> bool {
+        if requested {
+            self.request_exit();
+            if self.operation_pending() {
+                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            }
+        }
+        if self.exit == ExitChoice::Ask {
+            egui::Modal::new(egui::Id::new("confirm-exit")).show(ctx, |ui| {
+                ui.heading("Close RBU?");
+                ui.label("Wait for the current operation to finish and save its history.");
+                if ui.button("Stay in RBU").clicked() {
+                    self.exit = ExitChoice::Stay;
+                }
+                if ui.button("Finish and close").clicked() {
+                    self.exit = ExitChoice::Wait;
+                }
+                if self.wizard.queue_running {
+                    ui.label("Aborting may leave partial installations.");
+                    if ui.button("Abort queue and close").clicked() {
+                        self.abort_and_wait();
+                    }
+                }
+            });
+        }
+        if self.exit != ExitChoice::Wait || self.operation_pending() {
+            return false;
+        }
+        self.wizard.close();
+        if !requested {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        }
+        true
+    }
+
     pub fn new(
         cc: &eframe::CreationContext<'_>,
         restore: Option<RestartState>,
@@ -405,6 +480,8 @@ impl RbuApp {
             scanning: false,
             scan_cancel,
             engine_ready: false,
+            exit: crate::app::ExitChoice::Stay,
+            worker_lost: false,
             elevated: false,
             warnings: Vec::new(),
             provider_failures: Vec::new(),
@@ -502,7 +579,7 @@ impl RbuApp {
         drop(request_rx);
         let (result_tx, result_rx) = std::sync::mpsc::channel::<crate::worker::icons::IconResult>();
         drop(result_tx);
-        let (update_tx, update_rx) = std::sync::mpsc::channel::<UpdateInfo>();
+        let (update_tx, update_rx) = std::sync::mpsc::channel::<update::CheckResult>();
         drop(update_tx);
 
         let mut app = Self::assemble(
@@ -746,7 +823,7 @@ impl RbuApp {
         if self.history.is_none() {
             return;
         }
-        let Some((timestamp, display_names)) = self.wizard.pending_reboot_history_update().cloned()
+        let Some((operation, app_ids)) = self.wizard.pending_reboot_history_update().cloned()
         else {
             return;
         };
@@ -754,7 +831,7 @@ impl RbuApp {
             .history
             .as_mut()
             .expect("checked above")
-            .mark_reboot_scheduled(timestamp, &display_names);
+            .mark_reboot_scheduled(operation, &app_ids);
         match result {
             Ok(changed) => {
                 self.wizard.clear_reboot_history_update();
@@ -806,7 +883,13 @@ impl RbuApp {
         self.sync_hidden_view();
         self.drain_icon_results(&ctx);
         while let Ok(info) = self.update_rx.try_recv() {
-            self.update = Some(info);
+            match info {
+                Ok(info) => self.update = info,
+                Err(message) => {
+                    tracing::warn!(%message);
+                    self.warn_once(message);
+                }
+            }
         }
         theme::apply_to_frame(
             ui,
@@ -855,6 +938,7 @@ impl RbuApp {
         }
 
         self.show_overlays(&ctx);
+        let closing = self.handle_exit(&ctx, closing);
 
         // Closing the wizard happens inside this frame; record it before the
         // frame ends so a quick window close cannot drop the entry.
@@ -914,7 +998,12 @@ impl eframe::App for RbuApp {
         }
         // The close frame normally flushes, but an exit path that never sees one
         // must still persist whatever the last frame changed.
+        self.record_wizard_history();
         self.flush_persist(true);
+        let _ = self.command_tx.send(GuiCommand::Shutdown);
+        if let Some(writer) = &self.persist {
+            let _ = writer.sender.send(crate::persist::PersistMessage::Shutdown);
+        }
     }
 }
 

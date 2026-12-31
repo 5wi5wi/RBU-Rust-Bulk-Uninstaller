@@ -450,7 +450,7 @@ fn summary(ui: &mut egui::Ui, history: &UninstallHistory, tokens: &theme::Tokens
                 stat(
                     ui,
                     format_size(Some(history.total_reclaimed())),
-                    "estimated space reclaimed",
+                    "estimated size removed",
                     tokens,
                 );
             });
@@ -540,7 +540,7 @@ fn table(
                     });
                     header.col(|ui| header_label(ui, "Application", tokens, false));
                     header.col(|ui| header_label(ui, "Source", tokens, false));
-                    header.col(|ui| header_label(ui, "Reclaimed", tokens, true));
+                    header.col(|ui| header_label(ui, "Est. size", tokens, true));
                     header.col(|ui| header_label(ui, "Outcome", tokens, false));
                 })
                 .body(|body| {
@@ -992,6 +992,26 @@ fn backup_strip(
     commands: &Sender<GuiCommand>,
     restore_blocked: bool,
 ) {
+    if let Some(folder) = state.selected.and_then(|i| state.backups.get_mut(&i)) {
+        if !folder.others.is_empty()
+            && ui
+                .add_enabled(!state.restoring, egui::Button::new("Next backup stage"))
+                .clicked()
+        {
+            let mut rest = std::mem::take(&mut folder.others);
+            let next = rest.remove(0);
+            rest.push(std::mem::replace(folder, next));
+            folder.others = rest;
+            state.restore_armed = false;
+        }
+        if !folder.scope.is_empty() {
+            ui.label(format!("Restores the entire set · {}", folder.scope));
+        }
+    }
+    if let Some(BackupHealth::Invalid(message)) = state.selected_health() {
+        ui.colored_label(ui.visuals().warn_fg_color, message);
+        return;
+    }
     let Some((directory, files)) = state.selected_backup() else {
         return;
     };
@@ -1171,7 +1191,7 @@ fn header_label(ui: &mut egui::Ui, text: &str, tokens: &theme::Tokens, right: bo
 fn outcome_cell(ui: &mut egui::Ui, outcome: RemovalOutcome, tokens: &theme::Tokens) {
     // Exception-only badges: a normal removal stays quiet text.
     match outcome {
-        RemovalOutcome::Uninstalled => {
+        RemovalOutcome::BackupCreated | RemovalOutcome::Uninstalled => {
             ui.label(
                 RichText::new(outcome.label())
                     .size(11.0)
@@ -1222,7 +1242,7 @@ fn details(entry: &UninstallHistoryEntry) -> String {
         parts.push(format!("v{version}"));
     }
     parts.push(format!(
-        "{} reclaimed",
+        "{} estimated size",
         format_size(Some(entry.reclaimed_bytes))
     ));
     parts.join(" · ")
@@ -1369,7 +1389,7 @@ mod tests {
             reclaimed_bytes: bytes,
             outcome,
             backup_dir: None,
-            quarantine_dir: None,
+            ..Default::default()
         }
     }
 
@@ -1522,12 +1542,12 @@ mod tests {
             for label in [
                 "Uninstall history",
                 "recorded removals",
-                "estimated space reclaimed",
+                "estimated size removed",
                 "3.0 KB",
                 "Date (UTC)",
                 "Application",
                 "Source",
-                "Reclaimed",
+                "Est. size",
                 "Outcome",
                 "Ghost App",
                 "Broken Tool",
@@ -1596,7 +1616,7 @@ mod tests {
             );
             assert!(has("Close"));
             assert!(
-                !has("Reclaimed"),
+                !has("Est. size"),
                 "{theme_setting:?}: no table header without rows"
             );
             let clear = text_color(&shapes, "Clear history")
@@ -2422,6 +2442,7 @@ mod tests {
                 outcome: RemovalOutcome::PartialCleanup,
                 backup_dir: None,
                 quarantine_dir: Some(batch.clone()),
+                ..Default::default()
             }])
             .unwrap();
         let mut state = HistoryUiState {

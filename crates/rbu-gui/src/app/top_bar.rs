@@ -158,7 +158,10 @@ impl RbuApp {
                                     WindowAction::ToggleMaximize => {
                                         egui::ViewportCommand::Maximized(!maximized)
                                     }
-                                    WindowAction::Close => egui::ViewportCommand::Close,
+                                    WindowAction::Close => {
+                                        self.request_exit();
+                                        return;
+                                    }
                                 };
                                 ui.ctx().send_viewport_cmd(command);
                             }

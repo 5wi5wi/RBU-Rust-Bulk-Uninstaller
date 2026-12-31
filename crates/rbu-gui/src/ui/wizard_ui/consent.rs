@@ -12,7 +12,8 @@ pub(super) fn show_at(
     commands: &Sender<GuiCommand>,
     now: std::time::Instant,
 ) {
-    let Some(prompt) = wizard.consent.clone() else {
+    wizard.consent.retain(|p| p.remaining_seconds(now) > 0);
+    let Some(prompt) = wizard.consent.front().cloned() else {
         return;
     };
     // The queue owns the real timeout; the modal only mirrors it, so a live
@@ -20,7 +21,7 @@ pub(super) fn show_at(
     ctx.request_repaint_after(std::time::Duration::from_millis(250));
     let tokens = theme::tokens_for(ctx.style_of(ctx.theme()).visuals.dark_mode);
     let mut action = None;
-    egui::Modal::new(egui::Id::new("rbu-consent-modal"))
+    egui::Modal::new(egui::Id::new(("rbu-consent-modal", prompt.request_id)))
         .backdrop_color(egui::Color32::from_black_alpha(140))
         .frame(
             egui::Frame::new()
@@ -31,6 +32,12 @@ pub(super) fn show_at(
         )
         .show(ctx, |ui| {
             ui.set_max_width(460.0);
+            ui.label(format!(
+                "Request #{} · {} · {} pending",
+                prompt.request_id,
+                prompt.app_id,
+                wizard.consent.len()
+            ));
             ui.label(theme::semibold("Processes are locking files", 16.0));
             ui.add_space(4.0);
             ui.label(
@@ -76,22 +83,21 @@ pub(super) fn show_at(
                 if danger_button(ui, "End processes and continue").clicked() {
                     action = Some(QueueControl::AllowKill {
                         app_id: prompt.app_id.clone(),
+                        request_id: prompt.request_id,
                     });
                 }
                 // `Skip current` lives on the Progress step; offering two near
                 // identical skips next to the danger action only adds doubt.
                 if secondary_button(ui, "Skip app").clicked() {
-                    action = Some(QueueControl::SkipApp {
+                    action = Some(QueueControl::DenyKill {
                         app_id: prompt.app_id.clone(),
+                        request_id: prompt.request_id,
                     });
-                }
-                if ghost_button(ui, "Abort").clicked() {
-                    action = Some(QueueControl::Abort);
                 }
             });
         });
     if let Some(control) = action {
         let _ = commands.send(GuiCommand::QueueControl(control));
-        wizard.consent = None;
+        wizard.consent.pop_front();
     }
 }

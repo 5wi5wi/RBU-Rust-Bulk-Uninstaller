@@ -150,18 +150,14 @@ pub fn run() -> eframe::Result {
         }
     }
     let (restore, target, launch_error) = match parsed {
+        Ok(args) if args.fixture => (None, None, None),
         Ok(args) => {
-            let fixture = args.fixture;
-            (
-                if fixture {
-                    None
-                } else {
-                    args.restore_state
-                        .and_then(|path| state::restart::load_once(&path))
-                },
-                if fixture { None } else { args.target_path },
-                auto_elevate_notice,
-            )
+            let restore = args
+                .restore_state
+                .as_deref()
+                .and_then(state::restart::load_once);
+            let error=(args.restore_state.is_some() && restore.is_none()).then(||"Invalid or expired restart state, or different Windows account. Select the apps again.".to_string());
+            (restore, args.target_path, error.or(auto_elevate_notice))
         }
         Err(error) => (None, None, Some(format!("Ignored command line: {error}"))),
     };

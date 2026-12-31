@@ -59,45 +59,50 @@ impl IconService {
     pub fn spawn(ctx: Context) -> Self {
         let (request_tx, request_rx) = mpsc::channel();
         let (result_tx, result_rx) = mpsc::channel();
-        thread::spawn(move || {
-            let extractor = Win32IconExtractor::new();
-            let mut cache = RamIconCache::new(ICON_RAM_CACHE_CAPACITY);
-            while let Ok(request) = request_rx.recv() {
-                let IconRequest::Load {
-                    app_id,
-                    spec,
-                    key,
-                    edge,
-                } = request
-                else {
-                    break;
-                };
-                let cache_key = format!("{key}@{edge}");
-                let result = cache.get_or_extract(&cache_key, || {
-                    extractor
-                        .extract_display_icon_sized(&spec, edge)
-                        .map_err(|error| error.to_string())
-                });
-                let sent = match result {
-                    Ok(image) => result_tx.send(IconResult::Loaded {
+        if let Err(error) = thread::Builder::new()
+            .name("rbu-icons".into())
+            .spawn(move || {
+                let extractor = Win32IconExtractor::new();
+                let mut cache = RamIconCache::new(ICON_RAM_CACHE_CAPACITY);
+                while let Ok(request) = request_rx.recv() {
+                    let IconRequest::Load {
                         app_id,
+                        spec,
                         key,
-                        image,
                         edge,
-                    }),
-                    Err(message) => result_tx.send(IconResult::Failed {
-                        app_id,
-                        key,
-                        message,
-                        edge,
-                    }),
-                };
-                if sent.is_err() {
-                    break;
+                    } = request
+                    else {
+                        break;
+                    };
+                    let cache_key = format!("{key}@{edge}");
+                    let result = cache.get_or_extract(&cache_key, || {
+                        extractor
+                            .extract_display_icon_sized(&spec, edge)
+                            .map_err(|error| error.to_string())
+                    });
+                    let sent = match result {
+                        Ok(image) => result_tx.send(IconResult::Loaded {
+                            app_id,
+                            key,
+                            image,
+                            edge,
+                        }),
+                        Err(message) => result_tx.send(IconResult::Failed {
+                            app_id,
+                            key,
+                            message,
+                            edge,
+                        }),
+                    };
+                    if sent.is_err() {
+                        break;
+                    }
+                    ctx.request_repaint();
                 }
-                ctx.request_repaint();
-            }
-        });
+            })
+        {
+            tracing::warn!("Icon extraction unavailable: {error}");
+        }
         Self {
             requests: request_tx,
             results: result_rx,

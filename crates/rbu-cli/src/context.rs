@@ -30,6 +30,7 @@ pub struct Context {
     pub writer: Arc<dyn FileWriter>,
     discovery: OnceLock<DiscoveryEngine>,
     verify_signatures: bool,
+    verify_revocation: bool,
     pub startup: StartupManager,
     pub known_folder_failures: Vec<(KnownFolder, KnownFolderError)>,
     pub launcher: Arc<dyn ProcessLauncher>,
@@ -77,6 +78,7 @@ impl Context {
             writer,
             discovery: OnceLock::new(),
             verify_signatures,
+            verify_revocation: false,
             startup,
             known_folder_failures,
             launcher: Arc::new(Win32ProcessLauncher),
@@ -89,6 +91,11 @@ impl Context {
             quarantine_store,
             scan_cancel: CancellationToken::new(),
         }
+    }
+
+    pub fn with_revocation(mut self, enabled: bool) -> Self {
+        self.verify_revocation = enabled;
+        self
     }
 
     /// Opt-in reboot fallback for locked leftovers.
@@ -138,7 +145,8 @@ impl Context {
         options: DiscoveryOptions,
         portable_folders: &[PortableFolderConfig],
     ) -> DiscoveryEngine {
-        let verifier: Arc<dyn SignatureVerifier> = Arc::new(Win32SignatureVerifier::new());
+        let verifier: Arc<dyn SignatureVerifier> =
+            Arc::new(Win32SignatureVerifier::new().with_revocation(self.verify_revocation));
         DiscoveryEngine::default_windows_with_portable(
             DiscoverySources {
                 fs: self.fs.clone(),

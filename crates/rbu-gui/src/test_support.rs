@@ -268,3 +268,18 @@ pub(crate) fn contrast_ratio(first: Color32, second: Color32) -> f32 {
     let second = luminance(second);
     (first.max(second) + 0.05) / (first.min(second) + 0.05)
 }
+
+/// Run each probe in its own test process when comparing working sets.
+pub(crate) fn measure_frames(mut paint: impl FnMut() -> usize) {
+    for _ in 0..2 {
+        assert!(paint() > 0);
+    }
+    let mut samples = [0u128; 12];
+    for sample in &mut samples {
+        let start = std::time::Instant::now();
+        std::hint::black_box(paint());
+        *sample = start.elapsed().as_micros();
+    }
+    samples.sort_unstable();
+    println!("5000 entries, median_us={}", (samples[5] + samples[6]) / 2);
+}

@@ -12,12 +12,15 @@ use rbu_core::{AppSource, ConfidenceLevel, JunkScanDepth, PortableFolderConfig};
     about = "RBU - Rust Bulk Uninstaller command-line interface"
 )]
 pub struct Cli {
-    /// Verify uninstaller signatures during discovery.
+    /// Verify uninstaller signatures offline without checking revocation.
     ///
     /// Opt-in: without this flag the `certificate_status` field stays
     /// `unchecked` and discovery skips the WinVerifyTrust pass.
     #[arg(long, global = true)]
     pub verify_signatures: bool,
+    /// Ask Windows to check certificate revocation too. May contact certificate authorities.
+    #[arg(long, global = true, requires = "verify_signatures")]
+    pub verify_revocation: bool,
     #[command(subcommand)]
     pub command: Command,
 }
@@ -149,6 +152,9 @@ pub struct ListArgs {
 
 #[derive(Debug, Args)]
 pub struct UninstallArgs {
+    /// Authorize changes. Omit for read-only operations and --dry-run.
+    #[arg(long)]
+    pub yes: bool,
     #[arg(
         value_name = "APP_ID_OR_LIST_FILE",
         required_unless_present = "preset",
@@ -161,8 +167,12 @@ pub struct UninstallArgs {
     /// Only uninstall selected apps discovered from this source.
     #[arg(long, value_parser = parse_source, value_name = "SOURCE")]
     pub source: Option<AppSource>,
-    #[arg(long)]
+    /// Only run silent commands (default). Never fall back to a vendor dialog.
+    #[arg(long, conflicts_with = "interactive")]
     pub quiet: bool,
+    /// Explicitly allow a vendor uninstaller UI, including for redirected output.
+    #[arg(long)]
+    pub interactive: bool,
     #[arg(
         long,
         value_parser = parse_confidence,
@@ -261,6 +271,9 @@ pub struct StartupListArgs {
 
 #[derive(Debug, Args)]
 pub struct StartupMutateArgs {
+    /// Authorize changes. Omit for read-only operations and --dry-run.
+    #[arg(long)]
+    pub yes: bool,
     #[arg(required = true, value_name = "ENTRY_ID")]
     pub ids: Vec<String>,
     #[arg(long)]
@@ -277,6 +290,9 @@ pub struct ExportArgs {
 
 #[derive(Debug, Args)]
 pub struct DeadRegistryArgs {
+    /// Authorize changes. Omit for read-only operations and --dry-run.
+    #[arg(long)]
+    pub yes: bool,
     /// Report what would be removed without writing a backup or deleting a key.
     #[arg(long)]
     pub dry_run: bool,
@@ -286,7 +302,11 @@ pub struct DeadRegistryArgs {
 
 #[derive(Debug, Args)]
 pub struct ProgramFilesArgs {
-    /// Remove the selected folders instead of only listing them.
+    /// Authorize changes. Omit for read-only operations and --dry-run.
+    #[arg(long)]
+    pub yes: bool,
+    /// Remove selected folders. Empty directories are removed non-recursively
+    /// without the Recycle Bin and only while they are still empty.
     #[arg(long)]
     pub remove: bool,
     /// With `--remove`, remove every reported folder rather than the default selection.
@@ -357,7 +377,7 @@ pub struct SelfCleanArgs {
     /// Remove all RBU user data, logs/history, registry backups, caches, and temp files.
     #[arg(long, conflicts_with = "cache_only")]
     pub all: bool,
-    /// Confirm the full wipe requested by --all.
+    /// Authorize cache cleanup or the full wipe requested by --all.
     #[arg(long)]
     pub yes: bool,
     #[arg(long)]
@@ -616,6 +636,13 @@ mod tests {
     fn signature_verification_is_opt_in_and_global() {
         let default = Cli::try_parse_from(["rbu", "list"]).unwrap();
         assert!(!default.verify_signatures);
+        assert!(!default.verify_revocation);
+        assert!(Cli::try_parse_from(["rbu", "list", "--verify-revocation"]).is_err());
+        assert!(
+            Cli::try_parse_from(["rbu", "list", "--verify-signatures", "--verify-revocation"])
+                .unwrap()
+                .verify_revocation
+        );
 
         let opted_in = Cli::try_parse_from(["rbu", "list", "--verify-signatures"]).unwrap();
         assert!(opted_in.verify_signatures);

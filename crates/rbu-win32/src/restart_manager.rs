@@ -15,7 +15,8 @@ use windows::Win32::System::RestartManager::{
     RM_PROCESS_INFO,
 };
 use windows::Win32::System::Threading::{
-    OpenProcess, TerminateProcess, WaitForSingleObject, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE,
+    GetProcessTimes, OpenProcess, TerminateProcess, WaitForSingleObject,
+    PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE,
 };
 
 use crate::error::Win32Error;
@@ -41,7 +42,10 @@ impl Win32ProcessControl {
 
 impl ProcessControl for Win32ProcessControl {
     fn find_locking(&self, path: &Path) -> Result<Vec<LockingProcess>, RunnerError> {
-        let files = collect_lock_candidates(path);
+        let Ok(local) = rbu_core::safety::checked_local_path(&crate::Win32FileSystem, path) else {
+            return Ok(Vec::new());
+        };
+        let files = collect_lock_candidates(&local);
         if files.is_empty() {
             return Ok(Vec::new());
         }
@@ -103,16 +107,26 @@ impl ProcessControl for Win32ProcessControl {
             let name = String::from_utf16_lossy(&info.strAppName)
                 .trim_end_matches('\0')
                 .to_string();
-            processes.push(LockingProcess { pid, name });
+            processes.push(LockingProcess {
+                pid,
+                name,
+                started_at: filetime(info.Process.ProcessStartTime),
+            });
         }
         Ok(processes)
     }
 
-    fn terminate(&self, pid: u32) -> Result<(), RunnerError> {
+    fn terminate(&self, process: &LockingProcess) -> Result<(), RunnerError> {
+        let pid = process.pid;
         let Some(handle) = OwnedProcessHandle::open(pid)? else {
             // The process exited between RmGetList and OpenProcess.
             return Ok(());
         };
+        if process.started_at == 0 || handle.started_at()? != process.started_at {
+            return Err(RunnerError::terminate(
+                "process identity changed".to_owned(),
+            ));
+        }
         terminate_handle(pid, &handle)
     }
 }
@@ -227,6 +241,10 @@ fn wait_failure_message(outcome: ExitWait, pid: u32) -> Option<String> {
     }
 }
 
+fn filetime(time: windows::Win32::Foundation::FILETIME) -> u64 {
+    (u64::from(time.dwHighDateTime) << 32) | u64::from(time.dwLowDateTime)
+}
+
 /// Owned process handle; closes exactly once.
 struct OwnedProcessHandle(HANDLE);
 
@@ -234,18 +252,28 @@ impl OwnedProcessHandle {
     fn open(pid: u32) -> Result<Option<Self>, RunnerError> {
         // SAFETY: `pid` is caller-supplied; OpenProcess validates it and the
         // returned handle is owned by the wrapper.
-        match unsafe { OpenProcess(PROCESS_TERMINATE | PROCESS_SYNCHRONIZE, false, pid) } {
+        match unsafe {
+            OpenProcess(
+                PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE | PROCESS_SYNCHRONIZE,
+                false,
+                pid,
+            )
+        } {
             Ok(handle) => Ok(Some(Self(handle))),
             Err(error) if is_gone_status(error.code().0) => Ok(None),
             Err(error) => Err(RunnerError::terminate(Win32Error::from(error).to_string())),
         }
     }
 
-    /// Whether the process behind this handle has already exited.
-    ///
-    /// Uses only `SYNCHRONIZE`, so it works with the minimal access rights
-    /// requested by `open`; `GetExitCodeProcess` would need query rights this
-    /// handle intentionally does not hold.
+    fn started_at(&self) -> Result<u64, RunnerError> {
+        use windows::Win32::Foundation::FILETIME;
+        let [mut start, mut end, mut kernel, mut user] = [FILETIME::default(); 4];
+        // SAFETY: all outputs are writable and the same handle stays open through termination.
+        unsafe { GetProcessTimes(self.0, &mut start, &mut end, &mut kernel, &mut user) }
+            .map_err(|e| RunnerError::terminate(e.to_string()))?;
+        Ok(filetime(start))
+    }
+
     fn has_exited(&self) -> bool {
         // SAFETY: the handle is owned and open; no pointers are involved.
         unsafe { WaitForSingleObject(self.0, 0) == WAIT_OBJECT_0 }
@@ -324,7 +352,14 @@ fn collect_dir(path: &Path, depth: usize, files: &mut Vec<PathBuf>) {
             return;
         }
         let path = entry.path();
-        if path.is_dir() {
+        use std::os::windows::fs::MetadataExt;
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        if meta.file_attributes() & 0x400 != 0 {
+            continue;
+        }
+        if meta.is_dir() {
             collect_dir(&path, depth + 1, files);
         } else if path
             .extension()
@@ -358,7 +393,13 @@ mod tests {
     fn terminating_a_missing_pid_is_not_an_error() {
         // The process may exit between RmGetList and OpenProcess; that is success.
         let control = Win32ProcessControl::new();
-        assert!(control.terminate(u32::MAX).is_ok());
+        assert!(control
+            .terminate(&LockingProcess {
+                pid: u32::MAX,
+                started_at: 1,
+                name: String::new()
+            })
+            .is_ok());
     }
 
     #[test]
@@ -433,9 +474,6 @@ mod tests {
 
         child.kill_and_wait();
 
-        // The handle only has TERMINATE|SYNCHRONIZE, so GetExitCodeProcess
-        // would fail with ACCESS_DENIED; the zero-timeout wait must recognize
-        // the signaled handle instead and report success.
         let result = terminate_handle(pid, &handle);
         assert!(result.is_ok(), "{result:?}");
     }
@@ -446,7 +484,17 @@ mod tests {
         let mut child = ChildGuard::spawn();
         let pid = child.pid();
 
-        let result = control.terminate(pid);
+        let handle = OwnedProcessHandle::open(pid).unwrap().unwrap();
+        let started_at = handle.started_at().unwrap();
+        let mut process = LockingProcess {
+            pid,
+            name: String::new(),
+            started_at: started_at + 1,
+        };
+        assert!(control.terminate(&process).is_err());
+        assert!(!handle.has_exited());
+        process.started_at = started_at;
+        let result = control.terminate(&process);
         assert!(result.is_ok(), "{result:?}");
 
         let status = child

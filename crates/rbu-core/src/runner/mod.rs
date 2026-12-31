@@ -11,4 +11,6 @@ pub use process::{
     AppxRemover, CancelSignal, CancellationToken, LockingProcess, ProcessControl, ProcessLauncher,
     ProcessOutcome, RunnerError, RunningProcess, Sleeper, SystemSleeper,
 };
-pub use queue::{plan_queue_orders, RunnerDeps, UninstallOptions, UninstallQueue};
+pub use queue::{
+    effective_command, plan_queue_orders, RunnerDeps, UninstallOptions, UninstallQueue,
+};

@@ -282,15 +282,25 @@ impl RbuApp {
 
     pub(super) fn apply_loaded_preset(&mut self, loaded: ui::presets_modal::LoadedPreset) {
         let ambiguous_count = loaded.resolution.ambiguous.len();
+        let mut protected_count = 0;
         let ids: Vec<String> = loaded
             .resolution
             .selected
             .iter()
             .filter_map(|index| self.model.apps.get(*index))
+            .filter(|app| {
+                let protected = self.model.is_protected(&app.id);
+                protected_count += usize::from(protected);
+                !protected
+            })
             .map(|app| app.id.clone())
             .collect();
         if ids.is_empty() {
-            if ambiguous_count > 0 {
+            self.model.selected.clear();
+            self.model.recompute();
+            if protected_count > 0 {
+                self.set_status(format!("Preset skipped {protected_count} protected app(s) and {ambiguous_count} ambiguous reference(s)"));
+            } else if ambiguous_count > 0 {
                 self.set_status(format!(
                     "Preset not applied: {ambiguous_count} ambiguous reference(s) need an exact installed app id"
                 ));
@@ -310,7 +320,9 @@ impl RbuApp {
         if let Some(first) = ids.first() {
             self.scroll_to_focused = Some(ScrollRequest::centered(first.clone()));
         }
-        if ambiguous_count > 0 {
+        if protected_count > 0 {
+            self.set_status(format!("Selected {} app(s). Skipped {protected_count} protected and {ambiguous_count} ambiguous.",ids.len()));
+        } else if ambiguous_count > 0 {
             self.set_status(format!(
                 "Preset applied: {} matched app(s) selected; {} ambiguous reference(s) left unselected",
                 ids.len(),
@@ -681,6 +693,7 @@ impl RbuApp {
             selected: self.model.selected.iter().cloned().collect(),
             focused: self.model.focused.clone(),
             wizard: self.wizard.open.then(|| WizardResume {
+                targets: self.wizard.apps.clone(),
                 app_ids: self.wizard.apps.iter().map(|app| app.id.clone()).collect(),
                 step: self.wizard.step,
                 options: self.wizard.options.clone(),

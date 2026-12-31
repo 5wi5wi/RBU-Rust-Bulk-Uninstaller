@@ -6,7 +6,7 @@ impl RbuApp {
     pub(super) fn modal_open(&self) -> bool {
         !self.onboarding_completed
             || self.wizard.open
-            || self.wizard.consent.is_some()
+            || !self.wizard.consent.is_empty()
             || self.note_editor.is_some()
             || !self.startup.delete_targets.is_empty()
             || self.dead_registry.open
@@ -163,7 +163,7 @@ mod tests {
         let (_event_tx, event_rx) = std::sync::mpsc::channel::<GuiEvent>();
         let (requests, _request_rx) = std::sync::mpsc::channel::<IconRequest>();
         let (_result_tx, results) = std::sync::mpsc::channel::<IconResult>();
-        let (_update_tx, update_rx) = std::sync::mpsc::channel::<UpdateInfo>();
+        let (_update_tx, update_rx) = std::sync::mpsc::channel::<crate::update::CheckResult>();
         RbuApp {
             model: Default::default(),
             theme: ThemeSetting::System,
@@ -192,6 +192,8 @@ mod tests {
             scanning: false,
             scan_cancel: rbu_core::CancellationToken::new(),
             engine_ready: false,
+            exit: crate::app::ExitChoice::Stay,
+            worker_lost: false,
             elevated: false,
             warnings: Vec::new(),
             provider_failures: Vec::new(),
@@ -424,6 +426,9 @@ mod tests {
         let mut history = UninstallHistory::load_for_test(path);
         history
             .record(vec![UninstallHistoryEntry {
+                operation_id: 100,
+                app_id: "Target".into(),
+                backups: vec![],
                 timestamp: 100,
                 display_name: "Target".into(),
                 publisher: None,

@@ -164,6 +164,36 @@ impl InstallerQuirkRule {
                 return false;
             }
         }
+        if self.id == "chromium" {
+            // setup.exe and --uninstall alone are also used by unrelated products.
+            let family = |value: &str| {
+                value
+                    .split(|c: char| !c.is_ascii_alphanumeric())
+                    .any(|part| {
+                        matches!(
+                            part,
+                            "chrome"
+                                | "chromium"
+                                | "msedge"
+                                | "edgewebview"
+                                | "brave"
+                                | "bravesoftware"
+                                | "vivaldi"
+                                | "opera"
+                        )
+                    })
+            };
+            let name = app.display_name.to_ascii_lowercase();
+            let command = command_search_text(app);
+            let path = command.split("setup.exe").next().unwrap_or_default();
+            if !(family(&name)
+                || family(path)
+                || name.starts_with("microsoft edge")
+                || path.contains(r"microsoft\edge\"))
+            {
+                return false;
+            }
+        }
         if let Some(needles) = self.command_contains {
             let haystack = command_search_text(app);
             if !needles
@@ -252,17 +282,7 @@ pub const QUIRK_RULES: &[InstallerQuirkRule] = &[
         sources: None,
         installer_kinds: None,
         exe_names: Some(&["setup.exe"]),
-        command_contains: Some(&[
-            "--uninstall",
-            "--force-uninstall",
-            "chrome",
-            "chromium",
-            "msedge",
-            "microsoft\\edge",
-            "brave",
-            "vivaldi",
-            "opera",
-        ]),
+        command_contains: None,
         name_or_publisher_contains: None,
         quiet_policy: QuietPolicy::Chromium,
         quiet_support: QuietSupport::Supported,
@@ -918,7 +938,7 @@ mod tests {
         let chromium_in_squirrel_named_dir = app(
             "Browser",
             AppSource::Registry,
-            r#""C:\Squirrel\setup.exe" --uninstall"#,
+            r#""C:\Squirrel\Chrome\setup.exe" --uninstall"#,
         );
         assert_eq!(resolved(&chromium_in_squirrel_named_dir).id, "chromium");
 
@@ -1291,5 +1311,17 @@ mod tests {
             infer_installer_type_with_markers(&entry, &["WixBundle"]),
             InstallerType::Burn
         );
+    }
+
+    #[test]
+    fn crosscheck_unrelated_setup() {
+        for command in [
+            r"C:\Editor\setup.exe --uninstall",
+            r"C:\Operations\setup.exe --uninstall --force-uninstall",
+            r"C:\Editor\setup.exe --uninstall --open=chrome",
+        ] {
+            let item = app("Editor", AppSource::Registry, command);
+            assert!(!resolve_quirk(&item).is_some_and(|rule| rule.id == "chromium"));
+        }
     }
 }

@@ -57,6 +57,19 @@ impl RegistryKey {
             ..self.clone()
         }
     }
+
+    /// Physical registration identity. `HKCU\Software` is shared by both WOW64
+    /// views, while `HKLM\Software` is redirected, so only HKLM keeps its view.
+    pub fn registration_identity(&self) -> (RegistryHive, Option<RegistryView>, String) {
+        let view = (self.hive == RegistryHive::Hklm).then_some(self.view);
+        let path = self
+            .path
+            .replace('/', "\\")
+            .trim()
+            .trim_matches('\\')
+            .to_ascii_lowercase();
+        (self.hive, view, path)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -375,6 +388,15 @@ pub trait FileSystem: Send + Sync {
         false
     }
 
+    /// Called only for absolute drive paths, before probing any component.
+    fn local_tree(&self, path: &Path) -> bool {
+        path.ancestors()
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .all(|p| !self.is_reparse_point(p))
+    }
+
     /// Resolve a path without the `\\?\` prefix. Defaults to the input.
     fn canonicalize(&self, path: &Path) -> io::Result<PathBuf> {
         Ok(path.to_path_buf())
@@ -633,6 +655,15 @@ const HRESULT_ERROR_PATH_NOT_FOUND: u32 = 0x8007_0003;
 
 /// Deletes a file tree or returns it to the Recycle Bin.
 pub trait FileRemover: Send + Sync {
+    /// The OS operation must fail if even one child appears. Never fall back
+    /// to a recursive remover or a shell operation that can move that child.
+    fn remove_empty_dir(&self, _path: &Path) -> Result<RemoveOutcome, RemoveError> {
+        Err(RemoveError::new(
+            50,
+            "empty-only directory removal is unsupported",
+        ))
+    }
+
     fn remove(&self, path: &Path, mode: DeleteMode) -> Result<RemoveOutcome, RemoveError>;
 }
 
@@ -730,6 +761,19 @@ impl ShortcutError {
 
 /// Small writable seam for backup and manifest files.
 pub trait FileWriter: Send + Sync {
+    /// Production storage must reserve a fresh operation directory and
+    /// validate its durable contents before any destructive registry work.
+    fn reserve_backup(&self, root: &Path) -> io::Result<PathBuf> {
+        self.create_dir_all(root)?;
+        Ok(root.to_owned())
+    }
+    fn verify_backup(&self, _root: &Path, _manifest: &[u8]) -> io::Result<()> {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "backup verification unavailable",
+        ))
+    }
+
     fn create_dir_all(&self, path: &Path) -> io::Result<()>;
     fn write(&self, path: &Path, bytes: &[u8]) -> io::Result<()>;
 }
@@ -738,6 +782,32 @@ pub trait FileWriter: Send + Sync {
 pub struct RealFileWriter;
 
 impl FileWriter for RealFileWriter {
+    fn reserve_backup(&self, root: &Path) -> io::Result<PathBuf> {
+        let parent = root
+            .parent()
+            .filter(|_| root.is_absolute())
+            .ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidInput, "absolute backup path required")
+            })?;
+        let prefix = root
+            .file_name()
+            .and_then(|n| n.to_str())
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "invalid backup name"))?;
+        crate::staging::create_staged_dir(parent, prefix)
+    }
+
+    fn verify_backup(&self, root: &Path, manifest: &[u8]) -> io::Result<()> {
+        let expected: crate::junk::BackupManifest = serde_json::from_slice(manifest)?;
+        let checked = crate::junk::verify_backup_directory(root).map_err(io::Error::other)?;
+        if checked.created_unix != expected.created_unix || checked.entries != expected.entries {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "backup manifest changed",
+            ));
+        }
+        Ok(())
+    }
+
     fn create_dir_all(&self, path: &Path) -> io::Result<()> {
         std::fs::create_dir_all(path)
     }
@@ -1019,6 +1089,23 @@ pub trait KnownFolders: Send + Sync {
 pub trait AppProvider: Send + Sync {
     fn name(&self) -> &'static str;
     fn discover(&self) -> Result<Vec<AppEntry>, ProviderError>;
+
+    /// A partial provider can keep readable rows while marking coverage incomplete.
+    fn discover_report(&self) -> crate::model::DiscoveryReport {
+        match self.discover() {
+            Ok(apps) => crate::model::DiscoveryReport {
+                apps,
+                failures: vec![],
+            },
+            Err(error) => crate::model::DiscoveryReport {
+                apps: vec![],
+                failures: vec![crate::model::ProviderFailure {
+                    provider: error.provider.into(),
+                    message: error.message,
+                }],
+            },
+        }
+    }
 }
 
 #[cfg(test)]

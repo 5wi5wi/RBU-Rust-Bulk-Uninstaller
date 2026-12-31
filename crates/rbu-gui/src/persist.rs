@@ -29,27 +29,33 @@ impl PersistService {
         let (sender, receiver) = mpsc::channel();
         let (error_sender, errors) = mpsc::channel();
         let writer_path = path.clone();
-        thread::spawn(move || {
-            while let Ok(message) = receiver.recv() {
-                match message {
-                    PersistMessage::Save(state) => {
-                        if let Err(error) =
-                            save_state_with_elevation(&writer_path, &state, elevation.as_ref())
-                        {
-                            let _ = error_sender.send(error);
+        let startup_errors = error_sender.clone();
+        if let Err(error) = thread::Builder::new()
+            .name("rbu-settings".into())
+            .spawn(move || {
+                while let Ok(message) = receiver.recv() {
+                    match message {
+                        PersistMessage::Save(state) => {
+                            if let Err(error) =
+                                save_state_with_elevation(&writer_path, &state, elevation.as_ref())
+                            {
+                                let _ = error_sender.send(error);
+                            }
                         }
+                        PersistMessage::Flush(state, done) => {
+                            let _ = done.send(save_state_with_elevation(
+                                &writer_path,
+                                &state,
+                                elevation.as_ref(),
+                            ));
+                        }
+                        PersistMessage::Shutdown => break,
                     }
-                    PersistMessage::Flush(state, done) => {
-                        let _ = done.send(save_state_with_elevation(
-                            &writer_path,
-                            &state,
-                            elevation.as_ref(),
-                        ));
-                    }
-                    PersistMessage::Shutdown => break,
                 }
-            }
-        });
+            })
+        {
+            let _ = startup_errors.send(format!("Settings writer unavailable: {error}"));
+        }
         Self { sender, errors }
     }
 

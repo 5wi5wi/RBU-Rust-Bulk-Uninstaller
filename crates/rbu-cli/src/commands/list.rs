@@ -476,6 +476,26 @@ mod tests {
     }
 
     #[test]
+    fn signature_status_distinguishes_revocation_policy() {
+        assert_eq!(
+            serde_json::to_value(CertificateStatus::Valid).unwrap(),
+            "valid"
+        );
+        assert_eq!(
+            serde_json::to_value(CertificateStatus::ValidWithRevocation).unwrap(),
+            "valid_with_revocation"
+        );
+        assert_eq!(
+            serde_json::from_str::<CertificateStatus>(r#""valid""#).unwrap(),
+            CertificateStatus::Valid
+        );
+        assert_eq!(
+            serde_json::from_str::<CertificateStatus>(r#""valid_offline""#).unwrap(),
+            CertificateStatus::Valid
+        );
+    }
+
+    #[test]
     fn json_app_entries_include_signature_identity_fields() {
         let unsigned = app("unsigned", "Unsigned");
         let mut signed = app("signed", "Signed");

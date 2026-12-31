@@ -92,7 +92,10 @@ fn publisher_text(app: &AppEntry) -> Option<&str> {
 
 fn certificate_identity(status: CertificateStatus) -> (&'static str, &'static str, u32) {
     match status {
-        CertificateStatus::Valid => ("valid", "Valid", 0),
+        CertificateStatus::Valid => ("valid", "Signed (offline)", 0),
+        CertificateStatus::ValidWithRevocation => {
+            ("valid_with_revocation", "Revocation checked", 0)
+        }
         CertificateStatus::Unsigned => ("unsigned", "Unsigned", 1),
         CertificateStatus::Invalid => ("invalid", "Invalid", 2),
         CertificateStatus::Tampered => ("tampered", "Tampered", 3),
@@ -449,7 +452,7 @@ mod tests {
                 .map(|(key, label, ..)| (*key, *label))
                 .collect::<Vec<_>>(),
             vec![
-                ("certificate:valid", "Valid"),
+                ("certificate:valid", "Signed (offline)"),
                 ("certificate:unsigned", "Unsigned"),
                 ("certificate:invalid", "Invalid"),
                 ("certificate:tampered", "Tampered"),

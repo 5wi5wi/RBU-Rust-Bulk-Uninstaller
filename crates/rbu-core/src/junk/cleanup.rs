@@ -765,6 +765,15 @@ impl CleanupEngine {
                 JunkKind::UninstallRegistryKey => RegistryRole::UninstallKey,
                 _ => RegistryRole::AppKey,
             };
+            // The uninstall key may have been reused while backup was running.
+            if role == RegistryRole::UninstallKey && app.originals.is_some() {
+                if let Err(message) =
+                    crate::providers::registry::verify_registration(app, self.registry.as_ref())
+                {
+                    report.results.push(skip(candidate, &message));
+                    continue;
+                }
+            }
             let recheck = if let Some(evidence) = &candidate.curated {
                 if evidence.family.is_key() {
                     safety.assess_curated_registry(app, key, evidence)
@@ -916,15 +925,12 @@ impl CleanupEngine {
             let Some(path) = &candidate.path else {
                 continue;
             };
-            if crate::safety::lexical_path_reason_for_role(path, &cleanup_path_role(candidate))
-                .is_some()
-                || path
-                    .ancestors()
-                    .any(|ancestor| self.fs.is_reparse_point(ancestor))
-            {
-                report
-                    .results
-                    .push(skip(candidate, "candidate resolved to a reparse point"));
+            if let Err(reason) = crate::safety::checked_path_for_role(
+                self.fs.as_ref(),
+                path,
+                &cleanup_path_role(candidate),
+            ) {
+                report.results.push(skip(candidate, &reason));
                 continue;
             }
             if !self.fs.may_exist(path) {
@@ -1157,7 +1163,7 @@ impl CleanupEngine {
             }
             if path.starts_with(root)
                 && path != root
-                && !path.ancestors().any(|p| self.fs.is_reparse_point(p))
+                && crate::safety::checked_local_path(self.fs.as_ref(), &path).is_ok()
                 && pick.unchanged(self.fs.as_ref(), &path, index)
             {
                 let mut handled = false;

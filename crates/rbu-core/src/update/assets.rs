@@ -135,7 +135,11 @@ pub fn select_assets(
         .cloned()
         .ok_or(PlanError::MissingChecksums)?;
     for asset in [&download, &checksums] {
-        if !is_trusted_download_url(&asset.browser_download_url) {
+        let required = format!("{}download/v{version}/{}", super::RELEASES_URL, asset.name);
+        if assets.iter().filter(|a| a.name == asset.name).count() != 1
+            || asset.browser_download_url != required
+            || !is_trusted_download_url(&required)
+        {
             return Err(PlanError::UntrustedUrl {
                 name: asset.name.clone(),
                 url: asset.browser_download_url.clone(),
@@ -151,15 +155,21 @@ pub fn select_assets(
     })
 }
 
-/// Accept only HTTPS URLs on the GitHub hosts RBU releases from.
-///
-/// The host is compared whole, never by suffix: `github.com.evil.test` must not
-/// pass because it ends in something that looks familiar.
+/// Only the repository can issue the initial URL. CDN links are redirects.
 pub fn is_trusted_download_url(url: &str) -> bool {
-    match super::redirect::split_absolute_https(url) {
-        Ok((authority, path)) => path.len() >= 2 && is_trusted_host(authority),
-        Err(_) => false,
-    }
+    let Some((version, name)) = url
+        .strip_prefix(super::RELEASES_URL)
+        .and_then(|suffix| suffix.strip_prefix("download/v"))
+        .and_then(|rest| rest.split_once('/'))
+    else {
+        return false;
+    };
+    super::Version::parse(version).is_some_and(|v| v.to_string() == version)
+        && !name.is_empty()
+        && !name.starts_with('.')
+        && name
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_' | b'.'))
 }
 
 /// True when `host` is one of the GitHub hosts RBU downloads releases from.
@@ -331,13 +341,19 @@ mod tests {
     }
 
     #[test]
-    fn accepts_the_three_release_hosts() {
-        for url in [
-            "https://github.com/5wi5wi/RBU-Rust-Bulk-Uninstaller/releases/download/v0.4.0/rbu.zip",
-            "https://objects.githubusercontent.com/github-production-release-asset-2e65be/1/rbu.zip",
-            "https://release-assets.githubusercontent.com/github-production-release-asset/1/rbu.zip",
+    fn crosscheck_host_and_path_scope() {
+        let mut assets = vec![asset("rbu-0.4.0-x86_64-setup.exe"), asset(CHECKSUMS_ASSET)];
+        let valid = assets[0].browser_download_url.clone();
+        assert!(is_trusted_download_url(&valid));
+        for other in [
+            valid.replace("/RBU-Rust-Bulk-Uninstaller/", "/other/"),
+            valid.replace("download/v0.4.0", "download/v0.5.0"),
+            valid.replace("x86_64", "aarch64"),
+            format!("{valid}?redirect"),
+            "https://objects.githubusercontent.com/asset".into(),
         ] {
-            assert!(is_trusted_download_url(url), "rejected {url:?}");
+            assets[0].browser_download_url = other;
+            assert!(select_assets(&assets, "0.4.0", Arch::X86_64, AssetKind::Installer).is_err());
         }
     }
 

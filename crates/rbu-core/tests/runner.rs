@@ -187,6 +187,7 @@ impl FakeControl {
             locks: Mutex::new(vec![(
                 None,
                 LockingProcess {
+                    started_at: 1,
                     pid,
                     name: "locker.exe".to_string(),
                 },
@@ -206,6 +207,7 @@ impl FakeControl {
                         (
                             Some(path),
                             LockingProcess {
+                                started_at: 1,
                                 pid,
                                 name: "locker.exe".to_string(),
                             },
@@ -224,6 +226,7 @@ impl FakeControl {
             locks: Mutex::new(vec![(
                 None,
                 LockingProcess {
+                    started_at: 1,
                     pid,
                     name: "stubborn.exe".to_string(),
                 },
@@ -260,8 +263,9 @@ impl ProcessControl for FakeControl {
             .collect())
     }
 
-    fn terminate(&self, pid: u32) -> Result<(), RunnerError> {
-        self.killed.lock().unwrap().push(pid);
+    fn terminate(&self, process: &LockingProcess) -> Result<(), RunnerError> {
+        self.killed.lock().unwrap().push(process.pid);
+        let pid = process.pid;
         if !self.sticky {
             self.locks
                 .lock()
@@ -448,6 +452,9 @@ fn app(
     let exe = dir.join(format!("{id}.exe"));
     std::fs::write(&exe, b"MZ").unwrap();
     let mut entry = AppEntry::new(id, id, source);
+    // Normal success fixtures model an unregistered product, even where
+    // the shared mock launcher leaves its own executable on disk.
+    entry.registry_key = Some(uninstall_key(id));
     entry.installer_type = installer_type;
     entry.install_location = Some(dir.to_path_buf());
     entry.uninstall_string = Some(format!("\"{}\" /uninstall", exe.display()));
@@ -461,7 +468,7 @@ fn chromium_app(dir: &Path, id: &str) -> AppEntry {
     let exe = dir.join("setup.exe");
     std::fs::write(&exe, b"MZ").unwrap();
     let command = format!("\"{}\" --uninstall", exe.display());
-    let mut entry = AppEntry::new(id, id, AppSource::Registry);
+    let mut entry = AppEntry::new(id, "Chromium", AppSource::Registry);
     entry.installer_type = InstallerType::Unknown;
     entry.install_location = Some(dir.to_path_buf());
     entry.uninstall_string = Some(command.clone());
@@ -493,6 +500,48 @@ fn base_options() -> UninstallOptions {
         create_restore_point: false,
         retry_delay: Duration::ZERO,
         ..UninstallOptions::default()
+    }
+}
+
+#[test]
+fn astra_no_command_and_interactive_fallback_match_live_skips() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut normal = app(
+        dir.path(),
+        "normal",
+        InstallerType::Nsis,
+        AppSource::Registry,
+        false,
+    );
+    normal.quiet_uninstall_string = None;
+    for (app, why) in [
+        (
+            AppEntry::new("astra_no_command", "Demo", AppSource::Registry),
+            "no uninstall command",
+        ),
+        (normal, "no silent uninstall command"),
+    ] {
+        for dry_run in [true, false] {
+            let launcher = FakeLauncher::new([]);
+            let summary = run(
+                vec![app.clone()],
+                UninstallOptions {
+                    dry_run,
+                    quiet: true,
+                    silent_only: true,
+                    ..base_options()
+                },
+                deps(
+                    launcher.clone(),
+                    FakeRestore::ok(),
+                    FakeControl::empty(),
+                    FakeAppx::new(),
+                ),
+            );
+            assert_eq!(summary.results[0].status, QueueItemStatus::Skipped);
+            assert_eq!(summary.results[0].message.as_deref(), Some(why));
+            assert!(launcher.commands().is_empty());
+        }
     }
 }
 
@@ -844,6 +893,42 @@ fn windows_components_require_elevation_before_launch() {
             launcher.commands().is_empty(),
             "{source:?} must not launch without elevation"
         );
+    }
+}
+
+#[test]
+fn astra_zero_with_registration_and_setup_remaining() {
+    for present in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut item = chromium_app(dir.path(), "chromium");
+        let key = uninstall_key("chromium");
+        item.registry_key = Some(key.clone());
+        let registry = if present {
+            FakeRegistry::empty().with_key(key)
+        } else {
+            FakeRegistry::empty()
+        };
+        let result = run(
+            vec![item],
+            base_options(),
+            deps_with_registry(
+                FakeLauncher::new([Behavior::Exit(0)]),
+                FakeRestore::ok(),
+                FakeControl::empty(),
+                FakeAppx::new(),
+                registry,
+            ),
+        );
+        assert_eq!(result.results[0].exit_code, Some(0));
+        assert_eq!(
+            result.results[0].status,
+            if present {
+                QueueItemStatus::Unconfirmed
+            } else {
+                QueueItemStatus::Succeeded
+            }
+        );
+        assert!(dir.path().join("setup.exe").exists());
     }
 }
 
@@ -1813,6 +1898,7 @@ fn chromium_force_uninstall_is_withheld_while_locking_processes_remain() {
 fn chromium_force_uninstall_is_added_only_after_locks_are_cleared() {
     let dir = tempfile::tempdir().unwrap();
     let mut entry = chromium_app(dir.path(), "chromium");
+    entry.registry_key = Some(uninstall_key("chromium"));
     let exe = dir.path().join("setup.exe");
     let command = format!(r#""{}" --uninstall --force-uninstall"#, exe.display());
     entry.uninstall_string = Some(command.clone());
@@ -2150,30 +2236,27 @@ fn manual_retry_wakes_automatic_retry_wait_immediately() {
 
 #[test]
 fn manual_retry_reenqueues_failed_app_and_overwrites_summary() {
+    verify_manual_retry(InstallerType::Nsis, AppSource::Registry);
+}
+
+#[test]
+fn crosscheck_msi_source_fields_serializes_manual_retry() {
+    verify_manual_retry(InstallerType::Unknown, AppSource::Msi);
+}
+
+fn verify_manual_retry(kind: InstallerType, source: AppSource) {
     let dir = tempfile::tempdir().unwrap();
     let launcher = FakeLauncher::new([Behavior::Exit(1), Behavior::Exit(0), Behavior::Exit(0)])
         .with_delay(Duration::from_millis(100));
     let options = UninstallOptions {
         max_retries: 0,
-        parallel_non_msi: 1,
+        parallel_non_msi: if source == AppSource::Msi { 2 } else { 1 },
         ..base_options()
     };
     let (control, events, handle) = spawn_queue(
         vec![
-            app(
-                dir.path(),
-                "flaky",
-                InstallerType::Nsis,
-                AppSource::Registry,
-                true,
-            ),
-            app(
-                dir.path(),
-                "second",
-                InstallerType::Nsis,
-                AppSource::Registry,
-                true,
-            ),
+            app(dir.path(), "flaky", kind, source, true),
+            app(dir.path(), "second", kind, source, true),
         ],
         options,
         deps(
@@ -2217,6 +2300,10 @@ fn manual_retry_reenqueues_failed_app_and_overwrites_summary() {
     assert_eq!(summary.results[1].status, QueueItemStatus::Succeeded);
     assert_eq!(summary.succeeded(), 2);
     assert_eq!(launcher.commands().len(), 3);
+    if source == AppSource::Msi {
+        assert_eq!(summary.results[0].installer_type, InstallerType::Msi);
+        assert_eq!(launcher.max_active.load(Ordering::SeqCst), 1);
+    }
 }
 
 #[test]
@@ -2352,6 +2439,9 @@ fn terminate_hung_terminates_active_process_and_marks_failed() {
     let summary = summary.expect("terminated queue must finish");
     handle.join().unwrap();
     assert_eq!(summary.results[0].status, QueueItemStatus::Failed);
+    let json = serde_json::to_value(&summary.results[0]).unwrap();
+    assert_eq!(json["status"], "failed");
+    assert_eq!(json.get("exit_code"), Some(&serde_json::Value::Null));
     assert_eq!(summary.results[0].attempts, 1);
     assert_eq!(
         summary.results[0].message.as_deref(),
@@ -2569,11 +2659,17 @@ fn parallel_consent_is_isolated_per_app() {
             continue;
         };
         match event {
-            QueueEvent::AppAwaitingKillConsent { app_id, .. } => {
+            QueueEvent::AppAwaitingKillConsent {
+                app_id, request_id, ..
+            } => {
                 if app_id == "alpha" {
-                    let _ = commands.send(QueueControl::AllowKill { app_id });
+                    let _ = commands.send(QueueControl::AllowKill { app_id, request_id });
                 } else {
-                    let _ = commands.send(QueueControl::SkipApp { app_id });
+                    let _ = commands.send(QueueControl::AllowKill {
+                        app_id: app_id.clone(),
+                        request_id: request_id + 1000,
+                    });
+                    let _ = commands.send(QueueControl::DenyKill { app_id, request_id });
                 }
             }
             QueueEvent::Finished { summary: finished } => {
@@ -2992,4 +3088,62 @@ fn terminate_hung_during_appx_removal_fails_current_and_runs_next_app() {
     assert_eq!(summary.results[1].status, QueueItemStatus::Succeeded);
     assert_eq!(remover.calls(), 2);
     assert_eq!(remover.observed(), vec![CancelSignal::Terminated]);
+}
+
+#[test]
+fn script_shim_is_skipped_before_preview_and_execution() {
+    let folder = tempfile::tempdir().unwrap();
+    let path = folder.path().join("scoop.cmd");
+    std::fs::write(&path, b"").unwrap();
+    let mut target = AppEntry::new("shim", "Example", AppSource::Registry);
+    target.uninstall_string = Some(format!("\"{}\" uninstall demo", path.display()));
+    let mut messages = vec![];
+    for dry_run in [true, false] {
+        let launcher = FakeLauncher::new([]);
+        let summary = run(
+            vec![target.clone()],
+            UninstallOptions {
+                dry_run,
+                quiet: false,
+                ..base_options()
+            },
+            deps(
+                launcher.clone(),
+                FakeRestore::ok(),
+                FakeControl::empty(),
+                FakeAppx::new(),
+            ),
+        );
+        assert_eq!(summary.results[0].status, QueueItemStatus::Skipped);
+        messages.push(summary.results[0].message.clone().unwrap());
+        assert!(launcher.commands().is_empty());
+    }
+    assert_eq!(messages[0], messages[1]);
+    assert!(messages[0].contains("unsupported command type"));
+}
+#[test]
+fn retry_launch_error_does_not_inherit_previous_exit_code() {
+    let dir = tempfile::tempdir().unwrap();
+    let result = run(
+        vec![app(
+            dir.path(),
+            "retry",
+            InstallerType::Nsis,
+            AppSource::Registry,
+            true,
+        )],
+        UninstallOptions {
+            max_retries: 1,
+            ..base_options()
+        },
+        deps(
+            FakeLauncher::new([Behavior::Exit(7), Behavior::LaunchError]),
+            FakeRestore::ok(),
+            FakeControl::empty(),
+            FakeAppx::new(),
+        ),
+    );
+    assert_eq!(result.results[0].attempts, 2);
+    assert_eq!(result.results[0].status, QueueItemStatus::Failed);
+    assert_eq!(result.results[0].exit_code, None);
 }

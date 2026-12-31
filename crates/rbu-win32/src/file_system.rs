@@ -46,6 +46,20 @@ impl FileSystem for Win32FileSystem {
         RealFileSystem.is_reparse_point(path)
     }
 
+    fn local_tree(&self, path: &Path) -> bool {
+        use std::os::windows::fs::MetadataExt;
+        // Reject mapped and SUBST drives before touching an ancestor.
+        crate::storage::is_local_disk_path(path)
+            && path
+                .ancestors()
+                .collect::<Vec<_>>()
+                .into_iter()
+                .rev()
+                .all(|p| {
+                    std::fs::symlink_metadata(p).is_ok_and(|m| m.file_attributes() & 0x400 == 0)
+                })
+    }
+
     fn canonicalize(&self, path: &Path) -> io::Result<std::path::PathBuf> {
         RealFileSystem.canonicalize(path)
     }

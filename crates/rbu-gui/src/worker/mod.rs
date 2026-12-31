@@ -68,7 +68,15 @@ pub enum GuiCommand {
     LoadWindowsComponent {
         source: AppSource,
     },
+    ReviewForce {
+        request: u64,
+        apps: Vec<AppEntry>,
+    },
     StartUninstall {
+        run_id: u64,
+        targets: Vec<AppEntry>,
+        approved: Option<WizardOptions>,
+        review: Option<u64>,
         app_ids: Vec<String>,
         options: WizardOptions,
     },
@@ -251,8 +259,13 @@ pub enum GuiEvent {
         succeeded: usize,
         failures: Vec<StartupMutationFailure>,
     },
-    Queue(QueueEvent),
-    UninstallFailed(String),
+    Queue(u64, QueueEvent),
+    QueueFinished(u64, QueueSummary, bool),
+    ForceReviewed {
+        request: u64,
+        result: Result<BTreeMap<String, String>, String>,
+    },
+    UninstallFailed(u64, String),
     /// A Force-mode app was skipped because its pre-uninstall hook failed.
     HookAppFailed {
         app_id: String,
@@ -263,7 +276,6 @@ pub enum GuiEvent {
     HookMessage {
         message: String,
     },
-    LeftoverScanning,
     LeftoversReady {
         candidates: Vec<JunkCandidate>,
         failures: Vec<JunkFailure>,
@@ -379,7 +391,7 @@ pub enum GuiEvent {
     },
     UpdateFailed(String),
     /// The update helper owns the binaries now; the window must exit.
-    UpdateApplied,
+    UpdateHandedOff,
 }
 
 /// One failed item of a bulk startup mutation. `name` falls back to `id`
@@ -407,6 +419,7 @@ pub struct FolderDeletion {
 }
 
 struct ActiveQueue {
+    run_id: u64,
     startup_before: Vec<StartupEntry>,
     events: QueueEvents,
     handle: thread::JoinHandle<QueueSummary>,
@@ -445,22 +458,12 @@ fn same_removed_entry(
     force: bool,
     fs: &dyn FileSystem,
 ) -> bool {
-    current.id == removed.id
-        && current.source == removed.source
-        && current.version == removed.version
-        && current.registry_key == removed.registry_key
-        && current.install_location == removed.install_location
-        && current.uninstall_string == removed.uninstall_string
-        && current.quiet_uninstall_string == removed.quiet_uninstall_string
+    current.same_target(removed)
         && (force || (current.uninstall_string.is_some() && is_dead_registry_entry(current, fs)))
 }
 
 fn complete_inventory(report: rbu_core::DiscoveryReport) -> Result<Vec<AppEntry>, String> {
-    if report.apps.is_empty() || !report.failures.is_empty() {
-        Err("RBU could not check every app source. Rescan Applications before searching for leftovers.".into())
-    } else {
-        Ok(report.apps)
-    }
+    report.into_owners()
 }
 
 fn find_removed_data(
@@ -480,7 +483,15 @@ pub fn spawn(
 ) -> (Sender<GuiCommand>, Receiver<GuiEvent>) {
     let (command_tx, command_rx) = mpsc::channel();
     let (event_tx, event_rx) = mpsc::channel();
-    thread::spawn(move || run_worker(ctx, initial_cancel, command_rx, event_tx));
+    let errors = event_tx.clone();
+    if let Err(error) = thread::Builder::new()
+        .name("rbu-engine".into())
+        .spawn(move || run_worker(ctx, initial_cancel, command_rx, event_tx))
+    {
+        let _ = errors.send(GuiEvent::OperationFailed(format!(
+            "Could not start the inventory worker: {error}"
+        )));
+    }
     (command_tx, event_rx)
 }
 
@@ -499,9 +510,11 @@ fn run_worker(
         runtime.fs.clone(),
     );
     let mut enrichment_generation: u64 = 0;
+    let mut force_review = None;
     let state_path = state_path();
     let history_path = state_path.with_file_name(HISTORY_FILE);
     let mut warnings = runtime.warnings();
+    warnings.extend(enrichment.warnings.iter().cloned());
     let loaded_state = load_state(&state_path);
     let mut protected_ids = loaded_state.state.protected_ids.clone();
     let portable_folders = loaded_state.state.custom_portable_folders.clone();
@@ -532,7 +545,9 @@ fn run_worker(
 
     let mut last_apps: Vec<AppEntry> = Vec::new();
     let mut cleanup_context: Option<CleanupContext> = None;
-    let discovery_loaded = true;
+    // Retain the exact snapshots sent to the modal. A new application
+    // generation invalidates any outstanding approval.
+    let mut folder_review: Option<(u64, ProgramFilesReport)> = None;
     scan(
         &runtime,
         &ctx,
@@ -544,17 +559,12 @@ fn run_worker(
         false,
         &initial_cancel,
     );
-    let _ = discovery_loaded;
 
     // Initial history snapshot and updater-temp cleanup run after the first
     // scan so the app list and background enrichment are started immediately.
     load_history_snapshot(&ctx, &events, &history_path);
-    let removed = rbu_win32::cleanup_stale_update_temp();
-    if removed > 0 {
-        tracing::debug!(removed, "removed stale updater temp entries");
-    }
-
     let mut active: Option<ActiveQueue> = None;
+    let mut shutting_down = false;
     let mut update_job: Option<UpdateJob> = None;
     // The verified payload stays here; the GUI only needs it to render progress.
     let prepared_slot: Arc<Mutex<Option<PreparedUpdate>>> = Arc::new(Mutex::new(None));
@@ -565,7 +575,9 @@ fn run_worker(
                 match active_queue.events.events.try_recv() {
                     Ok(event) => {
                         let is_finished = matches!(event, QueueEvent::Finished { .. });
-                        emit(&ctx, &events, GuiEvent::Queue(event));
+                        if !is_finished {
+                            emit(&ctx, &events, GuiEvent::Queue(active_queue.run_id, event));
+                        }
                         if is_finished {
                             finished = true;
                             break;
@@ -579,12 +591,20 @@ fn run_worker(
                 }
             }
 
-            while let Ok(command) = commands.try_recv() {
+            while !shutting_down {
+                let command = match commands.try_recv() {
+                    Ok(command) => command,
+                    Err(mpsc::TryRecvError::Empty) => break,
+                    Err(mpsc::TryRecvError::Disconnected) => GuiCommand::Shutdown,
+                };
                 match command {
                     GuiCommand::QueueControl(control) => {
                         let _ = active_queue.events.control.send(control);
                     }
-                    GuiCommand::Shutdown => return,
+                    GuiCommand::Shutdown => {
+                        shutting_down = true;
+                        let _ = active_queue.events.control.send(QueueControl::Abort);
+                    }
                     GuiCommand::LoadHistory => {
                         load_history_snapshot(&ctx, &events, &history_path);
                     }
@@ -619,6 +639,8 @@ fn run_worker(
                                     outcome: crate::state::history::RemovalOutcome::PartialCleanup,
                                     backup_dir: None,
                                     quarantine_dir: Some(directory),
+                                    operation_id: crate::state::history::operation_id(),
+                                    ..Default::default()
                                 })
                                 .collect();
                             match append_history_entries(&history_path, entries) {
@@ -638,10 +660,18 @@ fn run_worker(
                     // publisher folders, AppData dirs and registry keys must stay
                     // protected by the safety engine's remaining index.
                     let (uninstalled, remaining) = leftover_scan_inputs(&summary, &last_apps);
-                    if uninstalled.is_empty() {
+                    emit(
+                        &ctx,
+                        &events,
+                        GuiEvent::QueueFinished(
+                            active_queue.run_id,
+                            summary,
+                            !uninstalled.is_empty(),
+                        ),
+                    );
+                    if uninstalled.is_empty() || shutting_down {
                         cleanup_context = None;
                     } else {
-                        emit(&ctx, &events, GuiEvent::LeftoverScanning);
                         let mut report = runtime
                             .junk_scanner_with_depth(active_queue.junk_scan_depth)
                             .scan(&uninstalled, &remaining);
@@ -683,8 +713,15 @@ fn run_worker(
                 Err(_) => emit(
                     &ctx,
                     &events,
-                    GuiEvent::UninstallFailed("Uninstall worker panicked".into()),
+                    GuiEvent::UninstallFailed(
+                        active_queue.run_id,
+                        "Uninstall worker panicked".into(),
+                    ),
                 ),
+            }
+            if shutting_down {
+                discard_prepared_update(&prepared_slot);
+                return;
             }
             continue;
         }
@@ -769,11 +806,7 @@ fn run_worker(
             }
             GuiCommand::FindLeftovers { name, depth } => {
                 cleanup_context = None;
-                let scan = if discovery_loaded {
-                    find_removed_data(&runtime, &name, depth)
-                } else {
-                    Err("Wait for the application scan to finish.".to_owned())
-                };
+                let scan = find_removed_data(&runtime, &name, depth);
                 let report = match scan {
                     Ok((app, report, remaining)) => {
                         cleanup_context = Some(CleanupContext {
@@ -808,38 +841,62 @@ fn run_worker(
                 );
             }
             GuiCommand::ScanProgramFilesCleanup => {
-                if !discovery_loaded {
-                    emit(
-                        &ctx,
-                        &events,
-                        GuiEvent::ProgramFilesFailed(
-                            "Wait for the application scan to finish before cleaning Program Files"
-                                .into(),
-                        ),
-                    );
-                    continue;
-                }
-                let report = ProgramFilesScanner::new(runtime.fs.clone(), &runtime.paths)
-                    .with_services(runtime.registry.clone())
-                    .scan(&last_apps);
+                folder_review = None;
+                let report = match runtime.discovery.discover().into_owners() {
+                    Ok(owners) => ProgramFilesScanner::new(runtime.fs.clone(), &runtime.paths)
+                        .with_services(runtime.registry.clone())
+                        .scan(&owners),
+                    Err(message) => {
+                        emit(&ctx, &events, GuiEvent::ProgramFilesFailed(message));
+                        continue;
+                    }
+                };
+                folder_review = Some((enrichment_generation, report.clone()));
                 emit(&ctx, &events, GuiEvent::ProgramFilesReady(report));
             }
             GuiCommand::DeleteProgramFilesFolders { paths } => {
-                if !discovery_loaded {
+                let Some((_, reviewed)) = folder_review
+                    .take()
+                    .filter(|(generation, _)| *generation == enrichment_generation)
+                else {
                     emit(
                         &ctx,
                         &events,
                         GuiEvent::ProgramFilesFailed(
-                            "Wait for the application scan to finish before deleting folders"
-                                .into(),
+                            "Application list changed. Scan folders again.".into(),
+                        ),
+                    );
+                    continue;
+                };
+                let selected: Vec<_> = reviewed
+                    .candidates
+                    .into_iter()
+                    .filter(|item| {
+                        paths.contains(&item.path) && crate::state::tools::is_selectable(item)
+                    })
+                    .collect();
+                if selected.len() != paths.len() || selected.is_empty() {
+                    emit(
+                        &ctx,
+                        &events,
+                        GuiEvent::ProgramFilesFailed(
+                            "Selection unavailable. Scan folders again.".into(),
                         ),
                     );
                     continue;
                 }
-                let deletions = delete_program_files(&runtime, &last_apps, &paths);
+                let owners = match runtime.discovery.discover().into_owners() {
+                    Ok(owners) => owners,
+                    Err(message) => {
+                        emit(&ctx, &events, GuiEvent::ProgramFilesFailed(message));
+                        continue;
+                    }
+                };
+                let deletions = delete_program_files(&runtime, &owners, &selected);
                 let report = ProgramFilesScanner::new(runtime.fs.clone(), &runtime.paths)
                     .with_services(runtime.registry.clone())
-                    .scan(&last_apps);
+                    .scan(&owners);
+                folder_review = Some((enrichment_generation, report.clone()));
                 emit(
                     &ctx,
                     &events,
@@ -958,7 +1015,47 @@ fn run_worker(
                     },
                 );
             }
-            GuiCommand::StartUninstall { app_ids, options } => {
+            GuiCommand::ReviewForce { request, apps } => {
+                force_review = None;
+                let result = runtime
+                    .discovery
+                    .discover()
+                    .into_owners()
+                    .and_then(|owners| {
+                        let mut trees = std::collections::HashMap::new();
+                        let mut details = BTreeMap::new();
+                        for app in &apps {
+                            let tree = rbu_core::force::review_force(
+                                app,
+                                &owners,
+                                runtime.fs.as_ref(),
+                                &runtime.paths,
+                                &protected_ids,
+                            )
+                            .map_err(|why| format!("{} — {why}", app.display_name))?;
+                            details.insert(
+                                app.id.clone(),
+                                format!(
+                                    "{} files. {}",
+                                    tree.entries.len() as u64 - tree.subfolders,
+                                    rbu_core::force::executable_summary(&tree)
+                                ),
+                            );
+                            trees.insert(app.id.clone(), tree);
+                        }
+                        force_review = Some((request, enrichment_generation, apps, trees));
+                        Ok(details)
+                    });
+                emit(&ctx, &events, GuiEvent::ForceReviewed { request, result });
+            }
+            GuiCommand::StartUninstall {
+                run_id,
+                targets,
+                approved,
+                app_ids,
+                options,
+                review,
+            } => {
                 let apps: Vec<AppEntry> = app_ids
                     .iter()
                     .filter_map(|id| last_apps.iter().find(|app| &app.id == id).cloned())
@@ -967,11 +1064,49 @@ fn run_worker(
                     emit(
                         &ctx,
                         &events,
-                        GuiEvent::UninstallFailed("No selected apps are available".into()),
+                        GuiEvent::UninstallFailed(run_id, "No selected apps are available".into()),
                     );
                     continue;
                 }
+                let live = runtime.discovery.discover();
+                if (options.needs_command_review() && approved.as_ref() != Some(&options))
+                    || apps.len() != app_ids.len()
+                    || apps.len() != targets.len()
+                    || live.check_owners().is_err()
+                    || apps.iter().zip(&targets).any(|(app, selected)| {
+                        let mut matches = live.apps.iter().filter(|row| row.id == app.id);
+                        protected_ids.contains(&app.id)
+                            || !app.same_target(selected)
+                            || !matches.next().is_some_and(|row| app.same_target(row))
+                            || matches.next().is_some()
+                    })
+                {
+                    emit(&ctx,&events,GuiEvent::UninstallFailed(run_id,"Selection, protection, inventory or commands changed. Rescan and review before starting.".into()));
+                    continue;
+                }
                 if options.mode == UninstallMode::Force {
+                    let Some((_, _, _, trees)) =
+                        force_review
+                            .take()
+                            .filter(|(request, generation, selected, _)| {
+                                Some(*request) == review
+                                    && *generation == enrichment_generation
+                                    && apps.len() == app_ids.len()
+                                    && apps.len() == selected.len()
+                                    && apps.iter().zip(selected).all(|(a, b)| a.same_target(b))
+                            })
+                    else {
+                        emit(
+                            &ctx,
+                            &events,
+                            GuiEvent::UninstallFailed(
+                                run_id,
+                                "Selection or inventory changed. Review Force Uninstall again."
+                                    .into(),
+                            ),
+                        );
+                        continue;
+                    };
                     // Force Uninstall never launches a native uninstaller, but
                     // it runs through its own cancellable queue so Abort and
                     // Terminate Hung stay live during Force hooks and removal.
@@ -992,9 +1127,12 @@ fn run_worker(
                         emit(
                             &ctx,
                             &events,
-                            GuiEvent::UninstallFailed(format!(
-                                "No selected apps are eligible for Force Uninstall: {details}"
-                            )),
+                            GuiEvent::UninstallFailed(
+                                run_id,
+                                format!(
+                                    "No selected apps are eligible for Force Uninstall: {details}"
+                                ),
+                            ),
                         );
                         continue;
                     }
@@ -1011,7 +1149,7 @@ fn run_worker(
                         hooks: hook_config_from(&options),
                         backup_root: runtime.backup_root(),
                         delete_mode: DeleteMode::RecycleBin,
-                        auto_kill_locking_processes: run_options.auto_kill_locking_processes,
+                        auto_kill_locking_processes: false,
                         protected_ids: protected_ids.clone(),
                     };
                     let force_quarantine_captures = Arc::new(Mutex::new(Vec::new()));
@@ -1032,8 +1170,48 @@ fn run_worker(
                     let startup_before = runtime.startup.list().entries;
                     let (queue, queue_events) =
                         ForceQueue::new(eligible, installed_apps, force_options, force_deps);
-                    let handle = thread::spawn(move || queue.run());
+                    let log_path = history_path.clone();
+                    let queue = queue
+                        .with_review(runtime.discovery.clone(), trees)
+                        .with_backup_recorder(Arc::new(move |app, dir| {
+                            let mut history = UninstallHistory::load(log_path.clone());
+                            history.record(vec![UninstallHistoryEntry {
+                                operation_id: run_id,
+                                app_id: app.id.clone(),
+                                timestamp: crate::state::history::now_seconds(),
+                                display_name: app.display_name.clone(),
+                                publisher: app.publisher.clone(),
+                                version: app.version.clone(),
+                                source: "Force".into(),
+                                outcome: crate::state::history::RemovalOutcome::BackupCreated,
+                                backup_dir: Some(dir.to_owned()),
+                                backups: vec![crate::state::history::BackupRecord {
+                                    stage: "Force".into(),
+                                    directory: dir.to_owned(),
+                                    owners: vec![app.id.clone()],
+                                }],
+                                ..Default::default()
+                            }])
+                        }));
+                    let handle = match thread::Builder::new()
+                        .name("rbu-uninstall".into())
+                        .spawn(move || queue.run())
+                    {
+                        Ok(handle) => handle,
+                        Err(error) => {
+                            emit(
+                                &ctx,
+                                &events,
+                                GuiEvent::UninstallFailed(
+                                    run_id,
+                                    format!("Could not start uninstall worker: {error}"),
+                                ),
+                            );
+                            continue;
+                        }
+                    };
                     active = Some(ActiveQueue {
+                        run_id,
                         startup_before,
                         events: queue_events,
                         handle,
@@ -1048,8 +1226,25 @@ fn run_worker(
                 let startup_before = runtime.startup.list().entries;
                 let (queue, queue_events) =
                     UninstallQueue::new(apps.clone(), run_options, runtime.runner_deps());
-                let handle = thread::spawn(move || queue.run());
+                let handle = match thread::Builder::new()
+                    .name("rbu-uninstall".into())
+                    .spawn(move || queue.run())
+                {
+                    Ok(handle) => handle,
+                    Err(error) => {
+                        emit(
+                            &ctx,
+                            &events,
+                            GuiEvent::UninstallFailed(
+                                run_id,
+                                format!("Could not start uninstall worker: {error}"),
+                            ),
+                        );
+                        continue;
+                    }
+                };
                 active = Some(ActiveQueue {
+                    run_id,
                     startup_before,
                     events: queue_events,
                     handle,
@@ -1352,7 +1547,33 @@ fn run_worker(
                         }
                     }
                 } else {
-                    &context.remaining
+                    // For a real cleanup use the live owner set, including any
+                    // reinstallation, even if it reused the old registry ID.
+                    match runtime.discovery.discover().into_owners() {
+                        Ok(mut apps) => {
+                            if let Some(live) = apps.iter().find(|app| {
+                                context.uninstalled.iter().any(|old| {
+                                    old.id == app.id
+                                        && !same_removed_entry(app, old, false, runtime.fs.as_ref())
+                                })
+                            }) {
+                                emit(&ctx,&events,GuiEvent::CleanupFailed(format!(
+                                    "{} is registered again or has changed. Scan again before cleanup.", live.display_name)));
+                                continue;
+                            }
+                            apps.retain(|app| {
+                                !context.uninstalled.iter().any(|old| {
+                                    same_removed_entry(app, old, false, runtime.fs.as_ref())
+                                })
+                            });
+                            refreshed = apps;
+                            &refreshed
+                        }
+                        Err(message) => {
+                            emit(&ctx, &events, GuiEvent::CleanupFailed(message));
+                            continue;
+                        }
+                    }
                 };
                 let min_confidence = selected
                     .iter()
@@ -1575,6 +1796,26 @@ fn run_worker(
                     .iter()
                     .filter_map(|id| last_apps.iter().find(|app| &app.id == id).cloned())
                     .collect();
+                let current = runtime.discovery.discover();
+                if let Err(message) = current.check_registry() {
+                    emit(&ctx, &events, GuiEvent::OperationFailed(message));
+                    continue;
+                }
+                if apps.len() != app_ids.len()
+                    || !apps
+                        .iter()
+                        .all(|app| current.apps.iter().any(|row| row.same_target(app)))
+                {
+                    emit(
+                        &ctx,
+                        &events,
+                        GuiEvent::OperationFailed(
+                            "Registration changed. Rescan Applications before removing entries."
+                                .into(),
+                        ),
+                    );
+                    continue;
+                }
                 let Some(backup_root) = runtime.dead_registry_backup_root() else {
                     emit(
                         &ctx,
@@ -1663,43 +1904,52 @@ fn run_worker(
                 let thread_ctx = ctx.clone();
                 let thread_events = events.clone();
                 let thread_slot = Arc::clone(&prepared_slot);
-                let handle = thread::spawn(move || {
-                    let result = update::prepare(
-                        &info,
-                        &target,
-                        &thread_cancel,
-                        |downloaded_bytes, total_bytes| {
-                            emit(
-                                &thread_ctx,
-                                &thread_events,
-                                GuiEvent::UpdateDownloadProgress {
-                                    downloaded_bytes,
-                                    total_bytes,
-                                },
-                            );
-                        },
-                    );
-                    match result {
-                        Ok(prepared) => {
-                            if let Ok(mut slot) = thread_slot.lock() {
-                                *slot = Some(prepared.clone());
+                let handle = thread::Builder::new()
+                    .name("rbu-download".into())
+                    .spawn(move || {
+                        let result = update::prepare(
+                            &info,
+                            &target,
+                            &thread_cancel,
+                            |downloaded_bytes, total_bytes| {
+                                emit(
+                                    &thread_ctx,
+                                    &thread_events,
+                                    GuiEvent::UpdateDownloadProgress {
+                                        downloaded_bytes,
+                                        total_bytes,
+                                    },
+                                );
+                            },
+                        );
+                        match result {
+                            Ok(prepared) => {
+                                if let Ok(mut slot) = thread_slot.lock() {
+                                    *slot = Some(prepared.clone());
+                                }
+                                emit(
+                                    &thread_ctx,
+                                    &thread_events,
+                                    GuiEvent::UpdateReady {
+                                        prepared: Box::new(prepared),
+                                    },
+                                );
                             }
-                            emit(
-                                &thread_ctx,
-                                &thread_events,
-                                GuiEvent::UpdateReady {
-                                    prepared: Box::new(prepared),
-                                },
-                            );
+                            // The GUI already shows the cancelled state.
+                            Err(PrepareError::Cancelled) => {}
+                            Err(PrepareError::Failed(message)) => {
+                                emit(&thread_ctx, &thread_events, GuiEvent::UpdateFailed(message));
+                            }
                         }
-                        // The GUI already shows the cancelled state.
-                        Err(PrepareError::Cancelled) => {}
-                        Err(PrepareError::Failed(message)) => {
-                            emit(&thread_ctx, &thread_events, GuiEvent::UpdateFailed(message));
-                        }
-                    }
-                });
-                update_job = Some(UpdateJob { cancel, handle });
+                    });
+                match handle {
+                    Ok(handle) => update_job = Some(UpdateJob { cancel, handle }),
+                    Err(error) => emit(
+                        &ctx,
+                        &events,
+                        GuiEvent::UpdateFailed(format!("Could not start download worker: {error}")),
+                    ),
+                }
             }
             GuiCommand::CancelUpdateDownload => {
                 if let Some(job) = &update_job {
@@ -1718,7 +1968,7 @@ fn run_worker(
                     continue;
                 };
                 match update::apply_update(&prepared, runtime.elevated) {
-                    Ok(()) => emit(&ctx, &events, GuiEvent::UpdateApplied),
+                    Ok(()) => emit(&ctx, &events, GuiEvent::UpdateHandedOff),
                     Err(message) => emit(&ctx, &events, GuiEvent::UpdateFailed(message)),
                 }
             }
@@ -1740,14 +1990,15 @@ fn discard_prepared_update(slot: &Mutex<Option<PreparedUpdate>>) {
 fn delete_program_files(
     runtime: &GuiRuntime,
     remaining: &[AppEntry],
-    paths: &[PathBuf],
+    targets: &[rbu_core::ProgramFilesCandidate],
 ) -> Vec<FolderDeletion> {
     // The scanner owns the direct-child, reparse-point and unclaimed checks, so
     // the GUI and the CLI cannot drift apart about what may be deleted.
     ProgramFilesScanner::new(runtime.fs.clone(), &runtime.paths)
         .with_services(runtime.registry.clone())
-        .delete(
-            paths,
+        .delete_reviewed(
+            targets,
+            ConfidenceLevel::Questionable,
             remaining,
             runtime.remover.as_ref(),
             DeleteMode::RecycleBin,
@@ -1804,7 +2055,10 @@ fn scan(
             let install_exists = app
                 .install_location
                 .as_ref()
-                .is_some_and(|path| runtime.fs.is_dir(path));
+                .and_then(|path| {
+                    rbu_core::safety::checked_local_path(runtime.fs.as_ref(), path).ok()
+                })
+                .is_some_and(|path| runtime.fs.is_dir(&path));
             (app.id.clone(), install_exists)
         })
         .collect();
@@ -1860,12 +2114,42 @@ fn begin_enrichment_with_options(
 fn history_backup_cache(
     entries: &[UninstallHistoryEntry],
 ) -> BTreeMap<usize, crate::state::history::BackupFolder> {
+    history_backup_cache_with(entries, crate::state::history::inspect_backup_folder)
+}
+
+fn history_backup_cache_with(
+    entries: &[UninstallHistoryEntry],
+    mut inspect: impl FnMut(&Path) -> Option<crate::state::history::BackupFolder>,
+) -> BTreeMap<usize, crate::state::history::BackupFolder> {
+    let mut snapshot = BTreeMap::new();
+    let mut lookup = |path: &Path| {
+        snapshot
+            .entry(path.to_owned())
+            .or_insert_with(|| inspect(path))
+            .clone()
+    };
     entries
         .iter()
         .enumerate()
         .filter_map(|(index, entry)| {
-            let directory = entry.backup_dir.as_deref()?;
-            crate::state::history::inspect_backup_folder(directory).map(|folder| (index, folder))
+            let mut folders = entry.backups.iter().filter_map(|record| {
+                let mut folder = lookup(&record.directory)?;
+                folder.scope = format!(
+                    "{} · {} installation(s) · {}",
+                    record.stage,
+                    record.owners.len(),
+                    record.owners.join(", ")
+                );
+                Some(folder)
+            });
+            let folder = match folders.next() {
+                Some(mut first) => {
+                    first.others = folders.collect();
+                    first
+                }
+                None => lookup(entry.backup_dir.as_deref()?)?,
+            };
+            Some((index, folder))
         })
         .collect()
 }
@@ -2126,6 +2410,8 @@ fn finish_startup_batch(
                     outcome: crate::state::history::RemovalOutcome::PartialCleanup,
                     backup_dir: None,
                     quarantine_dir: Some(directory.clone()),
+                    operation_id: crate::state::history::operation_id(),
+                    ..Default::default()
                 };
                 match append_history_entries(history_path, vec![entry]) {
                     Ok(()) => load_history_snapshot(ctx, events, history_path),
@@ -2191,6 +2477,13 @@ fn signature_failure(app_id: String, message: String) -> GuiEvent {
 /// so no spinner is stranded; everything else stays a generic failure.
 fn busy_rejection(command: GuiCommand, message: &str) -> GuiEvent {
     match command {
+        GuiCommand::StartUninstall { run_id, .. } => {
+            GuiEvent::UninstallFailed(run_id, message.to_owned())
+        }
+        GuiCommand::ReviewForce { request, .. } => GuiEvent::ForceReviewed {
+            request,
+            result: Err(message.to_owned()),
+        },
         GuiCommand::RemoveLinkedStartup { .. } => GuiEvent::CleanupFailed(message.to_owned()),
         GuiCommand::VerifySignature { app_id } => signature_failure(app_id, message.to_owned()),
         GuiCommand::ResolveWindowTarget => GuiEvent::WindowTargetResolved {
@@ -2528,7 +2821,9 @@ fn explorer_in(system_root: &Path) -> Option<PathBuf> {
 
 /// Refuse to open a target that is no longer a directory.
 fn validate_open_target(target: &Path) -> Result<(), String> {
-    if target.is_dir() {
+    if rbu_core::safety::checked_local_path(&rbu_win32::Win32FileSystem, target).is_ok()
+        && target.is_dir()
+    {
         Ok(())
     } else {
         Err(format!("{} is no longer available", target.display()))
@@ -2674,19 +2969,14 @@ fn restore_registry_backups(
     directory: &Path,
     allow_legacy_unverified: bool,
 ) -> Result<String, String> {
-    use rbu_core::junk::{
-        inspect_backup_directory, legacy_backup_files, verify_backup_directory, BackupHealth,
-    };
-    let health = inspect_backup_directory(directory);
+    use rbu_core::junk::{inspect_backup_contents, legacy_backup_files};
     let total;
-    let report = match health {
-        BackupHealth::Invalid(error) => return Err(error),
-        BackupHealth::Verified => {
-            let verified = verify_backup_directory(directory)?;
+    let report = match inspect_backup_contents(directory)? {
+        Some(verified) => {
             total = verified.files.len();
             rbu_win32::import_verified_backup(&verified)
         }
-        BackupHealth::LegacyUnverified => {
+        None => {
             if !allow_legacy_unverified {
                 return Err(
                     "Refusing to restore an unverified legacy backup without explicit confirmation."
@@ -2705,9 +2995,10 @@ fn restore_registry_backups(
             directory.display()
         )),
         Some(failure) => Err(format!(
-            "Restored {} of {} backup(s); {} failed: {}",
+            "Restored {} of {} backup(s). {} not imported. {} failed: {}",
             report.imported,
             total,
+            total.saturating_sub(report.imported),
             failure.path.display(),
             failure.message
         )),
@@ -3081,6 +3372,30 @@ mod tests {
             read_scheduled_task_xml(&RealFileSystem, &empty).unwrap(),
             None
         );
+    }
+
+    #[test]
+    fn history_inspects_one_shared_directory_once_per_snapshot() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("a.reg");
+        std::fs::write(&file, b"x").unwrap();
+        let entries = vec![
+            UninstallHistoryEntry {
+                backup_dir: Some(dir.path().to_owned()),
+                ..Default::default()
+            };
+            100
+        ];
+        let mut calls = 0;
+        let mut inspect = |path: &Path| {
+            calls += 1;
+            crate::state::history::inspect_backup_folder(path)
+        };
+        assert_eq!(history_backup_cache_with(&entries, &mut inspect).len(), 100);
+        std::fs::remove_file(file).unwrap();
+        assert!(history_backup_cache_with(&entries, &mut inspect).is_empty());
+        assert_eq!(calls, 2);
+        assert!(restore_registry_backups(dir.path(), false).is_err());
     }
 
     #[test]
@@ -3838,7 +4153,10 @@ mod tests {
             Ok(Vec::new())
         }
 
-        fn terminate(&self, _pid: u32) -> Result<(), rbu_core::RunnerError> {
+        fn terminate(
+            &self,
+            _process: &rbu_core::LockingProcess,
+        ) -> Result<(), rbu_core::RunnerError> {
             Ok(())
         }
     }

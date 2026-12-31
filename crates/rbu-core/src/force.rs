@@ -7,6 +7,7 @@ use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use crate::engine::DiscoveryEngine;
 use crate::hooks::{run_hook_cancellable, validate_hook, HookConfig, HookPhase};
 use crate::junk::RegistryBackup;
 use crate::model::{AppEntry, AppSource, InstallerType};
@@ -19,7 +20,7 @@ use crate::runner::{
     CancelSignal, CancellationToken, ProcessControl, ProcessLauncher, QueueControl, QueueEvent,
     QueueEvents, QueueItemStatus, QueueResult, QueueSummary,
 };
-use crate::safety::{ConfidenceLevel, PathRole, SafetyEngine};
+use crate::safety::{ConfidenceLevel, FolderPreview, PathRole, SafetyEngine};
 use crate::startup::StartupManager;
 
 /// Reason a discovered app cannot be force-uninstalled.
@@ -88,30 +89,14 @@ pub fn force_eligibility(app: &AppEntry, is_protected: bool) -> Result<(), Force
     {
         return Err(ForceIneligibility::NoInstallLocation);
     }
-    if app.install_location.as_deref().is_some_and(|path| {
-        let key = crate::util::normalize_path_key(path);
-        crate::safety::lexical_path_reason(path).is_some() || is_shared_or_system_root(&key)
-    }) {
+    if app
+        .install_location
+        .as_deref()
+        .is_some_and(|path| crate::safety::lexical_path_reason(path).is_some())
+    {
         return Err(ForceIneligibility::SharedSystemLocation);
     }
     Ok(())
-}
-
-/// Exact shared/system roots must never be fed to the leftover cleaner as an
-/// app install directory: removing one could wipe unrelated software or Windows.
-fn is_shared_or_system_root(normalized_key: &str) -> bool {
-    let bytes = normalized_key.as_bytes();
-    let drive_root =
-        bytes.len() == 3 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' && bytes[2] == b'\\';
-    drive_root
-        || matches!(
-            normalized_key,
-            r"c:\program files"
-                | r"c:\program files (x86)"
-                | r"c:\windows"
-                | r"c:\programdata"
-                | r"c:\program files\common files"
-        )
 }
 
 /// Options controlling one Force Uninstall run.
@@ -160,6 +145,8 @@ pub struct ForceDeps {
     pub quarantine_captures: Option<Arc<Mutex<Vec<PathBuf>>>>,
 }
 
+type BackupRecorder = Arc<dyn Fn(&AppEntry, &std::path::Path) -> Result<(), String> + Send + Sync>;
+
 /// Sequential Force Uninstall state machine. Force never runs a vendor
 /// uninstaller; hooks and removal stages are still cooperatively cancellable.
 pub struct ForceQueue {
@@ -167,6 +154,9 @@ pub struct ForceQueue {
     installed_apps: Vec<AppEntry>,
     options: ForceOptions,
     deps: ForceDeps,
+    recorder: Option<BackupRecorder>,
+    discovery: Option<Arc<DiscoveryEngine>>,
+    reviewed: HashMap<String, FolderPreview>,
     control_rx: Receiver<QueueControl>,
     event_tx: Sender<QueueEvent>,
 }
@@ -201,6 +191,9 @@ impl ForceQueue {
                 installed_apps,
                 options,
                 deps,
+                recorder: None,
+                discovery: None,
+                reviewed: HashMap::new(),
                 control_rx,
                 event_tx,
             },
@@ -211,6 +204,23 @@ impl ForceQueue {
         )
     }
 
+    /// Bind the GUI confirmation to the read-only review and a live owner source.
+    pub fn with_review(
+        mut self,
+        discovery: Arc<DiscoveryEngine>,
+        trees: HashMap<String, FolderPreview>,
+    ) -> Self {
+        self.discovery = Some(discovery);
+        self.reviewed = trees;
+        self
+    }
+
+    /// Persist the export before any process termination or removal.
+    pub fn with_backup_recorder(mut self, recorder: BackupRecorder) -> Self {
+        self.recorder = Some(recorder);
+        self
+    }
+
     pub fn run(self) -> QueueSummary {
         let Self {
             apps,
@@ -219,8 +229,14 @@ impl ForceQueue {
             deps,
             control_rx,
             event_tx,
+            recorder,
+            discovery,
+            reviewed,
         } = self;
         let shared = Arc::new(ForceShared {
+            recorder,
+            discovery,
+            reviewed: Mutex::new(reviewed),
             events: Mutex::new(event_tx),
             controls: Mutex::new(control_rx),
             cancellation: CancellationToken::new(),
@@ -239,13 +255,12 @@ impl ForceQueue {
 
         if shared.options.dry_run {
             for (index, app) in apps.iter().enumerate() {
-                let mut result = if let Some(reason) =
-                    force_preflight_block(app, &installed_apps, &shared.options, &shared.deps)
-                {
-                    result_for(app, QueueItemStatus::Skipped, 0, Some(reason))
-                } else {
-                    result_for(app, QueueItemStatus::DryRun, 0, None)
-                };
+                let mut result =
+                    if let Some(reason) = force_preflight_block(app, &installed_apps, &shared) {
+                        result_for(app, QueueItemStatus::Skipped, 0, Some(reason))
+                    } else {
+                        result_for(app, QueueItemStatus::DryRun, 0, None)
+                    };
                 if result.status == QueueItemStatus::DryRun {
                     result.message = Some(format!(
                         "Force Uninstall would remove {}",
@@ -337,8 +352,7 @@ fn force_one_result(
     installed_apps: &[AppEntry],
     token: &CancellationToken,
 ) -> QueueResult {
-    if let Some(reason) = force_preflight_block(app, installed_apps, &shared.options, &shared.deps)
-    {
+    if let Some(reason) = force_preflight_block(app, installed_apps, shared) {
         return result_for(app, QueueItemStatus::Skipped, 0, Some(reason));
     }
 
@@ -478,8 +492,7 @@ fn force_remove_stages(
     }
     // Re-run the read-only assessment after the pre-hook and immediately
     // before any registry backup or removal, so mid-queue state changes win.
-    if let Some(reason) = force_preflight_block(app, installed_apps, &shared.options, &shared.deps)
-    {
+    if let Some(reason) = force_preflight_block(app, installed_apps, shared) {
         return ForceStageOutcome::Failed(reason);
     }
     let Some(location) = app.install_location.as_deref() else {
@@ -530,7 +543,17 @@ fn force_remove_stages(
             &app_root,
             &registry_keys,
         ) {
-            Ok(backup) => messages.push(format!("registry backup: {}", backup.directory.display())),
+            Ok(backup) => {
+                if let Some(record) = &shared.recorder {
+                    if let Err(error) = record(app, &backup.directory) {
+                        return ForceStageOutcome::Failed(format!(
+                            "Backup at {}. History write failed, nothing removed. {error}",
+                            backup.directory.display()
+                        ));
+                    }
+                }
+                messages.push(format!("registry backup: {}", backup.directory.display()));
+            }
             Err(error) => {
                 return ForceStageOutcome::Failed(format!(
                     "registry backup failed, nothing deleted: {error}"
@@ -560,7 +583,7 @@ fn force_remove_stages(
                 if let Some(stop) = stage_stop(check_force(shared, token, &app.id)) {
                     return stop;
                 }
-                if let Err(error) = shared.deps.process_control.terminate(process.pid) {
+                if let Err(error) = shared.deps.process_control.terminate(&process) {
                     return ForceStageOutcome::Failed(format!(
                         "could not terminate {} ({}): {error}",
                         process.name, process.pid
@@ -574,9 +597,11 @@ fn force_remove_stages(
         return stop;
     }
 
-    if let Some(reason) = force_preflight_block(app, installed_apps, &shared.options, &shared.deps)
-    {
+    if let Some(reason) = force_preflight_block(app, installed_apps, shared) {
         return ForceStageOutcome::Failed(reason);
+    }
+    if let Some(stop) = stage_stop(check_force(shared, token, &app.id)) {
+        return stop;
     }
     if shared.deps.fs.exists(location) {
         match shared
@@ -598,6 +623,13 @@ fn force_remove_stages(
     }
 
     for key in &registry_keys {
+        if app.originals.is_some() || shared.discovery.is_some() {
+            if let Err(message) =
+                crate::providers::registry::verify_registration(app, shared.deps.registry.as_ref())
+            {
+                return ForceStageOutcome::Failed(message);
+            }
+        }
         match shared.deps.registry_writer.delete_tree(key) {
             Ok(()) => messages.push(format!("deleted registry key {}", key.path)),
             Err(error) => {
@@ -697,44 +729,117 @@ fn force_remove_stages(
     ForceStageOutcome::Removed { messages }
 }
 
-/// Read-only preflight shared by dry-run preview and real execution. The
-/// returned reason is the exact message both modes report when blocked.
 fn force_preflight_block(
     app: &AppEntry,
-    installed_apps: &[AppEntry],
-    options: &ForceOptions,
-    deps: &ForceDeps,
+    installed: &[AppEntry],
+    shared: &ForceShared,
 ) -> Option<String> {
-    if let Err(reason) = force_eligibility(app, options.protected_ids.contains(&app.id)) {
-        return Some(format!("Force Uninstall blocked: {}", reason.label()));
-    }
-    let Some(location) = app.install_location.as_deref() else {
-        return Some(format!(
-            "Force Uninstall blocked: {}",
-            ForceIneligibility::NoInstallLocation.label()
-        ));
+    let current;
+    let owners = if let Some(discovery) = &shared.discovery {
+        current = match discovery.discover().into_owners() {
+            Ok(apps) => apps,
+            Err(error) => return Some(error),
+        };
+        current.as_slice()
+    } else {
+        installed
     };
-    let remaining: Vec<AppEntry> = installed_apps
+    let tree = match review_force(
+        app,
+        owners,
+        shared.deps.fs.as_ref(),
+        &shared.deps.paths,
+        &shared.options.protected_ids,
+    ) {
+        Ok(tree) => tree,
+        Err(error) => return Some(error),
+    };
+    let mut reviewed = lock(&shared.reviewed);
+    match reviewed.get(&app.id) {
+        Some(previous) if previous == &tree => None,
+        None if shared.discovery.is_none() => {
+            // Non-interactive clients still pin the first assessment across hooks.
+            reviewed.insert(app.id.clone(), tree);
+            None
+        }
+        _ => Some(
+            "Folder contents changed or were not reviewed. Review Force Uninstall again.".into(),
+        ),
+    }
+}
+
+/// Read-only review. Both preview and execution require one identical current owner.
+pub fn review_force(
+    app: &AppEntry,
+    installed: &[AppEntry],
+    fs: &dyn FileSystem,
+    paths: &SystemPaths,
+    protected_ids: &BTreeSet<String>,
+) -> Result<FolderPreview, String> {
+    force_eligibility(app, protected_ids.contains(&app.id))
+        .map_err(|reason| format!("Force Uninstall blocked: {}", reason.label()))?;
+    let location = app
+        .install_location
+        .as_deref()
+        .ok_or("Missing install location")?;
+    let mut matches = installed.iter().filter(|row| row.id == app.id);
+    if !matches.next().is_some_and(|row| row.same_target(app)) || matches.next().is_some() {
+        return Err("Application registration changed. Rescan Applications.".into());
+    }
+    let remaining: Vec<_> = installed
         .iter()
-        .filter(|other| other.id != app.id)
+        .filter(|row| row.id != app.id)
         .cloned()
         .collect();
-    let safety = SafetyEngine::new(deps.fs.as_ref(), &deps.paths, &remaining);
-    let assessment = safety.assess_path(app, location, &PathRole::InstallDirectory);
+    let safety = SafetyEngine::new(fs, paths, &remaining);
+    let mut tree = FolderPreview::default();
+    let assessment =
+        safety.assess_with_preview(app, location, &PathRole::InstallDirectory, Some(&mut tree));
+    if let Some(reason) = crate::junk::personal_data_finding(&tree) {
+        return Err(format!(
+            "Force Uninstall blocked: safety confidence {} below good. {reason} {}",
+            assessment.level.label(),
+            executable_summary(&tree)
+        ));
+    }
     if assessment.hard_blocked {
-        return Some(format!("safety blocked: {}", assessment.reasons.join("; ")));
+        let executables = executable_summary(&tree);
+        return Err(format!(
+            "safety blocked: {} {executables}",
+            assessment.reasons.join("; ")
+        ));
     }
     if assessment.level < ConfidenceLevel::Good {
-        return Some(format!(
+        return Err(format!(
             "safety confidence {} below good: {}",
             assessment.level.label(),
             assessment.reasons.join("; ")
         ));
     }
-    if !deps.fs.is_dir(location) {
-        return Some("Force Uninstall blocked: install location is not a directory".into());
+    if !fs.is_dir(location) {
+        return Err("Force Uninstall blocked: install location is not a directory".into());
     }
-    None
+    Ok(tree)
+}
+
+pub fn executable_summary(tree: &FolderPreview) -> String {
+    let mut files = tree
+        .entries
+        .iter()
+        .filter(|e| {
+            e.bytes.is_some()
+                && Path::new(&e.name)
+                    .extension()
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("exe"))
+        })
+        .map(|e| e.name.as_str());
+    let names = files.by_ref().take(6).collect::<Vec<_>>().join(", ");
+    let more = files.count();
+    match (names.is_empty(), more) {
+        (true, _) => "No executables found.".to_string(),
+        (_, 0) => format!("Executables: {names}"),
+        _ => format!("Executables: {names} (+{more})"),
+    }
 }
 
 /// Only a startup command whose executable target (argv[0]) is strictly inside
@@ -814,6 +919,9 @@ fn result_for(
 }
 
 struct ForceShared {
+    recorder: Option<BackupRecorder>,
+    discovery: Option<Arc<DiscoveryEngine>>,
+    reviewed: Mutex<HashMap<String, FolderPreview>>,
     events: Mutex<Sender<QueueEvent>>,
     controls: Mutex<Receiver<QueueControl>>,
     cancellation: CancellationToken,
@@ -863,7 +971,11 @@ impl ForceShared {
                         lock(&self.terminate_requests).insert(app_id);
                     }
                 }
-                Ok(QueueControl::AllowKill { .. } | QueueControl::Retry { .. }) => {}
+                Ok(
+                    QueueControl::AllowKill { .. }
+                    | QueueControl::DenyKill { .. }
+                    | QueueControl::Retry { .. },
+                ) => {}
                 Err(TryRecvError::Empty | TryRecvError::Disconnected) => break,
             }
         }
@@ -1205,7 +1317,7 @@ mod tests {
             Ok(Vec::new())
         }
 
-        fn terminate(&self, _pid: u32) -> Result<(), RunnerError> {
+        fn terminate(&self, _process: &LockingProcess) -> Result<(), RunnerError> {
             Ok(())
         }
     }
@@ -1694,5 +1806,118 @@ mod tests {
         );
         assert!(remover.calls.lock().unwrap().is_empty());
         assert!(registry_writer.deleted.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn astra_force_media() {
+        let root = Path::new("X:/RBU");
+        for file in ["clip.mp4", "work.pdf", "backup.zip", "a/b/c/d/e/data.sav"] {
+            let path = Path::new("X:/Portable/AcmeSuite");
+            let fs = Arc::new(
+                InMemoryFileSystem::new()
+                    .with_file(path.join("editor.exe"), b"MZ".to_vec())
+                    .with_file(path.join(file), vec![0]),
+            );
+            let mut app = target_app("suite", "AcmeSuite", "X:/Portable/AcmeSuite");
+            app.source = AppSource::Orphaned;
+            app.is_orphaned = true;
+            let remover = Arc::new(RecordingRemover::default());
+            let deps = hermetic_deps(
+                root,
+                fs,
+                Arc::new(UnexpectedLauncher),
+                remover.clone(),
+                Arc::new(RecordingWriter::default()),
+                None,
+            );
+            let (queue, _) =
+                ForceQueue::new(vec![app.clone()], vec![app], hermetic_options(false), deps);
+            let result = queue.run();
+            let calls = remover.calls.lock().unwrap();
+            assert!(calls.is_empty(), "{} {:?}", file, result);
+        }
+    }
+
+    struct CurrentApps(Vec<AppEntry>);
+    impl crate::ports::AppProvider for CurrentApps {
+        fn name(&self) -> &'static str {
+            "test"
+        }
+        fn discover(&self) -> Result<Vec<AppEntry>, crate::error::ProviderError> {
+            Ok(self.0.clone())
+        }
+    }
+
+    #[test]
+    fn reviewed_force_needs_unchanged_files_and_fresh_ownership() {
+        let path = Path::new("X:/Portable/AcmeSuite");
+        let target = target_app("suite", "AcmeSuite", "X:/Portable/AcmeSuite");
+        let files = || InMemoryFileSystem::new().with_file(path.join("editor.exe"), b"MZ");
+        let deps = |fs, remover| {
+            hermetic_deps(
+                Path::new("X:/RBU"),
+                Arc::new(fs),
+                Arc::new(UnexpectedLauncher),
+                remover,
+                Arc::new(RecordingWriter::default()),
+                None,
+            )
+        };
+        let inventory = vec![target.clone()];
+        let trees = review_force(
+            &target,
+            &inventory,
+            &files(),
+            &deps(files(), Arc::new(RecordingRemover::default())).paths,
+            &BTreeSet::new(),
+        )
+        .unwrap();
+        let mut reinstalled = target.clone();
+        reinstalled.version = Some("2".into());
+        let mut shared = inventory.clone();
+        shared.push(target_app("other", "Viewer", "X:/Portable/AcmeSuite"));
+        for (fs, apps, allowed) in [
+            (
+                files().with_file(path.join("later.bin"), b"1"),
+                inventory.clone(),
+                false,
+            ),
+            (
+                files()
+                    .with_file(path.join("Editor/a.exe"), b"1")
+                    .with_file(path.join("Viewer/b.exe"), b"2"),
+                inventory.clone(),
+                false,
+            ),
+            (files(), shared, false),
+            (files(), vec![reinstalled], false),
+            (files(), vec![], false),
+            (files(), inventory.clone(), true),
+        ] {
+            let discovery = Arc::new(DiscoveryEngine::new(
+                vec![Box::new(CurrentApps(apps))],
+                None,
+                None,
+                Default::default(),
+            ));
+            let remover = Arc::new(RecordingRemover::default());
+            let (queue, _) = ForceQueue::new(
+                inventory.clone(),
+                inventory.clone(),
+                hermetic_options(false),
+                deps(fs, remover.clone()),
+            );
+            let result = queue
+                .with_review(
+                    discovery,
+                    HashMap::from([(target.id.clone(), trees.clone())]),
+                )
+                .run();
+            assert_eq!(
+                remover.calls.lock().unwrap().len(),
+                usize::from(allowed),
+                "{result:?}"
+            );
+        }
     }
 }

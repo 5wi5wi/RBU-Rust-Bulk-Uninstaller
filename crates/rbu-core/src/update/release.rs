@@ -83,33 +83,45 @@ struct Release {
     #[serde(default)]
     prerelease: bool,
     #[serde(default)]
-    body: String,
+    body: Option<String>,
     #[serde(default)]
     assets: Vec<ReleaseAsset>,
 }
 
 /// Accept only release pages on RBU's own repository.
 pub fn valid_release_url(url: &str) -> bool {
-    url.starts_with(RELEASES_URL)
-        && !url
-            .chars()
-            .any(|character| character.is_whitespace() || character.is_control())
+    url.strip_prefix(RELEASES_URL)
+        .and_then(|path| path.strip_prefix("tag/v"))
+        .is_some_and(|s| Version::parse(s).is_some_and(|version| version.to_string() == s))
 }
 
-/// Parse a GitHub "latest release" payload, keeping it only when it is a
-/// stable release newer than `current`.
-pub fn parse_latest_release(json: &str, current: Version) -> Option<UpdateInfo> {
-    let release: Release = serde_json::from_str(json).ok()?;
-    if release.draft || release.prerelease || !valid_release_url(&release.html_url) {
-        return None;
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum FeedError {
+    #[error("invalid release response")]
+    Format,
+    #[error("untrusted or non-stable release source")]
+    Source,
+}
+
+/// Only a validated stable release can mean that this installation is current.
+pub fn parse_latest_release(json: &str, current: Version) -> Result<Option<UpdateInfo>, FeedError> {
+    let release: Release = serde_json::from_str(json).map_err(|_| FeedError::Format)?;
+    let latest = Version::parse(&release.tag_name).ok_or(FeedError::Format)?;
+    if release.tag_name != format!("v{latest}") {
+        return Err(FeedError::Format);
     }
-    let latest = Version::parse(&release.tag_name)?;
-    (latest > current).then_some(UpdateInfo {
+    if release.draft
+        || release.prerelease
+        || release.html_url != format!("{RELEASES_URL}tag/v{latest}")
+    {
+        return Err(FeedError::Source);
+    }
+    Ok((latest > current).then_some(UpdateInfo {
         latest,
         html_url: release.html_url,
-        notes: release.body,
+        notes: release.body.unwrap_or_default(),
         assets: release.assets,
-    })
+    }))
 }
 
 #[cfg(test)]
@@ -180,7 +192,9 @@ mod tests {
     #[test]
     fn accepts_newer_release() {
         let json = release_json("v0.3.0", RELEASE_URL, false, false);
-        let info = parse_latest_release(&json, version("0.2.1")).expect("newer release");
+        let info = parse_latest_release(&json, version("0.2.1"))
+            .unwrap()
+            .expect("newer release");
         assert_eq!(info.latest, version("0.3.0"));
         assert_eq!(info.html_url, RELEASE_URL);
         assert_eq!(info.assets.len(), 1);
@@ -206,7 +220,7 @@ mod tests {
             release_json("v0.3.0", RELEASE_URL, true, false),
             release_json("v0.3.0", RELEASE_URL, false, true),
         ] {
-            assert!(parse_latest_release(&json, current).is_none());
+            assert!(parse_latest_release(&json, current).is_err());
         }
     }
 
@@ -214,9 +228,9 @@ mod tests {
     fn ignores_equal_or_older_release() {
         let current = version("0.2.1");
         for tag in ["v0.2.1", "v0.2.0", "v0.1.9"] {
-            let json = release_json(tag, RELEASE_URL, false, false);
+            let json = release_json(tag, &format!("{RELEASES_URL}tag/{tag}"), false, false);
             assert!(
-                parse_latest_release(&json, current).is_none(),
+                parse_latest_release(&json, current).unwrap().is_none(),
                 "accepted {tag}"
             );
         }
@@ -233,7 +247,7 @@ mod tests {
         ] {
             let json = release_json("v0.3.0", url, false, false);
             assert!(
-                parse_latest_release(&json, current).is_none(),
+                parse_latest_release(&json, current).is_err(),
                 "accepted {url:?}"
             );
         }
@@ -242,10 +256,10 @@ mod tests {
     #[test]
     fn rejects_malformed_payload_or_tag() {
         let current = version("0.2.1");
-        assert!(parse_latest_release("not json", current).is_none());
-        assert!(parse_latest_release("{}", current).is_none());
+        assert!(parse_latest_release("not json", current).is_err());
+        assert!(parse_latest_release("{}", current).is_err());
         let json = release_json("0.3", RELEASE_URL, false, false);
-        assert!(parse_latest_release(&json, current).is_none());
+        assert!(parse_latest_release(&json, current).is_err());
     }
 
     #[test]
@@ -254,5 +268,49 @@ mod tests {
         assert!(!valid_release_url(
             "https://github.com/5wi5wi/RBU-Rust-Bulk-Uninstaller"
         ));
+    }
+
+    #[test]
+    fn release_tag_must_match_page() {
+        assert!(parse_latest_release(
+            &release_json("v0.4.0", RELEASE_URL, false, false),
+            version("0.1.0")
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn generated_versions_require_exactly_three_numeric_fields() {
+        for i in 0..256 {
+            let text = format!("{i}.{}.{}", 255 - i, i * i);
+            assert_eq!(
+                Version::parse(&format!("v{text}")).unwrap().to_string(),
+                text
+            );
+            for bad in [
+                format!("{text}.0"),
+                format!("{text}-beta"),
+                format!("v{text}/"),
+            ] {
+                assert!(Version::parse(&bad).is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn crosscheck_response_states() {
+        let v = version("0.3.0");
+        assert_eq!(parse_latest_release("{}", v), Err(FeedError::Format));
+        assert_eq!(
+            parse_latest_release(
+                &release_json("v0.3.0", "https://example.org", false, false),
+                v
+            ),
+            Err(FeedError::Source)
+        );
+        assert_eq!(
+            parse_latest_release(&release_json("v0.3.0", RELEASE_URL, false, false), v),
+            Ok(None)
+        );
     }
 }

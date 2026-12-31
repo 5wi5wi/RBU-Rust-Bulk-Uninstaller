@@ -13,10 +13,10 @@ mod selection;
 pub use selection::{CleanupChoice, FolderSelection, Mark};
 
 pub use backup::{
-    inspect_backup_directory, is_lowercase_sha256_hex, legacy_backup_files,
-    validate_manifest_file_name, verify_backup_directory, BackupEntry, BackupHealth,
-    BackupManifest, RegistryBackup, VerifiedBackup, VerifiedBackupFile, BACKUP_MANIFEST_FILE,
-    BACKUP_MANIFEST_VERSION, MAX_BACKUP_FILES,
+    inspect_backup_contents, inspect_backup_directory, is_lowercase_sha256_hex,
+    legacy_backup_files, validate_manifest_file_name, verify_backup_directory, BackupEntry,
+    BackupHealth, BackupManifest, RegistryBackup, VerifiedBackup, VerifiedBackupFile,
+    BACKUP_MANIFEST_FILE, BACKUP_MANIFEST_VERSION, MAX_BACKUP_FILES,
 };
 pub use cleanup::{
     CleanupEngine, CleanupOptions, CleanupReport, CleanupResult, CleanupStatus, CleanupSummary,
@@ -434,7 +434,7 @@ impl JunkScanner {
             None => None,
         };
         let display = display_for(&path);
-        let reparse_point = self.fs.is_reparse_point(&path);
+        let reparse_point = !assessment.hard_blocked && self.fs.is_reparse_point(&path);
         let manual_only = kind.is_manual_only();
         let launcher = matches!(
             kind,
@@ -551,10 +551,15 @@ const PERSONAL_FILE_KINDS: &[(&str, &str)] = &[
     ("gz", "archive"),
 ];
 
-fn personal_data_finding(preview: &FolderPreview) -> Option<String> {
-    const SHALLOW_DEPTH: usize = 4;
+pub(crate) fn personal_extension(extension: &str) -> bool {
+    PERSONAL_FILE_KINDS
+        .iter()
+        .any(|(known, _)| *known == extension)
+}
+
+pub(crate) fn personal_data_finding(preview: &FolderPreview) -> Option<String> {
     for entry in &preview.entries {
-        if entry.depth > SHALLOW_DEPTH || entry.bytes.is_none() {
+        if entry.bytes.is_none() {
             continue;
         }
         let Some(extension) = Path::new(&entry.name)

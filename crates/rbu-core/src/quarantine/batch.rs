@@ -447,13 +447,13 @@ impl QuarantineBatch {
                 Err(error) => return Err(QuarantineError::Io(error)),
             }
         };
-        fs::create_dir(&dir)?;
-        if let Err(error) =
-            RegistryBackup::build_reviewed(reader, writer, &dir, keys, registrations)
-        {
-            let _ = fs::remove_dir(&dir);
-            return Err(QuarantineError::RegistryBackup(error.message));
-        }
+        // The manifest requires an exact direct child. Reserve it exclusively
+        // after validation and never remove a competing writer's directory.
+        RegistryBackup::build_with_reservation(reader, writer, &dir, keys, registrations, |path| {
+            fs::create_dir(path)?;
+            Ok(path.to_owned())
+        })
+        .map_err(|error| QuarantineError::RegistryBackup(error.message))?;
         if let Err(error) = verify_backup_directory(&dir) {
             let _ = fs::remove_dir(&dir);
             return Err(QuarantineError::RegistryBackup(error));

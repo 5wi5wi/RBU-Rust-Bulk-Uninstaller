@@ -16,10 +16,23 @@ pub(super) fn show(
         notice(
             ui,
             Tone::Danger,
-            "Force Uninstall skips the vendor uninstaller. Only detected files, registry keys and shortcuts are removed.\nRBU backs up registry keys first. This action cannot be undone.",
+            "Force Uninstall skips the vendor uninstaller. Entire folders below go to the Recycle Bin. RBU backs up and deletes registration keys and removes linked startup entries.",
         );
         ui.add_space(4.0);
-        force_confirmation_checkbox(ui, &mut wizard.force_confirmed);
+        match &wizard.force_review {
+            None => {
+                ui.label("Checking folder contents and installed apps…");
+            }
+            Some(Err(message)) => {
+                notice(ui, Tone::Danger, message);
+            }
+            Some(Ok(_)) => {
+                force_confirmation_checkbox(ui, &mut wizard.force_confirmed);
+            }
+        }
+        if wizard.force_review.is_some() && secondary_button(ui, "Check folders again").clicked() {
+            wizard.clear_force_review();
+        }
         ui.add_space(6.0);
     }
     let dead_ids = wizard.dead_registry_queued_ids(dead);
@@ -173,10 +186,15 @@ pub(super) fn show(
                                 }
                             }
                             if wizard.is_force() {
+                                if let Some(Ok(details)) = &wizard.force_review {
+                                    if let Some(summary) = details.get(&app.id) {
+                                        ui.label(summary);
+                                    }
+                                }
                                 if let Some(location) = &app.install_location {
                                     ui.label(
                                         RichText::new(format!(
-                                            "Leftover scan root: {}",
+                                            "Entire folder: {}",
                                             location.display()
                                         ))
                                         .size(11.0)
@@ -276,7 +294,7 @@ fn force_confirmation_checkbox(ui: &mut Ui, confirmed: &mut bool) -> egui::Respo
     let response = fluent_checkbox_row(
         ui,
         *confirmed,
-        "I understand Force Uninstall skips the native uninstaller",
+        "I agree to remove the entire folders listed below",
         true,
     );
     if response.clicked() {

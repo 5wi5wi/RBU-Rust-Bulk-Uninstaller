@@ -167,6 +167,7 @@ mod tests {
             confidence,
             reasons: vec!["test".into()],
             selected_by_default: selected,
+            contents: None,
             empty: false,
         }
     }

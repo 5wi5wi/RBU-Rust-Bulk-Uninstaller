@@ -161,7 +161,21 @@ pub(crate) fn show_with_icons(
         remove_dead: Vec::new(),
         saved_options: None,
     };
-    let options = wizard.options.clone();
+    // Only the editable controls can change here. Avoid cloning hook strings
+    // and the per-application quiet overrides on every frame.
+    let controls = |o: &crate::state::wizard::WizardOptions| {
+        (
+            o.mode,
+            o.quiet,
+            o.kill_locking,
+            o.restore_point,
+            o.backup_registry,
+            o.junk_scan_depth,
+            o.parallel_non_msi,
+            o.quarantine_leftovers,
+        )
+    };
+    let options = controls(&wizard.options);
     let step = wizard.step;
     let setup = matches!(step, WizardStep::Review | WizardStep::Options);
     let review_leftovers =
@@ -182,6 +196,21 @@ pub(crate) fn show_with_icons(
         .max_height((ui.available_height() - reserve).max(48.0))
         .show(ui, |ui| match step {
             WizardStep::Review => {
+                if wizard.is_force() && !wizard.apps.is_empty() && wizard.force_request.is_none() {
+                    use std::sync::atomic::{AtomicU64, Ordering};
+                    static NEXT: AtomicU64 = AtomicU64::new(1);
+                    let request = NEXT.fetch_add(1, Ordering::Relaxed);
+                    wizard.force_request = Some(request);
+                    if commands
+                        .send(GuiCommand::ReviewForce {
+                            request,
+                            apps: wizard.apps.clone(),
+                        })
+                        .is_err()
+                    {
+                        wizard.force_review = Some(Err("The engine worker is not running".into()));
+                    }
+                }
                 output.restart =
                     review::show(ui, wizard, elevated, dead, &mut output.remove_dead, icons)
             }
@@ -210,7 +239,7 @@ pub(crate) fn show_with_icons(
             })
         });
     }
-    if wizard.options != options {
+    if controls(&wizard.options) != options {
         output.saved_options = Some(wizard.options.clone());
     }
 
@@ -610,7 +639,7 @@ mod tests {
             wizard.open(sample_apps());
             if force {
                 wizard.set_mode(UninstallMode::Force);
-                wizard.force_confirmed = true;
+                wizard.confirm_test_review();
             }
             let frame = |wizard: &mut WizardState, events| {
                 ctx.run_ui(
@@ -757,10 +786,12 @@ mod tests {
             let mut wizard = WizardState::default();
             wizard.open(sample_apps());
             let requested_at = Instant::now();
-            wizard.consent = Some(ConsentPrompt {
+            wizard.consent.push_back(ConsentPrompt {
+                request_id: 1,
                 app_id: "alpha".into(),
                 display_name: "Alpha Suite".into(),
                 processes: vec![rbu_core::runner::LockingProcess {
+                    started_at: 1,
                     name: "alpha.exe".into(),
                     pid: 4242,
                 }],
@@ -1387,7 +1418,7 @@ mod tests {
             commands_seen.extend(output.platform_output.commands);
         }
         let output = frame(&mut wizard, vec![]);
-        let expected = wizard.log.join("\n");
+        let expected = wizard.log.export();
         assert!(
             commands_seen.iter().any(|command| {
                 matches!(command, egui::OutputCommand::CopyText(text) if *text == expected)
@@ -1414,6 +1445,11 @@ mod tests {
         let mut wizard = WizardState::default();
         wizard.open(sample_apps());
         wizard.start();
+        wizard.close();
+        assert!(wizard.open, "the running queue must keep its wizard");
+        wizard.apply_event(rbu_core::QueueEvent::Finished {
+            summary: Default::default(),
+        });
         wizard.step = WizardStep::Done;
         let (commands, _rx) = mpsc::channel();
         let dead = BTreeSet::new();

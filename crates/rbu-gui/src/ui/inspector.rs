@@ -209,7 +209,7 @@ pub fn show(
                         force.on_disabled_hover_text(reason)
                     } else {
                         force.on_hover_text(
-                            "Skip the vendor uninstaller and remove only detected leftovers",
+                            "Skip the vendor uninstaller and remove entire reviewed installation folders",
                         )
                     };
                     if force.clicked() {
@@ -998,6 +998,20 @@ pub(crate) fn row_button(ui: &mut Ui, enabled: bool, button: egui::Button<'stati
 fn storage_section(ui: &mut Ui, usage: rbu_core::model::DiskUsage, estimate: Option<u64>) {
     let tokens = *theme::tokens(ui);
     section(ui, "Disk usage");
+    if let Some(at) = usage.cached_at {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+        let minutes = now.saturating_sub(at) / 60;
+        ui.label(format!(
+            "Cached {} h {} min ago. Press F5 to measure again.",
+            minutes / 60,
+            minutes % 60
+        ));
+    } else {
+        ui.label("Measured this session. Press F5 to measure again.");
+    }
     ui.horizontal(|ui| {
         ui.label(RichText::new("Private space").strong());
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -1042,7 +1056,7 @@ fn storage_section(ui: &mut Ui, usage: rbu_core::model::DiskUsage, estimate: Opt
     }
     ui.label(
         RichText::new(format!(
-            "{} unique files. Private space excludes known shared files. Cache and data labels use folder names. Uninstalling may leave files behind.",
+            "{} unique files. Private space excludes known shared files. Cache and data labels use folder names. Hard links and sparse files can make the space freed smaller than the sum of file sizes.",
             usage.files
         ))
         .size(11.5)

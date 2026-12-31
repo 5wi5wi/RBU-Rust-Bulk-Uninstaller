@@ -22,11 +22,13 @@ const PROTECTED_PREFIXES: &[&str] = &[
     r"software\wow6432node\registeredapplications",
     r"software\policies",
     r"software\microsoft\windows\currentversion\run",
+    r"software\clients",
     r"software\wow6432node\microsoft",
     r"software\wow6432node\microsoft\windows",
     r"software\wow6432node\microsoft\windows nt",
     r"software\wow6432node\classes",
     r"software\wow6432node\policies",
+    r"software\wow6432node\clients",
 ];
 
 /// Reason a registry key must not be touched.
@@ -61,6 +63,9 @@ pub fn protected_registry_reason(
 
     if path == "software" || path == "software\\wow6432node" {
         return Some("registry key is a registry root".into());
+    }
+    if !path.starts_with(r"software\") {
+        return Some("registry key is outside the Software subtree".into());
     }
 
     if role == RegistryRole::AppKey {
@@ -176,7 +181,12 @@ pub fn registry_tree_removal_allowed(hive: RegistryHive, path: &str) -> bool {
             return false;
         }
     }
-    true
+    // Strict allowlist: only nested application trees under Software\ or
+    // Software\WOW6432Node\ may be recursively deleted.
+    let relative = path
+        .strip_prefix(r"software\wow6432node\")
+        .or_else(|| path.strip_prefix(r"software\"));
+    relative.is_some_and(|rest| rest.contains('\\'))
 }
 
 /// True for `Software\<leaf>` or `Software\WOW6432Node\<leaf>`: a whole-tree
@@ -452,5 +462,25 @@ mod tests {
             RegistryHive::Hkcu,
             r"Software\Classes\*\shell\RBUUninstall\child"
         ));
+        for critical in [
+            r"BCD00000000\Objects",
+            r"COMPONENTS\DerivedData",
+            r"HARDWARE\DESCRIPTION",
+            r"DRIVERS\DriverDatabase",
+            r"Environment",
+            r"Control Panel\Desktop",
+            r"Software\Clients\StartMenuInternet",
+            r"Software\WOW6432Node\Clients\StartMenuInternet",
+        ] {
+            assert!(
+                !registry_tree_removal_allowed(RegistryHive::Hklm, critical),
+                "{critical} must be refused"
+            );
+            let key = RegistryKey::new(RegistryHive::Hklm, RegistryView::Native64, critical);
+            assert!(
+                protected_registry_reason(&key, &app(), RegistryRole::Other).is_some(),
+                "{critical} must be protected"
+            );
+        }
     }
 }

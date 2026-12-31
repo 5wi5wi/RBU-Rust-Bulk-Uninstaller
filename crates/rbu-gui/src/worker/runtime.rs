@@ -37,7 +37,7 @@ pub struct GuiRuntime {
     pub registry_writer: Arc<dyn RegistryWriter>,
     pub remover: Arc<dyn FileRemover>,
     pub writer: Arc<dyn FileWriter>,
-    pub discovery: DiscoveryEngine,
+    pub discovery: Arc<DiscoveryEngine>,
     scan_cancel: CancellationToken,
     custom_portable_folders: Vec<PortableFolderConfig>,
     junk_scan_depth: JunkScanDepth,
@@ -108,7 +108,7 @@ impl GuiRuntime {
             registry_writer,
             remover,
             writer,
-            discovery,
+            discovery: Arc::new(discovery),
             scan_cancel,
             custom_portable_folders: Vec::new(),
             junk_scan_depth: JunkScanDepth::Moderate,
@@ -164,7 +164,7 @@ impl GuiRuntime {
     }
 
     fn rebuild_discovery(&mut self) {
-        self.discovery = build_discovery_engine(
+        self.discovery = Arc::new(build_discovery_engine(
             &self.fs,
             &self.registry,
             &self.signature_verifier,
@@ -173,7 +173,7 @@ impl GuiRuntime {
             self.include_windows_features,
             self.include_windows_updates,
             self.scan_cancel.clone(),
-        );
+        ));
     }
 
     pub fn set_scan_cancel(&mut self, token: CancellationToken) {
@@ -194,10 +194,13 @@ impl GuiRuntime {
     /// Lazily discover one opted-in Windows component provider without
     /// re-running the application providers or paying for the other component.
     pub fn discover_windows_component(
-        &self,
+        &mut self,
         source: AppSource,
     ) -> Option<rbu_core::DiscoveryReport> {
         let provider = windows_component_provider(source, &self.registry, &self.paths)?;
+        let include_features = self.include_windows_features || source == AppSource::WindowsFeature;
+        let include_updates = self.include_windows_updates || source == AppSource::WindowsUpdate;
+        self.set_windows_component_filters(include_features, include_updates);
         let options = DiscoveryOptions {
             verify_signatures: false,
             scan_orphans: false,

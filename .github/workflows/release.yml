@@ -11,175 +11,63 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  quality:
-    runs-on: windows-latest
+  candidate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      actions: read
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-
-      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
-        with:
-          components: rustfmt, clippy
-
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-
-      - name: Format
-        run: cargo fmt --check
-
-      - name: Clippy
-        run: cargo clippy --workspace --all-targets --locked -- -D warnings
-
-      - name: Test
-        run: cargo test --workspace --locked
-
-  package:
-    needs: quality
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - target: x86_64-pc-windows-msvc
-            os: windows-latest
-          - target: aarch64-pc-windows-msvc
-            os: windows-11-arm
-    runs-on: ${{ matrix.os }}
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-
-      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
-        with:
-          targets: ${{ matrix.target }}
-
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-
-      - name: Check tag matches workspace version
-        shell: pwsh
+      - name: Require successful main CI on this exact commit before the tag run
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
-          $metadata = cargo metadata --no-deps --format-version 1 --locked | ConvertFrom-Json
-          $version = ($metadata.packages | Where-Object { $_.name -eq 'rbu-gui' }).version
-          if ("v$version" -ne "$env:GITHUB_REF_NAME") {
-              throw "Tag $env:GITHUB_REF_NAME does not match workspace version v$version"
-          }
-
-      - name: Build release binaries
-        run: cargo build --locked --release --target ${{ matrix.target }} -p rbu-gui -p rbu-cli
-
-      - name: Package portable zip
-        shell: pwsh
-        run: ./scripts/package.ps1 -Target ${{ matrix.target }} -OutputDir dist
-
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: rbu-${{ matrix.target }}
-          path: dist/*.zip
-          if-no-files-found: error
-
-  installer:
-    needs: package
-    runs-on: windows-latest
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-
-      - name: Install Inno Setup 6.7.1
-        shell: pwsh
-        run: |
-          choco install innosetup --version=6.7.1 --allow-downgrade --no-progress -y
-          if ($LASTEXITCODE -ne 0) {
-              throw "Chocolatey failed to install Inno Setup 6.7.1."
-          }
-          $iscc = @(
-              (Join-Path ${env:ProgramFiles(x86)} 'Inno Setup 6\ISCC.exe'),
-              (Join-Path $env:ProgramFiles 'Inno Setup 6\ISCC.exe')
-          ) | Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
-          if (-not $iscc) {
-              throw 'ISCC.exe was not found after installing Inno Setup 6.7.1.'
-          }
-          $rawVersion = @(
-              'HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\Inno Setup 6_is1',
-              'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\Inno Setup 6_is1'
-          ) | ForEach-Object {
-              (Get-ItemProperty -LiteralPath $_ -Name DisplayVersion -ErrorAction SilentlyContinue).DisplayVersion
-          } | Where-Object { $_ } | Select-Object -First 1
-          if (-not $rawVersion) {
-              $info = (Get-Item -LiteralPath $iscc).VersionInfo
-              $rawVersion = if ($info.ProductVersion -and $info.ProductVersion -ne '0.0.0.0') { $info.ProductVersion } else { $info.FileVersion }
-          }
-          $version = try { [version](($rawVersion -replace '[^0-9.].*$', '').TrimEnd('.')) } catch { $null }
-          if (-not $version -or $version.Major -ne 6 -or $version.Minor -ne 7 -or $version.Build -ne 1) {
-              throw "Expected Inno Setup 6.7.1, found '$rawVersion' at $iscc."
-          }
-          Write-Host "Using Inno Setup $rawVersion at $iscc"
-
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          path: artifacts
-
-      - name: Extract portable archives
-        shell: pwsh
-        run: |
-          $staging = Join-Path $env:RUNNER_TEMP 'rbu-installer'
-          if (Test-Path $staging) {
-              Remove-Item -Recurse -Force $staging
-          }
-
-          $zips = Get-ChildItem -Path artifacts -Filter *.zip -Recurse
-          if (-not $zips) {
-              throw 'No portable archives were downloaded.'
-          }
-          foreach ($zip in $zips) {
-              if ($zip.Name -like '*x86_64-pc-windows-msvc*') {
-                  $arch = 'x64'
-              } elseif ($zip.Name -like '*aarch64-pc-windows-msvc*') {
-                  $arch = 'arm64'
-              } else {
-                  throw "Unexpected portable archive: $($zip.Name)"
-              }
-              Expand-Archive -LiteralPath $zip.FullName -DestinationPath (Join-Path $staging $arch) -Force
-          }
-
-      - name: Build x64 installer
-        shell: pwsh
-        run: |
-          $gui = Get-ChildItem -Path (Join-Path $env:RUNNER_TEMP 'rbu-installer\x64') -Filter rbu-gui.exe -Recurse | Select-Object -First 1
-          if (-not $gui) {
-              throw 'rbu-gui.exe was not found in the x64 portable archive.'
-          }
-          ./scripts/build-installer.ps1 -Target x86_64-pc-windows-msvc -SourceDir $gui.DirectoryName -OutputDir dist -Version ($env:GITHUB_REF_NAME.TrimStart('v'))
-
-      - name: Build ARM64 installer
-        shell: pwsh
-        run: |
-          $gui = Get-ChildItem -Path (Join-Path $env:RUNNER_TEMP 'rbu-installer\arm64') -Filter rbu-gui.exe -Recurse | Select-Object -First 1
-          if (-not $gui) {
-              throw 'rbu-gui.exe was not found in the ARM64 portable archive.'
-          }
-          ./scripts/build-installer.ps1 -Target aarch64-pc-windows-msvc -SourceDir $gui.DirectoryName -OutputDir dist -Version ($env:GITHUB_REF_NAME.TrimStart('v'))
-
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: rbu-installer-x86_64
-          path: dist/*-x86_64-setup.exe
-          if-no-files-found: error
-
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: rbu-installer-aarch64
-          path: dist/*-aarch64-setup.exe
-          if-no-files-found: error
+          set -euo pipefail
+          [[ "$GITHUB_REF_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          endpoint="repos/$GITHUB_REPOSITORY/actions"
+          started=$(gh api "$endpoint/runs/$GITHUB_RUN_ID" --jq .created_at)
+          gh api "$endpoint/workflows/ci.yml/runs?event=push&branch=main&head_sha=$GITHUB_SHA&status=success" |
+            jq -e --arg sha "$GITHUB_SHA" --arg deadline "$started" 'any(.workflow_runs[];
+              .head_sha == $sha and .head_branch == "main" and .event == "push" and
+              .conclusion == "success" and .updated_at <= $deadline)'
+  verify:
+    needs: candidate
+    uses: ./.github/workflows/ci.yml
+    secrets:
+      RBU_SIGNING_PFX: ${{ secrets.RBU_SIGNING_PFX }}
+      RBU_SIGNING_PASSWORD: ${{ secrets.RBU_SIGNING_PASSWORD }}
 
   release:
-    needs: [package, installer]
+    needs: verify
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     permissions:
       contents: write
       id-token: write
       attestations: write
     steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Verify release commit and tag binding
+        run: |
+          set -euo pipefail
+          git fetch origin main
+          if ! git merge-base --is-ancestor "$GITHUB_SHA" origin/main; then
+            echo "error: release commit $GITHUB_SHA is not an ancestor of main" >&2
+            exit 1
+          fi
+          remote_sha="$(git ls-remote origin "refs/tags/$GITHUB_REF_NAME^{}" | awk '{print $1}')"
+          if [ -z "$remote_sha" ]; then
+            remote_sha="$(git ls-remote origin "refs/tags/$GITHUB_REF_NAME" | awk '{print $1}')"
+          fi
+          if [ "$remote_sha" != "$GITHUB_SHA" ]; then
+            echo "error: tag $GITHUB_REF_NAME now points to $remote_sha, expected $GITHUB_SHA" >&2
+            exit 1
+          fi
+
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           path: dist
@@ -187,8 +75,26 @@ jobs:
 
       - name: Write combined checksums
         run: |
+          set -euo pipefail
           cd dist
-          sha256sum *.zip *.exe > SHA256SUMS.txt
+          version="${GITHUB_REF_NAME#v}"
+          files=(
+            "rbu-$version-x86_64-pc-windows-msvc.zip"
+            "rbu-$version-x86_64-setup.exe"
+            "rbu-$version-aarch64-pc-windows-msvc.zip"
+            "rbu-$version-aarch64-setup.exe"
+          )
+          for f in "${files[@]}"; do
+            test -s "$f"
+          done
+          expected_count="${#files[@]}"
+          actual_count="$(find . -maxdepth 1 -type f | wc -l)"
+          if [ "$actual_count" -ne "$expected_count" ]; then
+            echo "error: unexpected files in dist/ ($actual_count != $expected_count)" >&2
+            ls -la
+            exit 1
+          fi
+          sha256sum "${files[@]}" > SHA256SUMS.txt
           cat SHA256SUMS.txt
 
       - name: Attest release artifacts
@@ -196,7 +102,39 @@ jobs:
         with:
           subject-checksums: dist/SHA256SUMS.txt
 
-      - name: Create GitHub release
+      - name: Verify the attested files and publish only a matching draft
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" dist/*.zip dist/*.exe dist/SHA256SUMS.txt --generate-notes --title "RBU $GITHUB_REF_NAME"
+        run: |
+          set -euo pipefail
+          version="${GITHUB_REF_NAME#v}"
+          (cd dist && sha256sum --strict -c SHA256SUMS.txt)
+          for asset in dist/*.zip dist/*.exe; do
+            gh attestation verify "$asset" --repo "$GITHUB_REPOSITORY" \
+              --signer-workflow "$GITHUB_REPOSITORY/.github/workflows/release.yml" \
+              --source-ref "$GITHUB_REF" --source-digest "$GITHUB_SHA"
+          done
+          gh release create "$GITHUB_REF_NAME" --draft \
+            --verify-tag \
+            --repo "$GITHUB_REPOSITORY" \
+            "dist/rbu-$version-x86_64-pc-windows-msvc.zip" \
+            "dist/rbu-$version-x86_64-setup.exe" \
+            "dist/rbu-$version-aarch64-pc-windows-msvc.zip" \
+            "dist/rbu-$version-aarch64-setup.exe" \
+            dist/SHA256SUMS.txt \
+            --generate-notes \
+            --title "RBU $GITHUB_REF_NAME"
+          release_id=$(gh release view "$GITHUB_REF_NAME" --json databaseId,isDraft --jq 'select(.isDraft) | .databaseId')
+          [[ "$release_id" =~ ^[0-9]+$ ]]
+          endpoint="repos/$GITHUB_REPOSITORY/releases/$release_id"
+          gh api "$endpoint/assets" > "$RUNNER_TEMP/assets.json"
+          jq -e 'length == 5' "$RUNNER_TEMP/assets.json"
+          for file in dist/*.zip dist/*.exe dist/SHA256SUMS.txt; do
+            digest="sha256:$(sha256sum "$file" | cut -d' ' -f1)"
+            jq -e --arg name "${file##*/}" --arg digest "$digest" \
+              'any(.[]; .name == $name and .state == "uploaded" and .digest == $digest)' "$RUNNER_TEMP/assets.json"
+          done
+          remote_sha="$(git ls-remote origin "$GITHUB_REF^{}" | cut -f1)"
+          if [ -z "$remote_sha" ]; then remote_sha="$(git ls-remote origin "$GITHUB_REF" | cut -f1)"; fi
+          test "$remote_sha" = "$GITHUB_SHA"
+          gh api --method PATCH "$endpoint" -F draft=false --silent

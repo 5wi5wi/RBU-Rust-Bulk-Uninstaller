@@ -53,7 +53,7 @@ pub(super) fn collect(
     let mut found = Vec::new();
     for (app_index, app) in apps.iter().enumerate() {
         if let Some(install) = &app.install_location {
-            if fs.exists(install) && fs.is_dir(install) {
+            if crate::safety::checked_local_path(fs, install).is_ok() && fs.is_dir(install) {
                 found.push(ScannedPath {
                     app_index,
                     path: install.clone(),

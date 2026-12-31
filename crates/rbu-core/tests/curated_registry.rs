@@ -213,17 +213,7 @@ impl RegistryWriter for TestRegistry {
     }
 }
 
-struct RealWriter;
-
-impl FileWriter for RealWriter {
-    fn create_dir_all(&self, path: &Path) -> std::io::Result<()> {
-        std::fs::create_dir_all(path)
-    }
-
-    fn write(&self, path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-        std::fs::write(path, bytes)
-    }
-}
+use rbu_core::ports::RealFileWriter as RealWriter;
 
 struct NeverRemover;
 
@@ -421,15 +411,14 @@ fn decode_utf16(bytes: &[u8]) -> String {
     .unwrap()
 }
 
-fn verified(fixture: &Fixture) -> (VerifiedBackup, Vec<(String, String)>) {
+fn verified(directory: &Path) -> (VerifiedBackup, Vec<(String, String)>) {
     let manifest: serde_json::Value =
-        serde_json::from_slice(&std::fs::read(fixture.backup_root.join("manifest.json")).unwrap())
-            .unwrap();
+        serde_json::from_slice(&std::fs::read(directory.join("manifest.json")).unwrap()).unwrap();
     assert_eq!(manifest["version"], 2);
     for entry in manifest["entries"].as_array().unwrap() {
         assert_eq!(entry["sha256"].as_str().unwrap().len(), 64);
     }
-    let backup = verify_backup_directory(&fixture.backup_root).unwrap();
+    let backup = verify_backup_directory(directory).unwrap();
     let mut texts = Vec::new();
     for file in &backup.files {
         let bytes = std::fs::read(&file.path).unwrap();
@@ -676,7 +665,7 @@ fn run_value_cleanup(family: CuratedRegistryFamily) {
     assert!(after.iter().any(|value| value.name == "OtherApp"));
     assert!(fixture.registry.removed_trees().is_empty(), "{family:?}");
     assert!(fixture.registry.removed_empty().is_empty(), "{family:?}");
-    let (backup, texts) = verified(&fixture);
+    let (backup, texts) = verified(done.backup_directory.as_deref().unwrap());
     assert_eq!(backup.entries.len(), 1, "{family:?}");
     assert_eq!(backup.entries[0].hive, root.hive, "{family:?}");
     assert_eq!(backup.entries[0].view, root.view, "{family:?}");
@@ -778,7 +767,7 @@ fn run_key_cleanup(family: CuratedRegistryFamily) {
         "{family:?}"
     );
     assert!(fixture.registry.removed_empty().is_empty());
-    let (backup, texts) = verified(&fixture);
+    let (backup, texts) = verified(done.backup_directory.as_deref().unwrap());
     assert_eq!(backup.entries.len(), 1, "{family:?}");
     assert_eq!(backup.entries[0].hive, leaf.hive, "{family:?}");
     assert_eq!(backup.entries[0].view, leaf.view, "{family:?}");
@@ -923,6 +912,13 @@ struct MutatingWriter {
 }
 
 impl FileWriter for MutatingWriter {
+    fn reserve_backup(&self, root: &Path) -> std::io::Result<PathBuf> {
+        self.inner.reserve_backup(root)
+    }
+    fn verify_backup(&self, root: &Path, manifest: &[u8]) -> std::io::Result<()> {
+        self.inner.verify_backup(root, manifest)
+    }
+
     fn create_dir_all(&self, path: &Path) -> std::io::Result<()> {
         self.inner.create_dir_all(path)
     }
@@ -994,6 +990,11 @@ fn key_is_revalidated_after_backup_before_delete_tree() {
             ),
         );
         let done = engine.run(&candidates, std::slice::from_ref(&fixture.app), &[]);
+        assert!(
+            done.backup_directory.is_some(),
+            "{family:?}: {:?}",
+            done.results
+        );
         assert!(
             done.results
                 .iter()
@@ -1367,7 +1368,7 @@ fn wow6432node_backup_uses_the_physical_path() {
     assert_eq!(candidates[0].registry_key.as_ref(), Some(&leaf));
     let done = cleanup(&fixture, &candidates, &[], false);
     assert_eq!(done.results[0].status, CleanupStatus::Cleaned);
-    let (backup, texts) = verified(&fixture);
+    let (backup, texts) = verified(done.backup_directory.as_deref().unwrap());
     assert_eq!(backup.entries.len(), 1);
     assert_eq!(backup.entries[0].hive, root.hive);
     assert_eq!(backup.entries[0].view, root.view);

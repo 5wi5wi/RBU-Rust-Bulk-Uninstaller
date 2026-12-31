@@ -4,6 +4,12 @@ on:
   push:
     branches: [main]
   pull_request:
+  workflow_call:
+    secrets:
+      RBU_SIGNING_PFX:
+        required: false
+      RBU_SIGNING_PASSWORD:
+        required: false
 
 permissions:
   contents: read
@@ -12,40 +18,115 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  quality:
+  policy:
     runs-on: windows-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           components: rustfmt, clippy
-
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        if: github.ref_type != 'tag'
+      - run: cargo fmt --all -- --check
+      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - name: Check dependency policy
+        shell: pwsh
+        run: |
+          $tool = 'cargo-deny-0.22.3-x86_64-pc-windows-msvc'
+          $archive = Join-Path $env:RUNNER_TEMP "$tool.tar.gz"
+          Invoke-WebRequest "https://github.com/EmbarkStudios/cargo-deny/releases/download/0.22.3/$tool.tar.gz" -OutFile $archive
+          if ((Get-FileHash $archive).Hash -ne '244ce1116e926a0c16dec32fffcaac92f6580c14768c8609c3be6861291d724c') { throw 'cargo-deny checksum mismatch' }
+          tar -xf $archive -C $env:RUNNER_TEMP
+          if ($LASTEXITCODE) { throw 'cargo-deny extraction failed' }
+          $env:PATH = (Join-Path $env:RUNNER_TEMP $tool) + ';' + $env:PATH
+          cargo deny --locked check
 
-      - name: Format
-        run: cargo fmt --check
-
-      - name: Clippy
-        run: cargo clippy --workspace --all-targets --locked -- -D warnings
-
-      - name: Test
-        run: cargo test --workspace --locked
-
-  arm64-check:
-    runs-on: windows-latest
+  windows:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-pc-windows-msvc
+            os: windows-latest
+          - target: aarch64-pc-windows-msvc
+            os: windows-11-arm
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    env:
+      TARGET: ${{ matrix.target }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
-          targets: aarch64-pc-windows-msvc
-
+          targets: ${{ matrix.target }}
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-
-      - name: Check ARM64
-        run: cargo check --workspace --locked --target aarch64-pc-windows-msvc
+        if: github.ref_type != 'tag'
+      - name: Verify native host and release version
+        id: meta
+        shell: pwsh
+        run: |
+          if ((rustc -vV) -notcontains "host: $env:TARGET") { throw 'Expected a native Rust toolchain' }
+          . ./scripts/package-common.ps1
+          $version = Get-RbuVersion
+          if ($env:GITHUB_REF_TYPE -eq 'tag' -and "v$version" -cne $env:GITHUB_REF_NAME) { throw 'Tag differs from workspace version' }
+          $arch = if ($env:TARGET -eq 'aarch64-pc-windows-msvc') { 'aarch64' } else { 'x86_64' }
+          "version=$version" >> $env:GITHUB_OUTPUT
+          "arch=$arch" >> $env:GITHUB_OUTPUT
+      - name: Minimum supported Rust
+        shell: pwsh
+        run: |
+          rustup toolchain install 1.92.0 --profile minimal
+          if ($LASTEXITCODE) { throw 'Cannot install Rust 1.92' }
+          cargo +1.92.0 check --workspace --locked --all-targets --target $env:TARGET
+      - name: Native workspace and regression tests
+        run: cargo test --workspace --locked --no-fail-fast --target ${{ matrix.target }}
+      - name: Release profile regression tests
+        if: github.event_name == 'push'
+        run: cargo test --release --workspace --locked --no-fail-fast --target ${{ matrix.target }}
+      - name: Build and verify Windows packages
+        shell: pwsh
+        run: |
+          cargo build --locked --release --target $env:TARGET -p rbu-gui -p rbu-cli
+          if ($LASTEXITCODE) { throw 'Release build failed' }
+          $source = "target/$env:TARGET/release"
+          ./scripts/test-package-target.ps1 -Target $env:TARGET -SourceDir $source
+      - name: Sign release binaries before packaging
+        if: github.ref_type == 'tag'
+        shell: pwsh
+        env:
+          RBU_SIGNING_PFX: ${{ secrets.RBU_SIGNING_PFX }}
+          RBU_SIGNING_PASSWORD: ${{ secrets.RBU_SIGNING_PASSWORD }}
+          REQUIRE_SIGNATURE: ${{ vars.RBU_REQUIRE_SIGNATURE }}
+        run: |
+          $source = "target/$env:TARGET/release"
+          ./scripts/sign-release.ps1 -Files @("$source/rbu.exe","$source/rbu-gui.exe")
+      - name: Package verified binaries
+        shell: pwsh
+        run: |
+          $source = "target/$env:TARGET/release"
+          ./scripts/package.ps1 -Target $env:TARGET -SourceDir $source
+          ./scripts/build-installer.ps1 -Target $env:TARGET -SourceDir $source
+      - name: Sign the final installer
+        if: github.ref_type == 'tag'
+        shell: pwsh
+        env:
+          RBU_SIGNING_PFX: ${{ secrets.RBU_SIGNING_PFX }}
+          RBU_SIGNING_PASSWORD: ${{ secrets.RBU_SIGNING_PASSWORD }}
+          REQUIRE_SIGNATURE: ${{ vars.RBU_REQUIRE_SIGNATURE }}
+        run: ./scripts/sign-release.ps1 -Files @("dist/rbu-${{ steps.meta.outputs.version }}-${{ steps.meta.outputs.arch }}-setup.exe")
+      - name: Exercise the packaged installer
+        shell: pwsh
+        run: ./scripts/test-installer.ps1 -Target $env:TARGET -SourceDir "target/$env:TARGET/release"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: github.ref_type == 'tag'
+        with:
+          name: rbu-${{ matrix.target }}
+          path: |
+            dist/rbu-${{ steps.meta.outputs.version }}-${{ matrix.target }}.zip
+            dist/rbu-${{ steps.meta.outputs.version }}-${{ steps.meta.outputs.arch }}-setup.exe
+          if-no-files-found: error

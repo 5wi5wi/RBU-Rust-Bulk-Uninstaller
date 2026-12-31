@@ -1220,7 +1220,8 @@ pub fn format_date(date: Option<Date>) -> String {
 
 pub fn certificate_label(status: CertificateStatus) -> &'static str {
     match status {
-        CertificateStatus::Valid => "Signed",
+        CertificateStatus::Valid => "Signed (offline — revocation not checked)",
+        CertificateStatus::ValidWithRevocation => "Signed — revocation checked",
         CertificateStatus::Invalid => "Invalid signature",
         CertificateStatus::Tampered => "Tampered",
         CertificateStatus::Unsigned => "Unsigned",

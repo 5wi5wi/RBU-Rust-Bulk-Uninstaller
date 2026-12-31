@@ -1169,6 +1169,7 @@ pub fn certificate_tone(status: rbu_core::CertificateStatus) -> Tone {
     use rbu_core::CertificateStatus;
     match status {
         CertificateStatus::Valid => Tone::Success,
+        CertificateStatus::ValidWithRevocation => Tone::Success,
         CertificateStatus::Invalid => Tone::Danger,
         CertificateStatus::Tampered => Tone::Danger,
         CertificateStatus::Unsigned => Tone::Warning,
@@ -1181,7 +1182,8 @@ pub fn certificate_tone(status: rbu_core::CertificateStatus) -> Tone {
 pub fn certificate_tooltip(app: &AppEntry) -> String {
     use rbu_core::CertificateStatus;
     let mut tip = match app.certificate_status {
-        CertificateStatus::Valid => "Authenticode status of the uninstaller: signed and verified",
+        CertificateStatus::Valid => "Signed (offline — revocation not checked)",
+        CertificateStatus::ValidWithRevocation => "Signed — revocation checked",
         CertificateStatus::Invalid => "The uninstaller signature is invalid",
         CertificateStatus::Tampered => {
             "The uninstaller was modified after it was signed (tampered)"
@@ -1218,7 +1220,7 @@ pub fn quiet_tone(support: rbu_core::QuietSupport) -> Tone {
 pub fn status_tone(status: QueueItemStatus) -> Tone {
     match status {
         QueueItemStatus::Succeeded | QueueItemStatus::DryRun => Tone::Success,
-        QueueItemStatus::RebootRequired => Tone::Warning,
+        QueueItemStatus::Unconfirmed | QueueItemStatus::RebootRequired => Tone::Warning,
         QueueItemStatus::Failed | QueueItemStatus::TimedOut => Tone::Danger,
         QueueItemStatus::Skipped | QueueItemStatus::Cancelled | QueueItemStatus::Pending => {
             Tone::Neutral
@@ -1232,6 +1234,7 @@ pub fn status_label(status: QueueItemStatus) -> &'static str {
         QueueItemStatus::Pending => "Pending",
         QueueItemStatus::Running => "Running",
         QueueItemStatus::Succeeded => "Succeeded",
+        QueueItemStatus::Unconfirmed => "Removal unconfirmed",
         QueueItemStatus::RebootRequired => "Reboot required",
         QueueItemStatus::Failed => "Failed",
         QueueItemStatus::TimedOut => "Timed out",
@@ -1630,6 +1633,35 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn signature_tooltip_distinguishes_revocation_policy() {
+        use rbu_core::CertificateStatus;
+
+        let mut row = AppEntry::new("x", "Test", rbu_core::AppSource::Registry);
+        row.certificate_status = CertificateStatus::Valid;
+        assert_eq!(
+            super::certificate_tooltip(&row),
+            "Signed (offline — revocation not checked)"
+        );
+        assert_eq!(
+            super::certificate_tone(row.certificate_status),
+            Tone::Success
+        );
+        assert_eq!(
+            crate::state::view_model::certificate_label(row.certificate_status),
+            "Signed (offline — revocation not checked)"
+        );
+        row.certificate_status = CertificateStatus::ValidWithRevocation;
+        assert_eq!(
+            super::certificate_tooltip(&row),
+            "Signed — revocation checked"
+        );
+        assert_eq!(
+            crate::state::view_model::certificate_label(row.certificate_status),
+            "Signed — revocation checked"
+        );
     }
 
     #[test]

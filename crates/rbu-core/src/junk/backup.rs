@@ -91,6 +91,22 @@ impl RegistryBackup {
         keys: &[RegistryKey],
         registrations: &[(&RegistryKey, Option<&RegistryValue>)],
     ) -> Result<Self, RegistryError> {
+        Self::build_with_reservation(reader, writer, backup_root, keys, registrations, |path| {
+            writer.reserve_backup(path)
+        })
+    }
+
+    pub(crate) fn build_with_reservation(
+        reader: &dyn RegistryReader,
+        writer: &dyn FileWriter,
+        backup_root: &Path,
+        keys: &[RegistryKey],
+        registrations: &[(&RegistryKey, Option<&RegistryValue>)],
+        reserve: impl FnOnce(&Path) -> std::io::Result<PathBuf>,
+    ) -> Result<Self, RegistryError> {
+        if keys.len() > MAX_BACKUP_FILES {
+            return Err(RegistryError::new(-5, "too many keys for one backup"));
+        }
         let created_unix = time::OffsetDateTime::now_utc().unix_timestamp();
         validate_write_root(backup_root).map_err(|error| RegistryError::new(-2, error))?;
         let mut files = Vec::new();
@@ -98,7 +114,7 @@ impl RegistryBackup {
         for key in keys {
             let mut lines = String::from("Windows Registry Editor Version 5.00\r\n\r\n");
             let mut key_count = 0;
-            export_tree(reader, key, &mut lines, &mut key_count)?;
+            export_tree(reader, key, &mut lines, &mut key_count, 0)?;
             // Keys and view tags come from the registry, so the file name must
             // be derived only from the path-safe stable hash.
             let name = format!(
@@ -160,9 +176,9 @@ impl RegistryBackup {
         let manifest_bytes = serde_json::to_vec_pretty(&manifest)
             .map_err(|error| RegistryError::new(-1, error.to_string()))?;
 
-        writer
-            .create_dir_all(backup_root)
-            .map_err(|error| RegistryError::new(-2, error.to_string()))?;
+        let directory =
+            reserve(backup_root).map_err(|error| RegistryError::new(-2, error.to_string()))?;
+        let backup_root = directory.as_path();
         reject_reparse_chain(backup_root).map_err(|error| RegistryError::new(-2, error))?;
         for (name, bytes) in &files {
             validate_manifest_file_name(name).map_err(|error| RegistryError::new(-3, error))?;
@@ -174,10 +190,12 @@ impl RegistryBackup {
             .write(&backup_root.join(BACKUP_MANIFEST_FILE), &manifest_bytes)
             .map_err(|error| RegistryError::new(-4, error.to_string()))?;
 
-        Ok(Self {
-            directory: backup_root.to_path_buf(),
-            entries,
-        })
+        writer
+            .verify_backup(backup_root, &manifest_bytes)
+            .map_err(|error| {
+                RegistryError::new(-5, format!("backup verification failed: {error}"))
+            })?;
+        Ok(Self { directory, entries })
     }
 }
 
@@ -348,6 +366,12 @@ fn parse_v2_manifest(bytes: &[u8]) -> Result<BackupManifest, String> {
             manifest.version
         ));
     }
+    if manifest.entries.len() > MAX_BACKUP_FILES {
+        return Err(format!(
+            "{} backup files exceed the limit of {MAX_BACKUP_FILES}. No files imported.",
+            manifest.entries.len()
+        ));
+    }
     let mut seen = std::collections::BTreeSet::new();
     for entry in &manifest.entries {
         validate_manifest_file_name(&entry.file)?;
@@ -369,7 +393,11 @@ pub fn verify_backup_directory(directory: &Path) -> Result<VerifiedBackup, Strin
     let manifest_path = root.join(BACKUP_MANIFEST_FILE);
     let manifest_bytes = read_plain_file(&root, &manifest_path)
         .map_err(|error| format!("backup manifest unavailable: {error}"))?;
-    let manifest = parse_v2_manifest(&manifest_bytes)?;
+    verify_manifest_files(root, &manifest_bytes)
+}
+
+fn verify_manifest_files(root: PathBuf, manifest_bytes: &[u8]) -> Result<VerifiedBackup, String> {
+    let manifest = parse_v2_manifest(manifest_bytes)?;
 
     let mut actual = std::collections::BTreeMap::new();
     let read_dir = fs::read_dir(&root)
@@ -450,58 +478,66 @@ pub fn verify_backup_directory(directory: &Path) -> Result<VerifiedBackup, Strin
 
 /// Legacy backup folders (v1 or no manifest) are never trusted as verified.
 pub fn inspect_backup_directory(directory: &Path) -> BackupHealth {
-    let root = match canonical_backup_root(directory) {
-        Ok(root) => root,
-        Err(error) => return BackupHealth::Invalid(error),
-    };
+    match inspect_backup_contents(directory) {
+        Ok(Some(_)) => BackupHealth::Verified,
+        Ok(None) => BackupHealth::LegacyUnverified,
+        Err(message) => BackupHealth::Invalid(message),
+    }
+}
+
+/// Return the verified files in the same pass. Only legacy folders yield None.
+/// Call again immediately before restoring, regardless of earlier UI snapshots.
+pub fn inspect_backup_contents(directory: &Path) -> Result<Option<VerifiedBackup>, String> {
+    let root = canonical_backup_root(directory)?;
     let manifest_path = root.join(BACKUP_MANIFEST_FILE);
     let manifest_bytes = match fs::symlink_metadata(&manifest_path) {
         Ok(metadata) if is_reparse(&metadata) || !metadata.is_file() => {
-            return BackupHealth::Invalid("backup manifest is not a plain file".into())
+            return Err("backup manifest is not a plain file".into())
         }
-        Ok(_) => match read_plain_file(&root, &manifest_path) {
-            Ok(bytes) => Some(bytes),
-            Err(error) => return BackupHealth::Invalid(error),
-        },
+        Ok(_) => Some(read_plain_file(&root, &manifest_path)?),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
-        Err(error) => return BackupHealth::Invalid(error.to_string()),
+        Err(error) => return Err(error.to_string()),
     };
-    let has_reg = fs::read_dir(&root).ok().is_some_and(|entries| {
-        entries.flatten().any(|entry| {
-            entry
-                .file_name()
-                .to_string_lossy()
-                .to_ascii_lowercase()
-                .ends_with(".reg")
-        })
+    let count = fs::read_dir(&root).ok().map_or(0, |entries| {
+        entries
+            .flatten()
+            .filter(|entry| {
+                entry
+                    .path()
+                    .extension()
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("reg"))
+            })
+            .count()
     });
-    if !has_reg {
-        return BackupHealth::Invalid("no .reg backups in folder".into());
+    if count == 0 {
+        return Err("no .reg backups in folder".into());
+    }
+    if count > MAX_BACKUP_FILES {
+        return Err(format!(
+            "{count} files skipped. Restore limit is {MAX_BACKUP_FILES}."
+        ));
     }
     let Some(manifest_bytes) = manifest_bytes else {
-        return BackupHealth::LegacyUnverified;
+        return Ok(None);
     };
     let manifest_value: serde_json::Value = match serde_json::from_slice(&manifest_bytes) {
         Ok(value) => value,
-        Err(_) => return BackupHealth::Invalid("malformed backup manifest".into()),
+        Err(_) => return Err("malformed backup manifest".into()),
     };
     let version = manifest_value
         .get("version")
         .and_then(|value| value.as_u64());
     match version {
-        Some(2) => match verify_backup_directory(directory) {
-            Ok(_) => BackupHealth::Verified,
-            Err(error) => BackupHealth::Invalid(error),
-        },
-        Some(version) if version < 2 => BackupHealth::LegacyUnverified,
+        Some(2) => verify_manifest_files(root, &manifest_bytes).map(Some),
+        Some(version) if version < 2 => Ok(None),
         None if manifest_value
             .get("entries")
             .is_some_and(|entries| entries.is_array()) =>
         {
             // Pre-v2 manifests carried no version field and no hashes.
-            BackupHealth::LegacyUnverified
+            Ok(None)
         }
-        _ => BackupHealth::Invalid("unsupported or malformed backup manifest".into()),
+        _ => Err("unsupported or malformed backup manifest".into()),
     }
 }
 
@@ -536,7 +572,10 @@ pub fn legacy_backup_files(directory: &Path) -> Result<(PathBuf, Vec<PathBuf>), 
     }
     files.sort();
     if files.len() > MAX_BACKUP_FILES {
-        files.truncate(MAX_BACKUP_FILES);
+        return Err(format!(
+            "{} backup files exceed the limit of {MAX_BACKUP_FILES}. No files imported.",
+            files.len()
+        ));
     }
     if files.is_empty() {
         return Err("no .reg backups were found".into());
@@ -549,7 +588,14 @@ fn export_tree(
     key: &RegistryKey,
     output: &mut String,
     count: &mut usize,
+    depth: usize,
 ) -> Result<(), RegistryError> {
+    if depth > 64 {
+        return Err(RegistryError::new(
+            -5,
+            "registry tree exceeds backup depth limit",
+        ));
+    }
     *count += 1;
     if *count > MAX_KEYS {
         return Err(RegistryError::new(
@@ -567,7 +613,7 @@ fn export_tree(
     let mut children = reader.subkeys(key)?;
     children.sort();
     for child in children {
-        export_tree(reader, &key.child(&child), output, count)?;
+        export_tree(reader, &key.child(&child), output, count, depth + 1)?;
     }
     Ok(())
 }
@@ -707,6 +753,11 @@ mod tests {
     }
 
     impl FileWriter for MemoryWriter {
+        fn verify_backup(&self, root: &Path, manifest: &[u8]) -> std::io::Result<()> {
+            let files = self.files.lock().unwrap();
+            assert_eq!(files[&root.join("manifest.json")], manifest);
+            Ok(())
+        }
         fn create_dir_all(&self, _path: &Path) -> std::io::Result<()> {
             Ok(())
         }
@@ -1068,13 +1119,14 @@ mod tests {
         let registry =
             MockRegistry::new().with_key(key.clone(), vec![string_value("Name", "Acme")]);
         let backup_root = dir.join("run-backup");
-        RegistryBackup::build(
+        let backup_root = RegistryBackup::build(
             &registry,
             &crate::ports::RealFileWriter,
             &backup_root,
             std::slice::from_ref(&key),
         )
-        .unwrap();
+        .unwrap()
+        .directory;
         let reg_name = std::fs::read_dir(&backup_root)
             .unwrap()
             .flatten()
@@ -1286,5 +1338,68 @@ mod tests {
             leftovers.is_empty(),
             "temp files left behind: {leftovers:?}"
         );
+    }
+
+    #[test]
+    fn astra_reused_root() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("run-123");
+        let jobs = ["First", "Second", "First"].map(|name| {
+            let root = root.clone();
+            std::thread::spawn(move || {
+                let key = RegistryKey::new(
+                    RegistryHive::Hkcu,
+                    RegistryView::Native64,
+                    format!(r"Software\{name}"),
+                );
+                let registry =
+                    MockRegistry::new().with_key(key.clone(), vec![string_value("Name", name)]);
+                RegistryBackup::build(&registry, &crate::ports::RealFileWriter, &root, &[key])
+                    .unwrap()
+            })
+        });
+        let backups = jobs.map(|job| job.join().unwrap());
+        let mut directories = std::collections::HashSet::new();
+        let mut bytes = Vec::new();
+        for backup in backups {
+            assert!(directories.insert(backup.directory.clone()));
+            let restored = verify_backup_directory(&backup.directory).unwrap();
+            assert_eq!(restored.entries, backup.entries);
+            bytes.push(fs::read(&restored.files[0].path).unwrap());
+        }
+        assert_eq!(bytes[0], bytes[2]);
+        assert_ne!(bytes[0], bytes[1]);
+    }
+
+    #[test]
+    fn astra_legacy_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        for n in 1..=513 {
+            fs::write(dir.path().join(format!("{n}.reg")), b"x").unwrap();
+            if n == 511 || n == 512 {
+                assert_eq!(legacy_backup_files(dir.path()).unwrap().1.len(), n);
+            }
+        }
+        assert!(legacy_backup_files(dir.path()).unwrap_err().contains("513"));
+    }
+
+    #[test]
+    fn deep_registry_tree_stops_before_writing() {
+        let root = RegistryKey::new(RegistryHive::Hkcu, RegistryView::Native64, r"SOFTWARE\Demo");
+        let mut key = root.clone();
+        let mut registry = MockRegistry::new().with_key(key.clone(), vec![]);
+        for _ in 0..70 {
+            key = key.child("deep");
+            registry = registry.with_key(key.clone(), vec![]);
+        }
+        let writer = MemoryWriter::default();
+        let temp = tempfile::tempdir().unwrap();
+        assert!(
+            RegistryBackup::build(&registry, &writer, temp.path(), &[root])
+                .unwrap_err()
+                .to_string()
+                .contains("depth")
+        );
+        assert!(writer.files.lock().unwrap().is_empty());
     }
 }

@@ -490,7 +490,7 @@ impl ProcessControl for NeverControl {
         Ok(Vec::new())
     }
 
-    fn terminate(&self, _pid: u32) -> Result<(), RunnerError> {
+    fn terminate(&self, _process: &LockingProcess) -> Result<(), RunnerError> {
         Ok(())
     }
 }

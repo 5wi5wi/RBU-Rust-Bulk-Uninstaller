@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 
 use rbu_core::ports::ElevationService;
 use rbu_core::{JunkScanDepth, PortableFolderConfig};
-use rbu_win32::plain_file::{read_plain_user_file, write_atomic_user_file};
+use rbu_win32::plain_file::read_plain_user_file;
 
 use crate::state::filters::{AppTag, Filters};
 use crate::state::sort::SortSpec;
@@ -521,9 +521,13 @@ pub fn save_state_with_elevation(
     state: &PersistedState,
     _elevation: &dyn ElevationService,
 ) -> Result<(), String> {
-    let json = serde_json::to_vec_pretty(state).map_err(|error| error.to_string())?;
-    let temporary = path.with_extension("json.tmp");
-    write_atomic_user_file(path, &temporary, &json).map_err(|error| error.to_string())
+    // Settings use the last successfully committed snapshot.
+    let tx = rbu_win32::plain_file::StateLock::acquire(path).map_err(|e| e.to_string())?;
+    if let Some(warning) = load_state(path).warning {
+        return Err(warning);
+    }
+    let json = serde_json::to_vec_pretty(state).map_err(|e| e.to_string())?;
+    tx.replace(&json).map_err(|e| e.to_string())
 }
 
 #[cfg(test)]
@@ -1459,6 +1463,33 @@ mod tests {
         assert!(SearchEngine::ALL
             .iter()
             .any(|engine| engine.label() == "Google"));
+    }
+
+    #[test]
+    fn concurrent_settings_writes_leave_one_complete_snapshot() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("settings.json");
+        std::thread::scope(|s| {
+            for theme in [ThemeSetting::Light, ThemeSetting::Dark] {
+                let path = &path;
+                s.spawn(move || {
+                    super::save_state(
+                        path,
+                        &PersistedState {
+                            theme,
+                            ..Default::default()
+                        },
+                    )
+                    .unwrap()
+                });
+            }
+        });
+        let result = super::load_state(&path);
+        assert!(result.warning.is_none());
+        assert!(matches!(
+            result.state.theme,
+            ThemeSetting::Dark | ThemeSetting::Light
+        ));
     }
 
     #[test]

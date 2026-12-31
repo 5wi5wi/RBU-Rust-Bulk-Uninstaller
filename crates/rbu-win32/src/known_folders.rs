@@ -36,7 +36,7 @@ pub fn desktop_directory() -> Result<PathBuf, Win32Error> {
     })
 }
 
-fn known_folder_path(id: &GUID) -> Result<PathBuf, CoreError> {
+pub(crate) fn known_folder_path(id: &GUID) -> Result<PathBuf, CoreError> {
     // SAFETY: `id` is a valid FOLDERID and the returned string is owned by
     // the shell allocator; the guard frees it exactly once.
     let raw = unsafe { SHGetKnownFolderPath(id, KF_FLAG_DEFAULT, None) }?;

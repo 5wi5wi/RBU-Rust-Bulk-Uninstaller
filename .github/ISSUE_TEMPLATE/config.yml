@@ -1,5 +1,8 @@
 blank_issues_enabled: false
 contact_links:
+  - name: Security reporting
+    url: https://github.com/5wi5wi/RBU-Rust-Bulk-Uninstaller/blob/main/SECURITY.md
+    about: Read the private reporting instructions before sharing sensitive details.
   - name: Releases & Downloads
     url: https://github.com/5wi5wi/RBU-Rust-Bulk-Uninstaller/releases/latest
     about: Download the latest RBU installer or portable ZIP.

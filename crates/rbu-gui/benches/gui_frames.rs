@@ -260,7 +260,7 @@ impl Frame {
         let cache = &mut self.cache;
         let requests = &self.requests;
         let actions = &mut self.actions;
-        let _ = self.ctx.run_ui(input, |ui| {
+        let output = self.ctx.run_ui(input, |ui| {
             egui::Frame::new()
                 .inner_margin(egui::Margin::symmetric(12, 10))
                 .show(ui, |ui| {
@@ -301,6 +301,7 @@ impl Frame {
                     }
                 });
         });
+        black_box(output);
     }
 
     fn run_typing(&mut self, query: &str, treemap_panel: Option<(bool, bool)>) {

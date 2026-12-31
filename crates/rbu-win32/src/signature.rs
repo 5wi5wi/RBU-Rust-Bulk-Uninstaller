@@ -1,7 +1,14 @@
 //! Authenticode verification with an in-memory and on-disk result cache.
 
 use std::collections::HashMap;
+use std::fs::File;
+use std::io::{Read, Seek};
 use std::mem::size_of;
+use std::os::windows::fs::OpenOptionsExt;
+use windows::Win32::Security::WinTrust::{
+    WTD_REVOCATION_CHECK_CHAIN_EXCLUDE_ROOT, WTD_REVOKE_WHOLECHAIN,
+};
+const MAX_ENTRIES: usize = 8192;
 use std::os::windows::ffi::OsStrExt;
 use std::os::windows::io::AsRawHandle;
 use std::path::{Path, PathBuf};
@@ -51,6 +58,7 @@ pub struct Win32SignatureVerifier {
     cache: Mutex<HashMap<String, CachedSignature>>,
     cache_path: Option<PathBuf>,
     dirty: AtomicBool,
+    revocation: bool,
     elevation: Arc<dyn ElevationService>,
 }
 
@@ -92,8 +100,14 @@ impl Win32SignatureVerifier {
             cache: Mutex::new(cache),
             cache_path,
             dirty: AtomicBool::new(false),
+            revocation: false,
             elevation,
         }
+    }
+
+    pub fn with_revocation(mut self, enabled: bool) -> Self {
+        self.revocation = enabled;
+        self
     }
 
     pub fn flush(&self) {
@@ -115,13 +129,64 @@ impl Drop for Win32SignatureVerifier {
     }
 }
 
+/// Only observations made by this process participate in launch decisions.
+static OBSERVED: std::sync::LazyLock<Mutex<HashMap<String, String>>> =
+    std::sync::LazyLock::new(Default::default);
+
+fn pinned(path: &Path) -> std::io::Result<(File, String)> {
+    use windows::Win32::Storage::FileSystem::{
+        FILE_FLAG_OPEN_NO_RECALL, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ,
+    };
+    let mut file = File::options()
+        .read(true)
+        .share_mode(FILE_SHARE_READ.0)
+        .custom_flags((FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_OPEN_NO_RECALL).0)
+        .open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(std::io::Error::other("not a regular executable"));
+    }
+    let mut digest = rbu_core::update::Sha256Digest::new();
+    let mut buf = vec![0u8; 65536];
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        digest.update(&buf[..n]);
+    }
+    file.rewind()?;
+    Ok((file, digest.finish_hex()))
+}
+
+/// Keep the same bytes locked until CreateProcessW has opened the image.
+pub(crate) fn pin_observed(path: &Path) -> Result<Option<File>, crate::error::Win32Error> {
+    let expected = OBSERVED
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&normalize_path_key(path))
+        .cloned();
+    let Some(expected) = expected else {
+        return Ok(None);
+    };
+    let (file, current) = pinned(path)?;
+    if current != expected {
+        return Err(crate::error::Win32Error::Message(
+            "Executable changed after signature check. Rescan before launching.".into(),
+        ));
+    }
+    Ok(Some(file))
+}
+
 impl SignatureVerifier for Win32SignatureVerifier {
     fn verify(&self, path: &Path) -> CertificateStatus {
         self.verify_detailed(path).status
     }
 
     fn verify_detailed(&self, path: &Path) -> SignatureInfo {
-        let Ok(meta) = std::fs::metadata(path) else {
+        let Ok((file, digest)) = pinned(path) else {
+            return SignatureInfo::default();
+        };
+        let Ok(meta) = file.metadata() else {
             return SignatureInfo::default();
         };
         if !meta.is_file() {
@@ -133,7 +198,18 @@ impl SignatureVerifier for Win32SignatureVerifier {
             .ok()
             .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
             .map_or(0, |d| d.as_nanos());
-        let key = normalize_path_key(path);
+        let name = normalize_path_key(path);
+        let key = format!("{digest}:{name}");
+        let mut observed = OBSERVED.lock().unwrap_or_else(|e| e.into_inner());
+        observed.insert(name, digest);
+        drop(observed);
+        if self.revocation {
+            let mut info = verify_file(path, &file, true).normalized();
+            if info.status == CertificateStatus::Valid {
+                info.status = CertificateStatus::ValidWithRevocation;
+            }
+            return info;
+        }
 
         if let Ok(cache) = self.cache.lock() {
             if let Some(entry) = cache.get(&key) {
@@ -148,8 +224,11 @@ impl SignatureVerifier for Win32SignatureVerifier {
             }
         }
 
-        let info = verify_file(path).normalized();
+        let info = verify_file(path, &file, false).normalized();
         if let Ok(mut cache) = self.cache.lock() {
+            if cache.len() >= MAX_ENTRIES {
+                cache.clear();
+            }
             cache.insert(
                 key,
                 CachedSignature {
@@ -174,7 +253,7 @@ fn load_cache(path: &Path, elevation: &dyn ElevationService) -> HashMap<String, 
         return HashMap::new();
     };
     let mut map = HashMap::new();
-    for line in contents.lines() {
+    for line in contents.lines().take(MAX_ENTRIES) {
         let mut parts = line.splitn(6, '\t');
         let (
             Some(len_s),
@@ -244,7 +323,7 @@ fn save_cache(
     }
     let _ = write_atomic_file_with_elevation(
         path,
-        &path.with_extension("tmp"),
+        &path.with_extension(format!("{}.tmp", std::process::id())),
         out.as_bytes(),
         elevation,
     );
@@ -270,6 +349,7 @@ fn parse_bool_flag(flag: &str) -> Option<bool> {
 fn status_code(status: CertificateStatus) -> u8 {
     match status {
         CertificateStatus::Valid => 1,
+        CertificateStatus::ValidWithRevocation => 0,
         CertificateStatus::Invalid => 2,
         CertificateStatus::Unsigned => 3,
         CertificateStatus::Tampered => 4,
@@ -316,7 +396,7 @@ impl Drop for TrustClose {
 
 /// Run one WinTrust VERIFY with a stable, boxed `WINTRUST_DATA`, extract the
 /// signer before the state is closed, and always CLOSE on every exit path.
-fn run_trust(action: GUID, target: TrustTarget<'_>) -> (i32, Option<String>) {
+fn run_trust(revocation: bool, action: GUID, target: TrustTarget<'_>) -> (i32, Option<String>) {
     let (union_choice, anonymous) = match target {
         TrustTarget::File(info) => (
             WTD_CHOICE_FILE,
@@ -334,11 +414,19 @@ fn run_trust(action: GUID, target: TrustTarget<'_>) -> (i32, Option<String>) {
     let mut data = Box::new(WINTRUST_DATA {
         cbStruct: size_of::<WINTRUST_DATA>() as u32,
         dwUIChoice: WTD_UI_NONE,
-        fdwRevocationChecks: WTD_REVOKE_NONE,
+        fdwRevocationChecks: if revocation {
+            WTD_REVOKE_WHOLECHAIN
+        } else {
+            WTD_REVOKE_NONE
+        },
         dwUnionChoice: union_choice,
         Anonymous: anonymous,
         dwStateAction: WTD_STATEACTION_VERIFY,
-        dwProvFlags: WTD_CACHE_ONLY_URL_RETRIEVAL | WTD_REVOCATION_CHECK_NONE,
+        dwProvFlags: if revocation {
+            WTD_REVOCATION_CHECK_CHAIN_EXCLUDE_ROOT
+        } else {
+            WTD_CACHE_ONLY_URL_RETRIEVAL | WTD_REVOCATION_CHECK_NONE
+        },
         ..Default::default()
     });
     let close = TrustClose {
@@ -432,6 +520,9 @@ fn classify(status: i32) -> CertificateStatus {
         return CertificateStatus::Valid;
     }
     let code = status as u32;
+    if matches!(code, 0x80092012 | 0x80092013 | 0x800B010E) {
+        return CertificateStatus::Unchecked;
+    }
     // These three TrustVerify results mean "there is no signature to verify",
     // not "the signature is broken".
     if [
@@ -461,7 +552,7 @@ fn classify(status: i32) -> CertificateStatus {
 /// > Unsigned.
 fn signature_rank(status: CertificateStatus) -> u8 {
     match status {
-        CertificateStatus::Valid => 3,
+        CertificateStatus::Valid | CertificateStatus::ValidWithRevocation => 3,
         CertificateStatus::Tampered => 2,
         CertificateStatus::Invalid => 1,
         CertificateStatus::Unsigned | CertificateStatus::Unchecked => 0,
@@ -485,7 +576,7 @@ fn wide_null(text: &std::ffi::OsStr) -> Vec<u16> {
     text.encode_wide().chain(std::iter::once(0)).collect()
 }
 
-fn verify_embedded(path: &Path, file: &std::fs::File) -> (i32, Option<String>) {
+fn verify_embedded(path: &Path, file: &std::fs::File, revocation: bool) -> (i32, Option<String>) {
     let path_wide = wide_null(path.as_os_str());
     let mut file_info = Box::new(WINTRUST_FILE_INFO {
         cbStruct: size_of::<WINTRUST_FILE_INFO>() as u32,
@@ -494,18 +585,14 @@ fn verify_embedded(path: &Path, file: &std::fs::File) -> (i32, Option<String>) {
         pgKnownSubject: std::ptr::null_mut(),
     });
     run_trust(
+        revocation,
         WINTRUST_ACTION_GENERIC_VERIFY_V2,
         TrustTarget::File(file_info.as_mut()),
     )
 }
 
-fn verify_file(path: &Path) -> SignatureInfo {
-    // One handle pins the verified bytes: embedded verification, catalog
-    // hashing, and catalog verification all use this same open file.
-    let Ok(file) = std::fs::File::open(path) else {
-        return SignatureInfo::from(CertificateStatus::Invalid);
-    };
-    let (embedded_code, embedded_signer) = verify_embedded(path, &file);
+fn verify_file(path: &Path, file: &File, revocation: bool) -> SignatureInfo {
+    let (embedded_code, embedded_signer) = verify_embedded(path, file, revocation);
     let embedded = SignatureInfo {
         status: classify(embedded_code),
         signer: embedded_signer,
@@ -516,7 +603,9 @@ fn verify_file(path: &Path) -> SignatureInfo {
     if embedded_code as u32 != TRUST_E_NOSIGNATURE.0 as u32 {
         return embedded;
     }
-    verify_catalog(path, &file).unwrap_or(embedded).normalized()
+    verify_catalog(path, file, revocation)
+        .unwrap_or(embedded)
+        .normalized()
 }
 
 struct CatAdmin(isize);
@@ -623,7 +712,7 @@ fn calculate_catalog_hash(admin: &CatAdmin, file: &std::fs::File) -> Option<Vec<
     Some(hash)
 }
 
-fn verify_catalog(path: &Path, file: &std::fs::File) -> Option<SignatureInfo> {
+fn verify_catalog(path: &Path, file: &std::fs::File, revocation: bool) -> Option<SignatureInfo> {
     let admin = CatAdmin::acquire()?;
     let mut hash = calculate_catalog_hash(&admin, file)?;
 
@@ -669,6 +758,7 @@ fn verify_catalog(path: &Path, file: &std::fs::File) -> Option<SignatureInfo> {
         catalog_file.push(0);
 
         let candidate = verify_catalog_member(
+            revocation,
             &admin,
             &mut hash,
             &catalog_file,
@@ -687,6 +777,7 @@ fn verify_catalog(path: &Path, file: &std::fs::File) -> Option<SignatureInfo> {
 }
 
 fn verify_catalog_member(
+    revocation: bool,
     admin: &CatAdmin,
     hash: &mut [u8],
     catalog_file: &[u16],
@@ -708,6 +799,7 @@ fn verify_catalog_member(
     });
 
     let (generic_code, generic_signer) = run_trust(
+        revocation,
         WINTRUST_ACTION_GENERIC_VERIFY_V2,
         TrustTarget::Catalog(catalog_info.as_mut()),
     );
@@ -736,6 +828,7 @@ fn verify_catalog_member(
     // Driver catalogs can require DRIVER_ACTION_VERIFY; accept only an actual
     // success from that fallback.
     let (driver_code, driver_signer) = run_trust(
+        revocation,
         DRIVER_ACTION_VERIFY,
         TrustTarget::Catalog(catalog_info.as_mut()),
     );
@@ -859,7 +952,11 @@ mod tests {
             .as_nanos();
         let mut seed = HashMap::new();
         seed.insert(
-            normalize_path_key(&target),
+            format!(
+                "{}:{}",
+                pinned(&target).unwrap().1,
+                normalize_path_key(&target)
+            ),
             CachedSignature {
                 len: meta.len(),
                 modified_nanos: mtime,
@@ -880,6 +977,23 @@ mod tests {
         assert_eq!(info.status, CertificateStatus::Valid);
         assert_eq!(info.signer.as_deref(), Some("Contoso Ltd"));
         assert!(info.catalog_signed);
+
+        std::fs::write(&target, b"world").unwrap();
+        File::options()
+            .write(true)
+            .open(&target)
+            .unwrap()
+            .set_modified(meta.modified().unwrap())
+            .unwrap();
+        assert_eq!(
+            std::fs::metadata(&target).unwrap().modified().unwrap(),
+            meta.modified().unwrap()
+        );
+        assert!(pin_observed(&target).is_err());
+        assert_ne!(verifier.verify(&target), CertificateStatus::Valid);
+        let pinned = pin_observed(&target).unwrap().unwrap();
+        assert!(std::fs::write(&target, b"again").is_err());
+        drop(pinned);
 
         // A different file length is a deterministic invalidation input: it
         // cannot collide with a timestamps-only comparison, so the dummy bytes

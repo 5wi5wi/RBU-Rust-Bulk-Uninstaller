@@ -159,12 +159,28 @@ pub fn default_https_browser_exe() -> Option<PathBuf> {
     (!path.as_os_str().is_empty()).then_some(path)
 }
 
-/// Open an `https` URL in the user's default browser through ShellExecuteW.
+/// Open an `https` URL in the user's default browser.
+///
+/// When RBU runs elevated, the URL is handed to `explorer.exe` so the existing
+/// unelevated shell opens the user's browser at medium integrity instead of
+/// launching a browser (or a user-controlled HKCU handler) as Administrator.
 pub fn open_url_in_default_browser(url: &str) -> Result<(), Win32Error> {
-    if !url.starts_with("https://") {
+    if !url.starts_with("https://")
+        || url
+            .chars()
+            .any(|ch| ch.is_control() || ch.is_whitespace() || ch == '"')
+    {
         return Err(Win32Error::Message(
-            "Refusing to open a non-https URL".into(),
+            "Refusing to open a non-https or malformed URL".into(),
         ));
+    }
+    if rbu_core::ports::ElevationService::is_elevated(&crate::elevation::Win32Elevation::new()) {
+        let explorer = crate::process::windows_dir()?.join("explorer.exe");
+        if explorer.is_file() {
+            let arg = OsStr::new(url);
+            crate::process::spawn_detached(&explorer, &[arg])?;
+            return Ok(());
+        }
     }
     let operation = wide("open");
     let target = wide(url);
@@ -190,22 +206,59 @@ pub fn open_url_in_default_browser(url: &str) -> Result<(), Win32Error> {
     }
 }
 
+fn is_safe_local_browser_exe(exe: &Path) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+
+    if !exe.is_absolute() || !crate::storage::is_local_disk_path(exe) {
+        return false;
+    }
+    if !exe
+        .extension()
+        .and_then(OsStr::to_str)
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("exe"))
+    {
+        return false;
+    }
+    for ancestor in exe.ancestors() {
+        if ancestor.as_os_str().is_empty() {
+            break;
+        }
+        let Ok(meta) = std::fs::symlink_metadata(ancestor) else {
+            return false;
+        };
+        if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return false;
+        }
+    }
+    std::fs::symlink_metadata(exe).is_ok_and(|meta| {
+        meta.is_file() && meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0
+    })
+}
+
 /// Dispatch a default-browser search for `query`.
 ///
-/// Known Gecko/Chromium executables get their native search argv; an unknown
-/// browser (or a failed direct spawn) falls back to the encoded Google URL in
-/// the default browser.
+/// Known Gecko/Chromium executables get their native search argv when unelevated;
+/// an elevated process (or an unknown/untrusted browser path) always delegates
+/// the encoded Google URL through the unelevated shell so an HKCU association
+/// cannot execute arbitrary binaries as Administrator.
 pub fn open_default_browser_search(query: &str) -> Result<(), Win32Error> {
     let query = sanitize_search_query(query);
     if query.is_empty() {
         return Err(Win32Error::Message("Search query is empty".into()));
     }
-    if let Some(exe) = default_https_browser_exe() {
-        let family = classify_browser_path(&exe);
-        if let Some(arguments) = browser_search_arguments(family, &query) {
-            let borrowed: Vec<&OsStr> = arguments.iter().map(OsString::as_os_str).collect();
-            if crate::process::spawn_detached(&exe, &borrowed).is_ok() {
-                return Ok(());
+    let elevated =
+        rbu_core::ports::ElevationService::is_elevated(&crate::elevation::Win32Elevation::new());
+    if !elevated {
+        if let Some(exe) = default_https_browser_exe() {
+            if is_safe_local_browser_exe(&exe) {
+                let family = classify_browser_path(&exe);
+                if let Some(arguments) = browser_search_arguments(family, &query) {
+                    let borrowed: Vec<&OsStr> = arguments.iter().map(OsString::as_os_str).collect();
+                    if crate::process::spawn_detached(&exe, &borrowed).is_ok() {
+                        return Ok(());
+                    }
+                }
             }
         }
     }
