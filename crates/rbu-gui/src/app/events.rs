@@ -1968,6 +1968,41 @@ mod tests {
     }
 
     #[test]
+    fn preset_skips_protected_apps_even_if_previously_selected() {
+        let (mut app, _, _) = test_app_with_commands(&egui::Context::default());
+        app.model.set_apps(vec![
+            AppEntry::new("x", "X", AppSource::Registry),
+            AppEntry::new("y", "Y", AppSource::Registry),
+        ]);
+        app.model.set_protected(["x".to_string()].into());
+        app.model.selected.insert("y".into());
+        for ids in [vec!["x", "y"], vec!["x"]] {
+            let preset = rbu_core::RbulPreset {
+                version: 1,
+                name: None,
+                filters: Default::default(),
+                apps: ids
+                    .iter()
+                    .map(|id| rbu_core::PresetApp {
+                        id: id.to_string(),
+                        name: id.to_string(),
+                        publisher: None,
+                        source: None,
+                    })
+                    .collect(),
+            };
+            let resolution = rbu_core::resolve_preset(&preset, &app.model.apps);
+            app.apply_loaded_preset(crate::ui::presets_modal::LoadedPreset::from_rbul(
+                preset, resolution,
+            ));
+            assert!(!app.model.selected.contains("x"));
+            assert_eq!(app.model.selected.len(), ids.len() - 1);
+            let (queued, skipped) = app.model.uninstall_candidates();
+            assert_eq!(queued.len(), app.model.selected.len());
+            assert!(skipped.is_empty());
+        }
+    }
+    #[test]
     fn applying_preset_selects_only_unambiguous_matches_and_warns_about_ambiguity() {
         let ctx = egui::Context::default();
         let (mut app, _event_tx, command_rx) = test_app_with_commands(&ctx);

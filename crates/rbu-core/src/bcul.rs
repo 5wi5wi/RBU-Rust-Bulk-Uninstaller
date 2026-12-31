@@ -127,7 +127,7 @@ fn resolve_rules(parsed: ParsedBcul, apps: &[AppEntry]) -> BculImportResult {
     let mut include = vec![false; apps.len()];
     let mut exclude = vec![false; apps.len()];
     let mut unmatched_rules = Vec::new();
-    let ignored_rules = parsed.unmatched_ignored;
+    let mut ignored_rules = parsed.unmatched_ignored;
 
     for rule in parsed.rules {
         let mut matched_any = false;
@@ -146,19 +146,28 @@ fn resolve_rules(parsed: ParsedBcul, apps: &[AppEntry]) -> BculImportResult {
         }
     }
 
-    // Plain app-name/key entries are safe identity include rules.
+    // Plain entries identify one app. Only explicit filters may select many.
     for entry in parsed.plain_entries {
-        let mut matched_any = false;
-        for (index, app) in apps.iter().enumerate() {
-            if app.id.trim().eq_ignore_ascii_case(&entry)
-                || compact(&app.display_name) == compact(&entry)
-            {
-                matched_any = true;
-                include[index] = true;
-            }
-        }
-        if !matched_any {
-            unmatched_rules.push(entry);
+        let mut ids = apps
+            .iter()
+            .enumerate()
+            .filter(|(_, app)| app.id.trim().eq_ignore_ascii_case(&entry));
+        let key = compact(&entry);
+        let mut names = apps
+            .iter()
+            .enumerate()
+            .filter(|(_, app)| !key.is_empty() && compact(&app.display_name) == key);
+        let (first, duplicate) = match ids.next() {
+            Some(hit) => (Some(hit), ids.next()),
+            None => (names.next(), names.next()),
+        };
+        match (first, duplicate) {
+            (Some((index, _)), None) => include[index] = true,
+            (None, _) => unmatched_rules.push(entry),
+            _ => ignored_rules.push(BculIgnoredRule {
+                rule: entry,
+                reason: "Ambiguous application. Specify the exact installed id.".into(),
+            }),
         }
     }
 
@@ -1455,5 +1464,40 @@ mod tests {
         ));
         let error = import_bcul(xml.as_bytes(), &apps()).unwrap_err();
         assert!(error.contains("exclusion rule"), "{error}");
+    }
+
+    #[test]
+    fn crosscheck_plain_limit() {
+        for n in [4095, 4096, 4097] {
+            let xml = format!(
+                "<UninstallList>{}example-game</UninstallList>",
+                "adobe-reader\n".repeat(n - 1)
+            );
+            let result = import_bcul(xml.as_bytes(), &apps());
+            if n > MAX_BCUL_ENTRIES {
+                assert!(result.unwrap_err().contains("too many entries"));
+            } else {
+                assert!(result
+                    .unwrap()
+                    .matched_ids
+                    .iter()
+                    .any(|id| id == "example-game"));
+            }
+        }
+    }
+
+    #[test]
+    fn ambiguous_plain_name_requires_an_id() {
+        let mut catalog = apps();
+        let mut other = catalog[0].clone();
+        other.id = "other-id".into();
+        catalog.push(other);
+        let xml = format!(
+            "<UninstallList>{}\nother-id</UninstallList>",
+            catalog[0].display_name
+        );
+        let result = import_bcul(xml.as_bytes(), &catalog).unwrap();
+        assert_eq!(result.matched_ids, ["other-id"]);
+        assert_eq!(result.ignored_count(), 1);
     }
 }

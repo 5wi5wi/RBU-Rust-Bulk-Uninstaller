@@ -64,6 +64,7 @@ pub struct EnrichmentHandle {
     event_tx: Sender<GuiEvent>,
     ctx: Context,
     handles: Vec<JoinHandle<()>>,
+    pub(super) warnings: Vec<String>,
 }
 
 impl EnrichmentHandle {
@@ -73,6 +74,19 @@ impl EnrichmentHandle {
         verifier: Arc<dyn SignatureVerifier>,
         fs: Arc<dyn FileSystem>,
     ) -> Self {
+        Self::spawn_with(event_tx, ctx, verifier, fs, |name, work| {
+            thread::Builder::new().name(name).spawn(work)
+        })
+    }
+
+    fn spawn_with(
+        event_tx: Sender<GuiEvent>,
+        ctx: Context,
+        verifier: Arc<dyn SignatureVerifier>,
+        fs: Arc<dyn FileSystem>,
+        mut spawn: impl FnMut(String, Box<dyn FnOnce() + Send>) -> std::io::Result<JoinHandle<()>>,
+    ) -> Self {
+        let mut warnings = Vec::new();
         let (job_tx, job_rx) = mpsc::channel::<EnrichJob>();
         let job_rx = Arc::new(Mutex::new(job_rx));
         let current_generation = Arc::new(AtomicU64::new(0));
@@ -88,15 +102,20 @@ impl EnrichmentHandle {
             let ctx = ctx.clone();
             let verifier = verifier.clone();
             let fs = fs.clone();
-            let handle = thread::Builder::new()
-                .name(format!("rbu-enrich-{index}"))
-                .spawn(move || {
+            match spawn(
+                format!("rbu-enrich-{index}"),
+                Box::new(move || {
                     worker_loop(
                         rx, generation, shutdown, pending, event_tx, ctx, verifier, fs,
                     );
-                })
-                .expect("enrichment worker thread starts");
-            handles.push(handle);
+                }),
+            ) {
+                Ok(handle) => handles.push(handle),
+                Err(error) => {
+                    warnings.push(format!("Could not start signature worker: {error}. Background checks may be unavailable."));
+                    break;
+                }
+            }
         }
         // Keep file I/O on one dedicated lane. A large game cannot queue
         // behind or starve signature checks. A rescan supersedes old work.
@@ -106,88 +125,82 @@ impl EnrichmentHandle {
         let waiting = pending.clone();
         let out = event_tx.clone();
         let repaint = ctx.clone();
-        handles.push(
-            thread::Builder::new()
-                .name("rbu-storage".into())
-                .spawn(move || {
-                    while let Ok(job) = rx.recv() {
-                        if stopping.load(Ordering::Acquire) {
-                            break;
-                        }
-                        match job {
-                            StorageJob::Scan {
-                                generation,
-                                apps,
-                                force,
-                            } => {
-                                let outcome =
-                                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                                        let cancelled = || stale(&active, &stopping, generation);
-                                        super::storage::scan_with_options(
-                                            &apps,
-                                            force,
-                                            cancelled,
-                                            |sizes| {
-                                                if !cancelled() {
-                                                    emit(
-                                                        &out,
-                                                        &repaint,
-                                                        GuiEvent::EnrichmentSizes {
-                                                            generation,
-                                                            sizes,
-                                                        },
-                                                    );
-                                                }
-                                            },
-                                        );
-                                    }));
-                                if outcome.is_err() {
-                                    tracing::warn!(generation, "background storage scan panicked");
-                                }
-                                finish_job(
-                                    &waiting, &active, &stopping, &out, &repaint, generation,
-                                );
-                            }
-                            StorageJob::Remeasure {
-                                generation,
-                                apps,
-                                app_id,
-                            } => {
-                                let outcome =
-                                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                                        let cancelled = || stale(&active, &stopping, generation);
-                                        super::storage::remeasure(
-                                            &apps,
-                                            &app_id,
-                                            cancelled,
-                                            |app_id, usage| {
-                                                if !cancelled() {
-                                                    emit(
-                                                        &out,
-                                                        &repaint,
-                                                        GuiEvent::StorageRemeasured {
-                                                            generation,
-                                                            app_id,
-                                                            usage,
-                                                        },
-                                                    );
-                                                }
-                                            },
-                                        );
-                                    }));
-                                if outcome.is_err() {
-                                    tracing::warn!(
-                                        generation,
-                                        "background storage remeasure panicked"
+        match spawn(
+            "rbu-storage".into(),
+            Box::new(move || {
+                while let Ok(job) = rx.recv() {
+                    if stopping.load(Ordering::Acquire) {
+                        break;
+                    }
+                    match job {
+                        StorageJob::Scan {
+                            generation,
+                            apps,
+                            force,
+                        } => {
+                            let outcome =
+                                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                    let cancelled = || stale(&active, &stopping, generation);
+                                    super::storage::scan_with_options(
+                                        &apps,
+                                        force,
+                                        cancelled,
+                                        |sizes| {
+                                            if !cancelled() {
+                                                emit(
+                                                    &out,
+                                                    &repaint,
+                                                    GuiEvent::EnrichmentSizes { generation, sizes },
+                                                );
+                                            }
+                                        },
                                     );
-                                }
+                                }));
+                            if outcome.is_err() {
+                                tracing::warn!(generation, "background storage scan panicked");
+                            }
+                            finish_job(&waiting, &active, &stopping, &out, &repaint, generation);
+                        }
+                        StorageJob::Remeasure {
+                            generation,
+                            apps,
+                            app_id,
+                        } => {
+                            let outcome =
+                                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                    let cancelled = || stale(&active, &stopping, generation);
+                                    super::storage::remeasure(
+                                        &apps,
+                                        &app_id,
+                                        cancelled,
+                                        |app_id, usage| {
+                                            if !cancelled() {
+                                                emit(
+                                                    &out,
+                                                    &repaint,
+                                                    GuiEvent::StorageRemeasured {
+                                                        generation,
+                                                        app_id,
+                                                        usage,
+                                                    },
+                                                );
+                                            }
+                                        },
+                                    );
+                                }));
+                            if outcome.is_err() {
+                                tracing::warn!(generation, "background storage remeasure panicked");
                             }
                         }
                     }
-                })
-                .expect("storage worker starts"),
-        );
+                }
+            }),
+        ) {
+            Ok(handle) => handles.push(handle),
+            Err(error) => warnings.push(format!("Disk usage measurement unavailable: {error}")),
+        }
         Self {
+            warnings,
             storage_tx,
             job_tx,
             current_generation,
@@ -924,5 +937,25 @@ mod tests {
             elapsed < SHUTDOWN_JOIN_BUDGET + Duration::from_millis(250),
             "a stuck in-flight OS call must detach instead of blocking exit, took {elapsed:?}"
         );
+    }
+
+    #[test]
+    fn unavailable_background_threads_warn_and_finish_scan() {
+        let (events, rx) = mpsc::channel();
+        let handle = EnrichmentHandle::spawn_with(
+            events,
+            Context::default(),
+            Arc::new(StaticVerifier(CertificateStatus::Valid)),
+            Arc::new(MockFs::default()),
+            |_, _| Err(std::io::Error::other("no threads")),
+        );
+        assert_eq!(handle.warnings.len(), 2);
+        let app = pending_app("a", r"C:\Apps\a\un.exe", r"C:\Apps\a");
+        handle.schedule_scan(1, &[app]);
+        assert_eq!(handle.pending_jobs(), 0);
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(GuiEvent::EnrichmentFinished { generation: 1 })
+        ));
     }
 }

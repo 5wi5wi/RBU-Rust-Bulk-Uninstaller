@@ -381,7 +381,11 @@ pub fn verify_backup_directory(directory: &Path) -> Result<VerifiedBackup, Strin
     let manifest_path = root.join(BACKUP_MANIFEST_FILE);
     let manifest_bytes = read_plain_file(&root, &manifest_path)
         .map_err(|error| format!("backup manifest unavailable: {error}"))?;
-    let manifest = parse_v2_manifest(&manifest_bytes)?;
+    verify_manifest_files(root, &manifest_bytes)
+}
+
+fn verify_manifest_files(root: PathBuf, manifest_bytes: &[u8]) -> Result<VerifiedBackup, String> {
+    let manifest = parse_v2_manifest(manifest_bytes)?;
 
     let mut actual = std::collections::BTreeMap::new();
     let read_dir = fs::read_dir(&root)
@@ -462,21 +466,25 @@ pub fn verify_backup_directory(directory: &Path) -> Result<VerifiedBackup, Strin
 
 /// Legacy backup folders (v1 or no manifest) are never trusted as verified.
 pub fn inspect_backup_directory(directory: &Path) -> BackupHealth {
-    let root = match canonical_backup_root(directory) {
-        Ok(root) => root,
-        Err(error) => return BackupHealth::Invalid(error),
-    };
+    match inspect_backup_contents(directory) {
+        Ok(Some(_)) => BackupHealth::Verified,
+        Ok(None) => BackupHealth::LegacyUnverified,
+        Err(message) => BackupHealth::Invalid(message),
+    }
+}
+
+/// Return the verified files in the same pass. Only legacy folders yield None.
+/// Call again immediately before restoring, regardless of earlier UI snapshots.
+pub fn inspect_backup_contents(directory: &Path) -> Result<Option<VerifiedBackup>, String> {
+    let root = canonical_backup_root(directory)?;
     let manifest_path = root.join(BACKUP_MANIFEST_FILE);
     let manifest_bytes = match fs::symlink_metadata(&manifest_path) {
         Ok(metadata) if is_reparse(&metadata) || !metadata.is_file() => {
-            return BackupHealth::Invalid("backup manifest is not a plain file".into())
+            return Err("backup manifest is not a plain file".into())
         }
-        Ok(_) => match read_plain_file(&root, &manifest_path) {
-            Ok(bytes) => Some(bytes),
-            Err(error) => return BackupHealth::Invalid(error),
-        },
+        Ok(_) => Some(read_plain_file(&root, &manifest_path)?),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
-        Err(error) => return BackupHealth::Invalid(error.to_string()),
+        Err(error) => return Err(error.to_string()),
     };
     let count = fs::read_dir(&root).ok().map_or(0, |entries| {
         entries
@@ -490,37 +498,34 @@ pub fn inspect_backup_directory(directory: &Path) -> BackupHealth {
             .count()
     });
     if count == 0 {
-        return BackupHealth::Invalid("no .reg backups in folder".into());
+        return Err("no .reg backups in folder".into());
     }
     if count > MAX_BACKUP_FILES {
-        return BackupHealth::Invalid(format!(
+        return Err(format!(
             "{count} files skipped. Restore limit is {MAX_BACKUP_FILES}."
         ));
     }
     let Some(manifest_bytes) = manifest_bytes else {
-        return BackupHealth::LegacyUnverified;
+        return Ok(None);
     };
     let manifest_value: serde_json::Value = match serde_json::from_slice(&manifest_bytes) {
         Ok(value) => value,
-        Err(_) => return BackupHealth::Invalid("malformed backup manifest".into()),
+        Err(_) => return Err("malformed backup manifest".into()),
     };
     let version = manifest_value
         .get("version")
         .and_then(|value| value.as_u64());
     match version {
-        Some(2) => match verify_backup_directory(directory) {
-            Ok(_) => BackupHealth::Verified,
-            Err(error) => BackupHealth::Invalid(error),
-        },
-        Some(version) if version < 2 => BackupHealth::LegacyUnverified,
+        Some(2) => verify_manifest_files(root, &manifest_bytes).map(Some),
+        Some(version) if version < 2 => Ok(None),
         None if manifest_value
             .get("entries")
             .is_some_and(|entries| entries.is_array()) =>
         {
             // Pre-v2 manifests carried no version field and no hashes.
-            BackupHealth::LegacyUnverified
+            Ok(None)
         }
-        _ => BackupHealth::Invalid("unsupported or malformed backup manifest".into()),
+        _ => Err("unsupported or malformed backup manifest".into()),
     }
 }
 

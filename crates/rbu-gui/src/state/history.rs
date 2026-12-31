@@ -173,21 +173,16 @@ pub struct BackupFolder {
 /// Inspect a backup folder without touching the UI thread. Returns `None` for
 /// a missing, malformed, reparse-point or empty folder so it offers no action.
 pub fn inspect_backup_folder(directory: &Path) -> Option<BackupFolder> {
-    use rbu_core::junk::{
-        inspect_backup_directory, legacy_backup_files, verify_backup_directory, BackupHealth,
-    };
-    match inspect_backup_directory(directory) {
-        BackupHealth::Verified => {
-            let verified = verify_backup_directory(directory).ok()?;
-            (!verified.files.is_empty()).then(|| BackupFolder {
-                scope: String::new(),
-                others: vec![],
-                directory: verified.directory,
-                files: verified.files.into_iter().map(|file| file.path).collect(),
-                health: BackupHealth::Verified,
-            })
-        }
-        BackupHealth::LegacyUnverified => {
+    use rbu_core::junk::{inspect_backup_contents, legacy_backup_files, BackupHealth};
+    match inspect_backup_contents(directory) {
+        Ok(Some(verified)) => (!verified.files.is_empty()).then(|| BackupFolder {
+            scope: String::new(),
+            others: vec![],
+            directory: verified.directory,
+            files: verified.files.into_iter().map(|file| file.path).collect(),
+            health: BackupHealth::Verified,
+        }),
+        Ok(None) => {
             let (root, files) = legacy_backup_files(directory).ok()?;
             Some(BackupFolder {
                 scope: String::new(),
@@ -197,14 +192,14 @@ pub fn inspect_backup_folder(directory: &Path) -> Option<BackupFolder> {
                 health: BackupHealth::LegacyUnverified,
             })
         }
-        BackupHealth::Invalid(message) if message.contains("files skipped") => Some(BackupFolder {
+        Err(message) if message.contains("files skipped") => Some(BackupFolder {
             directory: directory.to_owned(),
             files: vec![],
             scope: String::new(),
             others: vec![],
             health: BackupHealth::Invalid(message),
         }),
-        BackupHealth::Invalid(_) => None,
+        Err(_) => None,
     }
 }
 

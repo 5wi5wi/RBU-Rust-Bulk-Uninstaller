@@ -244,6 +244,9 @@ impl AppSource {
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct DiskUsage {
+    /// Set on cache hits only. The persistent cache stores the timestamp separately.
+    #[serde(skip)]
+    pub cached_at: Option<u64>,
     pub program: u64,
     pub cache: u64,
     pub data: u64,

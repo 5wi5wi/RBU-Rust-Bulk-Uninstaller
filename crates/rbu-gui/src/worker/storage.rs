@@ -964,7 +964,13 @@ fn split_cached_plans(
         if !force {
             if let Some(entry) = cache.get(&plan.id) {
                 if valid_cached_entry(entry, &plan, version, owners_hash, now) {
-                    hits.push((plan.id.clone(), entry.usage));
+                    hits.push((
+                        plan.id.clone(),
+                        DiskUsage {
+                            cached_at: Some(entry.measured_at),
+                            ..entry.usage
+                        },
+                    ));
                     // A partial cache hit is shown immediately but retried,
                     // never treated as a finished fresh measurement.
                     if !entry.usage.partial {
@@ -1736,6 +1742,7 @@ mod tests {
         let (hits, pending) =
             split_cached_plans(vec![plan.clone()], &cache, &versions, 3, now, false);
         assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].1.cached_at, Some(now));
         assert!(
             pending.is_empty(),
             "an unchanged complete entry is not re-walked"

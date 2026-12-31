@@ -295,7 +295,7 @@ fn summary(ui: &mut egui::Ui, history: &UninstallHistory, tokens: &theme::Tokens
                 stat(
                     ui,
                     format_size(Some(history.total_reclaimed())),
-                    "estimated space reclaimed",
+                    "estimated size removed",
                     tokens,
                 );
             });
@@ -384,7 +384,7 @@ fn table(
                     });
                     header.col(|ui| header_label(ui, "Application", tokens, false));
                     header.col(|ui| header_label(ui, "Source", tokens, false));
-                    header.col(|ui| header_label(ui, "Reclaimed", tokens, true));
+                    header.col(|ui| header_label(ui, "Est. size", tokens, true));
                     header.col(|ui| header_label(ui, "Outcome", tokens, false));
                 })
                 .body(|body| {
@@ -740,7 +740,7 @@ fn details(entry: &UninstallHistoryEntry) -> String {
         parts.push(format!("v{version}"));
     }
     parts.push(format!(
-        "{} reclaimed",
+        "{} estimated size",
         format_size(Some(entry.reclaimed_bytes))
     ));
     parts.join(" · ")
@@ -1027,12 +1027,12 @@ mod tests {
             for label in [
                 "Uninstall history",
                 "recorded removals",
-                "estimated space reclaimed",
+                "estimated size removed",
                 "3.0 KB",
                 "Date (UTC)",
                 "Application",
                 "Source",
-                "Reclaimed",
+                "Est. size",
                 "Outcome",
                 "Ghost App",
                 "Broken Tool",
@@ -1101,7 +1101,7 @@ mod tests {
             );
             assert!(has("Close"));
             assert!(
-                !has("Reclaimed"),
+                !has("Est. size"),
                 "{theme_setting:?}: no table header without rows"
             );
             let clear = text_color(&shapes, "Clear history")

@@ -28,11 +28,11 @@ use crate::error::Win32Error;
 /// reports an expired wait as `FALSE` with this last error, not as a packet.
 const WAIT_TIMEOUT_HRESULT: u32 = 0x8007_0102;
 
-/// Owned completion port used only to receive job notifications.
-struct CompletionPort(HANDLE);
+/// Owns either a job or its completion port, including during setup.
+struct KernelHandle(HANDLE);
 
-impl CompletionPort {
-    fn new() -> Result<Self, Win32Error> {
+impl KernelHandle {
+    fn completion_port() -> Result<Self, Win32Error> {
         // SAFETY: `INVALID_HANDLE_VALUE` asks the API to create a fresh
         // completion port, and the returned handle is owned by this wrapper.
         let handle = unsafe { CreateIoCompletionPort(INVALID_HANDLE_VALUE, None, 0, 1)? };
@@ -40,29 +40,40 @@ impl CompletionPort {
     }
 }
 
-impl Drop for CompletionPort {
+impl Drop for KernelHandle {
     fn drop(&mut self) {
         // SAFETY: the handle is owned by this wrapper and closed once.
         unsafe {
-            let _ = CloseHandle(self.0);
+            let closed = CloseHandle(self.0);
+            #[cfg(test)]
+            if closed.is_ok() {
+                CLOSED.with(|count| count.set(count.get() + 1));
+            }
+            let _ = closed;
         }
     }
 }
 
 /// Owned Job Object handle.
 pub(crate) struct Win32Job {
-    handle: HANDLE,
-    port: CompletionPort,
+    handle: KernelHandle,
+    port: KernelHandle,
 }
 
 impl Win32Job {
     pub(crate) fn create() -> Result<Self, Win32Error> {
+        Self::create_with(KernelHandle::completion_port)
+    }
+
+    fn create_with(
+        port: impl FnOnce() -> Result<KernelHandle, Win32Error>,
+    ) -> Result<Self, Win32Error> {
         // SAFETY: no security attributes are supplied and the name is null;
         // the returned handle is owned by the wrapper.
-        let handle = unsafe { CreateJobObjectW(None, PCWSTR::null())? };
+        let handle = KernelHandle(unsafe { CreateJobObjectW(None, PCWSTR::null())? });
         let job = Self {
             handle,
-            port: CompletionPort::new()?,
+            port: port()?,
         };
 
         let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
@@ -71,7 +82,7 @@ impl Win32Job {
         // length matches its size.
         unsafe {
             SetInformationJobObject(
-                job.handle,
+                job.handle.0,
                 JobObjectExtendedLimitInformation,
                 &limits as *const _ as *const core::ffi::c_void,
                 std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
@@ -86,7 +97,7 @@ impl Win32Job {
         // the completion port outlives the job because both are owned here.
         unsafe {
             SetInformationJobObject(
-                job.handle,
+                job.handle.0,
                 JobObjectAssociateCompletionPortInformation,
                 &mut association as *mut _ as *const core::ffi::c_void,
                 std::mem::size_of::<JOBOBJECT_ASSOCIATE_COMPLETION_PORT>() as u32,
@@ -97,7 +108,7 @@ impl Win32Job {
 
     pub(crate) fn assign(&self, process: HANDLE) -> Result<(), Win32Error> {
         // SAFETY: both handles are valid for the duration of the call.
-        unsafe { AssignProcessToJobObject(self.handle, process)? };
+        unsafe { AssignProcessToJobObject(self.handle.0, process)? };
         Ok(())
     }
 
@@ -106,7 +117,7 @@ impl Win32Job {
         // SAFETY: `info` is valid for writes of the stated size.
         unsafe {
             QueryInformationJobObject(
-                Some(self.handle),
+                Some(self.handle.0),
                 JobObjectBasicAccountingInformation,
                 &mut info as *mut _ as *mut core::ffi::c_void,
                 std::mem::size_of::<JOBOBJECT_BASIC_ACCOUNTING_INFORMATION>() as u32,
@@ -166,19 +177,13 @@ impl Win32Job {
 
     pub(crate) fn terminate(&self, code: u32) -> Result<(), Win32Error> {
         // SAFETY: the job handle is valid.
-        unsafe { TerminateJobObject(self.handle, code)? };
+        unsafe { TerminateJobObject(self.handle.0, code)? };
         Ok(())
     }
 }
 
-impl Drop for Win32Job {
-    fn drop(&mut self) {
-        // SAFETY: the handle is owned by this wrapper and closed once.
-        unsafe {
-            let _ = CloseHandle(self.handle);
-        }
-    }
-}
+#[cfg(test)]
+thread_local! { static CLOSED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
 
 #[cfg(test)]
 mod tests {
@@ -218,5 +223,17 @@ mod tests {
             "the completion-port notification must report an empty job"
         );
         let _ = child.wait();
+    }
+
+    #[test]
+    fn port_failure_closes_every_created_job() {
+        let start = CLOSED.with(|count| count.get());
+        for _ in 0..100 {
+            assert!(
+                Win32Job::create_with(|| Err(Win32Error::Message("port unavailable".into())))
+                    .is_err()
+            );
+        }
+        assert_eq!(CLOSED.with(|count| count.get()) - start, 100);
     }
 }

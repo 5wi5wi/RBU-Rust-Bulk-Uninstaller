@@ -666,7 +666,12 @@ fn run_queue(
     json: bool,
 ) -> Result<QueueSummary, CommandError> {
     let (queue, events) = UninstallQueue::new(apps, options, deps);
-    let handle = std::thread::spawn(move || queue.run());
+    let handle = std::thread::Builder::new()
+        .name("rbu-uninstall".into())
+        .spawn(move || queue.run())
+        .map_err(|error| {
+            CommandError::fatal(format!("Could not start uninstall worker: {error}"), json)
+        })?;
     let QueueEvents { events, control } = events;
     let mut finished = None;
     for event in events {

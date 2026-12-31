@@ -455,7 +455,15 @@ pub fn spawn(
 ) -> (Sender<GuiCommand>, Receiver<GuiEvent>) {
     let (command_tx, command_rx) = mpsc::channel();
     let (event_tx, event_rx) = mpsc::channel();
-    thread::spawn(move || run_worker(ctx, initial_cancel, command_rx, event_tx));
+    let errors = event_tx.clone();
+    if let Err(error) = thread::Builder::new()
+        .name("rbu-engine".into())
+        .spawn(move || run_worker(ctx, initial_cancel, command_rx, event_tx))
+    {
+        let _ = errors.send(GuiEvent::OperationFailed(format!(
+            "Could not start the inventory worker: {error}"
+        )));
+    }
     (command_tx, event_rx)
 }
 
@@ -478,6 +486,7 @@ fn run_worker(
     let state_path = state_path();
     let history_path = state_path.with_file_name(HISTORY_FILE);
     let mut warnings = runtime.warnings();
+    warnings.extend(enrichment.warnings.iter().cloned());
     let loaded_state = load_state(&state_path);
     let mut protected_ids = loaded_state.state.protected_ids.clone();
     let portable_folders = loaded_state.state.custom_portable_folders.clone();
@@ -1958,12 +1967,26 @@ fn begin_enrichment_with_options(
 fn history_backup_cache(
     entries: &[UninstallHistoryEntry],
 ) -> BTreeMap<usize, crate::state::history::BackupFolder> {
+    history_backup_cache_with(entries, crate::state::history::inspect_backup_folder)
+}
+
+fn history_backup_cache_with(
+    entries: &[UninstallHistoryEntry],
+    mut inspect: impl FnMut(&Path) -> Option<crate::state::history::BackupFolder>,
+) -> BTreeMap<usize, crate::state::history::BackupFolder> {
+    let mut snapshot = BTreeMap::new();
+    let mut lookup = |path: &Path| {
+        snapshot
+            .entry(path.to_owned())
+            .or_insert_with(|| inspect(path))
+            .clone()
+    };
     entries
         .iter()
         .enumerate()
         .filter_map(|(index, entry)| {
             let mut folders = entry.backups.iter().filter_map(|record| {
-                let mut folder = crate::state::history::inspect_backup_folder(&record.directory)?;
+                let mut folder = lookup(&record.directory)?;
                 folder.scope = format!(
                     "{} · {} installation(s) · {}",
                     record.stage,
@@ -1972,10 +1995,13 @@ fn history_backup_cache(
                 );
                 Some(folder)
             });
-            let mut folder = folders.next().or_else(|| {
-                crate::state::history::inspect_backup_folder(entry.backup_dir.as_deref()?)
-            })?;
-            folder.others = folders.collect();
+            let folder = match folders.next() {
+                Some(mut first) => {
+                    first.others = folders.collect();
+                    first
+                }
+                None => lookup(entry.backup_dir.as_deref()?)?,
+            };
             Some((index, folder))
         })
         .collect()
@@ -2641,19 +2667,14 @@ fn restore_registry_backups(
     directory: &Path,
     allow_legacy_unverified: bool,
 ) -> Result<String, String> {
-    use rbu_core::junk::{
-        inspect_backup_directory, legacy_backup_files, verify_backup_directory, BackupHealth,
-    };
-    let health = inspect_backup_directory(directory);
+    use rbu_core::junk::{inspect_backup_contents, legacy_backup_files};
     let total;
-    let report = match health {
-        BackupHealth::Invalid(error) => return Err(error),
-        BackupHealth::Verified => {
-            let verified = verify_backup_directory(directory)?;
+    let report = match inspect_backup_contents(directory)? {
+        Some(verified) => {
             total = verified.files.len();
             rbu_win32::import_verified_backup(&verified)
         }
-        BackupHealth::LegacyUnverified => {
+        None => {
             if !allow_legacy_unverified {
                 return Err(
                     "Refusing to restore an unverified legacy backup without explicit confirmation."
@@ -2862,6 +2883,30 @@ mod tests {
             read_scheduled_task_xml(&RealFileSystem, &empty).unwrap(),
             None
         );
+    }
+
+    #[test]
+    fn history_inspects_one_shared_directory_once_per_snapshot() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("a.reg");
+        std::fs::write(&file, b"x").unwrap();
+        let entries = vec![
+            UninstallHistoryEntry {
+                backup_dir: Some(dir.path().to_owned()),
+                ..Default::default()
+            };
+            100
+        ];
+        let mut calls = 0;
+        let mut inspect = |path: &Path| {
+            calls += 1;
+            crate::state::history::inspect_backup_folder(path)
+        };
+        assert_eq!(history_backup_cache_with(&entries, &mut inspect).len(), 100);
+        std::fs::remove_file(file).unwrap();
+        assert!(history_backup_cache_with(&entries, &mut inspect).is_empty());
+        assert_eq!(calls, 2);
+        assert!(restore_registry_backups(dir.path(), false).is_err());
     }
 
     #[test]

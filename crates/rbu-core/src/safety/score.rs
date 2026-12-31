@@ -324,6 +324,8 @@ fn walk_tree_entries(
                 state.executables += 1;
             }
             inspect_entry(&entry.path, role, &mut state.risk);
+            // Logical bytes per path. Sparse extents and remaining hard links
+            // make this unsuitable as a prediction of freed space.
             state.total_bytes = state.total_bytes.saturating_add(entry.file_size);
             state.file_count += 1;
         }

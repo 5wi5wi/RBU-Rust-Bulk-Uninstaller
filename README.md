@@ -70,7 +70,9 @@ Download the latest release from [GitHub Releases](https://github.com/5wi5wi/RBU
 - **Updates:** Automatic installation checks SHA-256 and the GitHub build attestation for the exact release workflow and tag. It requires an authenticated GitHub CLI in the standard Program Files directory. If verification fails or the verifier is unavailable, the updater stops before installation.
 
 > [!WARNING]
-> Release binaries are not code-signed yet, so Windows SmartScreen may warn on first run. Verify the download hash against `SHA256SUMS.txt` before proceeding.
+> Authenticode signing is optional. Windows SmartScreen may warn about unsigned builds. A checksum detects file changes. Verify provenance with the attestation below.
+
+**Maintainers.** Wait for the main branch CI run, including release tests, to pass on the exact candidate commit before creating a new version tag. Protect release tags from edits and deletion in repository rules. A failed release needs a fresh tag if its commit changes. To sign releases, configure `RBU_SIGNING_PFX` (base64 PFX) and `RBU_SIGNING_PASSWORD` as Actions secrets. Set the repository variable `RBU_REQUIRE_SIGNATURE=true` to block unsigned releases. Signing runs only for tags. The publisher checks the tag again and compares every draft asset digest before publication.
 
 ### Verify release provenance
 

@@ -11,8 +11,31 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  candidate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - name: Require successful main CI on this exact commit before the tag run
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          [[ "$GITHUB_REF_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          endpoint="repos/$GITHUB_REPOSITORY/actions"
+          started=$(gh api "$endpoint/runs/$GITHUB_RUN_ID" --jq .created_at)
+          gh api "$endpoint/workflows/ci.yml/runs?event=push&branch=main&head_sha=$GITHUB_SHA&status=success" |
+            jq -e --arg sha "$GITHUB_SHA" --arg deadline "$started" 'any(.workflow_runs[];
+              .head_sha == $sha and .head_branch == "main" and .event == "push" and
+              .conclusion == "success" and .updated_at <= $deadline)'
   verify:
+    needs: candidate
     uses: ./.github/workflows/ci.yml
+    secrets:
+      RBU_SIGNING_PFX: ${{ secrets.RBU_SIGNING_PFX }}
+      RBU_SIGNING_PASSWORD: ${{ secrets.RBU_SIGNING_PASSWORD }}
 
   release:
     needs: verify
@@ -31,7 +54,7 @@ jobs:
       - name: Verify release commit and tag binding
         run: |
           set -euo pipefail
-          git fetch origin main --depth=1 || git fetch origin main
+          git fetch origin main
           if ! git merge-base --is-ancestor "$GITHUB_SHA" origin/main; then
             echo "error: release commit $GITHUB_SHA is not an ancestor of main" >&2
             exit 1
@@ -79,13 +102,19 @@ jobs:
         with:
           subject-checksums: dist/SHA256SUMS.txt
 
-      - name: Create GitHub release
+      - name: Verify the attested files and publish only a matching draft
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           version="${GITHUB_REF_NAME#v}"
-          gh release create "$GITHUB_REF_NAME" \
+          (cd dist && sha256sum --strict -c SHA256SUMS.txt)
+          for asset in dist/*.zip dist/*.exe; do
+            gh attestation verify "$asset" --repo "$GITHUB_REPOSITORY" \
+              --signer-workflow "$GITHUB_REPOSITORY/.github/workflows/release.yml" \
+              --source-ref "$GITHUB_REF" --source-digest "$GITHUB_SHA"
+          done
+          gh release create "$GITHUB_REF_NAME" --draft \
             --verify-tag \
             --repo "$GITHUB_REPOSITORY" \
             "dist/rbu-$version-x86_64-pc-windows-msvc.zip" \
@@ -95,3 +124,17 @@ jobs:
             dist/SHA256SUMS.txt \
             --generate-notes \
             --title "RBU $GITHUB_REF_NAME"
+          release_id=$(gh release view "$GITHUB_REF_NAME" --json databaseId,isDraft --jq 'select(.isDraft) | .databaseId')
+          [[ "$release_id" =~ ^[0-9]+$ ]]
+          endpoint="repos/$GITHUB_REPOSITORY/releases/$release_id"
+          gh api "$endpoint/assets" > "$RUNNER_TEMP/assets.json"
+          jq -e 'length == 5' "$RUNNER_TEMP/assets.json"
+          for file in dist/*.zip dist/*.exe dist/SHA256SUMS.txt; do
+            digest="sha256:$(sha256sum "$file" | cut -d' ' -f1)"
+            jq -e --arg name "${file##*/}" --arg digest "$digest" \
+              'any(.[]; .name == $name and .state == "uploaded" and .digest == $digest)' "$RUNNER_TEMP/assets.json"
+          done
+          remote_sha="$(git ls-remote origin "$GITHUB_REF^{}" | cut -f1)"
+          if [ -z "$remote_sha" ]; then remote_sha="$(git ls-remote origin "$GITHUB_REF" | cut -f1)"; fi
+          test "$remote_sha" = "$GITHUB_SHA"
+          gh api --method PATCH "$endpoint" -F draft=false --silent
