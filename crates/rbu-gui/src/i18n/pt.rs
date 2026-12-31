@@ -840,7 +840,7 @@ pub(super) fn s(key: TextKey) -> &'static str {
         TextKey::TopBarUpdateAvailableVVOpensTheUpdate => "Atualização disponível: v{0} → v{1} (abre a janela de atualização)",
         TextKey::TopBarUpdateV => "Atualizar v{0}",
         TextKey::TopBarWaitForTheCurrentUninstallRunTo => "Aguarde a conclusão da execução de desinstalação atual",
-        TextKey::TreemapAcrossApps => "· {0} em aplicativos {1}",
+        TextKey::TreemapAcrossApps => "· {0} em {1} aplicativos",
         TextKey::TreemapApps => "Aplicativos {0}",
         TextKey::TreemapAreasScaledForReadabilitySizesAndAre => "Áreas dimensionadas para facilitar a leitura · tamanhos e % são exatos",
         TextKey::TreemapBalanced => "Equilibrado",

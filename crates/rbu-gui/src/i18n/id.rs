@@ -194,7 +194,7 @@ pub(super) fn s(key: TextKey) -> &'static str {
         TextKey::CommonVersion => "Versi",
         TextKey::CommonViewSelectedApps => "Lihat aplikasi yang dipilih",
         TextKey::CommonWindowsFeature => "Fitur Windows",
-        TextKey::CommonWindowsFeatures => "fitur Windows",
+        TextKey::CommonWindowsFeatures => "Fitur Windows",
         TextKey::CommonWindowsUpdate => "Pembaruan Windows",
         TextKey::CommonWindowsUpdates => "Pembaruan Windows",
         TextKey::CommonWinget => "Winget",

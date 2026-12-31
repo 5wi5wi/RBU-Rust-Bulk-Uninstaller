@@ -1,3 +1,29 @@
+## [Unreleased]
+
+## [0.9.0] - 2026-12-31
+
+### Added
+
+- **Localization (#15, #18):** Zero-dependency GUI localization across 10 languages (English, 简体中文, Türkçe, हिन्दी, Español, العربية, Français, Português, Bahasa Indonesia, Русский) with live switching, system script font fallbacks, and Arabic BiDi display compensation.
+- **Unified Quarantine batch undo:** Reversible leftover, startup, and registry quarantine store (`MoveFileExW`), restore/purge actions in the History modal, `rbu quarantine` CLI commands, and `/PURGEDATA` installer support.
+- **Discovery & leftovers:** Recursive custom portable folder scanning, local Inno Setup uninstaller detection, Leftovers v2 curated registry roots, and a categorized responsive Settings modal.
+- **Table & startup UX (thanks `@SecretLUL`):** Drag-and-drop reorderable table columns (PR #23) and the opt-in "Always launch as administrator" startup setting (PR #24 / Issue #20).
+- **Verification & diagnostics:** Windows catalog signature detection, a performance probe, asynchronous CJK font loading, and a headless screen renderer for deterministic UI checks.
+
+### Changed
+
+- **GUI polish:** Added frame probes and updated the app icon to Foldline R v2 with a 16px optical cut.
+
+### Fixed
+
+- **Registry & path reliability:** HKCU single-view deduplication avoids duplicate scans while preserving IDs; the Signed badge is restored; Windows 8.3 short-path canonicalization and .NET SHA-256 hashing fix runner/template verification.
+- **Tables & quarantine:** Hardened drag-and-drop column-order deserialization, drag cancellation, and resize lookup; widened Size, Install date, and Startup Name minimums to prevent truncation; canonicalized nested quarantine backup eviction paths.
+- **Wizard, scans & persistence:** Hardened wizard reporting, scan warnings, silent-uninstall guards, worker startup failure handling, and atomic persistence; updater retry and reboot decisions stay distinct, and release-candidate/history checks are reused.
+
+### Security
+
+- **Windows safety, recovery & release hardening (thanks `@dimadr`, PR #22):** Comprehensive hardening across uninstall ownership checks, registry backup integrity, DPAPI elevation handoff, list virtualization, bounded live log (latest 1,024 messages; full exports retained), nested directory visit isolation, certificate revocation & signer details, and release provenance/installer verification. Hardened imports and packaging, and reconciled updater attestation, JSON status, Recycle Bin pins, and quarantine purge behavior.
+
 ## [0.8.0] - 2026-12-28
 
 ### Added
@@ -380,4 +406,6 @@
 - Exclude generated graph and tooling from github language stats
 - Ignore graphify-out and opencode.json
 
+[Unreleased]: https://github.com/5wi5wi/RBU-Rust-Bulk-Uninstaller/compare/v0.9.0...HEAD
+[0.9.0]: https://github.com/5wi5wi/RBU-Rust-Bulk-Uninstaller/compare/v0.8.0...v0.9.0
 [0.8.0]: https://github.com/5wi5wi/RBU-Rust-Bulk-Uninstaller/compare/v0.7.2...v0.8.0

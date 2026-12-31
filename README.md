@@ -43,17 +43,18 @@ https://github.com/user-attachments/assets/6d4133b4-62cc-4216-a092-bf14dd74c99d
 
 ## Highlights
 
-- **14-Source Parallel Discovery:** Scans Registry (HKLM/HKCU 32- and 64-bit), MSI, Microsoft Store/MSIX, Winget, Scoop, Chocolatey, Steam, Epic, GOG, EA App, Ubisoft Connect, orphaned/portable app folders, plus opt-in Windows Optional Features and removable Windows Updates.
-- **Modern 4-Zone Fluent UI:** Redesigned Startup Manager with a 2-column collapsible sidebar, status rails, synced source/scope pills, warning banner, and bidirectional **Boot** ↔ Startup Manager jumps. Applications adds `DRIVES` filtering, freely resizable columns (including `Name` and `Command`), pinned active-filter chips, ranked search with inline highlights and a `shown / total` counter, a grouped virtualized table (flat A–Z by default, with optional `New programs`, `Source`, `Publisher`, `Certificate`, `Install date`, and `Size` grouping), resizable **Disk Footprint** treemap with app icons and hover sync, slide-over **Inspector**, flash-free Dark/Light/System themes, and opt-in Classic BCU row tinting.
+- **14-Source Parallel Discovery:** Scans Registry (HKLM/HKCU 32- and 64-bit), MSI, Microsoft Store/MSIX, Winget, Scoop, Chocolatey, Steam, Epic, GOG, EA App, Ubisoft Connect, orphaned apps and recursive custom portable folders with local Inno Setup uninstaller detection, plus opt-in Windows Optional Features and removable Windows Updates.
+- **Modern 4-Zone Fluent UI:** Redesigned Startup Manager with a 2-column collapsible sidebar, status rails, synced source/scope pills, warning banner, and bidirectional **Boot** ↔ Startup Manager jumps. Applications adds `DRIVES` filtering, freely resizable, drag-and-drop reorderable columns (including `Name` and `Command`), pinned active-filter chips, ranked search with inline highlights and a `shown / total` counter, a grouped virtualized table (flat A–Z by default, with optional `New programs`, `Source`, `Publisher`, `Certificate`, `Install date`, and `Size` grouping), resizable **Disk Footprint** treemap with app icons and hover sync, slide-over **Inspector**, flash-free Dark/Light/System themes, and opt-in Classic BCU row tinting.
+- **10-Language GUI:** Zero-dependency localization with live switching for English, 简体中文, Türkçe, हिन्दी, Español, العربية, Français, Português, Bahasa Indonesia, and Русский, with system script font fallbacks and Arabic RTL support.
 - **Smart Bulk & Force Uninstall:** Runs interactive installers before quiet ones, supports opt-in parallel non-MSI execution (with serialized MSI), Chromium-aware exit verification, manual **Retry** / **Terminate Hung**, pre/post hooks, and **Force Uninstall** for broken uninstallers. Consistent **Abort** / **Terminate Hung** cancellation reaches Force hooks, removal stages, and AppX removal; Installer Quirks surface in CLI `--dry-run` and the Inspector.
-- **Safe Leftover & Registry Cleanup:** Confidence-scored cleanup (`VeryGood` to `Bad`) for leftover folders, AppData/ProgramData, shortcuts, registry keys, scheduled tasks, dead uninstall entries, and unclaimed Program Files folders, with dedicated `WindowsComponent` guards, SHA-256 authenticated `.reg` backup manifests (tamper/reparse refusal and explicit legacy-backup confirmation), personal-document/save-file review guardrails, and an opt-in elevated delete-on-reboot fallback for locked leftovers.
+- **Safe Leftover & Registry Cleanup:** Confidence-scored cleanup (`VeryGood` to `Bad`) for leftover folders, AppData/ProgramData, shortcuts, registry keys, scheduled tasks, dead uninstall entries, and unclaimed Program Files folders, with dedicated `WindowsComponent` guards, Leftovers v2 curated registry roots, reversible quarantine batches for leftover, startup, and registry removals (restore or purge in History or via `rbu quarantine`), SHA-256 authenticated `.reg` backup manifests (tamper/reparse refusal and explicit legacy-backup confirmation), personal-document/save-file review guardrails, and an opt-in elevated delete-on-reboot fallback for locked leftovers.
 - **Fast Triage & Power Tools:** Background signature verification and persistent disk-usage caching, persistent cross-search selection + **Selected Apps** popover, field/regex ranked search, local tags (`Safe`, `Bloatware`, `Caution`), **Target Window** crosshair + `.lnk`/folder drag-and-drop matching, optional per-user Explorer **Uninstall with RBU** context menu, reusable `.rbul` presets and read-only `.bcul` list import (GUI & CLI), Startup Manager with inline toggles, default-browser web search, uninstall history, and SHA-256 verified in-app updates.
 
 ## Safety First
 
 Read the [private reporting guidance](SECURITY.md) before sharing sensitive details. For ordinary fixes, see the [contribution guide](CONTRIBUTING.md).
 
-- **Starts unelevated** by design—elevate only when removing all-users apps, HKLM keys, or creating restore points.
+- **Starts unelevated** by design—elevate only when removing all-users apps, HKLM keys, or creating restore points. Opt-in **Settings → General → Always launch as administrator** requests UAC when the GUI opens; cancelling continues unelevated.
 - **Backups & Recycle Bin:** Registry keys are exported to `.reg` backups with SHA-256 authenticated manifests before deletion; tampered, reparse-point, or unverified legacy backups require explicit confirmation. Files go to the Recycle Bin by default.
 - **Hard guardrails:** System-path denylist, shared-leftover protection, generic-name guards, and strict Force Uninstall blocks for Protected, system, Store/AppX, game-launcher, MSI, and system-root entries.
 - **Memory safety:** `rbu-core`, `rbu-cli`, and `rbu-gui` enforce `#![forbid(unsafe_code)]`; all Win32/WinRT FFI is isolated in `rbu-win32`.
@@ -81,8 +82,8 @@ Download the latest release from [GitHub Releases](https://github.com/5wi5wi/RBU
 Compare the download's SHA-256 with the entry for that exact filename in `SHA256SUMS.txt`. A match checks the local copy. To check the build's origin, verify the attestation against the expected repository, workflow and version tag. Substitute the version and filename you downloaded.
 
 ```powershell
-$tag = 'v0.8.0'
-$asset = 'rbu-0.8.0-x86_64-pc-windows-msvc.zip'
+$tag = 'v0.9.0'
+$asset = 'rbu-0.9.0-x86_64-pc-windows-msvc.zip'
 Get-FileHash -Algorithm SHA256 -LiteralPath $asset
 gh attestation verify $asset -R 5wi5wi/RBU-Rust-Bulk-Uninstaller --signer-workflow 5wi5wi/RBU-Rust-Bulk-Uninstaller/.github/workflows/release.yml --source-ref "refs/tags/$tag"
 ```
@@ -154,6 +155,8 @@ rbu scan-junk "winget:Git.Git"
 rbu dead-registry --dry-run
 rbu program-files --remove --dry-run
 rbu startup list
+rbu quarantine list
+rbu quarantine restore <BATCH_ID> --dry-run
 rbu self-clean --dry-run
 rbu export apps.json
 rbu restore-point create --description "before cleanup"
