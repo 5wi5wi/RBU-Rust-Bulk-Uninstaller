@@ -6,13 +6,15 @@ use rayon::prelude::*;
 
 use crate::error::ProviderError;
 use crate::model::{AppEntry, AppSource, Architecture};
-use crate::ports::{AppProvider, RegistryKey, RegistryReader, RegistryValue, RegistryView};
+use crate::ports::{
+    AppProvider, RegistryHive, RegistryKey, RegistryReader, RegistryValue, RegistryView,
+};
 use crate::util::{expand_env_vars, parse_install_date, stable_id};
 
 const UNINSTALL_ROOT: &str = r"Software\Microsoft\Windows\CurrentVersion\Uninstall";
 
 /// Reads conventional uninstall entries from both registry views of HKLM and
-/// HKCU. Keep visible entries when another root is unavailable.
+/// the shared HKCU view. Keep visible entries when another root is unavailable.
 pub struct RegistryAppProvider {
     registry: Arc<dyn RegistryReader>,
 }
@@ -34,31 +36,10 @@ impl AppProvider for RegistryAppProvider {
 
     fn discover_report(&self) -> crate::model::DiscoveryReport {
         let unreadable = AtomicUsize::new(0);
-        const ROOTS: [(&str, crate::ports::RegistryHive, &str, RegistryView); 4] = [
-            (
-                "hklm",
-                crate::ports::RegistryHive::Hklm,
-                "64",
-                RegistryView::Native64,
-            ),
-            (
-                "hklm",
-                crate::ports::RegistryHive::Hklm,
-                "32",
-                RegistryView::Native32,
-            ),
-            (
-                "hkcu",
-                crate::ports::RegistryHive::Hkcu,
-                "64",
-                RegistryView::Native64,
-            ),
-            (
-                "hkcu",
-                crate::ports::RegistryHive::Hkcu,
-                "32",
-                RegistryView::Native32,
-            ),
+        const ROOTS: [(&str, RegistryHive, &str, RegistryView); 3] = [
+            ("hklm", RegistryHive::Hklm, "64", RegistryView::Native64),
+            ("hklm", RegistryHive::Hklm, "32", RegistryView::Native32),
+            ("hkcu", RegistryHive::Hkcu, "64", RegistryView::Native64),
         ];
 
         let root_results: Vec<Vec<AppEntry>> = ROOTS
@@ -202,7 +183,12 @@ fn entry_from_values(
     .flatten()
     .any(|command| command.to_ascii_lowercase().contains("msiexec"));
 
-    let id = stable_id("reg", &[hive_tag, view_tag, &key.path]);
+    let id = match key.hive {
+        // HKCU\Software is shared across WOW64 views. Hash both views as
+        // Native64 so existing v0.8.0 HKCU IDs stay stable.
+        RegistryHive::Hkcu => stable_id("reg", &[hive_tag, "64", &key.path]),
+        RegistryHive::Hklm => stable_id("reg", &[hive_tag, view_tag, &key.path]),
+    };
     let mut app = AppEntry::new(id, display_name, AppSource::Registry);
     app.publisher = string_value(values, "Publisher");
     app.version = string_value(values, "DisplayVersion");
@@ -216,9 +202,13 @@ fn entry_from_values(
     } else {
         crate::model::InstallerType::Unknown
     };
-    app.architecture = match key.view {
-        RegistryView::Native64 => Architecture::X64,
-        RegistryView::Native32 => Architecture::X86,
+    app.architecture = match key.hive {
+        // Both HKCU views describe the one shared native-view registration.
+        RegistryHive::Hkcu => Architecture::X64,
+        RegistryHive::Hklm => match key.view {
+            RegistryView::Native64 => Architecture::X64,
+            RegistryView::Native32 => Architecture::X86,
+        },
     };
     app.is_system_component = is_hidden_uninstall_entry(values);
     app.display_icon = string_value(values, "DisplayIcon");
@@ -510,7 +500,7 @@ mod tests {
 
     #[test]
     fn reports_access_denied_roots_and_keys_without_losing_readable_rows() {
-        let denied = RegistryKey::new(RegistryHive::Hkcu, RegistryView::Native32, UNINSTALL_ROOT);
+        let denied = RegistryKey::new(RegistryHive::Hkcu, RegistryView::Native64, UNINSTALL_ROOT);
         let registry = MockRegistry::new()
             .with_failure(denied, crate::ports::RegistryError::new(5, "denied"))
             .with_key(root().child("Good"), vec![value("DisplayName", "Good")])
@@ -530,18 +520,99 @@ mod tests {
     }
 
     #[test]
-    fn scans_both_views() {
+    fn keeps_same_named_hklm_views_separate() {
         let registry = MockRegistry::new()
-            .with_key(root().child("App64"), vec![value("DisplayName", "App 64")])
+            .with_key(
+                root().child("Shared"),
+                vec![
+                    value("DisplayName", "Shared App"),
+                    value("InstallLocation", r"C:\Program Files\Shared"),
+                ],
+            )
             .with_key(
                 RegistryKey::new(RegistryHive::Hklm, RegistryView::Native32, UNINSTALL_ROOT)
-                    .child("App32"),
-                vec![value("DisplayName", "App 32")],
+                    .child("Shared"),
+                vec![
+                    value("DisplayName", "Shared App"),
+                    value("InstallLocation", r"C:\Program Files\Shared"),
+                ],
             );
-        let apps = provider(registry).discover().unwrap();
+        let apps = crate::dedupe::dedupe(provider(registry).discover().unwrap());
         assert_eq!(apps.len(), 2);
         let ids: std::collections::HashSet<_> = apps.iter().map(|app| app.id.clone()).collect();
         assert_eq!(ids.len(), 2);
+        assert!(apps.iter().any(|app| {
+            app.architecture == Architecture::X64
+                && app
+                    .registry_key
+                    .as_ref()
+                    .is_some_and(|key| key.view == RegistryView::Native64)
+        }));
+        assert!(apps.iter().any(|app| {
+            app.architecture == Architecture::X86
+                && app
+                    .registry_key
+                    .as_ref()
+                    .is_some_and(|key| key.view == RegistryView::Native32)
+        }));
+    }
+
+    #[test]
+    fn hkcu_shared_view_is_enumerated_once() {
+        let path = format!(r"{UNINSTALL_ROOT}\5KD App");
+        let native64 = RegistryKey::new(RegistryHive::Hkcu, RegistryView::Native64, &path);
+        let native32 = RegistryKey::new(RegistryHive::Hkcu, RegistryView::Native32, &path);
+        let values = vec![
+            value("DisplayName", "5KD App"),
+            value("InstallLocation", r"C:\Users\demo\AppData\Local\5KD"),
+            value(
+                "UninstallString",
+                r#""C:\Users\demo\AppData\Local\5KD\uninstall.exe""#,
+            ),
+        ];
+        let registry = MockRegistry::new()
+            .with_key(native64.clone(), values.clone())
+            .with_key(native32, values);
+
+        let apps = crate::dedupe::dedupe(provider(registry).discover().unwrap());
+        assert_eq!(apps.len(), 1);
+        assert_eq!(apps[0].registry_key.as_ref(), Some(&native64));
+        assert_eq!(apps[0].architecture, Architecture::X64);
+    }
+
+    #[test]
+    fn dedupe_collapses_two_hkcu_views_from_any_provider() {
+        let path =
+            r"Software\Microsoft\Windows\CurrentVersion\Uninstall\{6BD1EEA2-34D4-4548-BE8D-F864B781FAF0}_is1"
+                .to_owned();
+        let values = vec![
+            value("DisplayName", "5KD App"),
+            value("InstallLocation", r"C:\Users\demo\AppData\Local\5KD"),
+        ];
+        let native64 = entry_from_values(
+            &RegistryKey::new(RegistryHive::Hkcu, RegistryView::Native64, &path),
+            &values,
+            "hkcu",
+            "64",
+        )
+        .unwrap();
+        let native32 = entry_from_values(
+            &RegistryKey::new(RegistryHive::Hkcu, RegistryView::Native32, &path),
+            &values,
+            "hkcu",
+            "32",
+        )
+        .unwrap();
+
+        assert_eq!(native64.id, native32.id);
+        // v0.8.0 hashed the full key path with the Native64 view tag.
+        assert_eq!(native64.id, stable_id("reg", &["hkcu", "64", &path]));
+        assert_eq!(native64.id, "reg:4e8c36764f7150b8");
+        assert_eq!(native64.architecture, Architecture::X64);
+        assert_eq!(native32.architecture, Architecture::X64);
+        let apps = crate::dedupe::dedupe(vec![native64, native32]);
+        assert_eq!(apps.len(), 1);
+        assert_eq!(apps[0].owners().len(), 2);
     }
 
     #[test]

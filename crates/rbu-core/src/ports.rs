@@ -57,6 +57,19 @@ impl RegistryKey {
             ..self.clone()
         }
     }
+
+    /// Physical registration identity. `HKCU\Software` is shared by both WOW64
+    /// views, while `HKLM\Software` is redirected, so only HKLM keeps its view.
+    pub fn registration_identity(&self) -> (RegistryHive, Option<RegistryView>, String) {
+        let view = (self.hive == RegistryHive::Hklm).then_some(self.view);
+        let path = self
+            .path
+            .replace('/', "\\")
+            .trim()
+            .trim_matches('\\')
+            .to_ascii_lowercase();
+        (self.hive, view, path)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]

@@ -495,12 +495,31 @@ mod tests {
         theme_setting: crate::state::settings::ThemeSetting,
         model: &AppListModel,
     ) -> Vec<egui::epaint::ClippedShape> {
-        paint_apps_table_at_scale(theme_setting, model, 1.0)
+        paint_apps_table_sized(theme_setting, model, 960.0, 600.0)
+    }
+
+    fn paint_apps_table_sized(
+        theme_setting: crate::state::settings::ThemeSetting,
+        model: &AppListModel,
+        width: f32,
+        height: f32,
+    ) -> Vec<egui::epaint::ClippedShape> {
+        paint_apps_table_at(theme_setting, model, width, height, 1.0)
     }
 
     fn paint_apps_table_at_scale(
         theme_setting: crate::state::settings::ThemeSetting,
         model: &AppListModel,
+        scale: f32,
+    ) -> Vec<egui::epaint::ClippedShape> {
+        paint_apps_table_at(theme_setting, model, 960.0, 600.0, scale)
+    }
+
+    fn paint_apps_table_at(
+        theme_setting: crate::state::settings::ThemeSetting,
+        model: &AppListModel,
+        width: f32,
+        height: f32,
         scale: f32,
     ) -> Vec<egui::epaint::ClippedShape> {
         use crate::test_support::paint_at_scale;
@@ -510,7 +529,7 @@ mod tests {
         let mut icons = IconCache::default();
         let (requests, _service) = mpsc::channel::<IconRequest>();
         let mut actions = Vec::new();
-        paint_at_scale(960.0, 600.0, theme_setting, scale, |ui| {
+        paint_at_scale(width, height, theme_setting, scale, |ui| {
             egui::Frame::new()
                 .inner_margin(egui::Margin::symmetric(12, 10))
                 .show(ui, |ui| {
@@ -598,6 +617,12 @@ mod tests {
                 "unsigned",
                 "Unsigned App",
                 CertificateStatus::Unsigned,
+                QuietSupport::Unknown,
+            ),
+            (
+                "verified",
+                "Verified App",
+                CertificateStatus::ValidWithRevocation,
                 QuietSupport::Unknown,
             ),
             (
@@ -1462,13 +1487,14 @@ mod tests {
     }
 
     #[test]
-    fn certificate_and_quiet_pills_fit_without_clipping_at_960x600() {
+    fn certificate_and_quiet_pills_fit_without_clipping_at_supported_sizes() {
         use crate::test_support::THEMES;
         use std::collections::BTreeMap;
 
         let expected_counts = [
             ("Orphaned", 1),
-            ("Offline", 2),
+            ("Signed", 2),
+            ("Verified", 1),
             ("Unsigned", 1),
             ("Checking…", 1),
             ("Invalid", 1),
@@ -1477,67 +1503,69 @@ mod tests {
             ("Interactive", 1),
         ];
         for theme_setting in THEMES {
-            let model = status_pill_model();
-            let shapes = paint_apps_table(theme_setting, &model);
-            let mut counts = BTreeMap::new();
-            for clipped in &shapes {
-                let egui::Shape::Text(text) = &clipped.shape else {
-                    continue;
-                };
-                let label = text.galley.text();
-                if !expected_counts
-                    .iter()
-                    .any(|(expected, _)| *expected == label)
-                {
-                    continue;
-                }
-                let text_rect = text_rect(text);
-                let Some(pill) = shapes.iter().find_map(|candidate| match &candidate.shape {
-                    egui::Shape::Rect(rect)
-                        if rect.fill != Color32::TRANSPARENT
-                            && rect.stroke.width == 0.0
-                            && rect.corner_radius.nw == 9
-                            && (rect.rect.height() - 20.0).abs() < 0.01
-                            && rect.rect.contains(text_rect.center()) =>
+            for (width, height) in [(960.0, 600.0), (1280.0, 800.0)] {
+                let model = status_pill_model();
+                let shapes = paint_apps_table_sized(theme_setting, &model, width, height);
+                let mut counts = BTreeMap::new();
+                for clipped in &shapes {
+                    let egui::Shape::Text(text) = &clipped.shape else {
+                        continue;
+                    };
+                    let label = text.galley.text();
+                    if !expected_counts
+                        .iter()
+                        .any(|(expected, _)| *expected == label)
                     {
-                        Some(rect.rect)
+                        continue;
                     }
-                    _ => None,
-                }) else {
-                    continue;
-                };
-                *counts.entry(label.to_owned()).or_insert(0) += 1;
-                assert!(
+                    let text_rect = text_rect(text);
+                    let Some(pill) = shapes.iter().find_map(|candidate| match &candidate.shape {
+                        egui::Shape::Rect(rect)
+                            if rect.fill != Color32::TRANSPARENT
+                                && rect.stroke.width == 0.0
+                                && rect.corner_radius.nw == 9
+                                && (rect.rect.height() - 20.0).abs() < 0.01
+                                && rect.rect.contains(text_rect.center()) =>
+                        {
+                            Some(rect.rect)
+                        }
+                        _ => None,
+                    }) else {
+                        continue;
+                    };
+                    *counts.entry(label.to_owned()).or_insert(0) += 1;
+                    assert!(
                     text_rect.left() >= pill.left() + 7.5
                         && pill.right() - text_rect.right() >= 7.5,
                     "{theme_setting:?}: {label} pill lacks uniform horizontal padding: {text_rect:?} in {pill:?}"
                 );
-                assert!(
-                    pill.left() >= clipped.clip_rect.left() - 0.5
-                        && pill.right() <= clipped.clip_rect.right() + 0.5
-                        && pill.top() >= clipped.clip_rect.top() - 0.5
-                        && pill.bottom() <= clipped.clip_rect.bottom() + 0.5,
-                    "{theme_setting:?}: {label} pill is clipped: {pill:?} in {:?}",
-                    clipped.clip_rect
-                );
-                assert!(
-                    shapes.iter().any(|candidate| match &candidate.shape {
-                        egui::Shape::Rect(rect) => {
-                            rect.rect == pill
-                                && rect.stroke.width == 1.0
-                                && rect.stroke.color != rect.fill
-                        }
-                        _ => false,
-                    }),
-                    "{theme_setting:?}: {label} pill is missing its 1px hairline"
-                );
-            }
-            for (label, expected) in expected_counts {
-                assert_eq!(
-                    counts.get(label).copied().unwrap_or(0),
-                    expected,
-                    "{theme_setting:?}: wrong number of {label} pills: {counts:?}"
-                );
+                    assert!(
+                        pill.left() >= clipped.clip_rect.left() - 0.5
+                            && pill.right() <= clipped.clip_rect.right() + 0.5
+                            && pill.top() >= clipped.clip_rect.top() - 0.5
+                            && pill.bottom() <= clipped.clip_rect.bottom() + 0.5,
+                        "{theme_setting:?}: {label} pill is clipped: {pill:?} in {:?}",
+                        clipped.clip_rect
+                    );
+                    assert!(
+                        shapes.iter().any(|candidate| match &candidate.shape {
+                            egui::Shape::Rect(rect) => {
+                                rect.rect == pill
+                                    && rect.stroke.width == 1.0
+                                    && rect.stroke.color != rect.fill
+                            }
+                            _ => false,
+                        }),
+                        "{theme_setting:?}: {label} pill is missing its 1px hairline"
+                    );
+                }
+                for (label, expected) in expected_counts {
+                    assert_eq!(
+                        counts.get(label).copied().unwrap_or(0),
+                        expected,
+                        "{theme_setting:?}: wrong number of {label} pills: {counts:?}"
+                    );
+                }
             }
         }
     }
@@ -1578,7 +1606,7 @@ mod tests {
             checked += 1;
         }
         assert_eq!(
-            checked, 16,
+            checked, 18,
             "expected to check every painted Light high-signal status/source pill"
         );
     }

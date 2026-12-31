@@ -1168,7 +1168,7 @@ pub fn notice(ui: &mut Ui, tone: Tone, text: &str) {
 pub fn certificate_tone(status: rbu_core::CertificateStatus) -> Tone {
     use rbu_core::CertificateStatus;
     match status {
-        CertificateStatus::Valid => Tone::Neutral,
+        CertificateStatus::Valid => Tone::Success,
         CertificateStatus::ValidWithRevocation => Tone::Success,
         CertificateStatus::Invalid => Tone::Danger,
         CertificateStatus::Tampered => Tone::Danger,
@@ -1182,12 +1182,8 @@ pub fn certificate_tone(status: rbu_core::CertificateStatus) -> Tone {
 pub fn certificate_tooltip(app: &AppEntry) -> String {
     use rbu_core::CertificateStatus;
     let mut tip = match app.certificate_status {
-        CertificateStatus::Valid => {
-            "Offline Authenticode check. Certificate revocation was not checked."
-        }
-        CertificateStatus::ValidWithRevocation => {
-            "Windows verified the signature with a revocation check."
-        }
+        CertificateStatus::Valid => "Signed (offline — revocation not checked)",
+        CertificateStatus::ValidWithRevocation => "Signed — revocation checked",
         CertificateStatus::Invalid => "The uninstaller signature is invalid",
         CertificateStatus::Tampered => {
             "The uninstaller was modified after it was signed (tampered)"
@@ -1641,11 +1637,31 @@ mod tests {
 
     #[test]
     fn signature_tooltip_distinguishes_revocation_policy() {
+        use rbu_core::CertificateStatus;
+
         let mut row = AppEntry::new("x", "Test", rbu_core::AppSource::Registry);
-        row.certificate_status = rbu_core::CertificateStatus::Valid;
-        assert!(super::certificate_tooltip(&row).contains("not checked"));
-        row.certificate_status = rbu_core::CertificateStatus::ValidWithRevocation;
-        assert!(super::certificate_tooltip(&row).contains("with a revocation check"));
+        row.certificate_status = CertificateStatus::Valid;
+        assert_eq!(
+            super::certificate_tooltip(&row),
+            "Signed (offline — revocation not checked)"
+        );
+        assert_eq!(
+            super::certificate_tone(row.certificate_status),
+            Tone::Success
+        );
+        assert_eq!(
+            crate::state::view_model::certificate_label(row.certificate_status),
+            "Signed (offline — revocation not checked)"
+        );
+        row.certificate_status = CertificateStatus::ValidWithRevocation;
+        assert_eq!(
+            super::certificate_tooltip(&row),
+            "Signed — revocation checked"
+        );
+        assert_eq!(
+            crate::state::view_model::certificate_label(row.certificate_status),
+            "Signed — revocation checked"
+        );
     }
 
     #[test]

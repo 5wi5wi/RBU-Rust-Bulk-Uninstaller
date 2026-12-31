@@ -598,8 +598,10 @@ fn certificate_cell(ui: &mut Ui, app: &AppEntry, verifying: bool) {
     let tooltip = crate::ui::certificate_tooltip(app);
     // Unchecked is a neutral/empty state rendered as muted text, no pill.
     match app.certificate_status {
-        CertificateStatus::Valid => table_pill(ui, "Offline", Tone::Neutral, &tooltip),
-        CertificateStatus::ValidWithRevocation => table_pill(ui, "Signed", Tone::Success, &tooltip),
+        CertificateStatus::Valid => table_pill(ui, "Signed", Tone::Success, &tooltip),
+        CertificateStatus::ValidWithRevocation => {
+            table_pill(ui, "Verified", Tone::Success, &tooltip)
+        }
         CertificateStatus::Unsigned => table_pill(ui, "Unsigned", Tone::Warning, &tooltip),
         CertificateStatus::Invalid => table_pill(ui, "Invalid", Tone::Danger, &tooltip),
         CertificateStatus::Tampered => table_pill(ui, "Tampered", Tone::Danger, &tooltip),

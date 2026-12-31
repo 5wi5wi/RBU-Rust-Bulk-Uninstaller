@@ -2,6 +2,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 
 use crate::model::{AppEntry, AppSource, Architecture, InstallerType};
+use crate::ports::{RegistryHive, RegistryKey};
 use crate::util::{
     exe_path_from_command, is_launcher_protocol, normalize_name_key, normalize_path_key,
 };
@@ -43,6 +44,7 @@ pub fn dedupe(apps: Vec<AppEntry>) -> Vec<AppEntry> {
         let mut identities: HashMap<(&str, &str, &str), usize> = HashMap::with_capacity(apps.len());
         let mut uninstallers: HashMap<(String, String), usize> = HashMap::with_capacity(apps.len());
         let mut name_versions: HashMap<(&str, &str), Vec<usize>> = HashMap::new();
+        let mut registrations = HashMap::with_capacity(apps.len());
 
         for (index, app) in apps.iter().enumerate() {
             // Windows Features and updates are identified by their own Windows
@@ -50,6 +52,16 @@ pub fn dedupe(apps: Vec<AppEntry>) -> Vec<AppEntry> {
             // other), or leftover/force metadata could leak onto them.
             if app.source.is_windows_component() {
                 continue;
+            }
+            if let Some(key) = app.registry_key.as_ref() {
+                match registrations.entry(key.registration_identity()) {
+                    std::collections::hash_map::Entry::Occupied(entry) => {
+                        groups.union(index, *entry.get());
+                    }
+                    std::collections::hash_map::Entry::Vacant(entry) => {
+                        entry.insert(index);
+                    }
+                }
             }
             if let Some(code) = msi_product_code(app) {
                 match product_codes.entry(code) {
@@ -155,7 +167,7 @@ fn compatible_group(rows: &[AppEntry]) -> bool {
             .filter_map(|a| a.install_location.as_deref().map(normalize_path_key)),
     ) || !consistent(
         rows.iter()
-            .map(|a| a.architecture)
+            .map(registration_architecture)
             .filter(|a| *a != Architecture::Neutral),
     ) || !consistent(rows.iter().filter_map(msi_product_code))
     {
@@ -164,8 +176,8 @@ fn compatible_group(rows: &[AppEntry]) -> bool {
     // Hidden MSI records may describe the payload of a visible Burn bundle.
     // They can restrict safety but never supply its commands or registration.
     let visible = rows.iter().filter(|a| !a.is_system_component);
-    if !consistent(visible.clone().filter_map(|a| a.registry_key.as_ref()))
-        || !consistent(
+    if !consistent_registrations(visible.clone().filter_map(|a| a.registry_key.as_ref()))
+        || !consistent_registrations(
             rows.iter()
                 .filter(|a| a.is_system_component)
                 .filter_map(|a| a.registry_key.as_ref()),
@@ -197,6 +209,28 @@ fn compatible_group(rows: &[AppEntry]) -> bool {
             .is_some_and(|s| !crate::util::is_launcher_protocol(s))
     });
     consistent(executable.map(|a| (&a.uninstall_string, &a.quiet_uninstall_string)))
+}
+
+fn consistent_registrations<'a>(mut keys: impl Iterator<Item = &'a RegistryKey>) -> bool {
+    let Some(first) = keys.next() else {
+        return true;
+    };
+    let first = first.registration_identity();
+    keys.all(|key| key.registration_identity() == first)
+}
+
+/// HKCU registrations share one physical key across WOW64 views, so a
+/// view-derived architecture cannot distinguish two installations.
+fn registration_architecture(app: &AppEntry) -> Architecture {
+    if app
+        .registry_key
+        .as_ref()
+        .is_some_and(|key| key.hive == RegistryHive::Hkcu)
+    {
+        Architecture::Neutral
+    } else {
+        app.architecture
+    }
 }
 
 fn merge_group(mut group: Vec<AppEntry>) -> AppEntry {
@@ -888,5 +922,59 @@ mod tests {
         a.uninstall_string = Some("editor.exe".into());
         b.uninstall_string = Some("viewer.exe".into());
         assert_eq!(dedupe(vec![a, b]).len(), 2);
+    }
+
+    #[test]
+    fn collapses_hkcu_views_of_the_same_registration() {
+        let path = r"Software\Microsoft\Windows\CurrentVersion\Uninstall\Same App";
+        let mut native64 = app("reg:hkcu-64", "Same App", AppSource::Registry);
+        native64.architecture = Architecture::X64;
+        native64.registry_key = Some(RegistryKey::new(
+            RegistryHive::Hkcu,
+            crate::ports::RegistryView::Native64,
+            path,
+        ));
+        let mut native32 = app("reg:hkcu-32", "Same App", AppSource::Registry);
+        native32.architecture = Architecture::X86;
+        native32.registry_key = Some(RegistryKey::new(
+            RegistryHive::Hkcu,
+            crate::ports::RegistryView::Native32,
+            path.to_ascii_lowercase(),
+        ));
+
+        let merged = dedupe(vec![native64, native32]);
+        assert_eq!(merged.len(), 1);
+        assert_eq!(merged[0].owners().len(), 2);
+    }
+
+    #[test]
+    fn keeps_hklm_native_views_separate() {
+        let path = r"Software\Microsoft\Windows\CurrentVersion\Uninstall\Same App";
+        let mut native64 = app("reg:hklm-64", "Same App", AppSource::Registry);
+        native64.architecture = Architecture::X64;
+        native64.install_location = Some(r"C:\Program Files\Same App".into());
+        native64.registry_key = Some(RegistryKey::new(
+            RegistryHive::Hklm,
+            crate::ports::RegistryView::Native64,
+            path,
+        ));
+        let mut native32 = app("reg:hklm-32", "Same App", AppSource::Registry);
+        native32.architecture = Architecture::X86;
+        native32.install_location = Some(r"C:\Program Files\Same App".into());
+        native32.registry_key = Some(RegistryKey::new(
+            RegistryHive::Hklm,
+            crate::ports::RegistryView::Native32,
+            path,
+        ));
+
+        let apps = dedupe(vec![native64, native32]);
+        assert_eq!(apps.len(), 2);
+        assert_ne!(apps[0].id, apps[1].id);
+        let views: std::collections::HashSet<_> = apps
+            .iter()
+            .map(|app| app.registry_key.as_ref().unwrap().view)
+            .collect();
+        assert!(views.contains(&crate::ports::RegistryView::Native64));
+        assert!(views.contains(&crate::ports::RegistryView::Native32));
     }
 }
