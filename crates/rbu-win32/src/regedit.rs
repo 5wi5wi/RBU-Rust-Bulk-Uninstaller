@@ -283,11 +283,30 @@ pub fn import_verified_registry_backup(
     root: &Path,
     verified: &VerifiedBackupFile,
 ) -> Result<(), String> {
+    import_verified_registry_backup_with_view(root, verified, None)
+}
+
+/// Same pinned/no-follow verification as [`import_verified_registry_backup`],
+/// optionally selecting `/reg:32` or `/reg:64` for startup Run/RunOnce
+/// artifacts exported from a specific registry view.
+pub fn import_verified_registry_backup_with_view(
+    root: &Path,
+    verified: &VerifiedBackupFile,
+    view: Option<u32>,
+) -> Result<(), String> {
+    if let Some(view) = view {
+        if !matches!(view, 32 | 64) {
+            return Err(format!("invalid registry view: {view}"));
+        }
+    }
     let guard = open_verified_backup_file(root, verified)?;
     let program = system32_executable("reg.exe").map_err(|error| error.to_string())?;
-    let status = Command::new(&program)
-        .arg("import")
-        .arg(&guard.path)
+    let mut command = Command::new(&program);
+    command.arg("import").arg(&guard.path);
+    if let Some(view) = view {
+        command.arg(format!("/reg:{view}"));
+    }
+    let status = command
         .creation_flags(CREATE_NO_WINDOW)
         .status()
         .map_err(|error| error.to_string())?;

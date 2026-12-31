@@ -28,6 +28,7 @@ pub mod plain_file;
 pub mod png;
 pub mod process;
 pub mod process_probe;
+pub mod quarantine;
 pub mod reboot;
 pub mod recycle;
 pub mod regedit;
@@ -277,19 +278,24 @@ pub use process::{
     window_target_under_cursor, Win32ProcessLauncher, WindowTarget, WindowTargetError,
 };
 pub use process_probe::{measure_gui_startup, GuiProbe, ProbeConfig, ProbeError};
+pub use quarantine::{Win32QuarantineMover, Win32QuarantinePlatform};
 pub use reboot::Win32RebootDeleter;
 pub use recycle::consume_handoff;
 pub use recycle::Win32FileRemover;
 pub use regedit::{
     import_registry_backups, import_verified_backup, import_verified_registry_backup,
-    open_regedit_at, verify_backup_file_for_import, RegistryImport, RegistryImportFailure,
+    import_verified_registry_backup_with_view, open_regedit_at, verify_backup_file_for_import,
+    RegistryImport, RegistryImportFailure,
 };
 pub use registry::{Win32Registry, Win32RegistryWriter};
 pub use restart_manager::Win32ProcessControl;
 pub use restore::Win32RestorePoint;
 pub use shortcut::{resolve_shortcut_target, Win32ShortcutResolver};
 pub use signature::Win32SignatureVerifier;
-pub use startup::{scheduled_task_location, scheduled_task_scope, Win32StartupStore};
+pub use startup::{
+    capture_startup_artifact, restore_startup_folder_artifact, restore_startup_task_artifact,
+    scheduled_task_location, scheduled_task_scope, Win32StartupStore,
+};
 pub use update::{
     cleanup_stale_update_temp, cleanup_stale_update_temp_in, installer_arguments, installer_launch,
     launch_installer, launch_installer_checked, spawn_installer_update_cleanup,

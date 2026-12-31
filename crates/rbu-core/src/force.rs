@@ -15,6 +15,7 @@ use crate::paths::SystemPaths;
 use crate::ports::{
     DeleteMode, FileRemover, FileSystem, FileWriter, RegistryReader, RegistryWriter,
 };
+use crate::quarantine::{QuarantinePlatform, QuarantineStore};
 use crate::runner::{
     CancelSignal, CancellationToken, ProcessControl, ProcessLauncher, QueueControl, QueueEvent,
     QueueEvents, QueueItemStatus, QueueResult, QueueSummary,
@@ -135,6 +136,13 @@ pub struct ForceDeps {
     pub writer: Arc<dyn FileWriter>,
     pub startup: Option<StartupManager>,
     pub paths: SystemPaths,
+    /// Quarantine storage and platform capture used before deleting startup
+    /// entries. Startup deletion is skipped when either is missing.
+    pub quarantine_store: Option<QuarantineStore>,
+    pub quarantine_platform: Option<Arc<dyn QuarantinePlatform>>,
+    /// Batch directories that gained at least one startup capture, for the
+    /// caller to surface in History.
+    pub quarantine_captures: Option<Arc<Mutex<Vec<PathBuf>>>>,
 }
 
 type BackupRecorder = Arc<dyn Fn(&AppEntry, &std::path::Path) -> Result<(), String> + Send + Sync>;
@@ -652,16 +660,69 @@ fn force_remove_stages(
                 )
             })
             .collect();
-        for entry in owned {
-            if let Some(stop) = stage_stop(check_force(shared, token, &app.id)) {
-                return stop;
+        if !owned.is_empty() {
+            let (Some(store), Some(platform)) = (
+                shared.deps.quarantine_store.as_ref(),
+                shared.deps.quarantine_platform.as_ref(),
+            ) else {
+                messages
+                    .push("startup cleanup skipped: quarantine capture is not configured".into());
+                return ForceStageOutcome::Removed { messages };
+            };
+            let mut batch = match store.create_batch(vec![crate::quarantine::QuarantineApp {
+                id: app.id.clone(),
+                name: app.display_name.clone(),
+            }]) {
+                Ok(batch) => batch,
+                Err(error) => {
+                    messages.push(format!(
+                        "startup cleanup skipped: could not create a quarantine batch: {error}"
+                    ));
+                    return ForceStageOutcome::Removed { messages };
+                }
+            };
+            let mut captured = false;
+            for entry in owned {
+                if let Some(stop) = stage_stop(check_force(shared, token, &app.id)) {
+                    return stop;
+                }
+                let backup = match batch.capture_startup(platform.as_ref(), &entry) {
+                    Ok(backup) => backup,
+                    Err(error) => {
+                        messages.push(format!(
+                            "startup cleanup skipped for {}: could not capture a recovery copy: {error}",
+                            entry.name
+                        ));
+                        continue;
+                    }
+                };
+                match manager.delete(&entry, false) {
+                    Ok(()) => {
+                        captured = true;
+                        messages.push(format!("removed startup entry {}", entry.name));
+                    }
+                    Err(error) => {
+                        if let Err(discard) = batch.discard_startup_capture(&backup) {
+                            messages.push(format!(
+                                "startup cleanup warning for {}: recovery copy kept because it could not be discarded: {discard}",
+                                entry.name
+                            ));
+                        }
+                        messages.push(format!(
+                            "startup cleanup warning for {}: {}",
+                            entry.name, error
+                        ));
+                    }
+                }
             }
-            match manager.delete(&entry, false) {
-                Ok(()) => messages.push(format!("removed startup entry {}", entry.name)),
-                Err(error) => messages.push(format!(
-                    "startup cleanup warning for {}: {}",
-                    entry.name, error
-                )),
+            if captured {
+                if let Some(captures) = &shared.deps.quarantine_captures {
+                    captures.lock().unwrap().push(batch.dir().to_path_buf());
+                }
+            } else if let Err(error) = batch.discard_if_empty() {
+                messages.push(format!(
+                    "startup cleanup warning: empty quarantine batch could not be removed: {error}"
+                ));
             }
         }
     }
@@ -986,6 +1047,9 @@ mod tests {
     use crate::command::CommandSpec;
     use crate::model::Architecture;
     use crate::ports::{RegistryError, RegistryKey, RegistryValue, RemoveError, RemoveOutcome};
+    use crate::quarantine::{
+        CapturedStartupFile, PlatformRestoreError, QuarantinePlatform, StartupCapture,
+    };
     use crate::runner::{LockingProcess, ProcessOutcome, RunnerError, RunningProcess};
     use crate::startup::{
         StartupEntry, StartupError, StartupListing, StartupScope, StartupSource, StartupStore,
@@ -1361,6 +1425,9 @@ mod tests {
             writer: Arc::new(NoopWriter),
             startup,
             paths: SystemPaths::for_test(root),
+            quarantine_store: None,
+            quarantine_platform: None,
+            quarantine_captures: None,
         }
     }
 
@@ -1370,6 +1437,69 @@ mod tests {
             backup_root: Some(PathBuf::from(r"X:\RBU\backups")),
             timeout: Duration::from_secs(30),
             ..ForceOptions::default()
+        }
+    }
+
+    struct CapturePlatform;
+
+    impl QuarantinePlatform for CapturePlatform {
+        fn import_startup_registry(
+            &self,
+            _file: &crate::junk::VerifiedBackupFile,
+            _view: u32,
+        ) -> Result<(), PlatformRestoreError> {
+            Err(PlatformRestoreError::platform("unused"))
+        }
+
+        fn restore_startup_folder(
+            &self,
+            _file: &crate::junk::VerifiedBackupFile,
+            _original_path: &Path,
+        ) -> Result<(), PlatformRestoreError> {
+            Err(PlatformRestoreError::platform("unused"))
+        }
+
+        fn restore_startup_task(
+            &self,
+            _file: &crate::junk::VerifiedBackupFile,
+            _location: &str,
+        ) -> Result<(), PlatformRestoreError> {
+            Err(PlatformRestoreError::platform("unused"))
+        }
+
+        fn import_registry_backup(
+            &self,
+            _verified: &crate::junk::VerifiedBackup,
+        ) -> Result<(), String> {
+            Err("unused".into())
+        }
+
+        fn capture_startup(
+            &self,
+            entry: &StartupEntry,
+            dest_dir: &Path,
+        ) -> Result<StartupCapture, String> {
+            let payload = b"captured-startup";
+            let meta = format!("Name: {}\n", entry.name);
+            std::fs::write(dest_dir.join("entry.reg"), payload).map_err(|e| e.to_string())?;
+            std::fs::write(dest_dir.join("entry.txt"), meta.as_bytes())
+                .map_err(|e| e.to_string())?;
+            Ok(StartupCapture {
+                files: vec![
+                    CapturedStartupFile {
+                        file: "entry.reg".into(),
+                        bytes: payload.len() as u64,
+                        sha256: crate::update::sha256_bytes(payload),
+                    },
+                    CapturedStartupFile {
+                        file: "entry.txt".into(),
+                        bytes: meta.len() as u64,
+                        sha256: crate::update::sha256_bytes(meta.as_bytes()),
+                    },
+                ],
+                original_path: None,
+                registry_view: Some(64),
+            })
         }
     }
 
@@ -1480,7 +1610,9 @@ mod tests {
         let entry = target_app("acme", "Acme", r"X:\Apps\Acme");
         let remover = Arc::new(RecordingRemover::default());
         let registry_writer = Arc::new(RecordingWriter::default());
-        let deps = hermetic_deps(
+        let temp = tempfile::tempdir().unwrap();
+        let captures = Arc::new(Mutex::new(Vec::new()));
+        let mut deps = hermetic_deps(
             root,
             fs,
             Arc::new(UnexpectedLauncher),
@@ -1488,6 +1620,9 @@ mod tests {
             registry_writer.clone(),
             Some(StartupManager::new(Arc::new(store.clone()))),
         );
+        deps.quarantine_store = Some(QuarantineStore::new(temp.path().join("quarantine")));
+        deps.quarantine_platform = Some(Arc::new(CapturePlatform));
+        deps.quarantine_captures = Some(captures.clone());
         let (queue, _events) = ForceQueue::new(
             vec![entry.clone()],
             vec![entry],
@@ -1508,6 +1643,12 @@ mod tests {
         );
         assert_eq!(remover.calls.lock().unwrap().len(), 1);
         assert!(registry_writer.deleted.lock().unwrap().is_empty());
+        let directories = captures.lock().unwrap().clone();
+        assert_eq!(directories.len(), 1);
+        let batch = QuarantineStore::new(temp.path().join("quarantine"))
+            .open_batch(directories[0].file_name().unwrap().to_str().unwrap())
+            .unwrap();
+        assert_eq!(batch.manifest().startup_backups.len(), 2);
     }
 
     #[test]

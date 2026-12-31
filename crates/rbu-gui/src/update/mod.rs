@@ -97,11 +97,17 @@ fn check(current: Version) -> CheckResult {
 
 pub fn spawn_check(ctx: egui::Context) -> Receiver<CheckResult> {
     let (tx, rx) = channel();
-    std::thread::spawn(move || {
-        if tx.send(check(current_version())).is_ok() {
-            ctx.request_repaint();
-        }
-    });
+    let errors = tx.clone();
+    if let Err(error) = std::thread::Builder::new()
+        .name("rbu-update".into())
+        .spawn(move || {
+            if tx.send(check(current_version())).is_ok() {
+                ctx.request_repaint();
+            }
+        })
+    {
+        let _ = errors.send(Err(format!("Update check unavailable: {error}")));
+    }
     rx
 }
 

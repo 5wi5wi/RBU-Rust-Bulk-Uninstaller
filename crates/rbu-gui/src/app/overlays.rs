@@ -87,6 +87,7 @@ impl RbuApp {
         ui::update::show(ctx, &mut self.update_ui, &self.command_tx);
         let previous_context_menu = self.context_menu_enabled;
         let mut requested_context_menu = previous_context_menu;
+        let mut requested_quarantine = self.quarantine_leftovers;
         let settings = ui::settings_modal::show(
             ctx,
             &mut self.settings_modal_open,
@@ -100,7 +101,10 @@ impl RbuApp {
             &mut self.post_uninstall_command,
             &mut self.flash_taskbar,
             &mut self.completion_chime,
+            &mut requested_quarantine,
             &mut requested_context_menu,
+            &mut self.run_as_admin_by_default,
+            self.elevated,
             self.pending_theme.unwrap_or(self.theme),
         );
         if settings.dirty {
@@ -113,6 +117,8 @@ impl RbuApp {
             self.post_uninstall_command = settings.post_uninstall_command;
             self.flash_taskbar = settings.flash_taskbar;
             self.completion_chime = settings.completion_chime;
+            self.set_quarantine_leftovers(settings.quarantine_leftovers);
+            self.run_as_admin_by_default = settings.run_as_admin_by_default;
             if self.wizard_prefs.junk_scan_depth != previous_depth
                 && self
                     .command_tx
@@ -151,6 +157,10 @@ impl RbuApp {
                 self.pending_theme = Some(settings.theme);
                 ctx.request_repaint();
             }
+        }
+        if settings.restart_as_admin && !self.elevated && !self.wizard.open {
+            self.settings_modal_open = false;
+            self.restart_elevated();
         }
         if settings.folders_changed {
             self.settings_dirty = true;

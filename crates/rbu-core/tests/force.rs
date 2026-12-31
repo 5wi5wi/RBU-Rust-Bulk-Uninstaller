@@ -280,6 +280,9 @@ fn force_deps_with_fs(
         writer: Arc::new(RealFileWriter),
         startup: None,
         paths: SystemPaths::for_test(root),
+        quarantine_store: None,
+        quarantine_platform: None,
+        quarantine_captures: None,
     }
 }
 

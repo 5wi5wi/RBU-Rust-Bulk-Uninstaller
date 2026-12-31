@@ -56,6 +56,9 @@ pub struct WizardOptions {
     pub quiet_overrides: BTreeMap<String, String>,
     /// How broadly the post-uninstall and rescan leftover passes search.
     pub junk_scan_depth: JunkScanDepth,
+    /// Keep cleaned leftovers in a restorable quarantine batch; false uses the
+    /// legacy Recycle Bin disposal. Captured from the saved preference.
+    pub quarantine_leftovers: bool,
 }
 
 impl Default for WizardOptions {
@@ -71,6 +74,7 @@ impl Default for WizardOptions {
             post_uninstall_command: String::new(),
             quiet_overrides: BTreeMap::new(),
             junk_scan_depth: JunkScanDepth::Moderate,
+            quarantine_leftovers: true,
         }
     }
 }
@@ -151,6 +155,7 @@ impl WizardPreferences {
             post_uninstall_command: String::new(),
             quiet_overrides: BTreeMap::new(),
             junk_scan_depth: self.junk_scan_depth,
+            quarantine_leftovers: true,
         }
     }
 
@@ -270,6 +275,8 @@ pub struct WizardState {
     pub cleanup_pending: bool,
     /// Folder the cleanup wrote the `.reg` backups to, when it backed any up.
     cleanup_backup_dir: Option<PathBuf>,
+    /// Quarantine batch the first cleanup pass created, when it quarantined.
+    cleanup_quarantine_dir: Option<PathBuf>,
     /// Manual-review action state, keyed by leftover candidate id.
     manual: BTreeMap<String, ManualAction>,
     /// Startup scope of each scheduled-task leftover, resolved by the worker
@@ -344,6 +351,7 @@ impl Default for WizardState {
             cleanup: None,
             cleanup_pending: false,
             cleanup_backup_dir: None,
+            cleanup_quarantine_dir: None,
             manual: BTreeMap::new(),
             task_scopes: BTreeMap::new(),
             aborted: false,
@@ -411,6 +419,7 @@ impl WizardState {
         self.cleanup = None;
         self.cleanup_pending = false;
         self.cleanup_backup_dir = None;
+        self.cleanup_quarantine_dir = None;
         self.manual.clear();
         self.task_scopes.clear();
         self.aborted = false;
@@ -913,6 +922,7 @@ impl WizardState {
         self.leftover_delete_on_reboot = false;
         self.leftover_failures.clear();
         self.cleanup_backup_dir = None;
+        self.cleanup_quarantine_dir = None;
         self.manual.clear();
         self.task_scopes.clear();
     }
@@ -1021,7 +1031,10 @@ impl WizardState {
         self.did_modify_apps |= report.results.iter().any(|result| {
             matches!(
                 result.status,
-                CleanupStatus::Cleaned | CleanupStatus::Recycled | CleanupStatus::ScheduledOnReboot
+                CleanupStatus::Cleaned
+                    | CleanupStatus::Recycled
+                    | CleanupStatus::Quarantined
+                    | CleanupStatus::ScheduledOnReboot
             )
         });
         if report.reboot_recommended() {
@@ -1099,12 +1112,16 @@ impl WizardState {
                 }
             }
             existing.backup_directory = existing.backup_directory.or(report.backup_directory);
-            // Preserve the first pass's cleanup_backup_dir; the history
-            // entries recorded from it already point there.
+            existing.quarantine_directory = existing
+                .quarantine_directory
+                .or(report.quarantine_directory);
+            // Preserve the first pass's cleanup_backup_dir / quarantine batch;
+            // the history entries recorded from it already point there.
             self.cleanup = Some(existing);
         } else {
-            // The engine owns the folder name; the history entry only stores it.
+            // The engine owns the folder names; the history entry only stores them.
             self.cleanup_backup_dir = report.backup_directory.clone();
+            self.cleanup_quarantine_dir = report.quarantine_directory.clone();
             self.cleanup = Some(report);
         }
         self.step = WizardStep::Done;
@@ -1196,15 +1213,9 @@ impl WizardState {
     /// byte totals include the leftovers that were actually deleted.
     pub fn take_history(&mut self) -> Vec<UninstallHistoryEntry> {
         let terminal = !self.open || self.step == WizardStep::Done;
-        if !terminal
-            || self.history_recorded
-            || self.leftover_scanning
-            || self.cleanup_pending
-            || self.results.is_empty()
-        {
+        if !terminal || self.history_recorded || self.leftover_scanning || self.cleanup_pending {
             return Vec::new();
         }
-        self.history_recorded = true;
 
         // Attribute deleted leftover bytes to the apps that own each candidate.
         // A shared candidate splits its size evenly so the sum stays accurate.
@@ -1214,6 +1225,35 @@ impl WizardState {
                 target_sizes.insert(c.id.as_str(), pick.target_sizes(root));
             }
         }
+        let cleanup_only_reclaimed: u64 = self
+            .cleanup
+            .as_ref()
+            .map(|report| {
+                report
+                    .results
+                    .iter()
+                    .filter_map(|result| {
+                        if !matches!(
+                            result.status,
+                            CleanupStatus::Cleaned | CleanupStatus::Recycled
+                        ) {
+                            return None;
+                        }
+                        let candidate = self
+                            .leftovers
+                            .iter()
+                            .find(|candidate| candidate.id == result.candidate_id)?;
+                        Some(
+                            target_sizes
+                                .get(candidate.id.as_str())
+                                .and_then(|sizes| sizes.get(&result.display))
+                                .copied()
+                                .unwrap_or_else(|| candidate.size_bytes.unwrap_or_default()),
+                        )
+                    })
+                    .fold(0u64, u64::saturating_add)
+            })
+            .unwrap_or_default();
         let mut leftover_bytes: BTreeMap<String, u64> = BTreeMap::new();
         let mut partial: BTreeSet<String> = BTreeSet::new();
         // Scheduled for the next reboot: the bytes are still on disk, so they
@@ -1244,6 +1284,9 @@ impl WizardState {
                             *leftover_bytes.entry(app_id.clone()).or_default() += share;
                         }
                     }
+                    // Quarantined bytes still occupy disk, so they are not
+                    // counted as reclaimed space.
+                    CleanupStatus::Quarantined => {}
                     CleanupStatus::Failed => partial.extend(candidate.app_ids.iter().cloned()),
                     CleanupStatus::ScheduledOnReboot => {
                         reboot_scheduled.extend(candidate.app_ids.iter().cloned())
@@ -1261,13 +1304,15 @@ impl WizardState {
             }
         }
         let backup_dir = self.cleanup_backup_dir.clone();
+        let quarantine_dir = self.cleanup_quarantine_dir.clone();
 
         let timestamp = now_seconds();
         if self.run_id == 0 {
             self.run_id = crate::state::history::operation_id();
         }
         self.history_operation = Some(self.run_id);
-        self.results
+        let mut entries: Vec<UninstallHistoryEntry> = self
+            .results
             .iter()
             .filter_map(|result| {
                 let app = self.apps.iter().find(|app| app.id == result.app_id);
@@ -1328,9 +1373,46 @@ impl WizardState {
                     backup_dir: backup_dir
                         .clone()
                         .filter(|_| backed_up.contains(&result.app_id)),
+                    quarantine_dir: quarantine_dir.clone(),
                 })
             })
-            .collect()
+            .collect();
+        if entries.is_empty() {
+            if let Some(quarantine_dir) = quarantine_dir.clone() {
+                let startup_cleanup = self.startup_review.is_some();
+                entries.push(UninstallHistoryEntry {
+                    timestamp,
+                    display_name: if startup_cleanup {
+                        "Startup cleanup".to_owned()
+                    } else {
+                        "Leftover cleanup".to_owned()
+                    },
+                    publisher: None,
+                    version: None,
+                    source: if startup_cleanup {
+                        "Startup".to_owned()
+                    } else {
+                        "Leftovers".to_owned()
+                    },
+                    reclaimed_bytes: cleanup_only_reclaimed,
+                    outcome: RemovalOutcome::PartialCleanup,
+                    backup_dir: backup_dir.clone(),
+                    quarantine_dir: Some(quarantine_dir),
+                    operation_id: self.run_id,
+                    ..Default::default()
+                });
+            }
+        }
+        if entries.is_empty() {
+            return entries;
+        }
+        self.history_recorded = true;
+        entries
+    }
+
+    /// Quarantine batch the recorded cleanup pass saved, when it quarantined.
+    pub fn cleanup_quarantine_dir(&self) -> Option<&std::path::Path> {
+        self.cleanup_quarantine_dir.as_deref()
     }
 
     pub(crate) fn groups(&self) -> BTreeMap<LeftoverGroup, Vec<usize>> {
@@ -1696,6 +1778,173 @@ mod tests {
     }
 
     /// A run whose first cleanup failed on a locked registry leftover and
+    #[test]
+    fn cleanup_history_records_quarantine_dir_without_counting_quarantined_bytes() {
+        let mut installed = app("app");
+        installed.estimated_size_bytes = Some(1_000);
+        let mut wizard = WizardState::default();
+        wizard.open(vec![installed]);
+        wizard.results = vec![result("app", QueueItemStatus::Succeeded)];
+        let mut candidate = sample_candidate(
+            "junk:q",
+            JunkKind::InstallDirectory,
+            ConfidenceLevel::Good,
+            false,
+        );
+        candidate.size_bytes = Some(400);
+        wizard.on_leftovers(vec![candidate], Vec::new());
+        assert!(wizard.begin_cleanup());
+        let batch = PathBuf::from(r"C:\Users\demo\AppData\Local\rbu\quarantine\batch-1");
+        wizard.on_cleanup(CleanupReport {
+            results: vec![CleanupResult {
+                candidate_id: "junk:q".into(),
+                kind: JunkKind::InstallDirectory,
+                display: r"C:\Program Files\Demo".into(),
+                status: CleanupStatus::Quarantined,
+                message: "moved to quarantine".into(),
+            }],
+            backup_directory: None,
+            aborted: false,
+            locked_paths: Vec::new(),
+            scheduled_on_reboot_paths: Vec::new(),
+            quarantine_directory: Some(batch.clone()),
+        });
+        assert_eq!(
+            wizard
+                .cleanup
+                .as_ref()
+                .unwrap()
+                .quarantine_directory
+                .as_deref(),
+            Some(batch.as_path())
+        );
+        let entries = wizard.take_history();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].quarantine_dir.as_deref(), Some(batch.as_path()));
+        assert_eq!(entries[0].outcome, RemovalOutcome::Uninstalled);
+        assert_eq!(
+            entries[0].reclaimed_bytes, 1_000,
+            "quarantined leftovers are still on disk, not reclaimed bytes"
+        );
+    }
+
+    #[test]
+    fn finder_only_cleanup_records_and_reloads_a_synthetic_history_entry() {
+        let mut wizard = WizardState::default();
+        wizard.open_finder();
+        let mut cleaned = sample_candidate(
+            "junk:cleaned",
+            JunkKind::InstallDirectory,
+            ConfidenceLevel::Good,
+            false,
+        );
+        cleaned.size_bytes = Some(400);
+        let mut quarantined = sample_candidate(
+            "junk:quarantined",
+            JunkKind::InstallDirectory,
+            ConfidenceLevel::Good,
+            false,
+        );
+        quarantined.size_bytes = Some(250);
+        wizard.on_leftovers(vec![cleaned, quarantined], Vec::new());
+        let batch = PathBuf::from(r"C:\Users\demo\AppData\Local\rbu\quarantine\batch-finder");
+        wizard.on_cleanup(CleanupReport {
+            results: vec![
+                CleanupResult {
+                    candidate_id: "junk:cleaned".into(),
+                    kind: JunkKind::InstallDirectory,
+                    display: r"C:\Program Files\Demo\cleaned".into(),
+                    status: CleanupStatus::Cleaned,
+                    message: "deleted".into(),
+                },
+                CleanupResult {
+                    candidate_id: "junk:quarantined".into(),
+                    kind: JunkKind::InstallDirectory,
+                    display: r"C:\Program Files\Demo\quarantined".into(),
+                    status: CleanupStatus::Quarantined,
+                    message: "moved to quarantine".into(),
+                },
+            ],
+            backup_directory: None,
+            aborted: false,
+            locked_paths: Vec::new(),
+            scheduled_on_reboot_paths: Vec::new(),
+            quarantine_directory: Some(batch.clone()),
+        });
+        assert!(wizard.results.is_empty());
+        let entries = wizard.take_history();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].display_name, "Leftover cleanup");
+        assert_eq!(entries[0].outcome, RemovalOutcome::PartialCleanup);
+        assert_eq!(entries[0].reclaimed_bytes, 400);
+        assert_eq!(entries[0].quarantine_dir.as_deref(), Some(batch.as_path()));
+        assert!(wizard.take_history().is_empty(), "recorded exactly once");
+
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("uninstall-history.json");
+        let mut history = UninstallHistory::load_for_test(path.clone());
+        history.record(entries.clone()).unwrap();
+        let reloaded = UninstallHistory::load_for_test(path);
+        assert_eq!(reloaded.entries(), entries.as_slice());
+    }
+
+    #[test]
+    fn startup_review_cleanup_records_a_synthetic_history_entry() {
+        let mut wizard = WizardState::default();
+        wizard.open_startup_review("Startup review".into());
+        let batch = PathBuf::from(r"C:\Users\demo\AppData\Local\rbu\quarantine\batch-startup");
+        wizard.on_cleanup(CleanupReport {
+            results: vec![CleanupResult {
+                candidate_id: "startup:1".into(),
+                kind: JunkKind::AppRegistryKey,
+                display: "StartupApproved".into(),
+                status: CleanupStatus::Quarantined,
+                message: "moved to quarantine".into(),
+            }],
+            backup_directory: None,
+            aborted: false,
+            locked_paths: Vec::new(),
+            scheduled_on_reboot_paths: Vec::new(),
+            quarantine_directory: Some(batch.clone()),
+        });
+        let entries = wizard.take_history();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].display_name, "Startup cleanup");
+        assert_eq!(entries[0].outcome, RemovalOutcome::PartialCleanup);
+        assert_eq!(entries[0].quarantine_dir.as_deref(), Some(batch.as_path()));
+        assert!(wizard.take_history().is_empty());
+    }
+
+    #[test]
+    fn follow_up_cleanup_preserves_the_first_pass_quarantine_batch() {
+        let mut wizard = WizardState::default();
+        let first = PathBuf::from(r"C:\Users\demo\AppData\Local\rbu\quarantine\first");
+        let second = PathBuf::from(r"C:\Users\demo\AppData\Local\rbu\quarantine\second");
+        let report = |batch: &PathBuf| CleanupReport {
+            results: Vec::new(),
+            backup_directory: None,
+            aborted: false,
+            locked_paths: Vec::new(),
+            scheduled_on_reboot_paths: Vec::new(),
+            quarantine_directory: Some(batch.clone()),
+        };
+        wizard.on_cleanup(report(&first));
+        wizard.on_cleanup(report(&second));
+        assert_eq!(
+            wizard
+                .cleanup
+                .as_ref()
+                .unwrap()
+                .quarantine_directory
+                .as_deref(),
+            Some(first.as_path())
+        );
+        assert_eq!(
+            wizard.cleanup_quarantine_dir.as_deref(),
+            Some(first.as_path())
+        );
+    }
+
     /// cleaned another one, already recorded in `history` as PartialCleanup.
     fn partial_locked_run(
         path: &str,
@@ -1747,6 +1996,7 @@ mod tests {
                 PathBuf::from(r"C:\Program Files\Acme\Other"),
             ],
             scheduled_on_reboot_paths: Vec::new(),
+            quarantine_directory: None,
         });
 
         let entries = wizard.take_history();
@@ -1800,6 +2050,7 @@ mod tests {
             aborted: false,
             locked_paths: vec![std::path::PathBuf::from(path)],
             scheduled_on_reboot_paths: Vec::new(),
+            quarantine_directory: None,
         });
 
         let offered: Vec<&str> = wizard
@@ -1826,6 +2077,7 @@ mod tests {
             aborted: false,
             locked_paths: Vec::new(),
             scheduled_on_reboot_paths: Vec::new(),
+            quarantine_directory: None,
         });
 
         assert!(wizard.locked_leftovers().is_empty());
@@ -1849,6 +2101,7 @@ mod tests {
             aborted: false,
             locked_paths: vec![std::path::PathBuf::from(path)],
             scheduled_on_reboot_paths: Vec::new(),
+            quarantine_directory: None,
         });
 
         assert!(
@@ -1890,6 +2143,7 @@ mod tests {
             aborted: false,
             locked_paths: vec![std::path::PathBuf::from(path)],
             scheduled_on_reboot_paths: Vec::new(),
+            quarantine_directory: None,
         });
         assert_eq!(wizard.locked_leftovers().len(), 1);
         assert!(wizard.begin_reboot_schedule());
@@ -1911,6 +2165,7 @@ mod tests {
             aborted: false,
             locked_paths: vec![std::path::PathBuf::from(path)],
             scheduled_on_reboot_paths: Vec::new(),
+            quarantine_directory: None,
         });
 
         assert!(wizard.locked_leftovers().is_empty());
@@ -1935,6 +2190,7 @@ mod tests {
             aborted: false,
             locked_paths: vec![std::path::PathBuf::from(path)],
             scheduled_on_reboot_paths: Vec::new(),
+            quarantine_directory: None,
         });
 
         assert!(!wizard.cleanup.as_ref().unwrap().requires_reboot());
@@ -2385,6 +2641,7 @@ mod tests {
             aborted: false,
             locked_paths: Vec::new(),
             scheduled_on_reboot_paths: Vec::new(),
+            quarantine_directory: None,
         });
         assert!(cleanup.should_rescan());
     }
@@ -2544,6 +2801,7 @@ mod tests {
             aborted: false,
             locked_paths: Vec::new(),
             scheduled_on_reboot_paths: Vec::new(),
+            quarantine_directory: None,
         });
 
         let entries = wizard.take_history();
@@ -2611,6 +2869,7 @@ mod tests {
             aborted: false,
             locked_paths: Vec::new(),
             scheduled_on_reboot_paths: Vec::new(),
+            quarantine_directory: None,
         });
 
         let entries = wizard.take_history();
@@ -2860,6 +3119,7 @@ mod tests {
             aborted: false,
             locked_paths: Vec::new(),
             scheduled_on_reboot_paths: Vec::new(),
+            quarantine_directory: None,
         });
 
         let entries = wizard.take_history();
@@ -2981,6 +3241,7 @@ mod tests {
             aborted: false,
             locked_paths: vec![std::path::PathBuf::from(path)],
             scheduled_on_reboot_paths: Vec::new(),
+            quarantine_directory: None,
         });
         assert!(wizard.begin_reboot_schedule());
         wizard.on_cleanup(CleanupReport {
@@ -2995,6 +3256,7 @@ mod tests {
             aborted: false,
             locked_paths: vec![std::path::PathBuf::from(path)],
             scheduled_on_reboot_paths: Vec::new(),
+            quarantine_directory: None,
         });
 
         assert_eq!(
@@ -3028,6 +3290,7 @@ mod tests {
                 PathBuf::from(r"C:\Program Files\Acme\Second"),
             ],
             scheduled_on_reboot_paths: Vec::new(),
+            quarantine_directory: None,
         });
 
         let cleanup = wizard.cleanup.as_ref().expect("merged cleanup report");
@@ -3126,6 +3389,7 @@ mod tests {
             aborted: false,
             locked_paths: vec![PathBuf::from(path)],
             scheduled_on_reboot_paths: Vec::new(),
+            quarantine_directory: None,
         });
 
         let cleanup = wizard.cleanup.as_ref().expect("merged cleanup report");

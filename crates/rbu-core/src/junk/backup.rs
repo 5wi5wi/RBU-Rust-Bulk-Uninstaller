@@ -84,12 +84,25 @@ impl RegistryBackup {
         Self::build_reviewed(reader, writer, backup_root, keys, &[])
     }
 
-    pub(super) fn build_reviewed(
+    pub(crate) fn build_reviewed(
         reader: &dyn RegistryReader,
         writer: &dyn FileWriter,
         backup_root: &Path,
         keys: &[RegistryKey],
         registrations: &[(&RegistryKey, Option<&RegistryValue>)],
+    ) -> Result<Self, RegistryError> {
+        Self::build_with_reservation(reader, writer, backup_root, keys, registrations, |path| {
+            writer.reserve_backup(path)
+        })
+    }
+
+    pub(crate) fn build_with_reservation(
+        reader: &dyn RegistryReader,
+        writer: &dyn FileWriter,
+        backup_root: &Path,
+        keys: &[RegistryKey],
+        registrations: &[(&RegistryKey, Option<&RegistryValue>)],
+        reserve: impl FnOnce(&Path) -> std::io::Result<PathBuf>,
     ) -> Result<Self, RegistryError> {
         if keys.len() > MAX_BACKUP_FILES {
             return Err(RegistryError::new(-5, "too many keys for one backup"));
@@ -163,9 +176,8 @@ impl RegistryBackup {
         let manifest_bytes = serde_json::to_vec_pretty(&manifest)
             .map_err(|error| RegistryError::new(-1, error.to_string()))?;
 
-        let directory = writer
-            .reserve_backup(backup_root)
-            .map_err(|error| RegistryError::new(-2, error.to_string()))?;
+        let directory =
+            reserve(backup_root).map_err(|error| RegistryError::new(-2, error.to_string()))?;
         let backup_root = directory.as_path();
         reject_reparse_chain(backup_root).map_err(|error| RegistryError::new(-2, error))?;
         for (name, bytes) in &files {

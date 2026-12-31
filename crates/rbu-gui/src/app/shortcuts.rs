@@ -225,6 +225,7 @@ mod tests {
             group_by: GroupBy::default(),
             collapsed_groups: BTreeSet::new(),
             column_visibility: ColumnVisibility::default(),
+            column_order: ColumnOrder::default(),
             hover_sync: HoverSync::default(),
             flat_rows: crate::state::grouping::FlatRowsCache::default(),
             enrichment_active: false,
@@ -256,6 +257,8 @@ mod tests {
             completion_notified: false,
             pending_target: None,
             context_menu_enabled: false,
+            quarantine_leftovers: true,
+            run_as_admin_by_default: false,
             revealed: true,
             started_at: Instant::now(),
             inspector_partial_requested: None,
@@ -434,6 +437,7 @@ mod tests {
                 reclaimed_bytes: 10,
                 outcome: RemovalOutcome::PartialCleanup,
                 backup_dir: None,
+                quarantine_dir: None,
             }])
             .unwrap();
         app.wizard

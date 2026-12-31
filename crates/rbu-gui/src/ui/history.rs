@@ -9,7 +9,8 @@ use egui::{Align, CornerRadius, Id, Layout, Margin, Rect, RichText, Stroke, Vec2
 use egui_extras::{Column, TableBuilder};
 
 use crate::state::history::{
-    BackupFolder, HistoryView, RemovalOutcome, UninstallHistory, UninstallHistoryEntry,
+    BackupFolder, HistoryView, QuarantineBatch, RemovalOutcome, UninstallHistory,
+    UninstallHistoryEntry,
 };
 use crate::state::view_model::format_size;
 use crate::theme;
@@ -20,6 +21,7 @@ use crate::ui::{
 };
 use crate::worker::GuiCommand;
 use rbu_core::junk::BackupHealth;
+use rbu_core::quarantine::{PurgeReport, RestoreErrorReason, RestoreReport};
 
 /// Wider than the other modals because the history table needs five columns.
 const MODAL_MAX_WIDTH: f32 = 680.0;
@@ -46,19 +48,43 @@ pub struct HistoryUiState {
     pub selected: Option<usize>,
     /// First click on `Restore .reg` arms the inline confirmation.
     pub restore_armed: bool,
+    /// First click on `Delete quarantine` arms the inline confirmation.
+    pub purge_armed: bool,
     /// The open modal already landed on its newest backup.
     preselected: bool,
     /// A restore is in flight; the actions stay disabled until it reports.
     pub restoring: bool,
+    /// The in-flight action is a batch restore (subset of `restoring`).
+    pub quarantine_restoring: bool,
+    /// The in-flight action is a batch purge (subset of `restoring`).
+    pub purging: bool,
     /// One-line result of the last restore, kept beside the path it touched.
     notice: Option<String>,
+    /// Structured restore/purge result, so the notice keeps every conflict path
+    /// and survives the worker's cache reload.
+    pub quarantine_outcome: Option<QuarantineOutcome>,
     /// Backup folder, its `.reg` files, and trust health for each entry.
     backups: BTreeMap<usize, BackupFolder>,
+    /// Validated quarantine batch summaries, inspected by the worker.
+    quarantines: BTreeMap<usize, QuarantineBatch>,
     /// A worker snapshot has been installed since the last open/clear, so the
     /// modal may preselect from it. Painting never probes folders itself.
     backups_ready: bool,
     /// Memoized filtered rows and pre-formatted UTC timestamps.
     view: HistoryView,
+}
+
+/// Structured result of the last History batch operation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum QuarantineOutcome {
+    Restored {
+        directory: PathBuf,
+        result: Result<RestoreReport, String>,
+    },
+    Purged {
+        directory: PathBuf,
+        result: Result<PurgeReport, String>,
+    },
 }
 
 impl HistoryUiState {
@@ -68,14 +94,19 @@ impl HistoryUiState {
         self.query.clear();
         self.clear_armed = false;
         self.restore_armed = false;
+        self.purge_armed = false;
         self.restoring = false;
+        self.quarantine_restoring = false;
+        self.purging = false;
         self.preselected = false;
         self.error = None;
         self.notice = None;
+        self.quarantine_outcome = None;
         self.selected = None;
         // The worker re-enumerates the folders on open: the user may have
         // deleted them since the last look, so the stale cache cannot select.
         self.backups.clear();
+        self.quarantines.clear();
         self.backups_ready = false;
     }
 
@@ -83,6 +114,7 @@ impl HistoryUiState {
         self.open = false;
         self.clear_armed = false;
         self.restore_armed = false;
+        self.purge_armed = false;
     }
 
     /// Row indices that match `query`.
@@ -91,47 +123,72 @@ impl HistoryUiState {
     /// unless the query or the history actually changed.
     fn sync(&mut self, history: &UninstallHistory) {
         self.view.sync(history, &self.query);
-        self.prune_selection();
+        self.prune_selection(history);
     }
 
-    /// Installs the backup enumeration the worker computed off the UI thread.
+    /// Installs the backup and quarantine summaries the worker computed off the
+    /// UI thread.
     ///
-    /// Pruning runs here too: a folder the worker no longer finds drops the
-    /// selection (and any armed restore) in the same drain that installs it.
-    pub fn install_backups(&mut self, backups: BTreeMap<usize, BackupFolder>) {
+    /// Pruning runs here too: a legacy folder the worker no longer finds drops
+    /// the selection (and any armed action) in the same drain that installs it.
+    pub fn install_cache(
+        &mut self,
+        history: &UninstallHistory,
+        backups: BTreeMap<usize, BackupFolder>,
+        quarantines: BTreeMap<usize, QuarantineBatch>,
+    ) {
         self.backups = backups;
+        self.quarantines = quarantines;
         self.backups_ready = true;
-        self.prune_selection();
+        self.prune_selection(history);
     }
 
     /// Drops the cache and selection immediately, before the worker's fresh
     /// snapshot (or lack of one) arrives.
     pub fn clear_backups(&mut self) {
         self.backups.clear();
+        self.quarantines.clear();
         self.backups_ready = false;
         self.preselected = false;
         self.selected = None;
         self.restore_armed = false;
+        self.purge_armed = false;
     }
 
-    /// Keeps the selection honest: a row that stopped having backups loses it.
-    fn prune_selection(&mut self) {
+    /// Keeps the selection honest. An entry with a quarantine pointer stays
+    /// selectable even when its manifest is unavailable (the strip explains
+    /// why); a legacy-only entry drops once its folder is gone.
+    pub fn prune_selection(&mut self, history: &UninstallHistory) {
         if let Some(index) = self.selected {
-            if !self.backups.contains_key(&index) {
+            let keep = history.entries().get(index).is_some_and(|entry| {
+                entry.quarantine_dir.is_some()
+                    || (entry.backup_dir.is_some()
+                        && (!self.backups_ready || self.backups.contains_key(&index)))
+            });
+            if !keep {
                 self.selected = None;
                 self.restore_armed = false;
+                self.purge_armed = false;
             }
         }
     }
 
-    /// Selects the row a click landed on; rows without backups clear it.
-    pub fn select(&mut self, index: usize) {
+    /// Selects the row a click landed on. Entries with a backup or a quarantine
+    /// pointer are selectable before the worker cache arrives; others clear it.
+    pub fn select(&mut self, history: &UninstallHistory, index: usize) {
         if self.selected == Some(index) {
             return;
         }
-        self.selected = self.backups.contains_key(&index).then_some(index);
+        self.selected = history
+            .entries()
+            .get(index)
+            .is_some_and(|entry| entry.backup_dir.is_some() || entry.quarantine_dir.is_some())
+            .then_some(index);
         self.restore_armed = false;
+        self.purge_armed = false;
         self.notice = None;
+        self.error = None;
+        self.quarantine_outcome = None;
     }
 
     /// Folder and `.reg` files of the selected entry.
@@ -139,6 +196,12 @@ impl HistoryUiState {
         let index = self.selected?;
         let folder = self.backups.get(&index)?;
         Some((folder.directory.as_path(), folder.files.as_slice()))
+    }
+
+    /// Quarantine summary of the selected entry, when its manifest is valid.
+    pub fn selected_quarantine(&self) -> Option<&QuarantineBatch> {
+        let index = self.selected?;
+        self.quarantines.get(&index)
     }
 
     /// Manifest trust state of the selected backup folder.
@@ -157,10 +220,14 @@ impl HistoryUiState {
         !self.restoring
     }
 
-    /// Newest entry that still has backups, so opening History lands on
-    /// something actionable.
+    /// Newest entry that still has a backup or quarantine batch, so opening
+    /// History lands on something actionable.
     pub fn newest_backup(&self) -> Option<usize> {
-        self.backups.keys().next().copied()
+        self.backups
+            .keys()
+            .chain(self.quarantines.keys())
+            .min()
+            .copied()
     }
 
     /// Drop the memo when a reload replaces the backing history wholesale,
@@ -172,7 +239,10 @@ impl HistoryUiState {
     /// Folds a restore result back into the modal.
     pub fn on_restored(&mut self, result: Result<String, String>) {
         self.restoring = false;
+        self.quarantine_restoring = false;
+        self.purging = false;
         self.restore_armed = false;
+        self.purge_armed = false;
         match result {
             Ok(message) => {
                 self.error = None;
@@ -183,6 +253,71 @@ impl HistoryUiState {
                 self.error = Some(message);
             }
         }
+    }
+
+    /// Folds a batch restore result into the modal. The strip stays until the
+    /// worker reload reports the new manifest state.
+    pub fn on_quarantine_restored(
+        &mut self,
+        directory: PathBuf,
+        result: Result<RestoreReport, String>,
+    ) {
+        self.restoring = false;
+        self.quarantine_restoring = false;
+        self.purging = false;
+        self.restore_armed = false;
+        self.purge_armed = false;
+        self.error = None;
+        self.notice = None;
+        self.quarantine_outcome = Some(QuarantineOutcome::Restored { directory, result });
+    }
+
+    /// Folds a batch purge result into the modal. A clean purge drops the
+    /// cached summary at once, so the strip cannot outlive the batch.
+    pub fn on_quarantine_purged(
+        &mut self,
+        directory: PathBuf,
+        result: Result<PurgeReport, String>,
+    ) {
+        self.restoring = false;
+        self.quarantine_restoring = false;
+        self.purging = false;
+        self.restore_armed = false;
+        self.purge_armed = false;
+        if result.as_ref().is_ok_and(|report| !report.has_failures()) {
+            let purged = self
+                .quarantines
+                .iter()
+                .find_map(|(index, batch)| (batch.directory == directory).then_some(*index));
+            if let Some(index) = purged {
+                self.quarantines.remove(&index);
+                // A nested registry backup lived inside the batch and went
+                // with it; an external legacy backup keeps its cache.
+                let nested = self.backups.get(&index).is_some_and(|folder| {
+                    let root = rbu_core::util::normalize_path_key(&directory);
+                    let path = rbu_core::util::normalize_path_key(&folder.directory);
+                    path == root || path.starts_with(&format!("{root}\\"))
+                });
+                if nested {
+                    self.backups.remove(&index);
+                }
+            }
+        }
+        self.error = None;
+        self.notice = None;
+        self.quarantine_outcome = Some(QuarantineOutcome::Purged { directory, result });
+    }
+
+    /// The worker rejected a pending History operation before dispatch: clear
+    /// every busy and armed flag so nothing keeps spinning.
+    pub fn on_operation_failed(&mut self, message: String) {
+        self.restoring = false;
+        self.quarantine_restoring = false;
+        self.purging = false;
+        self.restore_armed = false;
+        self.purge_armed = false;
+        self.notice = None;
+        self.error = Some(message);
     }
 }
 
@@ -248,20 +383,26 @@ pub fn show(
             if state.view.is_empty() {
                 empty_state(ui, state, tokens);
             } else {
-                table(ui, history, state, tokens);
+                // Short windows lose table rows first: the strip, notice and
+                // pinned footer must all stay inside a 960x600 viewport.
+                let table_height = (ctx.content_rect().height() - 400.0).clamp(140.0, TABLE_HEIGHT);
+                table(ui, history, state, tokens, table_height);
             }
 
             if state.selected.is_some() {
                 ui.add_space(8.0);
-                backup_strip(ui, state, tokens, commands, restore_blocked);
+                details_strip(ui, history, state, tokens, commands, restore_blocked);
             }
 
-            if let Some(error) = &state.error {
+            if state.quarantine_outcome.is_some() {
                 ui.add_space(6.0);
-                notice(ui, Tone::Danger, error);
+                quarantine_outcome_notice(ui, state);
+            } else if let Some(error) = &state.error {
+                ui.add_space(6.0);
+                bounded_notice(ui, Tone::Danger, error);
             } else if let Some(message) = &state.notice {
                 ui.add_space(6.0);
-                notice(ui, Tone::Success, message);
+                bounded_notice(ui, Tone::Success, message);
             }
 
             // Pinned footer: neither action scrolls with the table.
@@ -274,6 +415,19 @@ pub fn show(
     if modal.should_close() && state.can_dismiss() {
         state.close();
     }
+}
+
+/// Keep long restore/purge notices off the pinned footer. The notice still
+/// names every conflict path, but it scrolls instead of growing without bound.
+fn bounded_notice(ui: &mut egui::Ui, tone: Tone, text: &str) {
+    egui::ScrollArea::vertical()
+        .id_salt("rbu-history-notice")
+        .max_height(72.0)
+        .auto_shrink([false, true])
+        .show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            notice(ui, tone, text);
+        });
 }
 
 fn summary(ui: &mut egui::Ui, history: &UninstallHistory, tokens: &theme::Tokens) {
@@ -314,6 +468,7 @@ fn table(
     history: &UninstallHistory,
     state: &mut HistoryUiState,
     tokens: &theme::Tokens,
+    table_height: f32,
 ) {
     let compact = ui.available_width() < 600.0;
     let (date, source, reclaimed, outcome, gap) = if compact {
@@ -367,7 +522,7 @@ fn table(
                 .striped(false)
                 .resizable(false)
                 .auto_shrink([false, true])
-                .max_scroll_height(TABLE_HEIGHT)
+                .max_scroll_height(table_height)
                 .sense(egui::Sense::click())
                 .cell_layout(Layout::left_to_right(Align::Center))
                 .column(Column::exact(date))
@@ -474,7 +629,353 @@ fn table(
                 });
         });
     if let Some(index) = clicked_row {
-        state.select(index);
+        state.select(history, index);
+    }
+}
+
+/// The strip under the table: a unified quarantine card when the selected
+/// entry's batch manifest is valid, otherwise the legacy `.reg` strip.
+fn details_strip(
+    ui: &mut egui::Ui,
+    history: &UninstallHistory,
+    state: &mut HistoryUiState,
+    tokens: &theme::Tokens,
+    commands: &Sender<GuiCommand>,
+    restore_blocked: bool,
+) {
+    let Some(index) = state.selected else {
+        return;
+    };
+    let Some(entry) = history.entries().get(index) else {
+        return;
+    };
+    let batch = state
+        .quarantines
+        .get(&index)
+        .filter(|batch| entry.quarantine_dir.as_deref() == Some(batch.directory.as_path()))
+        .cloned();
+    if let Some(batch) = batch {
+        quarantine_strip(ui, state, &batch, tokens, commands, restore_blocked);
+    } else if state.selected_backup().is_some() {
+        // A tampered or unreadable manifest keeps the legacy `.reg` backup
+        // usable, exactly as before quarantine existed.
+        backup_strip(ui, state, tokens, commands, restore_blocked);
+    } else if entry.quarantine_dir.is_some() && state.backups_ready {
+        quarantine_unavailable(ui, tokens);
+    }
+}
+
+/// The selected run has a quarantine pointer but its manifest is missing,
+/// tampered with, or unreadable: say so and offer no restore action.
+fn quarantine_unavailable(ui: &mut egui::Ui, tokens: &theme::Tokens) {
+    egui::Frame::new()
+        .fill(tokens.well)
+        .stroke(Stroke::new(1.0, tokens.border))
+        .corner_radius(CornerRadius::same(6))
+        .inner_margin(Margin::symmetric(10, 7))
+        .show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            ui.label(theme::semibold("Quarantine batch", 12.0));
+            ui.add_space(4.0);
+            notice(
+                ui,
+                Tone::Warning,
+                "This quarantine batch is unavailable: its manifest is missing or failed verification. Nothing can be restored from it.",
+            );
+        });
+}
+
+/// One quarantine batch: counts, aggregate state, and the single restore
+/// action with the same inline two-step confirmation as the legacy strip.
+fn quarantine_strip(
+    ui: &mut egui::Ui,
+    state: &mut HistoryUiState,
+    batch: &QuarantineBatch,
+    tokens: &theme::Tokens,
+    commands: &Sender<GuiCommand>,
+    restore_blocked: bool,
+) {
+    let directory = batch.directory.clone();
+    let can_restore = batch.can_restore();
+    let busy = state.restoring;
+    let blocked_tip = "Wait for the current uninstall run to finish";
+    let mut restore = false;
+    let mut purge = false;
+
+    egui::Frame::new()
+        .fill(tokens.well)
+        .stroke(Stroke::new(1.0, tokens.border))
+        .corner_radius(CornerRadius::same(6))
+        .inner_margin(Margin::symmetric(10, 7))
+        .show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            ui.horizontal(|ui| {
+                let heading = ui.label(theme::semibold("Quarantine batch", 12.0));
+                heading.on_hover_text(directory.display().to_string());
+                ui.label(
+                    RichText::new(batch.state_label())
+                        .size(11.0)
+                        .color(tokens.text_faint),
+                );
+
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if busy {
+                        ui.spinner();
+                        ui.label(
+                            RichText::new(if state.purging {
+                                "Deleting…"
+                            } else {
+                                "Restoring…"
+                            })
+                            .size(11.0)
+                            .color(tokens.text_muted),
+                        );
+                    }
+                    // Right-to-left layout: first added is rightmost. Only the
+                    // armed pair, or the idle trio, is ever on screen.
+                    if !busy && state.restore_armed {
+                        let confirm = ui
+                            .add_enabled_ui(!restore_blocked, |ui| danger_button(ui, "Confirm restore"))
+                            .inner;
+                        if confirm
+                            .on_hover_text(if restore_blocked {
+                                blocked_tip
+                            } else {
+                                "Restore every quarantined item now; existing files stay in quarantine"
+                            })
+                            .clicked()
+                        {
+                            restore = true;
+                        }
+                        if ghost_button(ui, "Keep").clicked() {
+                            state.restore_armed = false;
+                        }
+                        open_folder_button(ui, commands, &directory);
+                    } else if !busy && state.purge_armed {
+                        let confirm = ui
+                            .add_enabled_ui(!restore_blocked, |ui| danger_button(ui, "Confirm delete"))
+                            .inner;
+                        if confirm
+                            .on_hover_text(if restore_blocked {
+                                blocked_tip
+                            } else {
+                                "Permanently delete this batch; nothing can be restored afterwards"
+                            })
+                            .clicked()
+                        {
+                            purge = true;
+                        }
+                        if ghost_button(ui, "Keep").clicked() {
+                            state.purge_armed = false;
+                        }
+                        open_folder_button(ui, commands, &directory);
+                    } else {
+                        let restore_enabled = !busy && can_restore && !restore_blocked;
+                        let restore_tip = if restore_blocked {
+                            blocked_tip
+                        } else if !can_restore {
+                            "Nothing is left to restore in this batch"
+                        } else if busy {
+                            "Waiting for the current operation to finish"
+                        } else {
+                            "Restore every quarantined item; files already at their destination stay in quarantine"
+                        };
+                        let response = ui
+                            .add_enabled_ui(restore_enabled, |ui| secondary_button(ui, "Restore all"))
+                            .inner
+                            .on_hover_text(restore_tip);
+                        if response.clicked() {
+                            state.restore_armed = true;
+                            state.purge_armed = false;
+                            state.quarantine_outcome = None;
+                            state.error = None;
+                        }
+                        open_folder_button(ui, commands, &directory);
+                        let delete_enabled = !busy && !restore_blocked;
+                        let delete_tip = if restore_blocked {
+                            blocked_tip
+                        } else if busy {
+                            "Waiting for the current operation to finish"
+                        } else {
+                            "Permanently delete this batch; nothing can be restored afterwards"
+                        };
+                        let response = ui
+                            .add_enabled_ui(delete_enabled, |ui| {
+                                danger_ghost_button(ui, "Delete quarantine")
+                            })
+                            .inner
+                            .on_hover_text(delete_tip);
+                        if response.clicked() {
+                            state.purge_armed = true;
+                            state.restore_armed = false;
+                            state.quarantine_outcome = None;
+                            state.error = None;
+                        }
+                    }
+                });
+            });
+
+            ui.add_space(4.0);
+            ui.label(
+                RichText::new(&batch.summary)
+                    .size(11.0)
+                    .color(tokens.text_muted),
+            );
+            if batch.recycle_bin > 0 {
+                ui.add_space(2.0);
+                let message = if batch.recycle_bin == 1 {
+                    "1 item went to the Recycle Bin and cannot be restored from this batch."
+                        .to_owned()
+                } else {
+                    format!(
+                        "{} items went to the Recycle Bin and cannot be restored from this batch.",
+                        batch.recycle_bin
+                    )
+                };
+                ui.label(
+                    RichText::new(message)
+                        .size(11.0)
+                        .color(tokens.text_faint),
+                );
+            }
+        });
+
+    if restore && !restore_blocked && !state.restoring {
+        state.restoring = true;
+        state.quarantine_restoring = true;
+        state.restore_armed = false;
+        state.purge_armed = false;
+        if commands
+            .send(GuiCommand::RestoreQuarantine {
+                directory: directory.clone(),
+            })
+            .is_err()
+        {
+            state.restoring = false;
+            state.quarantine_restoring = false;
+            state.error = Some("The engine worker is not running".to_owned());
+        }
+    }
+    if purge && !restore_blocked && !state.restoring {
+        state.restoring = true;
+        state.purging = true;
+        state.restore_armed = false;
+        state.purge_armed = false;
+        if commands
+            .send(GuiCommand::PurgeQuarantine { directory })
+            .is_err()
+        {
+            state.restoring = false;
+            state.purging = false;
+            state.error = Some("The engine worker is not running".to_owned());
+        }
+    }
+}
+
+fn open_folder_button(ui: &mut egui::Ui, commands: &Sender<GuiCommand>, directory: &Path) {
+    if secondary_button(ui, "Open folder")
+        .on_hover_text("Open the quarantine batch folder in Explorer")
+        .clicked()
+    {
+        let _ = commands.send(GuiCommand::OpenFolder {
+            path: directory.to_path_buf(),
+        });
+    }
+}
+
+/// Renders the structured batch result that outlives the worker cache reload.
+fn quarantine_outcome_notice(ui: &mut egui::Ui, state: &HistoryUiState) {
+    let Some(outcome) = &state.quarantine_outcome else {
+        return;
+    };
+    match outcome {
+        QuarantineOutcome::Restored { result, .. } => match result {
+            Ok(report) => {
+                let (tone, message) = restore_notice(report);
+                bounded_notice(ui, tone, &message);
+            }
+            Err(message) => bounded_notice(
+                ui,
+                Tone::Danger,
+                &format!("Could not restore this quarantine batch: {message}"),
+            ),
+        },
+        QuarantineOutcome::Purged { result, .. } => match result {
+            Ok(report) => {
+                let (tone, message) = purge_notice(report);
+                bounded_notice(ui, tone, &message);
+            }
+            Err(message) => bounded_notice(
+                ui,
+                Tone::Danger,
+                &format!("Could not delete this quarantine batch: {message}"),
+            ),
+        },
+    }
+}
+
+/// Message and tone for a restore report: counts every category, names every
+/// `ConflictExists` path that was safely kept in quarantine, and never claims
+/// a failed item was restored.
+fn restore_notice(report: &RestoreReport) -> (Tone, String) {
+    let mut message = format!(
+        "Restored {} file(s), {} registry backup(s), {} startup item(s).",
+        report.files_restored, report.registry_restored, report.startup_restored
+    );
+    if report.files_in_recycle_bin > 0 {
+        message.push_str(&format!(
+            " {} Recycle Bin item(s) cannot be restored from this batch.",
+            report.files_in_recycle_bin
+        ));
+    }
+    let conflicts: Vec<&str> = report
+        .errors
+        .iter()
+        .filter(|error| error.reason == RestoreErrorReason::ConflictExists)
+        .map(|error| error.path.as_str())
+        .collect();
+    let other = report.errors.len() - conflicts.len();
+    if !conflicts.is_empty() {
+        message.push_str(&format!(
+            " {} item(s) already exist at the destination and were kept in quarantine: {}.",
+            conflicts.len(),
+            conflicts.join("; ")
+        ));
+    }
+    if other > 0 {
+        message.push_str(&format!(
+            " {} other item(s) could not be restored; the batch was kept.",
+            other
+        ));
+    }
+    let tone = if report.has_failures() {
+        Tone::Warning
+    } else {
+        Tone::Success
+    };
+    (tone, message)
+}
+
+fn purge_notice(report: &PurgeReport) -> (Tone, String) {
+    if report.has_failures() {
+        (
+            Tone::Danger,
+            format!(
+                "Deleted {} file(s), {} registry backup(s), {} startup item(s). {} item(s) could not be deleted; the batch was kept so you can try again.",
+                report.files_purged,
+                report.registry_purged,
+                report.startup_purged,
+                report.errors.len()
+            ),
+        )
+    } else {
+        (
+            Tone::Success,
+            format!(
+                "Permanently deleted {} file(s), {} registry backup(s), {} startup item(s) from this batch.",
+                report.files_purged, report.registry_purged, report.startup_purged
+            ),
+        )
     }
 }
 
@@ -863,11 +1364,13 @@ fn footer(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::state::history::test_fixture;
     use crate::state::settings::ThemeSetting;
     use crate::test_support::{
-        clipped_text, hairline_rects, is_opaque, paint, rects_with_radius, text_color, texts,
-        THEMES,
+        clipped_text, contrast_ratio, hairline_rects, is_opaque, paint, rects_with_radius,
+        text_color, text_runs, texts, THEMES,
     };
+    use rbu_core::quarantine::{BatchState, RestoreCategory, RestoreItemError};
     use std::path::Path;
 
     fn entry(
@@ -920,8 +1423,18 @@ mod tests {
         history: &mut UninstallHistory,
         state: &mut HistoryUiState,
     ) -> Vec<egui::epaint::ClippedShape> {
+        paint_modal_at(900.0, 760.0, theme, history, state)
+    }
+
+    fn paint_modal_at(
+        width: f32,
+        height: f32,
+        theme: ThemeSetting,
+        history: &mut UninstallHistory,
+        state: &mut HistoryUiState,
+    ) -> Vec<egui::epaint::ClippedShape> {
         let (commands, _commands_rx) = std::sync::mpsc::channel();
-        paint(900.0, 760.0, theme, |ui| {
+        paint(width, height, theme, |ui| {
             super::show(ui.ctx(), state, history, &commands, false);
         })
     }
@@ -983,8 +1496,8 @@ mod tests {
         (history, backup)
     }
 
-    /// Simulates the worker snapshot: enumerates folders here (test-only) and
-    /// hands the result to the modal exactly as `HistoryLoaded` would.
+    /// Simulates the worker snapshot: enumerates folders/manifests here
+    /// (test-only) and hands the result to the modal as `HistoryLoaded` would.
     fn install_cache(state: &mut HistoryUiState, history: &UninstallHistory) {
         let backups = history
             .entries()
@@ -996,7 +1509,8 @@ mod tests {
                     .map(|folder| (index, folder))
             })
             .collect();
-        state.install_backups(backups);
+        let quarantines = crate::state::history::quarantine_cache(history.entries());
+        state.install_cache(history, backups, quarantines);
     }
 
     /// Painted audit of the populated modal in both themes: 680px radius-10 card,
@@ -1325,7 +1839,7 @@ mod tests {
 
         // Selecting a run with no backups drops the strip instead of acting on
         // the previous run's folder.
-        state.select(1);
+        state.select(&history, 1);
         assert_eq!(state.selected, None);
         assert!(state.selected_backup().is_none());
         let shapes = paint_modal(ThemeSetting::Dark, &mut history, &mut state);
@@ -1365,7 +1879,7 @@ mod tests {
 
         // The worker's fresh snapshot (folder gone) prunes the selection.
         state.restore_armed = true;
-        state.install_backups(BTreeMap::new());
+        state.install_cache(&history, BTreeMap::new(), BTreeMap::new());
         assert_eq!(state.selected, None);
         assert!(!state.restore_armed);
         assert!(state.selected_backup().is_none());
@@ -1519,5 +2033,771 @@ mod tests {
             );
             assert!(card.right() - track.right() >= 2.0);
         }
+    }
+
+    const VIEWPORTS: [(f32, f32); 2] = [(1280.0, 800.0), (960.0, 600.0)];
+
+    /// A history whose only entry owns a valid active quarantine batch.
+    /// The batch also holds a verified nested `.reg` backup, so the unified
+    /// strip must win over the legacy registry controls.
+    fn with_quarantine(dir: &Path) -> (UninstallHistory, PathBuf) {
+        let batch = test_fixture::write_batch(&dir.join("quarantine"), BatchState::Active);
+        let backup = batch.join("registry-backup");
+        std::fs::create_dir_all(&backup).unwrap();
+        std::fs::write(backup.join("key-1.reg"), b"Windows Registry Editor").unwrap();
+        std::fs::write(backup.join("key-2.reg"), b"Windows Registry Editor").unwrap();
+        write_manifest(&backup);
+        let mut history = empty(dir);
+        history
+            .record(vec![UninstallHistoryEntry {
+                backup_dir: Some(backup),
+                quarantine_dir: Some(batch.clone()),
+                ..entry(
+                    "Ghost App",
+                    1_700_000_000,
+                    3_072,
+                    RemovalOutcome::Uninstalled,
+                )
+            }])
+            .unwrap();
+        (history, batch)
+    }
+
+    fn assert_fits(shapes: &[egui::epaint::ClippedShape], width: f32, height: f32) {
+        let clipped = clipped_text(shapes);
+        assert!(clipped.is_empty(), "modal text is clipped: {clipped:?}");
+        for (text, rect) in texts(shapes) {
+            assert!(
+                rect.left() >= -0.5
+                    && rect.right() <= width + 0.5
+                    && rect.top() >= -0.5
+                    && rect.bottom() <= height + 0.5,
+                "{text:?} paints outside the {width}x{height} viewport: {rect:?}"
+            );
+        }
+    }
+
+    /// WCAG AA for every text/background pair the History strip and notices use.
+    fn assert_history_contrast(tokens: &theme::Tokens, label: &str) {
+        for (name, fg, bg) in [
+            ("text on well", tokens.text, tokens.well),
+            ("muted on well", tokens.text_muted, tokens.well),
+            ("faint on well", tokens.text_faint, tokens.well),
+            ("text on surface", tokens.text, tokens.surface),
+            ("success notice", tokens.success, tokens.success_soft),
+            ("warning notice", tokens.warning, tokens.warning_soft),
+            ("danger notice", tokens.danger, tokens.danger_soft),
+        ] {
+            let ratio = contrast_ratio(fg, bg);
+            assert!(
+                ratio >= 4.5,
+                "{label}: {name} contrast {ratio:.2} is below 4.5"
+            );
+        }
+    }
+
+    fn partial_conflict_report() -> RestoreReport {
+        RestoreReport {
+            files_restored: 1,
+            files_conflicted: 2,
+            files_in_recycle_bin: 1,
+            registry_restored: 1,
+            startup_restored: 1,
+            errors: vec![
+                RestoreItemError {
+                    category: RestoreCategory::File,
+                    id: "file-0002".to_owned(),
+                    path: r"C:\Program Files (x86)\Example Corporation\Ghost App\data\resources\ghost.bin".to_owned(),
+                    reason: RestoreErrorReason::ConflictExists,
+                    message: "destination exists".to_owned(),
+                },
+                RestoreItemError {
+                    category: RestoreCategory::File,
+                    id: "dir-0001".to_owned(),
+                    path: r"C:\Users\someuser\AppData\Local\Packages\ExampleCorporation.GhostApp_8wekyb3d8bbwe\LocalState\ghost.db".to_owned(),
+                    reason: RestoreErrorReason::ConflictExists,
+                    message: "destination exists".to_owned(),
+                },
+            ],
+        }
+    }
+
+    struct Harness {
+        ctx: egui::Context,
+        commands: Sender<GuiCommand>,
+        rx: std::sync::mpsc::Receiver<GuiCommand>,
+        width: f32,
+        height: f32,
+    }
+
+    impl Harness {
+        fn new(theme: ThemeSetting, width: f32, height: f32) -> Self {
+            let ctx = egui::Context::default();
+            crate::theme::install_fonts(&ctx);
+            let mut applied_theme = None;
+            let mut applied_dark = None;
+            crate::theme::apply(&ctx, theme, &mut applied_theme, &mut applied_dark);
+            let active = ctx.theme();
+            let mut style = (*ctx.style_of(active)).clone();
+            style.animation_time = 0.0;
+            ctx.set_style_of(active, style);
+            let (commands, rx) = std::sync::mpsc::channel();
+            Self {
+                ctx,
+                commands,
+                rx,
+                width,
+                height,
+            }
+        }
+
+        fn frame_blocked(
+            &self,
+            history: &mut UninstallHistory,
+            state: &mut HistoryUiState,
+            events: Vec<egui::Event>,
+            restore_blocked: bool,
+        ) -> Vec<egui::epaint::ClippedShape> {
+            let mut input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(self.width, self.height),
+                )),
+                events,
+                ..Default::default()
+            };
+            input
+                .viewports
+                .entry(input.viewport_id)
+                .or_default()
+                .native_pixels_per_point = Some(1.0);
+            let commands = self.commands.clone();
+            self.ctx
+                .run_ui(input, |ui| {
+                    super::show(ui.ctx(), state, history, &commands, restore_blocked);
+                })
+                .shapes
+        }
+
+        fn frame(
+            &self,
+            history: &mut UninstallHistory,
+            state: &mut HistoryUiState,
+        ) -> Vec<egui::epaint::ClippedShape> {
+            self.frame_blocked(history, state, vec![], false)
+        }
+
+        fn click_blocked(
+            &self,
+            history: &mut UninstallHistory,
+            state: &mut HistoryUiState,
+            label: &str,
+            restore_blocked: bool,
+        ) -> Vec<egui::epaint::ClippedShape> {
+            let _ = self.frame_blocked(history, state, vec![], restore_blocked);
+            let shapes = self.frame_blocked(history, state, vec![], restore_blocked);
+            let pos = texts(&shapes)
+                .into_iter()
+                .find(|(text, _)| text == label)
+                .unwrap_or_else(|| panic!("{label:?} is not painted"))
+                .1
+                .center();
+            let button = |pressed| egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            };
+            for events in [
+                vec![egui::Event::PointerMoved(pos)],
+                vec![button(true)],
+                vec![button(false)],
+                vec![],
+            ] {
+                self.frame_blocked(history, state, events, restore_blocked);
+            }
+            self.frame_blocked(history, state, vec![], restore_blocked)
+        }
+
+        fn click(
+            &self,
+            history: &mut UninstallHistory,
+            state: &mut HistoryUiState,
+            label: &str,
+        ) -> Vec<egui::epaint::ClippedShape> {
+            self.click_blocked(history, state, label, false)
+        }
+
+        fn take_commands(&self) -> Vec<GuiCommand> {
+            let mut commands = Vec::new();
+            while let Ok(command) = self.rx.try_recv() {
+                commands.push(command);
+            }
+            commands
+        }
+    }
+
+    fn has_label(shapes: &[egui::epaint::ClippedShape], label: &str) -> bool {
+        texts(shapes).iter().any(|(text, _)| text == label)
+    }
+
+    fn has_text(shapes: &[egui::epaint::ClippedShape], needle: &str) -> bool {
+        texts(shapes).iter().any(|(text, _)| text.contains(needle))
+    }
+
+    /// Active mixed batch: counts, actions, recycle-bin note, AA contrast and
+    /// zero clipping at both viewports in both themes.
+    #[test]
+    fn quarantine_strip_paints_counts_actions_and_fits_both_viewports() {
+        for theme_setting in THEMES {
+            let tokens = theme::tokens_for(theme_setting == ThemeSetting::Dark);
+            assert_history_contrast(tokens, &format!("{theme_setting:?}"));
+            for (width, height) in VIEWPORTS {
+                let dir = tempfile::tempdir().unwrap();
+                let (mut history, _batch) = with_quarantine(dir.path());
+                let mut state = HistoryUiState {
+                    open: true,
+                    ..HistoryUiState::default()
+                };
+                install_cache(&mut state, &history);
+                let shapes = paint_modal_at(width, height, theme_setting, &mut history, &mut state);
+                let painted = texts(&shapes);
+                let has = |label: &str| painted.iter().any(|(text, _)| text == label);
+
+                assert_eq!(state.selected, Some(0));
+                assert!(
+                    state.has_backup(0),
+                    "the nested backup is cached, so hiding its controls proves priority"
+                );
+                for label in [
+                    "Quarantine batch",
+                    "Active",
+                    "2 files · 1 folder · 1 registry backup · 1 startup item · 14.0 KB",
+                    "Restore all",
+                    "Open folder",
+                    "Delete quarantine",
+                    "1 item went to the Recycle Bin and cannot be restored from this batch.",
+                ] {
+                    assert!(
+                        has(label),
+                        "{theme_setting:?} {width}x{height}: {label:?} is not painted"
+                    );
+                }
+                assert!(
+                    !painted
+                        .iter()
+                        .any(|(text, _)| text == "Restore .reg" || text == "Registry backup"),
+                    "{theme_setting:?} {width}x{height}: legacy controls shown beside quarantine"
+                );
+                assert_fits(&shapes, width, height);
+            }
+        }
+    }
+
+    /// A legacy `.reg`-only entry keeps the original strip untouched.
+    #[test]
+    fn legacy_reg_strip_is_unchanged_at_both_viewports() {
+        for theme_setting in THEMES {
+            for (width, height) in VIEWPORTS {
+                let dir = tempfile::tempdir().unwrap();
+                let (mut history, _backup) = with_backup(dir.path());
+                let mut state = HistoryUiState {
+                    open: true,
+                    ..HistoryUiState::default()
+                };
+                install_cache(&mut state, &history);
+                let shapes = paint_modal_at(width, height, theme_setting, &mut history, &mut state);
+                assert_eq!(state.selected, Some(0));
+                for label in [
+                    "Registry backup",
+                    "Restore .reg",
+                    "Open backup",
+                    "2 .reg files",
+                ] {
+                    assert!(
+                        has_label(&shapes, label),
+                        "{theme_setting:?} {width}x{height}: {label:?} is missing"
+                    );
+                }
+                assert!(!has_text(&shapes, "Quarantine batch"));
+                assert!(!has_label(&shapes, "Restore all"));
+                assert_fits(&shapes, width, height);
+            }
+        }
+    }
+
+    /// A partial restore names every conflicting path, keeps the warning tone,
+    /// and survives the cache reload that flips the batch to Partially restored.
+    #[test]
+    fn partial_conflict_notice_names_every_path_and_survives_reload() {
+        let report = partial_conflict_report();
+        let (expected_tone, expected_message) = super::restore_notice(&report);
+        assert_eq!(expected_tone, Tone::Warning);
+        for theme_setting in THEMES {
+            let tokens = theme::tokens_for(theme_setting == ThemeSetting::Dark);
+            for (width, height) in VIEWPORTS {
+                let dir = tempfile::tempdir().unwrap();
+                let (mut history, batch) = with_quarantine(dir.path());
+                let mut state = HistoryUiState {
+                    open: true,
+                    ..HistoryUiState::default()
+                };
+                install_cache(&mut state, &history);
+                state.on_quarantine_restored(batch.clone(), Ok(report.clone()));
+                let shapes = paint_modal_at(width, height, theme_setting, &mut history, &mut state);
+                let message = &expected_message;
+                for needle in [
+                    "Restored 1 file(s), 1 registry backup(s), 1 startup item(s).",
+                    r"C:\Program Files (x86)\Example Corporation\Ghost App\data\resources\ghost.bin",
+                    r"C:\Users\someuser\AppData\Local\Packages\ExampleCorporation.GhostApp_8wekyb3d8bbwe\LocalState\ghost.db",
+                    "already exist at the destination and were kept in quarantine",
+                    "Recycle Bin",
+                ] {
+                    assert!(
+                        message.contains(needle),
+                        "notice is missing {needle:?}: {message}"
+                    );
+                }
+                let runs = text_runs(&shapes, message);
+                assert_eq!(
+                    runs.len(),
+                    1,
+                    "{theme_setting:?}: conflict notice not painted"
+                );
+                assert!(
+                    runs[0].is_exactly(tokens.warning),
+                    "{theme_setting:?}: conflict notice is not warning-toned: {:?}",
+                    runs[0]
+                );
+                // Reload after the worker re-inspects the now-partial manifest.
+                test_fixture::write_batch(
+                    &dir.path().join("quarantine"),
+                    BatchState::PartiallyRestored,
+                );
+                install_cache(&mut state, &history);
+                let shapes = paint_modal_at(width, height, theme_setting, &mut history, &mut state);
+                assert!(has_label(&shapes, "Partially restored"));
+                assert!(has_label(&shapes, "Restore all"));
+                assert!(has_label(&shapes, "Delete quarantine"));
+                assert!(
+                    text_runs(&shapes, message).len() == 1,
+                    "the restore notice must survive the reload"
+                );
+                assert_fits(&shapes, width, height);
+            }
+        }
+    }
+
+    #[test]
+    fn many_long_conflict_paths_scroll_without_pushing_the_footer_off_960x600() {
+        let mut report = partial_conflict_report();
+        report.errors = (0..4)
+            .map(|index| RestoreItemError {
+                category: RestoreCategory::File,
+                id: format!("file-{index:04}"),
+                path: format!(
+                    r"C:\Users\someuser\AppData\Local\Packages\ExampleCorporation.GhostApp_8wekyb3d8bbwe\LocalState\deeply\nested\folder-{index}\ghost-data-file-with-a-long-name.bin"
+                ),
+                reason: RestoreErrorReason::ConflictExists,
+                message: "destination exists".to_owned(),
+            })
+            .collect();
+        report.files_conflicted = 4;
+        let (_, message) = super::restore_notice(&report);
+        for index in 0..4 {
+            assert!(message.contains(&format!("folder-{index}")));
+        }
+        for theme_setting in THEMES {
+            let dir = tempfile::tempdir().unwrap();
+            let (mut history, batch) = with_quarantine(dir.path());
+            let mut state = HistoryUiState {
+                open: true,
+                ..HistoryUiState::default()
+            };
+            install_cache(&mut state, &history);
+            state.on_quarantine_restored(batch.clone(), Ok(report.clone()));
+            let shapes = paint_modal_at(960.0, 600.0, theme_setting, &mut history, &mut state);
+            assert!(has_text(&shapes, &message));
+            assert!(has_label(&shapes, "Close"));
+            assert!(has_label(&shapes, "Clear history"));
+            assert_fits(&shapes, 960.0, 600.0);
+        }
+    }
+
+    #[test]
+    fn synthetic_cleanup_only_history_entry_is_selectable() {
+        let dir = tempfile::tempdir().unwrap();
+        let batch = test_fixture::write_batch(&dir.path().join("quarantine"), BatchState::Active);
+        let mut history =
+            UninstallHistory::load_for_test(dir.path().join("uninstall-history.json"));
+        history
+            .record(vec![UninstallHistoryEntry {
+                display_name: "Leftover cleanup".to_owned(),
+                timestamp: 1_700_000_000,
+                publisher: None,
+                version: None,
+                source: "Leftovers".to_owned(),
+                reclaimed_bytes: 0,
+                outcome: RemovalOutcome::PartialCleanup,
+                backup_dir: None,
+                quarantine_dir: Some(batch.clone()),
+                ..Default::default()
+            }])
+            .unwrap();
+        let mut state = HistoryUiState {
+            open: true,
+            ..HistoryUiState::default()
+        };
+        install_cache(&mut state, &history);
+        state.select(&history, 0);
+        assert_eq!(state.selected, Some(0));
+        assert!(state.selected_quarantine().is_some());
+        let shapes = paint_modal(ThemeSetting::Dark, &mut history, &mut state);
+        assert!(has_text(&shapes, "Leftover cleanup"));
+        assert!(has_label(&shapes, "Restore all"));
+    }
+
+    /// Click-driven two-step restore/purge: first click arms, Keep cancels,
+    /// confirmation dispatches once, and busy disables further clicks.
+    #[test]
+    fn quarantine_actions_arm_cancel_confirm_and_lock_while_busy() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut history, batch) = with_quarantine(dir.path());
+        let mut state = HistoryUiState {
+            open: true,
+            ..HistoryUiState::default()
+        };
+        install_cache(&mut state, &history);
+        let harness = Harness::new(ThemeSetting::Light, 1280.0, 800.0);
+        let _ = harness.frame(&mut history, &mut state);
+        assert_eq!(state.selected, Some(0));
+
+        // Delete: first click only arms; Keep cancels without a command.
+        let _ = harness.click(&mut history, &mut state, "Delete quarantine");
+        assert!(state.purge_armed);
+        assert!(!state.restore_armed);
+        assert!(harness.take_commands().is_empty(), "arming must not purge");
+        let shapes = harness.frame(&mut history, &mut state);
+        assert!(has_label(&shapes, "Confirm delete"));
+        assert!(has_label(&shapes, "Keep"));
+        assert!(!has_label(&shapes, "Delete quarantine"));
+        let _ = harness.click(&mut history, &mut state, "Keep");
+        assert!(!state.purge_armed);
+        assert!(harness.take_commands().is_empty());
+        let shapes = harness.frame(&mut history, &mut state);
+        assert!(has_label(&shapes, "Delete quarantine"));
+
+        // Restore: arm, cancel, arm again and confirm.
+        let _ = harness.click(&mut history, &mut state, "Restore all");
+        assert!(state.restore_armed);
+        assert!(
+            harness.take_commands().is_empty(),
+            "arming must not restore"
+        );
+        let shapes = harness.frame(&mut history, &mut state);
+        assert!(has_label(&shapes, "Confirm restore"));
+        assert!(has_label(&shapes, "Keep"));
+        assert!(!has_label(&shapes, "Restore all"));
+        let _ = harness.click(&mut history, &mut state, "Keep");
+        assert!(!state.restore_armed);
+
+        let _ = harness.click(&mut history, &mut state, "Restore all");
+        let _ = harness.click(&mut history, &mut state, "Confirm restore");
+        let commands = harness.take_commands();
+        assert_eq!(commands.len(), 1, "confirm dispatches exactly one restore");
+        match &commands[0] {
+            GuiCommand::RestoreQuarantine { directory } => assert_eq!(directory, &batch),
+            _ => panic!("expected RestoreQuarantine"),
+        }
+        assert!(state.restoring && state.quarantine_restoring);
+        assert!(!state.restore_armed);
+        let shapes = harness.frame(&mut history, &mut state);
+        assert!(has_label(&shapes, "Restoring…"));
+        assert!(!has_label(&shapes, "Confirm restore"));
+        // Busy: Restore all is painted but disabled, so clicking it is inert.
+        let _ = harness.click(&mut history, &mut state, "Restore all");
+        assert!(!state.restore_armed);
+        assert!(
+            harness.take_commands().is_empty(),
+            "busy must not re-dispatch"
+        );
+
+        state.on_quarantine_restored(
+            batch.clone(),
+            Ok(RestoreReport {
+                files_restored: 2,
+                registry_restored: 1,
+                ..RestoreReport::default()
+            }),
+        );
+        assert!(!state.restoring && !state.quarantine_restoring);
+        let shapes = harness.frame(&mut history, &mut state);
+        assert!(!has_label(&shapes, "Restoring…"));
+        assert!(has_text(
+            &shapes,
+            "Restored 2 file(s), 1 registry backup(s), 0 startup item(s)."
+        ));
+
+        // Delete: confirm dispatches, busy locks, clean purge clears the strip.
+        let _ = harness.click(&mut history, &mut state, "Delete quarantine");
+        let _ = harness.click(&mut history, &mut state, "Confirm delete");
+        let commands = harness.take_commands();
+        assert_eq!(commands.len(), 1, "confirm dispatches exactly one purge");
+        match &commands[0] {
+            GuiCommand::PurgeQuarantine { directory } => assert_eq!(directory, &batch),
+            _ => panic!("expected PurgeQuarantine"),
+        }
+        assert!(state.restoring && state.purging);
+        let shapes = harness.frame(&mut history, &mut state);
+        assert!(has_label(&shapes, "Deleting…"));
+        state.on_quarantine_purged(
+            batch.clone(),
+            Ok(rbu_core::quarantine::PurgeReport {
+                files_purged: 3,
+                registry_purged: 1,
+                startup_purged: 1,
+                errors: Vec::new(),
+            }),
+        );
+        // What app/events.rs does on a clean purge: clear the pointer, prune,
+        // then reload the history.
+        assert_eq!(history.clear_quarantine_dir(&batch).unwrap(), 1);
+        state.prune_selection(&history);
+        assert_eq!(
+            state.selected, None,
+            "a purged entry must not stay selected"
+        );
+        assert!(state.selected_quarantine().is_none());
+        let shapes = harness.frame(&mut history, &mut state);
+        assert!(!has_text(&shapes, "Quarantine batch"));
+        assert!(!has_label(&shapes, "Delete quarantine"));
+        assert!(!has_label(&shapes, "Restore all"));
+        let message = "Permanently deleted 3 file(s), 1 registry backup(s), 1 startup item(s) from this batch.";
+        assert!(
+            text_runs(&shapes, message).len() == 1,
+            "clean purge keeps its success notice"
+        );
+    }
+
+    /// While a run is active both destructive actions stay visible, disabled,
+    /// and a batch that is already fully restored cannot arm.
+    #[test]
+    fn quarantine_actions_are_disabled_during_a_run_and_after_restore() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut history, _batch) = with_quarantine(dir.path());
+        let mut state = HistoryUiState {
+            open: true,
+            ..HistoryUiState::default()
+        };
+        install_cache(&mut state, &history);
+        let harness = Harness::new(ThemeSetting::Dark, 960.0, 600.0);
+        let _ = harness.frame_blocked(&mut history, &mut state, vec![], true);
+        let shapes = harness.frame_blocked(&mut history, &mut state, vec![], true);
+        for label in [
+            "Quarantine batch",
+            "Restore all",
+            "Open folder",
+            "Delete quarantine",
+        ] {
+            assert!(has_label(&shapes, label), "blocked strip hides {label:?}");
+        }
+        let _ = harness.click_blocked(&mut history, &mut state, "Restore all", true);
+        let _ = harness.click_blocked(&mut history, &mut state, "Delete quarantine", true);
+        assert!(!state.restore_armed && !state.purge_armed);
+        assert!(harness.take_commands().is_empty());
+        assert_fits(&shapes, 960.0, 600.0);
+
+        let restored_dir = tempfile::tempdir().unwrap();
+        let batch = test_fixture::write_batch(
+            &restored_dir.path().join("quarantine"),
+            BatchState::Restored,
+        );
+        let mut restored = empty(restored_dir.path());
+        restored
+            .record(vec![UninstallHistoryEntry {
+                quarantine_dir: Some(batch),
+                ..entry(
+                    "Restored App",
+                    1_700_000_000,
+                    0,
+                    RemovalOutcome::Uninstalled,
+                )
+            }])
+            .unwrap();
+        let mut restored_state = HistoryUiState {
+            open: true,
+            ..HistoryUiState::default()
+        };
+        install_cache(&mut restored_state, &restored);
+        let harness = Harness::new(ThemeSetting::Light, 960.0, 600.0);
+        let _ = harness.frame(&mut restored, &mut restored_state);
+        let shapes = harness.frame(&mut restored, &mut restored_state);
+        assert!(has_label(&shapes, "Restored"));
+        assert_eq!(
+            restored_state
+                .selected_quarantine()
+                .map(|b| b.can_restore()),
+            Some(false)
+        );
+        let _ = harness.click(&mut restored, &mut restored_state, "Restore all");
+        assert!(!restored_state.restore_armed, "Restored batch cannot arm");
+        assert!(harness.take_commands().is_empty());
+    }
+
+    /// Quarantine-only rows are selectable before caches finish, survive the
+    /// cache install, and show why when the manifest is unavailable.
+    #[test]
+    fn quarantine_only_entry_selects_before_cache_and_explains_unavailable_batch() {
+        let dir = tempfile::tempdir().unwrap();
+        let newer = test_fixture::write_batch(&dir.path().join("newer"), BatchState::Active);
+        let older = test_fixture::write_batch(&dir.path().join("older"), BatchState::Active);
+        let mut history = empty(dir.path());
+        // record() reverses, so the last entry becomes row 0.
+        history
+            .record(vec![
+                UninstallHistoryEntry {
+                    quarantine_dir: Some(older.clone()),
+                    ..entry("Older Batch", 1_700_000_000, 0, RemovalOutcome::Uninstalled)
+                },
+                UninstallHistoryEntry {
+                    quarantine_dir: Some(newer.clone()),
+                    ..entry("Newer Batch", 1_700_000_100, 0, RemovalOutcome::Uninstalled)
+                },
+                entry("Plain Tool", 1_700_000_200, 0, RemovalOutcome::Uninstalled),
+            ])
+            .unwrap();
+        // Rows: 0 Plain Tool, 1 Newer Batch, 2 Older Batch.
+        let mut state = HistoryUiState {
+            open: true,
+            preselected: true,
+            ..HistoryUiState::default()
+        };
+        state.select(&history, 1);
+        assert_eq!(
+            state.selected,
+            Some(1),
+            "quarantine row selects before cache"
+        );
+        state.select(&history, 0);
+        assert_eq!(
+            state.selected, None,
+            "row without backups or batch clears it"
+        );
+        state.select(&history, 1);
+        install_cache(&mut state, &history);
+        assert_eq!(
+            state.selected,
+            Some(1),
+            "cache install must not drop a quarantine-only selection"
+        );
+        let shapes = paint_modal(ThemeSetting::Light, &mut history, &mut state);
+        assert!(has_label(&shapes, "Quarantine batch"));
+        assert!(has_label(&shapes, "Restore all"));
+
+        // A fresh cache without the manifest keeps the row selected and shows
+        // an explicit unavailable note instead of a restore button.
+        state.install_cache(&history, BTreeMap::new(), BTreeMap::new());
+        assert_eq!(state.selected, Some(1));
+        let shapes = paint_modal(ThemeSetting::Light, &mut history, &mut state);
+        assert!(has_text(
+            &shapes,
+            "This quarantine batch is unavailable: its manifest is missing or failed verification."
+        ));
+        assert!(!has_label(&shapes, "Restore all"));
+        assert!(!has_label(&shapes, "Delete quarantine"));
+        assert!(!has_label(&shapes, "Restore .reg"));
+    }
+
+    /// An unreadable manifest falls back to a still-valid legacy `.reg` backup.
+    #[test]
+    fn invalid_manifest_falls_back_to_legacy_reg_strip() {
+        let dir = tempfile::tempdir().unwrap();
+        let backup = dir.path().join("backups").join("gui-uninstall-1700000000");
+        std::fs::create_dir_all(&backup).unwrap();
+        std::fs::write(backup.join("key-1.reg"), b"Windows Registry Editor").unwrap();
+        std::fs::write(backup.join("key-2.reg"), b"Windows Registry Editor").unwrap();
+        write_manifest(&backup);
+        let mut batch =
+            test_fixture::write_batch(&dir.path().join("quarantine"), BatchState::Active);
+        std::fs::write(batch.join("manifest.json"), b"{not json").unwrap();
+        batch.push("manifest.json");
+        let batch_dir = batch.parent().unwrap();
+        let mut history = empty(dir.path());
+        history
+            .record(vec![UninstallHistoryEntry {
+                backup_dir: Some(backup),
+                quarantine_dir: Some(batch_dir.to_path_buf()),
+                ..entry("Ghost App", 1_700_000_000, 0, RemovalOutcome::Uninstalled)
+            }])
+            .unwrap();
+        let mut state = HistoryUiState {
+            open: true,
+            ..HistoryUiState::default()
+        };
+        install_cache(&mut state, &history);
+        let shapes = paint_modal(ThemeSetting::Light, &mut history, &mut state);
+        assert_eq!(state.selected, Some(0));
+        assert!(has_label(&shapes, "Registry backup"));
+        assert!(has_label(&shapes, "Restore .reg"));
+        assert!(has_label(&shapes, "Open backup"));
+        assert!(!has_text(&shapes, "Quarantine batch"));
+        assert!(!has_label(&shapes, "Restore all"));
+    }
+
+    /// Restore/purge errors and partial purges keep the strip and never claim
+    /// success; failed purge leaves the batch actionable for retry.
+    #[test]
+    fn quarantine_error_and_partial_purge_notices_keep_the_strip() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut history, batch) = with_quarantine(dir.path());
+        let mut state = HistoryUiState {
+            open: true,
+            ..HistoryUiState::default()
+        };
+        install_cache(&mut state, &history);
+
+        state.on_quarantine_restored(batch.clone(), Err("manifest is missing".to_owned()));
+        assert!(!state.restoring && !state.quarantine_restoring);
+        let shapes = paint_modal(ThemeSetting::Dark, &mut history, &mut state);
+        assert!(has_text(
+            &shapes,
+            "Could not restore this quarantine batch: manifest is missing"
+        ));
+        assert!(!has_text(&shapes, "Restored "));
+        assert!(has_label(&shapes, "Restore all"));
+
+        let partial = rbu_core::quarantine::PurgeReport {
+            files_purged: 1,
+            registry_purged: 0,
+            startup_purged: 0,
+            errors: vec![RestoreItemError {
+                category: RestoreCategory::File,
+                id: "file-0002".to_owned(),
+                path: r"C:\Program Files\Ghost\data.bin".to_owned(),
+                reason: RestoreErrorReason::Locked,
+                message: "file is in use".to_owned(),
+            }],
+        };
+        state.on_quarantine_purged(batch.clone(), Ok(partial));
+        assert!(!state.restoring && !state.purging);
+        assert!(
+            state.selected_quarantine().is_some(),
+            "a partial purge keeps the batch and its summary"
+        );
+        let shapes = paint_modal(ThemeSetting::Dark, &mut history, &mut state);
+        assert!(has_text(
+            &shapes,
+            "1 item(s) could not be deleted; the batch was kept"
+        ));
+        assert!(has_label(&shapes, "Delete quarantine"));
+        assert!(has_label(&shapes, "Restore all"));
+
+        state.on_quarantine_purged(batch, Err("directory is gone".to_owned()));
+        let shapes = paint_modal(ThemeSetting::Dark, &mut history, &mut state);
+        assert!(has_text(
+            &shapes,
+            "Could not delete this quarantine batch: directory is gone"
+        ));
+        assert!(state.selected_quarantine().is_some());
     }
 }

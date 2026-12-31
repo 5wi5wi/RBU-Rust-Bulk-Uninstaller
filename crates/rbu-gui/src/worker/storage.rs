@@ -1169,6 +1169,22 @@ mod tests {
     }
 
     #[test]
+    fn sparse_file_logical_bytes_do_not_inflate_private_storage() {
+        let mut c = Counter::default();
+        c.add(
+            FileUsage {
+                logical: 1024 * 1024 * 1024,
+                ..file(1, 1)
+            },
+            Kind::Program,
+            false,
+        );
+        let d = c.finish();
+        assert_eq!(d.logical, 1024 * 1024 * 1024);
+        assert_eq!(d.private(), 4096);
+    }
+
+    #[test]
     fn hard_links_are_deduplicated_and_outside_links_are_never_private() {
         let mut c = Counter::default();
         c.add(file(1, 2), Kind::Cache, false);

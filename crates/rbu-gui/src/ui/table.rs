@@ -11,7 +11,7 @@ use rbu_core::{AppEntry, AppSource, CertificateStatus, QuietSupport};
 use crate::state::filters::AppTag;
 use crate::state::grouping::{self, FlatRow};
 use crate::state::sort::{source_label, SortKey};
-use crate::state::table_prefs::{ColumnVisibility, GroupBy, HoverSync};
+use crate::state::table_prefs::{ColumnOrder, ColumnVisibility, GroupBy, HoverSync, TableColumn};
 use crate::state::view_model::{
     architecture_label, installer_label, quiet_label, registry_path, AppListModel,
 };
@@ -68,6 +68,8 @@ pub enum RowAction {
     ExportSelected,
     /// Column chooser checkbox/reset: persist the new optional-column set.
     SetColumnVisibility(ColumnVisibility),
+    /// Drag-and-drop column header reorder (or reset): persist the new column order.
+    SetColumnOrder(ColumnOrder),
     /// Change the collapsible grouping mode.
     SetGroupBy(GroupBy),
     /// Click on a group header chevron/row: toggle that group's collapsed state.
@@ -79,6 +81,7 @@ pub struct TableOptions<'a> {
     pub group_by: GroupBy,
     pub collapsed_groups: &'a BTreeSet<String>,
     pub column_visibility: ColumnVisibility,
+    pub column_order: ColumnOrder,
     pub inspector_open: bool,
     pub hover_sync: &'a mut HoverSync,
     pub classic_row_tint: bool,
@@ -143,6 +146,7 @@ pub fn show(
         group_by,
         collapsed_groups,
         column_visibility,
+        column_order,
         inspector_open,
         hover_sync,
         classic_row_tint,
@@ -179,6 +183,7 @@ pub fn show(
             ),
         );
         let columns = visible_columns(layout_width, column_visibility, inspector_open);
+        let ordered: Vec<TableColumn> = columns.ordered_visible(column_order);
         let widths = column_widths(layout_width);
         let ctx = ui.ctx().clone();
         // Group header rows and leaf app rows share the virtualized table index
@@ -197,79 +202,16 @@ pub fn show(
                 &computed
             }
         };
-        let specs_for = |columns: TableColumns| {
-            let mut specs = vec![
-                ColumnSpec::fixed("select", CHECKBOX_WIDTH),
-                ColumnSpec::fixed("icon", ICON_WIDTH),
-                ColumnSpec::flexible("name", NAME_MIN, NAME_RESIZE_MIN, NAME_RESIZE_MAX),
-            ];
-            if columns.publisher {
-                specs.push(ColumnSpec::resizable(
-                    "publisher",
-                    RESIZE_MIN,
-                    widths.publisher,
-                    PUBLISHER_MAX,
-                ));
-            }
-            if columns.version {
-                specs.push(ColumnSpec::resizable(
-                    "version",
-                    RESIZE_MIN,
-                    widths.version,
-                    VERSION_MAX,
-                ));
-            }
-            specs.push(ColumnSpec::resizable(
-                "size",
-                SIZE_MIN,
-                widths.size,
-                SIZE_MAX,
-            ));
-            if columns.install_date {
-                specs.push(ColumnSpec::resizable(
-                    "install_date",
-                    INSTALL_DATE_MIN,
-                    widths.install_date,
-                    INSTALL_DATE_MAX,
-                ));
-            }
-            if columns.source {
-                specs.push(ColumnSpec::resizable(
-                    "source",
-                    RESIZE_MIN,
-                    widths.source,
-                    SOURCE_MAX,
-                ));
-            }
-            if columns.certificate {
-                specs.push(ColumnSpec::resizable(
-                    "certificate",
-                    RESIZE_MIN,
-                    widths.certificate,
-                    CERTIFICATE_MAX,
-                ));
-            }
-            if columns.quiet {
-                specs.push(ColumnSpec::resizable(
-                    "quiet",
-                    RESIZE_MIN,
-                    widths.quiet,
-                    QUIET_MAX,
-                ));
-            }
-            if columns.boot {
-                specs.push(ColumnSpec::resizable(
-                    "boot",
-                    RESIZE_MIN,
-                    widths.boot,
-                    BOOT_MAX,
-                ));
+        let specs: Vec<ColumnSpec> = {
+            let mut specs = Vec::with_capacity(2 + ordered.len());
+            specs.push(ColumnSpec::fixed("select", CHECKBOX_WIDTH));
+            specs.push(ColumnSpec::fixed("icon", ICON_WIDTH));
+            for &column in &ordered {
+                specs.push(spec_for(column, widths));
             }
             specs
         };
-        let specs = specs_for(columns);
         let resolved = column_resize::layout(ui, "applications", &specs, layout_width, COLUMN_GAP);
-        let mut resolved_index = 3;
 
         // Header band: inside the card stroke, so only the top corners round.
         let band =
@@ -308,6 +250,7 @@ pub fn show(
 
         let mut header_bottom = None;
         let mut header_response: Option<egui::Response> = None;
+        let mut header_column_rects: Vec<(TableColumn, Rect)> = Vec::new();
         let mut group_hits: Vec<rows::GroupHit> = Vec::new();
         let mut table_scroll = None;
         let mut scrolled_rect = content_rect;
@@ -349,44 +292,9 @@ pub fn show(
                                 )
                                 .cell_layout(Layout::left_to_right(Align::Center))
                                 .column(Column::exact(CHECKBOX_WIDTH))
-                                .column(Column::exact(ICON_WIDTH))
-                                .column(Column::exact(resolved[2]).clip(true));
-                            if columns.publisher {
-                                builder = builder
-                                    .column(Column::exact(resolved[resolved_index]).clip(true));
-                                resolved_index += 1;
-                            }
-                            if columns.version {
-                                builder = builder
-                                    .column(Column::exact(resolved[resolved_index]).clip(true));
-                                resolved_index += 1;
-                            }
-                            builder =
-                                builder.column(Column::exact(resolved[resolved_index]).clip(true));
-                            resolved_index += 1;
-                            if columns.install_date {
-                                builder = builder
-                                    .column(Column::exact(resolved[resolved_index]).clip(true));
-                                resolved_index += 1;
-                            }
-                            if columns.source {
-                                builder = builder
-                                    .column(Column::exact(resolved[resolved_index]).clip(true));
-                                resolved_index += 1;
-                            }
-                            if columns.certificate {
-                                builder = builder
-                                    .column(Column::exact(resolved[resolved_index]).clip(true));
-                                resolved_index += 1;
-                            }
-                            if columns.quiet {
-                                builder = builder
-                                    .column(Column::exact(resolved[resolved_index]).clip(true));
-                                resolved_index += 1;
-                            }
-                            if columns.boot {
-                                builder = builder
-                                    .column(Column::exact(resolved[resolved_index]).clip(true));
+                                .column(Column::exact(ICON_WIDTH));
+                            for &width in &resolved[2..] {
+                                builder = builder.column(Column::exact(width).clip(true));
                             }
                             let table = builder;
                             let scroll_row = scroll_to.and_then(|scroll| {
@@ -410,9 +318,9 @@ pub fn show(
                             let mut local_group_hits: Vec<rows::GroupHit> = Vec::new();
                             let output = table
                                 .header(HEADER_HEIGHT, |mut header| {
-                                    let (bottom, response) = header::header(
+                                    let (bottom, response, rects) = header::header(
                                         &mut header,
-                                        columns,
+                                        &ordered,
                                         sorted,
                                         ascending,
                                         all_selected,
@@ -421,6 +329,7 @@ pub fn show(
                                     );
                                     header_bottom = Some(bottom);
                                     header_response = Some(response);
+                                    header_column_rects = rects;
                                 })
                                 .body(|body| {
                                     let heights = flat.iter().map(|row| match row {
@@ -451,7 +360,7 @@ pub fn show(
                                                     app_id,
                                                     size_text: model.size_text(index),
                                                     date_text: model.date_text(index),
-                                                    columns,
+                                                    ordered_columns: &ordered,
                                                     table_rect: row_rect,
                                                     tokens,
                                                     shift_held,
@@ -524,7 +433,7 @@ pub fn show(
             egui::Popup::open_id(&ctx, chooser_id);
         }
         if let Some(band) = header_response {
-            menu::column_chooser(ui, &band, column_visibility, actions);
+            menu::column_chooser(ui, &band, column_visibility, column_order, actions);
         }
 
         if let Some(bottom) = header_bottom {
@@ -549,6 +458,14 @@ pub fn show(
                 COLUMN_GAP,
             );
         });
+        header::finish_column_drag(
+            ui,
+            content_rect,
+            header_band,
+            &header_column_rects,
+            column_order,
+            actions,
+        );
         if hover_sync.table != previous_table_hover {
             ui.ctx().request_repaint();
         }
@@ -566,6 +483,7 @@ mod tests {
             group_by: GroupBy::None,
             collapsed_groups: &NO_GROUPS,
             column_visibility: ColumnVisibility::default(),
+            column_order: ColumnOrder::default(),
             inspector_open: false,
             hover_sync: hover,
             classic_row_tint: false,
@@ -2717,6 +2635,7 @@ mod tests {
                                 group_by: GroupBy::Source,
                                 collapsed_groups: collapsed,
                                 column_visibility: ColumnVisibility::default(),
+                                column_order: ColumnOrder::default(),
                                 inspector_open: false,
                                 hover_sync: hover,
                                 classic_row_tint: false,
@@ -2864,6 +2783,7 @@ mod tests {
                                     group_by: GroupBy::Publisher,
                                     collapsed_groups: &collapsed,
                                     column_visibility: ColumnVisibility::default(),
+                                    column_order: ColumnOrder::default(),
                                     inspector_open: false,
                                     hover_sync: &mut hover,
                                     classic_row_tint: false,
@@ -2941,6 +2861,7 @@ mod tests {
                             group_by: GroupBy::Publisher,
                             collapsed_groups: &collapsed,
                             column_visibility: ColumnVisibility::default(),
+                            column_order: ColumnOrder::default(),
                             inspector_open: false,
                             hover_sync: &mut hover,
                             classic_row_tint: false,
@@ -3122,6 +3043,7 @@ mod tests {
                         group_by: GroupBy::None,
                         collapsed_groups: &NO_GROUPS,
                         column_visibility: visibility,
+                        column_order: ColumnOrder::default(),
                         inspector_open: false,
                         hover_sync: &mut hover,
                         classic_row_tint: false,
@@ -3173,6 +3095,8 @@ mod tests {
         let (requests, _service) = mpsc::channel::<IconRequest>();
         let mut actions = Vec::new();
         let mut hover = HoverSync::default();
+        let custom_order =
+            ColumnOrder::from_columns(&[TableColumn::Boot, TableColumn::Name, TableColumn::Size]);
         let mut run =
             |events: Vec<egui::Event>, actions: &mut Vec<RowAction>| -> egui::FullOutput {
                 let input = egui::RawInput {
@@ -3198,6 +3122,7 @@ mod tests {
                                     group_by: GroupBy::None,
                                     collapsed_groups: &NO_GROUPS,
                                     column_visibility: ColumnVisibility::default(),
+                                    column_order: custom_order,
                                     inspector_open: false,
                                     hover_sync: &mut hover,
                                     classic_row_tint: false,
@@ -3265,6 +3190,31 @@ mod tests {
                     if !visibility.boot && visibility.publisher && visibility.certificate
             )),
             "toggling Boot should emit the updated ColumnVisibility"
+        );
+
+        let popup = run(Vec::new(), &mut actions);
+        let reset_center = texts(&popup.shapes)
+            .into_iter()
+            .find(|(text, _)| text == "Reset columns")
+            .map(|(_, rect)| rect.center())
+            .expect("Reset columns button inside the chooser");
+        let _ = run(vec![egui::Event::PointerMoved(reset_center)], &mut actions);
+        for pressed in [true, false] {
+            let _ = run(
+                vec![egui::Event::PointerButton {
+                    pos: reset_center,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: egui::Modifiers::NONE,
+                }],
+                &mut actions,
+            );
+        }
+        assert!(
+            actions
+                .iter()
+                .any(|action| matches!(action, RowAction::SetColumnOrder(order) if *order == ColumnOrder::default())),
+            "Reset columns must restore the default column order"
         );
     }
 
@@ -4251,5 +4201,247 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn custom_column_order_renders_headers_and_cells_in_reordered_positions() {
+        use crate::state::settings::ThemeSetting;
+        use crate::test_support::{paint, texts};
+        use crate::worker::icons::{IconCache, IconRequest};
+        use std::sync::mpsc;
+
+        let mut app = AppEntry::new("demo", "Demo App", AppSource::Steam);
+        app.publisher = Some("Valve".into());
+        app.version = Some("1.0".into());
+        app.estimated_size_bytes = Some(1024 * 1024);
+        let mut model = AppListModel::default();
+        model.set_apps(vec![app]);
+
+        let custom_order = ColumnOrder::from_columns(&[
+            TableColumn::Source,
+            TableColumn::Size,
+            TableColumn::Name,
+            TableColumn::Publisher,
+        ]);
+        let mut icons = IconCache::default();
+        let (requests, _service) = mpsc::channel::<IconRequest>();
+        let mut actions = Vec::new();
+        let shapes = paint(1280.0, 600.0, ThemeSetting::Light, |ui| {
+            let mut hover = HoverSync::default();
+            show(
+                ui,
+                &model,
+                &mut icons,
+                &requests,
+                None,
+                false,
+                TableOptions {
+                    group_by: GroupBy::None,
+                    collapsed_groups: &NO_GROUPS,
+                    column_visibility: ColumnVisibility::default(),
+                    column_order: custom_order,
+                    inspector_open: false,
+                    hover_sync: &mut hover,
+                    classic_row_tint: false,
+                    flat_rows: None,
+                },
+                &mut actions,
+            );
+        });
+        let painted = texts(&shapes);
+        let x_of = |label: &str| {
+            painted
+                .iter()
+                .find(|(text, _)| text == label)
+                .unwrap_or_else(|| panic!("missing {label:?}"))
+                .1
+                .left()
+        };
+        assert!(x_of("Source") < x_of("Size"));
+        assert!(x_of("Size") < x_of("Name"));
+        assert!(x_of("Name") < x_of("Publisher"));
+        // Row cells follow the exact same reordered columns.
+        assert!(x_of("Steam") < x_of("Demo App"));
+        assert!(x_of("Demo App") < x_of("Valve"));
+    }
+
+    #[test]
+    fn dragging_column_header_emits_new_column_order_without_sorting() {
+        use crate::state::settings::ThemeSetting;
+        use crate::test_support::texts;
+        use crate::worker::icons::{IconCache, IconRequest};
+        use std::sync::mpsc;
+
+        let ctx = egui::Context::default();
+        theme::install_fonts(&ctx);
+        let mut applied_theme = None;
+        let mut applied_dark = None;
+        theme::apply(
+            &ctx,
+            ThemeSetting::Light,
+            &mut applied_theme,
+            &mut applied_dark,
+        );
+        let mut model = AppListModel::default();
+        model.set_apps(vec![AppEntry::new("alpha", "Alpha", AppSource::Steam)]);
+        let mut icons = IconCache::default();
+        let (requests, _service) = mpsc::channel::<IconRequest>();
+        let mut time = 0.0;
+        let mut run = |events: Vec<egui::Event>,
+                       order: ColumnOrder,
+                       actions: &mut Vec<RowAction>|
+         -> egui::FullOutput {
+            time += 0.05;
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1280.0, 600.0),
+                )),
+                time: Some(time),
+                events,
+                ..Default::default()
+            };
+            ctx.run_ui(input, |ui| {
+                let mut hover = HoverSync::default();
+                show(
+                    ui,
+                    &model,
+                    &mut icons,
+                    &requests,
+                    None,
+                    false,
+                    TableOptions {
+                        group_by: GroupBy::None,
+                        collapsed_groups: &NO_GROUPS,
+                        column_visibility: ColumnVisibility::default(),
+                        column_order: order,
+                        inspector_open: false,
+                        hover_sync: &mut hover,
+                        classic_row_tint: false,
+                        flat_rows: None,
+                    },
+                    actions,
+                );
+            })
+        };
+
+        let mut actions = Vec::new();
+        let initial = run(Vec::new(), ColumnOrder::default(), &mut actions);
+        let painted = texts(&initial.shapes);
+        let source_rect = painted
+            .iter()
+            .find(|(text, _)| text == "Source")
+            .expect("Source header")
+            .1;
+        let publisher_rect = painted
+            .iter()
+            .find(|(text, _)| text == "Publisher")
+            .expect("Publisher header")
+            .1;
+
+        let start = source_rect.center();
+        let target = pos2(publisher_rect.left() + 2.0, publisher_rect.center().y);
+
+        let _ = run(
+            vec![egui::Event::PointerMoved(start)],
+            ColumnOrder::default(),
+            &mut actions,
+        );
+        let _ = run(
+            vec![egui::Event::PointerButton {
+                pos: start,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            }],
+            ColumnOrder::default(),
+            &mut actions,
+        );
+        let _ = run(
+            vec![egui::Event::PointerMoved(target)],
+            ColumnOrder::default(),
+            &mut actions,
+        );
+        let _ = run(
+            vec![egui::Event::PointerButton {
+                pos: target,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+            ColumnOrder::default(),
+            &mut actions,
+        );
+
+        let new_order = actions.iter().find_map(|action| match action {
+            RowAction::SetColumnOrder(order) => Some(*order),
+            _ => None,
+        });
+        let new_order =
+            new_order.expect("dragging Source before Publisher must emit SetColumnOrder");
+        let source_idx = new_order
+            .as_slice()
+            .iter()
+            .position(|&col| col == TableColumn::Source)
+            .unwrap();
+        let publisher_idx = new_order
+            .as_slice()
+            .iter()
+            .position(|&col| col == TableColumn::Publisher)
+            .unwrap();
+        assert!(
+            source_idx < publisher_idx,
+            "expected Source before Publisher, got {new_order:?}"
+        );
+        assert!(
+            !actions
+                .iter()
+                .any(|action| matches!(action, RowAction::Sort(_))),
+            "dragging a column header must not also trigger a sort"
+        );
+
+        // A drag cancelled because the pointer left the window must not reorder.
+        actions.clear();
+        let _ = run(
+            vec![egui::Event::PointerMoved(start)],
+            ColumnOrder::default(),
+            &mut actions,
+        );
+        let _ = run(
+            vec![egui::Event::PointerButton {
+                pos: start,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            }],
+            ColumnOrder::default(),
+            &mut actions,
+        );
+        let _ = run(
+            vec![egui::Event::PointerMoved(target)],
+            ColumnOrder::default(),
+            &mut actions,
+        );
+        let _ = run(
+            vec![egui::Event::PointerGone],
+            ColumnOrder::default(),
+            &mut actions,
+        );
+        let _ = run(
+            vec![egui::Event::PointerButton {
+                pos: target,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+            ColumnOrder::default(),
+            &mut actions,
+        );
+        assert!(
+            !actions
+                .iter()
+                .any(|action| matches!(action, RowAction::SetColumnOrder(_))),
+            "a drag whose pointer left the window must be cancelled"
+        );
     }
 }

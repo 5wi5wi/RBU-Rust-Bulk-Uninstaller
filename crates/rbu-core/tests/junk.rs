@@ -2163,3 +2163,453 @@ fn junk_scan_depth_parses_serializes_and_defaults_to_moderate() {
     }
     assert!("deep".parse::<JunkScanDepth>().is_err());
 }
+
+mod quarantine_cleanup {
+    use super::*;
+    use rbu_core::junk::{
+        CleanupChoice, FolderSelection, Mark, VerifiedBackup, VerifiedBackupFile,
+    };
+    use rbu_core::quarantine::{
+        load_manifest, restore_quarantine_batch, BatchState, PlatformRestoreError,
+        QuarantineDisposition, QuarantineFsError, QuarantineMover, QuarantinePlatform,
+        QuarantineStore, RestoreReport, StartupCapture,
+    };
+    use rbu_core::startup::StartupEntry;
+    use rbu_core::ConfidenceLevel;
+
+    #[derive(Clone, Copy, Debug)]
+    enum MoverBehavior {
+        Rename,
+        CrossVolume,
+        Fail,
+    }
+
+    struct TestQuarantineMover {
+        behavior: MoverBehavior,
+    }
+
+    impl QuarantineMover for TestQuarantineMover {
+        fn move_no_replace(
+            &self,
+            source: &Path,
+            destination: &Path,
+        ) -> Result<rbu_core::quarantine::MoveOutcome, QuarantineFsError> {
+            match self.behavior {
+                MoverBehavior::Rename => {
+                    if destination.exists() {
+                        return Err(QuarantineFsError::ConflictExists(destination.to_path_buf()));
+                    }
+                    std::fs::rename(source, destination)
+                        .map_err(|error| QuarantineFsError::Other(error.to_string()))?;
+                    Ok(rbu_core::quarantine::MoveOutcome::Moved { identity: None })
+                }
+                MoverBehavior::CrossVolume => Err(QuarantineFsError::CrossVolume {
+                    from: source.to_path_buf(),
+                    to: destination.to_path_buf(),
+                }),
+                MoverBehavior::Fail => {
+                    Err(QuarantineFsError::Other("simulated mover failure".into()))
+                }
+            }
+        }
+    }
+
+    #[derive(Default)]
+    struct TestQuarantinePlatform {
+        imported: Mutex<Vec<PathBuf>>,
+    }
+
+    impl QuarantinePlatform for TestQuarantinePlatform {
+        fn import_startup_registry(
+            &self,
+            _file: &VerifiedBackupFile,
+            _view: u32,
+        ) -> Result<(), PlatformRestoreError> {
+            Err(PlatformRestoreError::platform("unused"))
+        }
+
+        fn restore_startup_folder(
+            &self,
+            _file: &VerifiedBackupFile,
+            _original_path: &Path,
+        ) -> Result<(), PlatformRestoreError> {
+            Err(PlatformRestoreError::platform("unused"))
+        }
+
+        fn restore_startup_task(
+            &self,
+            _file: &VerifiedBackupFile,
+            _location: &str,
+        ) -> Result<(), PlatformRestoreError> {
+            Err(PlatformRestoreError::platform("unused"))
+        }
+
+        fn import_registry_backup(&self, verified: &VerifiedBackup) -> Result<(), String> {
+            self.imported
+                .lock()
+                .unwrap()
+                .push(verified.directory.clone());
+            Ok(())
+        }
+
+        fn capture_startup(
+            &self,
+            _entry: &StartupEntry,
+            _dest_dir: &Path,
+        ) -> Result<StartupCapture, String> {
+            Err("unused".into())
+        }
+    }
+
+    struct QuarantineRun {
+        _temp: tempfile::TempDir,
+        paths: SystemPaths,
+        report: rbu_core::CleanupReport,
+        remover: Arc<TestRemover>,
+        platform: Arc<TestQuarantinePlatform>,
+        _app: AppEntry,
+    }
+
+    fn run_cleanup(
+        behavior: MoverBehavior,
+        delete_mode: DeleteMode,
+        with_quarantine: bool,
+    ) -> QuarantineRun {
+        let (temp, paths, app, fs, registry, shortcuts, _install) = fixture();
+        let root = paths.appdata.as_ref().unwrap().join("Acme Editor");
+        let nested = root.join("profile");
+        let logs = nested.join("logs");
+        std::fs::create_dir_all(&logs).unwrap();
+        std::fs::write(logs.join("old.log"), b"log").unwrap();
+        std::fs::write(nested.join("keep.bin"), b"mine").unwrap();
+        std::fs::write(nested.join("remove.bin"), b"junk").unwrap();
+
+        let scanner = JunkScanner::new(fs.clone(), registry.clone(), shortcuts, paths.clone());
+        let apps = [app.clone()];
+        let candidates = scanner.scan(&apps, &[]).candidates;
+        let choices: std::collections::BTreeMap<_, _> = candidates
+            .iter()
+            .filter(|candidate| !candidate.hard_blocked)
+            .map(|candidate| (candidate.id.clone(), CleanupChoice::Whole))
+            .collect();
+        let remover = Arc::new(TestRemover::default());
+        let platform = Arc::new(TestQuarantinePlatform::default());
+        let engine = CleanupEngine::new(
+            fs,
+            registry,
+            Arc::new(TestRegistryWriter::default()),
+            remover.clone(),
+            Arc::new(rbu_core::ports::RealFileWriter),
+            paths.clone(),
+            CleanupOptions {
+                reviewed_user_data: true,
+                include_app_data: true,
+                allow_questionable: true,
+                min_confidence: ConfidenceLevel::Good,
+                delete_mode,
+                backup_root: None,
+                ..CleanupOptions::default()
+            },
+        );
+        let engine = if with_quarantine {
+            engine.with_quarantine(Arc::new(TestQuarantineMover { behavior }), platform.clone())
+        } else {
+            engine
+        };
+        let report = engine.run_reviewed(&candidates, &apps, &[], &choices);
+        QuarantineRun {
+            _temp: temp,
+            paths,
+            report,
+            remover,
+            platform,
+            _app: app,
+        }
+    }
+
+    fn batch_ids(paths: &SystemPaths) -> Vec<String> {
+        QuarantineStore::from_local_appdata(paths.local_appdata.as_ref().unwrap())
+            .list_batch_ids()
+            .unwrap()
+    }
+
+    #[test]
+    fn cleanup_quarantines_files_and_registry_in_one_batch_and_restores() {
+        let run = run_cleanup(MoverBehavior::Rename, DeleteMode::RecycleBin, true);
+        let report = &run.report;
+        let batch_dir = report
+            .quarantine_directory
+            .clone()
+            .expect("quarantine batch directory reported");
+        assert_eq!(
+            batch_ids(&run.paths),
+            vec![batch_dir.file_name().unwrap().to_string_lossy().to_string()]
+        );
+        let quarantined: Vec<_> = report
+            .results
+            .iter()
+            .filter(|result| result.status == CleanupStatus::Quarantined)
+            .collect();
+        assert!(
+            quarantined
+                .iter()
+                .any(|r| r.display.contains("Acme Editor")),
+            "folder leftover must be quarantined: {report:?}"
+        );
+        assert!(
+            report
+                .results
+                .iter()
+                .filter(|r| r.status == CleanupStatus::Cleaned)
+                .all(|r| !r.kind.is_registry() || r.message.contains("registry")),
+            "{report:?}"
+        );
+        assert!(run.remover.removed.lock().unwrap().is_empty());
+        assert!(!run
+            .paths
+            .appdata
+            .as_ref()
+            .unwrap()
+            .join("Acme Editor")
+            .join("settings.bin")
+            .exists());
+
+        let manifest = load_manifest(&batch_dir).unwrap();
+        assert_eq!(manifest.files.len(), quarantined.len());
+        assert!(manifest
+            .files
+            .iter()
+            .all(|entry| entry.disposition == QuarantineDisposition::Quarantined));
+
+        let backup_dir = report
+            .backup_directory
+            .clone()
+            .expect("registry backup reported");
+        assert!(backup_dir.starts_with(batch_dir.join("registry")));
+        rbu_core::junk::verify_backup_directory(&backup_dir).unwrap();
+        assert_eq!(manifest.registry_backups.len(), 1);
+
+        let mover = TestQuarantineMover {
+            behavior: MoverBehavior::Rename,
+        };
+        let restored: RestoreReport =
+            restore_quarantine_batch(&batch_dir, &mover, run.platform.as_ref()).unwrap();
+        assert!(restored.errors.is_empty(), "{restored:?}");
+        assert_eq!(restored.files_restored, quarantined.len());
+        assert_eq!(restored.registry_restored, 1);
+        assert_eq!(
+            load_manifest(&batch_dir).unwrap().state,
+            BatchState::Restored
+        );
+        assert!(run
+            .paths
+            .appdata
+            .as_ref()
+            .unwrap()
+            .join("Acme Editor")
+            .join("settings.bin")
+            .is_file());
+        assert_eq!(
+            run.platform.imported.lock().unwrap().as_slice(),
+            std::slice::from_ref(&backup_dir)
+        );
+    }
+
+    #[test]
+    fn cleanup_cross_volume_falls_back_to_recycle_bin_and_records_it() {
+        let run = run_cleanup(MoverBehavior::CrossVolume, DeleteMode::RecycleBin, true);
+        let report = &run.report;
+        let batch_dir = report.quarantine_directory.clone().unwrap();
+        let recycled: Vec<_> = report
+            .results
+            .iter()
+            .filter(|result| result.status == CleanupStatus::Recycled)
+            .collect();
+        assert!(!recycled.is_empty(), "{report:?}");
+        assert!(report
+            .results
+            .iter()
+            .all(|result| result.status != CleanupStatus::Quarantined));
+        let removed = run.remover.removed.lock().unwrap();
+        assert!(!removed.is_empty());
+        assert!(removed
+            .iter()
+            .all(|(_, mode)| *mode == DeleteMode::RecycleBin));
+        let manifest = load_manifest(&batch_dir).unwrap();
+        let recorded: Vec<_> = manifest
+            .files
+            .iter()
+            .filter(|entry| entry.disposition == QuarantineDisposition::RecycleBin)
+            .collect();
+        assert_eq!(recorded.len(), recycled.len());
+        assert!(recorded
+            .iter()
+            .all(|entry| entry.quarantine_rel_path.is_empty()));
+        let mover = TestQuarantineMover {
+            behavior: MoverBehavior::Rename,
+        };
+        let restored = restore_quarantine_batch(&batch_dir, &mover, run.platform.as_ref()).unwrap();
+        assert!(restored.errors.is_empty(), "{restored:?}");
+        assert_eq!(restored.files_in_recycle_bin, recorded.len());
+        assert_eq!(restored.files_restored, 0);
+    }
+
+    #[test]
+    fn cleanup_permanent_mode_and_legacy_runs_bypass_quarantine() {
+        let permanent = run_cleanup(MoverBehavior::Rename, DeleteMode::Permanent, true);
+        assert_eq!(permanent.report.quarantine_directory, None);
+        assert!(batch_ids(&permanent.paths).is_empty());
+        assert!(permanent
+            .report
+            .results
+            .iter()
+            .all(|result| result.status != CleanupStatus::Quarantined));
+        assert!(permanent
+            .remover
+            .removed
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|(_, mode)| *mode == DeleteMode::Permanent));
+
+        let legacy = run_cleanup(MoverBehavior::Rename, DeleteMode::RecycleBin, false);
+        assert_eq!(legacy.report.quarantine_directory, None);
+        assert!(batch_ids(&legacy.paths).is_empty());
+        assert!(legacy
+            .report
+            .results
+            .iter()
+            .any(|result| result.status == CleanupStatus::Recycled));
+        assert!(!legacy.remover.removed.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn partial_folder_selection_quarantines_or_falls_back_cross_volume() {
+        for (behavior, expected) in [
+            (MoverBehavior::Rename, CleanupStatus::Quarantined),
+            (MoverBehavior::CrossVolume, CleanupStatus::Recycled),
+        ] {
+            let (temp, paths, app, fs, registry, shortcuts, _install) = fixture();
+            let root = paths.appdata.as_ref().unwrap().join("Acme Editor");
+            let nested = root.join("profile");
+            let logs = nested.join("logs");
+            std::fs::create_dir_all(&logs).unwrap();
+            std::fs::write(logs.join("old.log"), b"log").unwrap();
+            std::fs::write(nested.join("keep.bin"), b"mine").unwrap();
+            std::fs::write(nested.join("remove.bin"), b"junk").unwrap();
+            let scanner = JunkScanner::new(fs.clone(), registry.clone(), shortcuts, paths.clone());
+            let apps = [app];
+            let candidate = scanner
+                .scan(&apps, &[])
+                .candidates
+                .into_iter()
+                .find(|c| c.path.as_ref() == Some(&root))
+                .unwrap();
+            let tree = candidate.contents.clone().unwrap();
+            let pos = |name: &str| tree.entries.iter().position(|e| e.name == name).unwrap();
+            let mut pick = FolderSelection::new(tree.clone(), true);
+            pick.toggle(pos("profile"));
+            pick.toggle(pos("profile"));
+            pick.toggle(pos("keep.bin"));
+            assert_eq!(pick.mark(pos("profile")), Mark::Mixed);
+            let choices: std::collections::BTreeMap<_, _> =
+                [(candidate.id.clone(), CleanupChoice::Only(pick))].into();
+            let candidates = [candidate];
+            let remover = Arc::new(TestRemover::default());
+            let platform = Arc::new(TestQuarantinePlatform::default());
+            let report = CleanupEngine::new(
+                fs,
+                registry,
+                Arc::new(TestRegistryWriter::default()),
+                remover.clone(),
+                Arc::new(MemoryWriter::default()),
+                paths.clone(),
+                CleanupOptions {
+                    reviewed_user_data: true,
+                    ..CleanupOptions::default()
+                },
+            )
+            .with_quarantine(Arc::new(TestQuarantineMover { behavior }), platform.clone())
+            .run_reviewed(&candidates, &apps, &[], &choices);
+            assert!(
+                report
+                    .results
+                    .iter()
+                    .all(|result| result.status == expected),
+                "{behavior:?}: {report:?}"
+            );
+            assert_eq!(report.results.len(), 3);
+            assert!(std::fs::read(nested.join("keep.bin")).unwrap() == b"mine");
+            assert!(!nested.join("remove.bin").exists());
+            assert!(!logs.exists());
+            if matches!(behavior, MoverBehavior::Rename) {
+                assert!(remover.removed.lock().unwrap().is_empty());
+                let batch_dir = report.quarantine_directory.clone().unwrap();
+                let mover = TestQuarantineMover { behavior };
+                let restored =
+                    restore_quarantine_batch(&batch_dir, &mover, platform.as_ref()).unwrap();
+                assert!(restored.errors.is_empty(), "{restored:?}");
+                assert_eq!(restored.files_restored, 3);
+                assert!(logs.join("old.log").is_file());
+                assert!(nested.join("remove.bin").is_file());
+                assert!(nested.join("keep.bin").is_file());
+            } else {
+                let batch_dir = report.quarantine_directory.clone().unwrap();
+                let manifest = load_manifest(&batch_dir).unwrap();
+                assert_eq!(manifest.files.len(), 3);
+                assert!(manifest
+                    .files
+                    .iter()
+                    .all(|entry| entry.disposition == QuarantineDisposition::RecycleBin));
+            }
+            drop(temp);
+        }
+    }
+
+    #[test]
+    fn cleanup_move_failure_is_reported_and_not_claimed_quarantined() {
+        let run = run_cleanup(MoverBehavior::Fail, DeleteMode::RecycleBin, true);
+        let report = &run.report;
+        assert!(
+            report.results.iter().any(|result| {
+                result.status == CleanupStatus::Failed
+                    && result.message.contains("quarantine failed")
+            }),
+            "{report:?}"
+        );
+        assert!(report
+            .results
+            .iter()
+            .all(|result| result.status != CleanupStatus::Quarantined));
+        assert!(run
+            .paths
+            .appdata
+            .as_ref()
+            .unwrap()
+            .join("Acme Editor")
+            .join("settings.bin")
+            .is_file());
+        if let Some(batch_dir) = &report.quarantine_directory {
+            let manifest = load_manifest(batch_dir).unwrap();
+            assert!(manifest.files.is_empty(), "{manifest:?}");
+        }
+    }
+
+    #[test]
+    fn cleanup_report_quarantine_directory_is_serde_compatible() {
+        let legacy = r#"{"results":[],"backup_directory":null,"aborted":false}"#;
+        let report: rbu_core::CleanupReport = serde_json::from_str(legacy).unwrap();
+        assert_eq!(report.quarantine_directory, None);
+        let mut with_batch = report.clone();
+        with_batch.quarantine_directory = Some(PathBuf::from(r"C:\q\batch"));
+        let json = serde_json::to_string(&with_batch).unwrap();
+        assert!(json.contains("quarantine_directory"));
+        let back: rbu_core::CleanupReport = serde_json::from_str(&json).unwrap();
+        assert_eq!(
+            back.quarantine_directory,
+            Some(PathBuf::from(r"C:\q\batch"))
+        );
+        let legacy_json = serde_json::to_string(&report).unwrap();
+        assert!(!legacy_json.contains("quarantine_directory"));
+    }
+}

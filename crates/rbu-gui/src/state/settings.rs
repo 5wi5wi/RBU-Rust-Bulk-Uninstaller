@@ -10,7 +10,7 @@ use rbu_win32::plain_file::read_plain_user_file;
 
 use crate::state::filters::{AppTag, Filters};
 use crate::state::sort::SortSpec;
-use crate::state::table_prefs::{ColumnVisibility, GroupBy};
+use crate::state::table_prefs::{ColumnOrder, ColumnVisibility, GroupBy};
 
 pub const STATE_VERSION: u32 = 1;
 
@@ -243,6 +243,12 @@ fn default_backup_registry() -> bool {
     true
 }
 
+/// Legacy settings files predate quarantine; keeping cleaned leftovers in a
+/// restorable batch stays the safe default.
+fn default_quarantine_leftovers() -> bool {
+    true
+}
+
 fn default_sidebar_width() -> f32 {
     SIDEBAR_WIDTH_DEFAULT
 }
@@ -285,6 +291,10 @@ pub struct PersistedState {
     /// `.reg` backup; this only remembers the user's choice.
     #[serde(default = "default_backup_registry")]
     pub backup_registry: bool,
+    /// Store cleaned leftovers in a restorable quarantine batch instead of the
+    /// Recycle Bin. Off keeps the legacy Recycle Bin disposal.
+    #[serde(default = "default_quarantine_leftovers")]
+    pub quarantine_leftovers: bool,
     /// Apps the user chose to keep out of the main list; pruned only by the user.
     #[serde(default)]
     pub hidden_app_ids: BTreeSet<String>,
@@ -328,6 +338,9 @@ pub struct PersistedState {
     /// Per-column visibility toggles for the Applications table.
     #[serde(default)]
     pub column_visibility: ColumnVisibility,
+    /// User-chosen display order of the Applications table columns.
+    #[serde(default)]
+    pub column_order: ColumnOrder,
     #[serde(default)]
     pub window: Option<WindowPlacement>,
     /// Parallel non-MSI uninstaller workers; MSI installers stay serialized.
@@ -354,6 +367,9 @@ pub struct PersistedState {
     /// Opt-in per-user Explorer "Uninstall with RBU" context menu (HKCU only).
     #[serde(default)]
     pub context_menu_enabled: bool,
+    /// Opt-in: automatically request administrator privileges on every launch.
+    #[serde(default)]
+    pub run_as_admin_by_default: bool,
 }
 
 impl PersistedState {
@@ -410,6 +426,7 @@ impl Default for PersistedState {
             kill_locking: false,
             quiet: true,
             backup_registry: true,
+            quarantine_leftovers: default_quarantine_leftovers(),
             hidden_app_ids: BTreeSet::new(),
             protected_ids: BTreeSet::new(),
             quiet_overrides: BTreeMap::new(),
@@ -423,6 +440,7 @@ impl Default for PersistedState {
             group_by: GroupBy::default(),
             collapsed_groups: BTreeSet::new(),
             column_visibility: ColumnVisibility::default(),
+            column_order: ColumnOrder::default(),
             window: None,
             parallel_non_msi: PARALLEL_NON_MSI_MIN,
             pre_uninstall_command: String::new(),
@@ -432,6 +450,7 @@ impl Default for PersistedState {
             onboarding_completed: false,
             app_tags: BTreeMap::new(),
             context_menu_enabled: false,
+            run_as_admin_by_default: false,
         }
     }
 }
@@ -518,7 +537,7 @@ mod tests {
         WindowPlacement,
     };
     use crate::state::filters::Filters;
-    use crate::state::table_prefs::{ColumnVisibility, GroupBy};
+    use crate::state::table_prefs::{ColumnOrder, ColumnVisibility, GroupBy};
     use rbu_core::{JunkScanDepth, PortableFolderConfig};
     use rbu_win32::monitor::ScreenRect;
     use std::collections::{BTreeMap, BTreeSet};
@@ -813,6 +832,25 @@ mod tests {
         assert!(loaded.state.backup_registry);
         // Every field, not just the four, still matches a fresh install.
         assert_eq!(loaded.state, PersistedState::default());
+    }
+
+    #[test]
+    fn quarantine_leftovers_defaults_on_and_round_trips_opt_out() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("gui-state.json");
+        std::fs::write(&path, r#"{"version":1}"#).unwrap();
+        let legacy = load_for_test(&path);
+        assert!(legacy.warning.is_none());
+        assert!(legacy.state.quarantine_leftovers);
+        assert!(PersistedState::default().quarantine_leftovers);
+
+        let state = PersistedState {
+            quarantine_leftovers: false,
+            ..PersistedState::default()
+        };
+        save_for_test(&path, &state).unwrap();
+        let loaded = load_for_test(&path);
+        assert!(!loaded.state.quarantine_leftovers);
     }
 
     #[test]
@@ -1502,5 +1540,49 @@ mod tests {
             let loaded: PersistedState = serde_json::from_str(&json).unwrap();
             assert_eq!(loaded.junk_scan_depth, depth);
         }
+    }
+
+    #[test]
+    fn column_order_defaults_for_legacy_state_and_roundtrips() {
+        use crate::state::table_prefs::TableColumn;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("gui-state.json");
+        std::fs::write(&path, r#"{"version":1}"#).unwrap();
+        let legacy = load_for_test(&path);
+        assert!(legacy.warning.is_none());
+        assert_eq!(legacy.state.column_order, ColumnOrder::default());
+
+        let custom_order =
+            ColumnOrder::from_columns(&[TableColumn::Boot, TableColumn::Size, TableColumn::Name]);
+        let state = PersistedState {
+            column_order: custom_order,
+            ..PersistedState::default()
+        };
+        save_for_test(&path, &state).unwrap();
+        let loaded = load_for_test(&path);
+        assert!(loaded.warning.is_none());
+        assert_eq!(loaded.state, state);
+        assert_eq!(loaded.state.column_order, custom_order);
+    }
+
+    #[test]
+    fn run_as_admin_by_default_defaults_to_false_for_legacy_state_and_roundtrips() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("gui-state.json");
+        std::fs::write(&path, r#"{"version":1}"#).unwrap();
+        let legacy = load_for_test(&path);
+        assert!(legacy.warning.is_none());
+        assert!(!legacy.state.run_as_admin_by_default);
+
+        let state = PersistedState {
+            run_as_admin_by_default: true,
+            ..PersistedState::default()
+        };
+        save_for_test(&path, &state).unwrap();
+        let loaded = load_for_test(&path);
+        assert!(loaded.warning.is_none());
+        assert_eq!(loaded.state, state);
+        assert!(loaded.state.run_as_admin_by_default);
     }
 }

@@ -62,6 +62,19 @@ pub(super) fn save(
     let seq = BACKUP_SEQUENCE.fetch_add(1, Ordering::Relaxed);
     let dir = root.join(format!("{stamp}-{}-{seq}", std::process::id()));
     fs::create_dir(&dir)?;
+    save_to(&dir, entry, filename, source)
+}
+
+/// Write one recovery artifact into an existing, caller-created directory.
+/// Every file is created with `create_new` so an existing artifact is never
+/// overwritten. Used by the unified quarantine batch capture.
+pub(super) fn save_to(
+    dir: &Path,
+    entry: &StartupEntry,
+    filename: &str,
+    source: impl io::Read,
+) -> io::Result<()> {
+    reject_reparse_ancestors(dir)?;
     let mut copy = fs::OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -71,7 +84,7 @@ pub(super) fn save(
     let copied = io::copy(&mut limited, &mut copy)?;
     if copied > MAX_STARTUP_BACKUP_BYTES {
         drop(copy);
-        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_file(dir.join(filename));
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "startup backup payload exceeds the 16 MiB limit",

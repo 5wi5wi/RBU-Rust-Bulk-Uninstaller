@@ -42,6 +42,11 @@ pub(super) fn show(
             .iter()
             .filter(|result| result.status == CleanupStatus::Cleaned)
             .count();
+        let quarantined = report
+            .results
+            .iter()
+            .filter(|result| result.status == CleanupStatus::Quarantined)
+            .count();
         let scheduled = report.scheduled_on_reboot();
         let failed = report
             .results
@@ -79,11 +84,12 @@ pub(super) fn show(
             );
         }
         ui.add_space(6.0);
-        ui.columns(4, |columns| {
+        ui.columns(5, |columns| {
             stat(&mut columns[0], "Deleted", cleaned, Tone::Success);
             stat(&mut columns[1], "Recycled", recycled, Tone::Success);
+            stat(&mut columns[2], "Quarantined", quarantined, Tone::Success);
             stat(
-                &mut columns[2],
+                &mut columns[3],
                 "Scheduled for reboot",
                 scheduled,
                 if scheduled > 0 {
@@ -93,7 +99,7 @@ pub(super) fn show(
                 },
             );
             stat(
-                &mut columns[3],
+                &mut columns[4],
                 "Failed",
                 failed,
                 if failed > 0 {
@@ -103,6 +109,14 @@ pub(super) fn show(
                 },
             );
         });
+        if wizard.cleanup_quarantine_dir().is_some() {
+            ui.add_space(6.0);
+            ui.label(
+                RichText::new("Undo available in Uninstall History")
+                    .size(11.0)
+                    .color(tokens.text_muted),
+            );
+        }
         if scheduled > 0 {
             ui.add_space(6.0);
             notice(
@@ -191,6 +205,9 @@ pub(super) fn show(
                             backup_registry: false,
                             allow_risky: false,
                             delete_on_reboot: true,
+                            // Reboot scheduling only registers locked paths; no
+                            // bytes are quarantined here, so create no batch.
+                            quarantine: false,
                         })
                         .is_err()
                 {

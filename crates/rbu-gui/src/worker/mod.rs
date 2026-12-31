@@ -16,6 +16,9 @@ use std::thread;
 use std::time::Duration;
 
 use egui::Context;
+use rbu_core::quarantine::{
+    QuarantineApp, QuarantineBatch, QuarantinePlatform, QuarantineStore, StartupBackupRef,
+};
 use rbu_core::util::{normalize_path_key, paths_overlap, InstallOwnerIndex};
 use rbu_core::{
     is_dead_registry_entry, remove_dead_registry_entries, AppEntry, AppSource, CancellationToken,
@@ -29,7 +32,9 @@ use rbu_core::{
 };
 
 use crate::state::export::ExportFormat;
-use crate::state::history::{load_history, UninstallHistory, UninstallHistoryEntry, HISTORY_FILE};
+use crate::state::history::{
+    load_history, now_seconds, UninstallHistory, UninstallHistoryEntry, HISTORY_FILE,
+};
 use crate::state::restart::{self, RestartState};
 use crate::state::settings::{load_state, state_path, SearchEngine};
 use crate::state::startup::BulkAction;
@@ -130,6 +135,9 @@ pub enum GuiCommand {
         /// Opt-in reboot fallback: locked leftovers are registered for deletion
         /// at the next reboot after their normal delete fails again.
         delete_on_reboot: bool,
+        /// Store leftovers in a restorable quarantine batch (the default).
+        /// False keeps the legacy Recycle Bin disposal.
+        quarantine: bool,
     },
     OpenInstallDir {
         app_id: String,
@@ -154,6 +162,14 @@ pub enum GuiCommand {
         /// True only after the UI showed and the user confirmed the legacy
         /// unverified warning for this folder.
         allow_legacy_unverified: bool,
+    },
+    /// Restore one quarantine batch (from `UninstallHistoryEntry::quarantine_dir`).
+    RestoreQuarantine {
+        directory: PathBuf,
+    },
+    /// Permanently delete one quarantine batch's payloads and metadata.
+    PurgeQuarantine {
+        directory: PathBuf,
     },
     /// Write the selected apps to `path` in `format`.
     ExportSelection {
@@ -227,6 +243,7 @@ pub enum GuiEvent {
     HistoryLoaded {
         history: UninstallHistory,
         backups: BTreeMap<usize, crate::state::history::BackupFolder>,
+        quarantines: BTreeMap<usize, crate::state::history::QuarantineBatch>,
     },
     DeadRegistryEntriesRemoved(Vec<DeadRegistryRemovalResult>),
     StartupLoading,
@@ -291,6 +308,16 @@ pub enum GuiEvent {
     },
     /// Result of importing a run's `.reg` backups from the History modal.
     RegistryBackupRestored(Result<String, String>),
+    /// Result of restoring one quarantine batch from History.
+    QuarantineRestored {
+        directory: PathBuf,
+        result: Result<rbu_core::quarantine::RestoreReport, String>,
+    },
+    /// Result of purging one quarantine batch from History.
+    QuarantinePurged {
+        directory: PathBuf,
+        result: Result<rbu_core::quarantine::PurgeReport, String>,
+    },
     /// Result of writing the selected apps to a file.
     ExportFinished(Result<String, String>),
     /// Native save dialog result: `Ok(Some(path))` saved, `Ok(None)` cancelled.
@@ -398,6 +425,7 @@ struct ActiveQueue {
     handle: thread::JoinHandle<QueueSummary>,
     force: bool,
     junk_scan_depth: JunkScanDepth,
+    force_quarantine_captures: Option<Arc<Mutex<Vec<PathBuf>>>>,
 }
 
 /// An update download running on its own thread so it can be cancelled.
@@ -596,6 +624,37 @@ fn run_worker(
             let active_queue = active.take().expect("active queue present");
             match active_queue.handle.join() {
                 Ok(summary) => {
+                    if let Some(captures) = active_queue.force_quarantine_captures.as_ref() {
+                        let directories = std::mem::take(&mut *captures.lock().unwrap());
+                        if !directories.is_empty() {
+                            let entries = directories
+                                .into_iter()
+                                .map(|directory| UninstallHistoryEntry {
+                                    timestamp: now_seconds(),
+                                    display_name: "Startup cleanup".to_owned(),
+                                    publisher: None,
+                                    version: None,
+                                    source: "Force Uninstall".to_owned(),
+                                    reclaimed_bytes: 0,
+                                    outcome: crate::state::history::RemovalOutcome::PartialCleanup,
+                                    backup_dir: None,
+                                    quarantine_dir: Some(directory),
+                                    operation_id: crate::state::history::operation_id(),
+                                    ..Default::default()
+                                })
+                                .collect();
+                            match append_history_entries(&history_path, entries) {
+                                Ok(()) => load_history_snapshot(&ctx, &events, &history_path),
+                                Err(message) => emit(
+                                    &ctx,
+                                    &events,
+                                    GuiEvent::OperationFailed(format!(
+                                        "Could not save uninstall history: {message}"
+                                    )),
+                                ),
+                            }
+                        }
+                    }
                     // Every installed app, not just the queued selection: apps
                     // that were never queued are still installed, so their shared
                     // publisher folders, AppData dirs and registry keys must stay
@@ -1093,6 +1152,7 @@ fn run_worker(
                         auto_kill_locking_processes: false,
                         protected_ids: protected_ids.clone(),
                     };
+                    let force_quarantine_captures = Arc::new(Mutex::new(Vec::new()));
                     let force_deps = ForceDeps {
                         launcher: runtime.launcher.clone(),
                         process_control: runtime.process_control.clone(),
@@ -1103,6 +1163,9 @@ fn run_worker(
                         writer: runtime.writer.clone(),
                         startup: Some(runtime.startup.clone()),
                         paths: runtime.paths.clone(),
+                        quarantine_store: runtime.quarantine_store.clone(),
+                        quarantine_platform: Some(runtime.quarantine_platform.clone()),
+                        quarantine_captures: Some(force_quarantine_captures.clone()),
                     };
                     let startup_before = runtime.startup.list().entries;
                     let (queue, queue_events) =
@@ -1130,7 +1193,23 @@ fn run_worker(
                                 ..Default::default()
                             }])
                         }));
-                    let handle = thread::spawn(move || queue.run());
+                    let handle = match thread::Builder::new()
+                        .name("rbu-uninstall".into())
+                        .spawn(move || queue.run())
+                    {
+                        Ok(handle) => handle,
+                        Err(error) => {
+                            emit(
+                                &ctx,
+                                &events,
+                                GuiEvent::UninstallFailed(
+                                    run_id,
+                                    format!("Could not start uninstall worker: {error}"),
+                                ),
+                            );
+                            continue;
+                        }
+                    };
                     active = Some(ActiveQueue {
                         run_id,
                         startup_before,
@@ -1138,6 +1217,7 @@ fn run_worker(
                         handle,
                         force: true,
                         junk_scan_depth: options.junk_scan_depth,
+                        force_quarantine_captures: Some(force_quarantine_captures),
                     });
                     continue;
                 }
@@ -1146,7 +1226,23 @@ fn run_worker(
                 let startup_before = runtime.startup.list().entries;
                 let (queue, queue_events) =
                     UninstallQueue::new(apps.clone(), run_options, runtime.runner_deps());
-                let handle = thread::spawn(move || queue.run());
+                let handle = match thread::Builder::new()
+                    .name("rbu-uninstall".into())
+                    .spawn(move || queue.run())
+                {
+                    Ok(handle) => handle,
+                    Err(error) => {
+                        emit(
+                            &ctx,
+                            &events,
+                            GuiEvent::UninstallFailed(
+                                run_id,
+                                format!("Could not start uninstall worker: {error}"),
+                            ),
+                        );
+                        continue;
+                    }
+                };
                 active = Some(ActiveQueue {
                     run_id,
                     startup_before,
@@ -1154,6 +1250,7 @@ fn run_worker(
                     handle,
                     force: false,
                     junk_scan_depth: options.junk_scan_depth,
+                    force_quarantine_captures: None,
                 });
             }
             GuiCommand::ResolveWindowTarget => {
@@ -1280,7 +1377,15 @@ fn run_worker(
                 } else {
                     BulkAction::Disable
                 };
-                finish_startup_batch(&runtime.startup, &ctx, &events, &ids, action, &[]);
+                finish_startup_batch(
+                    &runtime.startup,
+                    &ctx,
+                    &events,
+                    &ids,
+                    action,
+                    &[],
+                    StartupCleanupContext::default(),
+                );
             }
             GuiCommand::DeleteStartupBatch { entries } => {
                 let ids: Vec<_> = entries.iter().map(|entry| entry.id.clone()).collect();
@@ -1291,6 +1396,11 @@ fn run_worker(
                     &ids,
                     BulkAction::Delete,
                     &entries,
+                    StartupCleanupContext {
+                        store: runtime.quarantine_store.as_ref(),
+                        platform: Some(runtime.quarantine_platform.as_ref()),
+                        history_path: Some(&history_path),
+                    },
                 );
                 if removed.iter().any(|entry| {
                     entry.missing_target.is_some()
@@ -1332,6 +1442,11 @@ fn run_worker(
                     std::slice::from_ref(&entry.id),
                     BulkAction::Delete,
                     std::slice::from_ref(entry.as_ref()),
+                    StartupCleanupContext {
+                        store: runtime.quarantine_store.as_ref(),
+                        platform: Some(runtime.quarantine_platform.as_ref()),
+                        history_path: Some(&history_path),
+                    },
                 );
                 if removed.is_empty() {
                     let message =
@@ -1347,6 +1462,7 @@ fn run_worker(
                 backup_registry,
                 allow_risky,
                 delete_on_reboot,
+                quarantine: quarantine_leftovers,
             } => {
                 let Some(context) = cleanup_context.as_ref() else {
                     emit(
@@ -1484,12 +1600,9 @@ fn run_worker(
                 emit(&ctx, &events, GuiEvent::CleanupStarted);
                 let mut sources = context.uninstalled.clone();
                 sources.extend(context.startup.sources.iter().cloned());
-                let report = runtime.cleanup_engine(options).run_reviewed(
-                    &context.candidates,
-                    &sources,
-                    remaining,
-                    &choices,
-                );
+                let report = runtime
+                    .cleanup_engine(options, quarantine_leftovers)
+                    .run_reviewed(&context.candidates, &sources, remaining, &choices);
                 emit(&ctx, &events, GuiEvent::CleanupFinished(report));
             }
             GuiCommand::OpenInstallDir { app_id } => {
@@ -1580,6 +1693,31 @@ fn run_worker(
             } => {
                 let result = restore_registry_backups(&directory, allow_legacy_unverified);
                 emit(&ctx, &events, GuiEvent::RegistryBackupRestored(result));
+            }
+            GuiCommand::RestoreQuarantine { directory } => {
+                let result = restore_quarantine_batch(
+                    runtime.quarantine_store.as_ref(),
+                    runtime.quarantine_mover.as_ref(),
+                    runtime.quarantine_platform.as_ref(),
+                    &directory,
+                );
+                emit(
+                    &ctx,
+                    &events,
+                    GuiEvent::QuarantineRestored { directory, result },
+                );
+            }
+            GuiCommand::PurgeQuarantine { directory } => {
+                let result = purge_quarantine_batch(
+                    runtime.quarantine_store.as_ref(),
+                    runtime.remover.as_ref(),
+                    &directory,
+                );
+                emit(
+                    &ctx,
+                    &events,
+                    GuiEvent::QuarantinePurged { directory, result },
+                );
             }
             GuiCommand::ExportSelection {
                 path,
@@ -1766,43 +1904,52 @@ fn run_worker(
                 let thread_ctx = ctx.clone();
                 let thread_events = events.clone();
                 let thread_slot = Arc::clone(&prepared_slot);
-                let handle = thread::spawn(move || {
-                    let result = update::prepare(
-                        &info,
-                        &target,
-                        &thread_cancel,
-                        |downloaded_bytes, total_bytes| {
-                            emit(
-                                &thread_ctx,
-                                &thread_events,
-                                GuiEvent::UpdateDownloadProgress {
-                                    downloaded_bytes,
-                                    total_bytes,
-                                },
-                            );
-                        },
-                    );
-                    match result {
-                        Ok(prepared) => {
-                            if let Ok(mut slot) = thread_slot.lock() {
-                                *slot = Some(prepared.clone());
+                let handle = thread::Builder::new()
+                    .name("rbu-download".into())
+                    .spawn(move || {
+                        let result = update::prepare(
+                            &info,
+                            &target,
+                            &thread_cancel,
+                            |downloaded_bytes, total_bytes| {
+                                emit(
+                                    &thread_ctx,
+                                    &thread_events,
+                                    GuiEvent::UpdateDownloadProgress {
+                                        downloaded_bytes,
+                                        total_bytes,
+                                    },
+                                );
+                            },
+                        );
+                        match result {
+                            Ok(prepared) => {
+                                if let Ok(mut slot) = thread_slot.lock() {
+                                    *slot = Some(prepared.clone());
+                                }
+                                emit(
+                                    &thread_ctx,
+                                    &thread_events,
+                                    GuiEvent::UpdateReady {
+                                        prepared: Box::new(prepared),
+                                    },
+                                );
                             }
-                            emit(
-                                &thread_ctx,
-                                &thread_events,
-                                GuiEvent::UpdateReady {
-                                    prepared: Box::new(prepared),
-                                },
-                            );
+                            // The GUI already shows the cancelled state.
+                            Err(PrepareError::Cancelled) => {}
+                            Err(PrepareError::Failed(message)) => {
+                                emit(&thread_ctx, &thread_events, GuiEvent::UpdateFailed(message));
+                            }
                         }
-                        // The GUI already shows the cancelled state.
-                        Err(PrepareError::Cancelled) => {}
-                        Err(PrepareError::Failed(message)) => {
-                            emit(&thread_ctx, &thread_events, GuiEvent::UpdateFailed(message));
-                        }
-                    }
-                });
-                update_job = Some(UpdateJob { cancel, handle });
+                    });
+                match handle {
+                    Ok(handle) => update_job = Some(UpdateJob { cancel, handle }),
+                    Err(error) => emit(
+                        &ctx,
+                        &events,
+                        GuiEvent::UpdateFailed(format!("Could not start download worker: {error}")),
+                    ),
+                }
             }
             GuiCommand::CancelUpdateDownload => {
                 if let Some(job) = &update_job {
@@ -2011,7 +2158,25 @@ fn load_history_snapshot(ctx: &Context, events: &Sender<GuiEvent>, history_path:
     let history =
         UninstallHistory::from_loaded(history_path.to_path_buf(), load_history(history_path));
     let backups = history_backup_cache(history.entries());
-    emit(ctx, events, GuiEvent::HistoryLoaded { history, backups });
+    let quarantines = crate::state::history::quarantine_cache(history.entries());
+    emit(
+        ctx,
+        events,
+        GuiEvent::HistoryLoaded {
+            history,
+            backups,
+            quarantines,
+        },
+    );
+}
+
+fn append_history_entries(
+    history_path: &Path,
+    entries: Vec<UninstallHistoryEntry>,
+) -> Result<(), String> {
+    let mut history =
+        UninstallHistory::from_loaded(history_path.to_path_buf(), load_history(history_path));
+    history.record(entries)
 }
 
 /// Runs one bulk startup mutation against a single listing snapshot and a
@@ -2025,7 +2190,10 @@ fn run_startup_batch(
     ids: &[String],
     action: BulkAction,
     reviewed: &[StartupEntry],
+    capture_batch: Option<&mut QuarantineBatch>,
+    capture_platform: Option<&dyn QuarantinePlatform>,
 ) -> (StartupListing, usize, Vec<StartupMutationFailure>) {
+    let mut capture_batch = capture_batch;
     let mut unique: Vec<String> = Vec::new();
     for id in ids {
         if !unique.iter().any(|seen| seen.eq_ignore_ascii_case(id)) {
@@ -2034,7 +2202,7 @@ fn run_startup_batch(
     }
     let initial = manager.list();
     let mut succeeded = 0;
-    let mut deleted = Vec::new();
+    let mut deleted: Vec<(StartupEntry, Option<StartupBackupRef>)> = Vec::new();
     let mut failures = Vec::new();
     for id in &unique {
         let Some(entry) = initial
@@ -2049,6 +2217,7 @@ fn run_startup_batch(
             });
             continue;
         };
+        let mut captured = None;
         let result = match action {
             BulkAction::Enable => manager.set_enabled(entry, true, false),
             BulkAction::Disable => manager.set_enabled(entry, false, false),
@@ -2067,10 +2236,39 @@ fn run_startup_batch(
                     format!("Startup {field} changed. Rescan and review before removing it."),
                 ))
             }
-            BulkAction::Delete => manager.delete(entry, false),
+            BulkAction::Delete => match (capture_batch.as_deref_mut(), capture_platform) {
+                (Some(batch), Some(platform)) => match batch.capture_startup(platform, entry) {
+                    Ok(backup) => match manager.delete(entry, false) {
+                        Ok(()) => {
+                            captured = Some(backup);
+                            Ok(())
+                        }
+                        Err(error) => {
+                            if let Err(discard) = batch.discard_startup_capture(&backup) {
+                                Err(StartupError::new(
+                                    error.code,
+                                    format!(
+                                        "{error}; recovery capture could not be discarded: {discard}"
+                                    ),
+                                ))
+                            } else {
+                                Err(error)
+                            }
+                        }
+                    },
+                    Err(error) => Err(StartupError::new(
+                        0,
+                        format!("not removed; recovery capture failed: {error}"),
+                    )),
+                },
+                _ => Err(StartupError::new(
+                    0,
+                    "not removed; quarantine capture is not configured",
+                )),
+            },
         };
         match result {
-            Ok(()) if action == BulkAction::Delete => deleted.push(entry),
+            Ok(()) if action == BulkAction::Delete => deleted.push((entry.clone(), captured)),
             Ok(()) => succeeded += 1,
             Err(mut error) => {
                 if error.is_access_denied() {
@@ -2087,7 +2285,7 @@ fn run_startup_batch(
         }
     }
     let listing = manager.list();
-    for entry in deleted {
+    for (entry, backup) in deleted {
         let problem = if listing
             .entries
             .iter()
@@ -2104,16 +2302,31 @@ fn run_startup_batch(
             None
         };
         if let Some(message) = problem {
+            let mut message = message.to_string();
+            if let (Some(backup), Some(batch)) = (backup.as_ref(), capture_batch.as_deref_mut()) {
+                if let Err(discard) = batch.discard_startup_capture(backup) {
+                    message.push_str(&format!(
+                        " The recovery capture could not be discarded: {discard}."
+                    ));
+                }
+            }
             failures.push(StartupMutationFailure {
                 id: entry.id.clone(),
                 name: entry.name.clone(),
-                message: message.into(),
+                message,
             });
         } else {
             succeeded += 1;
         }
     }
     (listing, succeeded, failures)
+}
+
+#[derive(Clone, Copy, Default)]
+struct StartupCleanupContext<'a> {
+    store: Option<&'a QuarantineStore>,
+    platform: Option<&'a dyn QuarantinePlatform>,
+    history_path: Option<&'a Path>,
 }
 
 fn finish_startup_batch(
@@ -2123,9 +2336,51 @@ fn finish_startup_batch(
     ids: &[String],
     action: BulkAction,
     reviewed: &[StartupEntry],
+    cleanup: StartupCleanupContext<'_>,
 ) -> Vec<StartupEntry> {
-    let (listing, succeeded, failures) = run_startup_batch(manager, ids, action, reviewed);
-    let removed = reviewed
+    let mut batch = None;
+    if action == BulkAction::Delete {
+        if let (Some(store), Some(_)) = (cleanup.store, cleanup.platform) {
+            match store.create_batch(vec![QuarantineApp {
+                id: "startup-cleanup".to_owned(),
+                name: "Startup cleanup".to_owned(),
+            }]) {
+                Ok(created) => batch = Some(created),
+                Err(error) => {
+                    let message =
+                        format!("not removed; could not create a quarantine batch: {error}");
+                    let failures = ids
+                        .iter()
+                        .map(|id| StartupMutationFailure {
+                            id: id.clone(),
+                            name: id.clone(),
+                            message: message.clone(),
+                        })
+                        .collect();
+                    emit(
+                        ctx,
+                        events,
+                        GuiEvent::StartupBatchFinished {
+                            listing: manager.list(),
+                            action,
+                            succeeded: 0,
+                            failures,
+                        },
+                    );
+                    return Vec::new();
+                }
+            }
+        }
+    }
+    let (listing, succeeded, failures) = run_startup_batch(
+        manager,
+        ids,
+        action,
+        reviewed,
+        batch.as_mut(),
+        cleanup.platform,
+    );
+    let removed: Vec<StartupEntry> = reviewed
         .iter()
         .filter(|entry| {
             action == BulkAction::Delete
@@ -2140,6 +2395,45 @@ fn finish_startup_batch(
         })
         .cloned()
         .collect();
+
+    if let Some(batch) = batch {
+        if !removed.is_empty() && !batch.manifest().startup_backups.is_empty() {
+            let directory = batch.dir().to_path_buf();
+            if let Some(history_path) = cleanup.history_path {
+                let entry = UninstallHistoryEntry {
+                    timestamp: now_seconds(),
+                    display_name: "Startup cleanup".to_owned(),
+                    publisher: None,
+                    version: None,
+                    source: "Startup".to_owned(),
+                    reclaimed_bytes: 0,
+                    outcome: crate::state::history::RemovalOutcome::PartialCleanup,
+                    backup_dir: None,
+                    quarantine_dir: Some(directory.clone()),
+                    operation_id: crate::state::history::operation_id(),
+                    ..Default::default()
+                };
+                match append_history_entries(history_path, vec![entry]) {
+                    Ok(()) => load_history_snapshot(ctx, events, history_path),
+                    Err(message) => emit(
+                        ctx,
+                        events,
+                        GuiEvent::OperationFailed(format!(
+                            "Could not save uninstall history: {message}"
+                        )),
+                    ),
+                }
+            }
+        } else if let Err(error) = batch.discard_if_empty() {
+            emit(
+                ctx,
+                events,
+                GuiEvent::OperationFailed(format!(
+                    "Could not remove the empty startup quarantine batch: {error}"
+                )),
+            );
+        }
+    }
     emit(
         ctx,
         events,
@@ -2209,6 +2503,14 @@ fn busy_rejection(command: GuiCommand, message: &str) -> GuiEvent {
         GuiCommand::RestoreRegistryBackup { .. } => {
             GuiEvent::RegistryBackupRestored(Err(message.to_owned()))
         }
+        GuiCommand::RestoreQuarantine { directory } => GuiEvent::QuarantineRestored {
+            directory,
+            result: Err(message.to_owned()),
+        },
+        GuiCommand::PurgeQuarantine { directory } => GuiEvent::QuarantinePurged {
+            directory,
+            result: Err(message.to_owned()),
+        },
         GuiCommand::DownloadAndPrepareUpdate(_)
         | GuiCommand::CancelUpdateDownload
         | GuiCommand::ApplyPreparedUpdate => GuiEvent::UpdateFailed(message.to_owned()),
@@ -2703,6 +3005,68 @@ fn restore_registry_backups(
     }
 }
 
+/// Accept only a real batch directory directly under the pinned quarantine
+/// root. History entries are user-editable data, so a path is never trusted.
+fn quarantine_batch_dir(
+    store: Option<&rbu_core::quarantine::QuarantineStore>,
+    directory: &Path,
+) -> Result<PathBuf, String> {
+    let Some(store) = store else {
+        return Err("quarantine root is not available".into());
+    };
+    let Some(name) = directory.file_name().and_then(|name| name.to_str()) else {
+        return Err("invalid quarantine batch directory".into());
+    };
+    rbu_core::quarantine::validate_batch_id(name).map_err(|error| error.to_string())?;
+    let Some(parent) = directory.parent() else {
+        return Err("invalid quarantine batch directory".into());
+    };
+    if normalize_path_key(parent) != normalize_path_key(store.root()) {
+        return Err(format!(
+            "refusing a batch outside the quarantine root: {}",
+            directory.display()
+        ));
+    }
+    match std::fs::symlink_metadata(directory) {
+        Ok(metadata) if metadata.is_dir() => Ok(directory.to_path_buf()),
+        Ok(_) => Err(format!(
+            "quarantine batch is not a directory: {}",
+            directory.display()
+        )),
+        Err(error) => Err(format!(
+            "quarantine batch not found at {}: {error}",
+            directory.display()
+        )),
+    }
+}
+
+fn restore_quarantine_batch(
+    store: Option<&rbu_core::quarantine::QuarantineStore>,
+    mover: &dyn rbu_core::quarantine::QuarantineMover,
+    platform: &dyn rbu_core::quarantine::QuarantinePlatform,
+    directory: &Path,
+) -> Result<rbu_core::quarantine::RestoreReport, String> {
+    let directory = quarantine_batch_dir(store, directory)?;
+    rbu_core::quarantine::restore_quarantine_batch(&directory, mover, platform)
+        .map_err(|error| error.to_string())
+}
+
+fn purge_quarantine_batch(
+    store: Option<&rbu_core::quarantine::QuarantineStore>,
+    remover: &dyn rbu_core::ports::FileRemover,
+    directory: &Path,
+) -> Result<rbu_core::quarantine::PurgeReport, String> {
+    let directory = quarantine_batch_dir(store, directory)?;
+    let report = rbu_core::quarantine::purge_quarantine_batch(&directory, remover)
+        .map_err(|error| error.to_string())?;
+    if !report.has_failures() {
+        rbu_core::quarantine::remove_purged_batch_metadata(&directory).map_err(|error| {
+            format!("payloads were purged but the batch metadata could not be removed: {error}")
+        })?;
+    }
+    Ok(report)
+}
+
 /// Write the selected apps in the format the export dialog picked.
 ///
 /// The encoders live in `rbu_core::export`, so the bytes are the ones
@@ -2819,6 +3183,131 @@ mod tests {
 
     use super::*;
     use rbu_core::{StartupManager, StartupStore};
+
+    struct StartupCapturePlatform;
+
+    impl QuarantinePlatform for StartupCapturePlatform {
+        fn import_startup_registry(
+            &self,
+            _file: &rbu_core::junk::VerifiedBackupFile,
+            _view: u32,
+        ) -> Result<(), rbu_core::quarantine::PlatformRestoreError> {
+            Err(rbu_core::quarantine::PlatformRestoreError::platform(
+                "unused",
+            ))
+        }
+
+        fn restore_startup_folder(
+            &self,
+            _file: &rbu_core::junk::VerifiedBackupFile,
+            _original_path: &Path,
+        ) -> Result<(), rbu_core::quarantine::PlatformRestoreError> {
+            Err(rbu_core::quarantine::PlatformRestoreError::platform(
+                "unused",
+            ))
+        }
+
+        fn restore_startup_task(
+            &self,
+            _file: &rbu_core::junk::VerifiedBackupFile,
+            _location: &str,
+        ) -> Result<(), rbu_core::quarantine::PlatformRestoreError> {
+            Err(rbu_core::quarantine::PlatformRestoreError::platform(
+                "unused",
+            ))
+        }
+
+        fn import_registry_backup(
+            &self,
+            _verified: &rbu_core::junk::VerifiedBackup,
+        ) -> Result<(), String> {
+            Err("unused".into())
+        }
+
+        fn capture_startup(
+            &self,
+            entry: &StartupEntry,
+            dest_dir: &Path,
+        ) -> Result<rbu_core::quarantine::StartupCapture, String> {
+            let payload = b"captured-startup";
+            let meta = format!("Name: {}\n", entry.name);
+            std::fs::write(dest_dir.join("entry.reg"), payload).map_err(|e| e.to_string())?;
+            std::fs::write(dest_dir.join("entry.txt"), meta.as_bytes())
+                .map_err(|e| e.to_string())?;
+            use rbu_core::quarantine::CapturedStartupFile;
+            Ok(rbu_core::quarantine::StartupCapture {
+                files: vec![
+                    CapturedStartupFile {
+                        file: "entry.reg".into(),
+                        bytes: payload.len() as u64,
+                        sha256: rbu_core::update::sha256_bytes(payload),
+                    },
+                    CapturedStartupFile {
+                        file: "entry.txt".into(),
+                        bytes: meta.len() as u64,
+                        sha256: rbu_core::update::sha256_bytes(meta.as_bytes()),
+                    },
+                ],
+                original_path: None,
+                registry_view: Some(64),
+            })
+        }
+    }
+
+    struct FailingCapturePlatform;
+
+    impl QuarantinePlatform for FailingCapturePlatform {
+        fn import_startup_registry(
+            &self,
+            _file: &rbu_core::junk::VerifiedBackupFile,
+            _view: u32,
+        ) -> Result<(), rbu_core::quarantine::PlatformRestoreError> {
+            Err(rbu_core::quarantine::PlatformRestoreError::platform(
+                "unused",
+            ))
+        }
+
+        fn restore_startup_folder(
+            &self,
+            _file: &rbu_core::junk::VerifiedBackupFile,
+            _original_path: &Path,
+        ) -> Result<(), rbu_core::quarantine::PlatformRestoreError> {
+            Err(rbu_core::quarantine::PlatformRestoreError::platform(
+                "unused",
+            ))
+        }
+
+        fn restore_startup_task(
+            &self,
+            _file: &rbu_core::junk::VerifiedBackupFile,
+            _location: &str,
+        ) -> Result<(), rbu_core::quarantine::PlatformRestoreError> {
+            Err(rbu_core::quarantine::PlatformRestoreError::platform(
+                "unused",
+            ))
+        }
+
+        fn import_registry_backup(
+            &self,
+            _verified: &rbu_core::junk::VerifiedBackup,
+        ) -> Result<(), String> {
+            Err("unused".into())
+        }
+
+        fn capture_startup(
+            &self,
+            _entry: &StartupEntry,
+            _dest_dir: &Path,
+        ) -> Result<rbu_core::quarantine::StartupCapture, String> {
+            Err("injected capture failure".into())
+        }
+    }
+
+    fn startup_quarantine() -> (tempfile::TempDir, QuarantineStore) {
+        let temp = tempfile::tempdir().unwrap();
+        let store = QuarantineStore::new(temp.path().join("quarantine"));
+        (temp, store)
+    }
 
     #[test]
     fn explorer_is_resolved_from_the_system_root_only() {
@@ -2978,6 +3467,36 @@ mod tests {
             GuiEvent::RegistryBackupRestored(Err(message)) => assert_eq!(message, "busy"),
             _ => panic!("a refused registry restore must report through the restore result"),
         }
+        match busy_rejection(
+            GuiCommand::RestoreQuarantine {
+                directory: PathBuf::from("batch"),
+            },
+            "busy",
+        ) {
+            GuiEvent::QuarantineRestored {
+                directory,
+                result: Err(message),
+            } => {
+                assert_eq!(directory, PathBuf::from("batch"));
+                assert_eq!(message, "busy");
+            }
+            _ => panic!("a refused quarantine restore must report through its result"),
+        }
+        match busy_rejection(
+            GuiCommand::PurgeQuarantine {
+                directory: PathBuf::from("batch"),
+            },
+            "busy",
+        ) {
+            GuiEvent::QuarantinePurged {
+                directory,
+                result: Err(message),
+            } => {
+                assert_eq!(directory, PathBuf::from("batch"));
+                assert_eq!(message, "busy");
+            }
+            _ => panic!("a refused quarantine purge must report through its result"),
+        }
         let update_commands = [
             GuiCommand::DownloadAndPrepareUpdate(Box::new(UpdateInfo {
                 latest: crate::update::Version::parse("9.9.9").unwrap(),
@@ -3086,6 +3605,8 @@ mod tests {
     fn startup_does_not_claim_success_on_no_effect_or_incomplete_readback() {
         for no_effect in [true, false] {
             let entry = fake_entry("Stale", true);
+            let (_temp, qstore) = startup_quarantine();
+            let platform = StartupCapturePlatform;
             let manager = StartupManager::new(Arc::new(FakeStartupStore {
                 entries: Mutex::new(vec![entry.clone()]),
                 no_effect,
@@ -3100,6 +3621,11 @@ mod tests {
                 std::slice::from_ref(&entry.id),
                 BulkAction::Delete,
                 std::slice::from_ref(&entry),
+                StartupCleanupContext {
+                    store: Some(&qstore),
+                    platform: Some(&platform),
+                    history_path: None,
+                },
             );
             assert!(removed.is_empty());
             let GuiEvent::StartupBatchFinished {
@@ -3130,8 +3656,21 @@ mod tests {
             .insert(denied.id, StartupError::new(5, "denied"));
         let (tx, _rx) = std::sync::mpsc::channel();
         let ctx = egui::Context::default();
-        let removed =
-            super::finish_startup_batch(&manager, &ctx, &tx, &ids, BulkAction::Delete, &reviewed);
+        let (_temp, qstore) = startup_quarantine();
+        let platform = StartupCapturePlatform;
+        let removed = super::finish_startup_batch(
+            &manager,
+            &ctx,
+            &tx,
+            &ids,
+            BulkAction::Delete,
+            &reviewed,
+            StartupCleanupContext {
+                store: Some(&qstore),
+                platform: Some(&platform),
+                history_path: None,
+            },
+        );
         assert_eq!(removed, vec![good]);
         assert!(super::finish_startup_batch(
             &manager,
@@ -3139,7 +3678,12 @@ mod tests {
             &tx,
             &ids,
             BulkAction::Delete,
-            &reviewed
+            &reviewed,
+            StartupCleanupContext {
+                store: Some(&qstore),
+                platform: Some(&platform),
+                history_path: None,
+            }
         )
         .is_empty());
         assert!(super::finish_startup_batch(
@@ -3148,7 +3692,8 @@ mod tests {
             &tx,
             &ids,
             BulkAction::Disable,
-            &reviewed
+            &reviewed,
+            StartupCleanupContext::default()
         )
         .is_empty());
     }
@@ -3169,6 +3714,8 @@ mod tests {
                 std::slice::from_ref(&current.id),
                 BulkAction::Delete,
                 &[old],
+                None,
+                None,
             );
             assert_eq!(listing.entries.len(), 1);
             assert_eq!(succeeded, 0);
@@ -3210,7 +3757,7 @@ mod tests {
         let ids: Vec<String> = entries.iter().map(|entry| entry.id.clone()).collect();
         let (store, manager) = fake_manager(entries);
         let (listing, succeeded, failures) =
-            run_startup_batch(&manager, &ids, BulkAction::Disable, &[]);
+            run_startup_batch(&manager, &ids, BulkAction::Disable, &[], None, None);
         assert_eq!(list_calls(&store), 2);
         assert_eq!(succeeded, 3);
         assert!(failures.is_empty(), "{failures:?}");
@@ -3238,7 +3785,7 @@ mod tests {
             .unwrap()
             .insert(ids[2].clone(), StartupError::new(42, "boom"));
         let (_listing, succeeded, failures) =
-            run_startup_batch(&manager, &ids, BulkAction::Disable, &[]);
+            run_startup_batch(&manager, &ids, BulkAction::Disable, &[], None, None);
         assert_eq!(list_calls(&store), 2);
         assert_eq!(succeeded, 2);
         assert_eq!(failures.len(), 2);
@@ -3271,7 +3818,7 @@ mod tests {
         ids.push("run:gone".to_owned());
         let (store, manager) = fake_manager(entries);
         let (_listing, succeeded, failures) =
-            run_startup_batch(&manager, &ids, BulkAction::Disable, &[]);
+            run_startup_batch(&manager, &ids, BulkAction::Disable, &[], None, None);
         assert_eq!(list_calls(&store), 2);
         assert_eq!(succeeded, 1);
         assert_eq!(failures.len(), 1);
@@ -3295,7 +3842,7 @@ mod tests {
         // Reorder so the uppercase duplicates follow their lowercase first-seen ids.
         let (store, manager) = fake_manager(entries);
         let (_listing, succeeded, failures) =
-            run_startup_batch(&manager, &ids, BulkAction::Disable, &[]);
+            run_startup_batch(&manager, &ids, BulkAction::Disable, &[], None, None);
         assert_eq!(succeeded, 2);
         assert!(failures.is_empty(), "{failures:?}");
         assert_eq!(store.toggles.lock().unwrap().len(), 2);
@@ -3315,13 +3862,50 @@ mod tests {
             .collect();
         let kept = entries[2].clone();
         let (store, manager) = fake_manager(entries.clone());
-        let (listing, succeeded, failures) =
-            run_startup_batch(&manager, &ids, BulkAction::Delete, &entries);
+        let (_temp, qstore) = startup_quarantine();
+        let platform = StartupCapturePlatform;
+        let mut batch = qstore.create_batch(Vec::new()).unwrap();
+        let (listing, succeeded, failures) = run_startup_batch(
+            &manager,
+            &ids,
+            BulkAction::Delete,
+            &entries,
+            Some(&mut batch),
+            Some(&platform),
+        );
         assert_eq!(list_calls(&store), 2);
         assert_eq!(succeeded, 2);
         assert!(failures.is_empty(), "{failures:?}");
         assert_eq!(listing.entries, vec![kept]);
         assert_eq!(*store.deletes.lock().unwrap(), ids);
+        assert_eq!(batch.manifest().startup_backups.len(), 2);
+    }
+
+    #[test]
+    fn startup_delete_does_not_run_when_recovery_capture_fails() {
+        let entry = fake_entry("CaptureMe", true);
+        let (store, manager) = fake_manager(vec![entry.clone()]);
+        let (_temp, qstore) = startup_quarantine();
+        let mut batch = qstore.create_batch(Vec::new()).unwrap();
+        let (listing, succeeded, failures) = run_startup_batch(
+            &manager,
+            std::slice::from_ref(&entry.id),
+            BulkAction::Delete,
+            std::slice::from_ref(&entry),
+            Some(&mut batch),
+            Some(&FailingCapturePlatform),
+        );
+        assert_eq!(succeeded, 0);
+        assert_eq!(failures.len(), 1);
+        assert!(failures[0].message.contains("recovery capture failed"));
+        assert_eq!(listing.entries.len(), 1);
+        assert!(store.deletes.lock().unwrap().is_empty());
+        assert!(batch.manifest().startup_backups.is_empty());
+        let startup_root = batch.dir().join("startup");
+        assert!(startup_root
+            .read_dir()
+            .map(|mut entries| entries.next().is_none())
+            .unwrap_or(true));
     }
 
     #[test]
@@ -3687,6 +4271,9 @@ mod tests {
             writer: Arc::new(ForceTestWriter),
             startup: None,
             paths: rbu_core::SystemPaths::for_test(Path::new(r"X:\RBU")),
+            quarantine_store: None,
+            quarantine_platform: None,
+            quarantine_captures: None,
         };
         let options = ForceOptions {
             dry_run: false,
@@ -3919,5 +4506,131 @@ mod tests {
         .unwrap();
         let error = restore_registry_backups(dir.path(), false).unwrap_err();
         assert!(error.to_lowercase().contains("unverified"), "{error}");
+    }
+
+    #[test]
+    fn quarantine_restore_and_purge_use_the_core_engine_with_a_root_guard() {
+        use rbu_core::junk::{VerifiedBackup, VerifiedBackupFile};
+        use rbu_core::ports::{DeleteMode, FileRemover, RemoveError, RemoveOutcome};
+        use rbu_core::quarantine::{
+            PlatformRestoreError, QuarantineApp, QuarantineFsError, QuarantineMover,
+            QuarantinePlatform, QuarantineStore, StartupCapture,
+        };
+        use rbu_core::startup::StartupEntry;
+
+        struct RenameMover;
+        impl QuarantineMover for RenameMover {
+            fn move_no_replace(
+                &self,
+                source: &Path,
+                destination: &Path,
+            ) -> Result<rbu_core::quarantine::MoveOutcome, QuarantineFsError> {
+                std::fs::rename(source, destination)
+                    .map_err(|error| QuarantineFsError::Other(error.to_string()))?;
+                Ok(rbu_core::quarantine::MoveOutcome::Moved { identity: None })
+            }
+        }
+        struct TestPlatform;
+        impl QuarantinePlatform for TestPlatform {
+            fn import_startup_registry(
+                &self,
+                _file: &VerifiedBackupFile,
+                _view: u32,
+            ) -> Result<(), PlatformRestoreError> {
+                Err(PlatformRestoreError::platform("unused"))
+            }
+            fn restore_startup_folder(
+                &self,
+                _file: &VerifiedBackupFile,
+                _original_path: &Path,
+            ) -> Result<(), PlatformRestoreError> {
+                Err(PlatformRestoreError::platform("unused"))
+            }
+            fn restore_startup_task(
+                &self,
+                _file: &VerifiedBackupFile,
+                _location: &str,
+            ) -> Result<(), PlatformRestoreError> {
+                Err(PlatformRestoreError::platform("unused"))
+            }
+            fn import_registry_backup(&self, _verified: &VerifiedBackup) -> Result<(), String> {
+                Ok(())
+            }
+            fn capture_startup(
+                &self,
+                _entry: &StartupEntry,
+                _dest_dir: &Path,
+            ) -> Result<StartupCapture, String> {
+                Err("unused".into())
+            }
+        }
+        struct DeleteRemover;
+        impl FileRemover for DeleteRemover {
+            fn remove(&self, path: &Path, mode: DeleteMode) -> Result<RemoveOutcome, RemoveError> {
+                if path.is_dir() {
+                    std::fs::remove_dir_all(path)
+                } else {
+                    std::fs::remove_file(path)
+                }
+                .map_err(|error| RemoveError::new(0, error.to_string()))?;
+                Ok(match mode {
+                    DeleteMode::RecycleBin => RemoveOutcome::Recycled,
+                    DeleteMode::Permanent => RemoveOutcome::PermanentlyDeleted,
+                })
+            }
+        }
+
+        let temp = tempfile::tempdir().unwrap();
+        let store = QuarantineStore::new(temp.path().join("quarantine"));
+        let data = temp.path().join("data");
+        std::fs::create_dir_all(&data).unwrap();
+        let source = data.join("payload.bin");
+        std::fs::write(&source, b"payload").unwrap();
+        let mut batch = store
+            .create_batch(vec![QuarantineApp {
+                id: "app-1".into(),
+                name: "Demo".into(),
+            }])
+            .unwrap();
+        batch.quarantine_file(&RenameMover, &source).unwrap();
+        let batch_dir = batch.dir().to_path_buf();
+        assert!(!source.exists());
+
+        let report =
+            super::restore_quarantine_batch(Some(&store), &RenameMover, &TestPlatform, &batch_dir)
+                .unwrap();
+        assert_eq!(report.files_restored, 1);
+        assert!(report.errors.is_empty());
+        assert_eq!(std::fs::read(&source).unwrap(), b"payload");
+
+        let source2 = data.join("payload2.bin");
+        std::fs::write(&source2, b"payload").unwrap();
+        let mut batch2 = store
+            .create_batch(vec![QuarantineApp {
+                id: "app-2".into(),
+                name: "Demo".into(),
+            }])
+            .unwrap();
+        batch2.quarantine_file(&RenameMover, &source2).unwrap();
+        let batch2_dir = batch2.dir().to_path_buf();
+        let report =
+            super::purge_quarantine_batch(Some(&store), &DeleteRemover, &batch2_dir).unwrap();
+        assert_eq!(report.files_purged, 1);
+        assert!(report.errors.is_empty());
+        assert!(!batch2_dir.join("manifest.json").exists());
+        assert!(store
+            .open_batch(batch2_dir.file_name().unwrap().to_str().unwrap())
+            .is_err());
+
+        // A batch path outside the pinned root is refused before any core call.
+        let outside = temp
+            .path()
+            .join("elsewhere")
+            .join(batch_dir.file_name().unwrap());
+        std::fs::create_dir_all(&outside).unwrap();
+        assert!(super::purge_quarantine_batch(Some(&store), &DeleteRemover, &outside).is_err());
+        assert!(
+            super::restore_quarantine_batch(None, &RenameMover, &TestPlatform, &batch_dir).is_err()
+        );
     }
 }

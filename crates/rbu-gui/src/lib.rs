@@ -104,18 +104,6 @@ pub fn run() -> eframe::Result {
         }
     }
     let fixture_mode = matches!(&parsed, Ok(args) if args.fixture);
-    let (restore, target, launch_error) = match parsed {
-        Ok(args) if args.fixture => (None, None, None),
-        Ok(args) => {
-            let restore = args
-                .restore_state
-                .as_deref()
-                .and_then(state::restart::load_once);
-            let error=(args.restore_state.is_some() && restore.is_none()).then(||"Invalid or expired restart state, or different Windows account. Select the apps again.".to_string());
-            (restore, args.target_path, error)
-        }
-        Err(error) => (None, None, Some(format!("Ignored command line: {error}"))),
-    };
     // The window is created before the engine worker exists, so its placement is
     // read here and applied to the viewport builder. The rest of the saved UI
     // state is read here too and handed to `RbuApp`, so the first frame already
@@ -124,6 +112,54 @@ pub fn run() -> eframe::Result {
         fixture::persisted_state(fixture::Screen::AppsMain)
     } else {
         state::settings::load_state(&state::settings::state_path()).state
+    };
+    let mut auto_elevate_notice = None;
+    if !fixture_mode {
+        if let Ok(cli_args) = &parsed {
+            if saved.run_as_admin_by_default {
+                match std::env::current_exe() {
+                    Ok(exe) => {
+                        let elevation = rbu_win32::Win32Elevation::new();
+                        match state::restart::try_auto_elevate(
+                            saved.run_as_admin_by_default,
+                            cli_args,
+                            &exe,
+                            &elevation,
+                        ) {
+                            state::restart::AutoElevateOutcome::Elevated => return Ok(()),
+                            state::restart::AutoElevateOutcome::Cancelled => {
+                                auto_elevate_notice = Some(
+                                    "Administrator prompt was cancelled; running without administrator rights."
+                                        .to_owned(),
+                                );
+                            }
+                            state::restart::AutoElevateOutcome::Failed(error) => {
+                                auto_elevate_notice =
+                                    Some(format!("Could not launch as administrator: {error}"));
+                            }
+                            state::restart::AutoElevateOutcome::NotNeeded => {}
+                        }
+                    }
+                    Err(error) => {
+                        auto_elevate_notice = Some(format!(
+                            "Could not resolve rbu-gui.exe for administrator launch: {error}"
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    let (restore, target, launch_error) = match parsed {
+        Ok(args) if args.fixture => (None, None, None),
+        Ok(args) => {
+            let restore = args
+                .restore_state
+                .as_deref()
+                .and_then(state::restart::load_once);
+            let error=(args.restore_state.is_some() && restore.is_none()).then(||"Invalid or expired restart state, or different Windows account. Select the apps again.".to_string());
+            (restore, args.target_path, error.or(auto_elevate_notice))
+        }
+        Err(error) => (None, None, Some(format!("Ignored command line: {error}"))),
     };
     let window = if fixture_mode {
         None

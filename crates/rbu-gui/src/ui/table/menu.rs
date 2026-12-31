@@ -372,6 +372,7 @@ pub(super) fn column_chooser(
     _ui: &mut Ui,
     header: &egui::Response,
     current: ColumnVisibility,
+    current_order: crate::state::table_prefs::ColumnOrder,
     actions: &mut Vec<RowAction>,
 ) {
     let popup_id = egui::Id::new("apps-column-chooser");
@@ -399,10 +400,15 @@ pub(super) fn column_chooser(
             }
             ui.add_space(4.0);
             ui.separator();
-            if crate::ui::ghost_button(ui, "Reset columns").clicked()
-                && next != ColumnVisibility::default()
-            {
-                actions.push(RowAction::SetColumnVisibility(ColumnVisibility::default()));
+            if crate::ui::ghost_button(ui, "Reset columns").clicked() {
+                if next != ColumnVisibility::default() {
+                    actions.push(RowAction::SetColumnVisibility(ColumnVisibility::default()));
+                }
+                if current_order != crate::state::table_prefs::ColumnOrder::default() {
+                    actions.push(RowAction::SetColumnOrder(
+                        crate::state::table_prefs::ColumnOrder::default(),
+                    ));
+                }
             }
         });
 }

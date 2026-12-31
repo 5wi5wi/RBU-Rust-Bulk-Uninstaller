@@ -741,6 +741,7 @@ pub(super) fn actions(
                     allow_risky: wizard.leftover_risky_unlocked,
                     delete_on_reboot: can_schedule_reboot(wizard, elevated)
                         && wizard.leftover_delete_on_reboot,
+                    quarantine: wizard.options.quarantine_leftovers,
                 })
                 .is_err()
         {
@@ -2147,6 +2148,27 @@ mod tests {
                     clipped_text(&shapes)
                 );
             }
+        }
+    }
+
+    /// The Clean command carries the run's quarantine preference; off keeps
+    /// the legacy Recycle Bin disposal.
+    #[test]
+    fn clean_command_carries_the_quarantine_preference() {
+        for quarantine_leftovers in [false, true] {
+            let ctx = context();
+            let (commands, received) = mpsc::channel();
+            let c = path_candidate("app", "App", ConfidenceLevel::Good, false);
+            let mut w = leftover_wizard(vec![c]);
+            w.select_all_leftovers();
+            w.options.quarantine_leftovers = quarantine_leftovers;
+            let out = render(&ctx, &mut w, &commands);
+            let clean = text_center(&out.shapes, "Clean 1 item");
+            let _ = click(&ctx, &mut w, &commands, clean);
+            let GuiCommand::Cleanup { quarantine, .. } = received.try_recv().unwrap() else {
+                panic!("expected a cleanup command")
+            };
+            assert_eq!(quarantine, quarantine_leftovers);
         }
     }
 }
