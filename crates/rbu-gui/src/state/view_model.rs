@@ -1,4 +1,6 @@
+use std::cell::{Ref, RefCell};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::ops::Range;
 use std::path::PathBuf;
 
 use rbu_core::util::{format_bytes, InstallOwnerIndex};
@@ -12,7 +14,9 @@ use crate::i18n::{self, TextKey, UiLanguage};
 use crate::state::filters::{
     invalid_uninstaller, source_filter_index, AppTag, Filters, SOURCE_FILTERS,
 };
-use crate::state::search_query::{MatchRank, PreparedSearchFields, SearchOptions, SearchQuery};
+use crate::state::search_query::{
+    MatchRank, PreparedSearchFields, SearchField, SearchOptions, SearchQuery,
+};
 use crate::state::settings::SearchEngine;
 use crate::state::sort::{sort_indices_prepared, source_label, SortKey, SortSpec};
 use crate::state::startup::{StartupLinkIndex, StartupPresence};
@@ -23,6 +27,25 @@ use crate::state::table_nav::{range_bounds, step_row};
 /// Defined beside the range math in [`crate::state::table_nav`] so the Startup
 /// table reports the same three outcomes.
 pub use crate::state::table_nav::RangeSelection;
+
+#[derive(Default)]
+struct HighlightCache {
+    revision: u64,
+    name: Vec<Option<Vec<Range<usize>>>>,
+    publisher: Vec<Option<Vec<Range<usize>>>>,
+}
+
+impl HighlightCache {
+    fn ensure(&mut self, revision: u64, apps: usize) {
+        if self.revision != revision || self.name.len() != apps || self.publisher.len() != apps {
+            self.revision = revision;
+            self.name.clear();
+            self.name.resize_with(apps, || None);
+            self.publisher.clear();
+            self.publisher.resize_with(apps, || None);
+        }
+    }
+}
 
 #[derive(Default)]
 pub struct AppListModel {
@@ -36,11 +59,15 @@ pub struct AppListModel {
     compiled_search: Option<SearchQuery>,
     /// Input the compiled query was last built from, so unchanged searches do
     /// not re-run regex compilation or query parsing during `recompute`.
-    compiled_search_input: Option<(String, SearchOptions)>,
+    compiled_search_input: Option<(String, SearchOptions, UiLanguage)>,
     /// Case-folded searchable fields per app, rebuilt only with the catalog data.
     search_index: Vec<PreparedSearchFields>,
+    /// Language baked into `search_index` source labels.
+    search_index_lang: UiLanguage,
     /// Match quality of the last keystroke filter, indexed by app position.
     search_ranks: Vec<MatchRank>,
+    /// Highlight spans cached per visible row cell and query revision.
+    highlight_cache: RefCell<HighlightCache>,
     pub filters: Filters,
     pub sort: SortSpec,
     pub filtered_indices: Vec<usize>,
@@ -363,14 +390,52 @@ impl AppListModel {
     }
 
     /// Highlight byte ranges for a Name/Publisher cell; empty when idle.
-    pub fn highlight_ranges(
-        &self,
-        field: crate::state::search_query::SearchField,
-        text: &str,
-    ) -> Vec<std::ops::Range<usize>> {
+    pub fn highlight_ranges(&self, field: SearchField, text: &str) -> Vec<std::ops::Range<usize>> {
         self.compiled_search
             .as_ref()
             .map_or_else(Vec::new, |query| query.highlight_ranges(field, text))
+    }
+
+    /// Cached highlight byte ranges for one visible row cell.
+    pub fn highlight_spans(
+        &self,
+        app_index: usize,
+        field: SearchField,
+    ) -> Option<Ref<'_, [Range<usize>]>> {
+        if !self.search_active()
+            || !matches!(field, SearchField::Name | SearchField::Publisher)
+            || app_index >= self.apps.len()
+        {
+            return None;
+        }
+        {
+            let mut cache = self.highlight_cache.borrow_mut();
+            cache.ensure(self.revision, self.apps.len());
+            let search = self.compiled_search.as_ref();
+            let (slot, text) = match field {
+                SearchField::Name => (
+                    &mut cache.name[app_index],
+                    Some(self.apps[app_index].display_name.as_str()),
+                ),
+                SearchField::Publisher => (
+                    &mut cache.publisher[app_index],
+                    self.apps[app_index].publisher.as_deref(),
+                ),
+                _ => return None,
+            };
+            if slot.is_none() {
+                let spans = text.zip(search).map_or_else(Vec::new, |(text, query)| {
+                    query.highlight_ranges(field, text)
+                });
+                *slot = Some(spans);
+            }
+        }
+        let cache = self.highlight_cache.borrow();
+        Some(Ref::map(cache, move |cache| match field {
+            SearchField::Name => cache.name[app_index].as_deref().unwrap_or(&[]),
+            SearchField::Publisher => cache.publisher[app_index].as_deref().unwrap_or(&[]),
+            _ => &[],
+        }))
     }
 
     pub fn set_search_options(&mut self, options: SearchOptions, lang: UiLanguage) {
@@ -381,12 +446,12 @@ impl AppListModel {
     }
 
     fn recompile_search(&mut self, lang: UiLanguage) {
-        let unchanged = self
-            .compiled_search_input
-            .as_ref()
-            .is_some_and(|(input, options)| {
-                input == &self.search && options == &self.search_options
-            });
+        let unchanged =
+            self.compiled_search_input
+                .as_ref()
+                .is_some_and(|(input, options, lang_used)| {
+                    input == &self.search && options == &self.search_options && *lang_used == lang
+                });
         if unchanged {
             return;
         }
@@ -401,7 +466,7 @@ impl AppListModel {
                 self.search_error = Some(error.0);
             }
         }
-        self.compiled_search_input = Some((self.search.clone(), self.search_options.clone()));
+        self.compiled_search_input = Some((self.search.clone(), self.search_options.clone(), lang));
     }
 
     fn search_rank_at(&self, index: usize, app: &AppEntry, lang: UiLanguage) -> Option<MatchRank> {
@@ -431,6 +496,9 @@ impl AppListModel {
     }
 
     pub fn recompute(&mut self, lang: UiLanguage) {
+        if self.search_index_lang != lang {
+            self.rebuild_search_index(lang);
+        }
         self.recompile_search(lang);
         if !self.show_hidden {
             let hidden = &self.hidden;
@@ -1144,14 +1212,15 @@ impl AppListModel {
         } else {
             self.notes.insert(app_id.to_owned(), trimmed.clone());
         }
-        if let Some(app) = self.apps.iter_mut().find(|app| app.id == app_id) {
-            app.custom_note = if trimmed.is_empty() {
-                None
-            } else {
-                Some(trimmed)
-            };
+        let index = self.app_index.get(app_id).copied();
+        if let Some(index) = index {
+            self.apps[index].custom_note = (!trimmed.is_empty()).then_some(trimmed);
         }
-        self.rebuild_haystacks(lang);
+        if self.search_index_lang != lang || self.search_index.len() != self.apps.len() {
+            self.rebuild_search_index(lang);
+        } else if let Some(index) = index {
+            self.rebuild_search_field(index, lang);
+        }
         self.recompute(lang);
     }
 
@@ -1182,22 +1251,50 @@ impl AppListModel {
                 text
             })
             .collect();
-        let search_index = self
-            .apps
-            .iter()
-            .map(|app| {
-                PreparedSearchFields::new(
-                    app,
-                    registry_path(app),
-                    self.note_for(app),
-                    source_label(app.source, lang),
-                )
-            })
-            .collect();
         self.size_texts = size_texts;
         self.date_texts = date_texts;
-        self.search_index = search_index;
+        self.rebuild_search_index(lang);
     }
+
+    fn rebuild_search_index(&mut self, lang: UiLanguage) {
+        self.search_index = self
+            .apps
+            .iter()
+            .map(|app| prepared_search_fields(app, &self.notes, lang))
+            .collect();
+        self.search_index_lang = lang;
+    }
+
+    fn rebuild_search_field(&mut self, index: usize, lang: UiLanguage) {
+        if self.search_index_lang != lang || self.search_index.len() != self.apps.len() {
+            self.rebuild_search_index(lang);
+            return;
+        }
+        let fields = prepared_search_fields(&self.apps[index], &self.notes, lang);
+        if let Some(slot) = self.search_index.get_mut(index) {
+            *slot = fields;
+        } else {
+            self.rebuild_search_index(lang);
+        }
+    }
+}
+
+fn prepared_search_fields(
+    app: &AppEntry,
+    notes: &BTreeMap<String, String>,
+    lang: UiLanguage,
+) -> PreparedSearchFields {
+    let note = notes
+        .get(&app.id)
+        .map(String::as_str)
+        .or(app.custom_note.as_deref())
+        .filter(|value| !value.trim().is_empty());
+    PreparedSearchFields::new(
+        app,
+        registry_path(app),
+        note,
+        source_label(app.source, lang),
+    )
 }
 
 fn storage_text(app: &AppEntry) -> String {

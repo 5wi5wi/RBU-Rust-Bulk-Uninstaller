@@ -32,6 +32,7 @@ fn fade(color: Color32, alpha: f32) -> Color32 {
 pub(super) struct RowView<'a> {
     pub model: &'a AppListModel,
     pub app: &'a AppEntry,
+    pub app_index: usize,
     pub app_id: &'a str,
     /// Pre-formatted cells, cached by [`AppListModel`] between repaints.
     pub size_text: &'a str,
@@ -203,7 +204,7 @@ pub(super) fn row(
         match column {
             TableColumn::Name => {
                 row.col(|ui| {
-                    name_cell(ui, view.app, view.model, lang);
+                    name_cell(ui, view.app, view.app_index, view.model, lang);
                 });
             }
             TableColumn::Publisher => {
@@ -215,15 +216,11 @@ pub(super) fn row(
                         .filter(|value| !value.trim().is_empty())
                     {
                         Some(publisher) => {
-                            let ranges = if view.model.search_active() {
-                                view.model.highlight_ranges(
-                                    crate::state::search_query::SearchField::Publisher,
-                                    publisher,
-                                )
-                            } else {
-                                Vec::new()
-                            };
-                            if ranges.is_empty() {
+                            let ranges = view.model.highlight_spans(
+                                view.app_index,
+                                crate::state::search_query::SearchField::Publisher,
+                            );
+                            if !ranges.as_deref().is_some_and(|ranges| !ranges.is_empty()) {
                                 ui.add(
                                     egui::Label::new(
                                         RichText::new(publisher)
@@ -240,7 +237,7 @@ pub(super) fn row(
                                     FontId::proportional(12.0),
                                     view.tokens.text_muted,
                                     view.tokens.search_highlight,
-                                    &ranges,
+                                    ranges.as_deref().unwrap_or(&[]),
                                     ui.available_width(),
                                     16.0,
                                 )
@@ -837,7 +834,13 @@ fn paint_highlighted_text(
     response
 }
 
-fn name_cell(ui: &mut Ui, app: &AppEntry, model: &AppListModel, lang: UiLanguage) {
+fn name_cell(
+    ui: &mut Ui,
+    app: &AppEntry,
+    app_index: usize,
+    model: &AppListModel,
+    lang: UiLanguage,
+) {
     let tokens = *theme::tokens(ui);
     let pills: Vec<NamePill> = name_pills(app, model, &tokens, lang);
     let has_note = model.note_for(app).is_some();
@@ -845,22 +848,15 @@ fn name_cell(ui: &mut Ui, app: &AppEntry, model: &AppListModel, lang: UiLanguage
     let available = ui.available_width();
     let font = FontId::new(12.5, theme::semibold_family());
     let max_width = name_text_max_width(available, reserved);
-    let ranges = if model.search_active() {
-        model.highlight_ranges(
-            crate::state::search_query::SearchField::Name,
-            &app.display_name,
-        )
-    } else {
-        Vec::new()
-    };
-    let response = if !ranges.is_empty() {
+    let ranges = model.highlight_spans(app_index, crate::state::search_query::SearchField::Name);
+    let response = if ranges.as_deref().is_some_and(|ranges| !ranges.is_empty()) {
         paint_highlighted_text(
             ui,
             &app.display_name,
             font,
             tokens.text,
             tokens.search_highlight,
-            &ranges,
+            ranges.as_deref().unwrap_or(&[]),
             max_width,
             18.0,
         )
@@ -1480,7 +1476,7 @@ mod tests {
             let tokens = theme::tokens_for(theme_setting == ThemeSetting::Dark);
 
             let shapes = paint(NAME_MIN, 48.0, theme_setting, |ui| {
-                name_cell(ui, &app, &model, UiLanguage::En);
+                name_cell(ui, &app, 0, &model, UiLanguage::En);
             });
 
             let dot = shapes
@@ -1559,7 +1555,7 @@ mod tests {
 
             // Idle: no highlight sections are emitted.
             let idle_shapes = paint(240.0, 40.0, theme_setting, |ui| {
-                name_cell(ui, &app, &model, UiLanguage::En);
+                name_cell(ui, &app, 0, &model, UiLanguage::En);
             });
             let idle_bg = idle_shapes.iter().any(|clipped| match &clipped.shape {
                 egui::Shape::Text(text) => text
@@ -1585,7 +1581,7 @@ mod tests {
             );
             model.set_search("alp".to_owned(), UiLanguage::En);
             let shapes = paint(240.0, 40.0, theme_setting, |ui| {
-                name_cell(ui, &app, &model, UiLanguage::En);
+                name_cell(ui, &app, 0, &model, UiLanguage::En);
             });
             let highlighted = shapes.iter().any(|clipped| match &clipped.shape {
                 egui::Shape::Text(text) if text.galley.text().contains("Alpha") => {

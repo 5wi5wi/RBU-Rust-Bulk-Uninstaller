@@ -383,31 +383,37 @@ impl SearchQuery {
         let matched = match &self.matcher {
             Matcher::All => unreachable!(),
             Matcher::ContainsAny { terms, needle } => {
-                let mut worst = MatchRank::Exact;
-                let mut all = true;
-                for term in terms {
-                    let Some(rank) = best_term_rank(fields, term, self.options.field) else {
-                        all = false;
-                        break;
-                    };
-                    if rank > worst {
-                        worst = rank;
-                    }
-                }
-                if !all {
-                    None
+                if terms.len() == 1 {
+                    best_term_rank(fields, &terms[0], self.options.field)
                 } else {
-                    let full = if self.options.field == SearchField::Any {
-                        fields
-                            .all_lower()
-                            .filter_map(|text| rank_text(text, needle))
-                            .min()
+                    let mut worst = MatchRank::Exact;
+                    let mut all = true;
+                    for term in terms {
+                        let Some(rank) = best_term_rank(fields, term, self.options.field) else {
+                            all = false;
+                            break;
+                        };
+                        if rank > worst {
+                            worst = rank;
+                        }
+                    }
+                    if !all {
+                        None
                     } else {
-                        fields
-                            .field_lower(self.options.field)
-                            .and_then(|text| rank_text(text, needle))
-                    };
-                    Some(full.map_or(worst, |full| full.min(worst)))
+                        let full = if worst == MatchRank::Exact {
+                            None
+                        } else if self.options.field == SearchField::Any {
+                            fields
+                                .all_lower()
+                                .filter_map(|text| rank_text(text, needle))
+                                .min()
+                        } else {
+                            fields
+                                .field_lower(self.options.field)
+                                .and_then(|text| rank_text(text, needle))
+                        };
+                        Some(full.map_or(worst, |full| full.min(worst)))
+                    }
                 }
             }
             Matcher::ContainsField { needle } => fields
@@ -502,10 +508,17 @@ fn best_term_rank(
             .field_lower(field)
             .and_then(|text| rank_text(text, term));
     }
-    fields
-        .all_lower()
-        .filter_map(|text| rank_text(text, term))
-        .min()
+    let mut best: Option<MatchRank> = None;
+    for text in fields.all_lower() {
+        let Some(rank) = rank_text(text, term) else {
+            continue;
+        };
+        if rank == MatchRank::Exact {
+            return Some(rank);
+        }
+        best = Some(best.map_or(rank, |current| current.min(rank)));
+    }
+    best
 }
 
 fn rank_text(text: &str, needle: &str) -> Option<MatchRank> {
@@ -533,6 +546,12 @@ fn rank_text(text: &str, needle: &str) -> Option<MatchRank> {
 }
 
 fn is_subsequence(text: &str, needle: &str) -> bool {
+    if text.is_ascii() && needle.is_ascii() {
+        let mut remaining = text.bytes();
+        return needle
+            .bytes()
+            .all(|wanted| remaining.any(|candidate| candidate == wanted));
+    }
     let mut remaining = text.chars();
     needle
         .chars()

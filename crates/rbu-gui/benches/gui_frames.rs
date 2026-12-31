@@ -29,6 +29,7 @@ use rbu_gui::worker::icons::{IconCache, IconRequest};
 
 const APP_COUNT: usize = 500;
 const STRESS_COUNT: usize = 5_000;
+const SEARCH_COUNT: usize = 1_000;
 
 const SOURCES: [AppSource; 12] = [
     AppSource::Registry,
@@ -419,6 +420,94 @@ fn bench_recompute(c: &mut Criterion) {
     });
 }
 
+fn bench_prefix_narrowing(c: &mut Criterion) {
+    const TYPING: [&str; 14] = [
+        "v",
+        "ve",
+        "ven",
+        "vend",
+        "vendo",
+        "vendor",
+        "vendor ",
+        "vendor s",
+        "vendor su",
+        "vendor sui",
+        "vendor suit",
+        "vendor suite",
+        "vendor suite 0",
+        "vendor suite 00",
+    ];
+    let mut model = realistic_fixture(SEARCH_COUNT);
+    model.set_search_options(
+        SearchOptions {
+            field: SearchField::Any,
+            mode: SearchMode::Contains,
+            invert: false,
+        },
+        UiLanguage::En,
+    );
+    let mut step = 0usize;
+    c.bench_function("search_prefix_narrowing_1000_apps", |b| {
+        b.iter(|| {
+            let query = TYPING[step % TYPING.len()];
+            step += 1;
+            model.set_search(query.to_owned(), UiLanguage::En);
+            black_box(model.filtered_indices.len());
+        });
+    });
+}
+
+fn bench_highlight_spans(c: &mut Criterion) {
+    for (label, query) in [("ascii", "vendor"), ("unicode", "café")] {
+        let mut model = realistic_fixture(SEARCH_COUNT);
+        model.set_search_options(
+            SearchOptions {
+                field: SearchField::Any,
+                mode: SearchMode::Contains,
+                invert: false,
+            },
+            UiLanguage::En,
+        );
+        model.set_search(query.to_owned(), UiLanguage::En);
+        let visible: Vec<usize> = model.filtered_indices.iter().copied().take(32).collect();
+        c.bench_function(&format!("highlight_spans_visible_{label}_1000_apps"), |b| {
+            b.iter(|| {
+                let mut ranges = 0usize;
+                for &index in &visible {
+                    let app = &model.apps[index];
+                    ranges += model
+                        .highlight_spans(index, SearchField::Name)
+                        .as_deref()
+                        .map_or(0, |spans| spans.len());
+                    if app.publisher.is_some() {
+                        ranges += model
+                            .highlight_spans(index, SearchField::Publisher)
+                            .as_deref()
+                            .map_or(0, |spans| spans.len());
+                    }
+                }
+                black_box(ranges);
+            });
+        });
+    }
+}
+
+fn bench_note_edit(c: &mut Criterion) {
+    let mut model = realistic_fixture(SEARCH_COUNT);
+    let mut version = 0usize;
+    c.bench_function("model_note_edit_1000_apps", |b| {
+        b.iter(|| {
+            version = version.wrapping_add(1);
+            model.set_note(
+                "bench:0000",
+                format!("review note {version}"),
+                UiLanguage::En,
+            );
+            black_box(model.filtered_indices.len());
+        });
+    });
+}
+
 fn bench_search_matrix(c: &mut Criterion) {
     for count in [APP_COUNT, STRESS_COUNT] {
         for (field, _) in SearchField::all(UiLanguage::En) {
@@ -521,6 +610,9 @@ criterion_group!(
     gui_frames,
     bench_frames,
     bench_recompute,
+    bench_prefix_narrowing,
+    bench_highlight_spans,
+    bench_note_edit,
     bench_search_matrix,
     bench_combined
 );
