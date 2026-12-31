@@ -410,7 +410,6 @@ pub fn show_panel(
                 }
             });
             if search_changed || options_changed {
-                model.recompute();
                 output.filters_changed = true;
             }
             ui.add_space(6.0);

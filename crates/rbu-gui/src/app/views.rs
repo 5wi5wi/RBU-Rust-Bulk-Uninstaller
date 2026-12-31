@@ -439,13 +439,8 @@ impl RbuApp {
     }
 
     pub(super) fn show_warnings(&self, ui: &mut egui::Ui) {
-        let mut warnings: Vec<String> = self.warnings.clone();
-        warnings.extend(
-            self.provider_failures
-                .iter()
-                .map(|failure| format!("{}: {}", failure.provider, failure.message)),
-        );
-        if warnings.is_empty() {
+        let count = self.warnings.len() + self.provider_failures.len();
+        if count == 0 {
             return;
         }
         let tokens = *theme::tokens(ui);
@@ -456,13 +451,17 @@ impl RbuApp {
             .inner_margin(egui::Margin::symmetric(10, 5))
             .show(ui, |ui| {
                 egui::CollapsingHeader::new(
-                    egui::RichText::new(format!("Warnings ({})", warnings.len()))
+                    egui::RichText::new(format!("Warnings ({count})"))
                         .size(12.0)
                         .color(tokens.warning),
                 )
                 .default_open(false)
                 .show(ui, |ui| {
-                    for warning in warnings {
+                    for warning in &self.warnings {
+                        ui.label(egui::RichText::new(warning).size(12.0).color(tokens.text));
+                    }
+                    for failure in &self.provider_failures {
+                        let warning = format!("{}: {}", failure.provider, failure.message);
                         ui.label(egui::RichText::new(warning).size(12.0).color(tokens.text));
                     }
                 });

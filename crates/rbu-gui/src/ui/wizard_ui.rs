@@ -161,7 +161,21 @@ pub(crate) fn show_with_icons(
         remove_dead: Vec::new(),
         saved_options: None,
     };
-    let options = wizard.options.clone();
+    // Only the editable controls can change here. Avoid cloning hook strings
+    // and the per-application quiet overrides on every frame.
+    let controls = |o: &crate::state::wizard::WizardOptions| {
+        (
+            o.mode,
+            o.quiet,
+            o.kill_locking,
+            o.restore_point,
+            o.backup_registry,
+            o.junk_scan_depth,
+            o.parallel_non_msi,
+            o.quarantine_leftovers,
+        )
+    };
+    let options = controls(&wizard.options);
     let step = wizard.step;
     let setup = matches!(step, WizardStep::Review | WizardStep::Options);
     let review_leftovers =
@@ -225,7 +239,7 @@ pub(crate) fn show_with_icons(
             })
         });
     }
-    if wizard.options != options {
+    if controls(&wizard.options) != options {
         output.saved_options = Some(wizard.options.clone());
     }
 
@@ -1404,7 +1418,7 @@ mod tests {
             commands_seen.extend(output.platform_output.commands);
         }
         let output = frame(&mut wizard, vec![]);
-        let expected = wizard.log.join("\n");
+        let expected = wizard.log.export();
         assert!(
             commands_seen.iter().any(|command| {
                 matches!(command, egui::OutputCommand::CopyText(text) if *text == expected)

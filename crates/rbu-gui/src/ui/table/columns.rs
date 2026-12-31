@@ -142,6 +142,7 @@ impl TableColumns {
             .collect()
     }
 
+    #[cfg(test)]
     pub(super) fn mask(self) -> u32 {
         1 | 1 << 1
             | u32::from(self.publisher) << 2

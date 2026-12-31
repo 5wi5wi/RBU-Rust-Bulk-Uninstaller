@@ -227,6 +227,51 @@ impl ManualAction {
     }
 }
 
+/// Keep the live viewport bounded. Older messages are packed into a single
+/// text buffer for the full clipboard export, without retaining row objects.
+#[derive(Debug, Clone, Default)]
+pub struct RunLog {
+    archive: String,
+    recent: std::collections::VecDeque<String>,
+}
+
+impl RunLog {
+    const LIMIT: usize = 1024;
+
+    pub fn push(&mut self, line: String) {
+        if self.recent.len() == Self::LIMIT {
+            if let Some(old) = self.recent.pop_front() {
+                self.archive.push_str(&old);
+                self.archive.push('\n');
+            }
+        }
+        self.recent.push_back(line);
+    }
+
+    pub fn clear(&mut self) {
+        *self = Self::default();
+    }
+
+    pub fn visible(&self) -> &std::collections::VecDeque<String> {
+        &self.recent
+    }
+
+    pub fn has_archive(&self) -> bool {
+        !self.archive.is_empty()
+    }
+
+    pub fn export(&self) -> String {
+        let mut text = self.archive.clone();
+        for (index, line) in self.recent.iter().enumerate() {
+            if index > 0 {
+                text.push('\n');
+            }
+            text.push_str(line);
+        }
+        text
+    }
+}
+
 pub struct WizardState {
     pub open: bool,
     pub startup_review: Option<String>,
@@ -250,7 +295,7 @@ pub struct WizardState {
     pub force_confirmed: bool,
     pub force_request: Option<u64>,
     pub force_review: Option<Result<BTreeMap<String, String>, String>>,
-    pub log: Vec<String>,
+    pub log: RunLog,
     /// When the running log was last copied, for the brief confirmation label.
     pub log_copied_at: Option<std::time::Instant>,
     pub results: Vec<QueueResult>,
@@ -332,7 +377,7 @@ impl Default for WizardState {
             force_confirmed: false,
             force_request: None,
             force_review: None,
-            log: Vec::new(),
+            log: RunLog::default(),
             log_copied_at: None,
             results: Vec::new(),
             total: 0,
@@ -2107,6 +2152,7 @@ mod tests {
         assert!(
             wizard
                 .log
+                .visible()
                 .iter()
                 .any(|line| line.contains("scheduled for deletion on reboot")),
             "the summary must say a reboot is required: {:?}",
@@ -3494,6 +3540,7 @@ mod tests {
         assert_eq!(wizard.start(), vec!["a".to_string()]);
         assert!(wizard
             .log
+            .visible()
             .iter()
             .any(|line| line.contains("Force Uninstall")));
     }
@@ -3543,6 +3590,7 @@ mod tests {
         }));
         assert!(wizard
             .log
+            .visible()
             .iter()
             .any(|line| line.contains("Force scanning leftovers")));
 
@@ -3931,5 +3979,24 @@ mod tests {
         wizard.consent.retain(|p| p.remaining_seconds(later) > 0);
         assert_eq!(wizard.consent[0].request_id, 2);
         assert_eq!(wizard.consent[0].remaining_seconds(later), 1);
+    }
+
+    #[test]
+    fn bounded_log_exports_every_message_and_resets() {
+        let mut log = super::RunLog::default();
+        for i in 0..5000 {
+            log.push(i.to_string());
+        }
+        assert_eq!(log.visible().len(), 1024);
+        assert_eq!(log.visible()[0], "3976");
+        assert_eq!(
+            log.export(),
+            (0..5000)
+                .map(|i| i.to_string())
+                .collect::<Vec<_>>()
+                .join("\n")
+        );
+        log.clear();
+        assert!(log.export().is_empty() && !log.has_archive());
     }
 }

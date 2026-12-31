@@ -688,6 +688,7 @@ fn advance_empty_batch(streak: &mut usize) -> EmptyBatchAction {
 
 /// Stream one validated directory to `visit`, stopping early when it returns
 /// `Break`. Returns whether enumeration stopped before its clean end.
+/// Nested visits allocate a private buffer while an outer batch is borrowed.
 /// Batched file entries report `links == 0` (unknown) without a per-file open.
 pub fn visit_directory(
     path: &Path,
@@ -737,10 +738,18 @@ pub fn visit_directory(
     let mut stopped = false;
     let mut empty_batches = 0usize;
     DIR_BUFFER.with(|cell| -> io::Result<()> {
-        let mut buffer = cell.borrow_mut();
+        let mut shared = cell.try_borrow_mut().ok();
+        let mut nested;
+        let buffer: &mut [u64] = match &mut shared {
+            Some(words) => words.as_mut_slice(),
+            None => {
+                nested = vec![0u64; DIR_BUF_WORDS];
+                &mut nested
+            }
+        };
         let mut first = true;
         while !stopped {
-            let byte_len = buffer.len() * size_of::<u64>();
+            let byte_len = std::mem::size_of_val(buffer);
             // SAFETY: handle is live for the loop, buffer is exclusively
             // borrowed, aligned to u64 (>= align_of::<FILE_ID_EXTD_DIR_INFO>()),
             // zero-initialized, and byte_len (65536) fits u32. The API writes
@@ -769,7 +778,7 @@ pub fn visit_directory(
                 break;
             }
             first = false;
-            let parsed = match parse_extd_batch(&buffer) {
+            let parsed = match parse_extd_batch(buffer) {
                 Ok(parsed) => parsed,
                 Err(()) => {
                     partial = true;
@@ -1103,6 +1112,26 @@ mod tests {
         assert!(!ordinary_child_dir(&root.path().join("redirect")));
         assert!(!safe_local_dir(&root.path().join("redirect")));
         assert!(!safe_local_dir(&root.path().join(r"redirect\child")));
+    }
+
+    #[test]
+    fn nested_visit_preserves_outer_batch() {
+        let temp = tempfile::tempdir().unwrap();
+        let inner = temp.path().join("child");
+        fs::create_dir(&inner).unwrap();
+        fs::write(inner.join("inside"), b"nested").unwrap();
+        fs::write(temp.path().join("outside"), b"outer").unwrap();
+        let mut visits = 0;
+        let partial = visit_directory(temp.path(), false, |_| {
+            let listing = enumerate_directory(&inner).unwrap();
+            assert!(!listing.partial);
+            assert_eq!(listing.entries.len(), 1);
+            visits += 1;
+            std::ops::ControlFlow::Continue(())
+        })
+        .unwrap();
+        assert!(!partial);
+        assert_eq!(visits, 2);
     }
 
     #[test]

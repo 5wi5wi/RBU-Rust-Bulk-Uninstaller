@@ -289,7 +289,6 @@ impl<'a> SafetyEngine<'a> {
             }
             (normalized, key)
         };
-        let _ = key;
 
         let _inspect_span = tracing::info_span!("directory_content_inspection").entered();
         let install_key = if *role == PathRole::InstallDirectory {

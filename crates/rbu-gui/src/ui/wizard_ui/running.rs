@@ -169,15 +169,15 @@ pub(super) fn show(
                         terminate_target = Some(app_id.clone());
                     }
                 }
-                for app_id in wizard.retrying_apps.clone() {
-                    let name = wizard.app_display_name(&app_id).to_owned();
+                for app_id in &wizard.retrying_apps {
+                    let name = wizard.app_display_name(app_id);
                     ui.horizontal(|ui| {
                         ui.label(
                             RichText::new(format!("Retry wait: {name}"))
                                 .size(12.0)
                                 .color(tokens.text),
                         );
-                        if wizard.can_retry_app(&app_id) {
+                        if wizard.can_retry_app(app_id) {
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                 let response = secondary_button(ui, "Retry")
                                     .on_hover_text("Wake the automatic retry wait immediately");
@@ -195,13 +195,13 @@ pub(super) fn show(
                         }
                     });
                 }
-                let failed: Vec<(String, String)> = wizard
+                for result in wizard
                     .results
                     .iter()
                     .filter(|result| wizard.can_retry_app(&result.app_id))
-                    .map(|result| (result.app_id.clone(), result.display_name.clone()))
-                    .collect();
-                for (app_id, name) in failed {
+                {
+                    let app_id = &result.app_id;
+                    let name = &result.display_name;
                     ui.horizontal(|ui| {
                         ui.label(
                             RichText::new(format!("Failed: {name}"))
@@ -354,13 +354,15 @@ pub(super) fn show(
                 );
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     let copy = ui
-                        .add_enabled_ui(!wizard.log.is_empty(), |ui| ghost_button(ui, "Copy log"))
+                        .add_enabled_ui(!wizard.log.visible().is_empty(), |ui| {
+                            ghost_button(ui, "Copy log")
+                        })
                         .inner;
                     if copy
                         .on_hover_text("Copy the full uninstall log to the clipboard")
                         .clicked()
                     {
-                        ui.ctx().copy_text(wizard.log.join("\n"));
+                        ui.ctx().copy_text(wizard.log.export());
                         wizard.log_copied_at = Some(std::time::Instant::now());
                     }
                     if let Some(copied_at) = wizard.log_copied_at {
@@ -376,16 +378,38 @@ pub(super) fn show(
                 });
             });
             ui.add_space(2.0);
+            let lines = wizard.log.visible();
+            if wizard.log.has_archive() {
+                ui.small(format!(
+                    "Latest {} messages. Copy log includes earlier messages.",
+                    lines.len()
+                ));
+            }
             ScrollArea::vertical()
+                .id_salt(("live-log", wizard.run_id))
                 .stick_to_bottom(true)
                 .max_height(220.0)
-                .show(ui, |ui| {
-                    for line in &wizard.log {
-                        ui.label(
-                            RichText::new(line)
-                                .font(egui::FontId::monospace(11.5))
-                                .color(tokens.text),
+                .show_rows(ui, 16.0, lines.len(), |ui, range| {
+                    for index in range {
+                        let line = &lines[index];
+                        let first = line.lines().next().unwrap_or_default();
+                        let (rect, response) = ui.allocate_exact_size(
+                            egui::vec2(ui.available_width(), 16.0),
+                            egui::Sense::hover(),
                         );
+                        let mut job = egui::text::LayoutJob::simple_singleline(
+                            first.to_owned(),
+                            egui::FontId::monospace(11.5),
+                            tokens.text,
+                        );
+                        job.wrap =
+                            egui::text::TextWrapping::truncate_at_width(rect.width().max(1.0));
+                        let painter = ui.painter().with_clip_rect(rect);
+                        let galley = painter.layout_job(job);
+                        if galley.elided || first.len() != line.len() {
+                            response.on_hover_text(line);
+                        }
+                        painter.galley(rect.left_top(), galley, tokens.text);
                     }
                 });
         });
@@ -703,7 +727,8 @@ mod tests {
                 let column_right = column_left + column_width;
                 assert!(
                     text_past(&shapes, column_right).is_empty(),
-                    "{theme:?} {width}x{height}: text escaped the wizard column"
+                    "{theme:?} {width}x{height}: text escaped the wizard column {:?}",
+                    text_past(&shapes, column_right)
                 );
             }
         }
@@ -739,5 +764,36 @@ mod tests {
                 .any(|(text, _)| text.contains("uninstall(s) failed")));
             assert!(!labels.iter().any(|(text, _)| text.contains("no exit code")));
         }
+    }
+
+    #[test]
+    #[ignore = "manual 5000-row frame measurement"]
+    fn frame_probe_log_5000() {
+        let mut wizard = WizardState::default();
+        wizard.open(vec![AppEntry::new("one", "One", AppSource::Registry)]);
+        wizard.start();
+        wizard.log.clear();
+        for i in 0..5000 {
+            wizard.log.push(format!("Completed operation {i}"));
+        }
+        let ctx = egui::Context::default();
+        crate::theme::install_fonts(&ctx);
+        let (tx, _rx) = std::sync::mpsc::channel();
+        crate::test_support::measure_frames(|| {
+            let frame = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(740., 540.),
+                    )),
+                    ..Default::default()
+                },
+                |ui| {
+                    let _ = show(ui, &mut wizard, &tx, &BTreeSet::new());
+                },
+            );
+            frame.shapes.len()
+        });
+        assert_eq!(wizard.log.export().lines().count(), 5000);
     }
 }

@@ -611,9 +611,14 @@ impl UninstallHistory {
     /// the in-memory entries untouched.
     pub fn clear_quarantine_dir(&mut self, directory: &Path) -> Result<usize, String> {
         let target = rbu_core::util::normalize_path_key(directory);
+        let mut entries = self.entries.clone();
         let lock =
             rbu_win32::plain_file::StateLock::acquire(&self.path).map_err(|e| e.to_string())?;
-        let mut entries = self.latest()?;
+        // Unsaved in-memory histories have no disk snapshot. Otherwise use
+        // the latest locked version, including changes by another instance.
+        if self.path.try_exists().map_err(|e| e.to_string())? {
+            entries = self.latest()?;
+        }
         let mut changed = 0;
         for entry in &mut entries {
             if entry

@@ -140,12 +140,12 @@ fn bench_key_normalization(c: &mut Criterion) {
             }
         })
     });
+    let keys: Vec<_> = paths.iter().map(|path| normalize_path_key(path)).collect();
     c.bench_function("path_is_within_500_pairs", |b| {
         b.iter(|| {
-            for path in &paths {
-                let key = normalize_path_key(path);
+            for key in &keys {
                 black_box(path_is_within(
-                    black_box(&key),
+                    black_box(key),
                     black_box("c:\\program files"),
                 ));
             }

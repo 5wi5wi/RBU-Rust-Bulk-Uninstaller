@@ -4,6 +4,22 @@ use super::*;
 use rbu_core::QueueEvent;
 
 impl RbuApp {
+    // The full inventory starts a new snapshot. Lazy component reports share
+    // its (provider, message) keys until the next complete inventory arrives.
+    fn extend_failures(&mut self, incoming: Vec<ProviderFailure>) {
+        for failure in incoming {
+            if !self.provider_failures.contains(&failure) {
+                self.provider_failures.push(failure);
+            }
+        }
+    }
+
+    pub(super) fn warn_once(&mut self, message: String) {
+        if !self.warnings.contains(&message) {
+            self.warnings.push(message);
+        }
+    }
+
     /// Returns the completion cue once for a non-dry-run finished queue.
     fn completion_decision(&mut self, event: &QueueEvent) -> Option<rbu_win32::NotifyDecision> {
         match event {
@@ -88,7 +104,9 @@ impl RbuApp {
                     // History arrives separately via HistoryLoaded, loaded by
                     // the worker so this thread does no filesystem I/O.
                     self.persist = Some(PersistService::spawn(state_path));
-                    self.warnings.extend(warnings);
+                    for warning in warnings {
+                        self.warn_once(warning);
+                    }
                     self.elevated = elevated;
                     self.engine_ready = true;
                     if let Some(restore) = &self.pending_restore {
@@ -125,7 +143,8 @@ impl RbuApp {
                 GuiEvent::AppsLoaded(report) => {
                     let count = report.apps.len();
                     self.apps_loaded = true;
-                    self.provider_failures = report.failures;
+                    self.provider_failures.clear();
+                    self.extend_failures(report.failures);
                     self.model.set_apps(report.apps);
                     if let Some(message) = restart::apply_after_scan(
                         &mut self.model,
@@ -191,7 +210,7 @@ impl RbuApp {
                         }
                         _ => {}
                     }
-                    self.provider_failures.extend(report.failures);
+                    self.extend_failures(report.failures);
                     self.model.set_apps(report.apps);
                     self.refresh_startup_links();
                     self.icons
@@ -218,7 +237,7 @@ impl RbuApp {
                     self.history = Some(history);
                     if initial {
                         if let Some(warning) = warning {
-                            self.warnings.push(warning);
+                            self.warn_once(warning);
                         }
                     }
                     // A reloaded file starts at generation zero again, so the
@@ -1446,6 +1465,42 @@ mod tests {
             !app.enrichment_active,
             "a dead worker must not leave the 100ms repaint loop running"
         );
+    }
+
+    #[test]
+    fn warnings_deduplicate_within_one_inventory_only() {
+        let ctx = egui::Context::default();
+        let (mut app, tx) = test_app(&ctx);
+        let failure = |name: &str| rbu_core::ProviderFailure {
+            provider: name.into(),
+            message: "busy".into(),
+        };
+        let report = |failures| rbu_core::DiscoveryReport {
+            apps: vec![],
+            failures,
+        };
+        tx.send(GuiEvent::AppsLoaded(report(vec![
+            failure("A"),
+            failure("A"),
+        ])))
+        .unwrap();
+        for _ in 0..2 {
+            tx.send(GuiEvent::WindowsComponentsLoaded {
+                source: AppSource::WindowsFeature,
+                report: report(vec![failure("A"), failure("B")]),
+            })
+            .unwrap();
+        }
+        app.drain_events(&ctx);
+        assert_eq!(app.provider_failures, vec![failure("A"), failure("B")]);
+        tx.send(GuiEvent::ScanStarted).unwrap();
+        tx.send(GuiEvent::AppsLoaded(report(vec![failure("A")])))
+            .unwrap();
+        app.drain_events(&ctx);
+        assert_eq!(app.provider_failures, vec![failure("A")]);
+        app.warn_once("configuration".into());
+        app.warn_once("configuration".into());
+        assert_eq!(app.warnings, ["configuration"]);
     }
 
     #[test]

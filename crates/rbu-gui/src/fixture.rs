@@ -395,14 +395,17 @@ pub fn wizard_progress() -> WizardState {
     wizard.total = selected.len();
     wizard.finished = selected.len();
     wizard.did_execute_apps = true;
-    wizard.log = vec![
+    wizard.log.clear();
+    for message in [
         "Preparing 4 applications".into(),
         "[1/4] Contoso Studio 2026 — running the vendor uninstaller".into(),
         "[2/4] Fabrikam Office Suite 2024 — running msiexec /x".into(),
         "[3/4] Northwind Weather — removing the app package".into(),
         "[4/4] Pixel Forge — running steam://uninstall/224400".into(),
         "Queue finished. Review the results below.".into(),
-    ];
+    ] {
+        wizard.log.push(message);
+    }
 
     let mut succeeded = QueueResult::new(
         CONTOSO_APP_ID,

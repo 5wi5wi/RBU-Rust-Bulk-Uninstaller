@@ -51,6 +51,8 @@ https://github.com/user-attachments/assets/6d4133b4-62cc-4216-a092-bf14dd74c99d
 
 ## Safety First
 
+Read the [private reporting guidance](SECURITY.md) before sharing sensitive details. For ordinary fixes, see the [contribution guide](CONTRIBUTING.md).
+
 - **Starts unelevated** by design—elevate only when removing all-users apps, HKLM keys, or creating restore points.
 - **Backups & Recycle Bin:** Registry keys are exported to `.reg` backups with SHA-256 authenticated manifests before deletion; tampered, reparse-point, or unverified legacy backups require explicit confirmation. Files go to the Recycle Bin by default.
 - **Hard guardrails:** System-path denylist, shared-leftover protection, generic-name guards, and strict Force Uninstall blocks for Protected, system, Store/AppX, game-launcher, MSI, and system-root entries.
@@ -76,17 +78,22 @@ Download the latest release from [GitHub Releases](https://github.com/5wi5wi/RBU
 
 ### Verify release provenance
 
-Release builds are attested with GitHub Artifact Attestations. Verify a downloaded `.zip` or `-setup.exe` asset against this repository:
+Compare the download's SHA-256 with the entry for that exact filename in `SHA256SUMS.txt`. A match checks the local copy. To check the build's origin, verify the attestation against the expected repository, workflow and version tag. Substitute the version and filename you downloaded.
 
-```bash
-gh attestation verify <file> -R 5wi5wi/RBU-Rust-Bulk-Uninstaller
+```powershell
+$tag = 'v0.8.0'
+$asset = 'rbu-0.8.0-x86_64-pc-windows-msvc.zip'
+Get-FileHash -Algorithm SHA256 -LiteralPath $asset
+gh attestation verify $asset -R 5wi5wi/RBU-Rust-Bulk-Uninstaller --signer-workflow 5wi5wi/RBU-Rust-Bulk-Uninstaller/.github/workflows/release.yml --source-ref "refs/tags/$tag"
 ```
+
+If verification fails, stop before installation. The automatic updater only accepts this project's release channel. Authenticode checks on installed uninstallers are separate from release provenance.
 
 ### Uninstall & cleanup
 
 - **Inno Setup install:** Uninstall RBU from Windows Settings, or run the uninstaller with `/VERYSILENT /PURGEDATA` for a silent uninstall that also removes saved settings, history, logs, and `.reg` backups.
 - When another RBU installation is registered or owns an Explorer command or PATH marker, cleanup preserves shared user data. Only the updater reclaims abandoned update sessions.
-- **Portable / Scoop:** `rbu self-clean --dry-run` previews removals. Run `rbu self-clean --yes` (or `--cache-only`) to clear RBU caches and temp files, including `storage-cache.json`, or `rbu self-clean --all --yes` to remove all saved RBU user data too.
+- **Portable / Scoop:** `rbu self-clean --dry-run` previews removals. Run `rbu self-clean --cache-only --yes` to clear RBU caches and temp files, including `storage-cache.json`, or `rbu self-clean --all --yes` to remove all saved RBU user data too.
 
 ## Quick Start
 
@@ -107,11 +114,13 @@ Open a file, folder, or shortcut directly with `rbu-gui.exe --target-path <path>
 
 ### CLI
 
-**Signature checks.** GUI background checks and `--verify-signatures` use offline Authenticode verification, including Windows catalogs. The JSON status `valid_offline` excludes revocation checks. Add `--verify-revocation` to request Windows chain revocation checks, which may contact certificate authorities. Successful checks report `valid_with_revocation`. `unsigned` means no signature was found, while `unchecked` means no verdict was obtained. Rescan if an inspected executable changes before launch.
+**Signature checks.** GUI background checks and `--verify-signatures` use offline Authenticode verification, including Windows catalogs. The JSON status `valid_offline` excludes revocation checks. Add `--verify-revocation` to request Windows chain revocation checks, which may contact certificate authorities. Successful checks report `valid_with_revocation`. `unsigned` means no signature was found, while `unchecked` means no verdict was obtained. Rescan if an inspected executable changes before launch. The legacy JSON value `valid` is read as `valid_offline`.
 
 **Windows commands.** RBU runs native EXE uninstallers. Bare names resolve only to an EXE in System32 or PATH. WinGet and Chocolatey require their native executables. Scoop installations with only a CMD or PowerShell shim are skipped. BAT, CMD, PS1 and MSI files cannot be launched directly. MSI removals use msiexec.exe. For a trusted custom hook, explicitly name an interpreter EXE and review the command before approving it in the wizard.
 
 **Script migration.** Preview with `--dry-run`, then replace it with `--yes` to authorize `uninstall`, `startup enable/disable/delete`, `dead-registry`, `program-files --remove` or `self-clean`. Missing confirmation exits with code 2 without a prompt. Keep the same mode for both runs. The CLI defaults to `--quiet` and skips apps without a silent command. Use `--interactive` to run the vendor's normal uninstaller. Pipes and `--json` affect only output. Skips return code 3 even during preview. Review the `plan` and cleanup report before running. Windows components need elevation and reboot cleanup also needs administrator rights. Vendor-specific requirements and live locks can still change the outcome.
+
+Plain `.bcul` lists accept at most 4,096 entries. Oversized imports fail as a whole. Supply an exact installed ID when a name is ambiguous. The GUI excludes protected apps from preset selections.
 
 Run `rbu --help` or `rbu <command> --help` for full options.
 
@@ -195,6 +204,17 @@ Use the same target for compilation and packaging. For ARM64 replace `x86_64` wi
 .\scripts\package.ps1 -Target x86_64-pc-windows-msvc -SourceDir .\target\x86_64-pc-windows-msvc\release
 .\scripts\build-installer.ps1 -Target x86_64-pc-windows-msvc -SourceDir .\target\x86_64-pc-windows-msvc\release
 ```
+
+### Frame measurements
+
+Run the two 5,000-entry probes independently in the Windows test profile. Each records the median of 12 headless egui frames after warm-up. Measure the peak working set of each test executable separately. Results include layout and shape preparation, excluding GPU presentation.
+
+```powershell
+cargo test --workspace --locked frame_probe_selected_5000 -- --ignored --nocapture --test-threads=1
+cargo test --workspace --locked frame_probe_log_5000 -- --ignored --nocapture --test-threads=1
+```
+
+The live log displays the latest 1,024 messages. Copy log exports the entire run.
 
 ---
 
