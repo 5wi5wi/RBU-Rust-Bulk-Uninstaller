@@ -39,8 +39,9 @@ $other = "$app other"
 $otherCommand = '"' + $other + '\rbu-gui.exe" --target-path "%1"'
 $settings = Join-Path $env:APPDATA 'rbu\gui-state.json'
 $backup = Join-Path $env:LOCALAPPDATA 'rbu\backups\test.reg'
+$quarantine = Join-Path $env:LOCALAPPDATA 'rbu\quarantine\batch\payload.bin'
 $cache = Join-Path $env:LOCALAPPDATA 'rbu\storage-cache.json.tmp'
-foreach ($file in $settings,$backup,$cache) {
+foreach ($file in $settings,$backup,$quarantine,$cache) {
     [IO.Directory]::CreateDirectory((Split-Path $file)) | Out-Null
     [IO.File]::WriteAllText($file, 'sentinel')
 }
@@ -57,7 +58,7 @@ if ($hkcu.OpenSubKey($owned)) { throw 'Owned Explorer command survived uninstall
 if ($hkcu.OpenSubKey("$foreign\command").GetValue('') -ne $otherCommand) { throw 'Foreign command changed' }
 if ($hkcu.OpenSubKey('Software\RBU').GetValue('OwnedPathEntry') -ne $other -or
     [Environment]::GetEnvironmentVariable('Path', 'User') -ne $pathBefore) { throw 'Foreign PATH ownership changed' }
-foreach ($file in $settings,$backup,$cache) {
+foreach ($file in $settings,$backup,$quarantine,$cache) {
     if ([IO.File]::ReadAllText($file) -ne 'sentinel') { throw "Shared data changed at $file" }
 }
 
@@ -70,7 +71,7 @@ foreach ($purge in $false,$true) {
     if ($purge) { $flags += '/PURGEDATA' }
     Invoke-Checked (Join-Path $app 'unins000.exe') $flags
     if (Test-Path -LiteralPath $cache) { throw 'Temporary storage cache survived uninstall' }
-    foreach ($file in $settings,$backup) {
+    foreach ($file in $settings,$backup,$quarantine) {
         if ((Test-Path -LiteralPath $file) -eq $purge) { throw "Unexpected data retention for $file" }
     }
 }

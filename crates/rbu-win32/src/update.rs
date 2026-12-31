@@ -1,6 +1,6 @@
 //! Handing a verified update to Inno Setup, or swapping a portable copy.
 
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 
 use rbu_core::ports::{ElevationError, ElevationService};
@@ -85,6 +85,105 @@ fn attestation_arguments(version: &str) -> Result<Vec<String>, String> {
     ])
 }
 
+/// `RBU_REQUIRE_ATTESTATION=1` turns the opportunistic GitHub CLI check into a
+/// hard requirement. Without it, a missing or unauthenticated CLI is skipped.
+fn strict_attestation(value: Option<&str>) -> bool {
+    value.is_some_and(|raw| {
+        matches!(
+            raw.trim().to_ascii_lowercase().as_str(),
+            "1" | "true" | "yes" | "on"
+        )
+    })
+}
+
+fn attestation_required() -> bool {
+    strict_attestation(std::env::var("RBU_REQUIRE_ATTESTATION").ok().as_deref())
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AttestationOutcome {
+    Verified,
+    Skipped,
+}
+
+fn attestation_unavailable(reason: &str, strict: bool) -> Result<AttestationOutcome, String> {
+    if strict {
+        return Err(format!(
+            "GitHub build attestation could not be verified ({reason}) and RBU_REQUIRE_ATTESTATION is enabled. Update refused."
+        ));
+    }
+    let message = format!(
+        "GitHub build attestation check skipped (not verified): {reason}. \
+         The update still passed the pinned HTTPS release and SHA256SUMS.txt checks."
+    );
+    eprintln!("warning: {message}");
+    tracing::warn!("{message}");
+    Ok(AttestationOutcome::Skipped)
+}
+
+fn verify_attestation_with(
+    verifier: &Path,
+    payload: &Path,
+    version: &str,
+    strict: bool,
+    mut run: impl FnMut(&Path, &[OsString]) -> std::io::Result<std::process::Output>,
+) -> Result<AttestationOutcome, String> {
+    if !verifier.is_file() {
+        return attestation_unavailable(
+            &format!("GitHub CLI not found at {}", verifier.display()),
+            strict,
+        );
+    }
+    let auth_args = [
+        OsString::from("auth"),
+        OsString::from("status"),
+        OsString::from("--hostname"),
+        OsString::from("github.com"),
+    ];
+    match run(verifier, &auth_args) {
+        Ok(output) if output.status.success() => {}
+        Ok(output) => {
+            let detail = String::from_utf8_lossy(&output.stderr);
+            let detail = detail.trim();
+            let reason = if detail.is_empty() {
+                "GitHub CLI is not authenticated".to_owned()
+            } else {
+                format!("GitHub CLI is not authenticated: {detail}")
+            };
+            return attestation_unavailable(&reason, strict);
+        }
+        Err(error) => {
+            return attestation_unavailable(
+                &format!("could not check GitHub CLI authentication: {error}"),
+                strict,
+            );
+        }
+    }
+    let mut args = vec![
+        OsString::from("attestation"),
+        OsString::from("verify"),
+        payload.as_os_str().to_os_string(),
+    ];
+    args.extend(
+        attestation_arguments(version)?
+            .into_iter()
+            .map(OsString::from),
+    );
+    match run(verifier, &args) {
+        Ok(output) if output.status.success() => Ok(AttestationOutcome::Verified),
+        Ok(output) => {
+            let detail = String::from_utf8_lossy(&output.stderr);
+            Err(format!(
+                "GitHub build attestation verification failed: {}. Update refused.",
+                detail.trim()
+            ))
+        }
+        Err(error) => Err(format!(
+            "GitHub CLI attestation verification could not run: {error}. Update refused."
+        )),
+    }
+}
+
 /// Verify provenance independently of the checksum file. Never resolve a
 /// verifier via PATH or the download folder.
 pub fn verify_origin(
@@ -111,26 +210,24 @@ pub fn verify_origin(
     let folder =
         crate::known_folders::known_folder_path(&windows::Win32::UI::Shell::FOLDERID_ProgramFiles)
             .map_err(|e| e.to_string())?;
-    let verifier = folder.join(r"GitHub CLI\gh.exe");
-    let result = std::process::Command::new(&verifier)
-        .args(["attestation", "verify"])
-        .arg(path)
-        .args(attestation_arguments(&plan.version)?)
-        .current_dir(verifier.parent().ok_or("Missing verifier directory")?)
-        .env("GH_HOST", "github.com")
-        .env("GH_PROMPT_DISABLED", "1")
-        .env("GH_NO_UPDATE_NOTIFIER", "1")
-        .stdin(std::process::Stdio::null())
-        .output()
-        .map_err(|e| {
-            format!(
-                "GitHub CLI is required to verify release provenance ({}): {e}",
-                verifier.display()
-            )
-        })?;
-    if !result.status.success() {
-        return Err("GitHub build attestation unavailable or invalid. Check GitHub CLI authentication and the release workflow. Update refused.".into());
-    }
+    let verifier_dir = folder.join("GitHub CLI");
+    let verifier = verifier_dir.join("gh.exe");
+    verify_attestation_with(
+        &verifier,
+        path,
+        &plan.version,
+        attestation_required(),
+        |verifier, args| {
+            std::process::Command::new(verifier)
+                .args(args)
+                .current_dir(&verifier_dir)
+                .env("GH_HOST", "github.com")
+                .env("GH_PROMPT_DISABLED", "1")
+                .env("GH_NO_UPDATE_NOTIFIER", "1")
+                .stdin(std::process::Stdio::null())
+                .output()
+        },
+    )?;
     Ok(locked)
 }
 
@@ -698,6 +795,15 @@ fn spawn_powershell_helper(script: &str) -> Result<(), Win32Error> {
 mod tests {
     use super::*;
 
+    fn output(code: u32, stderr: &str) -> std::process::Output {
+        use std::os::windows::process::ExitStatusExt;
+        std::process::Output {
+            status: std::process::ExitStatus::from_raw(code),
+            stdout: Vec::new(),
+            stderr: stderr.as_bytes().to_vec(),
+        }
+    }
+
     #[test]
     fn installer_switch_set_matches_the_scope() {
         let per_user = installer_arguments(InstallScope::PerUser, false);
@@ -955,6 +1061,132 @@ mod tests {
         assert!(flags[3].ends_with("/.github/workflows/release.yml"));
         assert_eq!(flags[5], "refs/tags/v0.8.1");
         assert!(attestation_arguments("0.8.1/other").is_err());
+    }
+
+    #[test]
+    fn strict_attestation_accepts_only_explicit_truthy_values() {
+        for value in ["1", "true", "TRUE", "yes", "on", " 1 "] {
+            assert!(strict_attestation(Some(value)), "rejected {value:?}");
+        }
+        for value in [None, Some(""), Some("0"), Some("false"), Some("no")] {
+            assert!(!strict_attestation(value), "accepted {value:?}");
+        }
+    }
+
+    #[test]
+    fn missing_gh_skips_unless_attestation_is_required() {
+        let dir = tempfile::tempdir().unwrap();
+        let verifier = dir.path().join("gh.exe");
+        let payload = dir.path().join("payload.zip");
+        std::fs::write(&payload, b"x").unwrap();
+        let mut calls = 0;
+        let outcome = verify_attestation_with(&verifier, &payload, "0.8.1", false, |_, _| {
+            calls += 1;
+            Ok(output(0, ""))
+        })
+        .unwrap();
+        assert_eq!(outcome, AttestationOutcome::Skipped);
+        assert_eq!(calls, 0);
+
+        let error = verify_attestation_with(&verifier, &payload, "0.8.1", true, |_, _| {
+            calls += 1;
+            Ok(output(0, ""))
+        })
+        .unwrap_err();
+        assert!(error.contains("RBU_REQUIRE_ATTESTATION"), "{error}");
+        assert_eq!(calls, 0);
+    }
+
+    #[test]
+    fn unauthenticated_gh_skips_unless_attestation_is_required() {
+        let dir = tempfile::tempdir().unwrap();
+        let verifier = dir.path().join("gh.exe");
+        let payload = dir.path().join("payload.zip");
+        std::fs::write(&verifier, b"placeholder").unwrap();
+        std::fs::write(&payload, b"x").unwrap();
+        for strict in [false, true] {
+            let mut auth_checks = 0;
+            let mut attestation_checks = 0;
+            let outcome =
+                verify_attestation_with(&verifier, &payload, "0.8.1", strict, |_, args| {
+                    if args[0].to_string_lossy() == "auth" {
+                        auth_checks += 1;
+                        Ok(output(1, "You are not logged into any GitHub hosts."))
+                    } else {
+                        attestation_checks += 1;
+                        Ok(output(0, ""))
+                    }
+                });
+            assert_eq!(auth_checks, 1);
+            assert_eq!(attestation_checks, 0);
+            if strict {
+                let error = outcome.unwrap_err();
+                assert!(error.contains("RBU_REQUIRE_ATTESTATION"), "{error}");
+            } else {
+                assert_eq!(outcome.unwrap(), AttestationOutcome::Skipped);
+            }
+        }
+    }
+
+    #[test]
+    fn invalid_attestation_always_refuses() {
+        let dir = tempfile::tempdir().unwrap();
+        let verifier = dir.path().join("gh.exe");
+        let payload = dir.path().join("payload.zip");
+        std::fs::write(&verifier, b"placeholder").unwrap();
+        std::fs::write(&payload, b"x").unwrap();
+        for strict in [false, true] {
+            let error = verify_attestation_with(&verifier, &payload, "0.8.1", strict, |_, args| {
+                if args[0].to_string_lossy() == "auth" {
+                    Ok(output(0, ""))
+                } else {
+                    Ok(output(1, "no matching attestations found"))
+                }
+            })
+            .unwrap_err();
+            assert!(error.contains("attestation verification failed"), "{error}");
+            assert!(error.contains("Update refused"), "{error}");
+        }
+    }
+
+    #[test]
+    fn valid_attestation_passes_in_both_modes() {
+        let dir = tempfile::tempdir().unwrap();
+        let verifier = dir.path().join("gh.exe");
+        let payload = dir.path().join("payload.zip");
+        std::fs::write(&verifier, b"placeholder").unwrap();
+        std::fs::write(&payload, b"x").unwrap();
+        for strict in [false, true] {
+            let mut auth_checks = 0;
+            let mut attestation_checks = 0;
+            let outcome =
+                verify_attestation_with(&verifier, &payload, "0.8.1", strict, |_, args| match args
+                    [0]
+                .to_string_lossy()
+                .as_ref()
+                {
+                    "auth" => {
+                        auth_checks += 1;
+                        assert!(args.iter().any(|arg| arg.to_string_lossy() == "status"));
+                        Ok(output(0, ""))
+                    }
+                    "attestation" => {
+                        attestation_checks += 1;
+                        assert!(args
+                            .iter()
+                            .any(|arg| arg.as_os_str() == payload.as_os_str()));
+                        assert!(args
+                            .iter()
+                            .any(|arg| arg.to_string_lossy() == "--deny-self-hosted-runners"));
+                        Ok(output(0, ""))
+                    }
+                    other => panic!("unexpected GitHub CLI command: {other}"),
+                })
+                .unwrap();
+            assert_eq!(outcome, AttestationOutcome::Verified);
+            assert_eq!(auth_checks, 1);
+            assert_eq!(attestation_checks, 1);
+        }
     }
 
     #[test]

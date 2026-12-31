@@ -7,9 +7,14 @@ use std::path::Path;
 use rbu_core::ports::{ElevationError, ElevationService};
 use windows::core::{w, HSTRING, PCWSTR};
 use windows::Win32::Foundation::{
-    CloseHandle, GetLastError, ERROR_CANCELLED, HANDLE, WAIT_OBJECT_0,
+    CloseHandle, GetLastError, LocalFree, ERROR_CANCELLED, HANDLE, HLOCAL, WAIT_OBJECT_0,
 };
-use windows::Win32::Security::{GetTokenInformation, TokenElevation, TOKEN_ELEVATION, TOKEN_QUERY};
+use windows::Win32::Security::{
+    Cryptography::{
+        CryptProtectData, CryptUnprotectData, CRYPTPROTECT_UI_FORBIDDEN, CRYPT_INTEGER_BLOB,
+    },
+    GetTokenInformation, TokenElevation, TokenSessionId, TOKEN_ELEVATION, TOKEN_QUERY,
+};
 use windows::Win32::System::Threading::{
     GetCurrentProcess, GetExitCodeProcess, OpenProcessToken, WaitForSingleObject, INFINITE,
 };
@@ -20,13 +25,6 @@ use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 
 /// Bind the handoff to this user (DPAPI default scope) and terminal session.
 pub fn restart_envelope(input: &[u8], protect: bool) -> Result<Vec<u8>, String> {
-    use windows::Win32::Foundation::{LocalFree, HLOCAL};
-    use windows::Win32::Security::{
-        Cryptography::{
-            CryptProtectData, CryptUnprotectData, CRYPTPROTECT_UI_FORBIDDEN, CRYPT_INTEGER_BLOB,
-        },
-        TokenSessionId,
-    };
     let mut raw = HANDLE::default();
     let mut session = 0u32;
     let mut returned = 0;
@@ -52,7 +50,7 @@ pub fn restart_envelope(input: &[u8], protect: bool) -> Result<Vec<u8>, String> 
     };
     let data = blob(input);
     let extra = blob(context.as_bytes());
-    let mut result = CRYPT_INTEGER_BLOB::default();
+    let mut result = OwnedDpapiBlob(CRYPT_INTEGER_BLOB::default());
     // SAFETY: both immutable input buffers live through the synchronous call.
     // On success DPAPI transfers a LocalAlloc buffer, released exactly once.
     unsafe {
@@ -64,7 +62,7 @@ pub fn restart_envelope(input: &[u8], protect: bool) -> Result<Vec<u8>, String> 
                 None,
                 None,
                 CRYPTPROTECT_UI_FORBIDDEN,
-                &mut result,
+                &mut result.0,
             )
         } else {
             CryptUnprotectData(
@@ -74,16 +72,42 @@ pub fn restart_envelope(input: &[u8], protect: bool) -> Result<Vec<u8>, String> 
                 None,
                 None,
                 CRYPTPROTECT_UI_FORBIDDEN,
-                &mut result,
+                &mut result.0,
             )
         }
         .map_err(|e| e.to_string())?;
-        if result.pbData.is_null() {
+    }
+    Ok(result.bytes()?.to_vec())
+}
+
+/// DPAPI output allocated with `LocalAlloc`; cleared and freed on every path.
+struct OwnedDpapiBlob(CRYPT_INTEGER_BLOB);
+
+impl OwnedDpapiBlob {
+    fn bytes(&self) -> Result<&[u8], String> {
+        if self.0.pbData.is_null() {
             return Err("Empty restart envelope".into());
         }
-        let bytes = std::slice::from_raw_parts(result.pbData, result.cbData as usize).to_vec();
-        let _ = LocalFree(Some(HLOCAL(result.pbData.cast())));
-        Ok(bytes)
+        // SAFETY: DPAPI returned a valid buffer of `cbData` bytes owned by this
+        // guard, which keeps it alive for the returned borrow.
+        Ok(unsafe { std::slice::from_raw_parts(self.0.pbData, self.0.cbData as usize) })
+    }
+}
+
+impl Drop for OwnedDpapiBlob {
+    fn drop(&mut self) {
+        if self.0.pbData.is_null() {
+            return;
+        }
+        // SAFETY: `pbData` is the LocalAlloc buffer returned by DPAPI for this
+        // guard; volatile writes stop the compiler discarding the clear before
+        // it is freed exactly once with LocalFree.
+        unsafe {
+            for byte in std::slice::from_raw_parts_mut(self.0.pbData, self.0.cbData as usize) {
+                std::ptr::write_volatile(byte, 0);
+            }
+            let _ = LocalFree(Some(HLOCAL(self.0.pbData.cast())));
+        }
     }
 }
 
@@ -271,5 +295,14 @@ mod tests {
         assert!(elevation_result(failed, 0));
         assert!(!elevation_result(Ok(()), 0));
         assert!(elevation_result(Ok(()), 1));
+    }
+
+    #[test]
+    fn restart_envelope_roundtrips_and_rejects_tampering() {
+        let input = b"restart state payload";
+        let protected = restart_envelope(input, true).unwrap();
+        assert_ne!(protected.as_slice(), input);
+        assert_eq!(restart_envelope(&protected, false).unwrap(), input);
+        assert!(restart_envelope(b"not a DPAPI blob", false).is_err());
     }
 }

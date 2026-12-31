@@ -133,7 +133,7 @@ pub enum Architecture {
 #[serde(rename_all = "lowercase")]
 pub enum CertificateStatus {
     /// Embedded or catalog signature, without a revocation check.
-    #[serde(rename = "valid_offline", alias = "valid")]
+    #[serde(rename = "valid", alias = "valid_offline")]
     Valid,
     #[serde(rename = "valid_with_revocation")]
     ValidWithRevocation,

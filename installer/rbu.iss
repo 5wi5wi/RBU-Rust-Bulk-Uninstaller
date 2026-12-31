@@ -704,7 +704,7 @@ begin
     if MsgBox(
       'Also remove RBU saved user data?' + #13#10#13#10 +
       'This removes configuration, notes, tags, hidden and protected lists, ' +
-      'uninstall history, logs, and .reg backups.' + #13#10#13#10 +
+      'uninstall history, logs, quarantine batches, and .reg backups.' + #13#10#13#10 +
       'Choose No to keep this data for a future reinstall.',
       mbConfirmation, MB_YESNO or MB_DEFBUTTON2) = IDYES then
       PurgeData := True;
@@ -723,6 +723,7 @@ begin
     begin
       RemoveOwnedTree(LocalRoot + '\backups');
       RemoveOwnedTree(LocalRoot + '\startup-backups');
+      RemoveOwnedTree(LocalRoot + '\quarantine');
       RemoveOwnedTree(LocalRoot + '\logs');
     end;
   end;

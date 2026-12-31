@@ -70,13 +70,13 @@ fn recycle(path: &Path) -> Result<RemoveOutcome, Win32Error> {
     // junction can be swapped into the parent chain while IFileOperation runs.
     // Release only the target handle because Shell moves the target into
     // `$Recycle.Bin`.
-    let mut pins = open_pinned_chain(path).map_err(|error| {
+    let pins = open_pinned_chain(path).map_err(|error| {
         Win32Error::Message(format!(
             "refusing redirected cleanup path: {}",
             error.message
         ))
     })?;
-    let _target_pin = pins.pop();
+    let pins = release_target_pin(pins);
     let wide = to_wide(path);
     // SAFETY: `wide` is null-terminated and lives for the call. The returned
     // shell item is reference-counted and owned locally.
@@ -98,6 +98,12 @@ fn recycle(path: &Path) -> Result<RemoveOutcome, Win32Error> {
     let aborted: BOOL = unsafe { operation.GetAnyOperationsAborted()? };
     drop(pins);
     finish_recycle(aborted.as_bool(), std::fs::symlink_metadata(path).is_ok())
+}
+
+/// Keep ancestor pins, but drop the target handle so the Shell can move it.
+fn release_target_pin(mut pins: Vec<std::fs::File>) -> Vec<std::fs::File> {
+    drop(pins.pop());
+    pins
 }
 
 /// Decide the outcome once `IFileOperation` has run.
@@ -640,5 +646,22 @@ mod tests {
         std::fs::remove_file(file).unwrap();
         rbu_core::FileRemover::remove_empty_dir(&remover, &dir).unwrap();
         assert!(!dir.exists());
+    }
+
+    #[test]
+    fn recycle_releases_the_target_pin_but_keeps_ancestor_pins() {
+        let temp = tempfile::tempdir().unwrap();
+        let leaf = temp.path().join("leaf.txt");
+        std::fs::write(&leaf, b"payload").unwrap();
+        let pins = release_target_pin(open_pinned_chain(&leaf).unwrap());
+        let opened = std::fs::OpenOptions::new()
+            .access_mode(DELETE.0)
+            .share_mode(FILE_SHARE_READ.0 | FILE_SHARE_WRITE.0 | FILE_SHARE_DELETE.0)
+            .open(&leaf);
+        assert!(opened.is_ok(), "target pin still held: {opened:?}");
+        assert!(
+            !pins.is_empty(),
+            "ancestor pins must remain held while the Shell recycles the leaf"
+        );
     }
 }

@@ -479,7 +479,7 @@ mod tests {
     fn signature_status_distinguishes_revocation_policy() {
         assert_eq!(
             serde_json::to_value(CertificateStatus::Valid).unwrap(),
-            "valid_offline"
+            "valid"
         );
         assert_eq!(
             serde_json::to_value(CertificateStatus::ValidWithRevocation).unwrap(),
@@ -487,6 +487,10 @@ mod tests {
         );
         assert_eq!(
             serde_json::from_str::<CertificateStatus>(r#""valid""#).unwrap(),
+            CertificateStatus::Valid
+        );
+        assert_eq!(
+            serde_json::from_str::<CertificateStatus>(r#""valid_offline""#).unwrap(),
             CertificateStatus::Valid
         );
     }
