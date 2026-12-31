@@ -18,7 +18,7 @@ repository = "https://github.com/5wi5wi/RBU-Rust-Bulk-Uninstaller"
 rbu-core = { path = "crates/rbu-core" }
 rbu-win32 = { path = "crates/rbu-win32" }
 clap = { version = "4.5", features = ["derive"] }
-eframe = { version = "=0.35.0", default-features = false, features = ["default_fonts", "glow", "accesskit"] }
+eframe = { version = "=0.38.1", default-features = false, features = ["default_fonts", "glow", "accesskit"] }
 egui = "=0.35.0"
 egui_extras = { version = "=0.35.0", default-features = false }
 rayon = "1.12.0"
