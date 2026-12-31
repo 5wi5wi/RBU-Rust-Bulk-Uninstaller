@@ -269,7 +269,7 @@ pub fn show(
                 );
                 ui.scope_builder(egui::UiBuilder::new().max_rect(viewport), |ui| {
                     egui::ScrollArea::horizontal()
-                        .id_salt(("apps-table-hscroll", columns.mask()))
+                        .id_salt("apps-table-hscroll")
                         .auto_shrink([false, false])
                         .show(ui, |ui| {
                             ui.set_min_width(content_width);
@@ -280,7 +280,7 @@ pub fn show(
                                 pos2(scroll_left + content_width, content_rect.bottom()),
                             );
                             let row_rect = scrolled_rect;
-                            let table_id = ("apps-table", columns.mask());
+                            let table_id = "apps-table";
                             let mut builder = TableBuilder::new(ui)
                                 .id_salt(table_id)
                                 .striped(false)
@@ -4022,6 +4022,7 @@ mod tests {
         let (requests, _service) = mpsc::channel::<IconRequest>();
         let mut actions = Vec::new();
         let mut time = 0.0;
+        let width = std::cell::Cell::new(1280.0);
         let mut frame = |events: Vec<egui::Event>| {
             time += 0.05;
             run_apps_frame_at(
@@ -4030,7 +4031,7 @@ mod tests {
                 &mut icons,
                 &requests,
                 &mut actions,
-                1280.0,
+                width.get(),
                 800.0,
                 time,
                 events,
@@ -4093,6 +4094,19 @@ mod tests {
                 .iter()
                 .any(|(label, _)| label.starts_with("Application ")),
             "rows disappeared after the scrollbar jump"
+        );
+        // A narrower viewport hides columns, but keeps the same inventory.
+        width.set(800.);
+        let _ = frame(vec![]);
+        let narrow = frame(vec![]);
+        let first = |rows: &[(String, egui::Rect)]| {
+            rows.iter()
+                .find(|(text, _)| text.starts_with("Application "))
+                .map(|(text, _)| text.clone())
+        };
+        assert_eq!(
+            first(&labels),
+            first(&crate::test_support::texts(&narrow.shapes))
         );
     }
 

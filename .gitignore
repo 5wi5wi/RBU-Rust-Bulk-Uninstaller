@@ -4,3 +4,7 @@
 Thumbs.db
 *.pdb
 *.tmp
+Desktop.ini
+._*
+*.pfx
+*.p12

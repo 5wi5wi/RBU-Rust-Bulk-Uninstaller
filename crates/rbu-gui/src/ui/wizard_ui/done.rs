@@ -29,9 +29,15 @@ pub(super) fn show(
 ) -> Option<Vec<String>> {
     let tokens = *theme::tokens(ui);
     let mut remove_dead = None;
-    // Cloned: the opt-in action below mutates the wizard while the report is
-    // still being rendered.
-    if let Some(report) = wizard.cleanup.clone() {
+    if wizard.cleanup.is_some() {
+        ui.horizontal(|ui| {
+            section_title(ui, "Cleanup report");
+            super::leftovers::rescan_button(ui, wizard, commands);
+        });
+        if wizard.leftover_scanning {
+            return None;
+        }
+        let report = wizard.cleanup.as_ref()?;
         let recycled = report
             .results
             .iter()
@@ -53,13 +59,6 @@ pub(super) fn show(
             .iter()
             .filter(|result| result.status == CleanupStatus::Failed)
             .count();
-        ui.horizontal(|ui| {
-            section_title(ui, "Cleanup report");
-            super::leftovers::rescan_button(ui, wizard, commands);
-        });
-        if wizard.leftover_scanning {
-            return None;
-        }
         if !wizard.partial.is_empty() {
             let (count, total, _) = wizard.selection_totals();
             ui.label(format!(
@@ -227,7 +226,11 @@ pub(super) fn show(
                 }
             });
         }
-        if !report.results.is_empty() {
+        if let Some(report) = wizard
+            .cleanup
+            .as_ref()
+            .filter(|report| !report.results.is_empty())
+        {
             card(ui, |ui| {
                 ScrollArea::vertical().max_height(260.0).show_rows(
                     ui,
@@ -261,10 +264,12 @@ pub(super) fn show(
                                         .truncate(),
                                     );
                                     ui.add(egui::Label::new(&result.display).truncate())
-                                        .on_hover_text(format!(
-                                            "{}\n{}",
-                                            result.display, result.message
-                                        ));
+                                        .on_hover_ui(|ui| {
+                                            ui.label(format!(
+                                                "{}\n{}",
+                                                result.display, result.message
+                                            ));
+                                        });
                                 },
                             );
                         }

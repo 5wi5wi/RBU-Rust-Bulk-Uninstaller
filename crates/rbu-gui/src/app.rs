@@ -887,7 +887,7 @@ impl RbuApp {
                 Ok(info) => self.update = info,
                 Err(message) => {
                     tracing::warn!(%message);
-                    self.warnings.push(message);
+                    self.warn_once(message);
                 }
             }
         }

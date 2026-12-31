@@ -149,14 +149,16 @@ pub fn show(
                     ui.add_space(4.0);
                     hairline(ui, tokens.hairline);
                     ui.add_space(4.0);
+                    let selected: Vec<_> = model.selected_entries().collect();
+                    let spacing = ui.spacing().item_spacing.y;
+                    ui.spacing_mut().item_spacing.y = 2.0;
                     ScrollArea::vertical()
                         .id_salt("rbu-selected-apps-list")
                         .max_height(LIST_MAX_HEIGHT)
                         .auto_shrink([false, true])
-                        .show(ui, |ui| {
+                        .show_rows(ui, ROW_HEIGHT, selected.len(), |ui, range| {
                             ui.set_width(content_width);
-                            ui.spacing_mut().item_spacing.y = 2.0;
-                            for app in model.selected_entries() {
+                            for &app in &selected[range] {
                                 if let Some(row_action) =
                                     selected_row(ui, app, model, icons, requests)
                                 {
@@ -164,6 +166,7 @@ pub fn show(
                                 }
                             }
                         });
+                    ui.spacing_mut().item_spacing.y = spacing;
                     ui.add_space(4.0);
                     hairline(ui, tokens.hairline);
                     ui.add_space(4.0);
@@ -763,5 +766,20 @@ mod tests {
                 "{theme_setting:?}: size column right edges drift: {rights:?}"
             );
         }
+    }
+
+    #[test]
+    #[ignore = "manual 5000-row frame measurement"]
+    fn frame_probe_selected_5000() {
+        let mut model = AppListModel::default();
+        model.set_apps(
+            (0..5000)
+                .map(|i| app(&format!("id{i}"), &format!("Application {i}"), 1234))
+                .collect(),
+        );
+        model.selected = model.apps.iter().map(|app| app.id.clone()).collect();
+        model.recompute();
+        let mut harness = Harness::new(THEMES[0], model);
+        crate::test_support::measure_frames(|| harness.frame(Vec::new()).1.len());
     }
 }
