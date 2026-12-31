@@ -1,6 +1,8 @@
 //! Title bar and status bar: brand densities, the theme menu, the admin
 //! control, and the density arithmetic both bars share.
 
+use crate::i18n::{self, TextKey, UiLanguage};
+
 use super::*;
 
 impl RbuApp {
@@ -46,7 +48,7 @@ impl RbuApp {
                     |ui| {
                         // Brand density follows the window, not the panel: the top
                         // bar has already consumed its margins here.
-                        let density = top_bar_density(ui.ctx().content_rect().width());
+                        let density = top_bar_density(ui.ctx().content_rect().width(), self.language);
                         let compact = density != TopBarDensity::Full;
                         ui.add(
                             egui::Image::new(&self.app_icon)
@@ -56,13 +58,13 @@ impl RbuApp {
                         let brand = ui
                             .add(egui::Label::new(theme::semibold("RBU", 13.5)).selectable(false));
                         if density == TopBarDensity::Tight {
-                            brand.on_hover_text("Rust Bulk Uninstaller");
+                            brand.on_hover_text(i18n::t(self.language, TextKey::TopBarRustBulkUninstaller));
                         }
                         if density != TopBarDensity::Tight {
                             ui.add_space(6.0);
                             ui.add(
                                 egui::Label::new(
-                                    egui::RichText::new("Rust Bulk Uninstaller")
+                                    egui::RichText::new(i18n::t(self.language, TextKey::TopBarRustBulkUninstaller))
                                         .size(12.0)
                                         .color(tokens.text_muted),
                                 )
@@ -89,8 +91,8 @@ impl RbuApp {
                         let apps = ui::nav_tab(
                             ui,
                             self.tab == Tab::Applications,
-                            "Applications",
-                            "Manage installed applications",
+                            i18n::t(self.language, TextKey::TopBarApplications),
+                            i18n::t(self.language, TextKey::TopBarManageInstalledApplications),
                         );
                         if apps.clicked() && !self.wizard.open {
                             self.change_tab(Tab::Applications);
@@ -99,8 +101,8 @@ impl RbuApp {
                         let startup = ui::nav_tab(
                             ui,
                             self.tab == Tab::Startup,
-                            "Startup",
-                            "Manage startup entries",
+                            i18n::t(self.language, TextKey::CommonStartup),
+                            i18n::t(self.language, TextKey::TopBarManageStartupEntries),
                         );
                         if startup.clicked() && !self.wizard.open {
                             self.change_tab(Tab::Startup);
@@ -108,15 +110,15 @@ impl RbuApp {
                         ui.add_space(2.0);
                         let hidden_count = self.model.hidden_count();
                         let hidden_label = if hidden_count > 0 {
-                            format!("Hidden · {hidden_count}")
+                            i18n::fill(self.language, TextKey::TopBarHidden, &[("hidden_count", &hidden_count.to_string())])
                         } else {
-                            "Hidden".to_owned()
+                            i18n::t(self.language, TextKey::TopBarHidden2).to_owned()
                         };
                         let hidden = ui::nav_tab(
                             ui,
                             self.tab == Tab::Hidden,
                             &hidden_label,
-                            "Apps you hid from the main list",
+                            i18n::t(self.language, TextKey::TopBarAppsYouHidFromTheMainList),
                         );
                         if hidden.clicked() && !self.wizard.open {
                             self.change_tab(Tab::Hidden);
@@ -135,7 +137,7 @@ impl RbuApp {
                                 history_ready: self.history.is_some(),
                                 selected: self.model.selected_count(),
                             },
-                        );
+                         self.language);
                         if menu.find_leftovers {
                             self.wizard.open_finder();
                         }
@@ -150,7 +152,7 @@ impl RbuApp {
                         }
 
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if let Some(action) = ui::chrome::window_controls(ui, maximized) {
+                            if let Some(action) = ui::chrome::window_controls(ui, maximized, self.language) {
                                 let command = match action {
                                     WindowAction::Minimize => {
                                         egui::ViewportCommand::Minimized(true)
@@ -189,9 +191,13 @@ impl RbuApp {
                                                 state.corner_radius = egui::CornerRadius::same(9);
                                             }
                                             let label = if compact {
-                                                "Update".to_owned()
+                                                i18n::t(self.language, TextKey::TopBarUpdate).to_owned()
                                             } else {
-                                                format!("Update v{}", update.latest)
+                                                i18n::fill(
+                                                    self.language,
+                                                    TextKey::TopBarUpdateV,
+                                                    &[("0", &update.latest.to_string())],
+                                                )
                                             };
                                             ui.add(
                                                 egui::Button::new(
@@ -206,12 +212,12 @@ impl RbuApp {
                                     })
                                     .inner;
                                 let tip = if self.wizard.open {
-                                    "Wait for the current uninstall run to finish".to_owned()
+                                    i18n::t(self.language, TextKey::TopBarWaitForTheCurrentUninstallRunTo).to_owned()
                                 } else {
-                                    format!(
-                                        "Update available: v{} → v{} (opens the update window)",
-                                        update::current_version(),
-                                        update.latest
+                                    i18n::fill(
+                                        self.language,
+                                        TextKey::TopBarUpdateAvailableVVOpensTheUpdate,
+                                        &[("0", &update::current_version().to_string()), ("1", &update.latest.to_string())],
                                     )
                                 };
                                 if pill.on_hover_text(tip).clicked() {
@@ -230,16 +236,16 @@ impl RbuApp {
                             } else {
                                 let can_elevate = !self.wizard.open && !self.scanning;
                                 let label = if compact {
-                                    "Elevate"
+                                    i18n::t(self.language, TextKey::TopBarElevate)
                                 } else {
-                                    "Restart as admin"
+                                    i18n::t(self.language, TextKey::CommonRestartAsAdmin)
                                 };
                                 let elevate = ui
                                     .add_enabled_ui(can_elevate, |ui| admin_button(ui, label))
                                     .inner;
                                 if elevate
                                     .on_hover_text(
-                                        "Restart with administrator rights for machine-wide apps",
+                                        i18n::t(self.language, TextKey::BottomBarRestartWithAdministratorRightsForMachineWide),
                                     )
                                     .clicked()
                                 {
@@ -303,12 +309,19 @@ impl RbuApp {
         }
         ui::focus_ring(ui, &response, 6);
         response.widget_info(|| {
-            egui::WidgetInfo::labeled(egui::WidgetType::Button, enabled, "Settings")
+            egui::WidgetInfo::labeled(
+                egui::WidgetType::Button,
+                enabled,
+                i18n::t(self.language, TextKey::CommonSettings),
+            )
         });
         let response = if enabled {
-            response.on_hover_text("Settings")
+            response.on_hover_text(i18n::t(self.language, TextKey::CommonSettings))
         } else {
-            response.on_disabled_hover_text("Finish the current uninstall first")
+            response.on_disabled_hover_text(i18n::t(
+                self.language,
+                TextKey::TopBarFinishTheCurrentUninstallFirst,
+            ))
         };
         if enabled && response.clicked() {
             self.settings_modal_open = true;
@@ -319,9 +332,9 @@ impl RbuApp {
         let tokens = *theme::tokens(ui);
         let active = self.pending_theme.unwrap_or(self.theme);
         let name = match active {
-            ThemeSetting::System => "System",
-            ThemeSetting::Light => "Light",
-            ThemeSetting::Dark => "Dark",
+            ThemeSetting::System => i18n::t(self.language, TextKey::CommonSystem),
+            ThemeSetting::Light => i18n::t(self.language, TextKey::CommonLight),
+            ThemeSetting::Dark => i18n::t(self.language, TextKey::CommonDark),
         };
         let font = egui::FontId::proportional(12.0);
         let galley = ui
@@ -376,30 +389,48 @@ impl RbuApp {
             );
         }
         response.widget_info(|| {
-            egui::WidgetInfo::labeled(egui::WidgetType::ComboBox, true, format!("Theme: {name}"))
+            egui::WidgetInfo::labeled(
+                egui::WidgetType::ComboBox,
+                true,
+                i18n::fill(self.language, TextKey::TopBarTheme, &[("name", name)]),
+            )
         });
         let mut selected = active;
         egui::Popup::menu(&response).show(|ui| {
             ui.set_min_width(150.0);
-            ui.selectable_value(&mut selected, ThemeSetting::System, "System");
-            ui.selectable_value(&mut selected, ThemeSetting::Light, "Light");
-            ui.selectable_value(&mut selected, ThemeSetting::Dark, "Dark");
+            ui.selectable_value(
+                &mut selected,
+                ThemeSetting::System,
+                i18n::t(self.language, TextKey::CommonSystem),
+            );
+            ui.selectable_value(
+                &mut selected,
+                ThemeSetting::Light,
+                i18n::t(self.language, TextKey::CommonLight),
+            );
+            ui.selectable_value(
+                &mut selected,
+                ThemeSetting::Dark,
+                i18n::t(self.language, TextKey::CommonDark),
+            );
         });
         if selected != active {
             self.pending_theme = Some(selected);
             self.settings_dirty = true;
             ui.ctx().request_repaint();
         }
-        response.on_hover_text("Theme");
+        response.on_hover_text(i18n::t(self.language, TextKey::CommonTheme));
     }
 
     /// Elevated state as a quiet success pill, never a full-height bar block.
     pub(super) fn administrator_pill(&self, ui: &mut egui::Ui) {
         let tokens = *theme::tokens(ui);
         let font = egui::FontId::new(11.5, theme::semibold_family());
-        let galley =
-            ui.painter()
-                .layout_no_wrap("Administrator".to_owned(), font.clone(), tokens.success);
+        let galley = ui.painter().layout_no_wrap(
+            i18n::t(self.language, TextKey::CommonAdministrator).to_owned(),
+            font.clone(),
+            tokens.success,
+        );
         let dot = 6.0;
         let width = 9.0 + dot + 6.0 + galley.size().x + 9.0;
         let (rect, response) =
@@ -421,11 +452,14 @@ impl RbuApp {
         ui.painter().text(
             egui::pos2(rect.left() + 9.0 + dot + 6.0, center_y),
             egui::Align2::LEFT_CENTER,
-            "Administrator",
+            i18n::t(self.language, TextKey::CommonAdministrator),
             font,
             tokens.success,
         );
-        response.on_hover_text("Running with administrator rights");
+        response.on_hover_text(i18n::t(
+            self.language,
+            TextKey::BottomBarRunningWithAdministratorRights,
+        ));
     }
 }
 
@@ -536,6 +570,9 @@ pub(super) fn paint_tools_divider(ui: &mut egui::Ui, divider: egui::Color32) {
 
 /// Width at which the version label fits next to the full product name.
 pub(super) const FULL_TOP_BAR_WIDTH: f32 = 1180.0;
+/// Localized product names and admin labels run longer than the English ones,
+/// so non-English locales stay compact until there is room for the full bar.
+pub(super) const NON_ENGLISH_FULL_TOP_BAR_WIDTH: f32 = 1380.0;
 /// Width at which the full product name still fits without the version label.
 pub(super) const TIGHT_TOP_BAR_WIDTH: f32 = 1080.0;
 /// Debounce before a moved or resized window is written to disk.
@@ -551,8 +588,13 @@ pub(super) enum TopBarDensity {
 
 /// Startup status line. A filtered view leads with how many rows survived the
 /// chips and the search; an unfiltered one keeps the plain totals.
-pub(super) fn top_bar_density(width: f32) -> TopBarDensity {
-    if width >= FULL_TOP_BAR_WIDTH {
+pub(super) fn top_bar_density(width: f32, lang: UiLanguage) -> TopBarDensity {
+    let full_width = if lang == UiLanguage::En {
+        FULL_TOP_BAR_WIDTH
+    } else {
+        NON_ENGLISH_FULL_TOP_BAR_WIDTH
+    };
+    if width >= full_width {
         TopBarDensity::Full
     } else if width >= TIGHT_TOP_BAR_WIDTH {
         TopBarDensity::Compact
@@ -564,8 +606,8 @@ pub(super) fn top_bar_density(width: f32) -> TopBarDensity {
 /// Compact-mode predicate; production reads [`TopBarDensity`] directly, the
 /// threshold tests use this name.
 #[cfg(test)]
-pub(super) fn compact_top_bar(width: f32) -> bool {
-    top_bar_density(width) != TopBarDensity::Full
+pub(super) fn compact_top_bar(width: f32, lang: UiLanguage) -> bool {
+    top_bar_density(width, lang) != TopBarDensity::Full
 }
 
 /// Approximate width of the title bar at each density, in points, including the

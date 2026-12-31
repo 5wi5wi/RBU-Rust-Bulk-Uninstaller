@@ -4,6 +4,7 @@ use std::collections::BTreeMap;
 use rbu_core::{AppEntry, AppSource, CertificateStatus, QuietSupport};
 use serde::{Deserialize, Serialize};
 
+use crate::i18n::UiLanguage;
 use crate::state::search_query::{MatchRank, PreparedSearchFields};
 use crate::state::startup::{StartupLinkIndex, StartupPresence};
 
@@ -80,10 +81,12 @@ pub fn sort_indices(
     spec: &SortSpec,
     notes: &BTreeMap<String, String>,
     startup_links: &StartupLinkIndex,
+    lang: UiLanguage,
 ) {
-    sort_indices_impl(apps, indices, spec, notes, startup_links, None, None);
+    sort_indices_impl(apps, indices, spec, notes, startup_links, None, None, lang);
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn sort_indices_prepared(
     apps: &[AppEntry],
     indices: &mut [usize],
@@ -92,6 +95,7 @@ pub(crate) fn sort_indices_prepared(
     startup_links: &StartupLinkIndex,
     search_fields: &[PreparedSearchFields],
     search_ranks: Option<&[MatchRank]>,
+    lang: UiLanguage,
 ) {
     sort_indices_impl(
         apps,
@@ -101,9 +105,11 @@ pub(crate) fn sort_indices_prepared(
         startup_links,
         Some(search_fields),
         search_ranks,
+        lang,
     );
 }
 
+#[allow(clippy::too_many_arguments)]
 fn sort_indices_impl(
     apps: &[AppEntry],
     indices: &mut [usize],
@@ -112,6 +118,7 @@ fn sort_indices_impl(
     startup_links: &StartupLinkIndex,
     search_fields: Option<&[PreparedSearchFields]>,
     search_ranks: Option<&[MatchRank]>,
+    lang: UiLanguage,
 ) {
     let rank_order = |left: usize, right: usize| {
         search_ranks
@@ -142,7 +149,7 @@ fn sort_indices_impl(
     indices.sort_by(|left_index, right_index| {
         let left = &apps[*left_index];
         let right = &apps[*right_index];
-        let ordering = compare(left, right, spec.key, notes, startup_links);
+        let ordering = compare(left, right, spec.key, notes, startup_links, lang);
         let ordering = if spec.ascending {
             ordering
         } else {
@@ -161,6 +168,7 @@ fn compare(
     key: SortKey,
     notes: &BTreeMap<String, String>,
     startup_links: &StartupLinkIndex,
+    lang: UiLanguage,
 ) -> Ordering {
     match key {
         SortKey::Name => rbu_core::util::cmp_ignore_case(&left.display_name, &right.display_name),
@@ -168,7 +176,7 @@ fn compare(
         SortKey::Version => optional_text(left.version.as_deref(), right.version.as_deref()),
         SortKey::Size => optional_value(left.footprint_bytes(), right.footprint_bytes()),
         SortKey::InstallDate => optional_value(left.install_date, right.install_date),
-        SortKey::Source => source_label(left.source).cmp(source_label(right.source)),
+        SortKey::Source => source_label(left.source, lang).cmp(source_label(right.source, lang)),
         SortKey::Certificate => certificate_rank(left.certificate_status)
             .cmp(&certificate_rank(right.certificate_status)),
         SortKey::Quiet => quiet_rank(left.quiet_support).cmp(&quiet_rank(right.quiet_support)),
@@ -233,28 +241,51 @@ fn boot_rank(presence: StartupPresence) -> u8 {
     }
 }
 
-pub fn source_label(source: AppSource) -> &'static str {
+pub fn source_label(source: AppSource, lang: crate::i18n::UiLanguage) -> &'static str {
+    use crate::i18n::{self, TextKey};
     match source {
-        AppSource::Registry => "Registry",
+        AppSource::Registry => i18n::t(lang, TextKey::CommonRegistry),
         AppSource::Msi => "MSI",
-        AppSource::AppX => "Store",
-        AppSource::Winget => "Winget",
-        AppSource::Scoop => "Scoop",
-        AppSource::Chocolatey => "Chocolatey",
-        AppSource::Steam => "Steam",
-        AppSource::Epic => "Epic",
+        AppSource::AppX => i18n::t(lang, TextKey::SortStore),
+        AppSource::Winget => i18n::t(lang, TextKey::CommonWinget),
+        AppSource::Scoop => i18n::t(lang, TextKey::CommonScoop),
+        AppSource::Chocolatey => i18n::t(lang, TextKey::CommonChocolatey),
+        AppSource::Steam => i18n::t(lang, TextKey::CommonSteam),
+        AppSource::Epic => i18n::t(lang, TextKey::CommonEpic),
         AppSource::Gog => "GOG",
         AppSource::Ea => "EA",
-        AppSource::Ubisoft => "Ubisoft",
-        AppSource::Orphaned => "Orphaned",
-        AppSource::WindowsFeature => "Windows feature",
-        AppSource::WindowsUpdate => "Windows update",
+        AppSource::Ubisoft => i18n::t(lang, TextKey::CommonUbisoft),
+        AppSource::Orphaned => i18n::t(lang, TextKey::CommonOrphaned),
+        AppSource::WindowsFeature => i18n::t(lang, TextKey::CommonWindowsFeature),
+        AppSource::WindowsUpdate => i18n::t(lang, TextKey::CommonWindowsUpdate),
+    }
+}
+
+/// Raw counterpart of [`source_label`], for filling into another template.
+pub fn source_label_raw(source: AppSource, lang: crate::i18n::UiLanguage) -> &'static str {
+    use crate::i18n::{self, TextKey};
+    match source {
+        AppSource::Registry => i18n::raw_t(lang, TextKey::CommonRegistry),
+        AppSource::Msi => "MSI",
+        AppSource::AppX => i18n::raw_t(lang, TextKey::SortStore),
+        AppSource::Winget => i18n::raw_t(lang, TextKey::CommonWinget),
+        AppSource::Scoop => i18n::raw_t(lang, TextKey::CommonScoop),
+        AppSource::Chocolatey => i18n::raw_t(lang, TextKey::CommonChocolatey),
+        AppSource::Steam => i18n::raw_t(lang, TextKey::CommonSteam),
+        AppSource::Epic => i18n::raw_t(lang, TextKey::CommonEpic),
+        AppSource::Gog => "GOG",
+        AppSource::Ea => "EA",
+        AppSource::Ubisoft => i18n::raw_t(lang, TextKey::CommonUbisoft),
+        AppSource::Orphaned => i18n::raw_t(lang, TextKey::CommonOrphaned),
+        AppSource::WindowsFeature => i18n::raw_t(lang, TextKey::CommonWindowsFeature),
+        AppSource::WindowsUpdate => i18n::raw_t(lang, TextKey::CommonWindowsUpdate),
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::{sort_indices, SortKey, SortSpec};
+    use crate::i18n::UiLanguage;
     use crate::state::startup::StartupLinkIndex;
     use rbu_core::util::InstallOwnerIndex;
     use rbu_core::{AppEntry, AppSource, StartupEntry, StartupScope, StartupSource};
@@ -277,6 +308,7 @@ mod tests {
             &SortSpec::default(),
             &BTreeMap::new(),
             &StartupLinkIndex::default(),
+            UiLanguage::En,
         );
         assert_eq!(indices, vec![1, 0]);
     }
@@ -294,6 +326,7 @@ mod tests {
             },
             &BTreeMap::new(),
             &StartupLinkIndex::default(),
+            UiLanguage::En,
         );
         assert_eq!(indices, vec![1, 0]);
     }
@@ -332,6 +365,7 @@ mod tests {
                 entry("e3", "boot1", false),
             ],
             &owners,
+            UiLanguage::En,
         );
         let mut indices = vec![0, 1, 2];
         sort_indices(
@@ -343,6 +377,7 @@ mod tests {
             },
             &BTreeMap::new(),
             &links,
+            UiLanguage::En,
         );
         assert_eq!(indices, vec![2, 1, 0]);
         sort_indices(
@@ -354,6 +389,7 @@ mod tests {
             },
             &BTreeMap::new(),
             &links,
+            UiLanguage::En,
         );
         assert_eq!(indices, vec![0, 1, 2]);
     }

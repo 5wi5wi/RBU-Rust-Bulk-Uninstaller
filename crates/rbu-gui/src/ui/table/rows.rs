@@ -1,5 +1,6 @@
 //! One painted table row: the selection column, the icon, and every cell.
 
+use crate::i18n::{self, TextKey, UiLanguage};
 use crate::state::table_prefs::TableColumn;
 
 use super::columns::*;
@@ -79,6 +80,7 @@ pub(super) fn row(
     view: &mut RowView<'_>,
     icons: &mut IconCache,
     icon_requests: &Sender<IconRequest>,
+    lang: UiLanguage,
 ) {
     row.col(|ui| {
         let rect = ui.max_rect();
@@ -180,7 +182,12 @@ pub(super) fn row(
             );
         }
         pad_checkbox(ui);
-        let response = fluent_checkbox(ui, selected, false, "Select application");
+        let response = fluent_checkbox(
+            ui,
+            selected,
+            false,
+            i18n::t(lang, TextKey::TableRowsSelectApplication),
+        );
         if response.clicked() {
             view.actions.push(RowAction::ToggleSelection {
                 id: view.app_id.to_owned(),
@@ -196,7 +203,7 @@ pub(super) fn row(
         match column {
             TableColumn::Name => {
                 row.col(|ui| {
-                    name_cell(ui, view.app, view.model);
+                    name_cell(ui, view.app, view.model, lang);
                 });
             }
             TableColumn::Publisher => {
@@ -313,18 +320,21 @@ pub(super) fn row(
                             view.tokens.text,
                             FontId::monospace(11.5),
                             view.size_text.to_owned(),
-                            "Estimated installed size. Updates, caches and shared files can change how much space uninstalling will free.",
+                            i18n::t(
+                                lang,
+                                TextKey::TableRowsEstimatedInstalledSizeUpdatesCachesAndShared,
+                            ),
                         ),
                         None => (
                             view.tokens.text_faint,
                             FontId::proportional(11.5),
                             "—".to_owned(),
-                            "No size reported",
+                            i18n::t(lang, TextKey::TableRowsNoSizeReported),
                         ),
                     };
                     let galley = ui.painter().layout_no_wrap(text, font, color);
-                    let (rect, response) =
-                        ui.allocate_exact_size(Vec2::new(ui.available_width(), 16.0), Sense::hover());
+                    let (rect, response) = ui
+                        .allocate_exact_size(Vec2::new(ui.available_width(), 16.0), Sense::hover());
                     ui.painter().galley(
                         pos2(
                             rect.right() - SIZE_GUTTER - galley.size().x,
@@ -337,24 +347,43 @@ pub(super) fn row(
                         response.on_hover_ui(|ui| {
                             use crate::state::view_model::format_size;
                             ui.strong(if usage.partial {
-                                "Partial measurement"
+                                i18n::t(lang, TextKey::TableRowsPartialMeasurement)
                             } else {
-                                "Private space on disk"
+                                i18n::t(lang, TextKey::TableRowsPrivateSpaceOnDisk)
                             });
                             if usage.partial
-                                && view.app.estimated_size_bytes.is_some_and(|v| v > usage.private())
+                                && view
+                                    .app
+                                    .estimated_size_bytes
+                                    .is_some_and(|v| v > usage.private())
                             {
-                                ui.label("The reported estimate is larger than the partial measurement, so it remains in the table.");
+                                ui.label(i18n::t(
+                                    lang,
+                                    TextKey::TableRowsTheReportedEstimateIsLargerThanThe,
+                                ));
                             }
                             for (label, bytes) in [
-                                ("Program and other files", usage.program),
-                                ("Likely cache", usage.cache),
-                                ("Likely app data", usage.data),
-                                ("Shared, excluded", usage.shared),
+                                (
+                                    i18n::t(lang, TextKey::TableRowsProgramAndOtherFiles),
+                                    usage.program,
+                                ),
+                                (i18n::t(lang, TextKey::CommonLikelyCache), usage.cache),
+                                (i18n::t(lang, TextKey::CommonLikelyAppData), usage.data),
+                                (
+                                    i18n::t(lang, TextKey::TableRowsSharedExcluded),
+                                    usage.shared,
+                                ),
                             ] {
-                                ui.label(format!("{label}   {}", format_size(Some(bytes))));
+                                ui.label(i18n::fill(
+                                    lang,
+                                    TextKey::TableRowsText,
+                                    &[("label", label), ("0", &format_size(Some(bytes)))],
+                                ));
                             }
-                            ui.label("Uninstalling may leave data behind. See app details for the full breakdown.");
+                            ui.label(i18n::t(
+                                lang,
+                                TextKey::TableRowsUninstallingMayLeaveDataBehindSeeApp,
+                            ));
                         });
                     } else {
                         response.on_hover_text(tip);
@@ -367,10 +396,21 @@ pub(super) fn row(
                         let response = ui.label(mono(ui, view.date_text, view.tokens.text_muted));
                         if view.app.install_date_estimated {
                             response.on_hover_text(match view.app.source {
-                                AppSource::AppX => "Windows reports when this package was installed or last updated.",
-                                AppSource::Chocolatey | AppSource::Scoop => "Estimated from when the package folder was created. Moving or updating it can change this date.",
-                                AppSource::Steam => "Estimated from when Steam created the local game manifest.",
-                                _ => "Estimated from the last change to the uninstall registry entry. Updates and repairs can change this date.",
+                                AppSource::AppX => i18n::t(
+                                    lang,
+                                    TextKey::TableRowsWindowsReportsWhenThisPackageWasInstalled,
+                                ),
+                                AppSource::Chocolatey | AppSource::Scoop => i18n::t(
+                                    lang,
+                                    TextKey::TableRowsEstimatedFromWhenThePackageFolderWas,
+                                ),
+                                AppSource::Steam => i18n::t(
+                                    lang,
+                                    TextKey::TableRowsEstimatedFromWhenSteamCreatedTheLocal,
+                                ),
+                                _ => {
+                                    i18n::t(lang, TextKey::TableRowsEstimatedFromTheLastChangeToThe)
+                                }
                             });
                         }
                     } else {
@@ -384,17 +424,17 @@ pub(super) fn row(
             }
             TableColumn::Source => {
                 row.col(|ui| {
-                    source_cell(ui, view.app);
+                    source_cell(ui, view.app, lang);
                 });
             }
             TableColumn::Certificate => {
                 row.col(|ui| {
-                    certificate_cell(ui, view.app, view.model.is_verifying(view.app_id));
+                    certificate_cell(ui, view.app, view.model.is_verifying(view.app_id), lang);
                 });
             }
             TableColumn::Quiet => {
                 row.col(|ui| {
-                    quiet_cell(ui, view.app.quiet_support);
+                    quiet_cell(ui, view.app.quiet_support, lang);
                 });
             }
             TableColumn::Boot => {
@@ -403,6 +443,7 @@ pub(super) fn row(
                         ui,
                         view.model.startup_links().app_links(view.app_id),
                         &view.tokens,
+                        lang,
                     );
                 });
             }
@@ -428,35 +469,36 @@ pub(super) fn row(
             view.actions.push(RowAction::Focus(view.app_id.to_owned()));
         }
     }
-    super::menu::show(response, view);
+    super::menu::show(response, view, lang);
 }
 
 fn boot_cell(
     ui: &mut Ui,
     links: Option<&crate::state::startup::AppStartupLinks>,
     tokens: &theme::Tokens,
+    lang: UiLanguage,
 ) -> Option<String> {
     use crate::state::startup::StartupPresence;
     let Some(links) = links else {
         crate::ui::badge(
             ui,
-            "None",
+            i18n::t(lang, TextKey::CommonNone),
             crate::ui::Tone::Neutral,
-            "Not linked to any startup entry",
+            i18n::t(lang, TextKey::TableRowsNotLinkedToAnyStartupEntry),
         );
         return None;
     };
     let (label, colors) = match links.presence {
         StartupPresence::Enabled(_) => (links.pill_label.as_str(), tokens.boot_enabled),
         StartupPresence::Disabled => (links.pill_label.as_str(), tokens.boot_disabled),
-        StartupPresence::None => ("None", tokens.boot_none),
+        StartupPresence::None => (i18n::t(lang, TextKey::CommonNone), tokens.boot_none),
     };
     if links.presence == StartupPresence::None {
         crate::ui::badge(
             ui,
             label,
             crate::ui::Tone::Neutral,
-            "Not linked to any startup entry",
+            i18n::t(lang, TextKey::TableRowsNotLinkedToAnyStartupEntry),
         );
         return None;
     };
@@ -475,6 +517,7 @@ pub(super) fn group_header(
     table_rect: Rect,
     tokens: &theme::Tokens,
     hits: &mut Vec<GroupHit>,
+    lang: UiLanguage,
 ) {
     row.col(|ui| {
         let cell = ui.max_rect();
@@ -528,7 +571,11 @@ pub(super) fn group_header(
         let label_x = table_rect.left() + 30.0;
         let label_galley = painter.layout_no_wrap(
             if matches!(header.key.as_str(), "recent:new" | "recent:store") {
-                format!("{} (today and the previous 7 days)", header.label)
+                i18n::fill(
+                    lang,
+                    TextKey::TableRowsTodayAndThePrevious7Days,
+                    &[("0", &(header.label).to_string())],
+                )
             } else {
                 header.label.clone()
             },
@@ -545,10 +592,14 @@ pub(super) fn group_header(
             .total_bytes
             .map(|bytes| format!(" · {}", crate::state::view_model::format_size(Some(bytes))))
             .unwrap_or_default();
-        let summary_text = format!(
-            "{} {}{size}",
-            header.count,
-            if header.count == 1 { "app" } else { "apps" }
+        let summary_text = i18n::fill(
+            lang,
+            TextKey::TableRowsText2,
+            &[
+                ("0", &header.count.to_string()),
+                ("1", i18n::noun(lang, header.count, i18n::NounKind::App)),
+                ("size", &size),
+            ],
         );
         let summary_galley =
             painter.layout_no_wrap(summary_text, FontId::monospace(10.5), tokens.text_muted);
@@ -569,74 +620,110 @@ pub(super) fn group_header(
     });
 }
 
-fn source_cell(ui: &mut Ui, app: &AppEntry) {
+fn source_cell(ui: &mut Ui, app: &AppEntry, lang: UiLanguage) {
     if app.is_orphaned || app.source == AppSource::Orphaned {
         table_pill(
             ui,
-            "Orphaned",
+            i18n::t(lang, TextKey::CommonOrphaned),
             Tone::Orphan,
-            "No registered install location",
+            i18n::t(lang, TextKey::InspectorNoRegisteredInstallLocation),
         );
         return;
     }
-    let label = source_label(app.source);
+    let label = source_label(app.source, lang);
     table_pill(ui, label, Tone::Source(app.source), label);
 }
 
-fn certificate_cell(ui: &mut Ui, app: &AppEntry, verifying: bool) {
+fn certificate_cell(ui: &mut Ui, app: &AppEntry, verifying: bool, lang: UiLanguage) {
     // Inline progress shares the neutral pill geometry while the worker runs
     // WinVerifyTrust off the UI thread.
     if verifying {
         table_pill(
             ui,
-            "Checking…",
+            i18n::t(lang, TextKey::TableRowsChecking),
             Tone::Neutral,
-            "Verifying the Authenticode signature of the uninstaller",
+            i18n::t(
+                lang,
+                TextKey::TableRowsVerifyingTheAuthenticodeSignatureOfTheUninstaller,
+            ),
         );
         return;
     }
-    let tooltip = crate::ui::certificate_tooltip(app);
+    let tooltip = crate::ui::certificate_tooltip(app, lang);
     // Unchecked is a neutral/empty state rendered as muted text, no pill.
     match app.certificate_status {
-        CertificateStatus::Valid => table_pill(ui, "Signed", Tone::Success, &tooltip),
-        CertificateStatus::ValidWithRevocation => {
-            table_pill(ui, "Verified", Tone::Success, &tooltip)
-        }
-        CertificateStatus::Unsigned => table_pill(ui, "Unsigned", Tone::Warning, &tooltip),
-        CertificateStatus::Invalid => table_pill(ui, "Invalid", Tone::Danger, &tooltip),
-        CertificateStatus::Tampered => table_pill(ui, "Tampered", Tone::Danger, &tooltip),
-        CertificateStatus::Unchecked => crate::ui::badge(ui, "Unchecked", Tone::Neutral, &tooltip),
+        CertificateStatus::Valid => table_pill(
+            ui,
+            i18n::t(lang, TextKey::CommonSigned),
+            Tone::Success,
+            &tooltip,
+        ),
+        CertificateStatus::ValidWithRevocation => table_pill(
+            ui,
+            i18n::t(lang, TextKey::TableRowsVerified),
+            Tone::Success,
+            &tooltip,
+        ),
+        CertificateStatus::Unsigned => table_pill(
+            ui,
+            i18n::t(lang, TextKey::CommonUnsigned),
+            Tone::Warning,
+            &tooltip,
+        ),
+        CertificateStatus::Invalid => table_pill(
+            ui,
+            i18n::t(lang, TextKey::CommonInvalid),
+            Tone::Danger,
+            &tooltip,
+        ),
+        CertificateStatus::Tampered => table_pill(
+            ui,
+            i18n::t(lang, TextKey::CommonTampered),
+            Tone::Danger,
+            &tooltip,
+        ),
+        CertificateStatus::Unchecked => crate::ui::badge(
+            ui,
+            i18n::t(lang, TextKey::CommonUnchecked),
+            Tone::Neutral,
+            &tooltip,
+        ),
     };
 }
 
-fn quiet_cell(ui: &mut Ui, support: QuietSupport) {
+fn quiet_cell(ui: &mut Ui, support: QuietSupport, lang: UiLanguage) {
     match support {
         QuietSupport::Supported => {
             table_pill(
                 ui,
-                "Quiet",
+                i18n::t(lang, TextKey::CommonQuiet),
                 Tone::Accent,
-                "A silent uninstall command is known",
+                i18n::t(lang, TextKey::TableRowsASilentUninstallCommandIsKnown),
             );
         }
         QuietSupport::Uncertain => {
             table_pill(
                 ui,
-                "Maybe",
+                i18n::t(lang, TextKey::TableRowsMaybe),
                 Tone::Warning,
-                "A silent uninstall command may work",
+                i18n::t(lang, TextKey::TableRowsASilentUninstallCommandMayWork),
             );
         }
         QuietSupport::Unsupported => {
             table_pill(
                 ui,
-                "Interactive",
+                i18n::t(lang, TextKey::CommonInteractive),
                 Tone::Neutral,
-                "The uninstaller requires interaction",
+                i18n::t(lang, TextKey::TableRowsTheUninstallerRequiresInteraction),
             );
         }
         QuietSupport::Unknown => {
-            crate::ui::badge(ui, "Unknown", Tone::Neutral, quiet_label(support));
+            crate::ui::badge(
+                ui,
+                i18n::t(lang, TextKey::CommonUnknown),
+                Tone::Neutral,
+                quiet_label(support, lang),
+            );
         }
     }
 }
@@ -750,9 +837,9 @@ fn paint_highlighted_text(
     response
 }
 
-fn name_cell(ui: &mut Ui, app: &AppEntry, model: &AppListModel) {
+fn name_cell(ui: &mut Ui, app: &AppEntry, model: &AppListModel, lang: UiLanguage) {
     let tokens = *theme::tokens(ui);
-    let pills: Vec<NamePill> = name_pills(app, model, &tokens);
+    let pills: Vec<NamePill> = name_pills(app, model, &tokens, lang);
     let has_note = model.note_for(app).is_some();
     let reserved = name_cell_reserved(&pills, has_note);
     let available = ui.available_width();
@@ -854,24 +941,24 @@ fn name_cell(ui: &mut Ui, app: &AppEntry, model: &AppListModel) {
             None => tooltip.push_str(&app.id),
         }
         if app.is_orphaned {
-            tooltip.push_str("\nNo registered install location");
+            tooltip.push_str(i18n::t(lang, TextKey::TableRowsNoRegisteredInstallLocation));
         }
         if app.is_system_component {
-            tooltip.push_str("\nSystem component");
+            tooltip.push_str(i18n::t(lang, TextKey::TableRowsSystemComponent));
         }
         if model.is_protected(&app.id) {
-            tooltip.push_str("\nProtected from bulk uninstall");
+            tooltip.push_str(i18n::t(lang, TextKey::TableRowsProtectedFromBulkUninstall));
         }
         if app.source == AppSource::AppX {
-            tooltip.push_str("\nStore app");
+            tooltip.push_str(i18n::t(lang, TextKey::TableRowsStoreApp));
         }
         tooltip.push_str(&format!(
             "\n{}\n{}",
-            installer_label(app.installer_type),
-            architecture_label(app.architecture)
+            installer_label(app.installer_type, lang),
+            architecture_label(app.architecture, lang)
         ));
         if let Some(note) = model.note_for(app) {
-            tooltip.push_str("\nNote: ");
+            tooltip.push_str(i18n::t(lang, TextKey::TableRowsNote));
             tooltip.push_str(note);
         }
         ui.add(egui::Label::new(tooltip));
@@ -891,11 +978,16 @@ struct NamePill {
 ///
 /// `DESIGN.md` allows a badge only for the exception, so no pill appears for
 /// the default state.
-fn name_pills(app: &AppEntry, model: &AppListModel, tokens: &theme::Tokens) -> Vec<NamePill> {
+fn name_pills(
+    app: &AppEntry,
+    model: &AppListModel,
+    tokens: &theme::Tokens,
+    lang: UiLanguage,
+) -> Vec<NamePill> {
     let mut pills = Vec::new();
     if model.is_protected(&app.id) {
         pills.push(NamePill {
-            text: "Protected",
+            text: i18n::t(lang, TextKey::CommonProtected),
             width: 62.0,
             fill: tokens.badge_protected_bg,
             border: tokens.badge_protected_border,
@@ -908,6 +1000,7 @@ fn name_pills(app: &AppEntry, model: &AppListModel, tokens: &theme::Tokens) -> V
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::i18n::UiLanguage;
     use crate::test_support::THEMES;
 
     fn pill(width: f32) -> NamePill {
@@ -942,10 +1035,10 @@ mod tests {
         app.is_orphaned = true;
         app.custom_note = Some("remember".to_owned());
         let mut model = AppListModel::default();
-        model.set_apps(vec![app.clone()]);
-        model.toggle_protected("alpha");
+        model.set_apps(vec![app.clone()], UiLanguage::En);
+        model.toggle_protected("alpha", UiLanguage::En);
 
-        let pills = name_pills(&app, &model, theme::tokens_for(false));
+        let pills = name_pills(&app, &model, theme::tokens_for(false), UiLanguage::En);
         let widths: Vec<f32> = pills.iter().map(|pill| pill.width).collect();
         assert_eq!(widths, [62.0], "Orphaned belongs in Source, not Name");
         let has_note = model.note_for(&app).is_some();
@@ -964,7 +1057,7 @@ mod tests {
             app.is_orphaned = true;
             let tokens = theme::tokens_for(theme_setting == ThemeSetting::Dark);
             let shapes = paint(120.0, 40.0, theme_setting, |ui| {
-                source_cell(ui, &app);
+                source_cell(ui, &app, UiLanguage::En);
             });
             assert!(
                 texts(&shapes).iter().any(|(text, _)| text == "Orphaned"),
@@ -1016,9 +1109,9 @@ mod tests {
             for source in sources {
                 let app = AppEntry::new("app", "App", source);
                 let expected = tokens.source_pill(source);
-                let label = source_label(source);
+                let label = source_label(source, UiLanguage::En);
                 let shapes = paint(180.0, 40.0, theme_setting, |ui| {
-                    source_cell(ui, &app);
+                    source_cell(ui, &app, UiLanguage::En);
                 });
                 assert!(
                     texts(&shapes).iter().any(|(text, _)| text == label),
@@ -1121,8 +1214,9 @@ mod tests {
             let mut dead = usable.clone();
             dead.id = "dead".to_owned();
             let mut dead_model = AppListModel::default();
-            dead_model.set_apps(vec![dead.clone()]);
-            dead_model.set_dead_registry(BTreeMap::from([("dead".to_owned(), true)]));
+            dead_model.set_apps(vec![dead.clone()], UiLanguage::En);
+            dead_model
+                .set_dead_registry(BTreeMap::from([("dead".to_owned(), true)]), UiLanguage::En);
             assert_eq!(
                 status_rail_color(tokens, &dead, &dead_model),
                 Some(tokens.rail_danger)
@@ -1132,8 +1226,8 @@ mod tests {
             protected.id = "protected".to_owned();
             protected.certificate_status = CertificateStatus::Valid;
             let mut protected_model = AppListModel::default();
-            protected_model.set_apps(vec![protected.clone()]);
-            protected_model.toggle_protected("protected");
+            protected_model.set_apps(vec![protected.clone()], UiLanguage::En);
+            protected_model.toggle_protected("protected", UiLanguage::En);
             assert_eq!(
                 status_rail_color(tokens, &protected, &protected_model),
                 Some(tokens.rail_info),
@@ -1154,8 +1248,8 @@ mod tests {
             app.uninstall_string = Some("unins000.exe".to_owned());
             app.certificate_status = CertificateStatus::Unsigned;
             let mut model = AppListModel::default();
-            model.set_apps(vec![app]);
-            model.toggle_selection("alpha");
+            model.set_apps(vec![app], UiLanguage::En);
+            model.toggle_selection("alpha", UiLanguage::En);
             let mut icons = IconCache::default();
             let (requests, _service) = std::sync::mpsc::channel::<IconRequest>();
             let mut actions = Vec::new();
@@ -1182,6 +1276,7 @@ mod tests {
                                 flat_rows: None,
                             },
                             &mut actions,
+                            UiLanguage::En,
                         );
                     });
             });
@@ -1274,7 +1369,7 @@ mod tests {
                     let tokens = *theme::tokens(ui);
                     painted_tokens = Some(tokens);
                     ui.allocate_ui(Vec2::new(60.0, 24.0), |ui| {
-                        let _ = boot_cell(ui, links.as_ref(), &tokens);
+                        let _ = boot_cell(ui, links.as_ref(), &tokens, UiLanguage::En);
                     });
                 });
                 let shapes = output.shapes;
@@ -1380,12 +1475,12 @@ mod tests {
             app.is_orphaned = true;
             app.custom_note = Some("remember the milk".to_owned());
             let mut model = AppListModel::default();
-            model.set_apps(vec![app.clone()]);
-            model.toggle_protected("alpha");
+            model.set_apps(vec![app.clone()], UiLanguage::En);
+            model.toggle_protected("alpha", UiLanguage::En);
             let tokens = theme::tokens_for(theme_setting == ThemeSetting::Dark);
 
             let shapes = paint(NAME_MIN, 48.0, theme_setting, |ui| {
-                name_cell(ui, &app, &model);
+                name_cell(ui, &app, &model, UiLanguage::En);
             });
 
             let dot = shapes
@@ -1460,11 +1555,11 @@ mod tests {
             let mut app = AppEntry::new("alpha", "Alpha App", AppSource::Registry);
             app.publisher = Some("Acme Corp".to_owned());
             let mut model = AppListModel::default();
-            model.set_apps(vec![app.clone()]);
+            model.set_apps(vec![app.clone()], UiLanguage::En);
 
             // Idle: no highlight sections are emitted.
             let idle_shapes = paint(240.0, 40.0, theme_setting, |ui| {
-                name_cell(ui, &app, &model);
+                name_cell(ui, &app, &model, UiLanguage::En);
             });
             let idle_bg = idle_shapes.iter().any(|clipped| match &clipped.shape {
                 egui::Shape::Text(text) => text
@@ -1480,14 +1575,17 @@ mod tests {
                 "{theme_setting:?}: idle name must not allocate highlights"
             );
 
-            model.set_search_options(SearchOptions {
-                field: SearchField::Name,
-                mode: SearchMode::Contains,
-                invert: false,
-            });
-            model.set_search("alp".to_owned());
+            model.set_search_options(
+                SearchOptions {
+                    field: SearchField::Name,
+                    mode: SearchMode::Contains,
+                    invert: false,
+                },
+                UiLanguage::En,
+            );
+            model.set_search("alp".to_owned(), UiLanguage::En);
             let shapes = paint(240.0, 40.0, theme_setting, |ui| {
-                name_cell(ui, &app, &model);
+                name_cell(ui, &app, &model, UiLanguage::En);
             });
             let highlighted = shapes.iter().any(|clipped| match &clipped.shape {
                 egui::Shape::Text(text) if text.galley.text().contains("Alpha") => {

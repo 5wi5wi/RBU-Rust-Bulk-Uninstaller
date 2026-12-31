@@ -16,6 +16,7 @@ use egui::{
 };
 
 use crate::fixture::{self, Screen};
+use crate::i18n::{self, TextKey, UiLanguage};
 use crate::state::cli_args::{RenderDpi, RenderTheme};
 use crate::state::settings::ThemeSetting;
 
@@ -287,20 +288,27 @@ fn visit_texts(shape: &Shape, visit: &mut impl FnMut(&str, Rect)) {
     }
 }
 
-fn shapes_have_text(shapes: &[ClippedShape], expected: &str) -> bool {
+fn shapes_contain_text(shapes: &[ClippedShape], expected: &str) -> bool {
     shapes.iter().any(|clipped| {
         let mut found = false;
-        visit_texts(&clipped.shape, &mut |text, _| found |= text == expected);
+        visit_texts(&clipped.shape, &mut |text, _| {
+            found |= text.contains(expected)
+        });
         found
     })
 }
 
-/// The clickable `Details (n)` header of the leftover scan-warning card.
-fn details_header_center(shapes: &[ClippedShape]) -> Option<Pos2> {
+/// The clickable localized `Details (n)` header of the leftover scan-warning card.
+fn details_header_center(shapes: &[ClippedShape], language: UiLanguage) -> Option<Pos2> {
+    let template = i18n::t(language, TextKey::WizardLeftoversDetails);
+    let heading = template.split('(').next().unwrap_or(template).trim();
     let mut center = None;
     for clipped in shapes {
         visit_texts(&clipped.shape, &mut |text, rect| {
-            if center.is_none() && text.starts_with("Details (") {
+            if center.is_none()
+                && text.starts_with(heading)
+                && (text.contains('(') || text.contains(')'))
+            {
                 center = Some(rect.center());
             }
         });
@@ -322,13 +330,18 @@ fn click_events(pos: Pos2) -> [Vec<Event>; 3] {
     ]
 }
 
-/// Render one fixture screen to PNG bytes at the requested palette and scale.
-pub fn render_png(screen: Screen, theme: ThemeSetting, dpi: RenderDpi) -> Result<Vec<u8>, String> {
+/// Render one fixture screen to PNG bytes at the requested palette, scale, and language.
+pub fn render_png(
+    screen: Screen,
+    theme: ThemeSetting,
+    dpi: RenderDpi,
+    language: UiLanguage,
+) -> Result<Vec<u8>, String> {
     let scale = dpi.pixels_per_point();
     let ctx = Context::default();
-    // Full fonts synchronously: the async loader would race the snapshot.
+    // Install every script face before the fixture paints.
     crate::theme::install_fonts(&ctx);
-    let mut app = crate::app::RbuApp::fixture(&ctx, screen, theme);
+    let mut app = crate::app::RbuApp::fixture(&ctx, screen, theme, language);
     let active = ctx.theme();
     let mut style = (*ctx.style_of(active)).clone();
     style.animation_time = 0.0;
@@ -342,7 +355,7 @@ pub fn render_png(screen: Screen, theme: ThemeSetting, dpi: RenderDpi) -> Result
     if screen == Screen::WizardLeftovers {
         let Some(header) = output
             .as_ref()
-            .and_then(|output| details_header_center(&output.shapes))
+            .and_then(|output| details_header_center(&output.shapes, language))
         else {
             return Err("wizard-leftovers: scan-warning details header was not painted".to_owned());
         };
@@ -352,9 +365,22 @@ pub fn render_png(screen: Screen, theme: ThemeSetting, dpi: RenderDpi) -> Result
         for _ in 0..POST_CLICK_FRAMES {
             output = Some(frame(&ctx, &mut app, scale, Vec::new(), &mut textures));
         }
-        if !output.as_ref().is_some_and(|output| {
-            shapes_have_text(&output.shapes, fixture::LEFTOVER_WARNING_DETAIL)
-        }) {
+        let warning_headline = i18n::fill(
+            language,
+            TextKey::WizardLeftoversText3,
+            &[
+                ("0", fixture::LEFTOVER_WARNING_LABEL),
+                ("scope", "Machine"),
+                (
+                    "reason",
+                    i18n::t(language, TextKey::ScanWarningRequiresAdministrator),
+                ),
+            ],
+        );
+        if !output
+            .as_ref()
+            .is_some_and(|output| shapes_contain_text(&output.shapes, &warning_headline))
+        {
             return Err("wizard-leftovers: scan-warning details did not expand".to_owned());
         }
     }
@@ -380,20 +406,22 @@ fn theme_stem(theme: ThemeSetting) -> &'static str {
     }
 }
 
-/// Render every screen for the requested palette(s) into `dir`, in
-/// [`Screen::ALL`] order, writing `{screen}-{theme}.png`. The DPI is not part of
-/// the file name. Each written path is returned in write order.
+/// Render every screen for the requested palette(s) and language into `dir`, in
+/// [`Screen::ALL`] order, writing `{screen}-{theme}.png`. Neither the DPI nor
+/// the language is part of the file name: use a separate directory per language.
+/// Each written path is returned in write order.
 pub fn render_screens_to_dir(
     dir: &Path,
     theme: RenderTheme,
     dpi: RenderDpi,
+    language: UiLanguage,
 ) -> Result<Vec<PathBuf>, String> {
     fs::create_dir_all(dir)
         .map_err(|error| format!("could not create {}: {error}", dir.display()))?;
     let mut written = Vec::new();
     for screen in Screen::ALL {
         for palette in theme.themes() {
-            let png = render_png(screen, *palette, dpi)?;
+            let png = render_png(screen, *palette, dpi, language)?;
             let path = dir.join(format!(
                 "{}-{}.png",
                 screen.file_stem(),
@@ -466,5 +494,29 @@ mod tests {
             },
         );
         assert!(textures.is_empty());
+    }
+
+    #[test]
+    fn render_png_uses_the_requested_language() {
+        let english = render_png(
+            Screen::Settings,
+            ThemeSetting::Dark,
+            RenderDpi::One,
+            UiLanguage::En,
+        )
+        .expect("English render");
+        let hindi = render_png(
+            Screen::Settings,
+            ThemeSetting::Dark,
+            RenderDpi::One,
+            UiLanguage::Hi,
+        )
+        .expect("Hindi render");
+        assert!(hindi.starts_with(b"\x89PNG\r\n\x1a\n"));
+        assert!(hindi.len() > 1_000, "Hindi render is suspiciously small");
+        assert_ne!(
+            english, hindi,
+            "the chosen UI language must change rendered pixels"
+        );
     }
 }

@@ -3,6 +3,7 @@ use egui::{
     Shape, Stroke, StrokeKind, TextEdit, TextStyle, Ui, Vec2, WidgetInfo, WidgetType,
 };
 
+use crate::i18n::{self, TextKey, UiLanguage};
 use crate::state::view_model::format_size;
 use crate::theme;
 use crate::ui::{danger_button, focus_ring, primary_button, secondary_button};
@@ -65,9 +66,21 @@ pub fn search_field(
     text: &mut String,
     hint: &str,
     focus: &mut bool,
+    lang: UiLanguage,
 ) -> Response {
     let width = field_width(ui.available_width());
-    field(ui, id, text, hint, width, Some(focus), true, true, None)
+    field(
+        ui,
+        id,
+        text,
+        hint,
+        width,
+        Some(focus),
+        true,
+        true,
+        None,
+        lang,
+    )
 }
 
 /// Full-width search field for the sidebar.
@@ -82,14 +95,20 @@ pub fn sidebar_search_field(
     hint: &str,
     focus: &mut bool,
     counts: Option<(usize, usize)>,
+    lang: UiLanguage,
 ) -> Response {
     sidebar_search_field_with(
         ui,
         id,
         text,
-        [hint, "Search apps, publishers…", "Search apps…"],
+        [
+            hint,
+            i18n::t(lang, TextKey::ToolbarSearchAppsPublishers),
+            i18n::t(lang, TextKey::ToolbarSearchApps),
+        ],
         focus,
         counts,
+        lang,
     )
 }
 
@@ -104,6 +123,7 @@ pub fn sidebar_search_field_with(
     hints: [&str; 3],
     focus: &mut bool,
     counts: Option<(usize, usize)>,
+    lang: UiLanguage,
 ) -> Response {
     let width = ui.available_width().max(24.0);
     let hint = if width >= 202.0 {
@@ -129,21 +149,34 @@ pub fn sidebar_search_field_with(
             show_keycap,
             true,
             counts,
+            lang,
         )
     })
     .inner
 }
 
 /// The same field inside a modal, where no global shortcut focuses it.
-pub fn filter_field(ui: &mut Ui, id: egui::Id, text: &mut String, hint: &str) -> Response {
+pub fn filter_field(
+    ui: &mut Ui,
+    id: egui::Id,
+    text: &mut String,
+    hint: &str,
+    lang: UiLanguage,
+) -> Response {
     let width = field_width(ui.available_width());
-    field(ui, id, text, hint, width, None, false, true, None)
+    field(ui, id, text, hint, width, None, false, true, None, lang)
 }
 
 /// The same outline without the magnifier, filling the available width.
-pub fn path_field(ui: &mut Ui, id: egui::Id, text: &mut String, hint: &str) -> Response {
+pub fn path_field(
+    ui: &mut Ui,
+    id: egui::Id,
+    text: &mut String,
+    hint: &str,
+    lang: UiLanguage,
+) -> Response {
     let width = ui.available_width().max(160.0);
-    field(ui, id, text, hint, width, None, false, false, None)
+    field(ui, id, text, hint, width, None, false, false, None, lang)
 }
 
 /// 300px when the bar has room, 240px when stacked or narrow.
@@ -163,13 +196,20 @@ fn field(
     keycap: bool,
     glyph: bool,
     counts: Option<(usize, usize)>,
+    lang: UiLanguage,
 ) -> Response {
     let tokens = *theme::tokens(ui);
     let left_inset = if glyph { 24 } else { 10 };
     let indicator = (!text.is_empty())
         .then_some(counts)
         .flatten()
-        .map(|(shown, total)| format!("{shown} / {total}"));
+        .map(|(shown, total)| {
+            i18n::fill(
+                lang,
+                TextKey::ToolbarText,
+                &[("shown", &shown.to_string()), ("total", &total.to_string())],
+            )
+        });
     let indicator_galley = indicator.as_ref().map(|label| {
         ui.painter()
             .layout_no_wrap(label.clone(), FontId::proportional(10.0), tokens.text_faint)
@@ -253,7 +293,7 @@ fn field(
 
     if keycap && text.is_empty() && !response.has_focus() {
         let galley = ui.painter().layout_no_wrap(
-            "Ctrl+F".to_owned(),
+            i18n::t(lang, TextKey::ToolbarCtrlF).to_owned(),
             FontId::proportional(10.0),
             tokens.text_faint,
         );
@@ -316,7 +356,11 @@ fn field(
             stroke,
         );
         clear.widget_info(|| {
-            WidgetInfo::labeled(WidgetType::Button, ui.is_enabled(), "Clear search")
+            WidgetInfo::labeled(
+                WidgetType::Button,
+                ui.is_enabled(),
+                i18n::t(lang, TextKey::ToolbarClearSearch),
+            )
         });
         if clear.clicked() {
             text.clear();
@@ -339,10 +383,14 @@ pub fn stacks(available: f32) -> bool {
 ///
 /// Shared with the Startup command bar so both tables carry the same Rescan
 /// affordance, glyph included.
-pub(crate) fn rescan_button(ui: &mut Ui, scanning: bool) -> Response {
+pub(crate) fn rescan_button(ui: &mut Ui, scanning: bool, lang: UiLanguage) -> Response {
     let tokens = *theme::tokens(ui);
     let enabled = ui.is_enabled();
-    let text = if scanning { "Scanning…" } else { "Rescan" };
+    let text = if scanning {
+        i18n::t(lang, TextKey::ToolbarScanning)
+    } else {
+        i18n::t(lang, TextKey::CommonRescan)
+    };
     let color = if enabled {
         tokens.text
     } else {
@@ -415,18 +463,18 @@ fn paint_refresh(ui: &Ui, center: Pos2, color: Color32) {
 /// Painted crosshair button used for Target Window. Supports both a drag
 /// gesture (drag onto a window, release) and click-to-arm (then Space captures
 /// the window under the OS cursor; Esc cancels).
-fn target_window_button(ui: &mut Ui, armed: bool, compact: bool) -> Response {
+fn target_window_button(ui: &mut Ui, armed: bool, compact: bool, lang: UiLanguage) -> Response {
     let tokens = *theme::tokens(ui);
     let text = if armed {
         if compact {
-            "Target · armed"
+            i18n::t(lang, TextKey::ToolbarTargetArmed)
         } else {
-            "Target Window · armed"
+            i18n::t(lang, TextKey::ToolbarTargetWindowArmed)
         }
     } else if compact {
-        "Target"
+        i18n::t(lang, TextKey::ToolbarTarget)
     } else {
-        "Target Window"
+        i18n::t(lang, TextKey::ToolbarTargetWindow)
     };
     let color = if armed {
         tokens.accent_text
@@ -478,17 +526,23 @@ fn target_window_button(ui: &mut Ui, armed: bool, compact: bool) -> Response {
         color,
     );
     focus_ring(ui, &response, 6);
-    response.widget_info(|| WidgetInfo::labeled(WidgetType::Button, true, "Target Window"));
+    response.widget_info(|| {
+        WidgetInfo::labeled(
+            WidgetType::Button,
+            true,
+            i18n::t(lang, TextKey::ToolbarTargetWindow),
+        )
+    });
     response
 }
 
-pub(crate) fn sidebar_toggle_button(ui: &mut Ui, collapsed: bool) -> Response {
+pub(crate) fn sidebar_toggle_button(ui: &mut Ui, collapsed: bool, lang: UiLanguage) -> Response {
     let tokens = *theme::tokens(ui);
     let (rect, response) = ui.allocate_exact_size(Vec2::new(28.0, 28.0), Sense::click());
     let label = if collapsed {
-        "Show sidebar"
+        i18n::t(lang, TextKey::ToolbarShowSidebar)
     } else {
-        "Hide sidebar"
+        i18n::t(lang, TextKey::ToolbarHideSidebar)
     };
     let hovered = response.hovered();
     let pressed = response.is_pointer_button_down_on();
@@ -548,14 +602,23 @@ fn selected_apps_pill(
     selected_bytes: u64,
     compact: bool,
     open: bool,
+    lang: UiLanguage,
 ) -> Response {
     let tokens = *theme::tokens(ui);
     let label = if compact {
-        format!("{selected} selected")
+        i18n::fill(
+            lang,
+            TextKey::BottomBarSelected,
+            &[("count", &selected.to_string())],
+        )
     } else {
-        format!(
-            "{selected} selected · {}",
-            format_size(Some(selected_bytes))
+        i18n::fill(
+            lang,
+            TextKey::ToolbarSelected2,
+            &[
+                ("selected", &selected.to_string()),
+                ("0", &format_size(Some(selected_bytes))),
+            ],
         )
     };
     let font = FontId::new(12.0, theme::semibold_family());
@@ -606,16 +669,20 @@ fn selected_apps_pill(
         WidgetInfo::labeled(
             WidgetType::Button,
             true,
-            format!(
-                "Selected apps ({selected}), {} on disk. Show selected apps.",
-                format_size(Some(selected_bytes))
+            i18n::fill(
+                lang,
+                TextKey::ToolbarSelectedAppsOnDiskShowSelectedApps,
+                &[
+                    ("selected", &selected.to_string()),
+                    ("0", &format_size(Some(selected_bytes))),
+                ],
             ),
         )
     });
-    response.on_hover_text("View selected apps")
+    response.on_hover_text(i18n::t(lang, TextKey::CommonViewSelectedApps))
 }
 
-pub fn show(ui: &mut Ui, bar: CommandBar) -> ToolbarOutput {
+pub fn show(ui: &mut Ui, bar: CommandBar, lang: UiLanguage) -> ToolbarOutput {
     let mut output = ToolbarOutput::default();
     // Below this width (for example 1280px with both 240px sidebar and 340px
     // inspector open), full action labels no longer fit in the right-aligned
@@ -623,7 +690,7 @@ pub fn show(ui: &mut Ui, bar: CommandBar) -> ToolbarOutput {
     let compact = ui.available_width() < 800.0;
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 6.0;
-        if sidebar_toggle_button(ui, bar.sidebar_collapsed).clicked() {
+        if sidebar_toggle_button(ui, bar.sidebar_collapsed, lang).clicked() {
             output.toggle_sidebar = true;
         }
         if bar.selected > 0 {
@@ -633,6 +700,7 @@ pub fn show(ui: &mut Ui, bar: CommandBar) -> ToolbarOutput {
                 bar.selected_size_bytes,
                 compact,
                 bar.selected_popover_open,
+                lang,
             );
             if pill.clicked() {
                 output.toggle_selected_popover = true;
@@ -646,88 +714,111 @@ pub fn show(ui: &mut Ui, bar: CommandBar) -> ToolbarOutput {
             ui.spacing_mut().item_spacing.x = 6.0;
             let can_uninstall = bar.selected > 0 && !bar.scanning;
             let uninstall_label = if bar.selected > 0 {
-                format!("Uninstall ({})", bar.selected)
+                i18n::fill(
+                    lang,
+                    TextKey::ToolbarUninstall,
+                    &[("0", &(bar.selected).to_string())],
+                )
             } else {
-                "Uninstall".to_owned()
+                i18n::t(lang, TextKey::CommonUninstall).to_owned()
             };
             let uninstall = ui
                 .add_enabled_ui(can_uninstall, |ui| primary_button(ui, uninstall_label))
                 .inner;
             let uninstall = if bar.scanning {
-                uninstall.on_disabled_hover_text("Wait for the scan to finish")
+                uninstall
+                    .on_disabled_hover_text(i18n::t(lang, TextKey::ToolbarWaitForTheScanToFinish))
             } else if bar.selected == 0 {
-                uninstall.on_disabled_hover_text("Select one or more apps first")
+                uninstall.on_disabled_hover_text(i18n::t(
+                    lang,
+                    TextKey::TableMenuSelectOneOrMoreAppsFirst,
+                ))
             } else {
-                uninstall.on_hover_text("Review and uninstall the selected apps")
+                uninstall.on_hover_text(i18n::t(
+                    lang,
+                    TextKey::ToolbarReviewAndUninstallTheSelectedApps,
+                ))
             };
             if uninstall.clicked() {
                 output.uninstall = true;
             }
 
             let can_force = bar.force_eligible > 0 && !bar.scanning;
-            let force_label = if compact { "Force" } else { "Force Uninstall" };
+            let force_label = if compact {
+                i18n::t(lang, TextKey::ToolbarForce)
+            } else {
+                i18n::t(lang, TextKey::CommonForceUninstall)
+            };
             let force = ui
                 .add_enabled_ui(can_force, |ui| danger_button(ui, force_label))
                 .inner;
             let force = if bar.scanning {
-                force.on_disabled_hover_text("Wait for the scan to finish")
+                force.on_disabled_hover_text(i18n::t(lang, TextKey::ToolbarWaitForTheScanToFinish))
             } else if bar.selected == 0 {
-                force.on_disabled_hover_text("Select one or more apps first")
+                force.on_disabled_hover_text(i18n::t(
+                    lang,
+                    TextKey::TableMenuSelectOneOrMoreAppsFirst,
+                ))
             } else if bar.force_eligible == 0 {
-                force.on_disabled_hover_text(
-                    "Force Uninstall is unavailable for Store, game launcher, MSI, protected, or system apps, or apps with no install location",
-                )
+                force.on_disabled_hover_text(i18n::t(
+                    lang,
+                    TextKey::ToolbarForceUninstallIsUnavailableForStoreGame,
+                ))
             } else {
-                force.on_hover_text(
-                    "Skip the vendor uninstaller and remove entire reviewed installation folders (confirmation required)",
-                )
+                force.on_hover_text(i18n::t(
+                    lang,
+                    TextKey::ToolbarSkipTheVendorUninstallerAndRemoveEntire,
+                ))
             };
             if force.clicked() {
                 output.force_uninstall = true;
             }
 
-            let quiet_label = if compact { "Quiet" } else { "Uninstall Quietly" };
+            let quiet_label = if compact {
+                i18n::t(lang, TextKey::CommonQuiet)
+            } else {
+                i18n::t(lang, TextKey::CommonUninstallQuietly)
+            };
             let quietly = ui
-                .add_enabled_ui(can_uninstall, |ui| {
-                    secondary_button(ui, quiet_label)
-                })
+                .add_enabled_ui(can_uninstall, |ui| secondary_button(ui, quiet_label))
                 .inner;
             let quietly = if bar.scanning {
-                quietly.on_disabled_hover_text("Wait for the scan to finish")
+                quietly
+                    .on_disabled_hover_text(i18n::t(lang, TextKey::ToolbarWaitForTheScanToFinish))
             } else if bar.selected == 0 {
-                quietly.on_disabled_hover_text("Select one or more apps first")
+                quietly.on_disabled_hover_text(i18n::t(
+                    lang,
+                    TextKey::TableMenuSelectOneOrMoreAppsFirst,
+                ))
             } else {
-                quietly.on_hover_text(
-                    "Open the uninstall wizard with Quiet mode enabled for this run only",
-                )
+                quietly.on_hover_text(i18n::t(
+                    lang,
+                    TextKey::ToolbarOpenTheUninstallWizardWithQuietMode,
+                ))
             };
             if quietly.clicked() {
                 output.uninstall_quietly = true;
             }
 
             let rescan = ui
-                .add_enabled_ui(!bar.scanning, |ui| rescan_button(ui, bar.scanning))
+                .add_enabled_ui(!bar.scanning, |ui| rescan_button(ui, bar.scanning, lang))
                 .inner;
             if rescan
                 .on_hover_text(if bar.scanning {
-                    "Scanning installed apps…"
+                    i18n::t(lang, TextKey::CommonScanningInstalledApps)
                 } else {
-                    "Rescan installed apps (F5)"
+                    i18n::t(lang, TextKey::ToolbarRescanInstalledAppsF5)
                 })
                 .clicked()
             {
                 output.rescan = true;
             }
 
-            let target = target_window_button(ui, bar.target_armed, compact);
+            let target = target_window_button(ui, bar.target_armed, compact, lang);
             let target = if bar.target_armed {
-                target.on_hover_text(
-                    "Move over a window and press Space to capture it · Esc to cancel",
-                )
+                target.on_hover_text(i18n::t(lang, TextKey::ToolbarMoveOverAWindowAndPressSpace))
             } else {
-                target.on_hover_text(
-                    "Drag onto any open window to find its installed app. Or click to arm, move over the window, and press Space · Esc cancels.",
-                )
+                target.on_hover_text(i18n::t(lang, TextKey::ToolbarDragOntoAnyOpenWindowToFind))
             };
             if target.clicked() {
                 output.target_window = true;
@@ -742,11 +833,18 @@ pub fn show(ui: &mut Ui, bar: CommandBar) -> ToolbarOutput {
             if bar.selected > 0 {
                 let export = ui
                     .add_enabled_ui(!bar.scanning, |ui| {
-                        secondary_button(ui, format!("Export ({})", bar.selected))
+                        secondary_button(
+                            ui,
+                            i18n::fill(
+                                lang,
+                                TextKey::ToolbarExport,
+                                &[("0", &(bar.selected).to_string())],
+                            ),
+                        )
                     })
                     .inner;
                 if export
-                    .on_hover_text("Export the selected apps as app IDs, CSV, or JSON")
+                    .on_hover_text(i18n::t(lang, TextKey::ToolbarExportTheSelectedAppsAsAppIDs))
                     .clicked()
                 {
                     output.export = true;
@@ -760,6 +858,7 @@ pub fn show(ui: &mut Ui, bar: CommandBar) -> ToolbarOutput {
 #[cfg(test)]
 mod tests {
     use super::{rescan_button, show, stacks, CommandBar, ToolbarOutput, SINGLE_ROW_WIDTH};
+    use crate::i18n::UiLanguage;
     use egui::{Context, Pos2, RawInput, Rect, Vec2};
 
     fn painted_text_rect(text: &egui::epaint::TextShape) -> Rect {
@@ -807,7 +906,7 @@ mod tests {
         let mut output = ToolbarOutput::default();
         let full = ctx.run_ui(input, |ui| {
             ui.set_max_width(width);
-            output = show(ui, bar);
+            output = show(ui, bar, UiLanguage::En);
         });
         (output, full.shapes)
     }
@@ -878,7 +977,7 @@ mod tests {
     fn rescan_button_reports_scanning_label() {
         let ctx = Context::default();
         let full = ctx.run_ui(RawInput::default(), |ui| {
-            let _ = rescan_button(ui, true);
+            let _ = rescan_button(ui, true, UiLanguage::En);
         });
         let has_label = full.shapes.iter().any(|clipped| match &clipped.shape {
             egui::epaint::Shape::Text(text) => text.galley.text().contains("Scanning"),
@@ -899,7 +998,7 @@ mod tests {
             },
             |ui| {
                 ui.set_max_width(width);
-                output = show(ui, bar);
+                output = show(ui, bar, UiLanguage::En);
             },
         );
         let pos = full
@@ -931,7 +1030,7 @@ mod tests {
                 },
                 |ui| {
                     ui.set_max_width(width);
-                    output = show(ui, bar);
+                    output = show(ui, bar, UiLanguage::En);
                 },
             );
         }
@@ -1063,6 +1162,7 @@ mod tests {
                             target_armed: false,
                             selected_popover_open: false,
                         },
+                        UiLanguage::En,
                     );
                 });
         });
@@ -1125,7 +1225,7 @@ mod tests {
         for theme in THEMES {
             let shapes = paint(640.0, 600.0, theme, |ui| {
                 ui.set_max_width(640.0);
-                let _ = show(ui, selected_bar(2));
+                let _ = show(ui, selected_bar(2), UiLanguage::En);
             });
             let labels = painted_labels(&shapes);
             assert!(
@@ -1167,7 +1267,7 @@ mod tests {
                     .frame(egui::Frame::new().inner_margin(egui::Margin::symmetric(12, 10)))
                     .show(ui, |ui| {
                         central_rect = Some(ui.max_rect());
-                        let _ = show(ui, selected_bar(2));
+                        let _ = show(ui, selected_bar(2), UiLanguage::En);
                     });
             });
             let central = central_rect.expect("central panel painted");
@@ -1206,7 +1306,7 @@ mod tests {
             let tokens = crate::theme::tokens_for(dark);
             let shapes = paint(960.0, 600.0, theme, |ui| {
                 ui.set_max_width(960.0);
-                let _ = show(ui, selected_bar(2));
+                let _ = show(ui, selected_bar(2), UiLanguage::En);
             });
             let label = "2 selected · 4.0 KB";
             let runs = text_runs(&shapes, label);
@@ -1262,7 +1362,7 @@ mod tests {
             for width in [640.0_f32, 960.0] {
                 let shapes = paint(width, 600.0, theme, |ui| {
                     ui.set_max_width(width);
-                    let _ = show(ui, selected_bar(2));
+                    let _ = show(ui, selected_bar(2), UiLanguage::En);
                 });
                 let labels = painted_labels(&shapes);
                 assert!(
@@ -1284,7 +1384,7 @@ mod tests {
                 open_bar.selected_popover_open = true;
                 let opened_shapes = paint(width, 600.0, theme, |ui| {
                     ui.set_max_width(width);
-                    let _ = show(ui, open_bar);
+                    let _ = show(ui, open_bar, UiLanguage::En);
                 });
                 let opened = chevron(&opened_shapes);
                 assert!(
@@ -1317,6 +1417,7 @@ mod tests {
                     "Search apps…",
                     &mut focus,
                     Some((3, 10)),
+                    UiLanguage::En,
                 );
                 rect = Some(response.rect);
                 changed = response.changed();
@@ -1356,6 +1457,7 @@ mod tests {
                         "Search apps…",
                         &mut focus,
                         Some((3, 10)),
+                        UiLanguage::En,
                     );
                     changed = response.changed();
                 },
@@ -1378,6 +1480,7 @@ mod tests {
                     "Search apps…",
                     &mut focus,
                     Some((3, 10)),
+                    UiLanguage::En,
                 );
             },
         );

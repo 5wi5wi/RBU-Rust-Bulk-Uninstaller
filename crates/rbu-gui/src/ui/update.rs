@@ -4,6 +4,7 @@ use std::sync::mpsc::Sender;
 
 use egui::{Align, Id, Layout, RichText, Stroke};
 
+use crate::i18n::{self, TextKey, UiLanguage};
 use crate::theme;
 use crate::ui::{badge, ghost_button, hairline, notice, primary_button, secondary_button, Tone};
 use crate::update::{self, UpdateInfo, UpdateTarget};
@@ -108,7 +109,12 @@ impl UpdateUiState {
     }
 }
 
-pub fn show(ctx: &egui::Context, state: &mut UpdateUiState, commands: &Sender<GuiCommand>) {
+pub fn show(
+    ctx: &egui::Context,
+    state: &mut UpdateUiState,
+    commands: &Sender<GuiCommand>,
+    lang: UiLanguage,
+) {
     if !state.open {
         return;
     }
@@ -129,15 +135,15 @@ pub fn show(ctx: &egui::Context, state: &mut UpdateUiState, commands: &Sender<Gu
         .show(ctx, |ui| {
             ui.set_width(MODAL_WIDTH);
             ui.vertical(|ui| {
-                header(ui, &info, state);
+                header(ui, &info, state, lang);
                 ui.add_space(10.0);
-                notes(ui, &info, tokens);
+                notes(ui, &info, tokens, lang);
                 ui.add_space(10.0);
-                status(ui, state, tokens);
+                status(ui, state, tokens, lang);
                 ui.add_space(8.0);
                 hairline(ui, tokens.divider);
                 ui.add_space(8.0);
-                footer(ui, state, &info, commands);
+                footer(ui, state, &info, commands, lang);
             });
         });
 
@@ -149,27 +155,42 @@ pub fn show(ctx: &egui::Context, state: &mut UpdateUiState, commands: &Sender<Gu
     }
 }
 
-fn header(ui: &mut egui::Ui, info: &UpdateInfo, state: &UpdateUiState) {
+fn header(ui: &mut egui::Ui, info: &UpdateInfo, state: &UpdateUiState, lang: UiLanguage) {
     ui.horizontal(|ui| {
-        ui.label(theme::semibold("Update available", 16.0));
+        ui.label(theme::semibold(
+            i18n::t(lang, TextKey::UpdateUpdateAvailable),
+            16.0,
+        ));
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             if let Some(target) = &state.target {
-                badge(ui, &target.label(), Tone::Accent, "Detected install type");
+                badge(
+                    ui,
+                    &target.label(),
+                    Tone::Accent,
+                    i18n::t(lang, TextKey::UpdateDetectedInstallType),
+                );
             }
         });
     });
     ui.add_space(2.0);
     ui.label(
-        RichText::new(format!("v{} → v{}", update::current_version(), info.latest))
-            .font(egui::FontId::monospace(12.5))
-            .color(theme::tokens(ui).text_muted),
+        RichText::new(i18n::fill(
+            lang,
+            TextKey::UpdateVV,
+            &[
+                ("0", &(update::current_version()).to_string()),
+                ("1", &(info.latest).to_string()),
+            ],
+        ))
+        .font(egui::FontId::monospace(12.5))
+        .color(theme::tokens(ui).text_muted),
     );
 }
 
-fn notes(ui: &mut egui::Ui, info: &UpdateInfo, tokens: &theme::Tokens) {
+fn notes(ui: &mut egui::Ui, info: &UpdateInfo, tokens: &theme::Tokens, lang: UiLanguage) {
     let summary = info.summary(NOTES_LIMIT);
     ui.label(
-        RichText::new("Release notes")
+        RichText::new(i18n::t(lang, TextKey::UpdateReleaseNotes))
             .size(11.5)
             .color(tokens.text_faint),
     );
@@ -177,9 +198,12 @@ fn notes(ui: &mut egui::Ui, info: &UpdateInfo, tokens: &theme::Tokens) {
     if summary.is_empty() {
         // A missing section reads as a rendering bug; say there is nothing.
         ui.label(
-            RichText::new("No release notes were provided for this version.")
-                .size(12.0)
-                .color(tokens.text_muted),
+            RichText::new(i18n::t(
+                lang,
+                TextKey::UpdateNoReleaseNotesWereProvidedForThis,
+            ))
+            .size(12.0)
+            .color(tokens.text_muted),
         );
         return;
     }
@@ -198,15 +222,15 @@ fn notes(ui: &mut egui::Ui, info: &UpdateInfo, tokens: &theme::Tokens) {
         });
 }
 
-fn status(ui: &mut egui::Ui, state: &UpdateUiState, tokens: &theme::Tokens) {
+fn status(ui: &mut egui::Ui, state: &UpdateUiState, tokens: &theme::Tokens, lang: UiLanguage) {
     match &state.phase {
         UpdatePhase::Idle | UpdatePhase::Cancelled => {}
         UpdatePhase::Downloading { downloaded, total } => {
-            stage(ui, "Downloading…", tokens);
-            progress(ui, *downloaded, *total, tokens);
+            stage(ui, i18n::t(lang, TextKey::UpdateDownloading), tokens);
+            progress(ui, *downloaded, *total, tokens, lang);
         }
-        UpdatePhase::Verifying => stage(ui, "Verifying SHA-256…", tokens),
-        UpdatePhase::Applying => stage(ui, "Launching updater…", tokens),
+        UpdatePhase::Verifying => stage(ui, i18n::t(lang, TextKey::UpdateVerifyingSHA256), tokens),
+        UpdatePhase::Applying => stage(ui, i18n::t(lang, TextKey::UpdateLaunchingUpdater), tokens),
         UpdatePhase::Failed(message) => {
             notice(ui, Tone::Danger, message);
         }
@@ -221,7 +245,13 @@ fn stage(ui: &mut egui::Ui, label: &str, tokens: &theme::Tokens) {
     ui.add_space(4.0);
 }
 
-fn progress(ui: &mut egui::Ui, downloaded: u64, total: u64, tokens: &theme::Tokens) {
+fn progress(
+    ui: &mut egui::Ui,
+    downloaded: u64,
+    total: u64,
+    tokens: &theme::Tokens,
+    lang: UiLanguage,
+) {
     let fraction = if total > 0 {
         (downloaded as f32 / total as f32).clamp(0.0, 1.0)
     } else {
@@ -229,20 +259,30 @@ fn progress(ui: &mut egui::Ui, downloaded: u64, total: u64, tokens: &theme::Toke
     };
     ui.add(egui::ProgressBar::new(fraction).desired_width(ui.available_width()));
     let label = if total > 0 {
-        format!(
-            "{} / {} ({}%)",
-            megabytes(downloaded),
-            megabytes(total),
-            (fraction * 100.0).round() as u32
+        i18n::fill(
+            lang,
+            TextKey::UpdateProgress,
+            &[
+                ("done", &megabytes(downloaded, lang)),
+                ("total", &megabytes(total, lang)),
+                ("percent", &((fraction * 100.0).round() as u32).to_string()),
+            ],
         )
     } else {
-        megabytes(downloaded)
+        megabytes(downloaded, lang)
     };
     ui.label(RichText::new(label).size(11.5).color(tokens.text_faint));
 }
 
-fn megabytes(bytes: u64) -> String {
-    format!("{:.1} MB", bytes as f64 / (1024.0 * 1024.0))
+fn megabytes(bytes: u64, lang: UiLanguage) -> String {
+    i18n::fill(
+        lang,
+        TextKey::UpdateMB,
+        &[(
+            "megabytes",
+            &format!("{:.1}", bytes as f64 / (1024.0 * 1024.0)),
+        )],
+    )
 }
 
 fn footer(
@@ -250,46 +290,49 @@ fn footer(
     state: &mut UpdateUiState,
     info: &UpdateInfo,
     commands: &Sender<GuiCommand>,
+    lang: UiLanguage,
 ) {
     ui.horizontal(|ui| {
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             match state.phase.clone() {
                 UpdatePhase::Idle | UpdatePhase::Cancelled => {
                     let label = match state.target.as_ref().map(|target| target.mode) {
-                        Some(rbu_core::update::InstallMode::Portable) => "Download & Restart",
-                        _ => "Download & Install",
+                        Some(rbu_core::update::InstallMode::Portable) => {
+                            i18n::t(lang, TextKey::UpdateDownloadRestart)
+                        }
+                        _ => i18n::t(lang, TextKey::UpdateDownloadInstall),
                     };
                     if primary_button(ui, label).clicked() {
                         state.start_download(commands);
                     }
-                    if secondary_button(ui, "Open on GitHub").clicked() {
+                    if secondary_button(ui, i18n::t(lang, TextKey::UpdateOpenOnGitHub)).clicked() {
                         update::open_release(ui.ctx(), &info.html_url);
                     }
-                    if ghost_button(ui, "Later").clicked() {
+                    if ghost_button(ui, i18n::t(lang, TextKey::UpdateLater)).clicked() {
                         state.open = false;
                     }
                 }
                 UpdatePhase::Downloading { .. } | UpdatePhase::Verifying => {
-                    if ghost_button(ui, "Cancel").clicked() {
+                    if ghost_button(ui, i18n::t(lang, TextKey::CommonCancel)).clicked() {
                         state.cancel(commands);
                     }
-                    if secondary_button(ui, "Open on GitHub").clicked() {
+                    if secondary_button(ui, i18n::t(lang, TextKey::UpdateOpenOnGitHub)).clicked() {
                         update::open_release(ui.ctx(), &info.html_url);
                     }
                 }
                 UpdatePhase::Applying => {
                     ui.add_enabled_ui(false, |ui| {
-                        let _ = primary_button(ui, "Launching updater…");
+                        let _ = primary_button(ui, i18n::t(lang, TextKey::UpdateLaunchingUpdater));
                     });
                 }
                 UpdatePhase::Failed(_) => {
-                    if primary_button(ui, "Retry").clicked() {
+                    if primary_button(ui, i18n::t(lang, TextKey::CommonRetry)).clicked() {
                         state.start_download(commands);
                     }
-                    if secondary_button(ui, "Open on GitHub").clicked() {
+                    if secondary_button(ui, i18n::t(lang, TextKey::UpdateOpenOnGitHub)).clicked() {
                         update::open_release(ui.ctx(), &info.html_url);
                     }
-                    if ghost_button(ui, "Close").clicked() {
+                    if ghost_button(ui, i18n::t(lang, TextKey::CommonClose)).clicked() {
                         state.open = false;
                     }
                 }
@@ -301,6 +344,7 @@ fn footer(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::i18n::UiLanguage;
     use crate::update::Version;
     use std::sync::mpsc::channel;
 
@@ -429,7 +473,7 @@ mod tests {
             let mut state = state();
             let (commands, _rx) = channel();
             let shapes = paint(900.0, 700.0, theme_setting, |ui| {
-                super::show(ui.ctx(), &mut state, &commands);
+                super::show(ui.ctx(), &mut state, &commands, UiLanguage::En);
             });
 
             // The 500px modal plus 16px padding on both sides.

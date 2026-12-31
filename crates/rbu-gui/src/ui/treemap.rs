@@ -7,6 +7,7 @@ use egui::{
 };
 use rbu_core::{AppEntry, AppSource};
 
+use crate::i18n::{self, TextKey, UiLanguage};
 use crate::state::settings::TreemapScale;
 use crate::state::table_prefs::HoverSync;
 use crate::state::view_model::{format_size, source_name, AppListModel};
@@ -110,7 +111,12 @@ pub struct TreemapCache {
 
 impl TreemapCache {
     /// Header figures for `hide_games`, cached until the visible set changes.
-    pub fn summary(&mut self, model: &AppListModel, hide_games: bool) -> TreemapSummary {
+    pub fn summary(
+        &mut self,
+        model: &AppListModel,
+        hide_games: bool,
+        lang: UiLanguage,
+    ) -> TreemapSummary {
         if self.summary_valid
             && self.summary_revision == model.revision
             && self.summary_hide_games == hide_games
@@ -123,7 +129,7 @@ impl TreemapCache {
             let Some(bytes) = app.footprint_bytes().filter(|bytes| *bytes > 0) else {
                 continue;
             };
-            if hide_games && is_game(app) {
+            if hide_games && is_game(app, lang) {
                 summary.hidden_games += 1;
                 continue;
             }
@@ -147,6 +153,7 @@ impl TreemapCache {
         size: Vec2,
         scale: TreemapScale,
         hide_games: bool,
+        lang: UiLanguage,
     ) -> &[TreemapTile] {
         let width = size.x.max(0.0).round() as u32;
         let height = size.y.max(0.0).round() as u32;
@@ -169,7 +176,7 @@ impl TreemapCache {
             || self.font_scale != font_scale;
         if stale {
             let bounds = Rect::from_min_size(Pos2::ZERO, vec2(width as f32, height as f32));
-            self.tiles = build(model, bounds, scale, hide_games);
+            self.tiles = build(model, bounds, scale, hide_games, lang);
             self.elide_labels(ctx);
             self.revision = model.revision;
             self.width = width;
@@ -238,13 +245,14 @@ fn build(
     bounds: Rect,
     scale: TreemapScale,
     hide_games: bool,
+    lang: UiLanguage,
 ) -> Vec<TreemapTile> {
     let mut apps: Vec<Sized<'_>> = model
         .filtered_indices
         .iter()
         .filter_map(|index| {
             let app = &model.apps[*index];
-            if hide_games && is_game(app) {
+            if hide_games && is_game(app, lang) {
                 return None;
             }
             let bytes = app.footprint_bytes().filter(|bytes| *bytes > 0)?;
@@ -312,7 +320,7 @@ fn build(
             label: item.app.display_name.clone(),
             elided_label: String::new(),
             bytes: item.bytes,
-            tone: tone_index(item.app),
+            tone: tone_index(item.app, lang),
             rect: rects.get(index).copied().unwrap_or(Rect::NOTHING),
             other: None,
         });
@@ -320,7 +328,7 @@ fn build(
     if let Some(group) = other {
         tiles.push(TreemapTile {
             app_id: None,
-            label: "Other".to_owned(),
+            label: i18n::t(lang, TextKey::TreemapOther).to_owned(),
             elided_label: String::new(),
             bytes: group.bytes,
             tone: 6,
@@ -333,7 +341,7 @@ fn build(
 
 /// Games often land under `Registry`; match launcher sources, commands and
 /// install paths instead of trusting the source provider alone.
-pub fn is_game(app: &AppEntry) -> bool {
+pub fn is_game(app: &AppEntry, _lang: UiLanguage) -> bool {
     if app.source.is_game() {
         return true;
     }
@@ -383,8 +391,8 @@ pub fn is_game(app: &AppEntry) -> bool {
     app.id.to_lowercase().contains("steam app ")
 }
 
-fn tone_index(app: &AppEntry) -> usize {
-    if is_game(app) {
+fn tone_index(app: &AppEntry, lang: UiLanguage) -> usize {
+    if is_game(app, lang) {
         return 3;
     }
     if app.is_orphaned || app.source == AppSource::Orphaned {
@@ -507,12 +515,13 @@ pub fn show(
     height: f32,
     hover_sync: &mut HoverSync,
     mut artwork: Option<(&mut IconCache, &Sender<IconRequest>)>,
+    lang: UiLanguage,
 ) -> TreemapOutput {
     let mut output = TreemapOutput::default();
     // The table painted the previous frame is the source of truth for this
     // frame's outgoing highlight; start fresh so leaving all tiles clears it.
     let previous_treemap_hover = hover_sync.treemap.take();
-    let summary = cache.summary(model, hide_games);
+    let summary = cache.summary(model, hide_games, lang);
     if summary.sized == 0 {
         if previous_treemap_hover.is_some() {
             ui.ctx().request_repaint();
@@ -541,19 +550,29 @@ pub fn show(
                 || (hide_games && hidden > 0);
 
             ui.horizontal(|ui| {
-                if chevron(ui, expanded) {
+                if chevron(ui, expanded, lang) {
                     output.toggled = true;
                 }
                 let title = if filtered {
-                    "Filtered Footprint"
+                    i18n::t(lang, TextKey::TreemapFilteredFootprint)
                 } else {
-                    "Disk Footprint"
+                    i18n::t(lang, TextKey::TreemapDiskFootprint)
                 };
                 ui.label(theme::semibold(title, 12.5).color(tokens.text));
-                let mut summary =
-                    format!("· {} across {} apps", format_size(Some(total)), shown_count);
+                let mut summary = i18n::fill(
+                    lang,
+                    TextKey::TreemapAcrossApps,
+                    &[
+                        ("0", &(format_size(Some(total))).to_string()),
+                        ("1", &(shown_count).to_string()),
+                    ],
+                );
                 if hidden > 0 {
-                    summary.push_str(&format!(" · {hidden} games hidden"));
+                    summary.push_str(&i18n::fill(
+                        lang,
+                        TextKey::TreemapGamesHidden,
+                        &[("hidden", &hidden.to_string())],
+                    ));
                 }
                 ui.label(
                     egui::RichText::new(summary)
@@ -564,38 +583,41 @@ pub fn show(
                     if crate::ui::neutral_toggle_chip(
                         ui,
                         hide_games,
-                        "Hide games",
-                        "Exclude game installs from the footprint; the table is unchanged",
+                        i18n::t(lang, TextKey::TreemapHideGames),
+                        i18n::t(lang, TextKey::TreemapExcludeGameInstallsFromTheFootprintThe),
                     )
                     .clicked()
                     {
                         output.toggle_games = true;
                     }
                     if let Some(picked) = crate::ui::segmented_toggle(
-                ui,
-                scale,
-                &[
-                    (
-                        TreemapScale::Linear,
-                        "Linear",
-                        "Tile area is proportional to bytes",
-                    ),
-                    (
-                        TreemapScale::Balanced,
-                        "Balanced",
-                        "Compress tile areas so small installs stay readable; sizes stay exact",
-                    ),
-                ],
-            ) {
-                if picked != scale {
-                    output.set_scale = Some(picked);
-                }
-            }
+                        ui,
+                        scale,
+                        &[
+                            (
+                                TreemapScale::Linear,
+                                i18n::t(lang, TextKey::TreemapLinear),
+                                i18n::t(lang, TextKey::TreemapTileAreaIsProportionalToBytes),
+                            ),
+                            (
+                                TreemapScale::Balanced,
+                                i18n::t(lang, TextKey::TreemapBalanced),
+                                i18n::t(lang, TextKey::TreemapCompressTileAreasSoSmallInstallsStay),
+                            ),
+                        ],
+                    ) {
+                        if picked != scale {
+                            output.set_scale = Some(picked);
+                        }
+                    }
                     if window_width >= HEADER_HINT_WIDTH {
                         ui.label(
-                            egui::RichText::new("Click to inspect · Ctrl+Click selects")
-                                .size(10.5)
-                                .color(tokens.text_faint),
+                            egui::RichText::new(i18n::t(
+                                lang,
+                                TextKey::TreemapClickToInspectCtrlClickSelects,
+                            ))
+                            .size(10.5)
+                            .color(tokens.text_faint),
                         );
                     }
                 });
@@ -628,7 +650,7 @@ pub fn show(
                     let (strip, response) =
                         ui.allocate_exact_size(vec2(strip_width, strip_height), Sense::click());
                     let offset = strip.min.to_vec2();
-                    let tiles = cache.tiles(ui.ctx(), model, strip.size(), scale, hide_games);
+                    let tiles = cache.tiles(ui.ctx(), model, strip.size(), scale, hide_games, lang);
                     let painter = ui.painter().with_clip_rect(strip);
 
                     let pointer = ui.ctx().pointer_hover_pos();
@@ -776,7 +798,7 @@ pub fn show(
 
                     if let Some(index) = hovered {
                         response.on_hover_ui_at_pointer(|ui| {
-                            show_tooltip(ui, model, &tiles[index], total, scale);
+                            show_tooltip(ui, model, &tiles[index], total, scale, lang);
                         });
                     }
                 });
@@ -789,7 +811,7 @@ pub fn show(
     output
 }
 
-fn chevron(ui: &mut Ui, expanded: bool) -> bool {
+fn chevron(ui: &mut Ui, expanded: bool, lang: UiLanguage) -> bool {
     let (rect, response) = ui.allocate_exact_size(vec2(18.0, 18.0), Sense::click());
     let tokens = *theme::tokens(ui);
     if response.hovered() {
@@ -798,9 +820,9 @@ fn chevron(ui: &mut Ui, expanded: bool) -> bool {
     // Painted controls are invisible to AccessKit and to Tab users unless they
     // label themselves and draw the shared focus ring.
     let label = if expanded {
-        "Collapse disk footprint"
+        i18n::t(lang, TextKey::TreemapCollapseDiskFootprint)
     } else {
-        "Expand disk footprint"
+        i18n::t(lang, TextKey::TreemapExpandDiskFootprint)
     };
     response.widget_info(|| {
         egui::WidgetInfo::selected(egui::WidgetType::Button, true, expanded, label)
@@ -964,6 +986,7 @@ fn show_tooltip(
     tile: &TreemapTile,
     total: u64,
     scale: TreemapScale,
+    lang: UiLanguage,
 ) {
     let tokens = *theme::tokens(ui);
     let percent = if total == 0 {
@@ -974,26 +997,39 @@ fn show_tooltip(
     ui.set_max_width(320.0);
     match &tile.other {
         Some(group) => {
-            ui.label(theme::semibold("Other", 12.0).color(tokens.text));
             ui.label(
-                egui::RichText::new(format!(
-                    "{} · {:.1}% of shown footprint",
-                    format_size(Some(group.bytes)),
-                    percent
+                theme::semibold(i18n::t(lang, TextKey::TreemapOther), 12.0).color(tokens.text),
+            );
+            ui.label(
+                egui::RichText::new(i18n::fill(
+                    lang,
+                    TextKey::TreemapOfShownFootprint,
+                    &[
+                        ("0", &format_size(Some(group.bytes))),
+                        ("percent", &format!("{percent:.1}")),
+                    ],
                 ))
                 .size(11.0)
                 .color(tokens.text_muted),
             );
             ui.label(
-                egui::RichText::new(format!("{} apps", group.count))
-                    .size(10.5)
-                    .color(tokens.text_faint),
+                egui::RichText::new(i18n::fill(
+                    lang,
+                    TextKey::TreemapApps,
+                    &[("0", &(group.count).to_string())],
+                ))
+                .size(10.5)
+                .color(tokens.text_faint),
             );
             for (name, bytes) in &group.samples {
                 ui.label(
-                    egui::RichText::new(format!("{name} — {}", format_size(Some(*bytes))))
-                        .size(10.5)
-                        .color(tokens.text_faint),
+                    egui::RichText::new(i18n::fill(
+                        lang,
+                        TextKey::TreemapText,
+                        &[("name", name), ("0", &format_size(Some(*bytes)))],
+                    ))
+                    .size(10.5)
+                    .color(tokens.text_faint),
                 );
             }
         }
@@ -1002,13 +1038,18 @@ fn show_tooltip(
                 .app_id
                 .as_deref()
                 .and_then(|id| model.app(id))
-                .map_or("Other", |app| source_name(app.source));
+                .map_or(i18n::t(lang, TextKey::TreemapOther), |app| {
+                    source_name(app.source, lang)
+                });
             ui.label(theme::semibold(&tile.label, 12.0).color(tokens.text));
             ui.label(
-                egui::RichText::new(format!(
-                    "{} · {:.1}% of shown footprint",
-                    format_size(Some(tile.bytes)),
-                    percent
+                egui::RichText::new(i18n::fill(
+                    lang,
+                    TextKey::TreemapOfShownFootprint,
+                    &[
+                        ("0", &format_size(Some(tile.bytes))),
+                        ("percent", &format!("{percent:.1}")),
+                    ],
                 ))
                 .size(11.0)
                 .color(tokens.text_muted),
@@ -1019,15 +1060,21 @@ fn show_tooltip(
                     .color(tokens.text_faint),
             );
             ui.label(
-                egui::RichText::new("Click to inspect · Ctrl+Click selects")
-                    .size(10.5)
-                    .color(tokens.text_faint),
+                egui::RichText::new(i18n::t(
+                    lang,
+                    TextKey::TreemapClickToInspectCtrlClickSelects,
+                ))
+                .size(10.5)
+                .color(tokens.text_faint),
             );
             if scale == TreemapScale::Balanced {
                 ui.label(
-                    egui::RichText::new("Areas scaled for readability · sizes and % are exact")
-                        .size(10.5)
-                        .color(tokens.text_faint),
+                    egui::RichText::new(i18n::t(
+                        lang,
+                        TextKey::TreemapAreasScaledForReadabilitySizesAndAre,
+                    ))
+                    .size(10.5)
+                    .color(tokens.text_faint),
                 );
             }
         }
@@ -1037,6 +1084,7 @@ fn show_tooltip(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::i18n::UiLanguage;
 
     fn bounds() -> Rect {
         Rect::from_min_size(Pos2::ZERO, vec2(1000.0, STRIP_HEIGHT))
@@ -1070,6 +1118,7 @@ mod tests {
                     app
                 })
                 .collect(),
+            UiLanguage::En,
         );
         model
     }
@@ -1086,6 +1135,7 @@ mod tests {
                     app
                 })
                 .collect(),
+            UiLanguage::En,
         );
         model
     }
@@ -1141,6 +1191,7 @@ mod tests {
             bounds().size(),
             TreemapScale::Linear,
             false,
+            UiLanguage::En,
         );
         assert!(tiles.len() <= MAX_TILES + 1);
         let emitted: u64 = tiles.iter().map(|tile| tile.bytes).sum();
@@ -1174,6 +1225,7 @@ mod tests {
             bounds().size(),
             TreemapScale::Linear,
             false,
+            UiLanguage::En,
         );
         assert_eq!(tiles.len(), MAX_TILES + 1);
         assert!(tiles.iter().all(|tile| tile.other.is_none()));
@@ -1189,6 +1241,7 @@ mod tests {
             bounds().size(),
             TreemapScale::Linear,
             false,
+            UiLanguage::En,
         );
         cache.tiles(
             test_ctx(),
@@ -1196,15 +1249,17 @@ mod tests {
             bounds().size(),
             TreemapScale::Linear,
             false,
+            UiLanguage::En,
         );
         assert_eq!(cache.recomputes, 1);
-        model.set_search("App".into());
+        model.set_search("App".into(), UiLanguage::En);
         cache.tiles(
             test_ctx(),
             &model,
             bounds().size(),
             TreemapScale::Linear,
             false,
+            UiLanguage::En,
         );
         assert_eq!(cache.recomputes, 2);
         cache.tiles(
@@ -1213,6 +1268,7 @@ mod tests {
             vec2(900.0, STRIP_HEIGHT),
             TreemapScale::Linear,
             false,
+            UiLanguage::En,
         );
         assert_eq!(cache.recomputes, 3);
         cache.tiles(
@@ -1221,6 +1277,7 @@ mod tests {
             vec2(900.0, STRIP_HEIGHT),
             TreemapScale::Balanced,
             false,
+            UiLanguage::En,
         );
         assert_eq!(cache.recomputes, 4);
         cache.tiles(
@@ -1229,6 +1286,7 @@ mod tests {
             vec2(900.0, STRIP_HEIGHT),
             TreemapScale::Balanced,
             true,
+            UiLanguage::En,
         );
         assert_eq!(cache.recomputes, 5);
     }
@@ -1236,28 +1294,28 @@ mod tests {
     #[test]
     fn is_game_matches_launchers_without_false_positives() {
         let steam = AppEntry::new("steam:730", "Counter-Strike 2", AppSource::Steam);
-        assert!(is_game(&steam));
+        assert!(is_game(&steam, UiLanguage::En));
 
         let mut registry_steam =
             AppEntry::new("registry:cs2", "Counter-Strike 2", AppSource::Registry);
         registry_steam.uninstall_string = Some("steam://uninstall/730".into());
-        assert!(is_game(&registry_steam));
+        assert!(is_game(&registry_steam, UiLanguage::En));
 
         let mut epic = AppEntry::new("registry:epic-game", "Alan Wake 2", AppSource::Registry);
         epic.install_location = Some(r"C:\Program Files\Epic Games\AlanWake2".into());
-        assert!(is_game(&epic));
+        assert!(is_game(&epic, UiLanguage::En));
 
         let mut ea = AppEntry::new("registry:ea-game", "Battlefield", AppSource::Registry);
         ea.install_location = Some(r"C:\Program Files\EA Games\Battlefield".into());
-        assert!(is_game(&ea));
+        assert!(is_game(&ea, UiLanguage::En));
 
         let mut xbox = AppEntry::new("registry:xbox-game", "Forza", AppSource::Registry);
         xbox.install_location = Some(r"C:\XboxGames\Forza".into());
-        assert!(is_game(&xbox));
+        assert!(is_game(&xbox, UiLanguage::En));
 
         let mut gog = AppEntry::new("registry:gog-game", "Cyberpunk 2077", AppSource::Registry);
         gog.install_location = Some(r"C:\GOG Galaxy\Games\Cyberpunk 2077".into());
-        assert!(is_game(&gog));
+        assert!(is_game(&gog, UiLanguage::En));
 
         for source in [
             AppSource::Epic,
@@ -1267,8 +1325,15 @@ mod tests {
         ] {
             let mut launched = AppEntry::new("game:1", "Launcher Game", source);
             launched.install_location = Some(r"D:\Custom Library\Game".into());
-            assert!(is_game(&launched), "{source:?} is a game source");
-            assert_eq!(tone_index(&launched), 3, "{source:?} uses the amber tone");
+            assert!(
+                is_game(&launched, UiLanguage::En),
+                "{source:?} is a game source"
+            );
+            assert_eq!(
+                tone_index(&launched, UiLanguage::En),
+                3,
+                "{source:?} uses the amber tone"
+            );
         }
 
         let mut visual_studio =
@@ -1277,16 +1342,16 @@ mod tests {
             Some(r"C:\Program Files\Microsoft Visual Studio\2022\Community".into());
         visual_studio.uninstall_string =
             Some(r"C:\Program Files (x86)\Microsoft Visual Studio\Installer\setup.exe".into());
-        assert!(!is_game(&visual_studio));
+        assert!(!is_game(&visual_studio, UiLanguage::En));
 
         let mut steam_client = AppEntry::new("registry:steam", "Steam", AppSource::Registry);
         steam_client.install_location = Some(r"C:\Program Files (x86)\Steam".into());
         steam_client.uninstall_string = Some(r"C:\Program Files (x86)\Steam\uninstall.exe".into());
-        assert!(!is_game(&steam_client));
+        assert!(!is_game(&steam_client, UiLanguage::En));
 
         let mut tool = AppEntry::new("registry:7zip", "7-Zip", AppSource::Registry);
         tool.install_location = Some(r"C:\Program Files\7-Zip".into());
-        assert!(!is_game(&tool));
+        assert!(!is_game(&tool, UiLanguage::En));
     }
 
     #[test]
@@ -1304,10 +1369,10 @@ mod tests {
             game.estimated_size_bytes = Some(400);
 
             let mut model = AppListModel::default();
-            model.set_apps(vec![tool.clone(), game]);
+            model.set_apps(vec![tool.clone(), game], UiLanguage::En);
 
             let mut cache = TreemapCache::default();
-            let hidden = cache.summary(&model, true);
+            let hidden = cache.summary(&model, true, UiLanguage::En);
             assert_eq!(hidden.hidden_games, 1, "{source:?}");
             assert_eq!(hidden.total_bytes, 600, "{source:?}");
 
@@ -1317,11 +1382,12 @@ mod tests {
                 bounds().size(),
                 TreemapScale::Linear,
                 true,
+                UiLanguage::En,
             );
             assert_eq!(tiles.len(), 1, "{source:?}");
             assert_eq!(tiles[0].label, "Editor", "{source:?}");
 
-            let shown = cache.summary(&model, false);
+            let shown = cache.summary(&model, false, UiLanguage::En);
             assert_eq!(shown.hidden_games, 0, "{source:?}");
             assert_eq!(shown.total_bytes, 1000, "{source:?}");
         }
@@ -1336,11 +1402,25 @@ mod tests {
 
         let mut linear_cache = TreemapCache::default();
         let linear = linear_cache
-            .tiles(test_ctx(), &model, strip, TreemapScale::Linear, false)
+            .tiles(
+                test_ctx(),
+                &model,
+                strip,
+                TreemapScale::Linear,
+                false,
+                UiLanguage::En,
+            )
             .to_vec();
         let mut balanced_cache = TreemapCache::default();
         let balanced = balanced_cache
-            .tiles(test_ctx(), &model, strip, TreemapScale::Balanced, false)
+            .tiles(
+                test_ctx(),
+                &model,
+                strip,
+                TreemapScale::Balanced,
+                false,
+                UiLanguage::En,
+            )
             .to_vec();
 
         let area = |tiles: &[TreemapTile]| {
@@ -1372,7 +1452,14 @@ mod tests {
         let strip = vec2(1000.0, STRIP_HEIGHT);
         let mut cache = TreemapCache::default();
         let tiles = cache
-            .tiles(test_ctx(), &model, strip, TreemapScale::Balanced, false)
+            .tiles(
+                test_ctx(),
+                &model,
+                strip,
+                TreemapScale::Balanced,
+                false,
+                UiLanguage::En,
+            )
             .to_vec();
 
         let total_area = strip.x * strip.y;
@@ -1428,7 +1515,14 @@ mod tests {
 
         let mut linear_cache = TreemapCache::default();
         let linear = linear_cache
-            .tiles(test_ctx(), &model, strip, TreemapScale::Linear, false)
+            .tiles(
+                test_ctx(),
+                &model,
+                strip,
+                TreemapScale::Linear,
+                false,
+                UiLanguage::En,
+            )
             .to_vec();
         let other = linear.iter().find(|tile| tile.label == "Other").unwrap();
         assert_eq!(other.other.as_ref().unwrap().count, 180);
@@ -1441,7 +1535,14 @@ mod tests {
 
         let mut balanced_cache = TreemapCache::default();
         let balanced = balanced_cache
-            .tiles(test_ctx(), &model, strip, TreemapScale::Balanced, false)
+            .tiles(
+                test_ctx(),
+                &model,
+                strip,
+                TreemapScale::Balanced,
+                false,
+                UiLanguage::En,
+            )
             .to_vec();
         let other = balanced.iter().find(|tile| tile.label == "Other").unwrap();
         assert_eq!(other.other.as_ref().unwrap().count, 180);
@@ -1491,7 +1592,14 @@ mod tests {
 
         let mut linear_cache = TreemapCache::default();
         let linear = linear_cache
-            .tiles(test_ctx(), &model, strip, TreemapScale::Linear, false)
+            .tiles(
+                test_ctx(),
+                &model,
+                strip,
+                TreemapScale::Linear,
+                false,
+                UiLanguage::En,
+            )
             .to_vec();
         let linear_total = 10_003_000_000_000_f64;
         let linear_outlier = tile_fraction(&linear, "Outlier", area);
@@ -1501,7 +1609,14 @@ mod tests {
 
         let mut balanced_cache = TreemapCache::default();
         let balanced = balanced_cache
-            .tiles(test_ctx(), &model, strip, TreemapScale::Balanced, false)
+            .tiles(
+                test_ctx(),
+                &model,
+                strip,
+                TreemapScale::Balanced,
+                false,
+                UiLanguage::En,
+            )
             .to_vec();
         let normal_weight = 100_000_000_f64.powf(0.4);
         let all_total = 30.0 * normal_weight;
@@ -1532,16 +1647,16 @@ mod tests {
         let mut registry_game =
             AppEntry::new("registry:cs2", "Counter-Strike 2", AppSource::Registry);
         registry_game.uninstall_string = Some("steam://uninstall/730".into());
-        assert_eq!(tone_index(&registry_game), 3);
+        assert_eq!(tone_index(&registry_game, UiLanguage::En), 3);
         let tool = AppEntry::new("registry:7zip", "7-Zip", AppSource::Registry);
-        assert_eq!(tone_index(&tool), 0);
+        assert_eq!(tone_index(&tool, UiLanguage::En), 0);
     }
 
     #[test]
     fn hide_games_removes_games_from_layout() {
         let mut model = model_with(&[10_000_000_000, 500_000_000]);
         model.apps[0].install_location = Some(r"C:\Program Files\Epic Games\BigGame".into());
-        model.recompute();
+        model.recompute(UiLanguage::En);
         let mut cache = TreemapCache::default();
         let shown = cache
             .tiles(
@@ -1550,6 +1665,7 @@ mod tests {
                 bounds().size(),
                 TreemapScale::Linear,
                 false,
+                UiLanguage::En,
             )
             .to_vec();
         assert_eq!(shown.len(), 2);
@@ -1560,6 +1676,7 @@ mod tests {
                 bounds().size(),
                 TreemapScale::Linear,
                 true,
+                UiLanguage::En,
             )
             .to_vec();
         assert_eq!(hidden.len(), 1);
@@ -1572,18 +1689,32 @@ mod tests {
         let mut model = model_with(&[10_000_000_000]);
         model.apps[0].display_name =
             "A very long application name that cannot fit a narrow tile".to_owned();
-        model.recompute();
+        model.recompute(UiLanguage::En);
 
         let mut cache = TreemapCache::default();
         let small = vec2(140.0, STRIP_HEIGHT);
-        let tiles = cache.tiles(ctx, &model, small, TreemapScale::Linear, false);
+        let tiles = cache.tiles(
+            ctx,
+            &model,
+            small,
+            TreemapScale::Linear,
+            false,
+            UiLanguage::En,
+        );
         let first = tiles[0].elided_label.clone();
         assert!(first.ends_with('…'), "expected an elided label: {first:?}");
         let measured = cache.elide_computations;
         assert!(measured > 0);
 
         // A repaint with the same layout key must not measure anything again.
-        cache.tiles(ctx, &model, small, TreemapScale::Linear, false);
+        cache.tiles(
+            ctx,
+            &model,
+            small,
+            TreemapScale::Linear,
+            false,
+            UiLanguage::En,
+        );
         assert_eq!(cache.elide_computations, measured);
 
         // A resize rebuilds the layout and its labels.
@@ -1593,18 +1724,20 @@ mod tests {
             vec2(700.0, STRIP_HEIGHT),
             TreemapScale::Linear,
             false,
+            UiLanguage::En,
         );
         assert!(cache.elide_computations > measured);
 
         // A data revision change rebuilds them too.
         let before_revision = cache.elide_computations;
-        model.recompute();
+        model.recompute(UiLanguage::En);
         cache.tiles(
             ctx,
             &model,
             vec2(700.0, STRIP_HEIGHT),
             TreemapScale::Linear,
             false,
+            UiLanguage::En,
         );
         assert!(cache.elide_computations > before_revision);
     }
@@ -1617,13 +1750,27 @@ mod tests {
         let model = model_with(&[10_000_000_000]);
         let size = vec2(700.0, STRIP_HEIGHT);
         let mut cache = TreemapCache::default();
-        cache.tiles(&ctx, &model, size, TreemapScale::Linear, false);
+        cache.tiles(
+            &ctx,
+            &model,
+            size,
+            TreemapScale::Linear,
+            false,
+            UiLanguage::En,
+        );
         let computed = cache.elide_computations;
 
         ctx.set_pixels_per_point(2.0);
         // `set_pixels_per_point` takes effect at the start of the next pass.
         let _ = ctx.run_ui(Default::default(), |_| {});
-        cache.tiles(&ctx, &model, size, TreemapScale::Linear, false);
+        cache.tiles(
+            &ctx,
+            &model,
+            size,
+            TreemapScale::Linear,
+            false,
+            UiLanguage::En,
+        );
         assert!(
             cache.elide_computations > computed,
             "a DPI change must re-measure labels"
@@ -1669,6 +1816,7 @@ mod tests {
                     160.0,
                     &mut hover,
                     Some((icons, &tx)),
+                    UiLanguage::En,
                 );
             })
         };
@@ -1706,7 +1854,7 @@ mod tests {
         let mut model = model_with(&[10_000_000_000]);
         model.apps[0].display_name =
             "A very long application name that cannot fit a narrow tile".to_owned();
-        model.recompute();
+        model.recompute(UiLanguage::En);
         let mut cache = TreemapCache::default();
         let mut hover_sync = HoverSync::default();
         let shapes = paint(240.0, 180.0, ThemeSetting::Light, |ui| {
@@ -1720,6 +1868,7 @@ mod tests {
                 TREEMAP_DEFAULT_HEIGHT,
                 &mut hover_sync,
                 None,
+                UiLanguage::En,
             );
         });
         let painted = texts(&shapes);
@@ -1780,6 +1929,7 @@ mod tests {
                 height,
                 hover,
                 None,
+                UiLanguage::En,
             );
         })
     }
@@ -1963,25 +2113,42 @@ mod tests {
         let ctx = test_ctx();
         let mut model = model_with(&[50_000_000, 0]);
         model.apps[1].estimated_size_bytes = None;
-        model.recompute();
+        model.recompute(UiLanguage::En);
         let mut cache = TreemapCache::default();
         let size = vec2(800.0, STRIP_HEIGHT);
         assert_eq!(
             cache
-                .tiles(ctx, &model, size, TreemapScale::Linear, false)
+                .tiles(
+                    ctx,
+                    &model,
+                    size,
+                    TreemapScale::Linear,
+                    false,
+                    UiLanguage::En
+                )
                 .len(),
             1
         );
-        assert!(model.apply_storage(vec![(
-            "app-1".into(),
-            rbu_core::model::DiskUsage {
-                program: 50_000_000,
-                ..Default::default()
-            }
-        )]));
+        assert!(model.apply_storage(
+            vec![(
+                "app-1".into(),
+                rbu_core::model::DiskUsage {
+                    program: 50_000_000,
+                    ..Default::default()
+                }
+            )],
+            UiLanguage::En
+        ));
         assert_eq!(
             cache
-                .tiles(ctx, &model, size, TreemapScale::Linear, false)
+                .tiles(
+                    ctx,
+                    &model,
+                    size,
+                    TreemapScale::Linear,
+                    false,
+                    UiLanguage::En
+                )
                 .len(),
             2,
             "a background size result bumps the revision and rebuilds tiles"

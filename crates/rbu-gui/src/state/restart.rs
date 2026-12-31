@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 use rbu_core::{AppEntry, ElevationError, ElevationService};
 use serde::{Deserialize, Serialize};
 
+use crate::i18n::{self, TextKey, UiLanguage};
 use crate::state::cli_args::{CliArgs, NO_AUTO_ELEVATE_FLAG, TARGET_FLAG};
 use crate::state::filters::Filters;
 use crate::state::settings::{Tab, ThemeSetting};
@@ -99,10 +100,14 @@ where
 ///
 /// The file is created with `create_new` under an unguessable name, so a
 /// pre-created file or symlink in the staging directory cannot be hijacked.
-pub fn write_handoff(root: &Path, state: &RestartState) -> Result<PathBuf, String> {
+pub fn write_handoff(
+    root: &Path,
+    state: &RestartState,
+    lang: UiLanguage,
+) -> Result<PathBuf, String> {
     let json = serde_json::to_vec(state).map_err(|error| error.to_string())?;
     if json.len() > MAX_HANDOFF / 2 {
-        return Err("Selection too large for restart".into());
+        return Err(i18n::t(lang, TextKey::RestartSelectionTooLargeForRestart).into());
     }
     let bytes = rbu_win32::elevation::restart_envelope(&json, true)?;
     let prefix = format!("restart-{}", rbu_core::update::sha256_bytes(&bytes));
@@ -171,10 +176,12 @@ pub fn spawn_restart(
     program: &Path,
     state: &RestartState,
     elevation: &dyn ElevationService,
+    lang: UiLanguage,
 ) -> Result<(), ElevationError> {
-    let root = rbu_core::staging::staging_root()
-        .ok_or_else(|| ElevationError::Failed("could not resolve %LOCALAPPDATA%".into()))?;
-    spawn_restart_in(&root, program, state, elevation)
+    let root = rbu_core::staging::staging_root().ok_or_else(|| {
+        ElevationError::Failed(i18n::t(lang, TextKey::RestartCouldNotResolveLOCALAPPDATA).into())
+    })?;
+    spawn_restart_in(&root, program, state, elevation, lang)
 }
 
 /// The root-injectable half of [`spawn_restart`], so tests never touch the real
@@ -184,8 +191,9 @@ fn spawn_restart_in(
     program: &Path,
     state: &RestartState,
     elevation: &dyn ElevationService,
+    lang: UiLanguage,
 ) -> Result<(), ElevationError> {
-    let path = write_handoff(root, state).map_err(ElevationError::Failed)?;
+    let path = write_handoff(root, state, lang).map_err(ElevationError::Failed)?;
     let args = vec![RESTORE_FLAG.to_owned(), path.to_string_lossy().into_owned()];
     match elevation.spawn_elevated(program, &args) {
         Ok(()) => Ok(()),
@@ -201,18 +209,20 @@ pub fn apply_pre_scan(
     tab: &mut Tab,
     theme: &mut ThemeSetting,
     model: &mut AppListModel,
+    lang: UiLanguage,
 ) {
     *tab = state.tab;
     *theme = state.theme;
     model.filters = state.filters.clone();
     model.sort = state.sort.clone();
-    model.set_search(state.search.clone());
+    model.set_search(state.search.clone(), lang);
 }
 
 pub fn apply_after_scan(
     model: &mut AppListModel,
     wizard: &mut WizardState,
     pending: &mut Option<RestartState>,
+    lang: UiLanguage,
 ) -> Option<String> {
     let state = pending.take()?;
 
@@ -226,7 +236,7 @@ pub fn apply_after_scan(
             model.focused = Some(focused);
         }
     }
-    model.recompute();
+    model.recompute(lang);
 
     let missing = state
         .selected
@@ -234,7 +244,11 @@ pub fn apply_after_scan(
         .filter(|id| model.app(id).is_none())
         .count();
     let warning = (missing > 0).then(|| {
-        format!("{missing} selected apps are no longer available. Review your selection.")
+        i18n::fill(
+            lang,
+            TextKey::RestartSelectedAppsAreNoLongerAvailableReview,
+            &[("missing", &missing.to_string())],
+        )
     });
     let Some(resume) = state.wizard else {
         return warning;
@@ -253,8 +267,11 @@ pub fn apply_after_scan(
             .any(|(app, old)| model.is_protected(&app.id) || !app.matches_row(old))
     {
         return Some(
-            "Selection changed, missing or protected after elevation. Select the apps again."
-                .into(),
+            i18n::t(
+                lang,
+                TextKey::RestartSelectionChangedMissingOrProtectedAfterElevation,
+            )
+            .into(),
         );
     }
     wizard.open_with_options(apps, resume.options);
@@ -264,6 +281,7 @@ pub fn apply_after_scan(
 
 #[cfg(test)]
 mod tests {
+    use crate::i18n::UiLanguage;
     use std::sync::Mutex;
 
     use rbu_core::AppSource;
@@ -389,7 +407,7 @@ mod tests {
     fn load_once_returns_state_and_deletes_file() {
         let dir = tempfile::tempdir().unwrap();
         let state = sample_state();
-        let path = write_handoff(dir.path(), &state).unwrap();
+        let path = write_handoff(dir.path(), &state, UiLanguage::En).unwrap();
         assert_eq!(load_in(&dir.path().join("other"), &path), None);
         assert!(path.exists());
         assert_eq!(load_in(dir.path(), &path), Some(state));
@@ -402,7 +420,7 @@ mod tests {
         let elevation = MockElevation::new(Ok(()));
         let program = PathBuf::from(r"C:\Program Files\RBU\rbu-gui.exe");
         let state = sample_state();
-        spawn_restart_in(dir.path(), &program, &state, &elevation).unwrap();
+        spawn_restart_in(dir.path(), &program, &state, &elevation, UiLanguage::En).unwrap();
 
         let calls = elevation.calls.lock().unwrap();
         assert_eq!(calls.len(), 1);
@@ -432,7 +450,13 @@ mod tests {
         let elevation = MockElevation::new(Err(ElevationError::Cancelled));
         let program = PathBuf::from(r"C:\RBU\rbu-gui.exe");
         assert_eq!(
-            spawn_restart_in(dir.path(), &program, &sample_state(), &elevation),
+            spawn_restart_in(
+                dir.path(),
+                &program,
+                &sample_state(),
+                &elevation,
+                UiLanguage::En
+            ),
             Err(ElevationError::Cancelled)
         );
 
@@ -444,7 +468,7 @@ mod tests {
     #[test]
     fn post_scan_restores_selection_focus_and_wizard() {
         let mut model = AppListModel::default();
-        model.set_apps(vec![app("a"), app("b"), app("c")]);
+        model.set_apps(vec![app("a"), app("b"), app("c")], UiLanguage::En);
         let state = RestartState {
             tab: Tab::Startup,
             search: "a".into(),
@@ -478,8 +502,14 @@ mod tests {
         let mut tab = Tab::Applications;
         let mut theme = ThemeSetting::System;
 
-        apply_pre_scan(pending.as_ref().unwrap(), &mut tab, &mut theme, &mut model);
-        apply_after_scan(&mut model, &mut wizard, &mut pending);
+        apply_pre_scan(
+            pending.as_ref().unwrap(),
+            &mut tab,
+            &mut theme,
+            &mut model,
+            UiLanguage::En,
+        );
+        apply_after_scan(&mut model, &mut wizard, &mut pending, UiLanguage::En);
 
         assert_eq!(tab, Tab::Startup);
         assert_eq!(theme, ThemeSetting::Dark);
@@ -530,7 +560,7 @@ mod tests {
             WizardStep::Review,
         ] {
             let mut model = AppListModel::default();
-            model.set_apps(vec![app("a")]);
+            model.set_apps(vec![app("a")], UiLanguage::En);
             let mut wizard = WizardState::default();
             let mut pending = Some(RestartState {
                 wizard: Some(WizardResume {
@@ -541,7 +571,7 @@ mod tests {
                 }),
                 ..RestartState::default()
             });
-            apply_after_scan(&mut model, &mut wizard, &mut pending);
+            apply_after_scan(&mut model, &mut wizard, &mut pending, UiLanguage::En);
             assert_eq!(wizard.step, WizardStep::Review);
         }
     }
@@ -549,7 +579,7 @@ mod tests {
     #[test]
     fn pending_restore_fires_only_once() {
         let mut model = AppListModel::default();
-        model.set_apps(vec![app("a")]);
+        model.set_apps(vec![app("a")], UiLanguage::En);
         let mut wizard = WizardState::default();
         let mut pending = Some(RestartState {
             wizard: Some(WizardResume {
@@ -561,17 +591,17 @@ mod tests {
             ..RestartState::default()
         });
 
-        apply_after_scan(&mut model, &mut wizard, &mut pending);
+        apply_after_scan(&mut model, &mut wizard, &mut pending, UiLanguage::En);
         assert!(wizard.open);
         wizard.close();
-        apply_after_scan(&mut model, &mut wizard, &mut pending);
+        apply_after_scan(&mut model, &mut wizard, &mut pending, UiLanguage::En);
         assert!(!wizard.open);
     }
 
     #[test]
     fn unmatched_wizard_ids_do_not_reopen() {
         let mut model = AppListModel::default();
-        model.set_apps(vec![app("a")]);
+        model.set_apps(vec![app("a")], UiLanguage::En);
         let mut wizard = WizardState::default();
         let mut pending = Some(RestartState {
             wizard: Some(WizardResume {
@@ -581,7 +611,7 @@ mod tests {
             ..RestartState::default()
         });
 
-        apply_after_scan(&mut model, &mut wizard, &mut pending);
+        apply_after_scan(&mut model, &mut wizard, &mut pending, UiLanguage::En);
         assert!(!wizard.open);
         assert!(pending.is_none());
     }
@@ -589,7 +619,7 @@ mod tests {
     #[test]
     fn modified_restart_file_cannot_resume_or_delete_unrelated_data() {
         let dir = tempfile::tempdir().unwrap();
-        let path = write_handoff(dir.path(), &sample_state()).unwrap();
+        let path = write_handoff(dir.path(), &sample_state(), UiLanguage::En).unwrap();
         fs::write(&path, b"unrelated").unwrap();
         assert_eq!(load_in(dir.path(), &path), None);
         assert_eq!(fs::read(&path).unwrap(), b"unrelated");
@@ -600,9 +630,14 @@ mod tests {
         let mut model = AppListModel::default();
         let mut changed = app("a");
         changed.quiet_uninstall_string = Some("changed.exe /S".into());
-        model.set_apps(vec![changed, app("b")]);
+        model.set_apps(vec![changed, app("b")], UiLanguage::En);
         let mut wizard = WizardState::default();
-        let warning = apply_after_scan(&mut model, &mut wizard, &mut Some(sample_state()));
+        let warning = apply_after_scan(
+            &mut model,
+            &mut wizard,
+            &mut Some(sample_state()),
+            UiLanguage::En,
+        );
         assert!(warning.is_some() && !wizard.open);
     }
 

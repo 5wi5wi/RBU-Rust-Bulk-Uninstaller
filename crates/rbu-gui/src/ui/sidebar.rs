@@ -9,6 +9,7 @@ use egui::{
 use rbu_core::util::format_bytes;
 use rbu_core::AppSource;
 
+use crate::i18n::{self, TextKey, UiLanguage};
 use crate::state::filters::{AppTag, Filters, SOURCE_FILTERS};
 use crate::state::search_query::{SearchField, SearchMode};
 use crate::state::settings::{SIDEBAR_WIDTH_DEFAULT, SIDEBAR_WIDTH_MAX, SIDEBAR_WIDTH_MIN};
@@ -38,48 +39,63 @@ pub struct SidebarOutput {
     pub group_by_changed: bool,
 }
 
-const SOURCE_GROUPS: [(&str, &[AppSource]); 4] = [
-    (
-        "Desktop & Package Managers",
-        &[
-            AppSource::Registry,
-            AppSource::Msi,
-            AppSource::Winget,
-            AppSource::Scoop,
-            AppSource::Chocolatey,
-        ],
-    ),
-    (
-        "Store & Game Launchers",
-        &[
-            AppSource::AppX,
-            AppSource::Steam,
-            AppSource::Epic,
-            AppSource::Gog,
-            AppSource::Ea,
-            AppSource::Ubisoft,
-        ],
-    ),
-    ("Orphaned", &[AppSource::Orphaned]),
-    (
-        "System Components",
-        &[AppSource::WindowsFeature, AppSource::WindowsUpdate],
-    ),
-];
+fn source_groups(lang: UiLanguage) -> [(&'static str, &'static [AppSource]); 4] {
+    [
+        (
+            i18n::t(lang, TextKey::SidebarDesktopPackageManagers),
+            &[
+                AppSource::Registry,
+                AppSource::Msi,
+                AppSource::Winget,
+                AppSource::Scoop,
+                AppSource::Chocolatey,
+            ],
+        ),
+        (
+            i18n::t(lang, TextKey::SidebarStoreGameLaunchers),
+            &[
+                AppSource::AppX,
+                AppSource::Steam,
+                AppSource::Epic,
+                AppSource::Gog,
+                AppSource::Ea,
+                AppSource::Ubisoft,
+            ],
+        ),
+        (
+            i18n::t(lang, TextKey::CommonOrphaned),
+            &[AppSource::Orphaned],
+        ),
+        (
+            i18n::t(lang, TextKey::SidebarSystemComponents),
+            &[AppSource::WindowsFeature, AppSource::WindowsUpdate],
+        ),
+    ]
+}
 
-const SEARCH_FIELDS: [(SearchField, &str); 5] = [
-    (SearchField::Any, "Any field"),
-    (SearchField::Name, "Name"),
-    (SearchField::Publisher, "Publisher"),
-    (SearchField::Path, "Path"),
-    (SearchField::Registry, "Registry"),
-];
+fn search_fields(lang: UiLanguage) -> [(SearchField, &'static str); 5] {
+    [
+        (SearchField::Any, i18n::t(lang, TextKey::CommonAnyField)),
+        (SearchField::Name, i18n::t(lang, TextKey::CommonName)),
+        (
+            SearchField::Publisher,
+            i18n::t(lang, TextKey::CommonPublisher),
+        ),
+        (SearchField::Path, i18n::t(lang, TextKey::CommonPath)),
+        (
+            SearchField::Registry,
+            i18n::t(lang, TextKey::CommonRegistry),
+        ),
+    ]
+}
 
-const SEARCH_MODES: [(SearchMode, &str); 3] = [
-    (SearchMode::Contains, "Contains"),
-    (SearchMode::Exact, "Exact"),
-    (SearchMode::Regex, "Regex"),
-];
+fn search_modes(lang: UiLanguage) -> [(SearchMode, &'static str); 3] {
+    [
+        (SearchMode::Contains, i18n::t(lang, TextKey::CommonContains)),
+        (SearchMode::Exact, i18n::t(lang, TextKey::CommonExact)),
+        (SearchMode::Regex, i18n::t(lang, TextKey::CommonRegex)),
+    ]
+}
 
 pub(crate) fn section_title(ui: &mut Ui, text: &str) {
     let tokens = *theme::tokens(ui);
@@ -112,6 +128,7 @@ pub(crate) fn source_row_colors(
     excluded_tooltip: &str,
     only_tooltip: &str,
     count_tooltip: &str,
+    lang: UiLanguage,
 ) -> (bool, bool) {
     let tokens = *theme::tokens(ui);
     let selected = filter_active && included;
@@ -159,9 +176,16 @@ pub(crate) fn source_row_colors(
                         border: tokens.accent_border,
                         text: tokens.accent_text,
                     };
-                    pill_button(ui, "Only", active, true, only_tooltip)
+                    pill_button(
+                        ui,
+                        i18n::t(lang, TextKey::SidebarOnly),
+                        active,
+                        true,
+                        only_tooltip,
+                    )
                 } else {
-                    ghost_button(ui, "Only").on_hover_text(only_tooltip)
+                    ghost_button(ui, i18n::t(lang, TextKey::SidebarOnly))
+                        .on_hover_text(only_tooltip)
                 };
                 only_response
                     .widget_info(|| WidgetInfo::labeled(WidgetType::Button, true, only_tooltip));
@@ -198,6 +222,7 @@ pub(crate) fn source_row_colors(
     (toggled, only)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn source_row(
     ui: &mut Ui,
     source: AppSource,
@@ -206,8 +231,10 @@ fn source_row(
     included: bool,
     filter_active: bool,
     only_active: bool,
+    lang: UiLanguage,
 ) -> (bool, bool) {
     let tokens = *theme::tokens(ui);
+    let raw_label = crate::state::sort::source_label_raw(source, lang);
     source_row_colors(
         ui,
         label,
@@ -216,13 +243,27 @@ fn source_row(
         filter_active,
         only_active,
         count,
-        &format!("Toggle the {label} source filter"),
-        &format!("{label} is excluded — click to include it"),
-        &format!("Show only {label}"),
-        &format!("{count} {label} apps match the current search and filters"),
+        &i18n::fill(
+            lang,
+            TextKey::SidebarToggleTheSourceFilter,
+            &[("label", raw_label)],
+        ),
+        &i18n::fill(
+            lang,
+            TextKey::SidebarIsExcludedClickToIncludeIt,
+            &[("label", raw_label)],
+        ),
+        &i18n::fill(lang, TextKey::SidebarShowOnly, &[("label", raw_label)]),
+        &i18n::fill(
+            lang,
+            TextKey::SidebarAppsMatchTheCurrentSearchAndFilters,
+            &[("count", &count.to_string()), ("label", raw_label)],
+        ),
+        lang,
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn drive_row(
     ui: &mut Ui,
     label: &str,
@@ -231,6 +272,7 @@ fn drive_row(
     included: bool,
     filter_active: bool,
     only_active: bool,
+    lang: UiLanguage,
 ) -> (bool, bool) {
     let tokens = *theme::tokens(ui);
     source_row_colors(
@@ -241,10 +283,27 @@ fn drive_row(
         filter_active,
         only_active,
         count,
-        &format!("Toggle the {label} drive filter"),
-        &format!("{label} is excluded — click to include it"),
-        &format!("Show only apps on {label}"),
-        &format!("{label} — {count} apps · {}", format_bytes(bytes)),
+        &i18n::fill(
+            lang,
+            TextKey::SidebarToggleTheDriveFilter,
+            &[("label", label)],
+        ),
+        &i18n::fill(
+            lang,
+            TextKey::SidebarIsExcludedClickToIncludeIt,
+            &[("label", label)],
+        ),
+        &i18n::fill(lang, TextKey::SidebarShowOnlyAppsOn, &[("label", label)]),
+        &i18n::fill(
+            lang,
+            TextKey::SidebarApps,
+            &[
+                ("label", label),
+                ("count", &count.to_string()),
+                ("0", &format_bytes(bytes)),
+            ],
+        ),
+        lang,
     )
 }
 
@@ -290,6 +349,7 @@ pub fn show_panel(
     collapsed: &mut bool,
     force_collapsed: bool,
     group_by: &mut GroupBy,
+    lang: UiLanguage,
 ) -> SidebarOutput {
     let (layout_changed, content) = show_panel_shell(
         root,
@@ -313,9 +373,10 @@ pub fn show_panel(
                     ui,
                     search_id,
                     &mut model.search,
-                    "Search apps, publishers, paths…",
+                    i18n::t(lang, TextKey::SidebarSearchAppsPublishersPaths),
                     focus_search,
                     Some((shown, total)),
+                    lang,
                 );
                 search_changed = search_response.changed();
                 // At 200–240px the picker labels plus their icon/padding chrome
@@ -333,10 +394,10 @@ pub fn show_panel(
                                    model: &mut AppListModel,
                                    options_changed: &mut bool| {
                     egui::ComboBox::from_id_salt("search-field-selector")
-                        .selected_text(model.search_options.field.label())
+                        .selected_text(model.search_options.field.label(lang))
                         .width(combo_width)
                         .show_ui(ui, |ui| {
-                            for (field, label) in SEARCH_FIELDS {
+                            for (field, label) in search_fields(lang) {
                                 if ui
                                     .selectable_label(model.search_options.field == field, label)
                                     .clicked()
@@ -351,10 +412,10 @@ pub fn show_panel(
                 let mode_combo =
                     |ui: &mut Ui, model: &mut AppListModel, options_changed: &mut bool| {
                         egui::ComboBox::from_id_salt("search-mode-selector")
-                            .selected_text(model.search_options.mode.label())
+                            .selected_text(model.search_options.mode.label(lang))
                             .width(combo_width)
                             .show_ui(ui, |ui| {
-                                for (mode, label) in SEARCH_MODES {
+                                for (mode, label) in search_modes(lang) {
                                     if ui
                                         .selectable_label(model.search_options.mode == mode, label)
                                         .clicked()
@@ -388,8 +449,8 @@ pub fn show_panel(
                         ui,
                         model.search_options.invert,
                         Tone::Accent,
-                        "Invert",
-                        "Show only apps that do not match the search",
+                        i18n::t(lang, TextKey::SidebarInvert),
+                        i18n::t(lang, TextKey::SidebarShowOnlyAppsThatDoNotMatch),
                     )
                     .clicked()
                     {
@@ -400,13 +461,21 @@ pub fn show_panel(
                 if let Some(error) = &model.search_error {
                     let error_response = ui.add(
                         Label::new(
-                            RichText::new(format!("Invalid search: {error}"))
-                                .size(11.0)
-                                .color(tokens.danger),
+                            RichText::new(i18n::fill(
+                                lang,
+                                TextKey::SidebarInvalidSearch,
+                                &[("error", &error.to_string())],
+                            ))
+                            .size(11.0)
+                            .color(tokens.danger),
                         )
                         .wrap(),
                     );
-                    error_response.on_hover_text(format!("Search error: {error}"));
+                    error_response.on_hover_text(i18n::fill(
+                        lang,
+                        TextKey::SidebarSearchError,
+                        &[("error", &error.to_string())],
+                    ));
                 }
             });
             if search_changed || options_changed {
@@ -419,12 +488,12 @@ pub fn show_panel(
                 ui.set_min_width(row_width);
                 ui.set_max_width(row_width);
 
-                section_title(ui, "VISIBILITY");
+                section_title(ui, i18n::t(lang, TextKey::SidebarVisibility));
                 if checkbox_row(
                     ui,
                     model.filters.hide_system,
-                    "Hide system",
-                    "Exclude entries flagged as system components",
+                    i18n::t(lang, TextKey::SidebarHideSystem),
+                    i18n::t(lang, TextKey::SidebarExcludeEntriesFlaggedAsSystemComponents),
                 ) {
                     model.filters.hide_system = !model.filters.hide_system;
                     output.filters_changed = true;
@@ -432,8 +501,8 @@ pub fn show_panel(
                 if checkbox_row(
                     ui,
                     model.filters.show_store,
-                    "Store apps",
-                    "Include Microsoft Store / AppX packages",
+                    i18n::t(lang, TextKey::SidebarStoreApps),
+                    i18n::t(lang, TextKey::SidebarIncludeMicrosoftStoreAppXPackages),
                 ) {
                     model.filters.show_store = !model.filters.show_store;
                     output.filters_changed = true;
@@ -441,8 +510,8 @@ pub fn show_panel(
                 if checkbox_row(
                     ui,
                     model.filters.show_orphaned,
-                    "Orphaned",
-                    "Include orphaned apps",
+                    i18n::t(lang, TextKey::CommonOrphaned),
+                    i18n::t(lang, TextKey::SidebarIncludeOrphanedApps),
                 ) {
                     model.filters.show_orphaned = !model.filters.show_orphaned;
                     output.filters_changed = true;
@@ -450,8 +519,8 @@ pub fn show_panel(
                 if checkbox_row(
                     ui,
                     model.filters.show_windows_features,
-                    "Windows features",
-                    "Include Windows Optional Features (uninstall requires Administrator)",
+                    i18n::t(lang, TextKey::CommonWindowsFeatures),
+                    i18n::t(lang, TextKey::SidebarIncludeWindowsOptionalFeaturesUninstallRequiresAdministrator),
                 ) {
                     model.filters.show_windows_features = !model.filters.show_windows_features;
                     output.filters_changed = true;
@@ -459,23 +528,23 @@ pub fn show_panel(
                 if checkbox_row(
                     ui,
                     model.filters.show_windows_updates,
-                    "Windows updates",
-                    "Include removable Windows Updates (uninstall requires Administrator)",
+                    i18n::t(lang, TextKey::CommonWindowsUpdates),
+                    i18n::t(lang, TextKey::SidebarIncludeRemovableWindowsUpdatesUninstallRequiresAdministrator),
                 ) {
                     model.filters.show_windows_updates = !model.filters.show_windows_updates;
                     output.filters_changed = true;
                 }
 
                 let _ = ui.push_id("sidebar-group-by", |ui| {
-                    section_title(ui, "GROUP BY");
+                    section_title(ui, i18n::t(lang, TextKey::SidebarGROUPBY));
                     let before = *group_by;
                     egui::ComboBox::from_id_salt("group-by-selector")
-                        .selected_text(group_by.label())
+                        .selected_text(group_by.label(lang))
                         .width((row_width - 8.0).max(80.0))
                         .show_ui(ui, |ui| {
                             for option in GroupBy::ALL {
                                 if ui
-                                    .selectable_label(*group_by == option, option.label())
+                                    .selectable_label(*group_by == option, option.label(lang))
                                     .clicked()
                                 {
                                     *group_by = option;
@@ -488,14 +557,14 @@ pub fn show_panel(
                     }
                 });
 
-                section_title(ui, "QUICK FILTERS");
+                section_title(ui, i18n::t(lang, TextKey::SidebarQUICKFILTERS));
                 ui.horizontal_wrapped(|ui| {
                     if chip_toned(
                         ui,
                         model.filters.invalid_only,
                         Tone::Danger,
-                        "Invalid uninstallers",
-                        "Registered apps whose uninstaller executable is missing or broken (excludes Orphaned folders)",
+                        i18n::t(lang, TextKey::CommonInvalidUninstallers),
+                        i18n::t(lang, TextKey::SidebarRegisteredAppsWhoseUninstallerExecutableIsMissing),
                     )
                     .clicked()
                     {
@@ -506,8 +575,8 @@ pub fn show_panel(
                         ui,
                         model.filters.unsigned_only,
                         Tone::Warning,
-                        "Unsigned",
-                        "Show only apps whose uninstaller is unsigned",
+                        i18n::t(lang, TextKey::CommonUnsigned),
+                        i18n::t(lang, TextKey::SidebarShowOnlyAppsWhoseUninstallerIsUnsigned),
                     )
                     .clicked()
                     {
@@ -518,8 +587,8 @@ pub fn show_panel(
                         ui,
                         model.filters.protected_only,
                         Tone::Accent,
-                        "Protected",
-                        "Show only protected apps",
+                        i18n::t(lang, TextKey::CommonProtected),
+                        i18n::t(lang, TextKey::SidebarShowOnlyProtectedApps),
                     )
                     .clicked()
                     {
@@ -532,9 +601,9 @@ pub fn show_panel(
                     ui.add_space(4.0);
                     if ghost_button(
                         ui,
-                        format!("Clear filters ({})", model.filters.active_count()),
+                        i18n::fill(lang, TextKey::SidebarClearFilters, &[("0", &(model.filters.active_count()).to_string())]),
                     )
-                    .on_hover_text("Reset visibility, quick filters, source and drive filters")
+                    .on_hover_text(i18n::t(lang, TextKey::SidebarResetVisibilityQuickFiltersSourceAndDrive))
                     .clicked()
                     {
                         model.filters = Filters::default();
@@ -543,15 +612,26 @@ pub fn show_panel(
                 }
 
                 let _ = ui.push_id("sidebar-tags", |ui| {
-                    section_title(ui, "YOUR TAGS");
+                    section_title(ui, i18n::t(lang, TextKey::SidebarYOURTAGS));
                     ui.horizontal_wrapped(|ui| {
                         for tag in AppTag::ALL {
                             let active = model.filters.tag_filter == Some(tag);
                             let count = model.tag_count(tag);
-                            let label = format!("{} {count}", tag.label());
-                            let tooltip = format!(
-                                "Your custom '{}' tags ({count} tagged) — right-click an app or use the Inspector to tag apps",
-                                tag.label()
+                            let label = i18n::fill(
+                                lang,
+                                TextKey::CommonText2,
+                                &[
+                                    ("0", tag.label(lang)),
+                                    ("count", &count.to_string()),
+                                ],
+                            );
+                            let tooltip = i18n::fill(
+                                lang,
+                                TextKey::SidebarYourCustomTagsTaggedRightClickAn,
+                                &[
+                                    ("0", tag.label(lang)),
+                                    ("count", &count.to_string()),
+                                ],
                             );
                             if chip_toned(
                                 ui,
@@ -570,9 +650,9 @@ pub fn show_panel(
                 });
 
                 let _ = ui.push_id("sidebar-sources", |ui| {
-                    section_title(ui, "SOURCES");
+                    section_title(ui, i18n::t(lang, TextKey::SidebarSources));
                     let counts = model.source_counts();
-                    for (group_label, sources) in SOURCE_GROUPS {
+            for (group_label, sources) in source_groups(lang) {
                         ui.label(
                             RichText::new(group_label)
                                 .size(10.5)
@@ -585,7 +665,7 @@ pub fn show_panel(
                             else {
                                 continue;
                             };
-                            let label = source_label(*source);
+                            let label = source_label(*source, lang);
                             let filter_active = !model.filters.sources.is_empty();
                             let active = model.filters.sources.contains(source);
                             let included = !filter_active || active;
@@ -600,7 +680,7 @@ pub fn show_panel(
                                     included,
                                     filter_active,
                                     only_active,
-                                );
+                                 lang);
                             if toggled {
                                 model.filters.toggle_source(*source);
                                 output.filters_changed = true;
@@ -622,7 +702,7 @@ pub fn show_panel(
                     if drive_len == 0 {
                         return;
                     }
-                    section_title(ui, "DRIVES");
+                    section_title(ui, i18n::t(lang, TextKey::SidebarDrives));
                     for index in 0..drive_len {
                         let drive = model.detected_drives()[index];
                         let label = format!("{drive}:\\");
@@ -639,7 +719,7 @@ pub fn show_panel(
                             included,
                             filter_active,
                             only_active,
-                        );
+                         lang);
                         if toggled {
                             model.filters.toggle_drive(drive);
                             output.filters_changed = true;
@@ -656,36 +736,36 @@ pub fn show_panel(
                 });
 
                 let _ = ui.push_id("sidebar-legend", |ui| {
-                    section_title(ui, "COLOR LEGEND");
+                    section_title(ui, i18n::t(lang, TextKey::CommonCOLORLEGEND));
                     legend_row(
                         ui,
-                        "Signed",
+                        i18n::t(lang, TextKey::CommonSigned),
                         tokens.rail_success,
-                        "Valid digital signature (success)",
+                        i18n::t(lang, TextKey::SidebarValidDigitalSignatureSuccess),
                     );
                     legend_row(
                         ui,
-                        "Unsigned",
+                        i18n::t(lang, TextKey::CommonUnsigned),
                         tokens.rail_warning,
-                        "No valid signature (warning)",
+                        i18n::t(lang, TextKey::SidebarNoValidSignatureWarning),
                     );
                     legend_row(
                         ui,
-                        "Orphaned",
+                        i18n::t(lang, TextKey::CommonOrphaned),
                         tokens.rail_danger,
-                        "Installed files or registry entries without a live app (danger)",
+                        i18n::t(lang, TextKey::SidebarInstalledFilesOrRegistryEntriesWithoutA),
                     );
                     legend_row(
                         ui,
-                        "Invalid",
+                        i18n::t(lang, TextKey::CommonInvalid),
                         tokens.rail_danger,
-                        "Missing or unusable uninstaller (danger)",
+                        i18n::t(lang, TextKey::SidebarMissingOrUnusableUninstallerDanger),
                     );
                     legend_row(
                         ui,
-                        "Protected",
+                        i18n::t(lang, TextKey::CommonProtected),
                         tokens.rail_info,
-                        "Protected apps are never bulk-selected or queued (accent)",
+                        i18n::t(lang, TextKey::SidebarProtectedAppsAreNeverBulkSelectedOr),
                     );
                 });
             });
@@ -695,7 +775,7 @@ pub fn show_panel(
     let mut output = content.unwrap_or_default();
     output.layout_changed |= layout_changed;
     if output.filters_changed {
-        model.recompute();
+        model.recompute(lang);
     }
     output
 }
@@ -814,6 +894,7 @@ pub(crate) fn show_panel_shell<R>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::i18n::UiLanguage;
     use crate::state::settings::ThemeSetting;
     use egui::{Context, Pos2, RawInput, Rect, Vec2};
 
@@ -830,7 +911,7 @@ mod tests {
     #[test]
     fn source_groups_cover_every_source_filter_exactly_once() {
         let mut grouped = Vec::new();
-        for (_, sources) in SOURCE_GROUPS {
+        for (_, sources) in source_groups(UiLanguage::En) {
             grouped.extend_from_slice(sources);
         }
         assert_eq!(grouped.len(), SOURCE_FILTERS.len());
@@ -868,6 +949,7 @@ mod tests {
                 &mut collapsed,
                 false,
                 &mut GroupBy::default(),
+                UiLanguage::En,
             );
         });
         assert!(!output.filters_changed);
@@ -905,6 +987,7 @@ mod tests {
                 &mut collapsed,
                 false,
                 &mut GroupBy::default(),
+                UiLanguage::En,
             );
         });
         assert!(!output.filters_changed);
@@ -927,6 +1010,7 @@ mod tests {
                 &mut collapsed,
                 false,
                 &mut GroupBy::default(),
+                UiLanguage::En,
             );
         })
     }
@@ -1208,6 +1292,7 @@ mod tests {
                     &mut collapsed,
                     false,
                     &mut GroupBy::default(),
+                    UiLanguage::En,
                 );
             })
             .shapes
@@ -1269,6 +1354,7 @@ mod tests {
                 &mut collapsed,
                 true,
                 &mut GroupBy::default(),
+                UiLanguage::En,
             );
         });
         assert!(
@@ -1303,6 +1389,7 @@ mod tests {
                 collapsed,
                 false,
                 &mut GroupBy::default(),
+                UiLanguage::En,
             );
         });
         (output, full.shapes)
@@ -1434,6 +1521,7 @@ mod tests {
                     &mut collapsed,
                     false,
                     group_by,
+                    UiLanguage::En,
                 );
             });
             (output, full.shapes)
@@ -1511,12 +1599,15 @@ mod tests {
 
         let shapes = paint(1280.0, 600.0, ThemeSetting::Light, |ui| {
             let mut model = AppListModel::default();
-            model.set_search_options(SearchOptions {
-                field: SearchField::Name,
-                mode: SearchMode::Regex,
-                invert: true,
-            });
-            model.set_search("([".into());
+            model.set_search_options(
+                SearchOptions {
+                    field: SearchField::Name,
+                    mode: SearchMode::Regex,
+                    invert: true,
+                },
+                UiLanguage::En,
+            );
+            model.set_search("([".into(), UiLanguage::En);
             assert!(model.search_error.is_some());
             let mut width = SIDEBAR_WIDTH_DEFAULT;
             let mut collapsed = false;
@@ -1530,6 +1621,7 @@ mod tests {
                 &mut collapsed,
                 false,
                 &mut GroupBy::default(),
+                UiLanguage::En,
             );
         });
         let labels: Vec<String> = texts(&shapes).into_iter().map(|(text, _)| text).collect();
@@ -1555,11 +1647,14 @@ mod tests {
         for width in [200.0_f32, 240.0] {
             let shapes = paint(1280.0, 600.0, ThemeSetting::Light, |ui| {
                 let mut model = AppListModel::default();
-                model.set_search_options(SearchOptions {
-                    field: SearchField::Publisher,
-                    mode: SearchMode::Contains,
-                    invert: true,
-                });
+                model.set_search_options(
+                    SearchOptions {
+                        field: SearchField::Publisher,
+                        mode: SearchMode::Contains,
+                        invert: true,
+                    },
+                    UiLanguage::En,
+                );
                 let mut w = width;
                 let mut collapsed = false;
                 let mut focus = false;
@@ -1572,6 +1667,7 @@ mod tests {
                     &mut collapsed,
                     false,
                     &mut GroupBy::default(),
+                    UiLanguage::En,
                 );
             });
             let row_right = width - f32::from(SIDEBAR_PAD_X) - SIDEBAR_SCROLL_GUTTER;
@@ -1642,6 +1738,7 @@ mod tests {
                     &mut collapsed,
                     false,
                     &mut GroupBy::default(),
+                    UiLanguage::En,
                 );
             });
             let table = paint(960.0, 600.0, theme_setting, |ui| {
@@ -1695,7 +1792,7 @@ mod tests {
                 .collect();
             model.filters.show_windows_features = true;
             model.filters.show_windows_updates = true;
-            model.set_apps(apps);
+            model.set_apps(apps, UiLanguage::En);
             let mut width = SIDEBAR_WIDTH_DEFAULT;
             let mut collapsed = false;
             let mut focus = false;
@@ -1716,6 +1813,7 @@ mod tests {
                         &mut collapsed,
                         false,
                         &mut GroupBy::default(),
+                        UiLanguage::En,
                     );
                 });
                 full.shapes
@@ -1724,7 +1822,7 @@ mod tests {
                 SIDEBAR_WIDTH_DEFAULT - f32::from(SIDEBAR_PAD_X) - SIDEBAR_SCROLL_GUTTER;
             let mut verified = std::collections::HashSet::new();
             let mut verify_source = |source: AppSource, shapes: &[egui::epaint::ClippedShape]| {
-                let label = source_label(source);
+                let label = source_label(source, UiLanguage::En);
                 let expected = tokens.source_pill(source);
                 let Some((pill_rect, colors)) = painted_pill_for(shapes, label) else {
                     return;
@@ -1859,7 +1957,7 @@ mod tests {
                         app
                     })
                     .collect();
-                model.set_apps(apps);
+                model.set_apps(apps, UiLanguage::En);
 
                 let mut width_sidebar = SIDEBAR_WIDTH_DEFAULT;
                 let mut collapsed = false;
@@ -1888,6 +1986,7 @@ mod tests {
                             &mut collapsed,
                             false,
                             &mut GroupBy::default(),
+                            UiLanguage::En,
                         );
                     });
                     full.shapes
@@ -2002,9 +2101,9 @@ mod tests {
                     )
                 })
                 .collect();
-            model.set_apps(apps);
+            model.set_apps(apps, UiLanguage::En);
             model.filters.sources = vec![AppSource::Registry];
-            model.recompute();
+            model.recompute(UiLanguage::En);
             let mut width = SIDEBAR_WIDTH_DEFAULT;
             let mut collapsed = false;
             let mut focus = false;
@@ -2018,6 +2117,7 @@ mod tests {
                     &mut collapsed,
                     false,
                     &mut GroupBy::default(),
+                    UiLanguage::En,
                 );
             });
             let muted = theme::PillColors {
@@ -2026,7 +2126,7 @@ mod tests {
                 text: tokens.text_muted,
             };
             for (source, _) in SOURCE_FILTERS {
-                let label = source_label(source);
+                let label = source_label(source, UiLanguage::En);
                 let (_, colors) = painted_pill_for(&shapes, label)
                     .unwrap_or_else(|| panic!("{theme_setting:?}: missing {label} source pill"));
                 let expected = if source == AppSource::Registry {
@@ -2064,13 +2164,16 @@ mod tests {
             &mut applied_dark,
         );
         let mut model = AppListModel::default();
-        model.set_apps(vec![
-            AppEntry::new("Alpha", "Alpha", AppSource::Registry),
-            AppEntry::new("Beta", "Beta", AppSource::Msi),
-            AppEntry::new("Gamma", "Gamma", AppSource::Winget),
-        ]);
-        model.set_tags("Alpha", BTreeSet::from([AppTag::Safe]));
-        model.set_tags("Beta", BTreeSet::from([AppTag::Caution]));
+        model.set_apps(
+            vec![
+                AppEntry::new("Alpha", "Alpha", AppSource::Registry),
+                AppEntry::new("Beta", "Beta", AppSource::Msi),
+                AppEntry::new("Gamma", "Gamma", AppSource::Winget),
+            ],
+            UiLanguage::En,
+        );
+        model.set_tags("Alpha", BTreeSet::from([AppTag::Safe]), UiLanguage::En);
+        model.set_tags("Beta", BTreeSet::from([AppTag::Caution]), UiLanguage::En);
         let mut width = SIDEBAR_WIDTH_DEFAULT;
         let mut collapsed = false;
         let mut focus = false;
@@ -2093,6 +2196,7 @@ mod tests {
                     &mut collapsed,
                     false,
                     &mut GroupBy::default(),
+                    UiLanguage::En,
                 );
             });
             (output, full.shapes)
@@ -2171,9 +2275,9 @@ mod tests {
             if apps.is_empty() {
                 apps.push(AppEntry::new("fallback", "Fallback", AppSource::Registry));
             }
-            model.set_apps(apps);
+            model.set_apps(apps, UiLanguage::En);
             model.filters.sources = vec![AppSource::Registry];
-            model.recompute();
+            model.recompute(UiLanguage::En);
             let mut width = SIDEBAR_WIDTH_DEFAULT;
             let mut collapsed = false;
             let mut focus = false;
@@ -2187,10 +2291,12 @@ mod tests {
                     &mut collapsed,
                     false,
                     &mut GroupBy::default(),
+                    UiLanguage::En,
                 );
             });
-            let (pill, colors) = painted_pill_for(&shapes, source_label(AppSource::Registry))
-                .expect("Registry pill");
+            let (pill, colors) =
+                painted_pill_for(&shapes, source_label(AppSource::Registry, UiLanguage::En))
+                    .expect("Registry pill");
             assert_eq!(
                 colors.border, tokens.accent,
                 "{theme_setting:?}: bright border"
@@ -2257,9 +2363,9 @@ mod tests {
                     )
                 })
                 .collect();
-            model.set_apps(apps);
+            model.set_apps(apps, UiLanguage::En);
             model.filters.sources = vec![AppSource::WindowsFeature];
-            model.recompute();
+            model.recompute(UiLanguage::En);
             let mut width = SIDEBAR_WIDTH_DEFAULT;
             let mut collapsed = false;
             let mut focus = false;
@@ -2273,6 +2379,7 @@ mod tests {
                     &mut collapsed,
                     false,
                     &mut GroupBy::default(),
+                    UiLanguage::En,
                 );
             });
             let row_right =
@@ -2338,8 +2445,8 @@ mod tests {
                     AppSource::WindowsUpdate,
                 )
             }));
-            model.set_apps(apps);
-            model.recompute();
+            model.set_apps(apps, UiLanguage::En);
+            model.recompute(UiLanguage::En);
 
             for width in [SIDEBAR_WIDTH_DEFAULT, SIDEBAR_WIDTH_MIN] {
                 let mut width_value = width;
@@ -2355,6 +2462,7 @@ mod tests {
                         &mut collapsed,
                         false,
                         &mut GroupBy::default(),
+                        UiLanguage::En,
                     );
                 });
                 let row_right = width - f32::from(SIDEBAR_PAD_X) - SIDEBAR_SCROLL_GUTTER;

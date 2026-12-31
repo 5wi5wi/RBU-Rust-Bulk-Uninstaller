@@ -6,6 +6,7 @@ use rbu_core::{
     AppEntry, AppSource, CleanupStatus, JunkScanDepth, QueueControl, QueueItemStatus, QueueResult,
 };
 
+use crate::i18n::{self, TextKey, UiLanguage};
 use crate::state::view_model::{format_size, installer_label, quiet_label};
 use crate::state::wizard::{is_machine_wide, is_risky, WizardOptions, WizardState, WizardStep};
 use crate::theme;
@@ -23,12 +24,41 @@ mod options;
 mod review;
 mod running;
 
-const STEPS: [(WizardStep, &str); 4] = [
-    (WizardStep::Review, "Review"),
-    (WizardStep::Options, "Options"),
-    (WizardStep::Running, "Progress"),
-    (WizardStep::Leftovers, "Leftovers"),
+const STEPS: [(WizardStep, TextKey); 4] = [
+    (WizardStep::Review, TextKey::WizardStepReview),
+    (WizardStep::Options, TextKey::WizardStepOptions),
+    (WizardStep::Running, TextKey::WizardStepProgress),
+    (WizardStep::Leftovers, TextKey::WizardStepLeftovers),
 ];
+
+fn junk_kind_label(kind: rbu_core::JunkKind, lang: UiLanguage) -> &'static str {
+    use rbu_core::JunkKind::*;
+    i18n::raw_t(
+        lang,
+        match kind {
+            InstallDirectory => TextKey::JunkKindInstallDirectory,
+            PublisherDirectory => TextKey::JunkKindPublisherFolder,
+            AppDataDirectory => TextKey::JunkKindApplicationData,
+            StartMenuShortcut => TextKey::JunkKindStartMenuShortcut,
+            DesktopShortcut => TextKey::JunkKindDesktopShortcut,
+            UninstallRegistryKey => TextKey::JunkKindUninstallRegistryKey,
+            AppRegistryKey => TextKey::JunkKindApplicationRegistryKey,
+            EmptyRegistryKey => TextKey::JunkKindEmptyRegistryKey,
+            RegisteredApplication => TextKey::JunkKindStaleRegistryValue,
+            TaskFolder => TextKey::JunkKindEmptyTaskSchedulerFolder,
+            ScheduledTask => TextKey::JunkKindScheduledTask,
+            Service => TextKey::JunkKindWindowsService,
+            CommonFilesDirectory => TextKey::JunkKindCommonFilesFolder,
+            StartMenuFolder => TextKey::JunkKindStartMenuFolder,
+            DesktopFolder => TextKey::JunkKindDesktopFolder,
+            QuickLaunchFolder => TextKey::JunkKindQuickLaunchFolder,
+            SendToFolder => TextKey::JunkKindSendToFolder,
+            QuickLaunchShortcut => TextKey::JunkKindQuickLaunchShortcut,
+            SendToShortcut => TextKey::JunkKindSendToShortcut,
+            GameDataDirectory => TextKey::JunkKindSavedGameData,
+        },
+    )
+}
 
 pub(crate) const WIZARD_MAX_WIDTH: f32 = 760.0;
 
@@ -66,14 +96,26 @@ pub struct WizardOutput {
     pub saved_options: Option<WizardOptions>,
 }
 
-fn header_summary(apps: &[AppEntry]) -> String {
+fn header_summary(apps: &[AppEntry], lang: UiLanguage) -> String {
     let count = apps.len();
     let known_size: u64 = apps.iter().filter_map(|app| app.footprint_bytes()).sum();
-    let noun = if count == 1 { "app" } else { "apps" };
+    let noun = i18n::noun(lang, count, i18n::NounKind::App);
     if known_size == 0 {
-        format!("{count} {noun}")
+        i18n::fill(
+            lang,
+            TextKey::WizardText,
+            &[("count", &count.to_string()), ("noun", noun)],
+        )
     } else {
-        format!("{count} {noun} · {}", format_size(Some(known_size)))
+        i18n::fill(
+            lang,
+            TextKey::WizardText2,
+            &[
+                ("count", &count.to_string()),
+                ("noun", noun),
+                ("0", &format_size(Some(known_size))),
+            ],
+        )
     }
 }
 
@@ -88,8 +130,9 @@ pub fn show(
     commands: &Sender<GuiCommand>,
     elevated: bool,
     dead: &BTreeSet<String>,
+    lang: UiLanguage,
 ) -> WizardOutput {
-    show_with_icons(ui, wizard, commands, elevated, dead, None)
+    show_with_icons(ui, wizard, commands, elevated, dead, None, lang)
 }
 
 pub(crate) fn show_with_icons(
@@ -99,6 +142,7 @@ pub(crate) fn show_with_icons(
     elevated: bool,
     dead: &BTreeSet<String>,
     icons: Option<IconResources<'_>>,
+    lang: UiLanguage,
 ) -> WizardOutput {
     let available = ui.available_rect_before_wrap();
     let width = available.width().min(WIZARD_MAX_WIDTH);
@@ -122,15 +166,15 @@ pub(crate) fn show_with_icons(
     ui.set_width(width);
     ui.horizontal(|ui| {
         let title = if wizard.startup_review.is_some() {
-            "Startup leftovers"
+            i18n::t(lang, TextKey::WizardStartupLeftovers)
         } else if wizard.finder_name.is_some() {
-            "Find leftovers"
+            i18n::t(lang, TextKey::CommonFindLeftovers)
         } else if wizard.is_force() {
-            "Force Uninstall"
+            i18n::t(lang, TextKey::CommonForceUninstall)
         } else if wizard.apps.len() == 1 {
-            "Uninstall app"
+            i18n::t(lang, TextKey::WizardUninstallApp)
         } else {
-            "Bulk Uninstall"
+            i18n::t(lang, TextKey::WizardBulkUninstall)
         };
         ui.label(theme::semibold(title, 18.0));
         ui.add_space(8.0);
@@ -139,8 +183,8 @@ pub(crate) fn show_with_icons(
                 wizard
                     .finder_name
                     .as_ref()
-                    .map(|_| "Files and Windows registrations".to_owned())
-                    .unwrap_or_else(|| header_summary(&wizard.apps))
+                    .map(|_| i18n::t(lang, TextKey::WizardFilesAndWindowsRegistrations).to_owned())
+                    .unwrap_or_else(|| header_summary(&wizard.apps, lang))
             }))
             .size(11.0)
             .color(tokens.text_muted),
@@ -152,7 +196,7 @@ pub(crate) fn show_with_icons(
     }
     ui.add_space(10.0);
     if wizard.finder_name.is_none() && wizard.startup_review.is_none() {
-        step_indicator(ui, wizard.step);
+        step_indicator(ui, wizard.step, lang);
     }
     ui.add_space(12.0);
 
@@ -181,7 +225,7 @@ pub(crate) fn show_with_icons(
     let review_leftovers =
         step == WizardStep::Leftovers && !wizard.leftover_scanning && !wizard.leftovers.is_empty();
     if review_leftovers {
-        leftovers::toolbar(ui, wizard);
+        leftovers::toolbar(ui, wizard, lang);
     }
     let review_leftovers = review_leftovers && !wizard.leftovers.is_empty();
     let generation = if review_leftovers {
@@ -208,33 +252,45 @@ pub(crate) fn show_with_icons(
                         })
                         .is_err()
                     {
-                        wizard.force_review = Some(Err("The engine worker is not running".into()));
+                        wizard.force_review = Some(Err(i18n::t(
+                            lang,
+                            TextKey::ActionsTheEngineWorkerIsNotRunning2,
+                        )
+                        .into()));
                     }
                 }
-                output.restart =
-                    review::show(ui, wizard, elevated, dead, &mut output.remove_dead, icons)
+                output.restart = review::show(
+                    ui,
+                    wizard,
+                    elevated,
+                    dead,
+                    &mut output.remove_dead,
+                    icons,
+                    lang,
+                )
             }
-            WizardStep::Options => output.restart = options::show(ui, wizard, elevated),
+            WizardStep::Options => output.restart = options::show(ui, wizard, elevated, lang),
             WizardStep::Running => {
-                output.remove_dead = running::show(ui, wizard, commands, dead).unwrap_or_default()
+                output.remove_dead =
+                    running::show(ui, wizard, commands, dead, lang).unwrap_or_default()
             }
-            WizardStep::Leftovers => leftovers::show(ui, wizard, commands, elevated),
+            WizardStep::Leftovers => leftovers::show(ui, wizard, commands, elevated, lang),
             WizardStep::Done => {
                 output.remove_dead =
-                    done::show(ui, wizard, commands, elevated, dead).unwrap_or_default()
+                    done::show(ui, wizard, commands, elevated, dead, lang).unwrap_or_default()
             }
         });
     if review_leftovers {
-        leftovers::actions(ui, wizard, commands, elevated);
+        leftovers::actions(ui, wizard, commands, elevated, lang);
     }
     if setup {
         ui.add_space(8.0);
         ui.push_id(("wizard-actions", step as u8), |ui| {
             action_row(ui, |ui| {
                 if step == WizardStep::Review {
-                    review::actions(ui, wizard);
+                    review::actions(ui, wizard, lang);
                 } else {
-                    options::actions(ui, wizard, commands);
+                    options::actions(ui, wizard, commands, lang);
                 }
             })
         });
@@ -243,7 +299,7 @@ pub(crate) fn show_with_icons(
         output.saved_options = Some(wizard.options.clone());
     }
 
-    consent::show(ui.ctx(), wizard, commands);
+    consent::show(ui.ctx(), wizard, commands, lang);
     output
 }
 
@@ -290,14 +346,14 @@ fn action_row(ui: &mut Ui, actions: impl FnOnce(&mut Ui)) {
     );
 }
 
-fn step_indicator(ui: &mut Ui, step: WizardStep) {
+fn step_indicator(ui: &mut Ui, step: WizardStep, lang: UiLanguage) {
     let tokens = *theme::tokens(ui);
     let label_width: f32 = STEPS
         .iter()
-        .map(|(_, label)| {
+        .map(|(_, key)| {
             ui.painter()
                 .layout_no_wrap(
-                    (*label).into(),
+                    i18n::t(lang, *key).into(),
                     egui::FontId::proportional(12.0),
                     tokens.text,
                 )
@@ -311,15 +367,23 @@ fn step_indicator(ui: &mut Ui, step: WizardStep) {
     if ui.available_width() < 445.0 && step != WizardStep::Done {
         if let Some(i) = STEPS.iter().position(|(s, _)| *s == step) {
             ui.label(theme::semibold(
-                format!("Step {} of 4 · {}", i + 1, STEPS[i].1),
+                i18n::fill(
+                    lang,
+                    TextKey::WizardStepOf4,
+                    &[
+                        ("0", &(i + 1).to_string()),
+                        ("1", i18n::t(lang, STEPS[i].1)),
+                    ],
+                ),
                 12.0,
             ));
         }
         return;
     }
     ui.horizontal(|ui| {
-        for (index, (candidate, label)) in STEPS.iter().enumerate() {
+        for (index, (candidate, key)) in STEPS.iter().enumerate() {
             let state = step_state(step, *candidate);
+            let label = i18n::t(lang, *key);
             let (fill, stroke, color) = match state {
                 StepState::Complete => (tokens.accent_soft, tokens.accent_text, tokens.accent_text),
                 StepState::Current => (tokens.accent, tokens.accent, egui::Color32::WHITE),
@@ -337,7 +401,7 @@ fn step_indicator(ui: &mut Ui, step: WizardStep) {
                 color,
             );
             ui.label(
-                RichText::new(*label)
+                RichText::new(label)
                     .size(12.0)
                     .color(if state == StepState::Upcoming {
                         tokens.text_faint
@@ -353,16 +417,25 @@ fn step_indicator(ui: &mut Ui, step: WizardStep) {
         }
         if step == WizardStep::Done {
             ui.add_space(6.0);
-            badge(ui, "Complete", Tone::Success, "Bulk uninstall finished");
+            badge(
+                ui,
+                i18n::t(lang, TextKey::WizardComplete),
+                Tone::Success,
+                i18n::t(lang, TextKey::WizardBulkUninstallFinished),
+            );
         }
     });
 }
 
-fn dead_action_label(count: usize) -> String {
+fn dead_action_label(count: usize, lang: UiLanguage) -> String {
     if count == 1 {
-        "Remove dead registry entry…".to_string()
+        i18n::t(lang, TextKey::TableMenuRemoveDeadRegistryEntry).to_string()
     } else {
-        format!("Remove {count} dead registry entries…")
+        i18n::fill(
+            lang,
+            TextKey::TableMenuRemoveDeadRegistryEntries,
+            &[("selected_dead", &count.to_string())],
+        )
     }
 }
 
@@ -373,7 +446,12 @@ fn card(ui: &mut Ui, add: impl FnOnce(&mut Ui)) {
     });
 }
 
-fn elevation_notice(ui: &mut Ui, wizard: &mut WizardState, elevated: bool) -> bool {
+fn elevation_notice(
+    ui: &mut Ui,
+    wizard: &mut WizardState,
+    elevated: bool,
+    lang: UiLanguage,
+) -> bool {
     if elevated || !wizard.options.quiet {
         return false;
     }
@@ -388,17 +466,19 @@ fn elevation_notice(ui: &mut Ui, wizard: &mut WizardState, elevated: bool) -> bo
     notice(
         ui,
         Tone::Warning,
-        &format!(
-            "{per_machine} selected app(s) are per-machine installs. Quiet uninstall likely needs administrator rights; msiexec /qn cannot show an elevation prompt."
+        &i18n::fill(
+            lang,
+            TextKey::WizardSelectedAppSArePerMachineInstalls,
+            &[("per_machine", &per_machine.to_string())],
         ),
     );
     ui.add_space(4.0);
     let mut restart = false;
     ui.horizontal(|ui| {
-        if secondary_button(ui, "Restart as admin").clicked() {
+        if secondary_button(ui, i18n::t(lang, TextKey::CommonRestartAsAdmin)).clicked() {
             restart = true;
         }
-        if secondary_button(ui, "Use interactive mode").clicked() {
+        if secondary_button(ui, i18n::t(lang, TextKey::WizardUseInteractiveMode)).clicked() {
             wizard.options.quiet = false;
         }
     });
@@ -409,6 +489,7 @@ fn elevation_notice(ui: &mut Ui, wizard: &mut WizardState, elevated: bool) -> bo
 #[cfg(test)]
 mod tests {
     use super::{step_state, StepState, WIZARD_MAX_WIDTH};
+    use crate::i18n::UiLanguage;
     use crate::state::wizard::WizardStep;
     use rbu_core::{AppEntry, AppSource};
 
@@ -482,7 +563,7 @@ mod tests {
                 let (commands, _rx) = mpsc::channel();
                 let dead = BTreeSet::new();
                 let shapes = paint(1100.0, 900.0, theme_setting, |ui| {
-                    super::show(ui, &mut wizard, &commands, true, &dead);
+                    super::show(ui, &mut wizard, &commands, true, &dead, UiLanguage::En);
                 });
 
                 assert!(
@@ -546,7 +627,14 @@ mod tests {
                 wizard.open(vec![sample_apps().remove(0)]);
                 let shapes = paint(width, height, theme, |ui| {
                     ui.set_min_size(ui.available_size());
-                    super::show(ui, &mut wizard, &commands, true, &Default::default());
+                    super::show(
+                        ui,
+                        &mut wizard,
+                        &commands,
+                        true,
+                        &Default::default(),
+                        UiLanguage::En,
+                    );
                 });
                 let labels = texts(&shapes);
                 let rect = |s: &str| {
@@ -598,7 +686,14 @@ mod tests {
                 wizard.open(vec![app]);
                 let (commands, _rx) = std::sync::mpsc::channel();
                 let shapes = paint(width, height, theme, |ui| {
-                    super::show(ui, &mut wizard, &commands, true, &Default::default());
+                    super::show(
+                        ui,
+                        &mut wizard,
+                        &commands,
+                        true,
+                        &Default::default(),
+                        UiLanguage::En,
+                    );
                 });
                 let labels: Vec<String> =
                     texts(&shapes).into_iter().map(|(text, _)| text).collect();
@@ -652,7 +747,14 @@ mod tests {
                         ..Default::default()
                     },
                     |ui| {
-                        super::show(ui, wizard, &commands, true, &Default::default());
+                        super::show(
+                            ui,
+                            wizard,
+                            &commands,
+                            true,
+                            &Default::default(),
+                            UiLanguage::En,
+                        );
                     },
                 )
             };
@@ -726,7 +828,14 @@ mod tests {
                     ..Default::default()
                 },
                 |ui| {
-                    super::show(ui, wizard, &commands, true, &Default::default());
+                    super::show(
+                        ui,
+                        wizard,
+                        &commands,
+                        true,
+                        &Default::default(),
+                        UiLanguage::En,
+                    );
                 },
             )
         };
@@ -802,7 +911,7 @@ mod tests {
             // Two seconds into the prompt the label must count down to 28.
             let now = requested_at + Duration::from_secs(2);
             let shapes = paint(1100.0, 900.0, theme_setting, |ui| {
-                super::consent::show_at(ui.ctx(), &mut wizard, &commands, now);
+                super::consent::show_at(ui.ctx(), &mut wizard, &commands, now, UiLanguage::En);
             });
             assert!(
                 text_color(&shapes, "Processes are locking files").is_some(),
@@ -851,11 +960,11 @@ mod tests {
 
         for theme_setting in THEMES {
             let mut wizard = WizardState::default();
-            wizard.on_cleanup(report.clone());
+            wizard.on_cleanup(report.clone(), UiLanguage::En);
             let dead = BTreeSet::new();
             let (commands, _inbox) = std::sync::mpsc::channel();
             let shapes = paint(900.0, 700.0, theme_setting, |ui| {
-                let _ = super::done::show(ui, &mut wizard, &commands, false, &dead);
+                let _ = super::done::show(ui, &mut wizard, &commands, false, &dead, UiLanguage::En);
             });
             let labels: Vec<String> = texts(&shapes).into_iter().map(|(label, _)| label).collect();
             assert!(
@@ -908,12 +1017,15 @@ mod tests {
                 attempts: 1,
                 message: None,
             }];
-            wizard.on_cleanup(report(Some(
-                r"C:\Users\Test\AppData\Local\rbu\quarantine\20261230T155021Z-0123456789abcdef",
-            )));
+            wizard.on_cleanup(
+                report(Some(
+                    r"C:\Users\Test\AppData\Local\rbu\quarantine\20261230T155021Z-0123456789abcdef",
+                )),
+                UiLanguage::En,
+            );
             assert!(wizard.cleanup_quarantine_dir().is_some());
             let shapes = paint(900.0, 700.0, theme_setting, |ui| {
-                let _ = super::done::show(ui, &mut wizard, &commands, false, &dead);
+                let _ = super::done::show(ui, &mut wizard, &commands, false, &dead, UiLanguage::En);
             });
             let labels: Vec<String> = texts(&shapes).into_iter().map(|(text, _)| text).collect();
             assert!(
@@ -924,10 +1036,10 @@ mod tests {
             );
 
             let mut legacy = WizardState::default();
-            legacy.on_cleanup(report(None));
+            legacy.on_cleanup(report(None), UiLanguage::En);
             assert!(legacy.cleanup_quarantine_dir().is_none());
             let shapes = paint(900.0, 700.0, theme_setting, |ui| {
-                let _ = super::done::show(ui, &mut legacy, &commands, false, &dead);
+                let _ = super::done::show(ui, &mut legacy, &commands, false, &dead, UiLanguage::En);
             });
             let labels: Vec<String> = texts(&shapes).into_iter().map(|(text, _)| text).collect();
             assert!(
@@ -941,12 +1053,15 @@ mod tests {
             // the batch pointer, so the Done screen must offer undo.
             let mut finder = WizardState::default();
             finder.finder_name = Some("Demo".into());
-            finder.on_cleanup(report(Some(
-                r"C:\Users\Test\AppData\Local\rbu\quarantine\20261230T155021Z-0123456789abcdef",
-            )));
+            finder.on_cleanup(
+                report(Some(
+                    r"C:\Users\Test\AppData\Local\rbu\quarantine\20261230T155021Z-0123456789abcdef",
+                )),
+                UiLanguage::En,
+            );
             assert!(finder.cleanup_quarantine_dir().is_some());
             let shapes = paint(900.0, 700.0, theme_setting, |ui| {
-                let _ = super::done::show(ui, &mut finder, &commands, false, &dead);
+                let _ = super::done::show(ui, &mut finder, &commands, false, &dead, UiLanguage::En);
             });
             let labels: Vec<String> = texts(&shapes).into_iter().map(|(text, _)| text).collect();
             assert!(
@@ -991,11 +1106,11 @@ mod tests {
         };
         for theme_setting in THEMES {
             let mut wizard = WizardState::default();
-            wizard.on_cleanup(report.clone());
+            wizard.on_cleanup(report.clone(), UiLanguage::En);
             let dead = BTreeSet::new();
             let (commands, _inbox) = std::sync::mpsc::channel();
             let shapes = paint(960.0, 600.0, theme_setting, |ui| {
-                let _ = super::done::show(ui, &mut wizard, &commands, false, &dead);
+                let _ = super::done::show(ui, &mut wizard, &commands, false, &dead, UiLanguage::En);
             });
             let labels: Vec<String> = texts(&shapes).into_iter().map(|(text, _)| text).collect();
             for expected in [
@@ -1041,31 +1156,35 @@ mod tests {
             JunkKind::InstallDirectory,
             ConfidenceLevel::Good,
             false,
+            UiLanguage::En,
         );
         candidate.path = Some(path.into());
 
         for theme_setting in THEMES {
             let mut wizard = WizardState::default();
             wizard.on_leftovers(vec![candidate.clone()], Vec::new());
-            wizard.on_cleanup(CleanupReport {
-                results: vec![CleanupResult {
-                    candidate_id: "junk:locked".into(),
-                    kind: JunkKind::InstallDirectory,
-                    display: path.into(),
-                    status: CleanupStatus::Failed,
-                    message: "sharing violation".into(),
-                }],
-                backup_directory: None,
-                aborted: false,
-                locked_paths: vec![std::path::PathBuf::from(path)],
-                scheduled_on_reboot_paths: Vec::new(),
-                quarantine_directory: None,
-            });
+            wizard.on_cleanup(
+                CleanupReport {
+                    results: vec![CleanupResult {
+                        candidate_id: "junk:locked".into(),
+                        kind: JunkKind::InstallDirectory,
+                        display: path.into(),
+                        status: CleanupStatus::Failed,
+                        message: "sharing violation".into(),
+                    }],
+                    backup_directory: None,
+                    aborted: false,
+                    locked_paths: vec![std::path::PathBuf::from(path)],
+                    scheduled_on_reboot_paths: Vec::new(),
+                    quarantine_directory: None,
+                },
+                UiLanguage::En,
+            );
 
             let dead = BTreeSet::new();
             let (commands, _inbox) = std::sync::mpsc::channel();
             let shapes = paint(1200.0, 900.0, theme_setting, |ui| {
-                let _ = super::done::show(ui, &mut wizard, &commands, false, &dead);
+                let _ = super::done::show(ui, &mut wizard, &commands, false, &dead, UiLanguage::En);
             });
             let labels: Vec<String> = texts(&shapes).into_iter().map(|(label, _)| label).collect();
             assert!(
@@ -1098,15 +1217,25 @@ mod tests {
         fn leftovers() -> (WizardState, BTreeMap<String, StartupScope>) {
             let mut wizard = WizardState::default();
             wizard.open(sample_apps());
-            wizard.start();
-            let mut task =
-                sample_candidate("task", JunkKind::ScheduledTask, ConfidenceLevel::Good, true);
+            wizard.start(UiLanguage::En);
+            let mut task = sample_candidate(
+                "task",
+                JunkKind::ScheduledTask,
+                ConfidenceLevel::Good,
+                true,
+                UiLanguage::En,
+            );
             task.path = Some(std::path::PathBuf::from(
                 r"C:\Windows\System32\Tasks\Vendor\Updater",
             ));
             task.display = "Vendor\\Updater".into();
-            let mut service =
-                sample_candidate("service", JunkKind::Service, ConfidenceLevel::Good, true);
+            let mut service = sample_candidate(
+                "service",
+                JunkKind::Service,
+                ConfidenceLevel::Good,
+                true,
+                UiLanguage::En,
+            );
             service.registry_key = Some(RegistryKey::new(
                 RegistryHive::Hklm,
                 RegistryView::Native64,
@@ -1125,7 +1254,7 @@ mod tests {
             let (commands, _rx) = mpsc::channel();
             let dead = std::collections::BTreeSet::new();
             let shapes = paint(1100.0, 900.0, theme_setting, |ui| {
-                super::show(ui, &mut wizard, &commands, false, &dead);
+                super::show(ui, &mut wizard, &commands, false, &dead, UiLanguage::En);
             });
             for label in [
                 "Disable task",
@@ -1166,7 +1295,7 @@ mod tests {
         let (commands, _rx) = mpsc::channel();
         let dead = std::collections::BTreeSet::new();
         let shapes = paint(1100.0, 900.0, ThemeSetting::Light, |ui| {
-            super::show(ui, &mut wizard, &commands, true, &dead);
+            super::show(ui, &mut wizard, &commands, true, &dead, UiLanguage::En);
         });
         let runs = text_runs(&shapes, "Disable task");
         assert_eq!(runs.len(), 1, "{runs:?}");
@@ -1188,9 +1317,14 @@ mod tests {
 
         let mut wizard = WizardState::default();
         wizard.open(sample_apps());
-        wizard.start();
-        let mut task =
-            sample_candidate("task", JunkKind::ScheduledTask, ConfidenceLevel::Good, true);
+        wizard.start(UiLanguage::En);
+        let mut task = sample_candidate(
+            "task",
+            JunkKind::ScheduledTask,
+            ConfidenceLevel::Good,
+            true,
+            UiLanguage::En,
+        );
         task.path = Some(std::path::PathBuf::from(
             r"C:\Windows\System32\Tasks\Vendor\Updater",
         ));
@@ -1201,7 +1335,7 @@ mod tests {
 
         wizard.begin_manual_action("task");
         let shapes = paint(1100.0, 900.0, ThemeSetting::Light, |ui| {
-            super::show(ui, &mut wizard, &commands, true, &dead);
+            super::show(ui, &mut wizard, &commands, true, &dead, UiLanguage::En);
         });
         let busy = text_runs(&shapes, "Disabling…");
         assert_eq!(busy.len(), 1, "{busy:?}");
@@ -1221,7 +1355,7 @@ mod tests {
 
         wizard.finish_manual_action("task", Ok("Task disabled: \\Vendor\\Updater".into()));
         let shapes = paint(1100.0, 900.0, ThemeSetting::Light, |ui| {
-            super::show(ui, &mut wizard, &commands, true, &dead);
+            super::show(ui, &mut wizard, &commands, true, &dead, UiLanguage::En);
         });
         let done = text_runs(&shapes, "Task disabled: \\Vendor\\Updater");
         assert_eq!(done.len(), 1, "{done:?}");
@@ -1238,7 +1372,7 @@ mod tests {
 
         wizard.finish_manual_action("task", Err("Access is denied.".into()));
         let shapes = paint(1100.0, 900.0, ThemeSetting::Light, |ui| {
-            super::show(ui, &mut wizard, &commands, true, &dead);
+            super::show(ui, &mut wizard, &commands, true, &dead, UiLanguage::En);
         });
         let refused = text_runs(&shapes, "Access is denied.");
         assert_eq!(refused.len(), 1, "{refused:?}");
@@ -1268,7 +1402,7 @@ mod tests {
             let (commands, _rx) = mpsc::channel();
             let dead = BTreeSet::new();
             let shapes = paint(1100.0, 900.0, ThemeSetting::Light, |ui| {
-                let _ = super::show(ui, &mut wizard, &commands, true, &dead);
+                let _ = super::show(ui, &mut wizard, &commands, true, &dead, UiLanguage::En);
             });
             let labels = texts(&shapes);
             let warned = labels
@@ -1303,7 +1437,7 @@ mod tests {
             let dead = BTreeSet::new();
             let (commands, _rx) = std::sync::mpsc::channel();
             let shapes = paint(900.0, 700.0, ThemeSetting::Light, |ui| {
-                let _ = super::done::show(ui, &mut wizard, &commands, false, &dead);
+                let _ = super::done::show(ui, &mut wizard, &commands, false, &dead, UiLanguage::En);
             });
             let labels: Vec<String> = texts(&shapes).into_iter().map(|(label, _)| label).collect();
             assert_eq!(
@@ -1340,7 +1474,7 @@ mod tests {
         let dead = BTreeSet::new();
         let (commands, _rx) = std::sync::mpsc::channel();
         let shapes = paint(900.0, 700.0, ThemeSetting::Light, |ui| {
-            let _ = super::done::show(ui, &mut wizard, &commands, false, &dead);
+            let _ = super::done::show(ui, &mut wizard, &commands, false, &dead, UiLanguage::En);
         });
         let labels: Vec<String> = texts(&shapes).into_iter().map(|(label, _)| label).collect();
         let joined = labels.join(" ");
@@ -1378,7 +1512,7 @@ mod tests {
         );
         let mut wizard = WizardState::default();
         wizard.open(sample_apps());
-        wizard.start();
+        wizard.start(UiLanguage::En);
         let (commands, _rx) = mpsc::channel();
         let dead = BTreeSet::new();
         let frame = |wizard: &mut WizardState, events: Vec<egui::Event>| -> egui::FullOutput {
@@ -1391,7 +1525,7 @@ mod tests {
                 ..Default::default()
             };
             ctx.run_ui(input, |ui| {
-                let _ = super::running::show(ui, wizard, &commands, &dead);
+                let _ = super::running::show(ui, wizard, &commands, &dead, UiLanguage::En);
             })
         };
 
@@ -1444,12 +1578,15 @@ mod tests {
         crate::theme::install_fonts(&ctx);
         let mut wizard = WizardState::default();
         wizard.open(sample_apps());
-        wizard.start();
+        wizard.start(UiLanguage::En);
         wizard.close();
         assert!(wizard.open, "the running queue must keep its wizard");
-        wizard.apply_event(rbu_core::QueueEvent::Finished {
-            summary: Default::default(),
-        });
+        wizard.apply_event(
+            rbu_core::QueueEvent::Finished {
+                summary: Default::default(),
+            },
+            UiLanguage::En,
+        );
         wizard.step = WizardStep::Done;
         let (commands, _rx) = mpsc::channel();
         let dead = BTreeSet::new();
@@ -1468,7 +1605,7 @@ mod tests {
             ..Default::default()
         };
         let _ = ctx.run_ui(input, |ui| {
-            let _ = super::show(ui, &mut wizard, &commands, false, &dead);
+            let _ = super::show(ui, &mut wizard, &commands, false, &dead, UiLanguage::En);
         });
         assert!(!wizard.open, "Escape on Done must close the wizard");
         assert!(wizard.should_rescan());
@@ -1503,7 +1640,7 @@ mod tests {
                 let (commands, _rx) = mpsc::channel();
                 let dead = BTreeSet::new();
                 let shapes = paint(1100.0, 900.0, theme, |ui| {
-                    super::show(ui, &mut wizard, &commands, false, &dead);
+                    super::show(ui, &mut wizard, &commands, false, &dead, UiLanguage::En);
                 });
                 let labels: Vec<String> =
                     texts(&shapes).into_iter().map(|(text, _)| text).collect();

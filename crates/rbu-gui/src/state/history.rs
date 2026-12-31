@@ -5,6 +5,8 @@
 //! previous history intact. A missing or malformed file is never fatal — the log
 //! starts empty and the caller surfaces a warning.
 
+use crate::i18n::{self, TextKey, UiLanguage};
+
 use std::collections::BTreeMap;
 use std::fs;
 use std::io;
@@ -45,14 +47,14 @@ pub enum RemovalOutcome {
 }
 
 impl RemovalOutcome {
-    pub fn label(self) -> &'static str {
+    pub fn label(self, lang: UiLanguage) -> &'static str {
         match self {
-            Self::Uninstalled => "Uninstalled",
-            Self::BackupCreated => "Backup saved",
-            Self::DeadEntryRemoved => "Dead entry removed",
-            Self::PartialCleanup => "Partial cleanup",
-            Self::RebootScheduled => "Reboot scheduled",
-            Self::Failed => "Failed",
+            Self::Uninstalled => i18n::t(lang, TextKey::HistoryStateUninstalled),
+            Self::BackupCreated => i18n::t(lang, TextKey::HistoryStateBackupSaved),
+            Self::DeadEntryRemoved => i18n::t(lang, TextKey::HistoryStateDeadEntryRemoved),
+            Self::PartialCleanup => i18n::t(lang, TextKey::HistoryStatePartialCleanup),
+            Self::RebootScheduled => i18n::t(lang, TextKey::HistoryStateRebootScheduled),
+            Self::Failed => i18n::t(lang, TextKey::CommonFailed),
         }
     }
 
@@ -110,25 +112,30 @@ pub struct UninstallHistoryEntry {
 
 impl UninstallHistoryEntry {
     /// Case-insensitive match over the fields the history table shows.
-    pub fn matches(&self, query: &str) -> bool {
-        self.matches_lower(&query.trim().to_lowercase())
+    pub fn matches(&self, query: &str, lang: UiLanguage) -> bool {
+        self.matches_lower(&query.trim().to_lowercase(), lang)
     }
 
     /// Same as [`Self::matches`] for a query the caller already lowered.
     ///
     /// The modal filters on every painted frame, so the query must be lowered
     /// once per frame instead of once per entry.
-    pub fn matches_lower(&self, query_lower: &str) -> bool {
+    pub fn matches_lower(&self, query_lower: &str, lang: UiLanguage) -> bool {
         if query_lower.is_empty() {
             return true;
         }
         let timestamp = format_timestamp(self.timestamp);
-        self.matches_lower_with_timestamp(query_lower, &timestamp)
+        self.matches_lower_with_timestamp(query_lower, &timestamp, lang)
     }
 
     /// Same as [`Self::matches_lower`], with the UTC timestamp the caller has
     /// already formatted (the history view caches one per entry).
-    fn matches_lower_with_timestamp(&self, query_lower: &str, timestamp: &str) -> bool {
+    fn matches_lower_with_timestamp(
+        &self,
+        query_lower: &str,
+        timestamp: &str,
+        lang: UiLanguage,
+    ) -> bool {
         if query_lower.is_empty() {
             return true;
         }
@@ -137,7 +144,7 @@ impl UninstallHistoryEntry {
             self.publisher.as_deref().unwrap_or_default(),
             self.version.as_deref().unwrap_or_default(),
             self.source.as_str(),
-            self.outcome.label(),
+            self.outcome.label(lang),
             timestamp,
         ];
         haystacks
@@ -177,7 +184,7 @@ pub struct BackupFolder {
 
 /// Inspect a backup folder without touching the UI thread. Returns `None` for
 /// a missing, malformed, reparse-point or empty folder so it offers no action.
-pub fn inspect_backup_folder(directory: &Path) -> Option<BackupFolder> {
+pub fn inspect_backup_folder(directory: &Path, lang: UiLanguage) -> Option<BackupFolder> {
     use rbu_core::junk::{inspect_backup_contents, legacy_backup_files, BackupHealth};
     match inspect_backup_contents(directory) {
         Ok(Some(verified)) => (!verified.files.is_empty()).then(|| BackupFolder {
@@ -197,13 +204,15 @@ pub fn inspect_backup_folder(directory: &Path) -> Option<BackupFolder> {
                 health: BackupHealth::LegacyUnverified,
             })
         }
-        Err(message) if message.contains("files skipped") => Some(BackupFolder {
-            directory: directory.to_owned(),
-            files: vec![],
-            scope: String::new(),
-            others: vec![],
-            health: BackupHealth::Invalid(message),
-        }),
+        Err(message) if message.contains(i18n::t(lang, TextKey::HistoryStateFilesSkipped)) => {
+            Some(BackupFolder {
+                directory: directory.to_owned(),
+                files: vec![],
+                scope: String::new(),
+                others: vec![],
+                health: BackupHealth::Invalid(message),
+            })
+        }
         Err(_) => None,
     }
 }
@@ -237,11 +246,15 @@ impl QuarantineBatch {
         self.state != rbu_core::quarantine::BatchState::Restored && self.pending > 0
     }
 
-    pub fn state_label(&self) -> &'static str {
+    pub fn state_label(&self, lang: UiLanguage) -> &'static str {
         match self.state {
-            rbu_core::quarantine::BatchState::Active => "Active",
-            rbu_core::quarantine::BatchState::PartiallyRestored => "Partially restored",
-            rbu_core::quarantine::BatchState::Restored => "Restored",
+            rbu_core::quarantine::BatchState::Active => i18n::t(lang, TextKey::HistoryStateActive),
+            rbu_core::quarantine::BatchState::PartiallyRestored => {
+                i18n::t(lang, TextKey::HistoryStatePartiallyRestored)
+            }
+            rbu_core::quarantine::BatchState::Restored => {
+                i18n::t(lang, TextKey::HistoryStateRestored)
+            }
         }
     }
 }
@@ -253,7 +266,7 @@ fn counted(count: usize, singular: &str, plural: &str) -> String {
 /// Validate and summarize one batch. Returns `None` when the manifest is
 /// missing, tampered with, or not a valid version-1 batch, so the caller offers
 /// no restore action for it.
-pub fn inspect_quarantine_batch(directory: &Path) -> Option<QuarantineBatch> {
+pub fn inspect_quarantine_batch(directory: &Path, lang: UiLanguage) -> Option<QuarantineBatch> {
     use rbu_core::quarantine::{load_manifest, QuarantineDisposition, QuarantineEntryKind};
     let manifest = load_manifest(directory).ok()?;
     let mut files = 0usize;
@@ -290,19 +303,29 @@ pub fn inspect_quarantine_batch(directory: &Path) -> Option<QuarantineBatch> {
 
     let mut parts = Vec::new();
     if files > 0 {
-        parts.push(counted(files, "file", "files"));
+        let noun = i18n::noun(lang, files, i18n::NounKind::File);
+        parts.push(counted(files, noun, noun));
     }
     if folders > 0 {
-        parts.push(counted(folders, "folder", "folders"));
+        let noun = i18n::noun(lang, folders, i18n::NounKind::Folder);
+        parts.push(counted(folders, noun, noun));
     }
     if registry > 0 {
-        parts.push(counted(registry, "registry backup", "registry backups"));
+        parts.push(counted(
+            registry,
+            i18n::t(lang, TextKey::HistoryStateRegistryBackup),
+            i18n::t(lang, TextKey::HistoryStateRegistryBackups),
+        ));
     }
     if startup > 0 {
-        parts.push(counted(startup, "startup item", "startup items"));
+        parts.push(counted(
+            startup,
+            i18n::t(lang, TextKey::HistoryStateStartupItem),
+            i18n::t(lang, TextKey::HistoryStateStartupItems),
+        ));
     }
     if parts.is_empty() {
-        parts.push("No restorable items".to_owned());
+        parts.push(i18n::t(lang, TextKey::HistoryStateNoRestorableItems).to_owned());
     } else {
         parts.push(crate::state::view_model::format_size(Some(bytes)));
     }
@@ -322,7 +345,10 @@ pub fn inspect_quarantine_batch(directory: &Path) -> Option<QuarantineBatch> {
 
 /// Quarantine summaries for the History modal, keyed by history index. Runs on
 /// the worker thread beside [`inspect_backup_folder`].
-pub fn quarantine_cache(entries: &[UninstallHistoryEntry]) -> BTreeMap<usize, QuarantineBatch> {
+pub fn quarantine_cache(
+    entries: &[UninstallHistoryEntry],
+    lang: UiLanguage,
+) -> BTreeMap<usize, QuarantineBatch> {
     let mut snapshot = BTreeMap::new();
     entries
         .iter()
@@ -331,7 +357,7 @@ pub fn quarantine_cache(entries: &[UninstallHistoryEntry]) -> BTreeMap<usize, Qu
             let directory = entry.quarantine_dir.as_deref()?;
             snapshot
                 .entry(directory)
-                .or_insert_with(|| inspect_quarantine_batch(directory))
+                .or_insert_with(|| inspect_quarantine_batch(directory, lang))
                 .clone()
                 .map(|batch| (index, batch))
         })
@@ -391,11 +417,15 @@ pub fn format_timestamp(seconds: u64) -> String {
     }
 }
 
-pub fn load_history(path: &Path) -> HistoryLoad {
-    load_history_with_elevation(path, &rbu_win32::Win32Elevation::new())
+pub fn load_history(path: &Path, lang: UiLanguage) -> HistoryLoad {
+    load_history_with_elevation(path, &rbu_win32::Win32Elevation::new(), lang)
 }
 
-pub fn load_history_with_elevation(path: &Path, _elevation: &dyn ElevationService) -> HistoryLoad {
+pub fn load_history_with_elevation(
+    path: &Path,
+    _elevation: &dyn ElevationService,
+    lang: UiLanguage,
+) -> HistoryLoad {
     let text = match read_plain_user_file(path, 8 * 1024 * 1024)
         .and_then(|bytes| String::from_utf8(bytes).map_err(io::Error::other))
     {
@@ -409,18 +439,26 @@ pub fn load_history_with_elevation(path: &Path, _elevation: &dyn ElevationServic
         Err(error) => {
             return HistoryLoad {
                 entries: Vec::new(),
-                warning: Some(format!("Could not read uninstall history: {error}")),
+                warning: Some(i18n::error(
+                    lang,
+                    TextKey::HistoryStateCouldNotReadUninstallHistory,
+                    &error.to_string(),
+                )),
             };
         }
     };
     match serde_json::from_str::<HistoryFile>(&text) {
         Ok(mut file) => {
             let warning = (file.version > HISTORY_VERSION).then(|| {
-                    format!(
-                        "Uninstall history version {} is newer than supported version {}; starting a fresh log",
-                        file.version, HISTORY_VERSION
-                    )
-                });
+                i18n::fill(
+                    lang,
+                    TextKey::HistoryStateUninstallHistoryVersionIsNewerThanSupported,
+                    &[
+                        ("0", &file.version.to_string()),
+                        ("1", &HISTORY_VERSION.to_string()),
+                    ],
+                )
+            });
             if file.version > HISTORY_VERSION {
                 file.entries.clear();
             }
@@ -432,7 +470,11 @@ pub fn load_history_with_elevation(path: &Path, _elevation: &dyn ElevationServic
         }
         Err(error) => HistoryLoad {
             entries: Vec::new(),
-            warning: Some(format!("Could not parse uninstall history: {error}")),
+            warning: Some(i18n::error(
+                lang,
+                TextKey::HistoryStateCouldNotParseUninstallHistory,
+                &error.to_string(),
+            )),
         },
     }
 }
@@ -505,7 +547,7 @@ impl UninstallHistory {
     pub fn load_with_elevation(path: PathBuf, elevation: Arc<dyn ElevationService>) -> Self {
         Self::from_loaded_with_elevation(
             path.clone(),
-            load_history_with_elevation(&path, elevation.as_ref()),
+            load_history_with_elevation(&path, elevation.as_ref(), UiLanguage::En),
             elevation,
         )
     }
@@ -550,7 +592,7 @@ impl UninstallHistory {
 
     /// Read under the writer lock so a stale window cannot drop another run.
     fn latest(&self) -> Result<Vec<UninstallHistoryEntry>, String> {
-        let latest = load_history(&self.path);
+        let latest = load_history(&self.path, UiLanguage::En);
         if let Some(message) = latest.warning {
             return Err(message);
         }
@@ -715,7 +757,7 @@ impl HistoryView {
     }
 
     /// Returns `true` when the cached rows were rebuilt.
-    pub fn sync(&mut self, history: &UninstallHistory, query: &str) -> bool {
+    pub fn sync(&mut self, history: &UninstallHistory, query: &str, lang: UiLanguage) -> bool {
         let generation = history.generation();
         if self.timestamp_generation != Some(generation) {
             self.timestamps = history
@@ -742,7 +784,7 @@ impl HistoryView {
                 .iter()
                 .enumerate()
                 .filter(|(index, entry)| {
-                    entry.matches_lower_with_timestamp(&query_lower, &self.timestamps[*index])
+                    entry.matches_lower_with_timestamp(&query_lower, &self.timestamps[*index], lang)
                 })
                 .map(|(index, _)| index),
         );
@@ -896,6 +938,7 @@ mod tests {
         backup_reg_files, format_timestamp, now_seconds, save_history_with_elevation, HistoryView,
         RemovalOutcome, UninstallHistory, UninstallHistoryEntry, BACKUP_FILE_LIMIT, HISTORY_LIMIT,
     };
+    use crate::i18n::UiLanguage;
     use std::path::Path;
 
     fn entry(name: &str, timestamp: u64, bytes: u64) -> UninstallHistoryEntry {
@@ -924,7 +967,11 @@ mod tests {
     }
 
     fn load_history_for_test(path: &Path) -> super::HistoryLoad {
-        super::load_history_with_elevation(path, &crate::test_support::FakeElevation(false))
+        super::load_history_with_elevation(
+            path,
+            &crate::test_support::FakeElevation(false),
+            UiLanguage::En,
+        )
     }
 
     #[test]
@@ -1269,7 +1316,7 @@ mod tests {
             std::fs::write(dir.path().join(format!("{index:03}.reg")), b"x").unwrap();
         }
         assert!(backup_reg_files(dir.path()).is_empty());
-        let folder = super::inspect_backup_folder(dir.path()).unwrap();
+        let folder = super::inspect_backup_folder(dir.path(), UiLanguage::En).unwrap();
         assert!(
             folder.files.is_empty()
                 && matches!(folder.health, rbu_core::junk::BackupHealth::Invalid(_))
@@ -1323,12 +1370,12 @@ mod tests {
             outcome: RemovalOutcome::DeadEntryRemoved,
             ..entry("Ghost App", 1_700_000_000, 0)
         };
-        assert!(ghost.matches("ghost"));
-        assert!(ghost.matches("example publisher"));
-        assert!(ghost.matches("dead entry"));
-        assert!(ghost.matches("2023-11-14"));
-        assert!(!ghost.matches("spotify"));
-        assert!(ghost.matches("  "));
+        assert!(ghost.matches("ghost", UiLanguage::En));
+        assert!(ghost.matches("example publisher", UiLanguage::En));
+        assert!(ghost.matches("dead entry", UiLanguage::En));
+        assert!(ghost.matches("2023-11-14", UiLanguage::En));
+        assert!(!ghost.matches("spotify", UiLanguage::En));
+        assert!(ghost.matches("  ", UiLanguage::En));
     }
 
     #[test]
@@ -1348,17 +1395,26 @@ mod tests {
             .unwrap();
 
         let mut view = HistoryView::default();
-        assert!(view.sync(&history, ""), "the first sync builds");
+        assert!(
+            view.sync(&history, "", UiLanguage::En),
+            "the first sync builds"
+        );
         assert_eq!(view.indices(), &[0, 1]);
         assert_eq!(view.timestamp(0), format_timestamp(2));
-        assert!(!view.sync(&history, ""), "the same key reuses the cache");
+        assert!(
+            !view.sync(&history, "", UiLanguage::En),
+            "the same key reuses the cache"
+        );
 
-        assert!(view.sync(&history, "beta"));
+        assert!(view.sync(&history, "beta", UiLanguage::En));
         assert_eq!(view.indices(), &[0]);
-        assert!(!view.sync(&history, "beta"));
+        assert!(!view.sync(&history, "beta", UiLanguage::En));
 
         history.record(vec![entry("Gamma", 1, 1)]).unwrap();
-        assert!(view.sync(&history, "beta"), "a new generation rebuilds");
+        assert!(
+            view.sync(&history, "beta", UiLanguage::En),
+            "a new generation rebuilds"
+        );
         assert_eq!(view.indices(), &[1]);
     }
 
@@ -1571,7 +1627,7 @@ mod tests {
 
         let entries = history.entries().to_vec();
         save_history_with_elevation(&path, &entries, elevation.as_ref()).unwrap();
-        let loaded = super::load_history_with_elevation(&path, elevation.as_ref());
+        let loaded = super::load_history_with_elevation(&path, elevation.as_ref(), UiLanguage::En);
         assert!(loaded.warning.is_none());
         assert_eq!(loaded.entries, entries);
         assert!(!path.with_extension("json.tmp").exists());
@@ -1659,7 +1715,8 @@ mod tests {
         use rbu_core::quarantine::BatchState;
         let dir = tempfile::tempdir().unwrap();
         let batch = test_fixture::write_batch(dir.path(), BatchState::Active);
-        let summary = inspect_quarantine_batch(&batch).expect("fixture manifest is valid");
+        let summary =
+            inspect_quarantine_batch(&batch, UiLanguage::En).expect("fixture manifest is valid");
         assert_eq!(summary.directory, batch);
         assert_eq!(summary.state, BatchState::Active);
         assert_eq!(summary.files, 2);
@@ -1674,7 +1731,7 @@ mod tests {
             "2 files · 1 folder · 1 registry backup · 1 startup item · 14.0 KB"
         );
         assert!(summary.can_restore());
-        assert_eq!(summary.state_label(), "Active");
+        assert_eq!(summary.state_label(UiLanguage::En), "Active");
     }
 
     #[test]
@@ -1682,12 +1739,12 @@ mod tests {
         use super::{inspect_quarantine_batch, test_fixture};
         use rbu_core::quarantine::BatchState;
         let dir = tempfile::tempdir().unwrap();
-        let partial = inspect_quarantine_batch(&test_fixture::write_batch(
-            dir.path(),
-            BatchState::PartiallyRestored,
-        ))
+        let partial = inspect_quarantine_batch(
+            &test_fixture::write_batch(dir.path(), BatchState::PartiallyRestored),
+            UiLanguage::En,
+        )
         .unwrap();
-        assert_eq!(partial.state_label(), "Partially restored");
+        assert_eq!(partial.state_label(UiLanguage::En), "Partially restored");
         assert_eq!(
             partial.pending, 4,
             "one quarantined file was already restored"
@@ -1695,12 +1752,12 @@ mod tests {
         assert!(partial.can_restore(), "a partial batch can be retried");
 
         let other = tempfile::tempdir().unwrap();
-        let restored = inspect_quarantine_batch(&test_fixture::write_batch(
-            other.path(),
-            BatchState::Restored,
-        ))
+        let restored = inspect_quarantine_batch(
+            &test_fixture::write_batch(other.path(), BatchState::Restored),
+            UiLanguage::En,
+        )
         .unwrap();
-        assert_eq!(restored.state_label(), "Restored");
+        assert_eq!(restored.state_label(UiLanguage::En), "Restored");
         assert_eq!(restored.pending, 0);
         assert!(!restored.can_restore());
     }
@@ -1718,13 +1775,13 @@ mod tests {
         raw["files"][0]["size_bytes"] = serde_json::json!(1);
         std::fs::write(&manifest, serde_json::to_vec(&raw).unwrap()).unwrap();
         assert!(
-            inspect_quarantine_batch(&broken).is_none(),
+            inspect_quarantine_batch(&broken, UiLanguage::En).is_none(),
             "an edited field breaks the integrity digest"
         );
 
         std::fs::remove_file(&manifest).unwrap();
-        assert!(inspect_quarantine_batch(&broken).is_none());
-        assert!(inspect_quarantine_batch(&bad.path().join("missing")).is_none());
+        assert!(inspect_quarantine_batch(&broken, UiLanguage::En).is_none());
+        assert!(inspect_quarantine_batch(&bad.path().join("missing"), UiLanguage::En).is_none());
 
         let valid = test_fixture::write_batch(dir.path(), BatchState::Active);
         let mut first = entry("Ghost App", 1_700_000_000, 0);
@@ -1732,7 +1789,7 @@ mod tests {
         let mut second = entry("Broken Batch", 1_700_000_100, 0);
         second.quarantine_dir = Some(broken);
         let legacy = entry("Legacy", 1_700_000_200, 0);
-        let cache = quarantine_cache(&[first, second, legacy]);
+        let cache = quarantine_cache(&[first, second, legacy], UiLanguage::En);
         assert_eq!(
             cache.keys().copied().collect::<Vec<_>>(),
             vec![0],

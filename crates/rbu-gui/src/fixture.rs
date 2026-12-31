@@ -11,6 +11,7 @@ use rbu_core::{
     StartupSource,
 };
 
+use crate::i18n::UiLanguage;
 use crate::state::settings::{PersistedState, Tab, ThemeSetting};
 use crate::state::view_model::AppListModel;
 use crate::state::wizard::{WizardState, WizardStep};
@@ -28,9 +29,8 @@ pub const UNCHECKED_APP_ID: &str = "fixture:unchecked";
 
 pub const STARTUP_MISSING_ID: &str = "fixture:startup:missing";
 
-/// The expanded scan-warning line the leftover screen paints after the
-/// renderer opens `Details (n)`.
-pub const LEFTOVER_WARNING_DETAIL: &str = "Task Scheduler (Machine) — requires administrator";
+/// Location label of the scan-warning row the renderer expands.
+pub const LEFTOVER_WARNING_LABEL: &str = "Task Scheduler";
 
 /// The six screens `--render-screens` emits, in output order.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -244,14 +244,14 @@ pub fn apps() -> Vec<AppEntry> {
 /// The Applications screen model: fixture apps plus the protected app mark.
 pub fn apps_model() -> AppListModel {
     let mut model = AppListModel::default();
-    model.set_apps(apps());
+    model.set_apps(apps(), UiLanguage::En);
     let mut protected = std::collections::BTreeSet::new();
     protected.insert(PROTECTED_APP_ID.to_owned());
-    model.set_protected(protected);
+    model.set_protected(protected, UiLanguage::En);
     // Windows features are opt-in in the sidebar; the fixture opts in so the
     // protected system app is visible alongside the ordinary rows.
     model.filters.show_windows_features = true;
-    model.recompute();
+    model.recompute(UiLanguage::En);
     model
 }
 
@@ -505,7 +505,7 @@ fn leftover(
 fn leftover_failures() -> Vec<JunkFailure> {
     vec![JunkFailure::warning(
         "Machine",
-        "Task Scheduler",
+        LEFTOVER_WARNING_LABEL,
         ScanWarningReason::RequiresAdministrator,
         "Access is denied.",
     )]

@@ -1,3 +1,5 @@
+use crate::i18n::{self, TextKey, UiLanguage};
+
 use super::{counted, format_size, theme, WizardState};
 use egui::{
     pos2, vec2, Align2, Color32, FontId, Id, Key, Painter, Pos2, Rect, Response, Sense, Stroke,
@@ -19,20 +21,25 @@ pub(super) fn show(
     candidate: &JunkCandidate,
     tree: &FolderPreview,
     wizard: &WizardState,
+    lang: UiLanguage,
 ) -> Option<usize> {
     let tokens = *theme::tokens(ui);
     let files = candidate.file_count.unwrap_or_default();
     let counts = format!(
         "{}  ·  {}",
-        counted(tree.subfolders + 1, "folder"),
-        counted(files, "file")
+        counted(lang, tree.subfolders + 1, i18n::NounKind::Folder),
+        counted(lang, files, i18n::NounKind::File)
     );
     let size = format_size(candidate.size_bytes);
     let id = ui.make_persistent_id(("contents", &candidate.id, wizard.tree_generation));
     let (row, button, open) = disclosure(
         ui,
         id,
-        &format!("Contents of {}", super::location_text(candidate)),
+        &i18n::fill(
+            lang,
+            TextKey::WizardLeftoverContentsContentsOf,
+            &[("0", &(super::location_text(candidate)).to_string())],
+        ),
         28.0,
         wizard.trees_open,
         0.,
@@ -51,7 +58,7 @@ pub(super) fn show(
     let label = p.text(
         pos2(row.left() + 22.0, row.center().y),
         Align2::LEFT_CENTER,
-        "Contents",
+        i18n::t(lang, TextKey::WizardLeftoverContentsContents),
         FontId::new(12.0, theme::semibold_family()),
         tokens.accent_text,
     );
@@ -87,10 +94,13 @@ pub(super) fn show(
     let shown = tree.entries.len() as u64;
     let total = tree.subfolders + files;
     if shown < total {
-        ui.label(format!(
-            "Showing {} of {} items, including the parent folder. Only complete scans support individual selection.",
-            shown + 1,
-            total + 1
+        ui.label(i18n::fill(
+            lang,
+            TextKey::WizardLeftoverContentsShowingOfItemsIncludingTheParentFolder,
+            &[
+                ("0", &(shown + 1).to_string()),
+                ("1", &(total + 1).to_string()),
+            ],
         ));
     }
     let mut view = TreeView {
@@ -115,7 +125,7 @@ pub(super) fn show(
         p.text(
             pos2(head.left() + PAD + 26., y),
             Align2::LEFT_CENTER,
-            "Name",
+            i18n::t(lang, TextKey::CommonName),
             font.clone(),
             tokens.text_muted,
         );
@@ -123,7 +133,7 @@ pub(super) fn show(
             p.text(
                 pos2(x, y),
                 Align2::LEFT_CENTER,
-                "Type",
+                i18n::t(lang, TextKey::WizardLeftoverContentsType),
                 font.clone(),
                 tokens.text_muted,
             );
@@ -131,7 +141,7 @@ pub(super) fn show(
         p.text(
             pos2(cols.right, y),
             Align2::RIGHT_CENTER,
-            "Size",
+            i18n::t(lang, TextKey::CommonSize),
             font,
             tokens.text_muted,
         );
@@ -142,6 +152,7 @@ pub(super) fn show(
             &cols,
             &mut view,
             &mut std::path::PathBuf::new(),
+            lang,
         );
     });
     view.toggle
@@ -281,21 +292,21 @@ fn glyph(p: &Painter, c: Pos2, folder: bool, t: &theme::Tokens) {
     }
 }
 
-fn file_type(entry: &PreviewEntry) -> String {
+fn file_type(entry: &PreviewEntry, lang: UiLanguage) -> String {
     if entry.bytes.is_none() {
-        return "Folder".into();
+        return i18n::t(lang, TextKey::CommonFolder).into();
     }
     let suffix = std::path::Path::new(&entry.name)
         .extension()
         .and_then(|s| s.to_str())
         .unwrap_or_default();
     match suffix.to_ascii_lowercase().as_str() {
-        "exe" => "Application".into(),
-        "" => "File".into(),
+        "exe" => i18n::t(lang, TextKey::CommonApplication).into(),
+        "" => i18n::t(lang, TextKey::WizardLeftoverContentsFile).into(),
         ext if ext.len() <= 7 && ext.chars().all(|ch| ch.is_ascii_alphanumeric()) => {
             ext.to_ascii_uppercase()
         }
-        _ => "File".into(),
+        _ => i18n::t(lang, TextKey::WizardLeftoverContentsFile).into(),
     }
 }
 
@@ -314,6 +325,7 @@ fn show_entries(
     cols: &Columns,
     view: &mut TreeView<'_>,
     path: &mut std::path::PathBuf,
+    lang: UiLanguage,
 ) {
     let t = *theme::tokens(ui);
     while let Some((entry, rest)) = entries.split_first() {
@@ -377,7 +389,11 @@ fn show_entries(
                 response_check,
                 mark == Mark::All,
                 mark == Mark::Mixed,
-                &format!("Select {}", path.join(&entry.name).display()),
+                &i18n::fill(
+                    lang,
+                    TextKey::WizardLeftoverContentsSelect,
+                    &[("0", &(path.join(&entry.name).display()).to_string())],
+                ),
             )
             .clicked()
             {
@@ -421,8 +437,11 @@ fn show_entries(
             let line = top + baseline(&galley);
             p.galley(pos2(name_x, top), galley, t.text);
             if let Some(left) = cols.kind {
-                let kind =
-                    p.layout_no_wrap(file_type(entry), FontId::proportional(11.5), t.text_muted);
+                let kind = p.layout_no_wrap(
+                    file_type(entry, lang),
+                    FontId::proportional(11.5),
+                    t.text_muted,
+                );
                 p.galley(pos2(left, line - baseline(&kind)), kind, t.text_muted);
             }
             let bytes = entry.bytes.or_else(|| {
@@ -449,16 +468,27 @@ fn show_entries(
                 if end == 0 {
                     ui.label(
                         egui::RichText::new(if cols.complete {
-                            "Empty folder"
+                            i18n::t(lang, TextKey::CommonEmptyFolder)
                         } else {
-                            "No entries shown in this preview"
+                            i18n::t(
+                                lang,
+                                TextKey::WizardLeftoverContentsNoEntriesShownInThisPreview,
+                            )
                         })
                         .size(11.5)
                         .color(t.text_muted),
                     );
                 } else {
                     path.push(&entry.name);
-                    show_entries(ui, parent.with(&entry.name), &rest[..end], cols, view, path);
+                    show_entries(
+                        ui,
+                        parent.with(&entry.name),
+                        &rest[..end],
+                        cols,
+                        view,
+                        path,
+                        lang,
+                    );
                     path.pop();
                 }
             }

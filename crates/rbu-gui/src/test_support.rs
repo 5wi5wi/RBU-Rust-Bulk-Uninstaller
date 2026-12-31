@@ -6,6 +6,8 @@
 
 use egui::{Color32, Shape};
 
+use crate::fixture::Screen;
+use crate::i18n::UiLanguage;
 use crate::state::settings::ThemeSetting;
 
 pub(crate) struct FakeElevation(pub(crate) bool);
@@ -78,6 +80,41 @@ pub(crate) fn paint_at_scale(
         output = Some(ctx.run_ui(input, &mut build));
     }
     output.expect("two passes paint the view").shapes
+}
+
+/// Paint a fixture app screen at `width` x `height`, with the requested
+/// language, for three settle frames (layout, paint, and any deferred opens).
+pub(crate) fn paint_app(
+    width: f32,
+    height: f32,
+    theme: ThemeSetting,
+    screen: Screen,
+    language: UiLanguage,
+) -> Vec<egui::epaint::ClippedShape> {
+    let ctx = egui::Context::default();
+    crate::theme::install_fonts(&ctx);
+    let mut app = crate::app::RbuApp::fixture(&ctx, screen, theme, language);
+    let active = ctx.theme();
+    let mut style = (*ctx.style_of(active)).clone();
+    style.animation_time = 0.0;
+    ctx.set_style_of(active, style);
+    let mut output = None;
+    for _ in 0..3 {
+        let mut input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(width, height),
+            )),
+            ..Default::default()
+        };
+        input
+            .viewports
+            .entry(input.viewport_id)
+            .or_default()
+            .native_pixels_per_point = Some(1.0);
+        output = Some(ctx.run_ui(input, &mut |ui: &mut egui::Ui| app.draw(ui)));
+    }
+    output.expect("three frames paint the app").shapes
 }
 
 /// Filled rectangles one hairline tall: the structural lines of a view.
@@ -200,13 +237,16 @@ pub(crate) fn clipped_text_except_editable(
             if is_scrolling_editable(text, editable) {
                 return None;
             }
-            let rect = egui::Rect::from_min_size(text.pos, text.galley.size());
-            (rect.right() > clipped.clip_rect.right() + 0.5).then(|| {
-                format!(
-                    "{:?} ends {:.1}px past its clip",
-                    text.galley.text(),
-                    rect.right() - clipped.clip_rect.right()
-                )
+            let rect = text_shape_rect(text);
+            let overflow = if rect.right() > clipped.clip_rect.right() + 0.5 {
+                Some(("ends", rect.right() - clipped.clip_rect.right()))
+            } else if rect.left() < clipped.clip_rect.left() - 0.5 {
+                Some(("starts", clipped.clip_rect.left() - rect.left()))
+            } else {
+                None
+            };
+            overflow.map(|(edge, px)| {
+                format!("{:?} {edge} {px:.1}px past its clip", text.galley.text())
             })
         })
         .collect()
@@ -232,11 +272,23 @@ pub(crate) fn text_past_except_editable(
             if is_scrolling_editable(text, editable) {
                 return None;
             }
-            let rect = egui::Rect::from_min_size(text.pos, text.galley.size());
+            let rect = text_shape_rect(text);
             (rect.right() > right + 0.5 && clipped.clip_rect.right() > right + 0.5)
                 .then(|| (text.galley.text().to_owned(), rect.right()))
         })
         .collect()
+}
+
+/// The painted rectangle of a text shape. A galley aligned to `RIGHT` or
+/// `Center` anchors its glyphs left of `pos`, so `pos` is not always left-top.
+fn text_shape_rect(text: &egui::epaint::TextShape) -> egui::Rect {
+    let size = text.galley.size();
+    let min = match text.galley.job.halign {
+        egui::Align::LEFT => text.pos,
+        egui::Align::Center => egui::pos2(text.pos.x - size.x / 2.0, text.pos.y),
+        egui::Align::RIGHT => egui::pos2(text.pos.x - size.x, text.pos.y),
+    };
+    egui::Rect::from_min_size(min, size)
 }
 
 fn is_scrolling_editable(text: &egui::epaint::TextShape, editable: &[&str]) -> bool {

@@ -7,7 +7,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use rbu_core::{AppEntry, CertificateStatus};
 
-use crate::state::filters::SOURCE_FILTERS;
+use crate::i18n::{self, TextKey, UiLanguage};
+use crate::state::filters::{source_filter_label, SOURCE_FILTERS};
 use crate::state::sort::source_label;
 use crate::state::table_prefs::GroupBy;
 
@@ -38,6 +39,7 @@ pub struct FlatRowsCache {
     revision: u64,
     today: Option<time::Date>,
     group_by: GroupBy,
+    lang: UiLanguage,
     collapsed: BTreeSet<String>,
     rows: Vec<FlatRow>,
     valid: bool,
@@ -51,20 +53,23 @@ impl FlatRowsCache {
         filtered_indices: &[usize],
         group_by: GroupBy,
         collapsed: &BTreeSet<String>,
+        lang: UiLanguage,
     ) {
         let today = reference_date(group_by);
         if self.valid
             && self.today == today
             && self.revision == revision
             && self.group_by == group_by
+            && self.lang == lang
             && self.collapsed == *collapsed
         {
             return;
         }
-        self.rows = flatten_at(apps, filtered_indices, group_by, collapsed, today);
+        self.rows = flatten_at(apps, filtered_indices, group_by, collapsed, today, lang);
         self.today = today;
         self.revision = revision;
         self.group_by = group_by;
+        self.lang = lang;
         self.collapsed.clone_from(collapsed);
         self.valid = true;
     }
@@ -90,26 +95,35 @@ fn publisher_text(app: &AppEntry) -> Option<&str> {
         .filter(|publisher| !publisher.is_empty())
 }
 
-fn certificate_identity(status: CertificateStatus) -> (&'static str, &'static str, u32) {
+fn certificate_identity(
+    status: CertificateStatus,
+    lang: UiLanguage,
+) -> (&'static str, &'static str, u32) {
     match status {
-        CertificateStatus::Valid => ("valid", "Signed (offline)", 0),
-        CertificateStatus::ValidWithRevocation => {
-            ("valid_with_revocation", "Revocation checked", 0)
-        }
-        CertificateStatus::Unsigned => ("unsigned", "Unsigned", 1),
-        CertificateStatus::Invalid => ("invalid", "Invalid", 2),
-        CertificateStatus::Tampered => ("tampered", "Tampered", 3),
-        CertificateStatus::Unchecked => ("unchecked", "Unchecked", 4),
+        CertificateStatus::Valid => ("valid", i18n::t(lang, TextKey::GroupingSignedOffline), 0),
+        CertificateStatus::ValidWithRevocation => (
+            "valid_with_revocation",
+            i18n::t(lang, TextKey::GroupingRevocationChecked),
+            0,
+        ),
+        CertificateStatus::Unsigned => ("unsigned", i18n::t(lang, TextKey::CommonUnsigned), 1),
+        CertificateStatus::Invalid => ("invalid", i18n::t(lang, TextKey::CommonInvalid), 2),
+        CertificateStatus::Tampered => ("tampered", i18n::t(lang, TextKey::CommonTampered), 3),
+        CertificateStatus::Unchecked => ("unchecked", i18n::t(lang, TextKey::CommonUnchecked), 4),
     }
 }
 
-fn size_identity(bytes: Option<u64>) -> (&'static str, &'static str, u32) {
+fn size_identity(bytes: Option<u64>, lang: UiLanguage) -> (&'static str, &'static str, u32) {
     match bytes {
-        Some(bytes) if bytes >= GIB => ("gte_1gb", "≥1 GB", 0),
-        Some(bytes) if bytes >= 100 * MIB => ("100mb_1gb", "100 MB–1 GB", 1),
-        Some(bytes) if bytes >= 10 * MIB => ("10mb_100mb", "10–100 MB", 2),
-        Some(_) => ("lt_10mb", "<10 MB", 3),
-        None => ("unknown", "Unknown size", 4),
+        Some(bytes) if bytes >= GIB => ("gte_1gb", i18n::t(lang, TextKey::Grouping1GB), 0),
+        Some(bytes) if bytes >= 100 * MIB => {
+            ("100mb_1gb", i18n::t(lang, TextKey::Grouping100MB1GB), 1)
+        }
+        Some(bytes) if bytes >= 10 * MIB => {
+            ("10mb_100mb", i18n::t(lang, TextKey::Grouping10100MB), 2)
+        }
+        Some(_) => ("lt_10mb", i18n::t(lang, TextKey::Grouping10MB), 3),
+        None => ("unknown", i18n::t(lang, TextKey::GroupingUnknownSize), 4),
     }
 }
 
@@ -117,7 +131,12 @@ fn reference_date(mode: GroupBy) -> Option<time::Date> {
     (mode == GroupBy::Recent).then(rbu_win32::local_today)
 }
 
-fn group_identity(group_by: GroupBy, app: &AppEntry, today: Option<time::Date>) -> GroupIdentity {
+fn group_identity(
+    group_by: GroupBy,
+    app: &AppEntry,
+    today: Option<time::Date>,
+    lang: UiLanguage,
+) -> GroupIdentity {
     match group_by {
         GroupBy::None => GroupIdentity {
             key: String::new(),
@@ -131,32 +150,35 @@ fn group_identity(group_by: GroupBy, app: &AppEntry, today: Option<time::Date>) 
             if recent && app.source == rbu_core::AppSource::AppX {
                 GroupIdentity {
                     key: "recent:store".into(),
-                    label: "New or updated Store apps".into(),
+                    label: i18n::t(lang, TextKey::GroupingNewOrUpdatedStoreApps).into(),
                     rank: 1,
                 }
             } else if recent {
                 GroupIdentity {
                     key: "recent:new".into(),
-                    label: "New programs".into(),
+                    label: i18n::t(lang, TextKey::CommonNewPrograms).into(),
                     rank: 0,
                 }
             } else {
                 GroupIdentity {
                     key: "recent:other".into(),
-                    label: "Other programs".into(),
+                    label: i18n::t(lang, TextKey::GroupingOtherPrograms).into(),
                     rank: 2,
                 }
             }
         }
         GroupBy::Source => {
-            let (rank, label) = SOURCE_FILTERS
+            let (rank, english) = SOURCE_FILTERS
                 .iter()
                 .position(|(source, _)| *source == app.source)
                 .map(|index| (index as u32, SOURCE_FILTERS[index].1))
-                .unwrap_or((SOURCE_FILTERS.len() as u32, source_label(app.source)));
+                .unwrap_or((
+                    SOURCE_FILTERS.len() as u32,
+                    source_label(app.source, UiLanguage::En),
+                ));
             GroupIdentity {
-                key: format!("source:{}", label.to_lowercase()),
-                label: label.to_owned(),
+                key: format!("source:{}", english.to_lowercase()),
+                label: source_filter_label(app.source, lang).to_owned(),
                 rank,
             }
         }
@@ -164,7 +186,7 @@ fn group_identity(group_by: GroupBy, app: &AppEntry, today: Option<time::Date>) 
             let Some(publisher) = publisher_text(app) else {
                 return GroupIdentity {
                     key: "publisher:unknown publisher".to_owned(),
-                    label: "Unknown publisher".to_owned(),
+                    label: i18n::t(lang, TextKey::CommonUnknownPublisher).to_owned(),
                     rank: 1,
                 };
             };
@@ -175,7 +197,7 @@ fn group_identity(group_by: GroupBy, app: &AppEntry, today: Option<time::Date>) 
             }
         }
         GroupBy::Certificate => {
-            let (slug, label, rank) = certificate_identity(app.certificate_status);
+            let (slug, label, rank) = certificate_identity(app.certificate_status, lang);
             GroupIdentity {
                 key: format!("certificate:{slug}"),
                 label: label.to_owned(),
@@ -193,12 +215,12 @@ fn group_identity(group_by: GroupBy, app: &AppEntry, today: Option<time::Date>) 
             }
             None => GroupIdentity {
                 key: "install_date:unknown".to_owned(),
-                label: "Unknown install date".to_owned(),
+                label: i18n::t(lang, TextKey::GroupingUnknownInstallDate).to_owned(),
                 rank: 1,
             },
         },
         GroupBy::Size => {
-            let (slug, label, rank) = size_identity(app.footprint_bytes());
+            let (slug, label, rank) = size_identity(app.footprint_bytes(), lang);
             GroupIdentity {
                 key: format!("size:{slug}"),
                 label: label.to_owned(),
@@ -209,8 +231,8 @@ fn group_identity(group_by: GroupBy, app: &AppEntry, today: Option<time::Date>) 
 }
 
 /// Stable group key for one app under `group_by`, e.g. `source:registry`.
-pub fn group_key(group_by: GroupBy, app: &AppEntry) -> String {
-    group_identity(group_by, app, reference_date(group_by)).key
+pub fn group_key(group_by: GroupBy, app: &AppEntry, lang: UiLanguage) -> String {
+    group_identity(group_by, app, reference_date(group_by), lang).key
 }
 
 struct Accum {
@@ -230,6 +252,7 @@ pub fn flatten(
     filtered_indices: &[usize],
     group_by: GroupBy,
     collapsed: &BTreeSet<String>,
+    lang: UiLanguage,
 ) -> Vec<FlatRow> {
     flatten_at(
         apps,
@@ -237,6 +260,7 @@ pub fn flatten(
         group_by,
         collapsed,
         reference_date(group_by),
+        lang,
     )
 }
 
@@ -246,6 +270,7 @@ fn flatten_at(
     group_by: GroupBy,
     collapsed: &BTreeSet<String>,
     today: Option<time::Date>,
+    lang: UiLanguage,
 ) -> Vec<FlatRow> {
     if group_by == GroupBy::None {
         return filtered_indices.iter().copied().map(FlatRow::App).collect();
@@ -256,7 +281,7 @@ fn flatten_at(
         let Some(app) = apps.get(index) else {
             continue;
         };
-        let identity = group_identity(group_by, app, today);
+        let identity = group_identity(group_by, app, today, lang);
         let group = accum.entry(identity.key).or_insert_with(|| Accum {
             label: identity.label,
             rank: identity.rank,
@@ -317,6 +342,7 @@ fn flatten_at(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::i18n::UiLanguage;
     use rbu_core::AppSource;
     use time::Date;
 
@@ -359,7 +385,13 @@ mod tests {
             app("Beta", AppSource::Msi),
             app("Gamma", AppSource::Steam),
         ];
-        let rows = flatten(&apps, &[2, 0], GroupBy::None, &BTreeSet::new());
+        let rows = flatten(
+            &apps,
+            &[2, 0],
+            GroupBy::None,
+            &BTreeSet::new(),
+            UiLanguage::En,
+        );
         assert_eq!(rows, vec![FlatRow::App(2), FlatRow::App(0)]);
         assert!(groups(&rows).is_empty());
     }
@@ -376,7 +408,13 @@ mod tests {
 
         let apps = vec![steam, registry, registry_unknown, msi];
         // Sorted order: registry(1) after steam(0)? Pass deliberate order.
-        let rows = flatten(&apps, &[0, 2, 3, 1], GroupBy::Source, &BTreeSet::new());
+        let rows = flatten(
+            &apps,
+            &[0, 2, 3, 1],
+            GroupBy::Source,
+            &BTreeSet::new(),
+            UiLanguage::En,
+        );
         assert_eq!(
             groups(&rows),
             vec![
@@ -388,7 +426,10 @@ mod tests {
         // Inside Registry the relative input order (2 then 1) is preserved.
         assert_eq!(app_rows(&rows), vec![2, 1, 3, 0]);
         assert_eq!(app_rows(&rows)[2], 3);
-        assert_eq!(group_key(GroupBy::Source, &apps[0]), "source:steam");
+        assert_eq!(
+            group_key(GroupBy::Source, &apps[0], UiLanguage::En),
+            "source:steam"
+        );
     }
 
     #[test]
@@ -409,6 +450,7 @@ mod tests {
             &[0, 1, 2, 3, 4],
             GroupBy::Publisher,
             &BTreeSet::new(),
+            UiLanguage::En,
         );
         assert_eq!(
             groups(&rows),
@@ -445,6 +487,7 @@ mod tests {
             &[0, 1, 2, 3, 4],
             GroupBy::Certificate,
             &BTreeSet::new(),
+            UiLanguage::En,
         );
         assert_eq!(
             groups(&rows)
@@ -473,7 +516,13 @@ mod tests {
         let unknown = app("Unknown", AppSource::Registry);
 
         let apps = vec![unknown, old, same_month, newer];
-        let rows = flatten(&apps, &[0, 1, 2, 3], GroupBy::InstallDate, &BTreeSet::new());
+        let rows = flatten(
+            &apps,
+            &[0, 1, 2, 3],
+            GroupBy::InstallDate,
+            &BTreeSet::new(),
+            UiLanguage::En,
+        );
         assert_eq!(
             groups(&rows)
                 .iter()
@@ -501,7 +550,13 @@ mod tests {
         let unknown = app("Unknown size", AppSource::Registry);
 
         let apps = vec![unknown, below, at_ten, at_hundred, at_gig];
-        let rows = flatten(&apps, &[0, 1, 2, 3, 4], GroupBy::Size, &BTreeSet::new());
+        let rows = flatten(
+            &apps,
+            &[0, 1, 2, 3, 4],
+            GroupBy::Size,
+            &BTreeSet::new(),
+            UiLanguage::En,
+        );
         assert_eq!(
             groups(&rows)
                 .iter()
@@ -516,7 +571,10 @@ mod tests {
             ]
         );
         assert_eq!(app_rows(&rows), vec![4, 3, 2, 1, 0]);
-        assert_eq!(group_key(GroupBy::Size, &apps[2]), "size:10mb_100mb");
+        assert_eq!(
+            group_key(GroupBy::Size, &apps[2], UiLanguage::En),
+            "size:10mb_100mb"
+        );
     }
 
     #[test]
@@ -528,7 +586,13 @@ mod tests {
         let gamma = app("Gamma", AppSource::Msi);
         let apps = vec![alpha, beta, gamma];
         let collapsed = BTreeSet::from(["source:registry".to_owned(), "size:unknown".to_owned()]);
-        let rows = flatten(&apps, &[0, 1, 2], GroupBy::Source, &collapsed);
+        let rows = flatten(
+            &apps,
+            &[0, 1, 2],
+            GroupBy::Source,
+            &collapsed,
+            UiLanguage::En,
+        );
         assert_eq!(
             groups(&rows),
             vec![
@@ -542,8 +606,15 @@ mod tests {
     #[test]
     fn empty_input_produces_no_rows_and_missing_sizes_stay_none() {
         let apps = vec![app("Alpha", AppSource::Registry)];
-        assert!(flatten(&apps, &[], GroupBy::Source, &BTreeSet::new()).is_empty());
-        let rows = flatten(&apps, &[0], GroupBy::Size, &BTreeSet::new());
+        assert!(flatten(
+            &apps,
+            &[],
+            GroupBy::Source,
+            &BTreeSet::new(),
+            UiLanguage::En
+        )
+        .is_empty());
+        let rows = flatten(&apps, &[0], GroupBy::Size, &BTreeSet::new(), UiLanguage::En);
         assert_eq!(
             groups(&rows),
             vec![("size:unknown", "Unknown size", 1, None, false)]
@@ -569,6 +640,7 @@ mod tests {
             GroupBy::Recent,
             &BTreeSet::new(),
             Some(today),
+            UiLanguage::En,
         );
         assert_eq!(
             groups(&rows),
@@ -579,7 +651,14 @@ mod tests {
         );
         assert_eq!(app_rows(&rows), vec![3, 1, 2, 4, 0]);
         let collapsed = BTreeSet::from(["recent:other".to_owned()]);
-        let rows = flatten_at(&apps, &filtered, GroupBy::Recent, &collapsed, Some(today));
+        let rows = flatten_at(
+            &apps,
+            &filtered,
+            GroupBy::Recent,
+            &collapsed,
+            Some(today),
+            UiLanguage::En,
+        );
         assert_eq!(app_rows(&rows), vec![3, 1]);
     }
 
@@ -612,6 +691,7 @@ mod tests {
                 GroupBy::Recent,
                 &collapsed.iter().map(|key| key.to_string()).collect(),
                 Some(today),
+                UiLanguage::En,
             )
         };
         let all = [4, 5, 3, 0, 6, 1, 2];
@@ -661,25 +741,39 @@ mod tests {
         let filtered = [0, 1];
         let empty = BTreeSet::new();
         let mut cache = FlatRowsCache::default();
-        cache.refresh(7, &apps, &filtered, GroupBy::Source, &empty);
+        cache.refresh(7, &apps, &filtered, GroupBy::Source, &empty, UiLanguage::En);
         let initial_ptr = cache.rows().as_ptr();
         assert_eq!(cache.rows().len(), 4);
 
         // Same revision/grouping/collapsed set: the frame must not reallocate.
-        cache.refresh(7, &apps, &filtered, GroupBy::Source, &empty);
+        cache.refresh(7, &apps, &filtered, GroupBy::Source, &empty, UiLanguage::En);
         assert_eq!(cache.rows().as_ptr(), initial_ptr);
 
-        cache.refresh(8, &apps, &filtered, GroupBy::Source, &empty);
+        cache.refresh(8, &apps, &filtered, GroupBy::Source, &empty, UiLanguage::En);
         let new_revision_ptr = cache.rows().as_ptr();
         assert_ne!(new_revision_ptr, initial_ptr);
 
         let collapsed = BTreeSet::from(["source:registry".to_owned()]);
-        cache.refresh(8, &apps, &filtered, GroupBy::Source, &collapsed);
+        cache.refresh(
+            8,
+            &apps,
+            &filtered,
+            GroupBy::Source,
+            &collapsed,
+            UiLanguage::En,
+        );
         let collapsed_ptr = cache.rows().as_ptr();
         assert_ne!(collapsed_ptr, new_revision_ptr);
         assert_eq!(cache.rows().len(), 3);
 
-        cache.refresh(8, &apps, &filtered, GroupBy::None, &collapsed);
+        cache.refresh(
+            8,
+            &apps,
+            &filtered,
+            GroupBy::None,
+            &collapsed,
+            UiLanguage::En,
+        );
         assert_ne!(cache.rows().as_ptr(), collapsed_ptr);
         assert_eq!(cache.rows().len(), 2);
     }

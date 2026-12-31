@@ -4,13 +4,18 @@ use egui::{FontId, Response};
 
 use super::confirm::copy_item;
 use super::*;
+use crate::i18n::{self, TextKey, UiLanguage};
 use crate::ui::column_resize::{self, ColumnSpec};
 
 /// `Some(reason)` when an entry's Enabled state and row actions are blocked.
 /// Machine-wide rows need administrator rights for both the status toggle and
 /// the context-menu actions, so the widgets are disabled instead of failing later.
-fn edit_block_reason(entry: &StartupEntry, elevated: bool) -> Option<&'static str> {
-    (entry.scope == StartupScope::Machine && !elevated).then_some(MACHINE_ELEVATION_REASON)
+fn edit_block_reason(
+    entry: &StartupEntry,
+    elevated: bool,
+    lang: UiLanguage,
+) -> Option<&'static str> {
+    (entry.scope == StartupScope::Machine && !elevated).then_some(machine_elevation_reason(lang))
 }
 
 /// Connected status rail: green for a healthy enabled entry, amber for an
@@ -146,6 +151,7 @@ pub(super) fn table(
     icons: &mut IconCache,
     requests: &Sender<IconRequest>,
     actions: &mut Vec<StartupAction>,
+    lang: UiLanguage,
 ) -> RowOutcome {
     let TableView {
         model,
@@ -329,9 +335,9 @@ pub(super) fn table(
                         divider(ui, row_rect, &tokens);
                         pad_checkbox(ui);
                         let label = if all_selected {
-                            "Clear selection"
+                            i18n::t(lang, TextKey::CommonClearSelection)
                         } else {
-                            "Select all shown startup entries"
+                            i18n::t(lang, TextKey::StartupTableSelectAllShownStartupEntries)
                         };
                         if fluent_checkbox(ui, all_selected, some_selected, label).clicked() {
                             if all_selected {
@@ -344,7 +350,7 @@ pub(super) fn table(
                     header.col(|_ui| {});
                     for column in [StartupSortColumn::Name, StartupSortColumn::Command] {
                         header.col(|ui| {
-                            if sortable_header(ui, column, sort) {
+                            if sortable_header(ui, column, sort, lang) {
                                 outcome.sort = Some(column);
                             }
                         });
@@ -352,11 +358,11 @@ pub(super) fn table(
                     if columns.app {
                         header.col(|ui| {
                             ui.label(
-                                RichText::new("App")
+                                RichText::new(i18n::t(lang, TextKey::StartupTableApp))
                                     .font(egui::FontId::new(11.0, theme::semibold_family()))
                                     .color(tokens.text_muted),
                             )
-                            .on_hover_text("Application whose install folder contains this command");
+                            .on_hover_text(i18n::t(lang, TextKey::StartupTableApplicationWhoseInstallFolderContainsThisCommand));
                         });
                     }
                     for column in [StartupSortColumn::Source, StartupSortColumn::Scope] {
@@ -366,7 +372,7 @@ pub(super) fn table(
                         };
                         if visible {
                             header.col(|ui| {
-                                if sortable_header(ui, column, sort) {
+                                if sortable_header(ui, column, sort, lang) {
                                     outcome.sort = Some(column);
                                 }
                             });
@@ -374,7 +380,7 @@ pub(super) fn table(
                     }
                     if columns.status {
                         header.col(|ui| {
-                            if sortable_header(ui, StartupSortColumn::Enabled, sort) {
+                            if sortable_header(ui, StartupSortColumn::Enabled, sort, lang) {
                                 outcome.sort = Some(StartupSortColumn::Enabled);
                             }
                         });
@@ -445,13 +451,13 @@ pub(super) fn table(
                             }
                             pad_checkbox(ui);
                             let response =
-                                fluent_checkbox(ui, is_selected, false, "Select startup entry");
+                                fluent_checkbox(ui, is_selected, false, i18n::t(lang, TextKey::StartupTableSelectStartupEntry));
                             if response.clicked() {
                                 outcome.select = Some((id.to_owned(), shift_held));
                             }
                         });
                         row.col(|ui| {
-                            startup_icon(ui, entry, owner_app, ICON_SIZE, icons, requests, dim);
+                            startup_icon(ui, entry, owner_app, ICON_SIZE, icons, requests, dim, lang);
                         });
                         row.col(|ui| {
                             // Disabled rows drop weight and colour rather than the
@@ -466,7 +472,7 @@ pub(super) fn table(
                             if let Some(path) = &entry.missing_target {
                                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                     ui.label(
-                                        RichText::new("Target missing")
+                                        RichText::new(i18n::t(lang, TextKey::CommonTargetMissing))
                                             .size(11.0)
                                             .color(tokens.warning),
                                     )
@@ -483,7 +489,7 @@ pub(super) fn table(
                                 ui.add(egui::Label::new(name_tooltip(
                                     entry,
                                     owner.map(|(_, name)| name),
-                                )));
+                                 lang)));
                             });
                         });
                         row.col(|ui| {
@@ -503,13 +509,13 @@ pub(super) fn table(
                         if columns.app {
                             row.col(|ui| match owner {
                                 Some((app_id, name)) => {
-                                    if owner_cell(ui, name, dim) {
+                                    if owner_cell(ui, name, dim, lang) {
                                         outcome.go_to_app = Some(app_id.to_owned());
                                     }
                                 }
                                 None => {
                                     ui.label(RichText::new("—").size(12.0).color(tokens.text_faint))
-                                        .on_hover_text("No installed app could be matched");
+                                        .on_hover_text(i18n::t(lang, TextKey::StartupInspectorNoInstalledAppCouldBeMatched));
                                 }
                             });
                         }
@@ -517,9 +523,9 @@ pub(super) fn table(
                             row.col(|ui| {
                                 crate::ui::table_pill_colored(
                                     ui,
-                                    source_label(entry.source),
+                                    source_label(entry.source, lang),
                                     tokens.startup_source_pill(entry.source),
-                                    &format!("Startup source: {}", entry.source.label()),
+                                    &i18n::fill(lang, TextKey::StartupTableStartupSource, &[("0", (entry.source.label()))]),
                                 );
                             });
                         }
@@ -527,19 +533,19 @@ pub(super) fn table(
                             row.col(|ui| {
                                 crate::ui::table_pill_colored(
                                     ui,
-                                    scope_label(entry.scope),
+                                    scope_label(entry.scope, lang),
                                     tokens.startup_scope_pill(entry.scope),
                                     if entry.scope == StartupScope::Machine {
-                                        "Applies to every user"
+                                        i18n::t(lang, TextKey::StartupTableAppliesToEveryUser)
                                     } else {
-                                        "Applies to this user"
+                                        i18n::t(lang, TextKey::StartupTableAppliesToThisUser)
                                     },
                                 );
                             });
                         }
                         if columns.status {
                             row.col(|ui| {
-                                if status_cell(ui, entry, busy, elevated).clicked() {
+                                if status_cell(ui, entry, busy, elevated, lang).clicked() {
                                     outcome.toggle = Some((id.to_owned(), !entry.enabled));
                                 }
                             });
@@ -557,9 +563,9 @@ pub(super) fn table(
                             outcome.focus = Some(id.to_owned());
                         }
                         response.context_menu(|ui| {
-                            let block = edit_block_reason(entry, elevated);
+        let block = edit_block_reason(entry, elevated, lang);
                             let editable = block.is_none();
-                            let label = if entry.enabled { "Disable" } else { "Enable" };
+                            let label = if entry.enabled { i18n::t(lang, TextKey::CommonDisable) } else { i18n::t(lang, TextKey::CommonEnable) };
                             let toggle = ui.add_enabled(!busy && editable, egui::Button::new(label));
                             let toggle = match block {
                                 Some(reason) => toggle.on_disabled_hover_text(reason),
@@ -569,25 +575,25 @@ pub(super) fn table(
                                 outcome.toggle = Some((id.to_owned(), !entry.enabled));
                                 ui.close();
                             }
-                            ui.menu_button("Copy", |ui| {
-                                copy_item(ui, "Name", "name", Some(&entry.name), actions);
-                                copy_item(ui, "Command", "command", Some(&entry.command), actions);
+                            ui.menu_button(i18n::t(lang, TextKey::CommonCopy), |ui| {
+                                copy_item(ui, i18n::t(lang, TextKey::CommonName), "name", Some(&entry.name), actions);
+                                copy_item(ui, i18n::t(lang, TextKey::CommonCommand), "command", Some(&entry.command), actions);
                                 copy_item(
                                     ui,
-                                    "Location / Key",
+                                    i18n::t(lang, TextKey::StartupTableLocationKey),
                                     "location",
                                     Some(&entry.location),
                                     actions,
                                 );
                             });
-                            if ui.button("Open file location").clicked() {
+                            if ui.button(i18n::t(lang, TextKey::StartupTableOpenFileLocation)).clicked() {
                                 actions.push(StartupAction::OpenLocation {
                                     command: entry.location_command(),
                                 });
                                 ui.close();
                             }
                             if let Some((app_id, name)) = owner {
-                                if ui.button(format!("Go to app: {name}")).clicked() {
+                                if ui.button(i18n::fill(lang, TextKey::StartupTableGoToApp, &[("name", name)])).clicked() {
                                     outcome.go_to_app = Some(app_id.to_owned());
                                     ui.close();
                                 }
@@ -596,9 +602,9 @@ pub(super) fn table(
                                 if ui
                                     .add_enabled(
                                         !busy,
-                                        egui::Button::new(format!("Uninstall {}…", app.display_name)),
+                                        egui::Button::new(i18n::fill(lang, TextKey::StartupTableUninstall, &[("0", &(app.display_name).to_string())])),
                                     )
-                                    .on_hover_text(format!("Review uninstalling {}", app.display_name))
+                                    .on_hover_text(i18n::fill(lang, TextKey::CommonReviewUninstalling, &[("0", &(app.display_name).to_string())]))
                                     .clicked()
                                 {
                                     actions.push(StartupAction::UninstallApp {
@@ -607,14 +613,14 @@ pub(super) fn table(
                                     ui.close();
                                 }
                             }
-                            if ui.button("Reload list").clicked() {
+                            if ui.button(i18n::t(lang, TextKey::StartupTableReloadList)).clicked() {
                                 outcome.refresh = true;
                                 ui.close();
                             }
                             ui.separator();
                             let delete = ui.add_enabled(
                                 !busy && editable,
-                                egui::Button::new("Remove startup entry…"),
+                                egui::Button::new(i18n::t(lang, TextKey::StartupTableRemoveStartupEntry)),
                             );
                             let delete = match block {
                                 Some(reason) => delete.on_disabled_hover_text(reason),
@@ -680,7 +686,12 @@ fn pad_checkbox(ui: &mut Ui) {
     ui.add_space(((ui.available_width() - 16.0) * 0.5).max(0.0));
 }
 
-fn sortable_header(ui: &mut Ui, column: StartupSortColumn, sort: StartupSort) -> bool {
+fn sortable_header(
+    ui: &mut Ui,
+    column: StartupSortColumn,
+    sort: StartupSort,
+    lang: UiLanguage,
+) -> bool {
     let tokens = *theme::tokens(ui);
     let active = sort.column == column;
     let color = if active {
@@ -688,7 +699,7 @@ fn sortable_header(ui: &mut Ui, column: StartupSortColumn, sort: StartupSort) ->
     } else {
         tokens.text_muted
     };
-    let label = RichText::new(column.label())
+    let label = RichText::new(column.label(lang))
         .font(egui::FontId::new(11.0, theme::semibold_family()))
         .color(color);
     let response = quiet_text_button(ui, label);
@@ -699,7 +710,11 @@ fn sortable_header(ui: &mut Ui, column: StartupSortColumn, sort: StartupSort) ->
     }
     crate::ui::focus_ring(ui, &response, 4);
     response
-        .on_hover_text(format!("Sort by {}", column.label()))
+        .on_hover_text(i18n::fill(
+            lang,
+            TextKey::StartupTableSortBy,
+            &[("0", (column.label(lang)))],
+        ))
         .clicked()
 }
 
@@ -735,7 +750,7 @@ fn quiet_text_button(ui: &mut Ui, label: RichText) -> egui::Response {
 }
 
 /// The owning app, as a quiet button that opens it in Applications.
-fn owner_cell(ui: &mut Ui, name: &str, dim: bool) -> bool {
+fn owner_cell(ui: &mut Ui, name: &str, dim: bool, lang: UiLanguage) -> bool {
     let tokens = *theme::tokens(ui);
     let color = if dim {
         theme::dimmed_accent_text(&tokens)
@@ -747,21 +762,29 @@ fn owner_cell(ui: &mut Ui, name: &str, dim: bool) -> bool {
     crate::ui::focus_ring(ui, &response, 4);
     response
         .on_hover_ui(|ui| {
-            ui.label(format!("Go to {name} in Applications"));
+            ui.label(i18n::fill(
+                lang,
+                TextKey::StartupInspectorGoToInApplications,
+                &[("name", name)],
+            ));
         })
         .clicked()
 }
 
-fn name_tooltip(entry: &StartupEntry, owner: Option<&str>) -> String {
+fn name_tooltip(entry: &StartupEntry, owner: Option<&str>, lang: UiLanguage) -> String {
     let base = format!(
         "{}\n{}\n{}\n{}",
         entry.name,
         entry.source.label(),
-        scope_label(entry.scope),
+        scope_label(entry.scope, lang),
         entry.location
     );
     match owner {
-        Some(name) => format!("{base}\nOwned by {name}"),
+        Some(name) => i18n::fill(
+            lang,
+            TextKey::StartupTableOwnedBy,
+            &[("base", &base.to_string()), ("name", name)],
+        ),
         None => base,
     }
 }
@@ -771,11 +794,21 @@ fn name_tooltip(entry: &StartupEntry, owner: Option<&str>) -> String {
 /// The label is the control: clicking it toggles the entry, so there is no
 /// second checkbox column. Pending operations and machine-wide rows an
 /// unelevated RBU cannot change render disabled with the reason on hover.
-fn status_cell(ui: &mut Ui, entry: &StartupEntry, busy: bool, elevated: bool) -> Response {
+fn status_cell(
+    ui: &mut Ui,
+    entry: &StartupEntry,
+    busy: bool,
+    elevated: bool,
+    lang: UiLanguage,
+) -> Response {
     let tokens = *theme::tokens(ui);
-    let block = edit_block_reason(entry, elevated);
+    let block = edit_block_reason(entry, elevated, lang);
     let enabled = entry.enabled;
-    let label = if enabled { "Enabled" } else { "Disabled" };
+    let label = if enabled {
+        i18n::t(lang, TextKey::CommonEnabled)
+    } else {
+        i18n::t(lang, TextKey::CommonDisabled)
+    };
     let color = if enabled {
         tokens.text_muted
     } else {
@@ -842,11 +875,14 @@ fn status_cell(ui: &mut Ui, entry: &StartupEntry, busy: bool, elevated: bool) ->
         .inner;
     let response = match block {
         Some(reason) => response.on_disabled_hover_text(reason),
-        None if busy => response.on_disabled_hover_text("An entry operation is already running"),
+        None if busy => response.on_disabled_hover_text(i18n::t(
+            lang,
+            TextKey::StartupTableAnEntryOperationIsAlreadyRunning,
+        )),
         None => response.on_hover_text(if enabled {
-            "Disable this startup entry"
+            i18n::t(lang, TextKey::StartupTableDisableThisStartupEntry)
         } else {
-            "Enable this startup entry"
+            i18n::t(lang, TextKey::StartupTableEnableThisStartupEntry)
         }),
     };
     crate::ui::focus_ring(ui, &response, 4);
@@ -878,6 +914,7 @@ fn divider(ui: &Ui, table_rect: Rect, tokens: &theme::Tokens) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::i18n::UiLanguage;
     use crate::test_support::{rects_with_radius, texts};
     use egui::{Event, Modifiers, PointerButton, Pos2};
     use std::sync::mpsc::{self, Receiver};
@@ -987,6 +1024,7 @@ mod tests {
                     icons,
                     requests,
                     actions,
+                    UiLanguage::En,
                 );
             })
             .shapes
@@ -1038,11 +1076,11 @@ mod tests {
     fn machine_entries_block_edits_without_elevation() {
         let machine = machine_entry();
         assert_eq!(
-            edit_block_reason(&machine, false),
-            Some(MACHINE_ELEVATION_REASON)
+            edit_block_reason(&machine, false, UiLanguage::En),
+            Some(machine_elevation_reason(UiLanguage::En))
         );
-        assert_eq!(edit_block_reason(&machine, true), None);
-        assert_eq!(edit_block_reason(&entry(), false), None);
+        assert_eq!(edit_block_reason(&machine, true, UiLanguage::En), None);
+        assert_eq!(edit_block_reason(&entry(), false, UiLanguage::En), None);
     }
 
     #[test]
@@ -1251,7 +1289,7 @@ mod tests {
                 );
                 let tokens = *theme::tokens(ui);
                 let _ = ui.allocate_ui(Vec2::new(200.0, 24.0), |ui| {
-                    let _ = status_cell(ui, &state, false, true);
+                    let _ = status_cell(ui, &state, false, true, UiLanguage::En);
                 });
                 let _ = tokens;
             });
@@ -1430,15 +1468,19 @@ mod tests {
                 rbu_core::AppEntry::new("app:owner", "OwnerApp", rbu_core::AppSource::Registry);
             app.install_location = Some(PathBuf::from(r"C:\__rbu_missing__\OwnerApp"));
             let mut model = AppListModel::default();
-            model.set_apps(vec![app]);
+            model.set_apps(vec![app], UiLanguage::En);
             assert_eq!(
                 model.install_owners().owner_of_command(command),
                 Some(("app:owner", "OwnerApp"))
             );
-            model.set_startup_links(crate::state::startup::StartupLinkIndex::build(
-                std::slice::from_ref(&disabled),
-                model.install_owners(),
-            ));
+            model.set_startup_links(
+                crate::state::startup::StartupLinkIndex::build(
+                    std::slice::from_ref(&disabled),
+                    model.install_owners(),
+                    UiLanguage::En,
+                ),
+                UiLanguage::En,
+            );
             let mut harness = Harness::new(vec![disabled.clone()]);
             harness.model = model;
             let mut applied_theme = None;
@@ -1541,6 +1583,7 @@ mod tests {
                                 &mut icons,
                                 &requests,
                                 &mut actions,
+                                UiLanguage::En,
                             );
                         });
                 });

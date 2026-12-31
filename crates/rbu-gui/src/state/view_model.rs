@@ -8,6 +8,7 @@ use rbu_core::{
 };
 use time::Date;
 
+use crate::i18n::{self, TextKey, UiLanguage};
 use crate::state::filters::{
     invalid_uninstaller, source_filter_index, AppTag, Filters, SOURCE_FILTERS,
 };
@@ -149,7 +150,7 @@ impl AppListModel {
         &self.app_tags
     }
 
-    pub fn set_apps(&mut self, apps: Vec<AppEntry>) {
+    pub fn set_apps(&mut self, apps: Vec<AppEntry>, lang: UiLanguage) {
         self.apps = apps;
         self.app_index = self
             .apps
@@ -161,7 +162,7 @@ impl AppListModel {
         // bidirectional link index right after this call from the current listing.
         self.startup_links = StartupLinkIndex::default();
         self.apply_persisted_notes();
-        self.rebuild_haystacks();
+        self.rebuild_haystacks(lang);
         self.app_drives = self.apps.iter().map(AppEntry::install_drive).collect();
         let mut known_drives: Vec<char> = self.app_drives.iter().flatten().copied().collect();
         known_drives.sort_unstable();
@@ -186,10 +187,10 @@ impl AppListModel {
             .take()
             .filter(|id| existing.contains(id.as_str()));
         self.invalidate_candidates();
-        self.recompute();
+        self.recompute(lang);
     }
 
-    pub fn set_dead_registry(&mut self, entries: BTreeMap<String, bool>) {
+    pub fn set_dead_registry(&mut self, entries: BTreeMap<String, bool>, lang: UiLanguage) {
         let existing: BTreeSet<&str> = self.apps.iter().map(|app| app.id.as_str()).collect();
         self.dead_registry_install_locations = entries
             .into_iter()
@@ -201,7 +202,7 @@ impl AppListModel {
             .cloned()
             .collect();
         self.invalidate_candidates();
-        self.recompute();
+        self.recompute(lang);
     }
 
     pub fn is_dead_registry(&self, id: &str) -> bool {
@@ -216,21 +217,21 @@ impl AppListModel {
             .unwrap_or(false)
     }
 
-    pub fn set_hidden(&mut self, hidden: BTreeSet<String>) {
+    pub fn set_hidden(&mut self, hidden: BTreeSet<String>, lang: UiLanguage) {
         self.hidden = hidden;
         self.invalidate_candidates();
-        self.recompute();
+        self.recompute(lang);
     }
 
     pub fn is_hidden(&self, id: &str) -> bool {
         self.hidden.contains(id)
     }
 
-    pub fn set_protected(&mut self, protected: BTreeSet<String>) {
+    pub fn set_protected(&mut self, protected: BTreeSet<String>, lang: UiLanguage) {
         self.protected = protected;
         self.selected.retain(|id| !self.protected.contains(id));
         self.invalidate_candidates();
-        self.recompute();
+        self.recompute(lang);
     }
 
     pub fn is_protected(&self, id: &str) -> bool {
@@ -240,7 +241,7 @@ impl AppListModel {
     /// Toggles protection and reports the new state. Protecting an app also
     /// drops it from the uninstall selection, so a bulk action armed before the
     /// toggle cannot reach it.
-    pub fn toggle_protected(&mut self, id: &str) -> bool {
+    pub fn toggle_protected(&mut self, id: &str, lang: UiLanguage) -> bool {
         let protected = if self.protected.contains(id) {
             self.protected.remove(id);
             false
@@ -253,7 +254,7 @@ impl AppListModel {
             true
         };
         self.invalidate_candidates();
-        self.recompute();
+        self.recompute(lang);
         protected
     }
 
@@ -317,22 +318,22 @@ impl AppListModel {
 
     /// Hides installed apps and drops them from the selection so a bulk uninstall
     /// can never reach an app the user just removed from the list.
-    pub fn hide_apps(&mut self, ids: &[String]) {
+    pub fn hide_apps(&mut self, ids: &[String], lang: UiLanguage) {
         let existing: BTreeSet<&str> = self.apps.iter().map(|app| app.id.as_str()).collect();
         for id in ids.iter().filter(|id| existing.contains(id.as_str())) {
             self.hidden.insert(id.clone());
             self.selected.remove(id);
         }
         self.invalidate_candidates();
-        self.recompute();
+        self.recompute(lang);
     }
 
-    pub fn unhide_apps(&mut self, ids: &[String]) {
+    pub fn unhide_apps(&mut self, ids: &[String], lang: UiLanguage) {
         for id in ids {
             self.hidden.remove(id);
         }
         self.invalidate_candidates();
-        self.recompute();
+        self.recompute(lang);
     }
 
     /// Hidden apps that are currently installed; drives the tab count.
@@ -349,9 +350,9 @@ impl AppListModel {
         self.sized_visible > 0
     }
 
-    pub fn set_search(&mut self, search: String) {
+    pub fn set_search(&mut self, search: String, lang: UiLanguage) {
         self.search = search;
-        self.recompute();
+        self.recompute(lang);
     }
 
     /// Whether a compiled non-empty query is filtering the table.
@@ -372,14 +373,14 @@ impl AppListModel {
             .map_or_else(Vec::new, |query| query.highlight_ranges(field, text))
     }
 
-    pub fn set_search_options(&mut self, options: SearchOptions) {
+    pub fn set_search_options(&mut self, options: SearchOptions, lang: UiLanguage) {
         if self.search_options != options {
             self.search_options = options;
-            self.recompute();
+            self.recompute(lang);
         }
     }
 
-    fn recompile_search(&mut self) {
+    fn recompile_search(&mut self, lang: UiLanguage) {
         let unchanged = self
             .compiled_search_input
             .as_ref()
@@ -389,7 +390,7 @@ impl AppListModel {
         if unchanged {
             return;
         }
-        match SearchQuery::parse(&self.search, self.search_options.clone()) {
+        match SearchQuery::parse(&self.search, self.search_options.clone(), lang) {
             Ok(query) => {
                 self.compiled_search = Some(query);
                 self.search_error = None;
@@ -403,7 +404,7 @@ impl AppListModel {
         self.compiled_search_input = Some((self.search.clone(), self.search_options.clone()));
     }
 
-    fn search_rank_at(&self, index: usize, app: &AppEntry) -> Option<MatchRank> {
+    fn search_rank_at(&self, index: usize, app: &AppEntry, lang: UiLanguage) -> Option<MatchRank> {
         let Some(query) = self.compiled_search.as_ref() else {
             return Some(MatchRank::Exact);
         };
@@ -417,20 +418,20 @@ impl AppListModel {
                     app,
                     registry_path(app),
                     self.note_for(app),
-                    source_label(app.source),
+                    source_label(app.source, lang),
                 );
                 query.match_rank_prepared(app, &fields)
             }
         }
     }
 
-    pub fn sort_by(&mut self, key: SortKey) {
+    pub fn sort_by(&mut self, key: SortKey, lang: UiLanguage) {
         self.sort.toggle(key);
-        self.recompute();
+        self.recompute(lang);
     }
 
-    pub fn recompute(&mut self) {
-        self.recompile_search();
+    pub fn recompute(&mut self, lang: UiLanguage) {
+        self.recompile_search(lang);
         if !self.show_hidden {
             let hidden = &self.hidden;
             self.selected.retain(|id| !hidden.contains(id));
@@ -507,7 +508,7 @@ impl AppListModel {
                 continue;
             };
             let rank = if ranked {
-                let Some(rank) = self.search_rank_at(index, app) else {
+                let Some(rank) = self.search_rank_at(index, app, lang) else {
                     continue;
                 };
                 rank
@@ -555,6 +556,7 @@ impl AppListModel {
             &self.startup_links,
             &self.search_index,
             ranked.then_some(self.search_ranks.as_slice()),
+            lang,
         );
         self.visible_flags.clear();
         self.visible_flags.resize(self.apps.len(), false);
@@ -585,11 +587,11 @@ impl AppListModel {
 
     /// Replace the unified Startup ↔ App index (after a startup load, batch,
     /// toggle, delete, or rescan). Unknown app ids never surface in the table.
-    pub fn set_startup_links(&mut self, links: StartupLinkIndex) {
+    pub fn set_startup_links(&mut self, links: StartupLinkIndex, lang: UiLanguage) {
         let changed = self.startup_links != links;
         self.startup_links = links;
         if changed && self.sort.key == SortKey::Boot {
-            self.recompute();
+            self.recompute(lang);
         }
     }
 
@@ -608,6 +610,7 @@ impl AppListModel {
         &mut self,
         app_id: &str,
         info: impl Into<SignatureInfo>,
+        lang: UiLanguage,
     ) -> bool {
         let info = info.into().normalized();
         let Some(index) = self.apps.iter().position(|app| app.id == app_id) else {
@@ -623,7 +626,7 @@ impl AppListModel {
         app.apply_signature_info(info);
         self.invalidate_candidates();
         if self.filters.unsigned_only || self.sort.key == SortKey::Certificate {
-            self.recompute();
+            self.recompute(lang);
         } else {
             self.revision = self.revision.wrapping_add(1);
         }
@@ -631,7 +634,11 @@ impl AppListModel {
     }
 
     /// Update all affected rows in one pass. Re-sort only once per batch.
-    pub fn apply_storage(&mut self, sizes: Vec<(String, rbu_core::model::DiskUsage)>) -> bool {
+    pub fn apply_storage(
+        &mut self,
+        sizes: Vec<(String, rbu_core::model::DiskUsage)>,
+        lang: UiLanguage,
+    ) -> bool {
         let mut changed = false;
         for (id, usage) in sizes {
             let Some(&index) = self.app_index.get(&id) else {
@@ -646,7 +653,7 @@ impl AppListModel {
             changed = true;
         }
         if changed {
-            self.recompute();
+            self.recompute(lang);
         }
         changed
     }
@@ -656,7 +663,7 @@ impl AppListModel {
     ///
     /// Returns `None` when the app is no longer installed, leaving the current
     /// view untouched so the caller can report the dead end.
-    pub fn reveal(&mut self, id: &str) -> Option<RevealOutcome> {
+    pub fn reveal(&mut self, id: &str, lang: UiLanguage) -> Option<RevealOutcome> {
         let (is_system, source, is_orphaned, is_invalid, drive, unsigned, tags_match) = {
             let app = self.app(id)?;
             let is_dead = self.dead_registry.contains(id);
@@ -735,13 +742,13 @@ impl AppListModel {
 
         if adjusted {
             self.invalidate_candidates();
-            self.recompute();
+            self.recompute(lang);
         }
         if !self.is_visible_id(id) && !self.search.is_empty() {
             self.search.clear();
             adjusted = true;
             self.invalidate_candidates();
-            self.recompute();
+            self.recompute(lang);
         }
         if !self.is_visible_id(id) {
             // Safety net for any future visibility predicate: never strand a
@@ -752,7 +759,7 @@ impl AppListModel {
             self.selected_only = false;
             self.hidden.remove(id);
             self.invalidate_candidates();
-            self.recompute();
+            self.recompute(lang);
             adjusted = true;
         }
         if !self.is_visible_id(id) {
@@ -814,7 +821,7 @@ impl AppListModel {
         Some(id)
     }
 
-    pub fn toggle_selection(&mut self, id: &str) {
+    pub fn toggle_selection(&mut self, id: &str, lang: UiLanguage) {
         // Every plain click or toggle re-seats the range anchor.
         self.anchor = Some(id.to_owned());
         if self.selected.contains(id) {
@@ -822,7 +829,7 @@ impl AppListModel {
         } else {
             self.selected.insert(id.to_owned());
         }
-        self.selection_changed();
+        self.selection_changed(lang);
     }
 
     /// `Shift+Click` selection over the visible slice between the anchor and `id`.
@@ -830,16 +837,21 @@ impl AppListModel {
     /// Adds every row in the range to the selection and moves the inspector there.
     /// When the anchor is missing or filtered out the click degrades to the normal
     /// single-row toggle; the return value reports which rule ran.
-    pub fn extend_selection_to(&mut self, id: &str) -> RangeSelection {
+    pub fn extend_selection_to(&mut self, id: &str, lang: UiLanguage) -> RangeSelection {
         let order = self.filtered_indices.clone();
-        self.extend_selection_in(&order, id)
+        self.extend_selection_in(&order, id, lang)
     }
 
     /// `Shift+Click` selection over an explicit visible app-index order.
     ///
     /// Grouped tables pass the flattened leaf rows so the range spans visible
     /// rows across groups and never includes collapsed apps or group headers.
-    pub fn extend_selection_in(&mut self, order: &[usize], id: &str) -> RangeSelection {
+    pub fn extend_selection_in(
+        &mut self,
+        order: &[usize],
+        id: &str,
+        lang: UiLanguage,
+    ) -> RangeSelection {
         let id_of = |index: &usize| self.apps.get(*index).map(|app| app.id.as_str());
         let Some(target) = order.iter().position(|index| id_of(index) == Some(id)) else {
             return RangeSelection::Ignored;
@@ -851,7 +863,7 @@ impl AppListModel {
         });
         let len = order.len();
         let Some(bounds) = range_bounds(anchor, target, len) else {
-            self.toggle_selection(id);
+            self.toggle_selection(id, lang);
             return RangeSelection::Single;
         };
         for row in bounds {
@@ -863,14 +875,14 @@ impl AppListModel {
         }
         self.focused = Some(id.to_owned());
         // A range keeps the original anchor so repeated Shift+Clicks pivot on it.
-        self.selection_changed();
+        self.selection_changed(lang);
         RangeSelection::Range
     }
 
-    pub fn select_only(&mut self, id: &str) {
+    pub fn select_only(&mut self, id: &str, lang: UiLanguage) {
         self.selected.clear();
         self.selected.insert(id.to_owned());
-        self.selection_changed();
+        self.selection_changed(lang);
     }
 
     pub fn selection_state_in(&self, indices: impl Iterator<Item = usize>) -> (bool, bool) {
@@ -893,7 +905,7 @@ impl AppListModel {
         (selected && !unchecked, selected && unchecked)
     }
 
-    pub fn set_selection_in(&mut self, indices: &[usize], select: bool) {
+    pub fn set_selection_in(&mut self, indices: &[usize], select: bool, lang: UiLanguage) {
         let mut changed = false;
         for &index in indices {
             let id = &self.apps[index].id;
@@ -906,43 +918,43 @@ impl AppListModel {
             }
         }
         if changed {
-            self.selection_changed();
+            self.selection_changed(lang);
         }
     }
 
-    pub fn select_all_filtered(&mut self) {
-        self.set_selection_in(&self.filtered_indices.clone(), true);
+    pub fn select_all_filtered(&mut self, lang: UiLanguage) {
+        self.set_selection_in(&self.filtered_indices.clone(), true, lang);
     }
 
-    pub fn toggle_select_all_filtered(&mut self) {
+    pub fn toggle_select_all_filtered(&mut self, lang: UiLanguage) {
         let all = self
             .selection_state_in(self.filtered_indices.iter().copied())
             .0;
-        self.set_selection_in(&self.filtered_indices.clone(), !all);
+        self.set_selection_in(&self.filtered_indices.clone(), !all, lang);
     }
 
-    pub fn deselect(&mut self, id: &str) {
+    pub fn deselect(&mut self, id: &str, lang: UiLanguage) {
         if self.selected.remove(id) {
-            self.selection_changed();
+            self.selection_changed(lang);
         }
     }
 
-    pub fn clear_selection(&mut self) {
+    pub fn clear_selection(&mut self, lang: UiLanguage) {
         self.selected.clear();
-        self.selection_changed();
+        self.selection_changed(lang);
     }
 
-    pub fn set_selected_only(&mut self, enabled: bool) {
+    pub fn set_selected_only(&mut self, enabled: bool, lang: UiLanguage) {
         let next = enabled && !self.selected.is_empty();
         if self.selected_only != next {
             self.selected_only = next;
-            self.recompute();
+            self.recompute(lang);
         }
     }
 
-    fn selection_changed(&mut self) {
+    fn selection_changed(&mut self, lang: UiLanguage) {
         if self.selected_only {
-            self.recompute();
+            self.recompute(lang);
         }
     }
 
@@ -969,7 +981,12 @@ impl AppListModel {
     }
 
     /// Apply one on-demand Authenticode result without rescanning the list.
-    pub fn set_certificate_status(&mut self, id: &str, info: impl Into<SignatureInfo>) -> bool {
+    pub fn set_certificate_status(
+        &mut self,
+        id: &str,
+        info: impl Into<SignatureInfo>,
+        lang: UiLanguage,
+    ) -> bool {
         let info = info.into().normalized();
         self.verifying.remove(id);
         {
@@ -980,7 +997,7 @@ impl AppListModel {
         }
         self.invalidate_candidates();
         if self.filters.unsigned_only || self.sort.key == SortKey::Certificate {
-            self.recompute();
+            self.recompute(lang);
         }
         true
     }
@@ -1081,17 +1098,17 @@ impl AppListModel {
             .filter(|value| !value.trim().is_empty())
     }
 
-    pub fn load_notes(&mut self, notes: BTreeMap<String, String>) {
+    pub fn load_notes(&mut self, notes: BTreeMap<String, String>, lang: UiLanguage) {
         self.notes = notes;
         self.apply_persisted_notes();
-        self.rebuild_haystacks();
-        self.recompute();
+        self.rebuild_haystacks(lang);
+        self.recompute(lang);
     }
 
-    pub fn load_tags(&mut self, tags: BTreeMap<String, BTreeSet<AppTag>>) {
+    pub fn load_tags(&mut self, tags: BTreeMap<String, BTreeSet<AppTag>>, lang: UiLanguage) {
         self.app_tags = tags;
         self.invalidate_candidates();
-        self.recompute();
+        self.recompute(lang);
     }
 
     pub fn tags_for(&self, app_id: &str) -> BTreeSet<AppTag> {
@@ -1110,17 +1127,17 @@ impl AppListModel {
             .count()
     }
 
-    pub fn set_tags(&mut self, app_id: &str, tags: BTreeSet<AppTag>) {
+    pub fn set_tags(&mut self, app_id: &str, tags: BTreeSet<AppTag>, lang: UiLanguage) {
         if tags.is_empty() {
             self.app_tags.remove(app_id);
         } else {
             self.app_tags.insert(app_id.to_owned(), tags);
         }
         self.invalidate_candidates();
-        self.recompute();
+        self.recompute(lang);
     }
 
-    pub fn set_note(&mut self, app_id: &str, note: String) {
+    pub fn set_note(&mut self, app_id: &str, note: String, lang: UiLanguage) {
         let trimmed = note.trim().to_owned();
         if trimmed.is_empty() {
             self.notes.remove(app_id);
@@ -1134,8 +1151,8 @@ impl AppListModel {
                 Some(trimmed)
             };
         }
-        self.rebuild_haystacks();
-        self.recompute();
+        self.rebuild_haystacks(lang);
+        self.recompute(lang);
     }
 
     fn apply_persisted_notes(&mut self) {
@@ -1150,7 +1167,7 @@ impl AppListModel {
         }
     }
 
-    fn rebuild_haystacks(&mut self) {
+    fn rebuild_haystacks(&mut self, lang: UiLanguage) {
         // Search now compiles its own matcher; keep only the preformatted
         // display strings that used to share this rebuild point.
         let size_texts = self.apps.iter().map(storage_text).collect();
@@ -1173,7 +1190,7 @@ impl AppListModel {
                     app,
                     registry_path(app),
                     self.note_for(app),
-                    source_label(app.source),
+                    source_label(app.source, lang),
                 )
             })
             .collect();
@@ -1218,55 +1235,59 @@ pub fn format_date(date: Option<Date>) -> String {
     )
 }
 
-pub fn certificate_label(status: CertificateStatus) -> &'static str {
+pub fn certificate_label(status: CertificateStatus, lang: UiLanguage) -> &'static str {
     match status {
-        CertificateStatus::Valid => "Signed (offline — revocation not checked)",
-        CertificateStatus::ValidWithRevocation => "Signed — revocation checked",
-        CertificateStatus::Invalid => "Invalid signature",
-        CertificateStatus::Tampered => "Tampered",
-        CertificateStatus::Unsigned => "Unsigned",
-        CertificateStatus::Unchecked => "Unchecked",
+        CertificateStatus::Valid => {
+            i18n::t(lang, TextKey::ViewModelSignedOfflineRevocationNotChecked)
+        }
+        CertificateStatus::ValidWithRevocation => {
+            i18n::t(lang, TextKey::ViewModelSignedRevocationChecked)
+        }
+        CertificateStatus::Invalid => i18n::t(lang, TextKey::ViewModelInvalidSignature),
+        CertificateStatus::Tampered => i18n::t(lang, TextKey::CommonTampered),
+        CertificateStatus::Unsigned => i18n::t(lang, TextKey::CommonUnsigned),
+        CertificateStatus::Unchecked => i18n::t(lang, TextKey::CommonUnchecked),
     }
 }
 
-pub fn quiet_label(support: QuietSupport) -> &'static str {
+pub fn quiet_label(support: QuietSupport, lang: UiLanguage) -> &'static str {
     match support {
-        QuietSupport::Supported => "Quiet",
-        QuietSupport::Uncertain => "Maybe quiet",
-        QuietSupport::Unsupported => "Interactive",
-        QuietSupport::Unknown => "Unknown",
+        QuietSupport::Supported => i18n::t(lang, TextKey::CommonQuiet),
+        QuietSupport::Uncertain => i18n::t(lang, TextKey::ViewModelMaybeQuiet),
+        QuietSupport::Unsupported => i18n::t(lang, TextKey::CommonInteractive),
+        QuietSupport::Unknown => i18n::t(lang, TextKey::CommonUnknown),
     }
 }
 
-pub fn installer_label(installer: InstallerType) -> &'static str {
+pub fn installer_label(installer: InstallerType, lang: UiLanguage) -> &'static str {
     match installer {
         InstallerType::Msi => "MSI",
-        InstallerType::InnoSetup => "Inno Setup",
+        InstallerType::InnoSetup => i18n::t(lang, TextKey::ViewModelInnoSetup),
         InstallerType::Nsis => "NSIS",
-        InstallerType::InstallShield => "InstallShield",
-        InstallerType::Squirrel => "Squirrel",
-        InstallerType::Burn => "Burn",
-        InstallerType::AppX => "AppX",
-        InstallerType::Steam => "Steam",
-        InstallerType::Scoop => "Scoop",
-        InstallerType::Chocolatey => "Chocolatey",
-        InstallerType::Winget => "Winget",
-        InstallerType::Portable => "Portable",
-        InstallerType::Unknown => "Unknown",
+        InstallerType::InstallShield => i18n::t(lang, TextKey::ViewModelInstallShield),
+        InstallerType::Squirrel => i18n::t(lang, TextKey::ViewModelSquirrel),
+        InstallerType::Burn => i18n::t(lang, TextKey::ViewModelBurn),
+        InstallerType::AppX => i18n::t(lang, TextKey::ViewModelAppX),
+        InstallerType::Steam => i18n::t(lang, TextKey::CommonSteam),
+        InstallerType::Scoop => i18n::t(lang, TextKey::CommonScoop),
+        InstallerType::Chocolatey => i18n::t(lang, TextKey::CommonChocolatey),
+        InstallerType::Winget => i18n::t(lang, TextKey::CommonWinget),
+        InstallerType::Portable => i18n::t(lang, TextKey::ViewModelPortable),
+        InstallerType::Unknown => i18n::t(lang, TextKey::CommonUnknown),
     }
 }
 
-pub fn architecture_label(architecture: Architecture) -> &'static str {
+pub fn architecture_label(architecture: Architecture, lang: UiLanguage) -> &'static str {
     match architecture {
         Architecture::X64 => "x64",
         Architecture::X86 => "x86",
         Architecture::Arm64 => "ARM64",
-        Architecture::Neutral => "Neutral",
+        Architecture::Neutral => i18n::t(lang, TextKey::ViewModelNeutral),
     }
 }
 
-pub fn source_name(source: AppSource) -> &'static str {
-    source_label(source)
+pub fn source_name(source: AppSource, lang: UiLanguage) -> &'static str {
+    source_label(source, lang)
 }
 
 /// Terms sent to the browser: name, publisher when known, then the platform.
@@ -1337,36 +1358,89 @@ pub fn registry_path(app: &AppEntry) -> Option<String> {
 }
 
 /// Human-readable reason a Force Uninstall is refused for an app.
-pub fn force_ineligibility_label(reason: rbu_core::ForceIneligibility) -> &'static str {
+pub fn force_ineligibility_label(
+    reason: rbu_core::ForceIneligibility,
+    lang: UiLanguage,
+) -> &'static str {
     use rbu_core::ForceIneligibility::*;
     match reason {
-        Protected => "protected apps cannot be force-uninstalled",
-        WindowsComponent => {
-            "Windows features and updates are managed by Windows and cannot be force-uninstalled"
+        Protected => i18n::t(
+            lang,
+            TextKey::ViewModelProtectedAppsCannotBeForceUninstalled,
+        ),
+        WindowsComponent => i18n::t(
+            lang,
+            TextKey::ViewModelWindowsFeaturesAndUpdatesAreManagedBy,
+        ),
+        SystemComponent => i18n::t(lang, TextKey::ViewModelSystemComponentsAreBlocked),
+        StoreAppX => i18n::t(
+            lang,
+            TextKey::ViewModelStoreAppXAppsNeedTheNativeUninstaller,
+        ),
+        LauncherGame => i18n::t(
+            lang,
+            TextKey::ViewModelGameLauncherManagedAppsNeedTheirLauncher,
+        ),
+        MsiRegistration => i18n::t(
+            lang,
+            TextKey::ViewModelMSIInstallsNeedTheNativeWindowsInstaller,
+        ),
+        NoInstallLocation => i18n::t(lang, TextKey::ViewModelNoInstallLocationIsKnown),
+        SharedSystemLocation => i18n::t(lang, TextKey::ViewModelSharedOrSystemInstallRootsCannotBe),
+    }
+}
+
+/// Raw counterpart of [`force_ineligibility_label`], for filling into another template.
+pub fn force_ineligibility_label_raw(
+    reason: rbu_core::ForceIneligibility,
+    lang: UiLanguage,
+) -> &'static str {
+    use rbu_core::ForceIneligibility::*;
+    match reason {
+        Protected => i18n::raw_t(
+            lang,
+            TextKey::ViewModelProtectedAppsCannotBeForceUninstalled,
+        ),
+        WindowsComponent => i18n::raw_t(
+            lang,
+            TextKey::ViewModelWindowsFeaturesAndUpdatesAreManagedBy,
+        ),
+        SystemComponent => i18n::raw_t(lang, TextKey::ViewModelSystemComponentsAreBlocked),
+        StoreAppX => i18n::raw_t(
+            lang,
+            TextKey::ViewModelStoreAppXAppsNeedTheNativeUninstaller,
+        ),
+        LauncherGame => i18n::raw_t(
+            lang,
+            TextKey::ViewModelGameLauncherManagedAppsNeedTheirLauncher,
+        ),
+        MsiRegistration => i18n::raw_t(
+            lang,
+            TextKey::ViewModelMSIInstallsNeedTheNativeWindowsInstaller,
+        ),
+        NoInstallLocation => i18n::raw_t(lang, TextKey::ViewModelNoInstallLocationIsKnown),
+        SharedSystemLocation => {
+            i18n::raw_t(lang, TextKey::ViewModelSharedOrSystemInstallRootsCannotBe)
         }
-        SystemComponent => "system components are blocked",
-        StoreAppX => "Store/AppX apps need the native uninstaller",
-        LauncherGame => "game launcher-managed apps need their launcher",
-        MsiRegistration => "MSI installs need the native Windows Installer uninstaller",
-        NoInstallLocation => "no install location is known",
-        SharedSystemLocation => "shared or system install roots cannot be removed",
     }
 }
 
 /// `Some(reason)` when Force Uninstall is not allowed for this app.
-pub fn force_block_reason(app: &AppEntry, is_protected: bool) -> Option<String> {
+pub fn force_block_reason(app: &AppEntry, is_protected: bool, lang: UiLanguage) -> Option<String> {
     rbu_core::force_eligibility(app, is_protected)
         .err()
         .map(|reason| {
-            format!(
-                "Force Uninstall is unavailable: {}",
-                force_ineligibility_label(reason)
+            i18n::fill(
+                lang,
+                TextKey::ViewModelForceUninstallIsUnavailable,
+                &[("0", force_ineligibility_label_raw(reason, lang))],
             )
         })
 }
 
 #[cfg(test)]
 mod tests {
+    use crate::i18n::UiLanguage;
     use std::collections::{BTreeMap, BTreeSet};
     use std::path::PathBuf;
 
@@ -1392,7 +1466,7 @@ mod tests {
         let mut model = AppListModel::default();
         let mut system = AppEntry::new("system", "System", AppSource::Registry);
         system.is_system_component = true;
-        model.set_apps(vec![app("Beta"), app("Alpha"), system]);
+        model.set_apps(vec![app("Beta"), app("Alpha"), system], UiLanguage::En);
         model
     }
 
@@ -1401,19 +1475,19 @@ mod tests {
         let mut model = model();
         let start = model.revision;
         model.focus("Alpha");
-        model.toggle_selection("Alpha");
+        model.toggle_selection("Alpha", UiLanguage::En);
         assert_eq!(model.revision, start);
-        model.set_search("alp".into());
+        model.set_search("alp".into(), UiLanguage::En);
         assert!(model.revision > start);
         let searched = model.revision;
-        model.sort_by(SortKey::Name);
+        model.sort_by(SortKey::Name, UiLanguage::En);
         assert!(model.revision > searched);
     }
 
     #[test]
     fn search_matches_name_and_terms() {
         let mut model = model();
-        model.set_search("alp".into());
+        model.set_search("alp".into(), UiLanguage::En);
         assert_eq!(model.visible_count(), 1);
         assert_eq!(model.apps[model.filtered_indices[0]].display_name, "Alpha");
     }
@@ -1427,9 +1501,9 @@ mod tests {
         beta.estimated_size_bytes = Some(2_500);
         let mut msi = AppEntry::new("Delta", "Delta", AppSource::Msi);
         msi.estimated_size_bytes = Some(4_000);
-        model.set_apps(vec![alpha, beta, msi]);
+        model.set_apps(vec![alpha, beta, msi], UiLanguage::En);
         model.filters.sources = vec![AppSource::Msi];
-        model.recompute();
+        model.recompute(UiLanguage::En);
         assert_eq!(model.visible_count(), 1);
         assert_eq!(model.visible_total_bytes(), 4_000);
         let counts = model.source_counts();
@@ -1446,7 +1520,7 @@ mod tests {
         assert_eq!(counts[msi_index], 1);
 
         model.filters.sources.clear();
-        model.set_search("alp".into());
+        model.set_search("alp".into(), UiLanguage::En);
         assert_eq!(model.visible_count(), 1);
         assert_eq!(model.visible_total_bytes(), 1_500);
         let counts = model.source_counts();
@@ -1463,13 +1537,13 @@ mod tests {
     #[test]
     fn protected_apps_are_excluded_from_bulk_selection_and_queues() {
         let mut model = model();
-        model.set_protected(BTreeSet::from(["Beta".to_owned()]));
-        model.select_all_filtered();
+        model.set_protected(BTreeSet::from(["Beta".to_owned()]), UiLanguage::En);
+        model.select_all_filtered(UiLanguage::En);
         assert!(!model.selected.contains("Beta"));
         assert_eq!(model.selected_count(), 1);
 
         // An explicit row click still selects it; the queue is the guard.
-        model.toggle_selection("Beta");
+        model.toggle_selection("Beta", UiLanguage::En);
         let (apps, skipped) = model.uninstall_candidates();
         assert_eq!(apps.len(), 1);
         assert_eq!(apps[0].id, "Alpha");
@@ -1479,20 +1553,20 @@ mod tests {
     #[test]
     fn protecting_an_app_drops_it_from_the_selection() {
         let mut model = model();
-        model.toggle_selection("Beta");
-        assert!(model.toggle_protected("Beta"));
+        model.toggle_selection("Beta", UiLanguage::En);
+        assert!(model.toggle_protected("Beta", UiLanguage::En));
         assert!(model.is_protected("Beta"));
         assert!(!model.selected.contains("Beta"));
-        assert!(!model.toggle_protected("Beta"));
+        assert!(!model.toggle_protected("Beta", UiLanguage::En));
         assert!(!model.is_protected("Beta"));
     }
 
     #[test]
     fn range_selection_skips_protected_rows() {
         let mut model = model();
-        model.toggle_protected("Alpha");
-        model.toggle_selection("Beta");
-        model.extend_selection_to("Alpha");
+        model.toggle_protected("Alpha", UiLanguage::En);
+        model.toggle_selection("Beta", UiLanguage::En);
+        model.extend_selection_to("Alpha", UiLanguage::En);
         assert!(!model.selected.contains("Alpha"));
         assert!(model.selected.contains("Beta"));
     }
@@ -1500,9 +1574,9 @@ mod tests {
     #[test]
     fn protected_only_filter_shows_the_protected_rows() {
         let mut model = model();
-        model.toggle_protected("Alpha");
+        model.toggle_protected("Alpha", UiLanguage::En);
         model.filters.protected_only = true;
-        model.recompute();
+        model.recompute(UiLanguage::En);
         assert_eq!(model.visible_count(), 1);
         assert_eq!(model.row_app(0).unwrap().id, "Alpha");
     }
@@ -1510,16 +1584,19 @@ mod tests {
     #[test]
     fn source_filter_narrows_the_view_without_pruning_selection() {
         let mut model = AppListModel::default();
-        model.set_apps(vec![
-            AppEntry::new("reg", "Registry app", AppSource::Registry),
-            AppEntry::new("msi", "MSI app", AppSource::Msi),
-        ]);
-        model.toggle_selection("reg");
-        model.toggle_selection("msi");
+        model.set_apps(
+            vec![
+                AppEntry::new("reg", "Registry app", AppSource::Registry),
+                AppEntry::new("msi", "MSI app", AppSource::Msi),
+            ],
+            UiLanguage::En,
+        );
+        model.toggle_selection("reg", UiLanguage::En);
+        model.toggle_selection("msi", UiLanguage::En);
         model.focus("reg");
 
         model.filters.sources.push(AppSource::Msi);
-        model.recompute();
+        model.recompute(UiLanguage::En);
 
         assert_eq!(model.visible_count(), 1);
         assert_eq!(model.row_app(0).unwrap().id, "msi");
@@ -1529,7 +1606,7 @@ mod tests {
         assert_eq!(model.focused, None);
 
         model.filters.clear_sources();
-        model.recompute();
+        model.recompute(UiLanguage::En);
         assert_eq!(model.visible_count(), 2);
         assert!(model.selected.contains("msi"));
         assert!(model.selected.contains("reg"));
@@ -1542,15 +1619,18 @@ mod tests {
         let mut app = app_on_drive("Alpha", 'D');
         app.estimated_size_bytes = Some(1_000);
         let id = app.id.clone();
-        model.set_apps(vec![app]);
+        model.set_apps(vec![app], UiLanguage::En);
         assert_eq!(model.drive_bytes('D'), 1_000);
-        assert!(model.apply_storage(vec![(
-            id,
-            rbu_core::model::DiskUsage {
-                program: 4096,
-                ..Default::default()
-            }
-        )]));
+        assert!(model.apply_storage(
+            vec![(
+                id,
+                rbu_core::model::DiskUsage {
+                    program: 4096,
+                    ..Default::default()
+                }
+            )],
+            UiLanguage::En
+        ));
         assert_eq!(model.drive_bytes('D'), 4096);
         assert_eq!(model.visible_total_bytes(), 4096);
     }
@@ -1567,7 +1647,7 @@ mod tests {
         on_d.estimated_size_bytes = Some(2_500);
         let on_d2 = app_on_drive("Gamma", 'D');
         let unknown = app("Unknown");
-        model.set_apps(vec![on_c, on_d, on_d2, unknown]);
+        model.set_apps(vec![on_c, on_d, on_d2, unknown], UiLanguage::En);
 
         assert_eq!(model.detected_drives(), &['C', 'D']);
         assert_eq!(model.drive_count('C'), 1);
@@ -1576,7 +1656,7 @@ mod tests {
         assert_eq!(model.visible_count(), 4);
 
         model.filters.toggle_drive('d');
-        model.recompute();
+        model.recompute(UiLanguage::En);
         assert_eq!(model.filters.drives, vec!['D']);
         assert_eq!(model.filters.active_count(), 1);
         assert_eq!(model.visible_count(), 2);
@@ -1591,7 +1671,7 @@ mod tests {
         assert_eq!(format_bytes(model.drive_bytes('D')), format_bytes(2_500));
 
         model.filters.toggle_drive('C');
-        model.recompute();
+        model.recompute(UiLanguage::En);
         assert_eq!(model.visible_count(), 3);
         assert_eq!(model.filters.active_count(), 2);
         assert!(model.row_index("Alpha").is_some());
@@ -1599,7 +1679,7 @@ mod tests {
 
         // Clear filters resets drives with the other Filters fields.
         model.filters = Filters::default();
-        model.recompute();
+        model.recompute(UiLanguage::En);
         assert!(model.filters.drives.is_empty());
         assert_eq!(model.filters.active_count(), 0);
         assert_eq!(model.visible_count(), 4);
@@ -1609,19 +1689,22 @@ mod tests {
     #[test]
     fn drive_filter_toggle_after_search_invalidates_candidates_without_stale_rows() {
         let mut model = AppListModel::default();
-        model.set_apps(vec![
-            app_on_drive("Alpha Tool", 'C'),
-            app_on_drive("Alpha Game", 'D'),
-            app_on_drive("Beta Game", 'D'),
-        ]);
+        model.set_apps(
+            vec![
+                app_on_drive("Alpha Tool", 'C'),
+                app_on_drive("Alpha Game", 'D'),
+                app_on_drive("Beta Game", 'D'),
+            ],
+            UiLanguage::En,
+        );
 
-        model.set_search("alpha".into());
+        model.set_search("alpha".into(), UiLanguage::En);
         assert_eq!(model.visible_count(), 2);
         assert_eq!(model.drive_count('C'), 1);
         assert_eq!(model.drive_count('D'), 1);
 
         model.filters.toggle_drive('D');
-        model.recompute();
+        model.recompute(UiLanguage::En);
         assert_eq!(model.visible_count(), 1);
         assert_eq!(model.row_app(0).unwrap().id, "Alpha Game");
         assert_eq!(model.filters.active_count(), 1);
@@ -1629,14 +1712,14 @@ mod tests {
         // Change the whitelist while the same search is active.
         model.filters.toggle_drive('C');
         model.filters.toggle_drive('D');
-        model.recompute();
+        model.recompute(UiLanguage::En);
         assert_eq!(model.visible_count(), 1);
         assert_eq!(model.row_app(0).unwrap().id, "Alpha Tool");
         assert_eq!(model.drive_count('D'), 1);
 
         // Clear the drive filter with the search still active.
         model.filters.clear_drives();
-        model.recompute();
+        model.recompute(UiLanguage::En);
         assert_eq!(model.visible_count(), 2);
         assert!(model.row_index("Alpha Tool").is_some());
         assert!(model.row_index("Alpha Game").is_some());
@@ -1652,17 +1735,20 @@ mod tests {
         let mut update =
             AppEntry::new("winupdate:KB5043076", "KB5043076", AppSource::WindowsUpdate);
         update.is_system_component = true;
-        model.set_apps(vec![
-            AppEntry::new("regular", "Regular", AppSource::Registry),
-            feature,
-            update,
-        ]);
+        model.set_apps(
+            vec![
+                AppEntry::new("regular", "Regular", AppSource::Registry),
+                feature,
+                update,
+            ],
+            UiLanguage::En,
+        );
         assert_eq!(model.visible_count(), 1);
         let cached_version = model.candidate_data_version;
         assert!(model.candidates_valid);
 
         model.filters.show_windows_features = true;
-        model.recompute();
+        model.recompute(UiLanguage::En);
         assert_eq!(model.visible_count(), 2);
         assert_eq!(model.filters.active_count(), 1);
         assert_eq!(model.candidate_data_version, cached_version);
@@ -1671,20 +1757,20 @@ mod tests {
         assert!(!model.is_visible_id("winupdate:KB5043076"));
 
         model.filters.show_windows_updates = true;
-        model.recompute();
+        model.recompute(UiLanguage::En);
         assert_eq!(model.visible_count(), 3);
         assert_eq!(model.filters.active_count(), 2);
         assert!(model.is_visible_id("winupdate:KB5043076"));
 
         model.filters.sources = vec![AppSource::WindowsUpdate];
-        model.recompute();
+        model.recompute(UiLanguage::En);
         assert_eq!(model.visible_count(), 1);
         assert!(model.is_visible_id("winupdate:KB5043076"));
         assert!(!model.is_visible_id("winfeature:NetFx3"));
         assert!(!model.is_visible_id("regular"));
 
         model.filters.show_windows_updates = false;
-        model.recompute();
+        model.recompute(UiLanguage::En);
         assert_eq!(model.visible_count(), 0);
         assert_eq!(model.filters.active_count(), 2);
     }
@@ -1710,11 +1796,11 @@ mod tests {
     #[test]
     fn sorting_and_selection_survive_refresh() {
         let mut model = model();
-        model.select_all_filtered();
+        model.select_all_filtered(UiLanguage::En);
         assert_eq!(model.selected_count(), 2);
-        model.sort_by(SortKey::Name);
+        model.sort_by(SortKey::Name, UiLanguage::En);
         assert_eq!(model.selected_count(), 2);
-        model.set_search("alpha".into());
+        model.set_search("alpha".into(), UiLanguage::En);
         assert_eq!(model.selected_count(), 2);
         assert_eq!(model.visible_count(), 1);
     }
@@ -1728,15 +1814,15 @@ mod tests {
         argus.estimated_size_bytes = Some(2_000);
         let mut other = AppEntry::new("other", "Other", AppSource::Registry);
         other.estimated_size_bytes = Some(4_000);
-        model.set_apps(vec![zed, argus, other]);
+        model.set_apps(vec![zed, argus, other], UiLanguage::En);
 
-        model.set_search("zed".into());
+        model.set_search("zed".into(), UiLanguage::En);
         assert_eq!(model.visible_count(), 1);
-        model.toggle_selection("zed");
-        model.set_search("argu".into());
+        model.toggle_selection("zed", UiLanguage::En);
+        model.set_search("argu".into(), UiLanguage::En);
         assert_eq!(model.visible_count(), 1);
-        model.toggle_selection("argus");
-        model.set_search(String::new());
+        model.toggle_selection("argus", UiLanguage::En);
+        model.set_search(String::new(), UiLanguage::En);
 
         assert_eq!(model.visible_count(), 3);
         assert!(model.selected.contains("zed"));
@@ -1750,20 +1836,23 @@ mod tests {
     #[test]
     fn visible_select_all_and_uncheck_leave_off_filter_selection_intact() {
         let mut model = AppListModel::default();
-        model.set_apps(vec![app("Alpha"), app("Beta"), app("Gamma")]);
-        model.toggle_selection("Alpha");
-        model.set_search("beta".into());
-        model.select_all_filtered();
+        model.set_apps(
+            vec![app("Alpha"), app("Beta"), app("Gamma")],
+            UiLanguage::En,
+        );
+        model.toggle_selection("Alpha", UiLanguage::En);
+        model.set_search("beta".into(), UiLanguage::En);
+        model.select_all_filtered(UiLanguage::En);
         assert!(model.selected.contains("Alpha"));
         assert!(model.selected.contains("Beta"));
 
-        model.toggle_select_all_filtered();
+        model.toggle_select_all_filtered(UiLanguage::En);
         assert!(model.selected.contains("Alpha"));
         assert!(!model.selected.contains("Beta"));
 
-        model.set_search(String::new());
-        model.select_all_filtered();
-        model.toggle_select_all_filtered();
+        model.set_search(String::new(), UiLanguage::En);
+        model.select_all_filtered(UiLanguage::En);
+        model.toggle_select_all_filtered(UiLanguage::En);
         assert!(!model.selected.contains("Alpha"));
         assert!(!model.selected.contains("Beta"));
         assert!(!model.selected.contains("Gamma"));
@@ -1772,28 +1861,31 @@ mod tests {
     #[test]
     fn selected_only_filters_rows_and_auto_clears_when_selection_is_empty() {
         let mut model = AppListModel::default();
-        model.set_apps(vec![app("Alpha"), app("Beta"), app("Gamma")]);
-        model.set_selected_only(true);
+        model.set_apps(
+            vec![app("Alpha"), app("Beta"), app("Gamma")],
+            UiLanguage::En,
+        );
+        model.set_selected_only(true, UiLanguage::En);
         assert!(
             !model.selected_only,
             "empty selection cannot activate the mode"
         );
 
-        model.toggle_selection("Alpha");
-        model.toggle_selection("Gamma");
-        model.set_selected_only(true);
+        model.toggle_selection("Alpha", UiLanguage::En);
+        model.toggle_selection("Gamma", UiLanguage::En);
+        model.set_selected_only(true, UiLanguage::En);
         assert!(model.selected_only);
         assert_eq!(model.visible_count(), 2);
         assert!(model.is_filtered_out("Beta"));
 
-        model.set_search("alpha".into());
+        model.set_search("alpha".into(), UiLanguage::En);
         assert_eq!(model.visible_count(), 1);
-        model.deselect("Alpha");
+        model.deselect("Alpha", UiLanguage::En);
         assert_eq!(model.selected_count(), 1);
         assert_eq!(model.visible_count(), 0);
 
-        model.set_search(String::new());
-        model.deselect("Gamma");
+        model.set_search(String::new(), UiLanguage::En);
+        model.deselect("Gamma", UiLanguage::En);
         assert_eq!(model.selected_count(), 0);
         assert!(
             !model.selected_only,
@@ -1808,9 +1900,12 @@ mod tests {
         use crate::state::table_prefs::GroupBy;
 
         let mut model = AppListModel::default();
-        model.set_apps(vec![app("Alpha"), app("Beta"), app("Gamma")]);
-        model.toggle_selection("Alpha");
-        model.toggle_selection("Gamma");
+        model.set_apps(
+            vec![app("Alpha"), app("Beta"), app("Gamma")],
+            UiLanguage::En,
+        );
+        model.toggle_selection("Alpha", UiLanguage::En);
+        model.toggle_selection("Gamma", UiLanguage::En);
         let mut cache = FlatRowsCache::default();
         let collapsed = BTreeSet::new();
         cache.refresh(
@@ -1819,11 +1914,12 @@ mod tests {
             &model.filtered_indices,
             GroupBy::None,
             &collapsed,
+            UiLanguage::En,
         );
         assert_eq!(cache.rows().len(), 3);
 
         let before = model.revision;
-        model.set_selected_only(true);
+        model.set_selected_only(true, UiLanguage::En);
         assert!(model.revision > before);
         cache.refresh(
             model.revision,
@@ -1831,6 +1927,7 @@ mod tests {
             &model.filtered_indices,
             GroupBy::None,
             &collapsed,
+            UiLanguage::En,
         );
         let visible: Vec<&str> = cache
             .rows()
@@ -1846,21 +1943,21 @@ mod tests {
     #[test]
     fn hidden_apps_cannot_stay_selected_in_the_applications_view() {
         let mut model = AppListModel::default();
-        model.set_apps(vec![app("Alpha"), app("Beta")]);
-        model.toggle_selection("Beta");
-        model.set_selected_only(true);
+        model.set_apps(vec![app("Alpha"), app("Beta")], UiLanguage::En);
+        model.toggle_selection("Beta", UiLanguage::En);
+        model.set_selected_only(true, UiLanguage::En);
         assert!(model.selected.contains("Beta"));
 
-        model.hide_apps(&["Beta".to_owned()]);
+        model.hide_apps(&["Beta".to_owned()], UiLanguage::En);
         assert!(!model.selected.contains("Beta"));
         assert!(!model.selected_only);
 
         model.show_hidden = true;
-        model.recompute();
-        model.toggle_selection("Beta");
+        model.recompute(UiLanguage::En);
+        model.toggle_selection("Beta", UiLanguage::En);
         assert!(model.selected.contains("Beta"));
         model.show_hidden = false;
-        model.recompute();
+        model.recompute(UiLanguage::En);
         assert!(!model.selected.contains("Beta"));
     }
 
@@ -1868,9 +1965,9 @@ mod tests {
     fn diagnostics_narrow_the_table() {
         let mut model = model();
         model.filters.unsigned_only = true;
-        model.recompute();
+        model.recompute(UiLanguage::En);
         assert_eq!(model.visible_count(), 0);
-        assert!(model.set_certificate_status("Alpha", CertificateStatus::Unsigned));
+        assert!(model.set_certificate_status("Alpha", CertificateStatus::Unsigned, UiLanguage::En));
         assert_eq!(model.visible_count(), 1);
     }
 
@@ -1879,15 +1976,15 @@ mod tests {
         let mut model = model();
         model.apps[0].uninstall_string = Some("unins000.exe".into());
         model.filters.invalid_only = true;
-        model.recompute();
+        model.recompute(UiLanguage::En);
         assert_eq!(model.visible_count(), 1);
-        model.set_dead_registry(BTreeMap::from([("Beta".to_string(), true)]));
+        model.set_dead_registry(BTreeMap::from([("Beta".to_string(), true)]), UiLanguage::En);
         assert!(model.is_dead_registry("Beta"));
         assert!(model.dead_registry_install_exists("Beta"));
         assert!(!model.dead_registry_install_exists("Alpha"));
         assert_eq!(model.visible_count(), 2);
         // A rescan that drops the app also drops its cached folder presence.
-        model.set_apps(vec![app("Alpha")]);
+        model.set_apps(vec![app("Alpha")], UiLanguage::En);
         assert!(!model.is_dead_registry("Beta"));
         assert!(!model.dead_registry_install_exists("Beta"));
     }
@@ -1899,16 +1996,19 @@ mod tests {
         orphan.is_orphaned = true;
         let mut broken = app("BrokenReg");
         broken.uninstall_string = Some(r"C:\Gone\unins000.exe".into());
-        model.set_apps(vec![orphan, broken]);
-        model.set_dead_registry(BTreeMap::from([("BrokenReg".to_string(), true)]));
+        model.set_apps(vec![orphan, broken], UiLanguage::En);
+        model.set_dead_registry(
+            BTreeMap::from([("BrokenReg".to_string(), true)]),
+            UiLanguage::En,
+        );
         model.filters.invalid_only = true;
-        model.recompute();
+        model.recompute(UiLanguage::En);
         assert_eq!(model.visible_count(), 1);
         assert_eq!(model.row_app(0).unwrap().id, "BrokenReg");
 
         model.filters.invalid_only = false;
         model.filters.sources = vec![AppSource::Orphaned];
-        model.recompute();
+        model.recompute(UiLanguage::En);
         assert_eq!(model.visible_count(), 1);
         assert_eq!(model.row_app(0).unwrap().id, "Orphaned");
     }
@@ -1918,16 +2018,16 @@ mod tests {
         let mut model = model();
         model.focus("Beta");
         assert_eq!(model.focused_app().map(|app| app.id.as_str()), Some("Beta"));
-        model.set_search("alpha".into());
+        model.set_search("alpha".into(), UiLanguage::En);
         assert!(model.focused_app().is_none());
     }
 
     #[test]
     fn refresh_drops_stale_selection_and_inspector_target() {
         let mut model = model();
-        model.select_all_filtered();
+        model.select_all_filtered(UiLanguage::En);
         model.focus("Beta");
-        model.set_apps(vec![app("Alpha")]);
+        model.set_apps(vec![app("Alpha")], UiLanguage::En);
         assert_eq!(
             model
                 .selected
@@ -1942,8 +2042,8 @@ mod tests {
     #[test]
     fn notes_participate_in_search() {
         let mut model = model();
-        model.set_note("Beta", "custom marker".into());
-        model.set_search("marker".into());
+        model.set_note("Beta", "custom marker".into(), UiLanguage::En);
+        model.set_search("marker".into(), UiLanguage::En);
         assert_eq!(model.visible_count(), 1);
     }
 
@@ -1962,7 +2062,7 @@ mod tests {
         sized.install_date = Some(
             time::Date::from_calendar_date(2026, time::Month::November, 13).expect("valid date"),
         );
-        model.set_apps(vec![sized, app("Unsized")]);
+        model.set_apps(vec![sized, app("Unsized")], UiLanguage::En);
 
         assert_eq!(model.size_text(0), "~1.5 KB");
         assert_eq!(model.date_text(0), "2026-11-13");
@@ -1975,10 +2075,10 @@ mod tests {
     fn hiding_an_app_removes_it_from_the_applications_view() {
         let mut model = model();
         let before = model.revision;
-        model.select_all_filtered();
+        model.select_all_filtered(UiLanguage::En);
         model.focus("Beta");
 
-        model.hide_apps(&["Beta".to_string()]);
+        model.hide_apps(&["Beta".to_string()], UiLanguage::En);
 
         assert!(model.is_hidden("Beta"));
         assert_eq!(model.hidden_count(), 1);
@@ -1992,9 +2092,9 @@ mod tests {
     #[test]
     fn hidden_view_lists_only_hidden_installed_apps() {
         let mut model = model();
-        model.hide_apps(&["Beta".to_string()]);
+        model.hide_apps(&["Beta".to_string()], UiLanguage::En);
         model.show_hidden = true;
-        model.recompute();
+        model.recompute(UiLanguage::En);
 
         assert_eq!(model.visible_count(), 1);
         assert_eq!(model.apps[model.filtered_indices[0]].id, "Beta");
@@ -2002,7 +2102,7 @@ mod tests {
         // A persisted id whose app is no longer installed stays out of the table.
         let mut hidden = model.hidden_ids().clone();
         hidden.insert("Gone".into());
-        model.set_hidden(hidden);
+        model.set_hidden(hidden, UiLanguage::En);
         assert_eq!(model.visible_count(), 1);
         assert_eq!(model.hidden_count(), 1);
     }
@@ -2010,17 +2110,17 @@ mod tests {
     #[test]
     fn unhiding_returns_the_app_to_the_applications_view() {
         let mut model = model();
-        model.hide_apps(&["Beta".to_string()]);
+        model.hide_apps(&["Beta".to_string()], UiLanguage::En);
         model.show_hidden = true;
-        model.recompute();
+        model.recompute(UiLanguage::En);
 
-        model.unhide_apps(&["Beta".to_string()]);
+        model.unhide_apps(&["Beta".to_string()], UiLanguage::En);
 
         assert!(!model.is_hidden("Beta"));
         assert_eq!(model.visible_count(), 0, "the Hidden tab is empty again");
 
         model.show_hidden = false;
-        model.recompute();
+        model.recompute(UiLanguage::En);
         assert_eq!(model.visible_count(), 2);
         assert_eq!(model.hidden_count(), 0);
     }
@@ -2028,7 +2128,7 @@ mod tests {
     #[test]
     fn hiding_a_row_that_is_not_installed_is_a_no_op() {
         let mut model = model();
-        model.hide_apps(&["Ghost".to_string()]);
+        model.hide_apps(&["Ghost".to_string()], UiLanguage::En);
         assert!(!model.is_hidden("Ghost"));
         assert_eq!(model.hidden_count(), 0);
     }
@@ -2046,10 +2146,13 @@ mod tests {
         let mut model = model();
         let ids = visible_ids(&model);
         assert_eq!(ids.len(), 2);
-        model.toggle_selection(&ids[0]);
+        model.toggle_selection(&ids[0], UiLanguage::En);
         assert_eq!(model.anchor.as_deref(), Some(ids[0].as_str()));
 
-        assert_eq!(model.extend_selection_to(&ids[1]), RangeSelection::Range);
+        assert_eq!(
+            model.extend_selection_to(&ids[1], UiLanguage::En),
+            RangeSelection::Range
+        );
         assert_eq!(model.selected_count(), 2, "both visible rows are selected");
         assert_eq!(model.focused.as_deref(), Some(ids[1].as_str()));
         assert_eq!(
@@ -2062,23 +2165,24 @@ mod tests {
     #[test]
     fn shift_click_range_follows_the_filtered_order_not_the_app_order() {
         let mut model = AppListModel::default();
-        model.set_apps(vec![
-            app("Alpha"),
-            app("Bravo"),
-            app("Charlie"),
-            app("Delta"),
-        ]);
+        model.set_apps(
+            vec![app("Alpha"), app("Bravo"), app("Charlie"), app("Delta")],
+            UiLanguage::En,
+        );
         // Sort by name descending so the visible order is the reverse of the vector.
         model.sort = crate::state::sort::SortSpec {
             key: SortKey::Name,
             ascending: false,
         };
-        model.recompute();
+        model.recompute(UiLanguage::En);
         let ids = visible_ids(&model);
         assert_eq!(ids, vec!["Delta", "Charlie", "Bravo", "Alpha"]);
 
-        model.toggle_selection("Delta");
-        assert_eq!(model.extend_selection_to("Bravo"), RangeSelection::Range);
+        model.toggle_selection("Delta", UiLanguage::En);
+        assert_eq!(
+            model.extend_selection_to("Bravo", UiLanguage::En),
+            RangeSelection::Range
+        );
         assert_eq!(
             model.selected.iter().cloned().collect::<Vec<_>>(),
             vec![
@@ -2095,7 +2199,10 @@ mod tests {
     fn shift_click_without_an_anchor_toggles_one_row() {
         let mut model = model();
         let ids = visible_ids(&model);
-        assert_eq!(model.extend_selection_to(&ids[0]), RangeSelection::Single);
+        assert_eq!(
+            model.extend_selection_to(&ids[0], UiLanguage::En),
+            RangeSelection::Single
+        );
         assert_eq!(model.selected_count(), 1);
         assert!(model.selected.contains(&ids[0]));
         assert_eq!(
@@ -2108,13 +2215,16 @@ mod tests {
     #[test]
     fn shift_click_with_a_filtered_out_anchor_falls_back_to_a_single_toggle() {
         let mut model = model();
-        model.toggle_selection("Beta");
-        model.set_search("alpha".into());
+        model.toggle_selection("Beta", UiLanguage::En);
+        model.set_search("alpha".into(), UiLanguage::En);
         assert_eq!(
             model.anchor, None,
             "a filtered-out anchor is dropped rather than kept stale"
         );
-        assert_eq!(model.extend_selection_to("Alpha"), RangeSelection::Single);
+        assert_eq!(
+            model.extend_selection_to("Alpha", UiLanguage::En),
+            RangeSelection::Single
+        );
         assert_eq!(
             model
                 .selected
@@ -2131,7 +2241,7 @@ mod tests {
         let mut model = model();
         let before = model.selected_count();
         assert_eq!(
-            model.extend_selection_to("Not-Installed"),
+            model.extend_selection_to("Not-Installed", UiLanguage::En),
             RangeSelection::Ignored
         );
         assert_eq!(model.selected_count(), before);
@@ -2140,7 +2250,10 @@ mod tests {
     #[test]
     fn arrow_stepping_walks_the_visible_rows_without_wrapping() {
         let mut model = AppListModel::default();
-        model.set_apps(vec![app("Alpha"), app("Bravo"), app("Charlie")]);
+        model.set_apps(
+            vec![app("Alpha"), app("Bravo"), app("Charlie")],
+            UiLanguage::En,
+        );
         let ids = visible_ids(&model);
         assert_eq!(ids.len(), 3);
 
@@ -2166,7 +2279,7 @@ mod tests {
     #[test]
     fn arrow_stepping_on_an_empty_table_keeps_no_focus() {
         let mut model = AppListModel::default();
-        model.set_apps(Vec::new());
+        model.set_apps(Vec::new(), UiLanguage::En);
         assert_eq!(model.step_focus(1), None);
         assert_eq!(model.step_focus(-1), None);
         assert!(model.focused.is_none());
@@ -2175,9 +2288,9 @@ mod tests {
     #[test]
     fn arrow_stepping_ignores_rows_removed_by_a_filter() {
         let mut model = AppListModel::default();
-        model.set_apps(vec![app("Alpha"), app("Bravo")]);
+        model.set_apps(vec![app("Alpha"), app("Bravo")], UiLanguage::En);
         model.focus("Bravo");
-        model.set_search("alpha".into());
+        model.set_search("alpha".into(), UiLanguage::En);
         assert!(model.focused.is_none(), "the filter dropped the target");
         assert_eq!(
             model.step_focus(1).as_deref(),
@@ -2193,7 +2306,7 @@ mod tests {
         model.mark_verifying("Beta");
         assert!(model.is_verifying("Beta"));
 
-        assert!(model.set_certificate_status("Beta", CertificateStatus::Valid));
+        assert!(model.set_certificate_status("Beta", CertificateStatus::Valid, UiLanguage::En));
         assert!(!model.is_verifying("Beta"), "the pending flag clears");
         assert_eq!(
             model.app("Beta").map(|app| app.certificate_status),
@@ -2208,7 +2321,7 @@ mod tests {
             model.revision, before,
             "an in-place update must not invalidate the ordered view"
         );
-        assert!(!model.set_certificate_status("Gone", CertificateStatus::Valid));
+        assert!(!model.set_certificate_status("Gone", CertificateStatus::Valid, UiLanguage::En));
     }
 
     #[test]
@@ -2219,7 +2332,7 @@ mod tests {
             signer: Some("Contoso Ltd".to_owned()),
             catalog_signed: true,
         };
-        assert!(model.set_certificate_status("Beta", info));
+        assert!(model.set_certificate_status("Beta", info, UiLanguage::En));
         let beta = model.app("Beta").expect("fixture app");
         assert_eq!(beta.certificate_signer.as_deref(), Some("Contoso Ltd"));
         assert!(beta.certificate_catalog_signed);
@@ -2231,13 +2344,14 @@ mod tests {
                 signer: Some("Contoso Ltd".to_owned()),
                 catalog_signed: true,
             },
+            UiLanguage::En
         ));
         let beta = model.app("Beta").expect("fixture app");
         assert_eq!(beta.certificate_status, CertificateStatus::Tampered);
         assert_eq!(beta.certificate_signer.as_deref(), Some("Contoso Ltd"));
         assert!(beta.certificate_catalog_signed);
 
-        assert!(model.set_certificate_status("Beta", CertificateStatus::Unsigned));
+        assert!(model.set_certificate_status("Beta", CertificateStatus::Unsigned, UiLanguage::En));
         let beta = model.app("Beta").expect("fixture app");
         assert_eq!(beta.certificate_signer, None);
         assert!(!beta.certificate_catalog_signed);
@@ -2247,19 +2361,19 @@ mod tests {
     fn certificate_status_recompute_honors_unsigned_only_filter() {
         let mut model = model();
         model.filters.unsigned_only = true;
-        model.recompute();
+        model.recompute(UiLanguage::En);
         // Both fixture apps start Unchecked, so the unsigned-only view is empty.
         assert_eq!(model.visible_count(), 0);
 
-        assert!(model.set_certificate_status("Beta", CertificateStatus::Unsigned));
+        assert!(model.set_certificate_status("Beta", CertificateStatus::Unsigned, UiLanguage::En));
         assert_eq!(model.visible_count(), 1);
         assert_eq!(visible_ids(&model), vec!["Beta"]);
 
-        assert!(model.set_certificate_status("Alpha", CertificateStatus::Unsigned));
+        assert!(model.set_certificate_status("Alpha", CertificateStatus::Unsigned, UiLanguage::En));
         assert_eq!(visible_ids(&model), vec!["Alpha", "Beta"]);
 
         // Leaving Unsigned drops the app back out of the view.
-        assert!(model.set_certificate_status("Beta", CertificateStatus::Valid));
+        assert!(model.set_certificate_status("Beta", CertificateStatus::Valid, UiLanguage::En));
         assert_eq!(visible_ids(&model), vec!["Alpha"]);
     }
 
@@ -2278,10 +2392,10 @@ mod tests {
             key: SortKey::Certificate,
             ascending: true,
         };
-        model.recompute();
+        model.recompute(UiLanguage::En);
         assert_eq!(visible_ids(&model), vec!["Alpha", "Beta"]);
 
-        assert!(model.set_certificate_status("Beta", CertificateStatus::Valid));
+        assert!(model.set_certificate_status("Beta", CertificateStatus::Valid, UiLanguage::En));
         assert_eq!(
             visible_ids(&model),
             vec!["Beta", "Alpha"],
@@ -2303,12 +2417,12 @@ mod tests {
         for app in &mut apps {
             app.install_location = Some(PathBuf::from(format!(r"C:\Apps\{}", app.id)));
         }
-        model.set_apps(apps);
+        model.set_apps(apps, UiLanguage::En);
         model.sort = SortSpec {
             key: SortKey::Boot,
             ascending: true,
         };
-        model.recompute();
+        model.recompute(UiLanguage::En);
         let entry = |name: &str, app: &str, enabled: bool| {
             StartupEntry::new(
                 name,
@@ -2324,7 +2438,10 @@ mod tests {
             entry("enabled-one", "enabled", true),
             entry("enabled-two", "enabled", true),
         ];
-        model.set_startup_links(StartupLinkIndex::build(&entries, model.install_owners()));
+        model.set_startup_links(
+            StartupLinkIndex::build(&entries, model.install_owners(), UiLanguage::En),
+            UiLanguage::En,
+        );
         assert_eq!(
             visible_ids(&model),
             vec!["enabled", "disabled", "none"],
@@ -2336,8 +2453,8 @@ mod tests {
     fn refresh_drops_verifying_and_anchor_state_for_vanished_apps() {
         let mut model = model();
         model.mark_verifying("Beta");
-        model.toggle_selection("Beta");
-        model.set_apps(vec![app("Alpha")]);
+        model.toggle_selection("Beta", UiLanguage::En);
+        model.set_apps(vec![app("Alpha")], UiLanguage::En);
         assert!(!model.is_verifying("Beta"));
         assert_eq!(model.anchor, None);
     }
@@ -2433,9 +2550,11 @@ mod tests {
         let alpha = id_of(&model, "Alpha");
 
         // The search, the chips and the hidden flag each hide the app on their own.
-        model.set_search("beta".into());
+        model.set_search("beta".into(), UiLanguage::En);
         assert!(model.row_index(&alpha).is_none());
-        let outcome = model.reveal(&alpha).expect("revealed while filtered");
+        let outcome = model
+            .reveal(&alpha, UiLanguage::En)
+            .expect("revealed while filtered");
         assert!(outcome.adjusted_filters);
         assert!(model.search.is_empty());
         assert_eq!(model.filters.active_count(), 0);
@@ -2443,9 +2562,11 @@ mod tests {
         assert!(model.row_index(&alpha).is_some());
 
         // A hidden app is unhidden by the same jump.
-        model.hide_apps(std::slice::from_ref(&alpha));
+        model.hide_apps(std::slice::from_ref(&alpha), UiLanguage::En);
         assert!(model.row_index(&alpha).is_none());
-        let outcome = model.reveal(&alpha).expect("revealed while hidden");
+        let outcome = model
+            .reveal(&alpha, UiLanguage::En)
+            .expect("revealed while hidden");
         assert!(outcome.adjusted_filters);
         assert!(model.row_index(&alpha).is_some());
         assert!(!model.is_hidden(&alpha));
@@ -2455,9 +2576,9 @@ mod tests {
     #[test]
     fn reveal_reports_an_app_the_last_scan_dropped() {
         let mut model = model();
-        model.set_search("alpha".into());
+        model.set_search("alpha".into(), UiLanguage::En);
         let before = model.search.clone();
-        assert!(model.reveal("gone:1").is_none());
+        assert!(model.reveal("gone:1", UiLanguage::En).is_none());
         assert_eq!(model.search, before, "a dead end must not clear the view");
         assert_eq!(model.focused, None);
     }
@@ -2472,13 +2593,15 @@ mod tests {
         model.filters.sources = vec![AppSource::Msi];
         model.filters.drives = vec!['Z'];
         model.filters.unsigned_only = true;
-        model.toggle_selection("Beta");
+        model.toggle_selection("Beta", UiLanguage::En);
         model.selected_only = true;
-        model.set_search("no-such-app".into());
-        model.recompute();
+        model.set_search("no-such-app".into(), UiLanguage::En);
+        model.recompute(UiLanguage::En);
         assert!(model.row_index(&alpha).is_none());
 
-        let outcome = model.reveal(&alpha).expect("Alpha can be revealed");
+        let outcome = model
+            .reveal(&alpha, UiLanguage::En)
+            .expect("Alpha can be revealed");
         assert!(outcome.adjusted_filters);
         assert!(model.search.is_empty());
         assert!(model.filters.sources.is_empty());
@@ -2496,7 +2619,9 @@ mod tests {
             "unrelated filters stay exactly as the user set them"
         );
         assert_eq!(model.focused.as_deref(), Some(alpha.as_str()));
-        let again = model.reveal(&alpha).expect("already visible");
+        let again = model
+            .reveal(&alpha, UiLanguage::En)
+            .expect("already visible");
         assert!(!again.adjusted_filters);
     }
 
@@ -2507,7 +2632,7 @@ mod tests {
         game.install_location = Some(PathBuf::from(r"C:\Games\Game"));
         let mut launcher = app("Launcher");
         launcher.install_location = Some(PathBuf::from(r"C:\Games"));
-        model.set_apps(vec![launcher, game.clone()]);
+        model.set_apps(vec![launcher, game.clone()], UiLanguage::En);
 
         // The nested root wins, and a quoted command with arguments still resolves.
         let owner = model
@@ -2525,20 +2650,32 @@ mod tests {
     #[test]
     fn background_signature_updates_in_place_respects_filters_and_keeps_anchor() {
         let mut model = AppListModel::default();
-        model.set_apps(vec![app("Alpha"), app("Beta")]);
+        model.set_apps(vec![app("Alpha"), app("Beta")], UiLanguage::En);
         model.focus("Alpha");
-        model.toggle_selection("Beta");
+        model.toggle_selection("Beta", UiLanguage::En);
         model.mark_verifying("Alpha");
         let before = model.revision;
 
-        assert!(!model.apply_background_signature("missing", CertificateStatus::Valid));
+        assert!(!model.apply_background_signature(
+            "missing",
+            CertificateStatus::Valid,
+            UiLanguage::En
+        ));
         assert!(
-            !model.apply_background_signature("Alpha", CertificateStatus::Unchecked),
+            !model.apply_background_signature(
+                "Alpha",
+                CertificateStatus::Unchecked,
+                UiLanguage::En
+            ),
             "unchanged status is a no-op"
         );
         assert_eq!(model.revision, before);
 
-        assert!(model.apply_background_signature("Alpha", CertificateStatus::Valid));
+        assert!(model.apply_background_signature(
+            "Alpha",
+            CertificateStatus::Valid,
+            UiLanguage::En
+        ));
         let alpha = model.app("Alpha").unwrap();
         assert_eq!(alpha.certificate_status, CertificateStatus::Valid);
         assert_eq!(model.revision, before + 1);
@@ -2551,10 +2688,14 @@ mod tests {
         // With the Unsigned filter active, a background Unsigned result makes the
         // app visible and prunes selection/focus that the new view excludes.
         model.filters.unsigned_only = true;
-        model.recompute();
+        model.recompute(UiLanguage::En);
         assert_eq!(model.visible_count(), 0);
         model.focus("Alpha");
-        assert!(model.apply_background_signature("Beta", CertificateStatus::Unsigned));
+        assert!(model.apply_background_signature(
+            "Beta",
+            CertificateStatus::Unsigned,
+            UiLanguage::En
+        ));
         assert_eq!(
             model
                 .filtered_indices
@@ -2579,15 +2720,15 @@ mod tests {
             )]
         };
         let mut model = AppListModel::default();
-        model.set_apps(vec![app("Alpha"), app("Beta")]);
-        model.toggle_selection("Alpha");
+        model.set_apps(vec![app("Alpha"), app("Beta")], UiLanguage::En);
+        model.toggle_selection("Alpha", UiLanguage::En);
         model.focus("Beta");
         model.anchor = Some("Alpha".to_owned());
         assert!(!model.has_sized());
         assert_eq!(model.size_text(0), "—");
         let before = model.revision;
 
-        assert!(model.apply_storage(measure("Alpha", 2048)));
+        assert!(model.apply_storage(measure("Alpha", 2048), UiLanguage::En));
         assert_eq!(model.size_text(0), format_size(Some(2048)));
         assert!(model.has_sized());
         assert_eq!(model.sized_visible(), 1);
@@ -2596,16 +2737,16 @@ mod tests {
         assert!(model.selected.contains("Alpha"));
         assert_eq!(model.focused.as_deref(), Some("Beta"));
         assert_eq!(model.anchor.as_deref(), Some("Alpha"));
-        assert!(!model.apply_storage(measure("Alpha", 2048)));
-        assert!(!model.apply_storage(measure("missing", 10)));
+        assert!(!model.apply_storage(measure("Alpha", 2048), UiLanguage::En));
+        assert!(!model.apply_storage(measure("missing", 10), UiLanguage::En));
 
         // Sorting by Size re-runs recompute (reorder) without losing selection.
         model.sort = SortSpec {
             key: SortKey::Size,
             ascending: true,
         };
-        model.recompute();
-        assert!(model.apply_storage(measure("Beta", 4096)));
+        model.recompute(UiLanguage::En);
+        assert!(model.apply_storage(measure("Beta", 4096), UiLanguage::En));
         assert_eq!(
             model
                 .filtered_indices
@@ -2628,17 +2769,21 @@ mod tests {
         use crate::state::table_prefs::GroupBy;
 
         let mut model = AppListModel::default();
-        model.set_apps(vec![
-            app("Alpha"),
-            app("Beta"),
-            AppEntry::new("Gamma", "Gamma", AppSource::Msi),
-        ]);
+        model.set_apps(
+            vec![
+                app("Alpha"),
+                app("Beta"),
+                AppEntry::new("Gamma", "Gamma", AppSource::Msi),
+            ],
+            UiLanguage::En,
+        );
         let leaves = |model: &AppListModel, collapsed: &BTreeSet<String>| -> Vec<usize> {
             flatten(
                 &model.apps,
                 &model.filtered_indices,
                 GroupBy::Source,
                 collapsed,
+                UiLanguage::En,
             )
             .into_iter()
             .filter_map(|row| match row {
@@ -2662,7 +2807,7 @@ mod tests {
         model.anchor = Some("Alpha".to_owned());
         model.selected.clear();
         assert_eq!(
-            model.extend_selection_in(&expanded, "Gamma"),
+            model.extend_selection_in(&expanded, "Gamma", UiLanguage::En),
             RangeSelection::Range
         );
         assert_eq!(
@@ -2682,7 +2827,7 @@ mod tests {
 
         // Ctrl+A still selects every filtered app, including collapsed ones.
         model.selected.clear();
-        model.select_all_filtered();
+        model.select_all_filtered(UiLanguage::En);
         assert_eq!(model.selected.len(), 3);
     }
 
@@ -2694,21 +2839,24 @@ mod tests {
         alpha.install_location = Some(PathBuf::from(r"C:\Tools\Alpha"));
         let mut beta = app("Beta");
         beta.publisher = Some("Bravo".into());
-        model.set_apps(vec![alpha, beta]);
-        model.select_only("Alpha");
+        model.set_apps(vec![alpha, beta], UiLanguage::En);
+        model.select_only("Alpha", UiLanguage::En);
         model.focus("Alpha");
 
-        model.set_search_options(SearchOptions {
-            field: SearchField::Name,
-            mode: SearchMode::Regex,
-            invert: false,
-        });
-        model.set_search("^alp".into());
+        model.set_search_options(
+            SearchOptions {
+                field: SearchField::Name,
+                mode: SearchMode::Regex,
+                invert: false,
+            },
+            UiLanguage::En,
+        );
+        model.set_search("^alp".into(), UiLanguage::En);
         assert!(model.search_error.is_none());
         assert_eq!(model.visible_count(), 1);
         assert_eq!(model.row_app(0).unwrap().id, "Alpha");
 
-        model.set_search("(".into());
+        model.set_search("(".into(), UiLanguage::En);
         assert!(
             model
                 .search_error
@@ -2723,7 +2871,7 @@ mod tests {
         assert!(model.selected.contains("Alpha"));
         assert_eq!(model.focused.as_deref(), Some("Alpha"));
 
-        model.set_search(String::new());
+        model.set_search(String::new(), UiLanguage::En);
         assert!(model.search_error.is_none(), "clearing resets the error");
         assert_eq!(model.visible_count(), 2);
     }
@@ -2732,13 +2880,16 @@ mod tests {
     fn invalid_regex_without_a_prior_valid_query_keeps_every_row() {
         let mut model = model();
         let baseline = model.visible_count();
-        model.select_only("Alpha");
-        model.set_search_options(SearchOptions {
-            field: SearchField::Name,
-            mode: SearchMode::Regex,
-            invert: false,
-        });
-        model.set_search("(".into());
+        model.select_only("Alpha", UiLanguage::En);
+        model.set_search_options(
+            SearchOptions {
+                field: SearchField::Name,
+                mode: SearchMode::Regex,
+                invert: false,
+            },
+            UiLanguage::En,
+        );
+        model.set_search("(".into(), UiLanguage::En);
         assert!(model.search_error.is_some());
         assert_eq!(model.visible_count(), baseline);
         assert!(model.selected.contains("Alpha"));
@@ -2747,14 +2898,17 @@ mod tests {
     #[test]
     fn search_option_changes_recompile_and_bump_revision_for_flat_rows_cache() {
         let mut model = model();
-        model.set_search("Alpha".into());
+        model.set_search("Alpha".into(), UiLanguage::En);
         assert_eq!(model.visible_count(), 1);
         let before = model.revision;
-        model.set_search_options(SearchOptions {
-            field: SearchField::Any,
-            mode: SearchMode::Contains,
-            invert: true,
-        });
+        model.set_search_options(
+            SearchOptions {
+                field: SearchField::Any,
+                mode: SearchMode::Contains,
+                invert: true,
+            },
+            UiLanguage::En,
+        );
         assert!(
             model.revision > before,
             "options must invalidate derived caches"
@@ -2768,12 +2922,14 @@ mod tests {
     fn force_block_reason_names_the_refusal_category() {
         let mut store = AppEntry::new("store", "Store App", AppSource::AppX);
         store.install_location = Some(PathBuf::from(r"C:\Apps\Store"));
-        let reason = super::force_block_reason(&store, false).expect("Store apps are blocked");
+        let reason = super::force_block_reason(&store, false, UiLanguage::En)
+            .expect("Store apps are blocked");
         assert!(reason.contains("Store/AppX"), "{reason}");
         let mut registry = app("Plain");
         registry.install_location = Some(PathBuf::from(r"C:\Apps\Plain"));
-        assert!(super::force_block_reason(&registry, false).is_none());
-        let protected = super::force_block_reason(&registry, true).expect("protected is blocked");
+        assert!(super::force_block_reason(&registry, false, UiLanguage::En).is_none());
+        let protected = super::force_block_reason(&registry, true, UiLanguage::En)
+            .expect("protected is blocked");
         assert!(protected.contains("protected"), "{protected}");
     }
 
@@ -2782,21 +2938,24 @@ mod tests {
         use crate::state::filters::AppTag;
 
         let mut model = model();
-        model.load_tags(BTreeMap::from([
-            ("Beta".to_string(), BTreeSet::from([AppTag::Safe])),
-            ("Alpha".to_string(), BTreeSet::from([AppTag::Bloatware])),
-        ]));
+        model.load_tags(
+            BTreeMap::from([
+                ("Beta".to_string(), BTreeSet::from([AppTag::Safe])),
+                ("Alpha".to_string(), BTreeSet::from([AppTag::Bloatware])),
+            ]),
+            UiLanguage::En,
+        );
         model.filters.tag_filter = Some(AppTag::Bloatware);
-        model.recompute();
+        model.recompute(UiLanguage::En);
         assert_eq!(model.filters.active_count(), 1);
         assert_eq!(model.visible_count(), 1);
         assert_eq!(model.row_app(0).unwrap().id, "Alpha");
 
         model.filters.tag_filter = Some(AppTag::Caution);
-        model.recompute();
+        model.recompute(UiLanguage::En);
         assert_eq!(model.visible_count(), 0);
         model.filters.tag_filter = None;
-        model.recompute();
+        model.recompute(UiLanguage::En);
         assert_eq!(model.visible_count(), 2);
     }
 
@@ -2805,31 +2964,34 @@ mod tests {
         use crate::state::filters::AppTag;
 
         let mut model = AppListModel::default();
-        model.set_apps(vec![app("Alpha"), app("Beta"), app("Gamma")]);
+        model.set_apps(
+            vec![app("Alpha"), app("Beta"), app("Gamma")],
+            UiLanguage::En,
+        );
         model.filters.tag_filter = Some(AppTag::Safe);
-        model.recompute();
+        model.recompute(UiLanguage::En);
         assert_eq!(model.visible_count(), 0);
         assert_eq!(model.tag_count(AppTag::Safe), 0);
 
-        model.set_tags("Alpha", BTreeSet::from([AppTag::Safe]));
+        model.set_tags("Alpha", BTreeSet::from([AppTag::Safe]), UiLanguage::En);
         assert_eq!(model.visible_count(), 1);
         assert_eq!(model.row_app(0).unwrap().id, "Alpha");
         assert_eq!(model.tag_count(AppTag::Safe), 1);
         assert_eq!(model.tag_count(AppTag::Bloatware), 0);
 
-        model.set_tags("Beta", BTreeSet::from([AppTag::Caution]));
+        model.set_tags("Beta", BTreeSet::from([AppTag::Caution]), UiLanguage::En);
         assert_eq!(model.visible_count(), 1);
         assert_eq!(model.tag_count(AppTag::Safe), 1);
         assert_eq!(model.tag_count(AppTag::Caution), 1);
 
         // Tags survive a rescan: a fresh catalog with the same stable app id
         // still matches, while newly discovered untagged apps stay excluded.
-        model.set_apps(vec![app("Alpha"), app("Delta")]);
+        model.set_apps(vec![app("Alpha"), app("Delta")], UiLanguage::En);
         assert_eq!(model.visible_count(), 1);
         assert_eq!(model.row_app(0).unwrap().id, "Alpha");
         assert_eq!(model.tag_count(AppTag::Safe), 1);
 
-        model.set_tags("Alpha", BTreeSet::new());
+        model.set_tags("Alpha", BTreeSet::new(), UiLanguage::En);
         assert_eq!(model.visible_count(), 0);
         assert_eq!(model.tag_count(AppTag::Safe), 0);
     }
@@ -2848,62 +3010,80 @@ mod tests {
         vendor.publisher = Some("Publisher One".into());
         vendor.install_location = Some(PathBuf::from(r"C:\Apps\Vendor"));
         let mut model = AppListModel::default();
-        model.set_apps(vec![cafe, vendor]);
+        model.set_apps(vec![cafe, vendor], UiLanguage::En);
 
-        model.set_search("CAFÉ".into());
+        model.set_search("CAFÉ".into(), UiLanguage::En);
         assert_eq!(visible_ids(&model), vec!["cafe"]);
 
-        model.set_search_options(SearchOptions {
-            field: SearchField::Name,
-            mode: SearchMode::Exact,
-            invert: false,
-        });
-        model.set_search("CAFÉ SUITE".into());
+        model.set_search_options(
+            SearchOptions {
+                field: SearchField::Name,
+                mode: SearchMode::Exact,
+                invert: false,
+            },
+            UiLanguage::En,
+        );
+        model.set_search("CAFÉ SUITE".into(), UiLanguage::En);
         assert_eq!(visible_ids(&model), vec!["cafe"]);
-        model.set_search("ÉDITEUR".into());
+        model.set_search("ÉDITEUR".into(), UiLanguage::En);
         assert!(model.filtered_indices.is_empty());
 
-        model.set_search_options(SearchOptions {
-            field: SearchField::Publisher,
-            mode: SearchMode::Contains,
-            invert: false,
-        });
-        model.set_search("éditeur".into());
+        model.set_search_options(
+            SearchOptions {
+                field: SearchField::Publisher,
+                mode: SearchMode::Contains,
+                invert: false,
+            },
+            UiLanguage::En,
+        );
+        model.set_search("éditeur".into(), UiLanguage::En);
         assert_eq!(visible_ids(&model), vec!["cafe"]);
 
-        model.set_search_options(SearchOptions {
-            field: SearchField::Path,
-            mode: SearchMode::Contains,
-            invert: false,
-        });
-        model.set_search("café".into());
+        model.set_search_options(
+            SearchOptions {
+                field: SearchField::Path,
+                mode: SearchMode::Contains,
+                invert: false,
+            },
+            UiLanguage::En,
+        );
+        model.set_search("café".into(), UiLanguage::En);
         assert_eq!(visible_ids(&model), vec!["cafe"]);
 
-        model.set_search_options(SearchOptions {
-            field: SearchField::Registry,
-            mode: SearchMode::Contains,
-            invert: false,
-        });
-        model.set_search(r"software\éditeur".into());
+        model.set_search_options(
+            SearchOptions {
+                field: SearchField::Registry,
+                mode: SearchMode::Contains,
+                invert: false,
+            },
+            UiLanguage::En,
+        );
+        model.set_search(r"software\éditeur".into(), UiLanguage::En);
         assert_eq!(visible_ids(&model), vec!["cafe"]);
 
-        model.set_search_options(SearchOptions {
-            field: SearchField::Any,
-            mode: SearchMode::Regex,
-            invert: false,
-        });
-        model.set_search(r"^café\s+suite$".into());
+        model.set_search_options(
+            SearchOptions {
+                field: SearchField::Any,
+                mode: SearchMode::Regex,
+                invert: false,
+            },
+            UiLanguage::En,
+        );
+        model.set_search(r"^café\s+suite$".into(), UiLanguage::En);
         assert!(model.search_error.is_none());
         assert_eq!(visible_ids(&model), vec!["cafe"]);
 
-        model.set_search_options(SearchOptions {
-            field: SearchField::Any,
-            mode: SearchMode::Contains,
-            invert: true,
-        });
-        model.set_search("CAFÉ".into());
+        model.set_search_options(
+            SearchOptions {
+                field: SearchField::Any,
+                mode: SearchMode::Contains,
+                invert: true,
+            },
+            UiLanguage::En,
+        );
+        model.set_search("CAFÉ".into(), UiLanguage::En);
         assert_eq!(visible_ids(&model), vec!["vendor"]);
-        model.set_search("   ".into());
+        model.set_search("   ".into(), UiLanguage::En);
         assert_eq!(visible_ids(&model), vec!["cafe", "vendor"]);
     }
 
@@ -2912,57 +3092,60 @@ mod tests {
         let mut beta = app("Beta");
         beta.publisher = Some("Old Publisher".into());
         let mut model = AppListModel::default();
-        model.set_apps(vec![app("Alpha"), beta]);
-        model.set_search("old publisher".into());
+        model.set_apps(vec![app("Alpha"), beta], UiLanguage::En);
+        model.set_search("old publisher".into(), UiLanguage::En);
         assert_eq!(visible_ids(&model), vec!["Beta"]);
 
-        model.set_search("marker".into());
-        model.set_note("Beta", "fresh marker".into());
+        model.set_search("marker".into(), UiLanguage::En);
+        model.set_note("Beta", "fresh marker".into(), UiLanguage::En);
         assert_eq!(visible_ids(&model), vec!["Beta"]);
-        model.set_note("Beta", String::new());
+        model.set_note("Beta", String::new(), UiLanguage::En);
         assert!(model.filtered_indices.is_empty());
 
         // A rescan replaces the prepared index under the active query.
         let mut gamma = app("Gamma");
         gamma.publisher = Some("Fresh Marker".into());
-        model.set_apps(vec![gamma]);
+        model.set_apps(vec![gamma], UiLanguage::En);
         assert_eq!(visible_ids(&model), vec!["Gamma"]);
-        model.set_apps(vec![app("Delta")]);
+        model.set_apps(vec![app("Delta")], UiLanguage::En);
         assert!(model.filtered_indices.is_empty());
 
-        model.set_search(String::new());
+        model.set_search(String::new(), UiLanguage::En);
         let mut system = app("System");
         system.is_system_component = true;
-        model.set_apps(vec![app("Alpha"), system]);
+        model.set_apps(vec![app("Alpha"), system], UiLanguage::En);
         assert_eq!(visible_ids(&model), vec!["Alpha"]);
         model.filters.hide_system = false;
-        model.recompute();
+        model.recompute(UiLanguage::En);
         assert_eq!(visible_ids(&model), vec!["Alpha", "System"]);
         model.filters.hide_system = true;
-        model.recompute();
+        model.recompute(UiLanguage::En);
         assert_eq!(visible_ids(&model), vec!["Alpha"]);
 
-        model.set_hidden(BTreeSet::from(["Alpha".to_owned()]));
+        model.set_hidden(BTreeSet::from(["Alpha".to_owned()]), UiLanguage::En);
         assert!(model.filtered_indices.is_empty());
-        model.set_hidden(BTreeSet::new());
+        model.set_hidden(BTreeSet::new(), UiLanguage::En);
         assert_eq!(visible_ids(&model), vec!["Alpha"]);
     }
 
     #[test]
     fn search_ranks_quality_ahead_of_the_selected_sort_order() {
         let mut model = AppListModel::default();
-        model.set_apps(vec![
-            app("Xcode"),
-            app("Code"),
-            app("Visual Studio Code"),
-            app("Visual Studio Code Insiders"),
-        ]);
+        model.set_apps(
+            vec![
+                app("Xcode"),
+                app("Code"),
+                app("Visual Studio Code"),
+                app("Visual Studio Code Insiders"),
+            ],
+            UiLanguage::En,
+        );
         model.sort = SortSpec {
             key: SortKey::Name,
             ascending: true,
         };
-        model.recompute();
-        model.set_search("code".into());
+        model.recompute(UiLanguage::En);
+        model.set_search("code".into(), UiLanguage::En);
         assert_eq!(
             visible_ids(&model),
             vec![
@@ -2972,7 +3155,7 @@ mod tests {
                 "Xcode"
             ]
         );
-        model.set_search("vsc".into());
+        model.set_search("vsc".into(), UiLanguage::En);
         assert_eq!(
             visible_ids(&model),
             vec!["Visual Studio Code", "Visual Studio Code Insiders"]
@@ -2989,17 +3172,17 @@ mod tests {
             })
             .collect();
         let mut model = AppListModel::default();
-        model.set_apps(apps);
+        model.set_apps(apps, UiLanguage::En);
         let start = std::time::Instant::now();
         for query in ["a", "ap", "app 14", "acme", "vsc"] {
-            model.set_search(query.into());
+            model.set_search(query.into(), UiLanguage::En);
         }
         let elapsed = start.elapsed();
         assert!(
             elapsed < std::time::Duration::from_secs(2),
             "filtering 1500 apps took {elapsed:?}"
         );
-        model.set_search("app 1499".into());
+        model.set_search("app 1499".into(), UiLanguage::En);
         assert_eq!(model.visible_count(), 1);
         assert_eq!(
             model.apps[model.filtered_indices[0]].display_name,

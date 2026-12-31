@@ -11,6 +11,7 @@ use egui::{
 };
 use rbu_core::AppEntry;
 
+use crate::i18n::{self, TextKey, UiLanguage};
 use crate::state::view_model::{format_size, AppListModel};
 use crate::theme;
 use crate::ui::{app_icon, fluent_checkbox, focus_ring, ghost_button, hairline};
@@ -72,6 +73,7 @@ pub fn show(
     model: &AppListModel,
     icons: &mut IconCache,
     requests: &Sender<IconRequest>,
+    lang: UiLanguage,
 ) -> Option<SelectedPopoverAction> {
     if !state.open {
         return None;
@@ -126,20 +128,32 @@ pub fn show(
                     ui.horizontal(|ui| {
                         ui.set_min_width(content_width);
                         ui.label(
-                            theme::semibold(format!("Selected apps ({count})"), 13.0)
-                                .color(tokens.text),
+                            theme::semibold(
+                                i18n::fill(
+                                    lang,
+                                    TextKey::SelectedSelectedApps,
+                                    &[("count", &count.to_string())],
+                                ),
+                                13.0,
+                            )
+                            .color(tokens.text),
                         );
                         ui.add_space(2.0);
                         ui.label(
-                            RichText::new(format!("{} on disk", format_size(Some(total))))
-                                .size(11.0)
-                                .color(tokens.text_muted),
+                            RichText::new(i18n::fill(
+                                lang,
+                                TextKey::SelectedOnDisk,
+                                &[("0", &(format_size(Some(total))).to_string())],
+                            ))
+                            .size(11.0)
+                            .color(tokens.text_muted),
                         );
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            if ghost_button(ui, "Clear all")
-                                .on_hover_text(
-                                    "Clear every selected app, including off-filter apps",
-                                )
+                            if ghost_button(ui, i18n::t(lang, TextKey::CommonClearAll))
+                                .on_hover_text(i18n::t(
+                                    lang,
+                                    TextKey::SelectedClearEverySelectedAppIncludingOffFilter,
+                                ))
                                 .clicked()
                             {
                                 action = Some(SelectedPopoverAction::ClearAll);
@@ -160,7 +174,7 @@ pub fn show(
                             ui.set_width(content_width);
                             for &app in &selected[range] {
                                 if let Some(row_action) =
-                                    selected_row(ui, app, model, icons, requests)
+                                    selected_row(ui, app, model, icons, requests, lang)
                                 {
                                     action = Some(row_action);
                                 }
@@ -170,7 +184,7 @@ pub fn show(
                     ui.add_space(4.0);
                     hairline(ui, tokens.hairline);
                     ui.add_space(4.0);
-                    footer(ui, model, &tokens, content_width, &mut action);
+                    footer(ui, model, &tokens, content_width, &mut action, lang);
                 })
                 .inner
         });
@@ -200,6 +214,7 @@ fn footer(
     tokens: &theme::Tokens,
     content_width: f32,
     action: &mut Option<SelectedPopoverAction>,
+    lang: UiLanguage,
 ) {
     let checked = model.selected_only;
     let fill = if checked {
@@ -214,7 +229,12 @@ fn footer(
         .show(ui, |ui| {
             ui.set_min_width((content_width - 8.0).max(0.0));
             ui.horizontal(|ui| {
-                let checkbox = fluent_checkbox(ui, checked, false, "Show selected only");
+                let checkbox = fluent_checkbox(
+                    ui,
+                    checked,
+                    false,
+                    i18n::t(lang, TextKey::SelectedShowSelectedOnly),
+                );
                 let text_color = if checked {
                     tokens.accent_text
                 } else {
@@ -222,7 +242,7 @@ fn footer(
                 };
                 let label = ui.add(
                     egui::Button::new(
-                        RichText::new("Show selected only")
+                        RichText::new(i18n::t(lang, TextKey::SelectedShowSelectedOnly))
                             .size(12.0)
                             .color(text_color),
                     )
@@ -232,9 +252,9 @@ fn footer(
                 focus_ring(ui, &label, 4);
                 let clicked = checkbox.clicked() || label.clicked();
                 let _ = checkbox.union(label).on_hover_text(if checked {
-                    "Showing only selected apps · click to show all apps"
+                    i18n::t(lang, TextKey::SelectedShowingOnlySelectedAppsClickToShow)
                 } else {
-                    "Show only selected apps for this session"
+                    i18n::t(lang, TextKey::SelectedShowOnlySelectedAppsForThisSession)
                 });
                 if clicked {
                     *action = Some(SelectedPopoverAction::SetSelectedOnly(!checked));
@@ -249,6 +269,7 @@ fn selected_row(
     model: &AppListModel,
     icons: &mut IconCache,
     requests: &Sender<IconRequest>,
+    lang: UiLanguage,
 ) -> Option<SelectedPopoverAction> {
     let tokens = *theme::tokens(ui);
     let row_width = ui.available_width();
@@ -303,7 +324,7 @@ fn selected_row(
             .response
             .on_hover_text(&app.display_name);
         if filtered {
-            filtered_badge(&mut row_ui, badge_width);
+            filtered_badge(&mut row_ui, badge_width, lang);
         }
         // Fixed-width, right-pinned size slot: every row's size ends on the
         // same right edge regardless of the name column's content width.
@@ -311,9 +332,17 @@ fn selected_row(
             row_ui.allocate_exact_size(Vec2::new(SIZE_COLUMN_WIDTH, 20.0), Sense::hover());
         let size_text = format_size(app.footprint_bytes());
         let size_tooltip = if app.disk_usage.is_some() {
-            format!("{size_text} private disk use including matched data")
+            i18n::fill(
+                lang,
+                TextKey::SelectedPrivateDiskUseIncludingMatchedData,
+                &[("size_text", &size_text.to_string())],
+            )
         } else {
-            format!("{size_text} estimated size")
+            i18n::fill(
+                lang,
+                TextKey::HistoryEstimatedSize,
+                &[("0", &size_text.to_string())],
+            )
         };
         let size_galley =
             row_ui
@@ -333,25 +362,32 @@ fn selected_row(
             WidgetInfo::labeled(
                 WidgetType::Button,
                 true,
-                format!("Focus {} in Inspector", app.display_name),
+                i18n::fill(
+                    lang,
+                    TextKey::SelectedFocusInInspector,
+                    &[("0", &(app.display_name).to_string())],
+                ),
             )
         });
-        let response =
-            response.on_hover_text(format!("Show {} in the Inspector", app.display_name));
+        let response = response.on_hover_text(i18n::fill(
+            lang,
+            TextKey::SelectedShowInTheInspector,
+            &[("0", &(app.display_name).to_string())],
+        ));
         if response.clicked() {
             action = Some(SelectedPopoverAction::Focus(app.id.clone()));
         }
-        if remove_button(ui, &app.display_name).clicked() {
+        if remove_button(ui, &app.display_name, lang).clicked() {
             action = Some(SelectedPopoverAction::Deselect(app.id.clone()));
         }
     });
     action
 }
 
-fn filtered_badge(ui: &mut Ui, width: f32) {
+fn filtered_badge(ui: &mut Ui, width: f32, lang: UiLanguage) {
     let tokens = *theme::tokens(ui);
     let galley = ui.painter().layout_no_wrap(
-        "Filtered".to_owned(),
+        i18n::t(lang, TextKey::SelectedFiltered).to_owned(),
         FontId::new(10.0, theme::semibold_family()),
         tokens.text_muted,
     );
@@ -372,11 +408,20 @@ fn filtered_badge(ui: &mut Ui, width: f32) {
         galley,
         tokens.text_muted,
     );
-    response.widget_info(|| WidgetInfo::labeled(WidgetType::Label, true, "Filtered"));
-    response.on_hover_text("Hidden by the current search or filters");
+    response.widget_info(|| {
+        WidgetInfo::labeled(
+            WidgetType::Label,
+            true,
+            i18n::t(lang, TextKey::SelectedFiltered),
+        )
+    });
+    response.on_hover_text(i18n::t(
+        lang,
+        TextKey::SelectedHiddenByTheCurrentSearchOrFilters,
+    ));
 }
 
-fn remove_button(ui: &mut Ui, app_name: &str) -> egui::Response {
+fn remove_button(ui: &mut Ui, app_name: &str, lang: UiLanguage) -> egui::Response {
     let tokens = *theme::tokens(ui);
     let (rect, response) =
         ui.allocate_exact_size(Vec2::new(REMOVE_BUTTON_WIDTH, ROW_HEIGHT), Sense::click());
@@ -403,14 +448,23 @@ fn remove_button(ui: &mut Ui, app_name: &str) -> egui::Response {
     );
     focus_ring(ui, &response, 5);
     response.widget_info(|| {
-        WidgetInfo::labeled(WidgetType::Button, true, format!("Deselect {app_name}"))
+        WidgetInfo::labeled(
+            WidgetType::Button,
+            true,
+            i18n::fill(lang, TextKey::SelectedDeselect, &[("app_name", app_name)]),
+        )
     });
-    response.on_hover_text(format!("Deselect {app_name}"))
+    response.on_hover_text(i18n::fill(
+        lang,
+        TextKey::SelectedDeselect,
+        &[("app_name", app_name)],
+    ))
 }
 
 #[cfg(test)]
 mod tests {
     use super::{show, SelectedPopoverAction, SelectedPopoverState, POPOVER_WIDTH};
+    use crate::i18n::UiLanguage;
     use crate::state::settings::ThemeSetting;
     use crate::state::view_model::AppListModel;
     use crate::test_support::THEMES;
@@ -428,13 +482,16 @@ mod tests {
 
     fn model() -> AppListModel {
         let mut model = AppListModel::default();
-        model.set_apps(vec![
-            app("Alpha", "Alpha", 1_024),
-            app("Beta", "Beta", 3_072),
-            app("Gamma", "Gamma", 8_192),
-        ]);
-        model.toggle_selection("Alpha");
-        model.toggle_selection("Beta");
+        model.set_apps(
+            vec![
+                app("Alpha", "Alpha", 1_024),
+                app("Beta", "Beta", 3_072),
+                app("Gamma", "Gamma", 8_192),
+            ],
+            UiLanguage::En,
+        );
+        model.toggle_selection("Alpha", UiLanguage::En);
+        model.toggle_selection("Beta", UiLanguage::En);
         model
     }
 
@@ -505,7 +562,7 @@ mod tests {
             };
             let mut action = None;
             let full = ctx.run_ui(input, |_ui| {
-                action = show(&popup_ctx, state, model, icons, requests);
+                action = show(&popup_ctx, state, model, icons, requests, UiLanguage::En);
             });
             (action, flatten_shapes(&full.shapes))
         }
@@ -584,7 +641,7 @@ mod tests {
             let dark = theme_setting == ThemeSetting::Dark;
             let tokens = theme::tokens_for(dark);
             let mut harness = Harness::new(theme_setting, model());
-            harness.model.set_search("beta".into());
+            harness.model.set_search("beta".into(), UiLanguage::En);
             let (action, shapes) = harness.frame(Vec::new());
             assert!(action.is_none());
             let text = labels(&shapes);
@@ -641,16 +698,16 @@ mod tests {
             action,
             Some(SelectedPopoverAction::Deselect("Alpha".into()))
         );
-        harness.model.deselect("Alpha");
+        harness.model.deselect("Alpha", UiLanguage::En);
         assert_eq!(harness.model.selected_count(), 1);
         assert!(harness.model.selected.contains("Beta"));
-        harness.model.set_selected_only(true);
+        harness.model.set_selected_only(true, UiLanguage::En);
 
         let (_, shapes) = harness.frame(Vec::new());
         let clear = label_positions(&shapes, "Clear all");
         let action = harness.click_at(clear[0].center());
         assert_eq!(action, Some(SelectedPopoverAction::ClearAll));
-        harness.model.clear_selection();
+        harness.model.clear_selection(UiLanguage::En);
         assert!(!harness.model.selected_only);
         assert_eq!(harness.model.visible_count(), 3);
         let (action, _) = harness.frame(Vec::new());
@@ -677,7 +734,7 @@ mod tests {
         let toggle = label_positions(&shapes, "Show selected only");
         let action = harness.click_at(toggle[0].center());
         assert_eq!(action, Some(SelectedPopoverAction::SetSelectedOnly(true)));
-        harness.model.set_selected_only(true);
+        harness.model.set_selected_only(true, UiLanguage::En);
         assert!(harness.model.selected_only);
         assert_eq!(harness.model.visible_count(), 2);
 
@@ -685,7 +742,7 @@ mod tests {
         let toggle = label_positions(&shapes, "Show selected only");
         let action = harness.click_at(toggle[0].center());
         assert_eq!(action, Some(SelectedPopoverAction::SetSelectedOnly(false)));
-        harness.model.set_selected_only(false);
+        harness.model.set_selected_only(false, UiLanguage::En);
         assert!(!harness.model.selected_only);
         assert_eq!(harness.model.visible_count(), 3);
     }
@@ -693,7 +750,7 @@ mod tests {
     #[test]
     fn deselecting_last_app_auto_clears_selected_only() {
         let mut harness = Harness::new(ThemeSetting::Light, model());
-        harness.model.set_selected_only(true);
+        harness.model.set_selected_only(true, UiLanguage::En);
         for expected in [
             SelectedPopoverAction::Deselect("Alpha".into()),
             SelectedPopoverAction::Deselect("Beta".into()),
@@ -703,7 +760,7 @@ mod tests {
             let action = harness.click_at(crosses[0].center());
             assert_eq!(action, Some(expected.clone()));
             if let SelectedPopoverAction::Deselect(id) = expected {
-                harness.model.deselect(&id);
+                harness.model.deselect(&id, UiLanguage::En);
             }
         }
         assert_eq!(harness.model.selected_count(), 0);
@@ -743,9 +800,9 @@ mod tests {
                 "Microsoft Visual C++ 2015-2022 Redistributable (x64)",
                 133_800_000,
             );
-            aligned.set_apps(vec![short, medium, long]);
+            aligned.set_apps(vec![short, medium, long], UiLanguage::En);
             for id in ["short", "medium", "long"] {
-                aligned.toggle_selection(id);
+                aligned.toggle_selection(id, UiLanguage::En);
             }
             let mut harness = Harness::new(theme_setting, aligned);
             let (_, shapes) = harness.frame(Vec::new());
@@ -776,9 +833,10 @@ mod tests {
             (0..5000)
                 .map(|i| app(&format!("id{i}"), &format!("Application {i}"), 1234))
                 .collect(),
+            UiLanguage::En,
         );
         model.selected = model.apps.iter().map(|app| app.id.clone()).collect();
-        model.recompute();
+        model.recompute(UiLanguage::En);
         let mut harness = Harness::new(THEMES[0], model);
         crate::test_support::measure_frames(|| harness.frame(Vec::new()).1.len());
     }

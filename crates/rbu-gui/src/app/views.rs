@@ -1,12 +1,14 @@
 //! Workspace routing: the central panel, the app table, the Hidden header,
 //! warnings, the footprint strip, and the inspector.
 
+use crate::i18n::{self, TextKey, UiLanguage};
+
 use super::*;
 
-fn tag_empty_state(tag: crate::state::filters::AppTag) -> (String, &'static str) {
+fn tag_empty_state(tag: crate::state::filters::AppTag, lang: UiLanguage) -> (String, &'static str) {
     (
-        format!("No apps tagged as {} yet", tag.label()),
-        "Right-click any app or open the Inspector to add Safe, Bloatware, or Caution tags.",
+        i18n::name(lang, TextKey::ViewsNoAppsTaggedAsYet, tag.label(lang)),
+        i18n::t(lang, TextKey::ViewsRightClickAnyAppOrOpenThe),
     )
 }
 
@@ -60,6 +62,7 @@ impl RbuApp {
                 self.elevated,
                 self.model.dead_registry_ids(),
                 Some((&mut self.icons, &self.icon_service.requests)),
+                self.language,
             );
             if output.restart {
                 self.restart_elevated();
@@ -93,7 +96,13 @@ impl RbuApp {
                     sidebar_collapsed: self.sidebar_collapsed,
                 };
                 let ctx = ui.ctx().clone();
-                ui::startup::show(ui, &mut self.startup, &mut context, &mut actions);
+                ui::startup::show(
+                    ui,
+                    &mut self.startup,
+                    &mut context,
+                    &mut actions,
+                    self.language,
+                );
                 self.apply_startup_actions(&ctx, actions);
             }
         }
@@ -112,7 +121,11 @@ impl RbuApp {
             match action {
                 ui::startup::StartupAction::Copy { label, text } => {
                     ctx.copy_text(text);
-                    self.set_status(format!("Copied {label} to clipboard"));
+                    self.set_status(i18n::fill(
+                        self.language,
+                        TextKey::ActionsCopiedToClipboard,
+                        &[("label", &label.to_string())],
+                    ));
                 }
                 ui::startup::StartupAction::OpenLocation { command } => {
                     let _ = self
@@ -122,7 +135,10 @@ impl RbuApp {
                 ui::startup::StartupAction::GoToApp { app_id } => self.go_to_app(&app_id),
                 ui::startup::StartupAction::UninstallApp { app_id } => {
                     if self.scanning || self.startup.busy || self.startup.loading {
-                        self.set_status("Wait for the scan to finish before uninstalling");
+                        self.set_status(i18n::t(
+                            self.language,
+                            TextKey::ViewsWaitForTheScanToFinishBefore,
+                        ));
                     } else if !self.wizard.open && !self.model.is_protected(&app_id) {
                         if let Some(app) = self.model.app(&app_id) {
                             // Preserve the independent Applications selection on cancel.
@@ -174,6 +190,7 @@ impl RbuApp {
                             target_armed: self.target_drag_active,
                             selected_popover_open: self.selected_popover.is_open(),
                         },
+                        self.language,
                     )
                 })
                 .inner;
@@ -201,12 +218,13 @@ impl RbuApp {
             if toolbar.target_window {
                 if self.target_drag_active {
                     self.target_drag_active = false;
-                    self.set_status("Target Window cancelled");
+                    self.set_status(i18n::t(self.language, TextKey::CommonTargetWindowCancelled));
                 } else {
                     self.target_drag_active = true;
-                    self.set_status(
-                        "Target Window armed — move over a window and press Space, or drag and release",
-                    );
+                    self.set_status(i18n::t(
+                        self.language,
+                        TextKey::ViewsTargetWindowArmedMoveOverAWindow,
+                    ));
                 }
             }
             if toolbar.target_drag_started {
@@ -225,8 +243,8 @@ impl RbuApp {
         }
         let chips = self.model.filters.active_chips();
         if !chips.is_empty() {
-            let labels: Vec<String> = chips.iter().map(|chip| chip.label()).collect();
-            let bar = ui::active_filter_bar(ui, &labels);
+            let labels: Vec<String> = chips.iter().map(|chip| chip.label(self.language)).collect();
+            let bar = ui::active_filter_bar(ui, &labels, self.language);
             let mut changed = false;
             if let Some(index) = bar.dismissed {
                 if let Some(chip) = chips.get(index) {
@@ -239,7 +257,7 @@ impl RbuApp {
                 changed = true;
             }
             if changed {
-                self.model.recompute();
+                self.model.recompute(self.language);
                 self.settings_dirty = true;
             }
             ui.add_space(6.0);
@@ -250,7 +268,7 @@ impl RbuApp {
             ui.vertical_centered(|ui| {
                 ui.spinner();
                 ui.label(
-                    egui::RichText::new("Starting engine…")
+                    egui::RichText::new(i18n::t(self.language, TextKey::ViewsStartingEngine))
                         .size(12.0)
                         .color(tokens.text_muted),
                 );
@@ -265,11 +283,17 @@ impl RbuApp {
                 ui.vertical_centered(|ui| {
                     ui.spinner();
                     ui.label(
-                        egui::RichText::new("Scanning installed applications…")
-                            .size(12.0)
-                            .color(tokens.text_muted),
+                        egui::RichText::new(i18n::t(
+                            self.language,
+                            TextKey::ViewsScanningInstalledApplications,
+                        ))
+                        .size(12.0)
+                        .color(tokens.text_muted),
                     );
-                    if ui.button("Cancel scan").clicked() {
+                    if ui
+                        .button(i18n::t(self.language, TextKey::CommonCancelScan))
+                        .clicked()
+                    {
                         self.cancel_scan();
                     }
                 });
@@ -277,9 +301,9 @@ impl RbuApp {
             }
             if Self::empty_state(
                 ui,
-                "No applications found",
-                "The scan did not return any installed applications.",
-                "Rescan",
+                i18n::t(self.language, TextKey::ViewsNoApplicationsFound),
+                i18n::t(self.language, TextKey::ViewsTheScanDidNotReturnAnyInstalled),
+                i18n::t(self.language, TextKey::CommonRescan),
             ) {
                 self.request_rescan(true);
             }
@@ -288,9 +312,12 @@ impl RbuApp {
         if self.tab == Tab::Hidden && self.model.hidden_count() == 0 {
             if Self::empty_state(
                 ui,
-                "No hidden apps",
-                "Right-click any application or use the Inspector to hide it from the main list.",
-                "Back to Applications",
+                i18n::t(self.language, TextKey::ViewsNoHiddenApps),
+                i18n::t(
+                    self.language,
+                    TextKey::ViewsRightClickAnyApplicationOrUseThe,
+                ),
+                i18n::t(self.language, TextKey::ViewsBackToApplications),
             ) {
                 self.change_tab(Tab::Applications);
             }
@@ -299,10 +326,15 @@ impl RbuApp {
         if self.model.visible_count() == 0 {
             if let Some(tag) = self.model.filters.tag_filter {
                 if self.model.tag_count(tag) == 0 {
-                    let (title, body) = tag_empty_state(tag);
-                    if Self::empty_state(ui, &title, body, "Reset filters") {
+                    let (title, body) = tag_empty_state(tag, self.language);
+                    if Self::empty_state(
+                        ui,
+                        &title,
+                        body,
+                        i18n::t(self.language, TextKey::ViewsResetFilters),
+                    ) {
                         self.model.filters = Default::default();
-                        self.model.set_search(String::new());
+                        self.model.set_search(String::new(), self.language);
                         self.settings_dirty = true;
                     }
                     return;
@@ -310,12 +342,15 @@ impl RbuApp {
             }
             if Self::empty_state(
                 ui,
-                "No apps match these filters",
-                "Adjust the filters or clear the search to see more apps.",
-                "Reset filters",
+                i18n::t(self.language, TextKey::ViewsNoAppsMatchTheseFilters),
+                i18n::t(
+                    self.language,
+                    TextKey::ViewsAdjustTheFiltersOrClearTheSearch,
+                ),
+                i18n::t(self.language, TextKey::ViewsResetFilters),
             ) {
                 self.model.filters = Default::default();
-                self.model.set_search(String::new());
+                self.model.set_search(String::new(), self.language);
                 self.settings_dirty = true;
             }
             return;
@@ -331,13 +366,18 @@ impl RbuApp {
         if self.enrichment_active && !self.scanning && bar_rect.width() > 1.0 {
             ui.painter().rect_filled(bar_rect, 1.0, tokens.accent);
         }
-        let _ =
-            bar_response.on_hover_text("Checking signatures and folder sizes in the background");
+        let _ = bar_response.on_hover_text(i18n::t(
+            self.language,
+            TextKey::ViewsCheckingSignaturesAndFolderSizesInThe,
+        ));
         if self.windows_features_loading || self.windows_updates_loading {
             let label = match (self.windows_features_loading, self.windows_updates_loading) {
-                (true, true) => "Loading Windows features and updates…",
-                (true, false) => "Loading Windows features…",
-                (false, true) => "Loading Windows updates…",
+                (true, true) => i18n::t(
+                    self.language,
+                    TextKey::ViewsLoadingWindowsFeaturesAndUpdates,
+                ),
+                (true, false) => i18n::t(self.language, TextKey::ViewsLoadingWindowsFeatures),
+                (false, true) => i18n::t(self.language, TextKey::ViewsLoadingWindowsUpdates),
                 (false, false) => "",
             };
             ui.horizontal(|ui| {
@@ -372,6 +412,7 @@ impl RbuApp {
                 flat_rows: Some(self.flat_rows.rows()),
             },
             &mut actions,
+            self.language,
         );
         let ctx = ui.ctx().clone();
         self.scroll_to_focused = None;
@@ -395,12 +436,19 @@ impl RbuApp {
             .map(|app| app.id.clone())
             .collect();
         ui.horizontal(|ui| {
-            ui.label(theme::semibold("Hidden apps", 13.0));
+            ui.label(theme::semibold(
+                i18n::t(self.language, TextKey::ViewsHiddenApps),
+                13.0,
+            ));
             ui.label(
                 egui::RichText::new(if hidden_count == 1 {
-                    "1 app".to_owned()
+                    i18n::t(self.language, TextKey::Views1App).to_owned()
                 } else {
-                    format!("{hidden_count} apps")
+                    i18n::fill(
+                        self.language,
+                        TextKey::TreemapApps,
+                        &[("0", &hidden_count.to_string())],
+                    )
                 })
                 .size(11.0)
                 .color(tokens.text_faint),
@@ -408,15 +456,22 @@ impl RbuApp {
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let selected = self.model.selected_count();
                 let label = if selected > 1 {
-                    format!("Unhide selected ({selected})")
+                    i18n::fill(
+                        self.language,
+                        TextKey::ViewsUnhideSelected,
+                        &[("selected", &selected.to_string())],
+                    )
                 } else {
-                    "Unhide selected".to_owned()
+                    i18n::t(self.language, TextKey::ViewsUnhideSelected2).to_owned()
                 };
                 let unhide_selected = ui
                     .add_enabled_ui(selected > 0, |ui| ui::secondary_button(ui, label))
                     .inner;
                 if unhide_selected
-                    .on_hover_text("Return the selected apps to Applications")
+                    .on_hover_text(i18n::t(
+                        self.language,
+                        TextKey::ViewsReturnTheSelectedAppsToApplications,
+                    ))
                     .clicked()
                 {
                     let ids: Vec<String> = self.model.selected.iter().cloned().collect();
@@ -424,11 +479,14 @@ impl RbuApp {
                 }
                 let unhide_all = ui
                     .add_enabled_ui(!all_hidden.is_empty(), |ui| {
-                        ui::ghost_button(ui, "Unhide all")
+                        ui::ghost_button(ui, i18n::t(self.language, TextKey::ViewsUnhideAll))
                     })
                     .inner;
                 if unhide_all
-                    .on_hover_text("Return every hidden app to Applications")
+                    .on_hover_text(i18n::t(
+                        self.language,
+                        TextKey::ViewsReturnEveryHiddenAppToApplications,
+                    ))
                     .clicked()
                 {
                     self.apply_unhide(all_hidden);
@@ -451,9 +509,13 @@ impl RbuApp {
             .inner_margin(egui::Margin::symmetric(10, 5))
             .show(ui, |ui| {
                 egui::CollapsingHeader::new(
-                    egui::RichText::new(format!("Warnings ({count})"))
-                        .size(12.0)
-                        .color(tokens.warning),
+                    egui::RichText::new(i18n::fill(
+                        self.language,
+                        TextKey::ViewsWarnings,
+                        &[("count", &count.to_string())],
+                    ))
+                    .size(12.0)
+                    .color(tokens.warning),
                 )
                 .default_open(false)
                 .show(ui, |ui| {
@@ -461,7 +523,14 @@ impl RbuApp {
                         ui.label(egui::RichText::new(warning).size(12.0).color(tokens.text));
                     }
                     for failure in &self.provider_failures {
-                        let warning = format!("{}: {}", failure.provider, failure.message);
+                        let warning = i18n::fill(
+                            self.language,
+                            TextKey::EventsText,
+                            &[
+                                ("name", &(failure.provider).to_string()),
+                                ("0", &(failure.message).to_string()),
+                            ],
+                        );
                         ui.label(egui::RichText::new(warning).size(12.0).color(tokens.text));
                     }
                 });
@@ -492,6 +561,7 @@ impl RbuApp {
             &mut self.sidebar_collapsed,
             force_collapsed,
             &mut self.group_by,
+            self.language,
         );
         if output.filters_changed || output.layout_changed || output.group_by_changed {
             self.settings_dirty = true;
@@ -518,6 +588,7 @@ impl RbuApp {
             &mut self.sidebar_width,
             &mut self.sidebar_collapsed,
             force_collapsed,
+            self.language,
         ) {
             self.settings_dirty = true;
         }
@@ -612,6 +683,7 @@ impl RbuApp {
                     animated_height,
                     &mut self.hover_sync,
                     Some((&mut self.icons, &self.icon_service.requests)),
+                    self.language,
                 );
             });
         });
@@ -652,7 +724,9 @@ impl RbuApp {
                 self.model.focus(&id);
                 self.scroll_to_focused = Some(ScrollRequest::centered(id));
             }
-            Some(ui::treemap::TreemapAction::Toggle(id)) => self.model.toggle_selection(&id),
+            Some(ui::treemap::TreemapAction::Toggle(id)) => {
+                self.model.toggle_selection(&id, self.language)
+            }
             None => {}
         }
     }
@@ -750,7 +824,14 @@ impl RbuApp {
                     requests: &self.icon_service.requests,
                     can_remove: self.apps_loaded && !self.scanning,
                 };
-                ui::inspector::show(ui, app, &self.model, &mut context, &mut actions);
+                ui::inspector::show(
+                    ui,
+                    app,
+                    &self.model,
+                    &mut context,
+                    &mut actions,
+                    self.language,
+                );
             });
         if !animating && open && resizing {
             let actual = response.response.rect.width();
@@ -829,6 +910,7 @@ impl RbuApp {
                     &mut self.startup,
                     &mut context,
                     &mut actions,
+                    self.language,
                 );
             });
         let actual = response.response.rect.width();
@@ -846,13 +928,14 @@ impl RbuApp {
 #[cfg(test)]
 mod tests {
     use super::tag_empty_state;
+    use crate::i18n::UiLanguage;
     use crate::state::filters::AppTag;
     use crate::state::settings::ThemeSetting;
     use crate::test_support::{paint, texts};
 
     #[test]
     fn zero_catalog_tag_empty_state_is_contextual_in_both_themes() {
-        let (title, body) = tag_empty_state(AppTag::Safe);
+        let (title, body) = tag_empty_state(AppTag::Safe, UiLanguage::En);
         assert_eq!(title, "No apps tagged as Safe yet");
         assert!(body.contains("Right-click any app"));
         assert!(body.contains("Inspector"));

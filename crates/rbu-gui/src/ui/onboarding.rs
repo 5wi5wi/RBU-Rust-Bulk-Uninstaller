@@ -3,6 +3,7 @@
 
 use egui::{Align, Context, Id, Layout, RichText, Ui};
 
+use crate::i18n::{self, TextKey, UiLanguage};
 use crate::theme;
 use crate::ui::{
     fluent_checkbox_row, ghost_button, modal, primary_button, secondary_button, section_title,
@@ -42,6 +43,7 @@ pub fn show(
     restore_point: &mut bool,
     show_treemap: &mut bool,
     classic_row_tint: &mut bool,
+    lang: UiLanguage,
 ) -> OnboardingOutput {
     let mut dirty = false;
     let mut completed = false;
@@ -57,26 +59,34 @@ pub fn show(
     let keys = modal::show_with_keys(
         ctx,
         Id::new(ONBOARDING_MODAL_ID),
-        "Set up RBU",
+        i18n::t(lang, TextKey::OnboardingSetUpRBU),
         ONBOARDING_MODAL_WIDTH,
         true,
         false,
         |_| {},
         |ui| {
             ui.label(
-                RichText::new(format!("Step {} of {}", step + 1, ONBOARDING_STEP_COUNT))
-                    .size(11.0)
-                    .color(tokens.text_muted),
+                RichText::new(i18n::fill(
+                    lang,
+                    TextKey::OnboardingStepOf,
+                    &[
+                        ("0", &(step + 1).to_string()),
+                        ("1", &(ONBOARDING_STEP_COUNT).to_string()),
+                    ],
+                ))
+                .size(11.0)
+                .color(tokens.text_muted),
             );
             ui.add_space(8.0);
             match step {
                 0 => {
-                    section_title(ui, "Make RBU yours");
+                    section_title(ui, i18n::t(lang, TextKey::OnboardingMakeRBUYours));
                     ui.add_space(4.0);
                     ui.label(
-                        RichText::new(
-                            "These choices are saved now and can be changed later in Settings in the top bar.",
-                        )
+                        RichText::new(i18n::t(
+                            lang,
+                            TextKey::OnboardingTheseChoicesAreSavedNowAndCan,
+                        ))
                         .size(11.5)
                         .color(tokens.text_muted),
                     );
@@ -84,8 +94,11 @@ pub fn show(
                     if toggle_row(
                         ui,
                         show_treemap,
-                        "Show the Disk Footprint treemap",
-                        "Displays the proportional disk-usage strip above the Applications table.",
+                        i18n::t(lang, TextKey::OnboardingShowTheDiskFootprintTreemap),
+                        i18n::t(
+                            lang,
+                            TextKey::OnboardingDisplaysTheProportionalDiskUsageStripAbove,
+                        ),
                     ) {
                         dirty = true;
                     }
@@ -93,19 +106,20 @@ pub fn show(
                     if toggle_row(
                         ui,
                         classic_row_tint,
-                        "Use classic BCU row tinting",
-                        "Tints whole rows by status instead of only the left rail.",
+                        i18n::t(lang, TextKey::OnboardingUseClassicBCURowTinting),
+                        i18n::t(lang, TextKey::OnboardingTintsWholeRowsByStatusInsteadOf),
                     ) {
                         dirty = true;
                     }
                 }
                 1 => {
-                    section_title(ui, "Uninstall defaults");
+                    section_title(ui, i18n::t(lang, TextKey::CommonUninstallDefaults));
                     ui.add_space(4.0);
                     ui.label(
-                        RichText::new(
-                            "New uninstall runs start with these choices. You can change them per run.",
-                        )
+                        RichText::new(i18n::t(
+                            lang,
+                            TextKey::OnboardingNewUninstallRunsStartWithTheseChoices,
+                        ))
                         .size(11.5)
                         .color(tokens.text_muted),
                     );
@@ -113,8 +127,11 @@ pub fn show(
                     if toggle_row(
                         ui,
                         quiet,
-                        "Quiet mode by default",
-                        "Uses silent uninstall flags when the installer supports them.",
+                        i18n::t(lang, TextKey::OnboardingQuietModeByDefault),
+                        i18n::t(
+                            lang,
+                            TextKey::OnboardingUsesSilentUninstallFlagsWhenTheInstaller,
+                        ),
                     ) {
                         dirty = true;
                     }
@@ -122,53 +139,56 @@ pub fn show(
                     if toggle_row(
                         ui,
                         restore_point,
-                        "Create a restore point by default",
-                        "Requests a Windows restore point before a native uninstall run.",
+                        i18n::t(lang, TextKey::OnboardingCreateARestorePointByDefault),
+                        i18n::t(lang, TextKey::OnboardingRequestsAWindowsRestorePointBeforeA),
                     ) {
                         dirty = true;
                     }
                 }
                 _ => {
-                    section_title(ui, "Ready when you are");
+                    section_title(ui, i18n::t(lang, TextKey::OnboardingReadyWhenYouAre));
                     ui.add_space(4.0);
                     ui.label(
-                        RichText::new("Your starting setup:")
+                        RichText::new(i18n::t(lang, TextKey::OnboardingYourStartingSetup))
                             .size(12.0)
                             .color(tokens.text_muted),
                     );
                     ui.add_space(6.0);
-                    let summary = format!(
-                        "Quiet mode: {}\nRestore point: {}\nTreemap: {}\nClassic row tint: {}",
-                        if *quiet { "on" } else { "off" },
-                        if *restore_point { "on" } else { "off" },
-                        if *show_treemap { "shown" } else { "hidden" },
-                        if *classic_row_tint { "on" } else { "off" },
+                    let summary = i18n::fill(
+                        lang,
+                        TextKey::OnboardingQuietModeRestorePointTreemapClassicRow,
+                        &[
+                            ("0", (if *quiet { "on" } else { "off" })),
+                            ("1", (if *restore_point { "on" } else { "off" })),
+                            ("2", (if *show_treemap { "shown" } else { "hidden" })),
+                            ("3", (if *classic_row_tint { "on" } else { "off" })),
+                        ],
                     );
                     ui.label(RichText::new(summary).size(12.0).color(tokens.text));
                     ui.add_space(10.0);
                     ui.label(
-                        RichText::new(
-                            "Local safety tags live in an app's note editor; presets, hooks, and completion alerts live in Tools and Settings.",
-                        )
-                        .size(11.0)
-                        .color(tokens.text_faint),
+                        RichText::new(i18n::t(lang, TextKey::OnboardingLocalSafetyTagsLiveInAnApp))
+                            .size(11.0)
+                            .color(tokens.text_faint),
                     );
                 }
             }
             modal::footer(ui, |ui| {
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     let primary_label = if step + 1 == ONBOARDING_STEP_COUNT {
-                        "Finish"
+                        i18n::t(lang, TextKey::OnboardingFinish)
                     } else {
-                        "Next"
+                        i18n::t(lang, TextKey::CommonNext)
                     };
                     if primary_button(ui, primary_label).clicked() {
                         advance = true;
                     }
-                    if step > 0 && secondary_button(ui, "Back").clicked() {
+                    if step > 0
+                        && secondary_button(ui, i18n::t(lang, TextKey::CommonBack)).clicked()
+                    {
                         back = true;
                     }
-                    if ghost_button(ui, "Skip").clicked() {
+                    if ghost_button(ui, i18n::t(lang, TextKey::OnboardingSkip)).clicked() {
                         completed = true;
                     }
                 });
@@ -198,6 +218,7 @@ pub fn show(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::i18n::UiLanguage;
     use crate::state::settings::ThemeSetting;
     use crate::test_support::{clipped_text, paint, texts, THEMES};
 
@@ -218,6 +239,7 @@ mod tests {
                         &mut restore,
                         &mut treemap,
                         &mut tint,
+                        UiLanguage::En,
                     );
                 });
                 let labels: Vec<String> =
@@ -287,6 +309,7 @@ mod tests {
                     &mut restore,
                     &mut treemap,
                     &mut tint,
+                    UiLanguage::En,
                 );
             },
         );
@@ -313,6 +336,7 @@ mod tests {
                 &mut restore,
                 &mut treemap,
                 &mut tint,
+                UiLanguage::En,
             );
         });
         assert!(output.completed);

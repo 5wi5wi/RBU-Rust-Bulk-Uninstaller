@@ -1,5 +1,7 @@
 //! Worker messages: draining `GuiEvent`s and icon results into app state.
 
+use crate::i18n::{self, TextKey};
+
 use super::*;
 use rbu_core::QueueEvent;
 
@@ -60,8 +62,9 @@ impl RbuApp {
         let links = crate::state::startup::StartupLinkIndex::build(
             self.startup.entries(),
             self.model.install_owners(),
+            self.language,
         );
-        self.model.set_startup_links(links);
+        self.model.set_startup_links(links, self.language);
     }
 
     pub(super) fn drain_events(&mut self, ctx: &egui::Context) {
@@ -84,8 +87,11 @@ impl RbuApp {
                     self.worker_lost = true;
                     self.engine_ready = false;
                     self.exit = ExitChoice::Stay;
-                    let message =
-                        "The engine worker stopped. Restart RBU before continuing.".to_owned();
+                    let message = i18n::t(
+                        self.language,
+                        TextKey::EventsTheEngineWorkerStoppedRestartRBUBefore,
+                    )
+                    .to_owned();
                     if self.wizard.open || self.wizard.operation_pending() {
                         self.wizard.worker_failed(message.clone());
                     }
@@ -115,6 +121,7 @@ impl RbuApp {
                             &mut self.tab,
                             &mut self.theme,
                             &mut self.model,
+                            self.language,
                         );
                         // Push the overlaid theme into the context now; the frame's
                         // regular apply call is a no-op once these are set.
@@ -138,18 +145,19 @@ impl RbuApp {
                 }
                 GuiEvent::ScanCancelled => {
                     self.scanning = false;
-                    self.set_status("Scan cancelled");
+                    self.set_status(i18n::t(self.language, TextKey::EventsScanCancelled));
                 }
                 GuiEvent::AppsLoaded(report) => {
                     let count = report.apps.len();
                     self.apps_loaded = true;
                     self.provider_failures.clear();
                     self.extend_failures(report.failures);
-                    self.model.set_apps(report.apps);
+                    self.model.set_apps(report.apps, self.language);
                     if let Some(message) = restart::apply_after_scan(
                         &mut self.model,
                         &mut self.wizard,
                         &mut self.pending_restore,
+                        self.language,
                     ) {
                         self.set_error(message);
                     }
@@ -167,7 +175,11 @@ impl RbuApp {
                     self.windows_features_loaded = self.model.filters.show_windows_features;
                     self.windows_updates_loaded = self.model.filters.show_windows_updates;
                     self.status = Some(StatusMessage {
-                        text: format!("Loaded {count} apps"),
+                        text: i18n::fill(
+                            self.language,
+                            TextKey::EventsLoadedApps,
+                            &[("count", &count.to_string())],
+                        ),
                         error: false,
                         at: Instant::now(),
                     });
@@ -184,7 +196,10 @@ impl RbuApp {
                             .send(GuiCommand::ResolveStartupTarget { path: target })
                             .is_err()
                         {
-                            self.set_error("The engine worker is not running.");
+                            self.set_error(i18n::t(
+                                self.language,
+                                TextKey::ActionsTheEngineWorkerIsNotRunning,
+                            ));
                         }
                     }
                 }
@@ -193,7 +208,11 @@ impl RbuApp {
                         self.focus_matched_apps(&[app_id]);
                     }
                     Ok(None) => {
-                        self.set_status(format!("No installed app matches {path}"));
+                        self.set_status(i18n::fill(
+                            self.language,
+                            TextKey::EventsNoInstalledAppMatches,
+                            &[("path", &path.to_string())],
+                        ));
                     }
                     Err(message) => self.set_error(message),
                 },
@@ -211,19 +230,27 @@ impl RbuApp {
                         _ => {}
                     }
                     self.extend_failures(report.failures);
-                    self.model.set_apps(report.apps);
+                    self.model.set_apps(report.apps, self.language);
                     self.refresh_startup_links();
                     self.icons
                         .retain_live(&self.model.apps, self.startup.entries());
                     let label = match source {
-                        rbu_core::AppSource::WindowsFeature => "Windows features",
-                        rbu_core::AppSource::WindowsUpdate => "Windows updates",
-                        _ => "Windows components",
+                        rbu_core::AppSource::WindowsFeature => {
+                            i18n::t(self.language, TextKey::CommonWindowsFeatures)
+                        }
+                        rbu_core::AppSource::WindowsUpdate => {
+                            i18n::t(self.language, TextKey::CommonWindowsUpdates)
+                        }
+                        _ => i18n::t(self.language, TextKey::EventsWindowsComponents),
                     };
-                    self.set_status(format!("Loaded {label} ({count} total apps)"));
+                    self.set_status(i18n::fill(
+                        self.language,
+                        TextKey::EventsLoadedTotalApps,
+                        &[("label", label), ("count", &count.to_string())],
+                    ));
                 }
                 GuiEvent::DeadRegistryReady(entries) => {
-                    self.model.set_dead_registry(entries);
+                    self.model.set_dead_registry(entries, self.language);
                 }
                 GuiEvent::HistoryLoaded {
                     history,
@@ -257,10 +284,23 @@ impl RbuApp {
                         .app(&app_id)
                         .map(|app| app.display_name.clone())
                         .unwrap_or_else(|| app_id.clone());
-                    if self.model.set_certificate_status(&app_id, info) {
-                        self.set_status(format!(
-                            "{name}: {}",
-                            crate::state::view_model::certificate_label(status)
+                    if self
+                        .model
+                        .set_certificate_status(&app_id, info, self.language)
+                    {
+                        self.set_status(i18n::fill(
+                            self.language,
+                            TextKey::EventsText,
+                            &[
+                                ("name", &name),
+                                (
+                                    "0",
+                                    crate::state::view_model::certificate_label(
+                                        status,
+                                        self.language,
+                                    ),
+                                ),
+                            ],
                         ));
                     }
                 }
@@ -282,7 +322,9 @@ impl RbuApp {
                 } => {
                     if self.enrichment_active
                         && generation == self.enrichment_generation
-                        && self.model.apply_background_signature(&app_id, info)
+                        && self
+                            .model
+                            .apply_background_signature(&app_id, info, self.language)
                     {
                         ctx.request_repaint();
                     }
@@ -312,7 +354,10 @@ impl RbuApp {
                 }
                 GuiEvent::UninstallerDigest { digest, .. } => {
                     ctx.copy_text(digest);
-                    self.set_status("Copied the uninstaller SHA-256 to the clipboard");
+                    self.set_status(i18n::t(
+                        self.language,
+                        TextKey::EventsCopiedTheUninstallerSHA256ToThe,
+                    ));
                 }
                 GuiEvent::DeadRegistryEntriesRemoved(results) => {
                     let removed = results
@@ -323,7 +368,11 @@ impl RbuApp {
                     self.dead_registry.on_removed(results);
                     if removed > 0 {
                         self.status = Some(StatusMessage {
-                            text: format!("Removed {removed} dead registry entries"),
+                            text: i18n::fill(
+                                self.language,
+                                TextKey::EventsRemovedDeadRegistryEntries,
+                                &[("removed", &removed.to_string())],
+                            ),
                             error: false,
                             at: Instant::now(),
                         });
@@ -353,7 +402,13 @@ impl RbuApp {
                     if self.command_tx.send(GuiCommand::RescanLeftovers).is_ok() {
                         self.wizard.request_leftover_rescan();
                     } else {
-                        self.wizard.error = Some("The leftover scanner is unavailable.".into());
+                        self.wizard.error = Some(
+                            i18n::t(
+                                self.language,
+                                TextKey::EventsTheLeftoverScannerIsUnavailable,
+                            )
+                            .into(),
+                        );
                     }
                 }
                 GuiEvent::StartupFailed(message) => {
@@ -373,12 +428,23 @@ impl RbuApp {
                     self.icons
                         .retain_live(&self.model.apps, self.startup.entries());
                     if failures.is_empty() {
-                        self.set_status(format!("{} {succeeded}", action.done()));
+                        let succeeded = succeeded.to_string();
+                        self.set_status(i18n::fill(
+                            self.language,
+                            TextKey::EventsText2,
+                            &[("0", action.done(self.language)), ("succeeded", &succeeded)],
+                        ));
                     } else {
-                        let mut message = format!(
-                            "{} {succeeded} succeeded, {} failed",
-                            action.done(),
-                            failures.len()
+                        let succeeded = succeeded.to_string();
+                        let failed = failures.len().to_string();
+                        let mut message = i18n::fill(
+                            self.language,
+                            TextKey::EventsSucceededFailed,
+                            &[
+                                ("0", action.done(self.language)),
+                                ("succeeded", &succeeded),
+                                ("1", &failed),
+                            ],
                         );
                         for failure in &failures {
                             message.push_str(&format!("\n{}: {}", failure.name, failure.message));
@@ -393,9 +459,9 @@ impl RbuApp {
                     }
                     let event = rbu_core::QueueEvent::Finished { summary };
                     let notify = self.completion_decision(&event);
-                    self.wizard.apply_event(event);
+                    self.wizard.apply_event(event, self.language);
                     if scanning {
-                        self.wizard.on_leftover_scanning();
+                        self.wizard.on_leftover_scanning(self.language);
                     }
                     if let Some(decision) = notify {
                         rbu_win32::notify_uninstall_complete(
@@ -410,7 +476,7 @@ impl RbuApp {
                         continue;
                     }
                     let _ = self.completion_decision(&event);
-                    self.wizard.apply_event(event);
+                    self.wizard.apply_event(event, self.language);
                 }
                 GuiEvent::ForceReviewed { request, result } => {
                     if self.wizard.force_request == Some(request) && self.wizard.is_force() {
@@ -428,8 +494,12 @@ impl RbuApp {
                     message,
                 } => {
                     if self.wizard.open {
-                        self.wizard
-                            .on_pre_hook_failed(app_id, display_name, message);
+                        self.wizard.on_pre_hook_failed(
+                            app_id,
+                            display_name,
+                            message,
+                            self.language,
+                        );
                     } else {
                         tracing::warn!(app_id, message, "pre-uninstall hook failed");
                     }
@@ -453,7 +523,7 @@ impl RbuApp {
                     let _ = self.wizard.begin_cleanup();
                 }
                 GuiEvent::CleanupFinished(report) => {
-                    self.wizard.on_cleanup(report);
+                    self.wizard.on_cleanup(report, self.language);
                 }
                 GuiEvent::CleanupFailed(message) => {
                     self.wizard.on_cleanup_failure(message);
@@ -481,12 +551,15 @@ impl RbuApp {
                         .on_quarantine_restored(directory.clone(), result.clone());
                     match result {
                         Ok(report) => {
-                            let message = format!(
-                                "Restored {} file(s), {} registry backup(s), {} startup backup(s) from {}",
-                                report.files_restored,
-                                report.registry_restored,
-                                report.startup_restored,
-                                directory.display()
+                            let message = i18n::fill(
+                                self.language,
+                                TextKey::EventsRestoredFileSRegistryBackupSStartup,
+                                &[
+                                    ("0", &report.files_restored.to_string()),
+                                    ("1", &report.registry_restored.to_string()),
+                                    ("2", &report.startup_restored.to_string()),
+                                    ("3", &directory.display().to_string()),
+                                ],
                             );
                             if report.has_failures() {
                                 let conflicts = report
@@ -497,10 +570,14 @@ impl RbuApp {
                                             == rbu_core::quarantine::RestoreErrorReason::ConflictExists
                                     })
                                     .count();
-                                self.set_error(format!(
-                                    "{message}; {} item(s) could not be restored (conflicts: {})",
-                                    report.errors.len(),
-                                    conflicts
+                                self.set_error(i18n::fill(
+                                    self.language,
+                                    TextKey::EventsItemSCouldNotBeRestoredConflicts,
+                                    &[
+                                        ("message", &message),
+                                        ("0", &report.errors.len().to_string()),
+                                        ("1", &conflicts.to_string()),
+                                    ],
                                 ));
                             } else {
                                 self.set_status(message);
@@ -510,8 +587,10 @@ impl RbuApp {
                             let _ = self.command_tx.send(GuiCommand::LoadHistory);
                         }
                         Err(message) => {
-                            self.set_error(format!(
-                                "Could not restore quarantine batch: {message}"
+                            self.set_error(i18n::error(
+                                self.language,
+                                TextKey::EventsCouldNotRestoreQuarantineBatch,
+                                &message,
                             ));
                         }
                     }
@@ -522,10 +601,13 @@ impl RbuApp {
                     match result {
                         Ok(report) => {
                             if report.has_failures() {
-                                self.set_error(format!(
-                                    "Purged {} file(s); {} item(s) could not be deleted",
-                                    report.files_purged,
-                                    report.errors.len()
+                                self.set_error(i18n::fill(
+                                    self.language,
+                                    TextKey::EventsPurgedFileSItemSCouldNot,
+                                    &[
+                                        ("0", &report.files_purged.to_string()),
+                                        ("1", &report.errors.len().to_string()),
+                                    ],
                                 ));
                             } else {
                                 // The batch manifest is gone: clear the
@@ -533,8 +615,10 @@ impl RbuApp {
                                 // stop offering it.
                                 if let Some(history) = self.history.as_mut() {
                                     if let Err(error) = history.clear_quarantine_dir(&directory) {
-                                        self.set_error(format!(
-                                            "Quarantine batch purged, but history could not be updated: {error}"
+                                        self.set_error(i18n::error(
+                                            self.language,
+                                            TextKey::EventsQuarantineBatchPurgedButHistoryCouldNot,
+                                            &error,
                                         ));
                                     }
                                 }
@@ -543,9 +627,10 @@ impl RbuApp {
                                 if let Some(history) = self.history.as_ref() {
                                     self.history_ui.prune_selection(history);
                                 }
-                                self.set_status(format!(
-                                    "Permanently deleted {} quarantined file(s)",
-                                    report.files_purged
+                                self.set_status(i18n::count(
+                                    self.language,
+                                    TextKey::EventsPermanentlyDeletedQuarantinedFileS,
+                                    report.files_purged,
                                 ));
                                 // Entries lost their quarantine pointer and
                                 // nested backups are gone: refresh both caches.
@@ -553,7 +638,11 @@ impl RbuApp {
                             }
                         }
                         Err(message) => {
-                            self.set_error(format!("Could not purge quarantine batch: {message}"));
+                            self.set_error(i18n::fill(
+                                self.language,
+                                TextKey::EventsCouldNotPurgeQuarantineBatch,
+                                &[("message", &message.to_string())],
+                            ));
                         }
                     }
                 }
@@ -567,8 +656,13 @@ impl RbuApp {
                 GuiEvent::PresetSaveFinished(result) => {
                     self.preset_dialog_open = false;
                     match result {
-                        Ok(Some(path)) => self.set_status(format!("Preset saved: {path}")),
-                        Ok(None) => self.set_status("Preset save cancelled"),
+                        Ok(Some(path)) => self.set_status(i18n::fill(
+                            self.language,
+                            TextKey::EventsPresetSaved,
+                            &[("path", &path.to_string())],
+                        )),
+                        Ok(None) => self
+                            .set_status(i18n::t(self.language, TextKey::EventsPresetSaveCancelled)),
                         Err(message) => self.set_error(message),
                     }
                 }
@@ -578,7 +672,8 @@ impl RbuApp {
                         Ok(Some(loaded)) => {
                             self.preset_modal.open_loaded(*loaded);
                         }
-                        Ok(None) => self.set_status("Preset load cancelled"),
+                        Ok(None) => self
+                            .set_status(i18n::t(self.language, TextKey::EventsPresetLoadCancelled)),
                         Err(message) => self.set_error(message),
                     }
                 }
@@ -596,7 +691,11 @@ impl RbuApp {
                                 } else {
                                     format!("{} ({})", title, target.exe_path.display())
                                 };
-                                self.set_error(format!("No installed app matches {label}"));
+                                self.set_error(i18n::fill(
+                                    self.language,
+                                    TextKey::EventsNoInstalledAppMatches,
+                                    &[("path", &label.to_string())],
+                                ));
                             }
                         }
                         Err(message) => self.set_error(message),
@@ -608,20 +707,27 @@ impl RbuApp {
                 } => {
                     if app_ids.is_empty() {
                         if unresolved.is_empty() {
-                            self.set_error("No installed app matches the dropped item(s)");
+                            self.set_error(i18n::t(
+                                self.language,
+                                TextKey::EventsNoInstalledAppMatchesTheDroppedItem,
+                            ));
                         } else {
-                            self.set_error(format!(
-                                "No installed app matches: {}",
-                                unresolved.join(", ")
+                            self.set_error(i18n::fill(
+                                self.language,
+                                TextKey::EventsNoInstalledAppMatches3,
+                                &[("0", &unresolved.join(", "))],
                             ));
                         }
                     } else {
                         self.focus_matched_apps(&app_ids);
                         if !unresolved.is_empty() {
-                            self.set_status(format!(
-                                "{} matching app(s); unresolved: {}",
-                                app_ids.len(),
-                                unresolved.join(", ")
+                            self.set_status(i18n::fill(
+                                self.language,
+                                TextKey::EventsMatchingAppSUnresolved,
+                                &[
+                                    ("0", &app_ids.len().to_string()),
+                                    ("1", &unresolved.join(", ")),
+                                ],
                             ));
                         }
                     }
@@ -635,20 +741,27 @@ impl RbuApp {
                                 rbu_core::util::normalize_path_key(&existing.path) == key
                             });
                             if already {
-                                self.set_status("That portable folder is already registered");
+                                self.set_status(i18n::t(
+                                    self.language,
+                                    TextKey::EventsThatPortableFolderIsAlreadyRegistered,
+                                ));
                             } else {
                                 self.custom_portable_folders
                                     .push(PortableFolderConfig::new(path.clone()));
                                 self.settings_dirty = true;
                                 if self.request_portable_folder_rescan() {
-                                    self.set_status(format!(
-                                        "Added portable folder: {}",
-                                        path.display()
+                                    self.set_status(i18n::fill(
+                                        self.language,
+                                        TextKey::EventsAddedPortableFolder,
+                                        &[("0", &path.display().to_string())],
                                     ));
                                 }
                             }
                         }
-                        None => self.set_status("Folder selection cancelled"),
+                        None => self.set_status(i18n::t(
+                            self.language,
+                            TextKey::EventsFolderSelectionCancelled,
+                        )),
                     }
                 }
                 GuiEvent::ProgramFilesReady(report) => {
@@ -661,7 +774,7 @@ impl RbuApp {
                     self.tools.program_files.on_deleted(deletions, report);
                 }
                 GuiEvent::RestorePointFinished(result) => {
-                    self.tools.restore.on_finished(result);
+                    self.tools.restore.on_finished(result, self.language);
                 }
                 GuiEvent::OperationFailed(message) => {
                     self.portable_folder_dialog_open = false;
@@ -690,7 +803,9 @@ impl RbuApp {
                         self.tools.program_files.on_failed(message.clone());
                     }
                     if self.tools.restore.busy {
-                        self.tools.restore.on_finished(Err(message.clone()));
+                        self.tools
+                            .restore
+                            .on_finished(Err(message.clone()), self.language);
                     }
                     if self.startup.loading || self.startup.busy || self.startup.batch_pending {
                         self.startup.loading = false;
@@ -769,7 +884,7 @@ impl RbuApp {
         }
         if self
             .model
-            .apply_storage(std::mem::take(&mut self.pending_storage))
+            .apply_storage(std::mem::take(&mut self.pending_storage), self.language)
         {
             ctx.request_repaint();
         }
@@ -788,6 +903,7 @@ impl RbuApp {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::i18n::UiLanguage;
     use crate::state::sort::SortKey;
     use crate::state::startup::BulkAction;
     use crate::ui::update::UpdatePhase;
@@ -816,6 +932,8 @@ mod tests {
             model: Default::default(),
             theme: ThemeSetting::System,
             pending_theme: None,
+            language: Default::default(),
+            pending_language: None,
             search_engine: Default::default(),
             tab: Tab::Applications,
             pending_restore: None,
@@ -1210,10 +1328,13 @@ mod tests {
         let ctx = egui::Context::default();
         let (mut app, _tx, commands) = test_app_with_commands(&ctx);
         app.scanning = false;
-        app.model.set_apps(vec![
-            AppEntry::new("one", "First", AppSource::Registry),
-            AppEntry::new("two", "Second", AppSource::Registry),
-        ]);
+        app.model.set_apps(
+            vec![
+                AppEntry::new("one", "First", AppSource::Registry),
+                AppEntry::new("two", "Second", AppSource::Registry),
+            ],
+            UiLanguage::En,
+        );
         app.model
             .selected
             .extend(["one".to_owned(), "two".to_owned()]);
@@ -1252,8 +1373,8 @@ mod tests {
         b.estimated_size_bytes = Some(2);
         app.model.sort.key = SortKey::Size;
         app.model.sort.ascending = true;
-        app.model.set_apps(vec![a, b]);
-        app.model.toggle_selection("a");
+        app.model.set_apps(vec![a, b], UiLanguage::En);
+        app.model.toggle_selection("a", UiLanguage::En);
         app.enrichment_active = true;
         app.pending_storage.push((
             "a".into(),
@@ -1296,7 +1417,7 @@ mod tests {
         let mut a = AppEntry::new("a", "A", AppSource::Registry);
         a.estimated_size_bytes = Some(1);
         app.model.sort.key = SortKey::Size;
-        app.model.set_apps(vec![a]);
+        app.model.set_apps(vec![a], UiLanguage::En);
         app.pending_storage.push((
             "a".into(),
             rbu_core::model::DiskUsage {
@@ -1343,7 +1464,7 @@ mod tests {
         alpha.certificate_status = rbu_core::CertificateStatus::Unchecked;
         let mut beta = AppEntry::new("beta", "Beta", AppSource::Registry);
         beta.certificate_status = rbu_core::CertificateStatus::Unchecked;
-        app.model.set_apps(vec![alpha, beta]);
+        app.model.set_apps(vec![alpha, beta], UiLanguage::En);
         app.model.mark_verifying("beta");
 
         event_tx
@@ -1752,7 +1873,7 @@ mod tests {
         );
         assert_eq!(app.startup.focused.as_deref(), Some(primary.as_str()));
         assert_eq!(app.startup.scroll_to.as_deref(), Some(primary.as_str()));
-        assert_eq!(app.startup.focused_row(), Some(0));
+        assert_eq!(app.startup.focused_row(UiLanguage::En), Some(0));
         assert!(app.startup.focused_entry().is_some());
         let status = app.status.as_ref().expect("the jump updates the status");
         assert!(!status.error);
@@ -1793,7 +1914,7 @@ mod tests {
             show_orphaned: false,
             ..crate::state::filters::Filters::default()
         };
-        app.model.recompute();
+        app.model.recompute(UiLanguage::En);
         assert!(app.model.row_index("app-acme").is_none());
 
         app.apply_startup_actions(
@@ -1832,7 +1953,7 @@ mod tests {
         let (mut app, event_tx, command_rx) = test_app_with_commands(&ctx);
         let mut acme = AppEntry::new("app-acme", "Acme", AppSource::Registry);
         acme.install_location = Some(std::path::PathBuf::from(r"C:\Apps\Acme"));
-        app.model.set_apps(vec![acme]);
+        app.model.set_apps(vec![acme], UiLanguage::En);
         app.target_drag_active = true;
         event_tx
             .send(GuiEvent::WindowTargetResolved {
@@ -1883,7 +2004,7 @@ mod tests {
         alpha.install_location = Some(std::path::PathBuf::from(r"C:\Portable\Alpha"));
         let mut beta = AppEntry::new("beta", "Beta", AppSource::Registry);
         beta.install_location = Some(std::path::PathBuf::from(r"C:\Portable\Beta"));
-        app.model.set_apps(vec![alpha, beta]);
+        app.model.set_apps(vec![alpha, beta], UiLanguage::En);
         event_tx
             .send(GuiEvent::DroppedTargetsResolved {
                 app_ids: vec!["alpha".to_owned(), "beta".to_owned()],
@@ -2115,11 +2236,15 @@ mod tests {
     #[test]
     fn preset_skips_protected_apps_even_if_previously_selected() {
         let (mut app, _, _) = test_app_with_commands(&egui::Context::default());
-        app.model.set_apps(vec![
-            AppEntry::new("x", "X", AppSource::Registry),
-            AppEntry::new("y", "Y", AppSource::Registry),
-        ]);
-        app.model.set_protected(["x".to_string()].into());
+        app.model.set_apps(
+            vec![
+                AppEntry::new("x", "X", AppSource::Registry),
+                AppEntry::new("y", "Y", AppSource::Registry),
+            ],
+            UiLanguage::En,
+        );
+        app.model
+            .set_protected(["x".to_string()].into(), UiLanguage::En);
         app.model.selected.insert("y".into());
         for ids in [vec!["x", "y"], vec!["x"]] {
             let preset = rbu_core::RbulPreset {
@@ -2151,11 +2276,14 @@ mod tests {
     fn applying_preset_selects_only_unambiguous_matches_and_warns_about_ambiguity() {
         let ctx = egui::Context::default();
         let (mut app, _event_tx, command_rx) = test_app_with_commands(&ctx);
-        app.model.set_apps(vec![
-            AppEntry::new("a", "Acme Editor", AppSource::Registry),
-            AppEntry::new("b", "Acme Editor", AppSource::Registry),
-            AppEntry::new("c", "Unique App", AppSource::Registry),
-        ]);
+        app.model.set_apps(
+            vec![
+                AppEntry::new("a", "Acme Editor", AppSource::Registry),
+                AppEntry::new("b", "Acme Editor", AppSource::Registry),
+                AppEntry::new("c", "Unique App", AppSource::Registry),
+            ],
+            UiLanguage::En,
+        );
         let reference = |id: &str, name: &str| rbu_core::PresetApp {
             id: id.into(),
             name: name.into(),
@@ -2282,10 +2410,13 @@ mod tests {
         app.engine_ready = true;
         app.apps_loaded = true;
         app.tab = Tab::Applications;
-        app.model.set_apps(vec![
-            AppEntry::new("alpha", "Alpha", AppSource::Registry),
-            AppEntry::new("beta", "Beta", AppSource::Registry),
-        ]);
+        app.model.set_apps(
+            vec![
+                AppEntry::new("alpha", "Alpha", AppSource::Registry),
+                AppEntry::new("beta", "Beta", AppSource::Registry),
+            ],
+            UiLanguage::En,
+        );
         (app, event_tx, command_rx)
     }
 
@@ -2339,8 +2470,8 @@ mod tests {
     fn first_secondary_click_opens_row_context_menu_without_opening_inspector() {
         let ctx = egui::Context::default();
         let (mut app, _event_tx, _command_rx) = context_menu_app(&ctx);
-        app.model.toggle_selection("alpha");
-        app.model.toggle_selection("beta");
+        app.model.toggle_selection("alpha", UiLanguage::En);
+        app.model.toggle_selection("beta", UiLanguage::En);
 
         let initial = run_app_frame(&ctx, &mut app, Vec::new());
         assert!(app.model.focused.is_none());
@@ -2513,11 +2644,12 @@ mod tests {
         let mut delta = AppEntry::new("delta", "Delta", AppSource::Msi);
         delta.install_location = Some(r"C:\Apps\Delta".into());
         delta.certificate_status = rbu_core::CertificateStatus::Unsigned;
-        app.model.set_apps(vec![alpha, beta, gamma, delta]);
+        app.model
+            .set_apps(vec![alpha, beta, gamma, delta], UiLanguage::En);
         app.model.filters.sources = vec![AppSource::Registry];
         app.model.filters.drives = vec!['C'];
         app.model.filters.unsigned_only = true;
-        app.model.recompute();
+        app.model.recompute(UiLanguage::En);
         assert_eq!(app.model.visible_count(), 1);
         assert_eq!(app.model.filters.active_count(), 3);
 
@@ -2589,7 +2721,7 @@ mod tests {
         let ctx = egui::Context::default();
         let (mut app, event_tx, command_rx) = test_app_with_commands(&ctx);
         let existing = AppEntry::new("reg:keep", "Existing App", AppSource::Registry);
-        app.model.set_apps(vec![existing.clone()]);
+        app.model.set_apps(vec![existing.clone()], UiLanguage::En);
         app.model.filters.hide_system = true;
         app.model.filters.show_store = true;
         app.apps_loaded = true;
@@ -2660,10 +2792,13 @@ mod tests {
     fn startup_target_event_selects_focuses_and_opens_inspector() {
         let ctx = egui::Context::default();
         let (mut app, event_tx) = test_app(&ctx);
-        app.model.set_apps(vec![
-            AppEntry::new("alpha", "Alpha", AppSource::Registry),
-            AppEntry::new("beta", "Beta", AppSource::Registry),
-        ]);
+        app.model.set_apps(
+            vec![
+                AppEntry::new("alpha", "Alpha", AppSource::Registry),
+                AppEntry::new("beta", "Beta", AppSource::Registry),
+            ],
+            UiLanguage::En,
+        );
         event_tx
             .send(GuiEvent::StartupTargetResolved {
                 path: r"C:\Apps\Alpha\alpha.exe".to_owned(),
@@ -2697,8 +2832,10 @@ mod tests {
     fn storage_remeasure_events_respect_generation_and_scan_reset() {
         let ctx = egui::Context::default();
         let (mut app, event_tx) = test_app(&ctx);
-        app.model
-            .set_apps(vec![AppEntry::new("alpha", "Alpha", AppSource::Registry)]);
+        app.model.set_apps(
+            vec![AppEntry::new("alpha", "Alpha", AppSource::Registry)],
+            UiLanguage::En,
+        );
         event_tx
             .send(GuiEvent::EnrichmentStarted { generation: 2 })
             .unwrap();
@@ -2757,7 +2894,7 @@ mod tests {
             partial: true,
             ..Default::default()
         });
-        app.model.set_apps(vec![alpha]);
+        app.model.set_apps(vec![alpha], UiLanguage::En);
         app.model.focus("alpha");
         let _ = run_app_frame(&ctx, &mut app, Vec::new());
         match command_rx.try_recv() {
@@ -2830,14 +2967,17 @@ mod tests {
             app.wizard.queue_running = mode < 2;
             app.wizard.cleanup_pending = mode == 2;
             app.wizard.leftover_scanning = mode == 3;
-            app.wizard.apply_event(QueueEvent::AppAwaitingKillConsent {
-                request_id: 1,
-                requested_at: Instant::now(),
-                app_id: "demo".into(),
-                display_name: "Demo".into(),
-                processes: vec![],
-                timeout_ms: 5000,
-            });
+            app.wizard.apply_event(
+                QueueEvent::AppAwaitingKillConsent {
+                    request_id: 1,
+                    requested_at: Instant::now(),
+                    app_id: "demo".into(),
+                    display_name: "Demo".into(),
+                    processes: vec![],
+                    timeout_ms: 5000,
+                },
+                UiLanguage::En,
+            );
             drop(tx);
             app.drain_events(&ctx);
             assert!(!app.operation_pending());
@@ -2853,7 +2993,7 @@ mod tests {
         let (mut app, event_tx, command_rx) = test_app_with_commands(&ctx);
         let mut alpha = AppEntry::new("alpha", "Alpha", AppSource::Registry);
         alpha.display_name = "Alpha".into();
-        app.model.set_apps(vec![alpha.clone()]);
+        app.model.set_apps(vec![alpha.clone()], UiLanguage::En);
         app.apps_loaded = true;
         app.scanning = true;
         let first_token = app.scan_cancel.clone();
@@ -3005,7 +3145,7 @@ mod tests {
                 ..Default::default()
             }])
             .unwrap();
-        let summary = inspect_quarantine_batch(&batch).unwrap();
+        let summary = inspect_quarantine_batch(&batch, UiLanguage::En).unwrap();
         app.history_ui.install_cache(
             &history,
             std::collections::BTreeMap::new(),

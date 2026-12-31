@@ -3,6 +3,7 @@
 
 use egui::Ui;
 
+use crate::i18n::UiLanguage;
 use crate::state::table_prefs::{ColumnOrder, ColumnVisibility, TableColumn};
 use crate::ui::column_resize::ColumnSpec;
 
@@ -44,6 +45,14 @@ pub(super) const CERTIFICATE_MAX: f32 = 480.0;
 pub(super) const QUIET_MIN: f32 = 80.0;
 pub(super) const QUIET_INITIAL: f32 = 84.0;
 pub(super) const QUIET_MAX: f32 = 480.0;
+/// Localized statuses need room for the longest catalog label in each column
+/// (Spanish source, Indonesian certificate, Russian quiet). English keeps the
+/// original compact widths.
+const SOURCE_MIN_LOCALIZED: f32 = 152.0;
+const CERTIFICATE_MIN_LOCALIZED: f32 = 128.0;
+const CERTIFICATE_INITIAL_LOCALIZED: f32 = 132.0;
+const QUIET_MIN_LOCALIZED: f32 = 100.0;
+const QUIET_INITIAL_LOCALIZED: f32 = 104.0;
 /// Compact Boot pill: `On` / `On (12)` / `Off` / `None` all share one origin.
 pub(super) const BOOT_MIN: f32 = 64.0;
 pub(super) const BOOT_INITIAL: f32 = 72.0;
@@ -67,6 +76,23 @@ pub(super) const MIN_ALL: f32 = CHECKBOX_WIDTH
     + QUIET_MIN
     + BOOT_MIN
     + COLUMN_GAP * 10.0;
+
+fn localized_status_mins(lang: UiLanguage) -> (f32, f32, f32) {
+    if lang == UiLanguage::En {
+        (SOURCE_MIN, CERTIFICATE_MIN, QUIET_MIN)
+    } else {
+        (
+            SOURCE_MIN_LOCALIZED,
+            CERTIFICATE_MIN_LOCALIZED,
+            QUIET_MIN_LOCALIZED,
+        )
+    }
+}
+
+fn localized_min_all(lang: UiLanguage) -> f32 {
+    let (source, certificate, quiet) = localized_status_mins(lang);
+    MIN_ALL - SOURCE_MIN - CERTIFICATE_MIN - QUIET_MIN + source + certificate + quiet
+}
 
 /// Optional columns for one table width. Narrowing a width only ever clears
 /// flags, so the sets stay strictly nested.
@@ -95,16 +121,22 @@ impl TableColumns {
         }
     }
 
+    #[cfg(test)]
     pub(super) fn min_width(self) -> f32 {
+        self.min_width_for(UiLanguage::En)
+    }
+
+    pub(super) fn min_width_for(self, lang: UiLanguage) -> f32 {
+        let (source_min, certificate_min, quiet_min) = localized_status_mins(lang);
         let mut sum = CHECKBOX_WIDTH + ICON_WIDTH + NAME_MIN + SIZE_MIN;
         let mut count = 4;
         for (visible, width) in [
             (self.publisher, PUBLISHER_MIN),
             (self.version, VERSION_MIN),
             (self.install_date, INSTALL_DATE_MIN),
-            (self.source, SOURCE_MIN),
-            (self.certificate, CERTIFICATE_MIN),
-            (self.quiet, QUIET_MIN),
+            (self.source, source_min),
+            (self.certificate, certificate_min),
+            (self.quiet, quiet_min),
             (self.boot, BOOT_MIN),
         ] {
             if visible {
@@ -158,10 +190,20 @@ impl TableColumns {
 /// Drop order is fixed: Version -> Quiet -> Source -> Install date -> Publisher
 /// -> Certificate -> Boot. Name, Size, checkbox and icon never drop. Widths
 /// include inter-column gaps.
+#[cfg(test)]
 pub(super) fn visible_columns(
     table_width: f32,
     user: ColumnVisibility,
     inspector_open: bool,
+) -> TableColumns {
+    visible_columns_for(table_width, user, inspector_open, UiLanguage::En)
+}
+
+pub(super) fn visible_columns_for(
+    table_width: f32,
+    user: ColumnVisibility,
+    inspector_open: bool,
+    lang: UiLanguage,
 ) -> TableColumns {
     let mut columns = TableColumns {
         publisher: user.publisher,
@@ -177,7 +219,7 @@ pub(super) fn visible_columns(
     } else {
         table_width
     };
-    if budget >= columns.min_width() {
+    if budget >= columns.min_width_for(lang) {
         return columns;
     }
     for next in [
@@ -190,7 +232,7 @@ pub(super) fn visible_columns(
         |c: &mut TableColumns| c.boot = false,
     ] {
         next(&mut columns);
-        if budget >= columns.min_width() {
+        if budget >= columns.min_width_for(lang) {
             break;
         }
     }
@@ -211,16 +253,27 @@ pub(super) struct ColumnWidths {
     pub(super) boot: f32,
 }
 
+#[cfg(test)]
 pub(super) fn column_widths(table_width: f32) -> ColumnWidths {
-    let slack = (table_width - MIN_ALL).max(0.0);
+    column_widths_for(table_width, UiLanguage::En)
+}
+
+pub(super) fn column_widths_for(table_width: f32, lang: UiLanguage) -> ColumnWidths {
+    let slack = (table_width - localized_min_all(lang)).max(0.0);
+    let (source_min, certificate_min, quiet_min) = localized_status_mins(lang);
+    let (certificate_initial, quiet_initial) = if lang == UiLanguage::En {
+        (CERTIFICATE_INITIAL, QUIET_INITIAL)
+    } else {
+        (CERTIFICATE_INITIAL_LOCALIZED, QUIET_INITIAL_LOCALIZED)
+    };
     ColumnWidths {
         publisher: (PUBLISHER_MIN + slack * 0.30).min(PUBLISHER_MAX),
         version: (VERSION_MIN + slack * 0.10).min(VERSION_MAX),
         size: (SIZE_MIN + slack * 0.03).min(SIZE_INITIAL),
         install_date: (INSTALL_DATE_MIN + slack * 0.02).min(INSTALL_DATE_INITIAL),
-        source: (SOURCE_MIN + slack * 0.06).min(SOURCE_MAX),
-        certificate: (CERTIFICATE_MIN + slack * 0.02).min(CERTIFICATE_INITIAL),
-        quiet: (QUIET_MIN + slack * 0.02).min(QUIET_INITIAL),
+        source: (source_min + slack * 0.06).min(SOURCE_MAX),
+        certificate: (certificate_min + slack * 0.02).min(certificate_initial),
+        quiet: (quiet_min + slack * 0.02).min(quiet_initial),
         boot: (BOOT_MIN + slack * 0.04).min(BOOT_INITIAL),
     }
 }

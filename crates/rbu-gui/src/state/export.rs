@@ -15,6 +15,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, TryRecvError};
 
+use crate::i18n::{self, TextKey, UiLanguage};
 use crate::state::history::now_seconds;
 
 /// One of the three files the selection export can write.
@@ -29,20 +30,20 @@ pub enum ExportFormat {
 
 impl ExportFormat {
     /// Segmented-toggle label.
-    pub fn label(self) -> &'static str {
+    pub fn label(self, lang: UiLanguage) -> &'static str {
         match self {
-            Self::AppIds => "App IDs",
+            Self::AppIds => i18n::t(lang, TextKey::ExportStateAppIDs),
             Self::Csv => "CSV",
             Self::Json => "JSON",
         }
     }
 
     /// Tooltip for the format segment.
-    pub fn tooltip(self) -> &'static str {
+    pub fn tooltip(self, lang: UiLanguage) -> &'static str {
         match self {
-            Self::AppIds => "One app ID per line, ready for `rbu uninstall <file>`",
-            Self::Csv => "One row per app, with formula-safe cells",
-            Self::Json => "The same shape as `rbu export --json`",
+            Self::AppIds => i18n::t(lang, TextKey::ExportStateOneAppIDPerLineReadyFor),
+            Self::Csv => i18n::t(lang, TextKey::ExportStateOneRowPerAppWithFormulaSafe),
+            Self::Json => i18n::t(lang, TextKey::ExportStateTheSameShapeAsRbuExportJson),
         }
     }
 
@@ -56,11 +57,15 @@ impl ExportFormat {
     }
 
     /// Every format in toggle order.
-    pub fn all() -> [(Self, &'static str, &'static str); 3] {
+    pub fn all(lang: UiLanguage) -> [(Self, &'static str, &'static str); 3] {
         [
-            (Self::AppIds, Self::AppIds.label(), Self::AppIds.tooltip()),
-            (Self::Csv, Self::Csv.label(), Self::Csv.tooltip()),
-            (Self::Json, Self::Json.label(), Self::Json.tooltip()),
+            (
+                Self::AppIds,
+                Self::AppIds.label(lang),
+                Self::AppIds.tooltip(lang),
+            ),
+            (Self::Csv, Self::Csv.label(lang), Self::Csv.tooltip(lang)),
+            (Self::Json, Self::Json.label(lang), Self::Json.tooltip(lang)),
         ]
     }
 }
@@ -199,7 +204,7 @@ impl ExportState {
     /// Polls the native Browse… thread once. A chosen path replaces the
     /// typed path and counts as user-chosen; a cancel leaves everything
     /// untouched; a failure surfaces as the inline dialog error.
-    pub fn poll_browse_result(&mut self) {
+    pub fn poll_browse_result(&mut self, lang: UiLanguage) {
         let Some(rx) = &self.browse_rx else {
             return;
         };
@@ -220,7 +225,8 @@ impl ExportState {
             Err(TryRecvError::Empty) => {}
             Err(TryRecvError::Disconnected) => {
                 self.browse_rx = None;
-                self.error = Some("The file dialog did not complete.".to_owned());
+                self.error =
+                    Some(i18n::t(lang, TextKey::ExportStateTheFileDialogDidNotComplete).to_owned());
             }
         }
     }
@@ -263,27 +269,28 @@ impl ExportState {
     /// Refuses a relative or extension-less path: a silent write next to the
     /// working directory is not what "export" should mean, and the format is
     /// chosen in the dialog, so the name has to agree with it.
-    pub fn target_path(&self) -> Result<PathBuf, String> {
+    pub fn target_path(&self, lang: UiLanguage) -> Result<PathBuf, String> {
         let trimmed = self.path.trim();
         if trimmed.is_empty() {
-            return Err("Choose a file name for the export.".to_owned());
+            return Err(i18n::t(lang, TextKey::ExportStateChooseAFileNameForTheExport).to_owned());
         }
         let path = PathBuf::from(trimmed);
         if !path.is_absolute() {
-            return Err("The export path must be absolute.".to_owned());
+            return Err(i18n::t(lang, TextKey::ExportStateTheExportPathMustBeAbsolute).to_owned());
         }
         let extension = path.extension().and_then(|value| value.to_str());
         if !extension.is_some_and(|value| value.eq_ignore_ascii_case(self.format.extension())) {
-            return Err(format!(
-                "The file name must end in .{}",
-                self.format.extension()
+            return Err(i18n::fill(
+                lang,
+                TextKey::ExportStateTheFileNameMustEndIn,
+                &[("0", (self.format.extension()))],
             ));
         }
         if path
             .file_name()
             .is_none_or(|name| name.to_string_lossy().trim().is_empty())
         {
-            return Err("The export path must name a file.".to_owned());
+            return Err(i18n::t(lang, TextKey::ExportStateTheExportPathMustNameAFile).to_owned());
         }
         Ok(path)
     }
@@ -354,6 +361,7 @@ fn retarget_extension(path: &str, extension: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::i18n::UiLanguage;
 
     fn absolute(name: &str) -> String {
         std::env::temp_dir().join(name).display().to_string()
@@ -365,11 +373,18 @@ mod tests {
         state.begin(vec!["app:1".into()]);
         assert_eq!(state.format, ExportFormat::AppIds);
         assert!(state.path.ends_with(".txt"), "{}", state.path);
-        assert!(state.target_path().is_ok());
+        assert!(state.target_path(UiLanguage::En).is_ok());
 
         state.set_format(ExportFormat::Csv);
         assert!(state.path.ends_with(".csv"), "{}", state.path);
-        assert_eq!(state.target_path().unwrap().extension().unwrap(), "csv");
+        assert_eq!(
+            state
+                .target_path(UiLanguage::En)
+                .unwrap()
+                .extension()
+                .unwrap(),
+            "csv"
+        );
 
         state.set_format(ExportFormat::Json);
         assert!(state.path.ends_with(".json"), "{}", state.path);
@@ -383,27 +398,27 @@ mod tests {
 
         state.path = String::new();
         assert_eq!(
-            state.target_path().unwrap_err(),
+            state.target_path(UiLanguage::En).unwrap_err(),
             "Choose a file name for the export."
         );
 
         state.path = "relative.txt".to_owned();
         assert_eq!(
-            state.target_path().unwrap_err(),
+            state.target_path(UiLanguage::En).unwrap_err(),
             "The export path must be absolute."
         );
 
         state.path = absolute("list.csv");
         assert_eq!(
-            state.target_path().unwrap_err(),
+            state.target_path(UiLanguage::En).unwrap_err(),
             "The file name must end in .txt"
         );
 
         state.path = absolute("list.txt");
-        assert!(state.target_path().is_ok());
+        assert!(state.target_path(UiLanguage::En).is_ok());
         // The extension check is case-insensitive, like Explorer's.
         state.path = absolute("list.TXT");
-        assert!(state.target_path().is_ok());
+        assert!(state.target_path(UiLanguage::En).is_ok());
     }
 
     #[test]
@@ -459,7 +474,7 @@ mod tests {
         state.begin(vec!["app:1".into()]);
         assert_eq!(Path::new(&state.path).parent(), Some(missing.as_path()));
         assert!(!state.user_chosen);
-        assert!(state.target_path().is_ok());
+        assert!(state.target_path(UiLanguage::En).is_ok());
     }
 
     #[test]
@@ -543,7 +558,7 @@ mod tests {
         let (tx, rx) = std::sync::mpsc::channel();
         state.browse_rx = Some(rx);
         tx.send(Ok(None)).unwrap();
-        state.poll_browse_result();
+        state.poll_browse_result(UiLanguage::En);
         assert_eq!(state.path, auto_path);
         assert!(!state.user_chosen);
         assert!(!state.browse_pending());
@@ -552,7 +567,7 @@ mod tests {
         let (tx, rx) = std::sync::mpsc::channel();
         state.browse_rx = Some(rx);
         tx.send(Err("dialog unavailable".into())).unwrap();
-        state.poll_browse_result();
+        state.poll_browse_result(UiLanguage::En);
         assert_eq!(state.error.as_deref(), Some("dialog unavailable"));
         assert_eq!(state.path, auto_path);
 
@@ -561,7 +576,7 @@ mod tests {
         let (tx, rx) = std::sync::mpsc::channel();
         state.browse_rx = Some(rx);
         tx.send(Ok(Some(chosen.clone()))).unwrap();
-        state.poll_browse_result();
+        state.poll_browse_result(UiLanguage::En);
         assert_eq!(state.path, chosen.display().to_string());
         assert!(state.user_chosen);
         assert!(state.error.is_none());

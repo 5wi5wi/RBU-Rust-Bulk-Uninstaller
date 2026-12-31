@@ -2,6 +2,8 @@
 //!
 //! Every entry point here is a state transition, not a paint call.
 
+use crate::i18n::{self, TextKey, UiLanguage};
+
 use super::*;
 
 impl RbuApp {
@@ -18,17 +20,17 @@ impl RbuApp {
                 self.selected_popover.close();
             }
             ui::selected_popover::SelectedPopoverAction::Deselect(id) => {
-                self.model.deselect(&id);
+                self.model.deselect(&id, self.language);
                 if self.model.selected.is_empty() {
                     self.selected_popover.close();
                 }
             }
             ui::selected_popover::SelectedPopoverAction::ClearAll => {
-                self.model.clear_selection();
+                self.model.clear_selection(self.language);
                 self.selected_popover.close();
             }
             ui::selected_popover::SelectedPopoverAction::SetSelectedOnly(enabled) => {
-                self.model.set_selected_only(enabled);
+                self.model.set_selected_only(enabled, self.language);
             }
         }
     }
@@ -43,18 +45,18 @@ impl RbuApp {
                         // across the flattened visible leaf rows only.
                         ctx.memory_mut(|memory| memory.stop_text_input());
                         let leaves = self.visible_leaf_indices();
-                        self.model.extend_selection_in(&leaves, &id);
+                        self.model.extend_selection_in(&leaves, &id, self.language);
                     } else {
-                        self.model.toggle_selection(&id);
+                        self.model.toggle_selection(&id, self.language);
                     }
                 }
                 RowAction::SelectAllFiltered => {
                     let leaves = self.visible_leaf_indices();
-                    self.model.set_selection_in(&leaves, true);
+                    self.model.set_selection_in(&leaves, true, self.language);
                 }
                 RowAction::DeselectVisible => {
                     let leaves = self.visible_leaf_indices();
-                    self.model.set_selection_in(&leaves, false);
+                    self.model.set_selection_in(&leaves, false, self.language);
                 }
                 RowAction::Focus(id) => {
                     // Clicking a row hands the keyboard back to the table, so the
@@ -69,11 +71,11 @@ impl RbuApp {
                     self.open_startup_entry(&entry_id);
                 }
                 RowAction::SetTags { id, tags } => {
-                    self.model.set_tags(&id, tags);
+                    self.model.set_tags(&id, tags, self.language);
                     self.settings_dirty = true;
                 }
                 RowAction::Sort(key) => {
-                    self.model.sort_by(key);
+                    self.model.sort_by(key, self.language);
                     self.settings_dirty = true;
                 }
                 RowAction::VerifySignature(id) => {
@@ -84,7 +86,11 @@ impl RbuApp {
                             .app(&id)
                             .map(|app| app.display_name.clone())
                             .unwrap_or_else(|| id.clone());
-                        self.set_status(format!("Verifying the signature of {name}…"));
+                        self.set_status(i18n::fill(
+                            self.language,
+                            TextKey::ActionsVerifyingTheSignatureOf,
+                            &[("name", &name.to_string())],
+                        ));
                         let _ = self
                             .command_tx
                             .send(GuiCommand::VerifySignature { app_id: id });
@@ -92,7 +98,10 @@ impl RbuApp {
                 }
                 RowAction::CopyUninstallerDigest(id) => {
                     if self.model.has_uninstaller(&id) {
-                        self.set_status("Computing the uninstaller SHA-256…");
+                        self.set_status(i18n::t(
+                            self.language,
+                            TextKey::ActionsComputingTheUninstallerSHA256,
+                        ));
                         let _ = self
                             .command_tx
                             .send(GuiCommand::CopyUninstallerDigest { app_id: id });
@@ -138,7 +147,11 @@ impl RbuApp {
                 }
                 RowAction::Copy { label, text } => {
                     ctx.copy_text(text);
-                    self.set_status(format!("Copied {label} to clipboard"));
+                    self.set_status(i18n::fill(
+                        self.language,
+                        TextKey::ActionsCopiedToClipboard,
+                        &[("label", &label.to_string())],
+                    ));
                 }
                 RowAction::HideApps(ids) => self.apply_hide(ids),
                 RowAction::UnhideApps(ids) => self.apply_unhide(ids),
@@ -213,7 +226,10 @@ impl RbuApp {
     pub(super) fn open_export(&mut self) {
         let ids: Vec<String> = self.model.selected.iter().cloned().collect();
         if ids.is_empty() {
-            self.set_status("Select one or more apps to export");
+            self.set_status(i18n::t(
+                self.language,
+                TextKey::ActionsSelectOneOrMoreAppsToExport,
+            ));
             return;
         }
         self.export.begin(ids);
@@ -224,7 +240,7 @@ impl RbuApp {
             id: app.id.clone(),
             name: app.display_name.clone(),
             publisher: app.publisher.clone(),
-            source: Some(crate::state::sort::source_label(app.source).to_owned()),
+            source: Some(crate::state::sort::source_label(app.source, UiLanguage::En).to_owned()),
         }
     }
 
@@ -264,20 +280,32 @@ impl RbuApp {
             .send(GuiCommand::SavePreset { preset })
             .is_err()
         {
-            self.set_error("The engine worker is not running.");
+            self.set_error(i18n::t(
+                self.language,
+                TextKey::ActionsTheEngineWorkerIsNotRunning,
+            ));
             return;
         }
         self.preset_dialog_open = true;
-        self.set_status("Choose where to save the .rbul preset…");
+        self.set_status(i18n::t(
+            self.language,
+            TextKey::ActionsChooseWhereToSaveTheRbulPreset,
+        ));
     }
 
     pub(super) fn open_load_preset(&mut self) {
         if self.command_tx.send(GuiCommand::LoadPreset).is_err() {
-            self.set_error("The engine worker is not running.");
+            self.set_error(i18n::t(
+                self.language,
+                TextKey::ActionsTheEngineWorkerIsNotRunning,
+            ));
             return;
         }
         self.preset_dialog_open = true;
-        self.set_status("Choose a .rbul preset or .bcul list to review…");
+        self.set_status(i18n::t(
+            self.language,
+            TextKey::ActionsChooseARbulPresetOrBculList,
+        ));
     }
 
     pub(super) fn apply_loaded_preset(&mut self, loaded: ui::presets_modal::LoadedPreset) {
@@ -297,15 +325,27 @@ impl RbuApp {
             .collect();
         if ids.is_empty() {
             self.model.selected.clear();
-            self.model.recompute();
+            self.model.recompute(self.language);
             if protected_count > 0 {
-                self.set_status(format!("Preset skipped {protected_count} protected app(s) and {ambiguous_count} ambiguous reference(s)"));
+                self.set_status(i18n::fill(
+                    self.language,
+                    TextKey::ActionsPresetSkippedProtectedAppSAndAmbiguous,
+                    &[
+                        ("protected_count", &protected_count.to_string()),
+                        ("ambiguous_count", &ambiguous_count.to_string()),
+                    ],
+                ));
             } else if ambiguous_count > 0 {
-                self.set_status(format!(
-                    "Preset not applied: {ambiguous_count} ambiguous reference(s) need an exact installed app id"
+                self.set_status(i18n::fill(
+                    self.language,
+                    TextKey::ActionsPresetNotAppliedAmbiguousReferenceSNeed,
+                    &[("ambiguous_count", &ambiguous_count.to_string())],
                 ));
             } else {
-                self.set_status("Preset has no installed apps to select");
+                self.set_status(i18n::t(
+                    self.language,
+                    TextKey::ActionsPresetHasNoInstalledAppsToSelect,
+                ));
             }
             return;
         }
@@ -315,23 +355,38 @@ impl RbuApp {
         self.model.show_hidden = false;
         self.model.selected = ids.iter().cloned().collect();
         self.model.focused = ids.first().cloned();
-        self.model.recompute();
+        self.model.recompute(self.language);
         self.settings_dirty = true;
         if let Some(first) = ids.first() {
             self.scroll_to_focused = Some(ScrollRequest::centered(first.clone()));
         }
         if protected_count > 0 {
-            self.set_status(format!("Selected {} app(s). Skipped {protected_count} protected and {ambiguous_count} ambiguous.",ids.len()));
+            let selected = ids.len().to_string();
+            let protected = protected_count.to_string();
+            let ambiguous = ambiguous_count.to_string();
+            self.set_status(i18n::fill(
+                self.language,
+                TextKey::ActionsSelectedAppSSkippedProtectedAndAmbiguous,
+                &[
+                    ("0", &selected),
+                    ("protected_count", &protected),
+                    ("ambiguous_count", &ambiguous),
+                ],
+            ));
         } else if ambiguous_count > 0 {
-            self.set_status(format!(
-                "Preset applied: {} matched app(s) selected; {} ambiguous reference(s) left unselected",
-                ids.len(),
-                ambiguous_count
+            let selected = ids.len().to_string();
+            let ambiguous = ambiguous_count.to_string();
+            self.set_status(i18n::fill(
+                self.language,
+                TextKey::ActionsPresetAppliedMatchedAppSSelectedAmbiguous,
+                &[("0", &selected), ("1", &ambiguous)],
             ));
         } else {
-            self.set_status(format!(
-                "Preset applied: {} matched app(s) selected",
-                ids.len()
+            let selected = ids.len().to_string();
+            self.set_status(i18n::fill(
+                self.language,
+                TextKey::ActionsPresetAppliedMatchedAppSSelected,
+                &[("0", &selected)],
             ));
         }
     }
@@ -340,13 +395,17 @@ impl RbuApp {
         if ids.is_empty() {
             return;
         }
-        self.model.hide_apps(&ids);
+        self.model.hide_apps(&ids, self.language);
         self.settings_dirty = true;
         let count = ids.len();
         self.set_status(if count == 1 {
-            "App hidden".to_owned()
+            i18n::t(self.language, TextKey::ActionsAppHidden).to_owned()
         } else {
-            format!("{count} apps hidden")
+            i18n::fill(
+                self.language,
+                TextKey::ActionsAppsHidden,
+                &[("count", &count.to_string())],
+            )
         });
     }
 
@@ -354,26 +413,30 @@ impl RbuApp {
         if ids.is_empty() {
             return;
         }
-        self.model.unhide_apps(&ids);
+        self.model.unhide_apps(&ids, self.language);
         self.settings_dirty = true;
         let count = ids.len();
         self.set_status(if count == 1 {
-            "App unhidden".to_owned()
+            i18n::t(self.language, TextKey::ActionsAppUnhidden).to_owned()
         } else {
-            format!("{count} apps unhidden")
+            i18n::fill(
+                self.language,
+                TextKey::ActionsAppsUnhidden,
+                &[("count", &count.to_string())],
+            )
         });
     }
 
     fn apply_protect(&mut self, id: &str) {
-        let protected = self.model.toggle_protected(id);
+        let protected = self.model.toggle_protected(id, self.language);
         self.settings_dirty = true;
         let _ = self.command_tx.send(GuiCommand::SetProtectedIds {
             ids: self.model.protected_ids().iter().cloned().collect(),
         });
         self.set_status(if protected {
-            "App protected from bulk uninstall"
+            i18n::t(self.language, TextKey::ActionsAppProtectedFromBulkUninstall)
         } else {
-            "Protection removed"
+            i18n::t(self.language, TextKey::ActionsProtectionRemoved)
         });
     }
 
@@ -385,7 +448,10 @@ impl RbuApp {
             Ok(_) => {
                 self.model.set_quiet_override(app_id, text.to_owned());
                 self.settings_dirty = true;
-                self.set_status("Custom quiet flags saved");
+                self.set_status(i18n::t(
+                    self.language,
+                    TextKey::ActionsCustomQuietFlagsSaved,
+                ));
             }
             Err(error) => self.set_error(error),
         }
@@ -397,7 +463,10 @@ impl RbuApp {
             self.quiet_edit.text.clear();
         }
         self.settings_dirty = true;
-        self.set_status("Custom quiet flags cleared");
+        self.set_status(i18n::t(
+            self.language,
+            TextKey::ActionsCustomQuietFlagsCleared,
+        ));
     }
 
     /// The Hidden tab and the Applications tab share one model; the view flag flips
@@ -407,8 +476,8 @@ impl RbuApp {
         if self.model.show_hidden != show_hidden {
             self.selected_popover.close();
             self.model.show_hidden = show_hidden;
-            self.model.clear_selection();
-            self.model.recompute();
+            self.model.clear_selection(self.language);
+            self.model.recompute(self.language);
         }
     }
 
@@ -436,7 +505,7 @@ impl RbuApp {
         }
         if let Some(app_id) = app_id {
             if !self.model.selected.contains(app_id) {
-                self.model.select_only(app_id);
+                self.model.select_only(app_id, self.language);
             }
         }
         let (apps, protected_skipped) = self.model.uninstall_candidates();
@@ -448,11 +517,16 @@ impl RbuApp {
                     .cloned()
                     .collect::<Vec<_>>()
                     .join(", ");
-                self.set_error(format!(
-                    "Protected apps cannot be force-uninstalled: {names}"
+                self.set_error(i18n::fill(
+                    self.language,
+                    TextKey::ActionsProtectedAppsCannotBeForceUninstalled,
+                    &[("names", &names.to_string())],
                 ));
             } else {
-                self.set_error("Select one or more apps for Force Uninstall");
+                self.set_error(i18n::t(
+                    self.language,
+                    TextKey::ActionsSelectOneOrMoreAppsForForce,
+                ));
             }
             return;
         }
@@ -464,19 +538,20 @@ impl RbuApp {
                 Err(reason) => force_skipped.push(format!(
                     "{} ({})",
                     app.display_name,
-                    crate::state::view_model::force_ineligibility_label(reason)
+                    crate::state::view_model::force_ineligibility_label(reason, self.language)
                 )),
             }
         }
         if eligible.is_empty() {
             let mut reasons: Vec<String> = protected_skipped
                 .iter()
-                .map(|name| format!("{name} (protected)"))
+                .map(|name| i18n::name(self.language, TextKey::ActionsProtected, name))
                 .collect();
             reasons.extend(force_skipped);
-            self.set_error(format!(
-                "Force Uninstall is unavailable for the selected app(s): {}",
-                reasons.join(", ")
+            self.set_error(i18n::fill(
+                self.language,
+                TextKey::ActionsForceUninstallIsUnavailableForTheSelected,
+                &[("0", &reasons.join(", "))],
             ));
             return;
         }
@@ -504,7 +579,7 @@ impl RbuApp {
         }
         if let Some(app_id) = app_id {
             if !self.model.selected.contains(app_id) {
-                self.model.select_only(app_id);
+                self.model.select_only(app_id, self.language);
             }
         }
         // Protection is enforced at the one place a queue is created, so no
@@ -518,7 +593,11 @@ impl RbuApp {
                     .cloned()
                     .collect::<Vec<_>>()
                     .join(", ");
-                self.set_error(format!("Protected apps are not queued: {names}"));
+                self.set_error(i18n::fill(
+                    self.language,
+                    TextKey::ActionsProtectedAppsAreNotQueued,
+                    &[("names", &names.to_string())],
+                ));
             }
             return;
         }
@@ -559,8 +638,11 @@ impl RbuApp {
         if self.tab != Tab::Applications {
             self.change_tab(Tab::Applications);
         }
-        let Some(reveal) = self.model.reveal(app_id) else {
-            self.set_error("That application is no longer in the list. Rescan to refresh it.");
+        let Some(reveal) = self.model.reveal(app_id, self.language) else {
+            self.set_error(i18n::t(
+                self.language,
+                TextKey::ActionsThatApplicationIsNoLongerInThe,
+            ));
             return;
         };
         self.settings_dirty = true;
@@ -571,9 +653,17 @@ impl RbuApp {
             .unwrap_or_else(|| app_id.to_owned());
         self.scroll_to_focused = Some(ScrollRequest::centered(app_id.to_owned()));
         if reveal.adjusted_filters {
-            self.set_status(format!("Showing {name} · cleared filters to reveal it"));
+            self.set_status(i18n::fill(
+                self.language,
+                TextKey::ActionsShowingClearedFiltersToRevealIt,
+                &[("name", &name.to_string())],
+            ));
         } else {
-            self.set_status(format!("Showing {name}"));
+            self.set_status(i18n::fill(
+                self.language,
+                TextKey::ActionsShowing,
+                &[("name", &name.to_string())],
+            ));
         }
     }
 
@@ -583,17 +673,25 @@ impl RbuApp {
         if self.tab != Tab::Startup {
             self.change_tab(Tab::Startup);
         }
-        let Some(reveal) = self.startup.reveal_entry(entry_id) else {
-            self.set_error("That startup entry is no longer in the list. Reload Startup Manager.");
+        let Some(reveal) = self.startup.reveal_entry(entry_id, self.language) else {
+            self.set_error(i18n::t(
+                self.language,
+                TextKey::ActionsThatStartupEntryIsNoLongerIn,
+            ));
             return;
         };
         if reveal.adjusted_filters {
-            self.set_status(format!(
-                "Showing {} · cleared filters to reveal it",
-                reveal.name
+            self.set_status(i18n::name(
+                self.language,
+                TextKey::ActionsShowingClearedFiltersToRevealIt,
+                &reveal.name,
             ));
         } else {
-            self.set_status(format!("Showing {}", reveal.name));
+            self.set_status(i18n::name(
+                self.language,
+                TextKey::ActionsShowing,
+                &reveal.name,
+            ));
         }
     }
 
@@ -616,9 +714,15 @@ impl RbuApp {
             .send(GuiCommand::ResolveDroppedPaths { paths: dropped })
             .is_err()
         {
-            self.set_error("The engine worker is not running.");
+            self.set_error(i18n::t(
+                self.language,
+                TextKey::ActionsTheEngineWorkerIsNotRunning,
+            ));
         } else {
-            self.set_status("Finding the dropped .lnk or folder's app…");
+            self.set_status(i18n::t(
+                self.language,
+                TextKey::ActionsFindingTheDroppedLnkOrFolderS,
+            ));
         }
     }
 
@@ -630,9 +734,15 @@ impl RbuApp {
             .send(GuiCommand::ResolveWindowTarget)
             .is_err()
         {
-            self.set_error("The engine worker is not running.");
+            self.set_error(i18n::t(
+                self.language,
+                TextKey::ActionsTheEngineWorkerIsNotRunning,
+            ));
         } else {
-            self.set_status("Reading the window under the cursor…");
+            self.set_status(i18n::t(
+                self.language,
+                TextKey::ActionsReadingTheWindowUnderTheCursor,
+            ));
         }
     }
 
@@ -651,8 +761,11 @@ impl RbuApp {
         if self.tab != Tab::Applications {
             self.change_tab(Tab::Applications);
         }
-        if self.model.reveal(&first).is_none() {
-            self.set_error("That application is no longer in the list. Rescan to refresh it.");
+        if self.model.reveal(&first, self.language).is_none() {
+            self.set_error(i18n::t(
+                self.language,
+                TextKey::ActionsThatApplicationIsNoLongerInThe,
+            ));
             return;
         }
         let hidden: Vec<String> = unique
@@ -661,24 +774,32 @@ impl RbuApp {
             .cloned()
             .collect();
         if !hidden.is_empty() {
-            self.model.unhide_apps(&hidden);
+            self.model.unhide_apps(&hidden, self.language);
         }
         self.model.show_hidden = false;
         self.model.selected = unique.iter().cloned().collect();
         self.model.focused = Some(first.clone());
-        self.model.recompute();
+        self.model.recompute(self.language);
         self.settings_dirty = true;
         self.scroll_to_focused = Some(ScrollRequest::centered(first.clone()));
         let count = unique.len();
         if count > 1 {
-            self.set_status(format!("{count} matching apps"));
+            self.set_status(i18n::fill(
+                self.language,
+                TextKey::ActionsMatchingApps,
+                &[("count", &count.to_string())],
+            ));
         } else {
             let name = self
                 .model
                 .app(&first)
                 .map(|app| app.display_name.clone())
                 .unwrap_or(first);
-            self.set_status(format!("Showing {name}"));
+            self.set_status(i18n::fill(
+                self.language,
+                TextKey::ActionsShowing,
+                &[("name", &name.to_string())],
+            ));
         }
     }
 
@@ -704,7 +825,10 @@ impl RbuApp {
             .send(GuiCommand::RestartElevated { state })
             .is_err()
         {
-            self.set_error("The engine worker is not running");
+            self.set_error(i18n::t(
+                self.language,
+                TextKey::ActionsTheEngineWorkerIsNotRunning2,
+            ));
         }
     }
 }

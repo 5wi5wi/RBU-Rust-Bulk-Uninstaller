@@ -3,6 +3,7 @@
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
+use crate::i18n::{self, TextKey, UiLanguage};
 use crate::state::sort::SortKey;
 
 /// Collapsible grouping applied to the Applications table.
@@ -30,15 +31,15 @@ impl GroupBy {
         Self::Size,
     ];
 
-    pub fn label(self) -> &'static str {
+    pub fn label(self, lang: UiLanguage) -> &'static str {
         match self {
-            Self::None => "None",
-            Self::Recent => "New programs",
-            Self::Source => "Source",
-            Self::Publisher => "Publisher",
-            Self::Certificate => "Certificate",
-            Self::InstallDate => "Install date",
-            Self::Size => "Size",
+            Self::None => i18n::t(lang, TextKey::CommonNone),
+            Self::Recent => i18n::t(lang, TextKey::CommonNewPrograms),
+            Self::Source => i18n::t(lang, TextKey::CommonSource),
+            Self::Publisher => i18n::t(lang, TextKey::CommonPublisher),
+            Self::Certificate => i18n::t(lang, TextKey::CommonCertificate),
+            Self::InstallDate => i18n::t(lang, TextKey::CommonInstallDate),
+            Self::Size => i18n::t(lang, TextKey::CommonSize),
         }
     }
 }
@@ -103,17 +104,17 @@ impl TableColumn {
         })
     }
 
-    pub const fn label(self) -> &'static str {
+    pub fn label(self, lang: UiLanguage) -> &'static str {
         match self {
-            Self::Name => "Name",
-            Self::Publisher => "Publisher",
-            Self::Version => "Version",
-            Self::Size => "Size",
-            Self::InstallDate => "Install date",
-            Self::Source => "Source",
-            Self::Certificate => "Certificate",
-            Self::Quiet => "Quiet",
-            Self::Boot => "Boot",
+            Self::Name => i18n::t(lang, TextKey::CommonName),
+            Self::Publisher => i18n::t(lang, TextKey::CommonPublisher),
+            Self::Version => i18n::t(lang, TextKey::CommonVersion),
+            Self::Size => i18n::t(lang, TextKey::CommonSize),
+            Self::InstallDate => i18n::t(lang, TextKey::CommonInstallDate),
+            Self::Source => i18n::t(lang, TextKey::CommonSource),
+            Self::Certificate => i18n::t(lang, TextKey::CommonCertificate),
+            Self::Quiet => i18n::t(lang, TextKey::CommonQuiet),
+            Self::Boot => i18n::t(lang, TextKey::CommonBoot),
         }
     }
 

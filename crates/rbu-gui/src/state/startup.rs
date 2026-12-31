@@ -9,6 +9,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use rbu_core::util::InstallOwnerIndex;
 use rbu_core::{StartupEntry, StartupScope, StartupSource};
 
+use crate::i18n::{self, TextKey, UiLanguage};
 use crate::state::sort::SortDirection;
 use crate::state::table_nav::{range_bounds, RangeSelection};
 
@@ -25,13 +26,13 @@ pub enum StartupSortColumn {
 }
 
 impl StartupSortColumn {
-    pub fn label(self) -> &'static str {
+    pub fn label(self, lang: UiLanguage) -> &'static str {
         match self {
-            Self::Enabled => "Status",
-            Self::Name => "Name",
-            Self::Command => "Command",
-            Self::Source => "Source",
-            Self::Scope => "Scope",
+            Self::Enabled => i18n::t(lang, TextKey::CommonStatus),
+            Self::Name => i18n::t(lang, TextKey::CommonName),
+            Self::Command => i18n::t(lang, TextKey::CommonCommand),
+            Self::Source => i18n::t(lang, TextKey::CommonSource),
+            Self::Scope => i18n::t(lang, TextKey::CommonScope),
         }
     }
 }
@@ -89,13 +90,21 @@ pub enum StartupFilterChip {
 }
 
 impl StartupFilterChip {
-    pub fn label(self) -> String {
+    pub fn label(self, lang: UiLanguage) -> String {
         match self {
-            Self::Enabled(true) => "Enabled".to_owned(),
-            Self::Enabled(false) => "Disabled".to_owned(),
-            Self::Warnings => "Warnings".to_owned(),
-            Self::Scope(scope) => format!("Scope: {}", scope_label(scope)),
-            Self::Source(source) => format!("Source: {}", source_label(source)),
+            Self::Enabled(true) => i18n::raw_t(lang, TextKey::CommonEnabled).to_owned(),
+            Self::Enabled(false) => i18n::raw_t(lang, TextKey::CommonDisabled).to_owned(),
+            Self::Warnings => i18n::raw_t(lang, TextKey::StartupStateWarnings).to_owned(),
+            Self::Scope(scope) => i18n::fill_raw(
+                lang,
+                TextKey::StartupStateScope,
+                &[("0", scope_label_raw(scope, lang))],
+            ),
+            Self::Source(source) => i18n::fill_raw(
+                lang,
+                TextKey::StartupStateSource,
+                &[("0", source_label_raw(source, lang))],
+            ),
         }
     }
 }
@@ -184,24 +193,47 @@ impl StartupFilters {
     }
 }
 
-pub fn scope_label(scope: StartupScope) -> &'static str {
+pub fn scope_label(scope: StartupScope, lang: UiLanguage) -> &'static str {
     match scope {
-        StartupScope::User => "User",
-        StartupScope::Machine => "Machine",
+        StartupScope::User => i18n::t(lang, TextKey::StartupStateUser),
+        StartupScope::Machine => i18n::t(lang, TextKey::StartupStateMachine),
+    }
+}
+
+/// Raw counterpart of [`scope_label`], for filling into another template.
+pub fn scope_label_raw(scope: StartupScope, lang: UiLanguage) -> &'static str {
+    match scope {
+        StartupScope::User => i18n::raw_t(lang, TextKey::StartupStateUser),
+        StartupScope::Machine => i18n::raw_t(lang, TextKey::StartupStateMachine),
     }
 }
 
 /// Compact pill label: the full [`StartupSource::label`] overflows its column.
-pub fn source_label(source: StartupSource) -> &'static str {
+pub fn source_label(source: StartupSource, lang: UiLanguage) -> &'static str {
     match source {
-        StartupSource::Run => "Run",
-        StartupSource::RunOnce => "RunOnce",
-        StartupSource::StartupFolder => "Folder",
-        StartupSource::ScheduledTask => "Task",
+        StartupSource::Run => i18n::t(lang, TextKey::StartupStateRun),
+        StartupSource::RunOnce => i18n::t(lang, TextKey::StartupStateRunOnce),
+        StartupSource::StartupFolder => i18n::t(lang, TextKey::CommonFolder),
+        StartupSource::ScheduledTask => i18n::t(lang, TextKey::StartupStateTask),
     }
 }
 
-fn compare(left: &StartupEntry, right: &StartupEntry, column: StartupSortColumn) -> Ordering {
+/// Raw counterpart of [`source_label`], for filling into another template.
+pub fn source_label_raw(source: StartupSource, lang: UiLanguage) -> &'static str {
+    match source {
+        StartupSource::Run => i18n::raw_t(lang, TextKey::StartupStateRun),
+        StartupSource::RunOnce => i18n::raw_t(lang, TextKey::StartupStateRunOnce),
+        StartupSource::StartupFolder => i18n::raw_t(lang, TextKey::CommonFolder),
+        StartupSource::ScheduledTask => i18n::raw_t(lang, TextKey::StartupStateTask),
+    }
+}
+
+fn compare(
+    left: &StartupEntry,
+    right: &StartupEntry,
+    column: StartupSortColumn,
+    lang: UiLanguage,
+) -> Ordering {
     match column {
         // Ascending puts enabled entries first.
         StartupSortColumn::Enabled => right.enabled.cmp(&left.enabled),
@@ -209,12 +241,14 @@ fn compare(left: &StartupEntry, right: &StartupEntry, column: StartupSortColumn)
         StartupSortColumn::Command => {
             rbu_core::util::cmp_ignore_case(&left.command, &right.command)
         }
-        StartupSortColumn::Source => {
-            rbu_core::util::cmp_ignore_case(source_label(left.source), source_label(right.source))
-        }
-        StartupSortColumn::Scope => {
-            rbu_core::util::cmp_ignore_case(scope_label(left.scope), scope_label(right.scope))
-        }
+        StartupSortColumn::Source => rbu_core::util::cmp_ignore_case(
+            source_label(left.source, lang),
+            source_label(right.source, lang),
+        ),
+        StartupSortColumn::Scope => rbu_core::util::cmp_ignore_case(
+            scope_label(left.scope, lang),
+            scope_label(right.scope, lang),
+        ),
     }
 }
 
@@ -223,11 +257,16 @@ fn compare(left: &StartupEntry, right: &StartupEntry, column: StartupSortColumn)
 /// Only the column comparison is reversed for `Desc`; the case-insensitive
 /// name and the stable id always break ties, so equal rows never swap between
 /// frames.
-pub fn sort_indices(entries: &[StartupEntry], indices: &mut [usize], sort: StartupSort) {
+pub fn sort_indices(
+    entries: &[StartupEntry],
+    indices: &mut [usize],
+    sort: StartupSort,
+    lang: UiLanguage,
+) {
     indices.sort_by(|left, right| {
         let left = &entries[*left];
         let right = &entries[*right];
-        let ordering = compare(left, right, sort.column);
+        let ordering = compare(left, right, sort.column, lang);
         let ordering = if sort.direction.is_ascending() {
             ordering
         } else {
@@ -244,7 +283,7 @@ fn search_terms(query: &str) -> Vec<String> {
     query.split_whitespace().map(str::to_lowercase).collect()
 }
 
-fn matches_search(entry: &StartupEntry, terms: &[String]) -> bool {
+fn matches_search(entry: &StartupEntry, terms: &[String], lang: UiLanguage) -> bool {
     if terms.is_empty() {
         return true;
     }
@@ -254,16 +293,16 @@ fn matches_search(entry: &StartupEntry, terms: &[String]) -> bool {
         entry.name,
         entry.command,
         entry.location,
-        source_label(entry.source),
-        scope_label(entry.scope)
+        source_label(entry.source, lang),
+        scope_label(entry.scope, lang)
     )
     .to_lowercase();
     terms.iter().all(|term| haystack.contains(term))
 }
 
 /// Whether one Startup row satisfies the current search box.
-pub(crate) fn matches_search_query(entry: &StartupEntry, query: &str) -> bool {
-    matches_search(entry, &search_terms(query))
+pub(crate) fn matches_search_query(entry: &StartupEntry, query: &str, lang: UiLanguage) -> bool {
+    matches_search(entry, &search_terms(query), lang)
 }
 
 /// A Startup entry is flagged when its command names a filesystem target that
@@ -310,11 +349,12 @@ pub fn sidebar_counts(
     query: &str,
     filters: StartupFilters,
     warnings: &BTreeSet<String>,
+    lang: UiLanguage,
 ) -> StartupSidebarCounts {
     let terms = search_terms(query);
     let mut counts = StartupSidebarCounts::default();
     for entry in entries {
-        if !matches_search(entry, &terms) {
+        if !matches_search(entry, &terms, lang) {
             continue;
         }
         let warning = warnings.contains(&entry.id);
@@ -353,8 +393,9 @@ pub fn view_indices(
     query: &str,
     filters: StartupFilters,
     sort: StartupSort,
+    lang: UiLanguage,
 ) -> Vec<usize> {
-    view_indices_with_warnings(entries, query, filters, sort, &BTreeSet::new())
+    view_indices_with_warnings(entries, query, filters, sort, &BTreeSet::new(), lang)
 }
 
 /// [`view_indices`] with the listing's per-entry warning flags applied.
@@ -364,16 +405,17 @@ pub fn view_indices_with_warnings(
     filters: StartupFilters,
     sort: StartupSort,
     warnings: &BTreeSet<String>,
+    lang: UiLanguage,
 ) -> Vec<usize> {
     let terms = search_terms(query);
     let mut indices: Vec<usize> = (0..entries.len())
         .filter(|index| {
             let entry = &entries[*index];
             filters.matches_with_warning(entry, warnings.contains(&entry.id))
-                && matches_search(entry, &terms)
+                && matches_search(entry, &terms, lang)
         })
         .collect();
-    sort_indices(entries, &mut indices, sort);
+    sort_indices(entries, &mut indices, sort, lang);
     indices
 }
 
@@ -431,7 +473,7 @@ impl AppStartupLinks {
             .map(|entry| entry.entry_id.as_str())
     }
 
-    fn finish(&mut self) {
+    fn finish(&mut self, lang: UiLanguage) {
         let enabled = self.entries.iter().filter(|entry| entry.enabled).count();
         self.presence = if enabled > 0 {
             StartupPresence::Enabled(enabled)
@@ -440,14 +482,18 @@ impl AppStartupLinks {
         };
         let total = self.entries.len();
         let suffix = if total > 1 {
-            format!(" ({total})")
+            i18n::fill(
+                lang,
+                TextKey::StartupStateText,
+                &[("total", &total.to_string())],
+            )
         } else {
             String::new()
         };
         self.pill_label = if enabled > 0 {
-            format!("On{suffix}")
+            i18n::fill(lang, TextKey::StartupStateOn, &[("suffix", &suffix)])
         } else {
-            format!("Off{suffix}")
+            i18n::fill(lang, TextKey::StartupStateOff, &[("suffix", &suffix)])
         };
         let mut tooltip = String::new();
         for (index, entry) in self.entries.iter().enumerate() {
@@ -459,12 +505,19 @@ impl AppStartupLinks {
                 tooltip,
                 "{} — {} · {} · {}",
                 entry.name,
-                source_label(entry.source),
-                scope_label(entry.scope),
-                if entry.enabled { "Enabled" } else { "Disabled" }
+                source_label(entry.source, lang),
+                scope_label(entry.scope, lang),
+                if entry.enabled {
+                    i18n::t(lang, TextKey::CommonEnabled)
+                } else {
+                    i18n::t(lang, TextKey::CommonDisabled)
+                }
             );
         }
-        tooltip.push_str("\nClick to open in Startup Manager");
+        tooltip.push_str(i18n::t(
+            lang,
+            TextKey::StartupStateClickToOpenInStartupManager,
+        ));
         self.tooltip = tooltip;
     }
 }
@@ -481,7 +534,7 @@ pub struct StartupLinkIndex {
 impl StartupLinkIndex {
     /// Resolve every Startup command to its owning installed app once. Path
     /// parsing happens only here, never inside a table paint loop.
-    pub fn build(entries: &[StartupEntry], owners: &InstallOwnerIndex) -> Self {
+    pub fn build(entries: &[StartupEntry], owners: &InstallOwnerIndex, lang: UiLanguage) -> Self {
         let mut seen = BTreeSet::new();
         let mut resolved: Vec<(&StartupEntry, &str, &str)> = Vec::new();
         for entry in entries {
@@ -510,22 +563,32 @@ impl StartupLinkIndex {
                     enabled: entry.enabled,
                     meta: format!(
                         "{} · {}",
-                        source_label(entry.source),
-                        scope_label(entry.scope)
+                        source_label(entry.source, lang),
+                        scope_label(entry.scope, lang)
                     ),
-                    tooltip: format!(
-                        "{} — {} · {} · {} · open in Startup Manager",
-                        entry.name,
-                        source_label(entry.source),
-                        scope_label(entry.scope),
-                        if entry.enabled { "Enabled" } else { "Disabled" }
+                    tooltip: i18n::fill(
+                        lang,
+                        TextKey::StartupStateOpenInStartupManager,
+                        &[
+                            ("0", &entry.name),
+                            ("1", source_label_raw(entry.source, lang)),
+                            ("2", scope_label_raw(entry.scope, lang)),
+                            (
+                                "3",
+                                if entry.enabled {
+                                    i18n::raw_t(lang, TextKey::CommonEnabled)
+                                } else {
+                                    i18n::raw_t(lang, TextKey::CommonDisabled)
+                                },
+                            ),
+                        ],
                     ),
                 });
         }
 
         let mut by_entry = BTreeMap::new();
         for (app_id, links) in &mut by_app {
-            links.finish();
+            links.finish(lang);
             let app_name = app_names.get(app_id.as_str()).copied().unwrap_or("");
             for entry in &links.entries {
                 by_entry.insert(
@@ -676,11 +739,11 @@ pub enum BulkAction {
 
 impl BulkAction {
     /// Past tense, for the status summary.
-    pub fn done(self) -> &'static str {
+    pub fn done(self, lang: UiLanguage) -> &'static str {
         match self {
-            Self::Enable => "Enabled",
-            Self::Disable => "Disabled",
-            Self::Delete => "Deleted",
+            Self::Enable => i18n::t(lang, TextKey::CommonEnabled),
+            Self::Disable => i18n::t(lang, TextKey::CommonDisabled),
+            Self::Delete => i18n::t(lang, TextKey::CommonDeleted),
         }
     }
 }
@@ -700,20 +763,35 @@ impl BulkPlan {
     }
 
     /// Status line for the click that ran this plan.
-    pub fn summary(&self, action: BulkAction, elevated: bool) -> String {
-        let changed = format!("{} {}", action.done(), self.ids.len());
+    pub fn summary(&self, action: BulkAction, elevated: bool, lang: UiLanguage) -> String {
+        let changed = i18n::fill(
+            lang,
+            TextKey::CommonText2,
+            &[
+                ("0", (action.done(lang))),
+                ("count", &(self.ids.len()).to_string()),
+            ],
+        );
         if self.skipped == 0 {
             return changed;
         }
         let skipped = if self.skipped == 1 {
-            "1 machine-wide entry".to_owned()
+            i18n::t(lang, TextKey::StartupState1MachineWideEntry).to_owned()
         } else {
-            format!("{} machine-wide entries", self.skipped)
+            i18n::fill(
+                lang,
+                TextKey::StartupStateMachineWideEntries,
+                &[("0", &self.skipped.to_string())],
+            )
         };
         if elevated {
             changed
         } else {
-            format!("{changed} · skipped {skipped}, restart as administrator to change them")
+            i18n::fill(
+                lang,
+                TextKey::StartupStateSkippedRestartAsAdministratorToChangeThem,
+                &[("changed", &changed), ("skipped", &skipped)],
+            )
         }
     }
 }
@@ -782,6 +860,7 @@ impl StartupView {
     }
 
     /// Returns `true` when the cached indices were rebuilt.
+    #[allow(clippy::too_many_arguments)]
     pub fn sync(
         &mut self,
         revision: u64,
@@ -790,6 +869,7 @@ impl StartupView {
         filters: StartupFilters,
         sort: StartupSort,
         warnings: &BTreeSet<String>,
+        lang: UiLanguage,
     ) -> bool {
         let key = StartupViewKey {
             revision,
@@ -800,7 +880,7 @@ impl StartupView {
         if self.key.as_ref() == Some(&key) {
             return false;
         }
-        self.indices = view_indices_with_warnings(entries, query, filters, sort, warnings);
+        self.indices = view_indices_with_warnings(entries, query, filters, sort, warnings, lang);
         self.key = Some(key);
         true
     }
@@ -813,6 +893,7 @@ mod tests {
         BulkAction, StartupFilters, StartupLinkIndex, StartupPresence, StartupSelection,
         StartupSort, StartupSortColumn, StartupView,
     };
+    use crate::i18n::UiLanguage;
     use crate::state::sort::SortDirection;
     use crate::state::table_nav::RangeSelection;
     use rbu_core::util::InstallOwnerIndex;
@@ -875,7 +956,12 @@ mod tests {
         direction: SortDirection,
     ) -> Vec<usize> {
         let mut indices: Vec<usize> = (0..entries.len()).collect();
-        sort_indices(entries, &mut indices, StartupSort { column, direction });
+        sort_indices(
+            entries,
+            &mut indices,
+            StartupSort { column, direction },
+            UiLanguage::En,
+        );
         indices
     }
 
@@ -961,7 +1047,7 @@ mod tests {
         let by_source = sorted(&entries, StartupSortColumn::Source, SortDirection::Asc);
         let labels: Vec<&str> = by_source
             .iter()
-            .map(|index| source_label(entries[*index].source))
+            .map(|index| source_label(entries[*index].source, UiLanguage::En))
             .collect();
         // Folder < Run < RunOnce < Task.
         assert_eq!(labels, vec!["Folder", "Run", "RunOnce", "Task"]);
@@ -1016,7 +1102,7 @@ mod tests {
         let all = StartupFilters::default();
         assert_eq!(all.active_count(), 0);
         assert_eq!(
-            view_indices(&entries, "", all, StartupSort::default()).len(),
+            view_indices(&entries, "", all, StartupSort::default(), UiLanguage::En).len(),
             4
         );
 
@@ -1025,7 +1111,13 @@ mod tests {
             ..StartupFilters::default()
         };
         assert_eq!(enabled.active_count(), 1);
-        let rows = view_indices(&entries, "", enabled, StartupSort::default());
+        let rows = view_indices(
+            &entries,
+            "",
+            enabled,
+            StartupSort::default(),
+            UiLanguage::En,
+        );
         assert_eq!(names(&entries, &rows), vec!["alpha", "beta"]);
 
         let disabled_machine = StartupFilters {
@@ -1034,21 +1126,39 @@ mod tests {
             ..StartupFilters::default()
         };
         assert_eq!(disabled_machine.active_count(), 2);
-        let rows = view_indices(&entries, "", disabled_machine, StartupSort::default());
+        let rows = view_indices(
+            &entries,
+            "",
+            disabled_machine,
+            StartupSort::default(),
+            UiLanguage::En,
+        );
         assert_eq!(names(&entries, &rows), vec!["alpha"]);
 
         let user_scope = StartupFilters {
             scope: Some(StartupScope::User),
             ..StartupFilters::default()
         };
-        let rows = view_indices(&entries, "", user_scope, StartupSort::default());
+        let rows = view_indices(
+            &entries,
+            "",
+            user_scope,
+            StartupSort::default(),
+            UiLanguage::En,
+        );
         assert_eq!(names(&entries, &rows), vec!["beta", "zeta"]);
 
         let machine_scope = StartupFilters {
             scope: Some(StartupScope::Machine),
             ..StartupFilters::default()
         };
-        let rows = view_indices(&entries, "", machine_scope, StartupSort::default());
+        let rows = view_indices(
+            &entries,
+            "",
+            machine_scope,
+            StartupSort::default(),
+            UiLanguage::En,
+        );
         assert_eq!(names(&entries, &rows), vec!["alpha", "alpha"]);
     }
 
@@ -1060,6 +1170,7 @@ mod tests {
             "SCHTASKS",
             StartupFilters::default(),
             StartupSort::default(),
+            UiLanguage::En,
         );
         assert_eq!(names(&entries, &rows), vec!["alpha"]);
 
@@ -1068,6 +1179,7 @@ mod tests {
             "zeta",
             StartupFilters::default(),
             StartupSort::default(),
+            UiLanguage::En,
         );
         assert_eq!(names(&entries, &rows), vec!["zeta"]);
 
@@ -1077,6 +1189,7 @@ mod tests {
             "scheduled_task",
             StartupFilters::default(),
             StartupSort::default(),
+            UiLanguage::En,
         );
         assert_eq!(names(&entries, &rows), vec!["alpha"]);
 
@@ -1086,6 +1199,7 @@ mod tests {
             "rundll32 user",
             StartupFilters::default(),
             StartupSort::default(),
+            UiLanguage::En,
         );
         assert_eq!(names(&entries, &rows), vec!["beta"]);
 
@@ -1094,6 +1208,7 @@ mod tests {
             "rundll32 machine",
             StartupFilters::default(),
             StartupSort::default(),
+            UiLanguage::En,
         );
         assert!(rows.is_empty());
     }
@@ -1105,9 +1220,21 @@ mod tests {
             enabled: Some(true),
             ..StartupFilters::default()
         };
-        let rows = view_indices(&entries, "alpha", filters, StartupSort::default());
+        let rows = view_indices(
+            &entries,
+            "alpha",
+            filters,
+            StartupSort::default(),
+            UiLanguage::En,
+        );
         assert_eq!(names(&entries, &rows), vec!["alpha"]);
-        let rows = view_indices(&entries, "zeta", filters, StartupSort::default());
+        let rows = view_indices(
+            &entries,
+            "zeta",
+            filters,
+            StartupSort::default(),
+            UiLanguage::En,
+        );
         assert!(rows.is_empty(), "the disabled zeta row is filtered out");
     }
 
@@ -1121,7 +1248,8 @@ mod tests {
             "",
             StartupFilters::default(),
             StartupSort::default(),
-            &std::collections::BTreeSet::new()
+            &std::collections::BTreeSet::new(),
+            UiLanguage::En
         ));
         assert_eq!(view.indices().len(), 4);
         // Repeated repaints with identical inputs do no work.
@@ -1131,7 +1259,8 @@ mod tests {
             "",
             StartupFilters::default(),
             StartupSort::default(),
-            &std::collections::BTreeSet::new()
+            &std::collections::BTreeSet::new(),
+            UiLanguage::En
         ));
         assert!(!view.sync(
             1,
@@ -1139,7 +1268,8 @@ mod tests {
             "",
             StartupFilters::default(),
             StartupSort::default(),
-            &std::collections::BTreeSet::new()
+            &std::collections::BTreeSet::new(),
+            UiLanguage::En
         ));
 
         // A refresh bumps the revision even when the query and chips are unchanged.
@@ -1149,7 +1279,8 @@ mod tests {
             "",
             StartupFilters::default(),
             StartupSort::default(),
-            &std::collections::BTreeSet::new()
+            &std::collections::BTreeSet::new(),
+            UiLanguage::En
         ));
         assert!(view.sync(
             2,
@@ -1157,7 +1288,8 @@ mod tests {
             "zeta",
             StartupFilters::default(),
             StartupSort::default(),
-            &std::collections::BTreeSet::new()
+            &std::collections::BTreeSet::new(),
+            UiLanguage::En
         ));
         assert_eq!(view.indices().len(), 1);
 
@@ -1171,7 +1303,8 @@ mod tests {
             "zeta",
             disabled,
             StartupSort::default(),
-            &std::collections::BTreeSet::new()
+            &std::collections::BTreeSet::new(),
+            UiLanguage::En
         ));
 
         let mut sort = StartupSort::default();
@@ -1182,7 +1315,8 @@ mod tests {
             "zeta",
             disabled,
             sort,
-            &std::collections::BTreeSet::new()
+            &std::collections::BTreeSet::new(),
+            UiLanguage::En
         ));
         assert!(!view.sync(
             2,
@@ -1190,7 +1324,8 @@ mod tests {
             "zeta",
             disabled,
             sort,
-            &std::collections::BTreeSet::new()
+            &std::collections::BTreeSet::new(),
+            UiLanguage::En
         ));
     }
 
@@ -1305,7 +1440,7 @@ mod tests {
         assert_eq!(unelevated.ids.len(), 2, "the two User entries");
         assert_eq!(unelevated.skipped, 2, "the two Machine entries");
         assert_eq!(
-            unelevated.summary(BulkAction::Enable, false),
+            unelevated.summary(BulkAction::Enable, false, UiLanguage::En),
             "Enabled 2 · skipped 2 machine-wide entries, restart as administrator to change them"
         );
 
@@ -1313,7 +1448,10 @@ mod tests {
         let elevated = plan_bulk(&entries, &selection, true);
         assert_eq!(elevated.ids.len(), 4);
         assert_eq!(elevated.skipped, 0);
-        assert_eq!(elevated.summary(BulkAction::Delete, true), "Deleted 4");
+        assert_eq!(
+            elevated.summary(BulkAction::Delete, true, UiLanguage::En),
+            "Deleted 4"
+        );
     }
 
     #[test]
@@ -1330,7 +1468,7 @@ mod tests {
         assert!(plan.is_empty());
         assert_eq!(plan.skipped, 1);
         assert_eq!(
-            plan.summary(BulkAction::Disable, false),
+            plan.summary(BulkAction::Disable, false, UiLanguage::En),
             "Disabled 0 · skipped 1 machine-wide entry, restart as administrator to change them"
         );
     }
@@ -1416,7 +1554,7 @@ mod tests {
                 true,
             ),
         ];
-        let links = StartupLinkIndex::build(&entries, &owners());
+        let links = StartupLinkIndex::build(&entries, &owners(), UiLanguage::En);
         let acme = links
             .app_links("app-acme")
             .expect("Acme has linked startup entries");
@@ -1503,7 +1641,7 @@ mod tests {
                 false,
             ),
         ];
-        let links = StartupLinkIndex::build(&entries, &owners());
+        let links = StartupLinkIndex::build(&entries, &owners(), UiLanguage::En);
         let acme = links
             .app_links("app-acme")
             .expect("all entries resolve to Acme");
@@ -1517,7 +1655,7 @@ mod tests {
                 entry
             })
             .collect();
-        let links = StartupLinkIndex::build(&all_disabled, &owners());
+        let links = StartupLinkIndex::build(&all_disabled, &owners(), UiLanguage::En);
         let acme = links.app_links("app-acme").expect("still linked");
         assert_eq!(acme.presence, StartupPresence::Disabled);
         assert_eq!(acme.pill_label, "Off (4)");
@@ -1537,7 +1675,7 @@ mod tests {
             failures: Vec::new(),
         };
         let owners = owners();
-        let links = StartupLinkIndex::build(&listing.entries, &owners);
+        let links = StartupLinkIndex::build(&listing.entries, &owners, UiLanguage::En);
         assert_eq!(links.presence("app-acme"), StartupPresence::Disabled);
         assert_eq!(
             links.owner_for_entry(&listing.entries[0].id),

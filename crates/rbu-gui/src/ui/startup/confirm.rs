@@ -1,6 +1,7 @@
 //! Startup delete confirmation and its row-menu copy actions.
 
 use super::*;
+use crate::i18n::{self, TextKey, UiLanguage};
 use crate::ui::modal;
 
 pub(super) fn copy_item(
@@ -29,6 +30,7 @@ pub fn show_delete_confirm(
     ctx: &Context,
     state: &mut StartupUiState,
     commands: &Sender<GuiCommand>,
+    lang: UiLanguage,
 ) {
     // Defensively reconcile even if targets were mutated elsewhere: a stale
     // id must never reach the heading, summary or a delete command.
@@ -60,14 +62,21 @@ pub fn show_delete_confirm(
         .iter()
         .any(|e| e.source == StartupSource::StartupFolder)
     {
-        "This removes the selected entries, including Startup files or shortcuts. RBU saves a copy in %LOCALAPPDATA%\\rbu\\startup-backups first."
+        i18n::t(
+            lang,
+            TextKey::StartupConfirmThisRemovesTheSelectedEntriesIncludingStartup,
+        )
     } else {
-        "RBU saves a copy in %LOCALAPPDATA%\\rbu\\startup-backups before removing the registration. The app stays installed."
+        i18n::t(lang, TextKey::StartupConfirmRBUSavesACopyInLOCALAPPDATABu)
     };
     let title = if multiple {
-        format!("Remove {} startup entries?", targets.len())
+        i18n::fill(
+            lang,
+            TextKey::StartupConfirmRemoveStartupEntries,
+            &[("0", &(targets.len()).to_string())],
+        )
     } else {
-        "Remove startup entry?".to_owned()
+        i18n::t(lang, TextKey::StartupConfirmRemoveStartupEntry).to_owned()
     };
     let mut confirm = false;
     let keys = modal::show_with_keys(
@@ -82,7 +91,10 @@ pub fn show_delete_confirm(
             ui.add_space(4.0);
             ui.label(RichText::new(effect).size(12.0).color(tokens.text_muted));
             if entries.iter().any(|e| e.missing_target.is_some()) {
-                ui.label("After removal, RBU scans for unused launchers, app data and backups. You choose what to recycle.");
+                ui.label(i18n::t(
+                    lang,
+                    TextKey::StartupConfirmAfterRemovalRBUScansForUnusedLaunchers,
+                ));
             }
             ui.add_space(6.0);
             match names.len() {
@@ -101,9 +113,13 @@ pub fn show_delete_confirm(
                     }
                     if names.len() > 3 {
                         ui.label(
-                            RichText::new(format!("and {} more", names.len() - 3))
-                                .size(12.0)
-                                .color(tokens.text_muted),
+                            RichText::new(i18n::fill(
+                                lang,
+                                TextKey::StartupConfirmAndMore,
+                                &[("0", &(names.len() - 3).to_string())],
+                            ))
+                            .size(12.0)
+                            .color(tokens.text_muted),
                         );
                     }
                 }
@@ -111,14 +127,18 @@ pub fn show_delete_confirm(
             modal::footer(ui, |ui| {
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     let label = if multiple {
-                        format!("Remove {}", targets.len())
+                        i18n::fill(
+                            lang,
+                            TextKey::StartupConfirmRemove,
+                            &[("0", &(targets.len()).to_string())],
+                        )
                     } else {
-                        "Remove".to_owned()
+                        i18n::t(lang, TextKey::CommonRemove).to_owned()
                     };
                     if danger_button(ui, label).clicked() {
                         confirm = true;
                     }
-                    if ghost_button(ui, "Cancel").clicked() {
+                    if ghost_button(ui, i18n::t(lang, TextKey::CommonCancel)).clicked() {
                         ui.close();
                     }
                 });
@@ -135,7 +155,8 @@ pub fn show_delete_confirm(
         {
             state.busy = false;
             state.batch_pending = false;
-            state.error = Some("The engine worker is not running.".to_owned());
+            state.error =
+                Some(i18n::t(lang, TextKey::ActionsTheEngineWorkerIsNotRunning).to_owned());
         }
         state.delete_targets.clear();
     } else if keys.close_requested && !state.busy {

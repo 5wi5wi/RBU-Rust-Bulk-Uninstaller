@@ -1,6 +1,8 @@
 //! Modal and dialog coordination: every overlay is painted after the main
 //! workspace so a dialog always owns the frame it opens in.
 
+use crate::i18n::{self, TextKey};
+
 use super::*;
 
 impl RbuApp {
@@ -16,6 +18,7 @@ impl RbuApp {
                 &mut self.wizard_prefs.restore_point,
                 &mut self.show_treemap,
                 &mut self.classic_bcu_row_tint,
+                self.language,
             );
             if onboarding.dirty || onboarding.completed {
                 self.settings_dirty = true;
@@ -24,7 +27,7 @@ impl RbuApp {
                 self.onboarding_completed = true;
             }
             let drop_hover = ctx.input(|input| !input.raw.hovered_files.is_empty());
-            ui::target_picker::show(ctx, self.target_drag_active, drop_hover);
+            ui::target_picker::show(ctx, self.target_drag_active, drop_hover, self.language);
             return;
         }
         let tool_restart = if self.wizard.open {
@@ -36,6 +39,7 @@ impl RbuApp {
                 &self.command_tx,
                 self.elevated,
                 self.apps_loaded && !self.scanning,
+                self.language,
             )
         };
         if tool_restart {
@@ -48,6 +52,7 @@ impl RbuApp {
             &self.command_tx,
             self.elevated,
             self.apps_loaded && !self.scanning,
+            self.language,
         );
         if dead_restart {
             self.restart_elevated();
@@ -56,17 +61,19 @@ impl RbuApp {
             self.remove_dead_registry_entries(ids);
         }
 
-        if let Some((app_id, note, tags)) = ui::notes::show(ctx, &mut self.note_editor) {
-            self.model.set_note(&app_id, note);
-            self.model.set_tags(&app_id, tags);
+        if let Some((app_id, note, tags)) =
+            ui::notes::show(ctx, &mut self.note_editor, self.language)
+        {
+            self.model.set_note(&app_id, note, self.language);
+            self.model.set_tags(&app_id, tags, self.language);
             self.settings_dirty = true;
             self.status = Some(StatusMessage {
-                text: "Custom note and tags saved".into(),
+                text: i18n::t(self.language, TextKey::OverlaysCustomNoteAndTagsSaved).into(),
                 error: false,
                 at: Instant::now(),
             });
         }
-        ui::startup::show_delete_confirm(ctx, &mut self.startup, &self.command_tx);
+        ui::startup::show_delete_confirm(ctx, &mut self.startup, &self.command_tx, self.language);
         if let Some(history) = self.history.as_mut() {
             ui::history::show(
                 ctx,
@@ -74,17 +81,18 @@ impl RbuApp {
                 history,
                 &self.command_tx,
                 self.wizard.open,
+                self.language,
             );
         }
-        ui::export::show(ctx, &mut self.export, &self.command_tx);
+        ui::export::show(ctx, &mut self.export, &self.command_tx, self.language);
         let preset_apply = {
             let apps = &self.model.apps;
-            ui::presets_modal::show(ctx, &mut self.preset_modal, apps).apply
+            ui::presets_modal::show(ctx, &mut self.preset_modal, apps, self.language).apply
         };
         if let Some(loaded) = preset_apply {
             self.apply_loaded_preset(loaded);
         }
-        ui::update::show(ctx, &mut self.update_ui, &self.command_tx);
+        ui::update::show(ctx, &mut self.update_ui, &self.command_tx, self.language);
         let previous_context_menu = self.context_menu_enabled;
         let mut requested_context_menu = previous_context_menu;
         let mut requested_quarantine = self.quarantine_leftovers;
@@ -106,6 +114,8 @@ impl RbuApp {
             &mut self.run_as_admin_by_default,
             self.elevated,
             self.pending_theme.unwrap_or(self.theme),
+            self.pending_language.unwrap_or(self.language),
+            self.language,
         );
         if settings.dirty {
             let previous_depth = self.wizard_prefs.junk_scan_depth;
@@ -127,34 +137,51 @@ impl RbuApp {
                     })
                     .is_err()
             {
-                self.set_error("The engine worker is not running.");
+                self.set_error(i18n::t(
+                    self.language,
+                    TextKey::ActionsTheEngineWorkerIsNotRunning,
+                ));
             }
             if settings.context_menu_enabled != previous_context_menu {
                 let result = apply_context_menu_state(
                     &mut self.context_menu_enabled,
                     settings.context_menu_enabled,
                     |enabled| {
-                        let exe = std::env::current_exe()
-                            .map_err(|error| format!("Could not resolve rbu-gui.exe: {error}"))?;
+                        let exe = std::env::current_exe().map_err(|error| {
+                            i18n::fill(
+                                self.language,
+                                TextKey::OverlaysCouldNotResolveRbuGuiExe,
+                                &[("error", &error.to_string())],
+                            )
+                        })?;
                         rbu_win32::set_context_menu(&exe, enabled)
                     },
                 );
                 match result {
                     Ok(()) => {
                         self.set_status(if settings.context_menu_enabled {
-                            "Explorer context menu enabled for this user"
+                            i18n::t(
+                                self.language,
+                                TextKey::OverlaysExplorerContextMenuEnabledForThisUser,
+                            )
                         } else {
-                            "Explorer context menu removed"
+                            i18n::t(self.language, TextKey::OverlaysExplorerContextMenuRemoved)
                         });
                     }
-                    Err(error) => self.set_error(format!(
-                        "Could not update the Explorer context menu: {error}"
+                    Err(error) => self.set_error(i18n::fill(
+                        self.language,
+                        TextKey::OverlaysCouldNotUpdateTheExplorerContextMenu,
+                        &[("error", &error.to_string())],
                     )),
                 }
             }
             self.settings_dirty = true;
             if settings.theme != self.pending_theme.unwrap_or(self.theme) {
                 self.pending_theme = Some(settings.theme);
+                ctx.request_repaint();
+            }
+            if settings.language != self.pending_language.unwrap_or(self.language) {
+                self.pending_language = Some(settings.language);
                 ctx.request_repaint();
             }
         }
@@ -172,7 +199,10 @@ impl RbuApp {
                 .send(GuiCommand::PickPortableFolder)
                 .is_err()
             {
-                self.set_error("The engine worker is not running.");
+                self.set_error(i18n::t(
+                    self.language,
+                    TextKey::ActionsTheEngineWorkerIsNotRunning,
+                ));
             } else {
                 self.portable_folder_dialog_open = true;
             }
@@ -199,11 +229,12 @@ impl RbuApp {
                 &self.model,
                 &mut self.icons,
                 &self.icon_service.requests,
+                self.language,
             );
             self.apply_selected_popover_action(action);
         }
         let drop_hover = ctx.input(|input| !input.raw.hovered_files.is_empty());
-        ui::target_picker::show(ctx, self.target_drag_active, drop_hover);
+        ui::target_picker::show(ctx, self.target_drag_active, drop_hover, self.language);
     }
 }
 

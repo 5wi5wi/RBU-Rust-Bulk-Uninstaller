@@ -36,9 +36,12 @@ impl PersistService {
                 while let Ok(message) = receiver.recv() {
                     match message {
                         PersistMessage::Save(state) => {
-                            if let Err(error) =
-                                save_state_with_elevation(&writer_path, &state, elevation.as_ref())
-                            {
+                            if let Err(error) = save_state_with_elevation(
+                                &writer_path,
+                                &state,
+                                elevation.as_ref(),
+                                state.language,
+                            ) {
                                 let _ = error_sender.send(error);
                             }
                         }
@@ -47,6 +50,7 @@ impl PersistService {
                                 &writer_path,
                                 &state,
                                 elevation.as_ref(),
+                                state.language,
                             ));
                         }
                         PersistMessage::Shutdown => break,

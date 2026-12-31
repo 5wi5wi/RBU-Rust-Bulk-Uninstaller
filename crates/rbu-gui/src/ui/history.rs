@@ -8,6 +8,7 @@ use std::sync::mpsc::Sender;
 use egui::{Align, CornerRadius, Id, Layout, Margin, Rect, RichText, Stroke, Vec2};
 use egui_extras::{Column, TableBuilder};
 
+use crate::i18n::{self, TextKey, UiLanguage};
 use crate::state::history::{
     canonical_path_key, BackupFolder, HistoryView, QuarantineBatch, RemovalOutcome,
     UninstallHistory, UninstallHistoryEntry,
@@ -32,6 +33,8 @@ const ROW_HEIGHT: f32 = 34.0;
 const DATE_WIDTH: f32 = 108.0;
 const SOURCE_WIDTH: f32 = 96.0;
 const RECLAIMED_WIDTH: f32 = 92.0;
+/// Wide enough for the longest localized "Est. size" header (Russian).
+const RECLAIMED_WIDTH_LOCALIZED: f32 = 128.0;
 const OUTCOME_WIDTH: f32 = 122.0;
 /// Leading inset of the first table column, shared with the app table's gutter.
 const CELL_INSET: f32 = 10.0;
@@ -121,8 +124,8 @@ impl HistoryUiState {
     ///
     /// The modal repaints on every pointer move, so the filter must not re-run
     /// unless the query or the history actually changed.
-    fn sync(&mut self, history: &UninstallHistory) {
-        self.view.sync(history, &self.query);
+    fn sync(&mut self, history: &UninstallHistory, lang: UiLanguage) {
+        self.view.sync(history, &self.query, lang);
         self.prune_selection(history);
     }
 
@@ -328,6 +331,7 @@ pub fn show(
     history: &mut UninstallHistory,
     commands: &Sender<GuiCommand>,
     restore_blocked: bool,
+    lang: UiLanguage,
 ) {
     if !state.open {
         return;
@@ -351,10 +355,13 @@ pub fn show(
         .backdrop_color(egui::Color32::from_black_alpha(128))
         .show(ctx, |ui| {
             ui.set_width(width);
-            ui.label(theme::semibold("Uninstall history", 16.0));
+            ui.label(theme::semibold(
+                i18n::t(lang, TextKey::HistoryUninstallHistory),
+                16.0,
+            ));
 
             ui.add_space(8.0);
-            summary(ui, history, tokens);
+            summary(ui, history, tokens, lang);
 
             ui.add_space(8.0);
             ui.horizontal(|ui| {
@@ -362,14 +369,17 @@ pub fn show(
                     ui,
                     Id::new("rbu-history-filter"),
                     &mut state.query,
-                    "Filter history…",
+                    i18n::t(lang, TextKey::HistoryFilterHistory),
+                    lang,
                 );
-                if !state.query.is_empty() && ghost_button(ui, "Clear filter").clicked() {
+                if !state.query.is_empty()
+                    && ghost_button(ui, i18n::t(lang, TextKey::HistoryClearFilter)).clicked()
+                {
                     state.query.clear();
                 }
             });
 
-            state.sync(history);
+            state.sync(history, lang);
             // Land once on the newest run that still has a backup, so the
             // actions below start with a target; after that the selection is
             // the user's, including a deliberate "no backup" row.
@@ -382,22 +392,22 @@ pub fn show(
 
             ui.add_space(8.0);
             if state.view.is_empty() {
-                empty_state(ui, state, tokens);
+                empty_state(ui, state, tokens, lang);
             } else {
                 // Short windows lose table rows first: the strip, notice and
                 // pinned footer must all stay inside a 960x600 viewport.
                 let table_height = (ctx.content_rect().height() - 400.0).clamp(140.0, TABLE_HEIGHT);
-                table(ui, history, state, tokens, table_height);
+                table(ui, history, state, tokens, table_height, lang);
             }
 
             if state.selected.is_some() {
                 ui.add_space(8.0);
-                details_strip(ui, history, state, tokens, commands, restore_blocked);
+                details_strip(ui, history, state, tokens, commands, restore_blocked, lang);
             }
 
             if state.quarantine_outcome.is_some() {
                 ui.add_space(6.0);
-                quarantine_outcome_notice(ui, state);
+                quarantine_outcome_notice(ui, state, lang);
             } else if let Some(error) = &state.error {
                 ui.add_space(6.0);
                 bounded_notice(ui, Tone::Danger, error);
@@ -410,7 +420,7 @@ pub fn show(
             ui.add_space(10.0);
             hairline(ui, tokens.divider);
             ui.add_space(8.0);
-            footer(ui, state, history, tokens, commands);
+            footer(ui, state, history, tokens, commands, lang);
         });
 
     if modal.should_close() && state.can_dismiss() {
@@ -431,7 +441,12 @@ fn bounded_notice(ui: &mut egui::Ui, tone: Tone, text: &str) {
         });
 }
 
-fn summary(ui: &mut egui::Ui, history: &UninstallHistory, tokens: &theme::Tokens) {
+fn summary(
+    ui: &mut egui::Ui,
+    history: &UninstallHistory,
+    tokens: &theme::Tokens,
+    lang: UiLanguage,
+) {
     egui::Frame::new()
         .fill(tokens.well)
         .stroke(Stroke::new(1.0, tokens.border))
@@ -443,14 +458,14 @@ fn summary(ui: &mut egui::Ui, history: &UninstallHistory, tokens: &theme::Tokens
                 stat(
                     ui,
                     history.total_removals().to_string(),
-                    "recorded removals",
+                    i18n::t(lang, TextKey::HistoryRecordedRemovals),
                     tokens,
                 );
                 ui.add_space(32.0);
                 stat(
                     ui,
                     format_size(Some(history.total_reclaimed())),
-                    "estimated size removed",
+                    i18n::t(lang, TextKey::HistoryEstimatedSizeRemoved),
                     tokens,
                 );
             });
@@ -470,15 +485,25 @@ fn table(
     state: &mut HistoryUiState,
     tokens: &theme::Tokens,
     table_height: f32,
+    lang: UiLanguage,
 ) {
     let compact = ui.available_width() < 600.0;
+    let reclaimed_width = if lang == UiLanguage::En {
+        if compact {
+            76.0
+        } else {
+            RECLAIMED_WIDTH
+        }
+    } else {
+        RECLAIMED_WIDTH_LOCALIZED
+    };
     let (date, source, reclaimed, outcome, gap) = if compact {
-        (92.0, 72.0, 76.0, 96.0, 6.0)
+        (92.0, 72.0, reclaimed_width, 96.0, 6.0)
     } else {
         (
             DATE_WIDTH,
             SOURCE_WIDTH,
-            RECLAIMED_WIDTH,
+            reclaimed_width,
             OUTCOME_WIDTH,
             10.0,
         )
@@ -536,12 +561,20 @@ fn table(
                         // Match the app table's leading inset so the first column
                         // never starts on the card stroke.
                         ui.add_space(CELL_INSET);
-                        header_label(ui, "Date (UTC)", tokens, false);
+                        header_label(ui, i18n::t(lang, TextKey::HistoryDateUTC), tokens, false);
                     });
-                    header.col(|ui| header_label(ui, "Application", tokens, false));
-                    header.col(|ui| header_label(ui, "Source", tokens, false));
-                    header.col(|ui| header_label(ui, "Est. size", tokens, true));
-                    header.col(|ui| header_label(ui, "Outcome", tokens, false));
+                    header.col(|ui| {
+                        header_label(ui, i18n::t(lang, TextKey::CommonApplication), tokens, false)
+                    });
+                    header.col(|ui| {
+                        header_label(ui, i18n::t(lang, TextKey::CommonSource), tokens, false)
+                    });
+                    header.col(|ui| {
+                        header_label(ui, i18n::t(lang, TextKey::HistoryEstSize), tokens, true)
+                    });
+                    header.col(|ui| {
+                        header_label(ui, i18n::t(lang, TextKey::HistoryOutcome), tokens, false)
+                    });
                 })
                 .body(|body| {
                     body.rows(ROW_HEIGHT, view.indices().len(), |mut row| {
@@ -560,7 +593,7 @@ fn table(
                             );
                         });
                         row.col(|ui| {
-                            let details = details(entry);
+                            let details = details(entry, lang);
                             let name = || {
                                 egui::Label::new(
                                     RichText::new(&entry.display_name)
@@ -573,9 +606,12 @@ fn table(
                                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                     badge(
                                         ui,
-                                        "Backup",
+                                        i18n::t(lang, TextKey::HistoryBackup),
                                         Tone::Success,
-                                        "A cached registry backup is available for this entry",
+                                        i18n::t(
+                                            lang,
+                                            TextKey::HistoryACachedRegistryBackupIsAvailableFor,
+                                        ),
                                     );
                                     ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                                         ui.add(name()).on_hover_text(details);
@@ -619,7 +655,7 @@ fn table(
                                 tokens.text,
                             );
                         });
-                        row.col(|ui| outcome_cell(ui, entry.outcome, tokens));
+                        row.col(|ui| outcome_cell(ui, entry.outcome, tokens, lang));
 
                         // A click selects the run; an entry whose folder no
                         // longer holds `.reg` files simply has no strip.
@@ -643,6 +679,7 @@ fn details_strip(
     tokens: &theme::Tokens,
     commands: &Sender<GuiCommand>,
     restore_blocked: bool,
+    lang: UiLanguage,
 ) {
     let Some(index) = state.selected else {
         return;
@@ -656,19 +693,19 @@ fn details_strip(
         .filter(|batch| entry.quarantine_dir.as_deref() == Some(batch.directory.as_path()))
         .cloned();
     if let Some(batch) = batch {
-        quarantine_strip(ui, state, &batch, tokens, commands, restore_blocked);
+        quarantine_strip(ui, state, &batch, tokens, commands, restore_blocked, lang);
     } else if state.selected_backup().is_some() {
         // A tampered or unreadable manifest keeps the legacy `.reg` backup
         // usable, exactly as before quarantine existed.
-        backup_strip(ui, state, tokens, commands, restore_blocked);
+        backup_strip(ui, state, tokens, commands, restore_blocked, lang);
     } else if entry.quarantine_dir.is_some() && state.backups_ready {
-        quarantine_unavailable(ui, tokens);
+        quarantine_unavailable(ui, tokens, lang);
     }
 }
 
 /// The selected run has a quarantine pointer but its manifest is missing,
 /// tampered with, or unreadable: say so and offer no restore action.
-fn quarantine_unavailable(ui: &mut egui::Ui, tokens: &theme::Tokens) {
+fn quarantine_unavailable(ui: &mut egui::Ui, tokens: &theme::Tokens, lang: UiLanguage) {
     egui::Frame::new()
         .fill(tokens.well)
         .stroke(Stroke::new(1.0, tokens.border))
@@ -676,12 +713,18 @@ fn quarantine_unavailable(ui: &mut egui::Ui, tokens: &theme::Tokens) {
         .inner_margin(Margin::symmetric(10, 7))
         .show(ui, |ui| {
             ui.set_min_width(ui.available_width());
-            ui.label(theme::semibold("Quarantine batch", 12.0));
+            ui.label(theme::semibold(
+                i18n::t(lang, TextKey::HistoryQuarantineBatch),
+                12.0,
+            ));
             ui.add_space(4.0);
             notice(
                 ui,
                 Tone::Warning,
-                "This quarantine batch is unavailable: its manifest is missing or failed verification. Nothing can be restored from it.",
+                i18n::t(
+                    lang,
+                    TextKey::HistoryThisQuarantineBatchIsUnavailableItsManifest,
+                ),
             );
         });
 }
@@ -695,11 +738,12 @@ fn quarantine_strip(
     tokens: &theme::Tokens,
     commands: &Sender<GuiCommand>,
     restore_blocked: bool,
+    lang: UiLanguage,
 ) {
     let directory = batch.directory.clone();
     let can_restore = batch.can_restore();
     let busy = state.restoring;
-    let blocked_tip = "Wait for the current uninstall run to finish";
+    let blocked_tip = i18n::t(lang, TextKey::TopBarWaitForTheCurrentUninstallRunTo);
     let mut restore = false;
     let mut purge = false;
 
@@ -711,10 +755,13 @@ fn quarantine_strip(
         .show(ui, |ui| {
             ui.set_min_width(ui.available_width());
             ui.horizontal(|ui| {
-                let heading = ui.label(theme::semibold("Quarantine batch", 12.0));
+                let heading = ui.label(theme::semibold(
+                    i18n::t(lang, TextKey::HistoryQuarantineBatch),
+                    12.0,
+                ));
                 heading.on_hover_text(directory.display().to_string());
                 ui.label(
-                    RichText::new(batch.state_label())
+                    RichText::new(batch.state_label(lang))
                         .size(11.0)
                         .color(tokens.text_faint),
                 );
@@ -724,9 +771,9 @@ fn quarantine_strip(
                         ui.spinner();
                         ui.label(
                             RichText::new(if state.purging {
-                                "Deleting…"
+                                i18n::t(lang, TextKey::HistoryDeleting)
                             } else {
-                                "Restoring…"
+                                i18n::t(lang, TextKey::HistoryRestoring)
                             })
                             .size(11.0)
                             .color(tokens.text_muted),
@@ -736,53 +783,68 @@ fn quarantine_strip(
                     // armed pair, or the idle trio, is ever on screen.
                     if !busy && state.restore_armed {
                         let confirm = ui
-                            .add_enabled_ui(!restore_blocked, |ui| danger_button(ui, "Confirm restore"))
+                            .add_enabled_ui(!restore_blocked, |ui| {
+                                danger_button(ui, i18n::t(lang, TextKey::HistoryConfirmRestore))
+                            })
                             .inner;
                         if confirm
                             .on_hover_text(if restore_blocked {
                                 blocked_tip
                             } else {
-                                "Restore every quarantined item now; existing files stay in quarantine"
+                                i18n::t(
+                                    lang,
+                                    TextKey::HistoryRestoreEveryQuarantinedItemNowExistingFiles,
+                                )
                             })
                             .clicked()
                         {
                             restore = true;
                         }
-                        if ghost_button(ui, "Keep").clicked() {
+                        if ghost_button(ui, i18n::t(lang, TextKey::CommonKeep)).clicked() {
                             state.restore_armed = false;
                         }
-                        open_folder_button(ui, commands, &directory);
+                        open_folder_button(ui, commands, &directory, lang);
                     } else if !busy && state.purge_armed {
                         let confirm = ui
-                            .add_enabled_ui(!restore_blocked, |ui| danger_button(ui, "Confirm delete"))
+                            .add_enabled_ui(!restore_blocked, |ui| {
+                                danger_button(ui, i18n::t(lang, TextKey::HistoryConfirmDelete))
+                            })
                             .inner;
                         if confirm
                             .on_hover_text(if restore_blocked {
                                 blocked_tip
                             } else {
-                                "Permanently delete this batch; nothing can be restored afterwards"
+                                i18n::t(
+                                    lang,
+                                    TextKey::HistoryPermanentlyDeleteThisBatchNothingCanBe,
+                                )
                             })
                             .clicked()
                         {
                             purge = true;
                         }
-                        if ghost_button(ui, "Keep").clicked() {
+                        if ghost_button(ui, i18n::t(lang, TextKey::CommonKeep)).clicked() {
                             state.purge_armed = false;
                         }
-                        open_folder_button(ui, commands, &directory);
+                        open_folder_button(ui, commands, &directory, lang);
                     } else {
                         let restore_enabled = !busy && can_restore && !restore_blocked;
                         let restore_tip = if restore_blocked {
                             blocked_tip
                         } else if !can_restore {
-                            "Nothing is left to restore in this batch"
+                            i18n::t(lang, TextKey::HistoryNothingIsLeftToRestoreInThis)
                         } else if busy {
-                            "Waiting for the current operation to finish"
+                            i18n::t(lang, TextKey::HistoryWaitingForTheCurrentOperationToFinish)
                         } else {
-                            "Restore every quarantined item; files already at their destination stay in quarantine"
+                            i18n::t(
+                                lang,
+                                TextKey::HistoryRestoreEveryQuarantinedItemFilesAlreadyAt,
+                            )
                         };
                         let response = ui
-                            .add_enabled_ui(restore_enabled, |ui| secondary_button(ui, "Restore all"))
+                            .add_enabled_ui(restore_enabled, |ui| {
+                                secondary_button(ui, i18n::t(lang, TextKey::HistoryRestoreAll))
+                            })
                             .inner
                             .on_hover_text(restore_tip);
                         if response.clicked() {
@@ -791,18 +853,21 @@ fn quarantine_strip(
                             state.quarantine_outcome = None;
                             state.error = None;
                         }
-                        open_folder_button(ui, commands, &directory);
+                        open_folder_button(ui, commands, &directory, lang);
                         let delete_enabled = !busy && !restore_blocked;
                         let delete_tip = if restore_blocked {
                             blocked_tip
                         } else if busy {
-                            "Waiting for the current operation to finish"
+                            i18n::t(lang, TextKey::HistoryWaitingForTheCurrentOperationToFinish)
                         } else {
-                            "Permanently delete this batch; nothing can be restored afterwards"
+                            i18n::t(lang, TextKey::HistoryPermanentlyDeleteThisBatchNothingCanBe)
                         };
                         let response = ui
                             .add_enabled_ui(delete_enabled, |ui| {
-                                danger_ghost_button(ui, "Delete quarantine")
+                                danger_ghost_button(
+                                    ui,
+                                    i18n::t(lang, TextKey::HistoryDeleteQuarantine),
+                                )
                             })
                             .inner
                             .on_hover_text(delete_tip);
@@ -825,19 +890,15 @@ fn quarantine_strip(
             if batch.recycle_bin > 0 {
                 ui.add_space(2.0);
                 let message = if batch.recycle_bin == 1 {
-                    "1 item went to the Recycle Bin and cannot be restored from this batch."
-                        .to_owned()
+                    i18n::t(lang, TextKey::History1ItemWentToTheRecycleBin).to_owned()
                 } else {
-                    format!(
-                        "{} items went to the Recycle Bin and cannot be restored from this batch.",
-                        batch.recycle_bin
+                    i18n::count(
+                        lang,
+                        TextKey::HistoryItemsWentToTheRecycleBinAnd,
+                        batch.recycle_bin,
                     )
                 };
-                ui.label(
-                    RichText::new(message)
-                        .size(11.0)
-                        .color(tokens.text_faint),
-                );
+                ui.label(RichText::new(message).size(11.0).color(tokens.text_faint));
             }
         });
 
@@ -854,7 +915,8 @@ fn quarantine_strip(
         {
             state.restoring = false;
             state.quarantine_restoring = false;
-            state.error = Some("The engine worker is not running".to_owned());
+            state.error =
+                Some(i18n::t(lang, TextKey::ActionsTheEngineWorkerIsNotRunning2).to_owned());
         }
     }
     if purge && !restore_blocked && !state.restoring {
@@ -868,14 +930,23 @@ fn quarantine_strip(
         {
             state.restoring = false;
             state.purging = false;
-            state.error = Some("The engine worker is not running".to_owned());
+            state.error =
+                Some(i18n::t(lang, TextKey::ActionsTheEngineWorkerIsNotRunning2).to_owned());
         }
     }
 }
 
-fn open_folder_button(ui: &mut egui::Ui, commands: &Sender<GuiCommand>, directory: &Path) {
-    if secondary_button(ui, "Open folder")
-        .on_hover_text("Open the quarantine batch folder in Explorer")
+fn open_folder_button(
+    ui: &mut egui::Ui,
+    commands: &Sender<GuiCommand>,
+    directory: &Path,
+    lang: UiLanguage,
+) {
+    if secondary_button(ui, i18n::t(lang, TextKey::CommonOpenFolder))
+        .on_hover_text(i18n::t(
+            lang,
+            TextKey::HistoryOpenTheQuarantineBatchFolderInExplorer,
+        ))
         .clicked()
     {
         let _ = commands.send(GuiCommand::OpenFolder {
@@ -885,31 +956,39 @@ fn open_folder_button(ui: &mut egui::Ui, commands: &Sender<GuiCommand>, director
 }
 
 /// Renders the structured batch result that outlives the worker cache reload.
-fn quarantine_outcome_notice(ui: &mut egui::Ui, state: &HistoryUiState) {
+fn quarantine_outcome_notice(ui: &mut egui::Ui, state: &HistoryUiState, lang: UiLanguage) {
     let Some(outcome) = &state.quarantine_outcome else {
         return;
     };
     match outcome {
         QuarantineOutcome::Restored { result, .. } => match result {
             Ok(report) => {
-                let (tone, message) = restore_notice(report);
+                let (tone, message) = restore_notice(report, lang);
                 bounded_notice(ui, tone, &message);
             }
             Err(message) => bounded_notice(
                 ui,
                 Tone::Danger,
-                &format!("Could not restore this quarantine batch: {message}"),
+                &i18n::error(
+                    lang,
+                    TextKey::HistoryCouldNotRestoreThisQuarantineBatch,
+                    message,
+                ),
             ),
         },
         QuarantineOutcome::Purged { result, .. } => match result {
             Ok(report) => {
-                let (tone, message) = purge_notice(report);
+                let (tone, message) = purge_notice(report, lang);
                 bounded_notice(ui, tone, &message);
             }
             Err(message) => bounded_notice(
                 ui,
                 Tone::Danger,
-                &format!("Could not delete this quarantine batch: {message}"),
+                &i18n::error(
+                    lang,
+                    TextKey::HistoryCouldNotDeleteThisQuarantineBatch,
+                    message,
+                ),
             ),
         },
     }
@@ -918,15 +997,21 @@ fn quarantine_outcome_notice(ui: &mut egui::Ui, state: &HistoryUiState) {
 /// Message and tone for a restore report: counts every category, names every
 /// `ConflictExists` path that was safely kept in quarantine, and never claims
 /// a failed item was restored.
-fn restore_notice(report: &RestoreReport) -> (Tone, String) {
-    let mut message = format!(
-        "Restored {} file(s), {} registry backup(s), {} startup item(s).",
-        report.files_restored, report.registry_restored, report.startup_restored
+fn restore_notice(report: &RestoreReport, lang: UiLanguage) -> (Tone, String) {
+    let mut message = i18n::fill(
+        lang,
+        TextKey::HistoryRestoredFileSRegistryBackupSStartup,
+        &[
+            ("0", &report.files_restored.to_string()),
+            ("1", &report.registry_restored.to_string()),
+            ("2", &report.startup_restored.to_string()),
+        ],
     );
     if report.files_in_recycle_bin > 0 {
-        message.push_str(&format!(
-            " {} Recycle Bin item(s) cannot be restored from this batch.",
-            report.files_in_recycle_bin
+        message.push_str(&i18n::count(
+            lang,
+            TextKey::HistoryRecycleBinItemSCannotBeRestored,
+            report.files_in_recycle_bin,
         ));
     }
     let conflicts: Vec<&str> = report
@@ -937,16 +1022,20 @@ fn restore_notice(report: &RestoreReport) -> (Tone, String) {
         .collect();
     let other = report.errors.len() - conflicts.len();
     if !conflicts.is_empty() {
-        message.push_str(&format!(
-            " {} item(s) already exist at the destination and were kept in quarantine: {}.",
-            conflicts.len(),
-            conflicts.join("; ")
+        message.push_str(&i18n::fill(
+            lang,
+            TextKey::HistoryItemSAlreadyExistAtTheDestination,
+            &[
+                ("0", &conflicts.len().to_string()),
+                ("1", &conflicts.join("; ")),
+            ],
         ));
     }
     if other > 0 {
-        message.push_str(&format!(
-            " {} other item(s) could not be restored; the batch was kept.",
-            other
+        message.push_str(&i18n::count(
+            lang,
+            TextKey::HistoryOtherItemSCouldNotBeRestored,
+            other,
         ));
     }
     let tone = if report.has_failures() {
@@ -957,24 +1046,32 @@ fn restore_notice(report: &RestoreReport) -> (Tone, String) {
     (tone, message)
 }
 
-fn purge_notice(report: &PurgeReport) -> (Tone, String) {
+fn purge_notice(report: &PurgeReport, lang: UiLanguage) -> (Tone, String) {
     if report.has_failures() {
         (
             Tone::Danger,
-            format!(
-                "Deleted {} file(s), {} registry backup(s), {} startup item(s). {} item(s) could not be deleted; the batch was kept so you can try again.",
-                report.files_purged,
-                report.registry_purged,
-                report.startup_purged,
-                report.errors.len()
+            i18n::fill(
+                lang,
+                TextKey::HistoryDeletedFileSRegistryBackupSStartup,
+                &[
+                    ("0", &report.files_purged.to_string()),
+                    ("1", &report.registry_purged.to_string()),
+                    ("2", &report.startup_purged.to_string()),
+                    ("3", &report.errors.len().to_string()),
+                ],
             ),
         )
     } else {
         (
             Tone::Success,
-            format!(
-                "Permanently deleted {} file(s), {} registry backup(s), {} startup item(s) from this batch.",
-                report.files_purged, report.registry_purged, report.startup_purged
+            i18n::fill(
+                lang,
+                TextKey::HistoryPermanentlyDeletedFileSRegistryBackupS,
+                &[
+                    ("0", &report.files_purged.to_string()),
+                    ("1", &report.registry_purged.to_string()),
+                    ("2", &report.startup_purged.to_string()),
+                ],
             ),
         )
     }
@@ -991,11 +1088,15 @@ fn backup_strip(
     tokens: &theme::Tokens,
     commands: &Sender<GuiCommand>,
     restore_blocked: bool,
+    lang: UiLanguage,
 ) {
     if let Some(folder) = state.selected.and_then(|i| state.backups.get_mut(&i)) {
         if !folder.others.is_empty()
             && ui
-                .add_enabled(!state.restoring, egui::Button::new("Next backup stage"))
+                .add_enabled(
+                    !state.restoring,
+                    egui::Button::new(i18n::t(lang, TextKey::HistoryNextBackupStage)),
+                )
                 .clicked()
         {
             let mut rest = std::mem::take(&mut folder.others);
@@ -1005,7 +1106,11 @@ fn backup_strip(
             state.restore_armed = false;
         }
         if !folder.scope.is_empty() {
-            ui.label(format!("Restores the entire set · {}", folder.scope));
+            ui.label(i18n::fill(
+                lang,
+                TextKey::HistoryRestoresTheEntireSet,
+                &[("0", &folder.scope)],
+            ));
         }
     }
     if let Some(BackupHealth::Invalid(message)) = state.selected_health() {
@@ -1023,14 +1128,14 @@ fn backup_strip(
         Some(BackupHealth::LegacyUnverified)
     );
     let restore_label = if unverified {
-        "Restore unverified .reg"
+        i18n::t(lang, TextKey::HistoryRestoreUnverifiedReg)
     } else {
-        "Restore .reg"
+        i18n::t(lang, TextKey::HistoryRestoreReg)
     };
     let confirm_label = if unverified {
-        "Confirm unverified restore"
+        i18n::t(lang, TextKey::HistoryConfirmUnverifiedRestore)
     } else {
-        "Confirm restore"
+        i18n::t(lang, TextKey::HistoryConfirmRestore)
     };
 
     egui::Frame::new()
@@ -1042,7 +1147,10 @@ fn backup_strip(
             ui.set_min_width(ui.available_width());
             let mut restore = false;
             ui.horizontal(|ui| {
-                ui.label(theme::semibold("Registry backup", 12.0));
+                ui.label(theme::semibold(
+                    i18n::t(lang, TextKey::HistoryRegistryBackup),
+                    12.0,
+                ));
                 ui.add(
                     egui::Label::new(
                         RichText::new(&path_text)
@@ -1053,9 +1161,13 @@ fn backup_strip(
                 )
                 .on_hover_text(&path_text);
                 ui.label(
-                    RichText::new(format!(
-                        "{count} .reg file{}",
-                        if count == 1 { "" } else { "s" }
+                    RichText::new(i18n::fill(
+                        lang,
+                        TextKey::HistoryRegFile,
+                        &[
+                            ("count", &count.to_string()),
+                            ("0", if count == 1 { "" } else { "s" }),
+                        ],
                     ))
                     .size(11.0)
                     .color(tokens.text_faint),
@@ -1065,7 +1177,7 @@ fn backup_strip(
                     if state.restoring {
                         ui.spinner();
                         ui.label(
-                            RichText::new("Restoring…")
+                            RichText::new(i18n::t(lang, TextKey::HistoryRestoring))
                                 .size(11.0)
                                 .color(tokens.text_muted),
                         );
@@ -1073,11 +1185,14 @@ fn backup_strip(
                         if restore_blocked {
                             ui.add_enabled_ui(false, |ui| danger_button(ui, confirm_label))
                                 .inner
-                                .on_hover_text("Wait for the current uninstall run to finish");
+                                .on_hover_text(i18n::t(
+                                    lang,
+                                    TextKey::TopBarWaitForTheCurrentUninstallRunTo,
+                                ));
                         } else if danger_button(ui, confirm_label).clicked() {
                             restore = true;
                         }
-                        if ghost_button(ui, "Keep").clicked() {
+                        if ghost_button(ui, i18n::t(lang, TextKey::CommonKeep)).clicked() {
                             state.restore_armed = false;
                         }
                     } else if restore_blocked {
@@ -1086,9 +1201,15 @@ fn backup_strip(
                         // the worker rejects it while a queue is active.
                         ui.add_enabled_ui(false, |ui| secondary_button(ui, restore_label))
                             .inner
-                            .on_hover_text("Wait for the current uninstall run to finish");
-                        if secondary_button(ui, "Open backup")
-                            .on_hover_text("Open the backup folder in Explorer")
+                            .on_hover_text(i18n::t(
+                                lang,
+                                TextKey::TopBarWaitForTheCurrentUninstallRunTo,
+                            ));
+                        if secondary_button(ui, i18n::t(lang, TextKey::HistoryOpenBackup))
+                            .on_hover_text(i18n::t(
+                                lang,
+                                TextKey::HistoryOpenTheBackupFolderInExplorer,
+                            ))
                             .clicked()
                         {
                             let _ = commands.send(GuiCommand::OpenFolder {
@@ -1098,17 +1219,26 @@ fn backup_strip(
                     } else {
                         if secondary_button(ui, restore_label)
                             .on_hover_text(if unverified {
-                                "Unverified legacy backup: no SHA-256 manifest exists; restore requires explicit confirmation"
+                                i18n::t(
+                                    lang,
+                                    TextKey::HistoryUnverifiedLegacyBackupNoSHA256Manifest,
+                                )
                             } else {
-                                "Import manifest-verified registry backups with reg.exe; nothing is deleted"
+                                i18n::t(
+                                    lang,
+                                    TextKey::HistoryImportManifestVerifiedRegistryBackupsWithReg,
+                                )
                             })
                             .clicked()
                         {
                             state.restore_armed = true;
                             state.notice = None;
                         }
-                        if secondary_button(ui, "Open backup")
-                            .on_hover_text("Open the backup folder in Explorer")
+                        if secondary_button(ui, i18n::t(lang, TextKey::HistoryOpenBackup))
+                            .on_hover_text(i18n::t(
+                                lang,
+                                TextKey::HistoryOpenTheBackupFolderInExplorer,
+                            ))
                             .clicked()
                         {
                             let _ = commands.send(GuiCommand::OpenFolder {
@@ -1124,7 +1254,7 @@ fn backup_strip(
                 notice(
                     ui,
                     Tone::Warning,
-                    "Unverified backup: this folder has no SHA-256 manifest. The .reg files cannot be authenticated; confirm explicitly before restoring.",
+                    i18n::t(lang, TextKey::HistoryUnverifiedBackupThisFolderHasNoSHA),
                 );
             }
 
@@ -1139,7 +1269,9 @@ fn backup_strip(
                     .is_err()
                 {
                     state.restoring = false;
-                    state.error = Some("The engine worker is not running".to_owned());
+                    state.error = Some(
+                        i18n::t(lang, TextKey::ActionsTheEngineWorkerIsNotRunning2).to_owned(),
+                    );
                 }
             }
         });
@@ -1188,52 +1320,63 @@ fn header_label(ui: &mut egui::Ui, text: &str, tokens: &theme::Tokens, right: bo
     }
 }
 
-fn outcome_cell(ui: &mut egui::Ui, outcome: RemovalOutcome, tokens: &theme::Tokens) {
+fn outcome_cell(
+    ui: &mut egui::Ui,
+    outcome: RemovalOutcome,
+    tokens: &theme::Tokens,
+    lang: UiLanguage,
+) {
     // Exception-only badges: a normal removal stays quiet text.
     match outcome {
         RemovalOutcome::BackupCreated | RemovalOutcome::Uninstalled => {
             ui.label(
-                RichText::new(outcome.label())
+                RichText::new(outcome.label(lang))
                     .size(11.0)
                     .color(tokens.text_faint),
             );
         }
         RemovalOutcome::DeadEntryRemoved => {
             ui.label(
-                RichText::new("Dead entry")
+                RichText::new(i18n::t(lang, TextKey::HistoryDeadEntry))
                     .size(11.0)
                     .color(tokens.text_faint),
             )
-            .on_hover_text("Dead uninstall registry key removed; no app bytes to reclaim");
+            .on_hover_text(i18n::t(
+                lang,
+                TextKey::HistoryDeadUninstallRegistryKeyRemovedNoApp,
+            ));
         }
         RemovalOutcome::PartialCleanup => {
             badge(
                 ui,
-                outcome.label(),
+                outcome.label(lang),
                 Tone::Warning,
-                "The app uninstalled, but at least one leftover could not be removed",
+                i18n::t(lang, TextKey::HistoryTheAppUninstalledButAtLeastOne),
             );
         }
         RemovalOutcome::RebootScheduled => {
             badge(
                 ui,
-                outcome.label(),
+                outcome.label(lang),
                 Tone::Warning,
-                "Locked leftovers are queued for deletion at the next reboot; their bytes are not reclaimed yet",
+                i18n::t(lang, TextKey::HistoryLockedLeftoversAreQueuedForDeletionAt),
             );
         }
         RemovalOutcome::Failed => {
             badge(
                 ui,
-                outcome.label(),
+                outcome.label(lang),
                 Tone::Danger,
-                "The uninstaller failed; nothing was reclaimed",
+                i18n::t(
+                    lang,
+                    TextKey::HistoryTheUninstallerFailedNothingWasReclaimed,
+                ),
             );
         }
     }
 }
 
-fn details(entry: &UninstallHistoryEntry) -> String {
+fn details(entry: &UninstallHistoryEntry, lang: UiLanguage) -> String {
     let mut parts = vec![entry.display_name.clone()];
     if let Some(publisher) = &entry.publisher {
         parts.push(publisher.clone());
@@ -1241,14 +1384,20 @@ fn details(entry: &UninstallHistoryEntry) -> String {
     if let Some(version) = &entry.version {
         parts.push(format!("v{version}"));
     }
-    parts.push(format!(
-        "{} estimated size",
-        format_size(Some(entry.reclaimed_bytes))
+    parts.push(i18n::fill(
+        lang,
+        TextKey::HistoryEstimatedSize,
+        &[("0", &format_size(Some(entry.reclaimed_bytes)))],
     ));
     parts.join(" · ")
 }
 
-fn empty_state(ui: &mut egui::Ui, state: &mut HistoryUiState, tokens: &theme::Tokens) {
+fn empty_state(
+    ui: &mut egui::Ui,
+    state: &mut HistoryUiState,
+    tokens: &theme::Tokens,
+    lang: UiLanguage,
+) {
     let filtered = !state.query.trim().is_empty();
     egui::Frame::new()
         .fill(tokens.well)
@@ -1262,9 +1411,9 @@ fn empty_state(ui: &mut egui::Ui, state: &mut HistoryUiState, tokens: &theme::To
                 ui.add_space(22.0);
                 ui.label(theme::semibold(
                     if filtered {
-                        "No entries match this filter"
+                        i18n::t(lang, TextKey::HistoryNoEntriesMatchThisFilter)
                     } else {
-                        "No uninstall history yet"
+                        i18n::t(lang, TextKey::HistoryNoUninstallHistoryYet)
                     },
                     14.0,
                 ));
@@ -1272,9 +1421,10 @@ fn empty_state(ui: &mut egui::Ui, state: &mut HistoryUiState, tokens: &theme::To
                 if filtered {
                     ui.add(
                         egui::Label::new(
-                            RichText::new(
-                                "Try a different application, publisher, source, or outcome.",
-                            )
+                            RichText::new(i18n::t(
+                                lang,
+                                TextKey::HistoryTryADifferentApplicationPublisherSourceOr,
+                            ))
                             .size(12.0)
                             .color(tokens.text_muted),
                         )
@@ -1283,9 +1433,10 @@ fn empty_state(ui: &mut egui::Ui, state: &mut HistoryUiState, tokens: &theme::To
                 } else {
                     ui.add(
                         egui::Label::new(
-                            RichText::new(
-                                "Completed uninstalls and dead registry removals appear here.",
-                            )
+                            RichText::new(i18n::t(
+                                lang,
+                                TextKey::HistoryCompletedUninstallsAndDeadRegistryRemovalsAppear,
+                            ))
                             .size(12.0)
                             .color(tokens.text_muted),
                         )
@@ -1293,7 +1444,7 @@ fn empty_state(ui: &mut egui::Ui, state: &mut HistoryUiState, tokens: &theme::To
                     );
                     ui.add(
                         egui::Label::new(
-                            RichText::new("Stored beside gui-state.json.")
+                            RichText::new(i18n::t(lang, TextKey::HistoryStoredBesideGuiStateJson))
                                 .size(12.0)
                                 .color(tokens.text_faint),
                         )
@@ -1302,7 +1453,7 @@ fn empty_state(ui: &mut egui::Ui, state: &mut HistoryUiState, tokens: &theme::To
                 }
                 if filtered {
                     ui.add_space(10.0);
-                    if secondary_button(ui, "Clear filter").clicked() {
+                    if secondary_button(ui, i18n::t(lang, TextKey::HistoryClearFilter)).clicked() {
                         state.query.clear();
                     }
                 }
@@ -1316,10 +1467,11 @@ fn footer(
     history: &mut UninstallHistory,
     tokens: &theme::Tokens,
     commands: &Sender<GuiCommand>,
+    lang: UiLanguage,
 ) {
     ui.horizontal(|ui| {
         if state.clear_armed {
-            if danger_button(ui, "Confirm clear").clicked() {
+            if danger_button(ui, i18n::t(lang, TextKey::HistoryConfirmClear)).clicked() {
                 match history.clear() {
                     Ok(()) => {
                         state.clear_armed = false;
@@ -1330,31 +1482,38 @@ fn footer(
                     }
                     Err(error) => {
                         state.clear_armed = false;
-                        state.error = Some(format!("Could not clear uninstall history: {error}"));
+                        state.error = Some(i18n::fill(
+                            lang,
+                            TextKey::HistoryCouldNotClearUninstallHistory,
+                            &[("error", &error.to_string())],
+                        ));
                     }
                 }
             }
-            if ghost_button(ui, "Keep").clicked() {
+            if ghost_button(ui, i18n::t(lang, TextKey::CommonKeep)).clicked() {
                 state.clear_armed = false;
             }
         } else if ui
             .add_enabled_ui(!history.entries().is_empty(), |ui| {
-                danger_ghost_button(ui, "Clear history")
+                danger_ghost_button(ui, i18n::t(lang, TextKey::HistoryClearHistory))
             })
             .inner
-            .on_hover_text("Delete every recorded removal; the apps are not affected")
+            .on_hover_text(i18n::t(
+                lang,
+                TextKey::HistoryDeleteEveryRecordedRemovalTheAppsAre,
+            ))
             .clicked()
         {
             state.clear_armed = true;
         }
 
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            if primary_button(ui, "Close").clicked() {
+            if primary_button(ui, i18n::t(lang, TextKey::CommonClose)).clicked() {
                 state.close();
             }
             ui.add_space(2.0);
             ui.label(
-                RichText::new("Esc")
+                RichText::new(i18n::t(lang, TextKey::HistoryEsc))
                     .font(egui::FontId::monospace(10.5))
                     .color(tokens.text_faint),
             );
@@ -1365,6 +1524,7 @@ fn footer(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::i18n::UiLanguage;
     use crate::state::history::test_fixture;
     use crate::state::settings::ThemeSetting;
     use crate::test_support::{
@@ -1436,7 +1596,7 @@ mod tests {
     ) -> Vec<egui::epaint::ClippedShape> {
         let (commands, _commands_rx) = std::sync::mpsc::channel();
         paint(width, height, theme, |ui| {
-            super::show(ui.ctx(), state, history, &commands, false);
+            super::show(ui.ctx(), state, history, &commands, false, UiLanguage::En);
         })
     }
 
@@ -1506,11 +1666,12 @@ mod tests {
             .enumerate()
             .filter_map(|(index, entry)| {
                 let directory = entry.backup_dir.as_deref()?;
-                crate::state::history::inspect_backup_folder(directory)
+                crate::state::history::inspect_backup_folder(directory, UiLanguage::En)
                     .map(|folder| (index, folder))
             })
             .collect();
-        let quarantines = crate::state::history::quarantine_cache(history.entries());
+        let quarantines =
+            crate::state::history::quarantine_cache(history.entries(), UiLanguage::En);
         state.install_cache(history, backups, quarantines);
     }
 
@@ -1661,7 +1822,14 @@ mod tests {
         assert_eq!(history.total_removals(), 3);
         let (commands, _commands_rx) = std::sync::mpsc::channel();
         let shapes = paint(900.0, 760.0, ThemeSetting::Light, |ui| {
-            super::show(ui.ctx(), &mut state, &mut history, &commands, false);
+            super::show(
+                ui.ctx(),
+                &mut state,
+                &mut history,
+                &commands,
+                false,
+                UiLanguage::En,
+            );
         });
         let painted = texts(&shapes);
         assert!(painted.iter().any(|(text, _)| text == "Confirm clear"));
@@ -1679,7 +1847,14 @@ mod tests {
         };
         let (commands, _commands_rx) = std::sync::mpsc::channel();
         let shapes = paint(560.0, 700.0, ThemeSetting::Light, |ui| {
-            super::show(ui.ctx(), &mut state, &mut history, &commands, false);
+            super::show(
+                ui.ctx(),
+                &mut state,
+                &mut history,
+                &commands,
+                false,
+                UiLanguage::En,
+            );
         });
         let cards = rects_with_radius(&shapes, 10);
         assert!(
@@ -1772,7 +1947,14 @@ mod tests {
         install_cache(&mut state, &history);
         let (commands, _commands_rx) = std::sync::mpsc::channel();
         let shapes = paint(900.0, 760.0, ThemeSetting::Light, |ui| {
-            super::show(ui.ctx(), &mut state, &mut history, &commands, true);
+            super::show(
+                ui.ctx(),
+                &mut state,
+                &mut history,
+                &commands,
+                true,
+                UiLanguage::En,
+            );
         });
         let painted = texts(&shapes);
         for label in ["Registry backup", "Restore .reg", "Open backup"] {
@@ -1939,7 +2121,14 @@ mod tests {
         install_cache(&mut state, &history);
         let (commands, _commands_rx) = std::sync::mpsc::channel();
         let shapes = paint(560.0, 700.0, ThemeSetting::Light, |ui| {
-            super::show(ui.ctx(), &mut state, &mut history, &commands, false);
+            super::show(
+                ui.ctx(),
+                &mut state,
+                &mut history,
+                &commands,
+                false,
+                UiLanguage::En,
+            );
         });
         let painted = texts(&shapes);
         assert!(painted.iter().any(|(text, _)| text == "Backup"));
@@ -2175,7 +2364,14 @@ mod tests {
             let commands = self.commands.clone();
             self.ctx
                 .run_ui(input, |ui| {
-                    super::show(ui.ctx(), state, history, &commands, restore_blocked);
+                    super::show(
+                        ui.ctx(),
+                        state,
+                        history,
+                        &commands,
+                        restore_blocked,
+                        UiLanguage::En,
+                    );
                 })
                 .shapes
         }
@@ -2332,7 +2528,7 @@ mod tests {
     #[test]
     fn partial_conflict_notice_names_every_path_and_survives_reload() {
         let report = partial_conflict_report();
-        let (expected_tone, expected_message) = super::restore_notice(&report);
+        let (expected_tone, expected_message) = super::restore_notice(&report, UiLanguage::En);
         assert_eq!(expected_tone, Tone::Warning);
         for theme_setting in THEMES {
             let tokens = theme::tokens_for(theme_setting == ThemeSetting::Dark);
@@ -2404,7 +2600,7 @@ mod tests {
             })
             .collect();
         report.files_conflicted = 4;
-        let (_, message) = super::restore_notice(&report);
+        let (_, message) = super::restore_notice(&report, UiLanguage::En);
         for index in 0..4 {
             assert!(message.contains(&format!("folder-{index}")));
         }

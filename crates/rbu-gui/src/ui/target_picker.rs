@@ -8,6 +8,7 @@ use egui::{
     Align2, Area, Color32, Context, CornerRadius, Frame, Id, Margin, Order, RichText, Stroke,
 };
 
+use crate::i18n::{self, TextKey, UiLanguage};
 use crate::theme;
 
 /// Animation ID for the optional 100 ms overlay fade.
@@ -48,7 +49,7 @@ fn hint(ui: &mut egui::Ui, text: &str, accent: bool, opacity: f32) {
 
 /// Paints the crosshair/drop hints above the workspace. `drop_hover` is true
 /// while files are dragged over the RBU window.
-pub fn show(ctx: &Context, target_armed: bool, drop_hover: bool) {
+pub fn show(ctx: &Context, target_armed: bool, drop_hover: bool, lang: UiLanguage) {
     if target_armed {
         ctx.set_cursor_icon(egui::CursorIcon::Crosshair);
     }
@@ -64,9 +65,9 @@ pub fn show(ctx: &Context, target_armed: bool, drop_hover: bool) {
         return;
     }
     let text = if target_armed {
-        "Move over a window and press Space to capture · Esc to cancel"
+        i18n::t(lang, TextKey::TargetPickerMoveOverAWindowAndPressSpace)
     } else {
-        "Drop a .lnk shortcut or app folder to find its app"
+        i18n::t(lang, TextKey::TargetPickerDropALnkShortcutOrAppFolder)
     };
     Area::new(Id::new("rbu-target-picker-overlay"))
         .order(Order::Foreground)
@@ -80,6 +81,7 @@ pub fn show(ctx: &Context, target_armed: bool, drop_hover: bool) {
 #[cfg(test)]
 mod tests {
     use super::show;
+    use crate::i18n::UiLanguage;
     use egui::{Context, RawInput};
     use std::time::Duration;
 
@@ -93,7 +95,7 @@ mod tests {
                 ..Default::default()
             };
             time += 0.05;
-            ctx.run_ui(input, |_| show(&ctx, armed, false))
+            ctx.run_ui(input, |_| show(&ctx, armed, false, UiLanguage::En))
         };
         let _ = run(true);
         let _ = run(true);

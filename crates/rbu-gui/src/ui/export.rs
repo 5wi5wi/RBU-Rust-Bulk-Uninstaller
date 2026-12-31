@@ -11,6 +11,7 @@ use std::sync::mpsc::Sender;
 
 use egui::{Align, CornerRadius, Id, Layout, RichText, Stroke};
 
+use crate::i18n::{self, TextKey, UiLanguage};
 use crate::state::export::{ExportFormat, ExportState};
 use crate::theme;
 use crate::ui::toolbar::path_field;
@@ -25,14 +26,19 @@ const BROWSE_RESERVE: f32 = 96.0;
 
 /// Paints the modal when `state.open`. Returns nothing: the result arrives as a
 /// worker event, because writing the file must not block the frame.
-pub fn show(ctx: &egui::Context, state: &mut ExportState, commands: &Sender<GuiCommand>) {
+pub fn show(
+    ctx: &egui::Context,
+    state: &mut ExportState,
+    commands: &Sender<GuiCommand>,
+    lang: UiLanguage,
+) {
     if !state.open {
         return;
     }
     // Land any background result first, then (lazily, on first open) start
     // the Desktop lookup exactly once.
     state.poll_default_dir();
-    state.poll_browse_result();
+    state.poll_browse_result(lang);
     ensure_default_dir_resolution(ctx, state);
 
     let tokens = theme::tokens_for(ctx.style_of(ctx.theme()).visuals.dark_mode);
@@ -50,13 +56,19 @@ pub fn show(ctx: &egui::Context, state: &mut ExportState, commands: &Sender<GuiC
         .backdrop_color(egui::Color32::from_black_alpha(128))
         .show(ctx, |ui| {
             ui.set_width(MODAL_WIDTH);
-            ui.label(theme::semibold("Export selected apps", 16.0));
+            ui.label(theme::semibold(
+                i18n::t(lang, TextKey::ExportExportSelectedApps),
+                16.0,
+            ));
             ui.add_space(2.0);
             ui.label(
-                RichText::new(format!(
-                    "{} app{} selected",
-                    state.count(),
-                    if state.count() == 1 { "" } else { "s" }
+                RichText::new(i18n::fill(
+                    lang,
+                    TextKey::ExportAppSelected,
+                    &[
+                        ("0", &state.count().to_string()),
+                        ("1", (if state.count() == 1 { "" } else { "s" })),
+                    ],
                 ))
                 .size(12.0)
                 .color(tokens.text_muted),
@@ -64,7 +76,7 @@ pub fn show(ctx: &egui::Context, state: &mut ExportState, commands: &Sender<GuiC
 
             ui.add_space(12.0);
             let mut picked = None;
-            if let Some(format) = segmented_toggle(ui, state.format, &ExportFormat::all()) {
+            if let Some(format) = segmented_toggle(ui, state.format, &ExportFormat::all(lang)) {
                 picked = Some(format);
             }
             if let Some(format) = picked {
@@ -72,13 +84,13 @@ pub fn show(ctx: &egui::Context, state: &mut ExportState, commands: &Sender<GuiC
             }
             ui.add_space(6.0);
             ui.label(
-                RichText::new(state.format.tooltip())
+                RichText::new(state.format.tooltip(lang))
                     .size(12.0)
                     .color(tokens.text_faint),
             );
 
             ui.add_space(12.0);
-            ui.label(theme::semibold("Save to", 13.0));
+            ui.label(theme::semibold(i18n::t(lang, TextKey::ExportSaveTo), 13.0));
             ui.add_space(4.0);
             let mut browse_clicked = false;
             ui.horizontal(|ui| {
@@ -90,6 +102,7 @@ pub fn show(ctx: &egui::Context, state: &mut ExportState, commands: &Sender<GuiC
                         Id::new("rbu-export-path"),
                         &mut state.path,
                         r"%USERPROFILE%\Desktop\rbu-selected.txt",
+                        lang,
                     );
                     field_changed = response.changed();
                 });
@@ -98,13 +111,13 @@ pub fn show(ctx: &egui::Context, state: &mut ExportState, commands: &Sender<GuiC
                 }
                 let browse = ui
                     .add_enabled_ui(!state.browse_pending(), |ui| {
-                        secondary_button(ui, "Browse…")
+                        secondary_button(ui, i18n::t(lang, TextKey::ExportBrowse))
                     })
                     .inner;
                 browse_clicked = browse.clicked();
             });
             if browse_clicked {
-                start_browse(ui.ctx(), state);
+                start_browse(ui.ctx(), state, lang);
             }
 
             if let Some(error) = &state.error {
@@ -119,23 +132,28 @@ pub fn show(ctx: &egui::Context, state: &mut ExportState, commands: &Sender<GuiC
             ui.horizontal(|ui| {
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if finished {
-                        if primary_button(ui, "Close").clicked() {
+                        if primary_button(ui, i18n::t(lang, TextKey::CommonClose)).clicked() {
                             state.close();
                         }
                     } else {
                         let export_button = ui
                             .add_enabled_ui(!state.pending, |ui| {
-                                primary_button(ui, "Export")
-                                    .on_hover_text("Write the selection to this file")
+                                primary_button(ui, i18n::t(lang, TextKey::ExportExport))
+                                    .on_hover_text(i18n::t(
+                                        lang,
+                                        TextKey::ExportWriteTheSelectionToThisFile,
+                                    ))
                             })
                             .inner;
                         if export_button.clicked() {
-                            export(ui.ctx(), state, commands);
+                            export(ui.ctx(), state, commands, lang);
                         }
                     }
                     if !finished {
                         let cancel = ui
-                            .add_enabled_ui(!state.pending, |ui| secondary_button(ui, "Cancel"))
+                            .add_enabled_ui(!state.pending, |ui| {
+                                secondary_button(ui, i18n::t(lang, TextKey::CommonCancel))
+                            })
                             .inner;
                         if cancel.clicked() {
                             state.close();
@@ -151,7 +169,7 @@ pub fn show(ctx: &egui::Context, state: &mut ExportState, commands: &Sender<GuiC
             state.close();
         }
     } else if enter && !state.pending {
-        export(ctx, state, commands);
+        export(ctx, state, commands, lang);
     }
     if dialog.should_close() && !state.pending {
         state.close();
@@ -191,7 +209,7 @@ fn ensure_default_dir_resolution(ctx: &egui::Context, state: &mut ExportState) {
 /// The thread is never joined, so leaving the app while the dialog is open
 /// cannot block shutdown; its result arrives through
 /// [`ExportState::poll_browse_result`] on the next repaint it requests.
-fn start_browse(ctx: &egui::Context, state: &mut ExportState) {
+fn start_browse(ctx: &egui::Context, state: &mut ExportState, lang: UiLanguage) {
     if state.browse_pending() {
         return;
     }
@@ -211,7 +229,11 @@ fn start_browse(ctx: &egui::Context, state: &mut ExportState) {
         });
     if let Err(error) = spawned {
         state.browse_rx = None;
-        state.error = Some(format!("Could not open the file dialog: {error}"));
+        state.error = Some(i18n::fill(
+            lang,
+            TextKey::ExportCouldNotOpenTheFileDialog,
+            &[("error", &error.to_string())],
+        ));
     }
 }
 
@@ -226,8 +248,13 @@ fn win32_format(format: ExportFormat) -> rbu_win32::ExportFileFormat {
 
 /// Validates the path, clears the previous notice, and hands the write to the
 /// worker. Errors stay inline so the dialog never closes on a bad path.
-fn export(ctx: &egui::Context, state: &mut ExportState, commands: &Sender<GuiCommand>) {
-    let path = match state.target_path() {
+fn export(
+    ctx: &egui::Context,
+    state: &mut ExportState,
+    commands: &Sender<GuiCommand>,
+    lang: UiLanguage,
+) {
+    let path = match state.target_path(lang) {
         Ok(path) => path,
         Err(message) => {
             state.error = Some(message);
@@ -236,7 +263,7 @@ fn export(ctx: &egui::Context, state: &mut ExportState, commands: &Sender<GuiCom
         }
     };
     if state.app_ids.is_empty() {
-        state.error = Some("Select one or more apps first.".to_owned());
+        state.error = Some(i18n::t(lang, TextKey::ExportSelectOneOrMoreAppsFirst).to_owned());
         return;
     }
     state.error = None;
@@ -249,7 +276,7 @@ fn export(ctx: &egui::Context, state: &mut ExportState, commands: &Sender<GuiCom
         })
         .is_err()
     {
-        state.error = Some("The engine worker is not running".to_owned());
+        state.error = Some(i18n::t(lang, TextKey::ActionsTheEngineWorkerIsNotRunning2).to_owned());
         return;
     }
     state.pending = true;
@@ -260,6 +287,7 @@ fn export(ctx: &egui::Context, state: &mut ExportState, commands: &Sender<GuiCom
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::i18n::UiLanguage;
     use crate::state::settings::ThemeSetting;
     use crate::test_support::{
         clipped_text_except_editable, paint, text_past_except_editable, texts, THEMES,
@@ -288,7 +316,7 @@ mod tests {
     ) -> Vec<egui::epaint::ClippedShape> {
         let (commands, _commands_rx) = std::sync::mpsc::channel();
         paint(900.0, 700.0, theme, |ui| {
-            super::show(ui.ctx(), state, &commands);
+            super::show(ui.ctx(), state, &commands, UiLanguage::En);
         })
     }
 
@@ -349,7 +377,7 @@ mod tests {
                     "App IDs",
                     "CSV",
                     "JSON",
-                    state.format.tooltip(),
+                    state.format.tooltip(UiLanguage::En),
                     "Save to",
                     "Browse…",
                     "Cancel",
@@ -436,7 +464,7 @@ mod tests {
         state.path = "relative.txt".to_owned();
         let ui_ctx = egui::Context::default();
         let _ = ui_ctx.run_ui(egui::RawInput::default(), |ui| {
-            export(ui.ctx(), &mut state, &commands);
+            export(ui.ctx(), &mut state, &commands, UiLanguage::En);
         });
         assert_eq!(
             state.error.as_deref(),
@@ -455,7 +483,7 @@ mod tests {
         drop(commands_rx);
         let ui_ctx = egui::Context::default();
         let _ = ui_ctx.run_ui(egui::RawInput::default(), |ui| {
-            export(ui.ctx(), &mut state, &commands);
+            export(ui.ctx(), &mut state, &commands, UiLanguage::En);
         });
         assert_eq!(
             state.error.as_deref(),
@@ -522,7 +550,7 @@ mod tests {
         let (tx, rx) = std::sync::mpsc::channel();
         state.browse_rx = Some(rx);
         let ctx = egui::Context::default();
-        start_browse(&ctx, &mut state);
+        start_browse(&ctx, &mut state, UiLanguage::En);
         assert!(state.browse_pending(), "the original receiver must survive");
         drop(tx);
     }
@@ -602,7 +630,7 @@ mod tests {
                 ..Default::default()
             };
             ctx.run_ui(input, |ui| {
-                super::show(ui.ctx(), state, &commands);
+                super::show(ui.ctx(), state, &commands, UiLanguage::En);
             })
         };
         let enter = || {

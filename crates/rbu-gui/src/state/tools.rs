@@ -3,6 +3,7 @@ use std::path::PathBuf;
 
 use rbu_core::{ConfidenceLevel, ProgramFilesCandidate, ProgramFilesReport};
 
+use crate::i18n::{self, TextKey, UiLanguage};
 use crate::worker::FolderDeletion;
 
 pub use rbu_core::restore::{
@@ -141,12 +142,13 @@ impl RestorePointState {
         Some(description)
     }
 
-    pub fn on_finished(&mut self, result: Result<(), String>) {
+    pub fn on_finished(&mut self, result: Result<(), String>, lang: UiLanguage) {
         self.busy = false;
         self.result = Some(result.map(|()| {
-            format!(
-                "Restore point \"{}\" created successfully.",
-                self.description
+            i18n::fill(
+                lang,
+                TextKey::ToolsStateRestorePointCreatedSuccessfully,
+                &[("0", &(self.description).to_string())],
             )
         }));
     }
@@ -235,7 +237,7 @@ mod tests {
         assert!(state.busy);
         assert!(state.result.is_none());
 
-        state.on_finished(Ok(()));
+        state.on_finished(Ok(()), UiLanguage::En);
         assert!(!state.busy);
         assert!(state.result.unwrap().unwrap().contains("manual point"));
     }

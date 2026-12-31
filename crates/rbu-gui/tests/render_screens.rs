@@ -6,6 +6,7 @@ use std::fs;
 use std::path::Path;
 use std::process::Command;
 
+use rbu_gui::i18n::UiLanguage;
 use rbu_gui::state::cli_args::{RenderDpi, RenderTheme};
 
 const SCREENS: [&str; 6] = [
@@ -101,6 +102,7 @@ fn in_process_light_render_at_150_percent_is_scaled() {
         dir.path(),
         RenderTheme::Light,
         RenderDpi::OneHalf,
+        UiLanguage::En,
     )
     .expect("light render");
     assert_eq!(written.len(), SCREENS.len());
@@ -119,7 +121,7 @@ fn in_process_light_render_at_150_percent_is_scaled() {
 
 #[test]
 fn renderer_only_flags_without_render_mode_exit_with_an_error() {
-    for args in [["--theme", "dark"], ["--dpi", "1.5"]] {
+    for args in [["--theme", "dark"], ["--dpi", "1.5"], ["--lang", "tr"]] {
         let output = Command::new(env!("CARGO_BIN_EXE_rbu-gui"))
             .args(args)
             .output()

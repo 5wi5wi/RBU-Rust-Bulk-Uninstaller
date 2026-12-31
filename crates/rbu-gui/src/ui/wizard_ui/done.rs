@@ -1,5 +1,7 @@
 //! Done state: the result statistic grid and closing actions.
 
+use crate::i18n::{self, TextKey, UiLanguage};
+
 use super::*;
 
 fn stat(ui: &mut Ui, label: &str, value: usize, tone: Tone) {
@@ -26,13 +28,14 @@ pub(super) fn show(
     commands: &Sender<GuiCommand>,
     elevated: bool,
     dead: &BTreeSet<String>,
+    lang: UiLanguage,
 ) -> Option<Vec<String>> {
     let tokens = *theme::tokens(ui);
     let mut remove_dead = None;
     if wizard.cleanup.is_some() {
         ui.horizontal(|ui| {
-            section_title(ui, "Cleanup report");
-            super::leftovers::rescan_button(ui, wizard, commands);
+            section_title(ui, i18n::t(lang, TextKey::WizardDoneCleanupReport));
+            super::leftovers::rescan_button(ui, wizard, commands, lang);
         });
         if wizard.leftover_scanning {
             return None;
@@ -61,9 +64,10 @@ pub(super) fn show(
             .count();
         if !wizard.partial.is_empty() {
             let (count, total, _) = wizard.selection_totals();
-            ui.label(format!(
-                "{} items kept by choice. Each result represents a file or a whole folder.",
-                total - count
+            ui.label(i18n::fill(
+                lang,
+                TextKey::WizardDoneItemsKeptByChoiceEachResultRepresents,
+                &[("0", &(total - count).to_string())],
             ));
         }
         if let Some(skipped) = report
@@ -79,17 +83,36 @@ pub(super) fn show(
             notice(
                 ui,
                 Tone::Warning,
-                &format!("Skipped {count}. {}", skipped.message),
+                &i18n::fill(
+                    lang,
+                    TextKey::WizardDoneSkipped,
+                    &[("count", &count.to_string()), ("0", &skipped.message)],
+                ),
             );
         }
         ui.add_space(6.0);
         ui.columns(5, |columns| {
-            stat(&mut columns[0], "Deleted", cleaned, Tone::Success);
-            stat(&mut columns[1], "Recycled", recycled, Tone::Success);
-            stat(&mut columns[2], "Quarantined", quarantined, Tone::Success);
+            stat(
+                &mut columns[0],
+                i18n::t(lang, TextKey::CommonDeleted),
+                cleaned,
+                Tone::Success,
+            );
+            stat(
+                &mut columns[1],
+                i18n::t(lang, TextKey::CommonRecycled),
+                recycled,
+                Tone::Success,
+            );
+            stat(
+                &mut columns[2],
+                i18n::t(lang, TextKey::CommonQuarantined),
+                quarantined,
+                Tone::Success,
+            );
             stat(
                 &mut columns[3],
-                "Scheduled for reboot",
+                i18n::t(lang, TextKey::CommonScheduledForReboot),
                 scheduled,
                 if scheduled > 0 {
                     Tone::Warning
@@ -99,7 +122,7 @@ pub(super) fn show(
             );
             stat(
                 &mut columns[4],
-                "Failed",
+                i18n::t(lang, TextKey::CommonFailed),
                 failed,
                 if failed > 0 {
                     Tone::Danger
@@ -111,9 +134,12 @@ pub(super) fn show(
         if wizard.cleanup_quarantine_dir().is_some() {
             ui.add_space(6.0);
             ui.label(
-                RichText::new("Undo available in Uninstall History")
-                    .size(11.0)
-                    .color(tokens.text_muted),
+                RichText::new(i18n::t(
+                    lang,
+                    TextKey::WizardDoneUndoAvailableInUninstallHistory,
+                ))
+                .size(11.0)
+                .color(tokens.text_muted),
             );
         }
         if scheduled > 0 {
@@ -121,8 +147,10 @@ pub(super) fn show(
             notice(
                 ui,
                 Tone::Warning,
-                &format!(
-                    "{scheduled} locked item(s) will be removed on the next restart. RBU will not reboot automatically."
+                &i18n::fill(
+                    lang,
+                    TextKey::WizardDoneLockedItemSWillBeRemovedOn,
+                    &[("scheduled", &scheduled.to_string())],
                 ),
             );
         }
@@ -130,12 +158,16 @@ pub(super) fn show(
             ui.add_space(6.0);
             ui.horizontal_wrapped(|ui| {
                 ui.label(
-                    RichText::new(format!("Registry backup: {}", directory.display()))
-                        .size(11.0)
-                        .color(tokens.text_muted),
+                    RichText::new(i18n::fill(
+                        lang,
+                        TextKey::WizardDoneRegistryBackup,
+                        &[("0", &(directory.display()).to_string())],
+                    ))
+                    .size(11.0)
+                    .color(tokens.text_muted),
                 );
-                if secondary_button(ui, "Open backup folder")
-                    .on_hover_text("Open the backup folder in Explorer")
+                if secondary_button(ui, i18n::t(lang, TextKey::CommonOpenBackupFolder))
+                    .on_hover_text(i18n::t(lang, TextKey::HistoryOpenTheBackupFolderInExplorer))
                     .clicked()
                 {
                     let _ = commands.send(GuiCommand::OpenFolder {
@@ -149,7 +181,10 @@ pub(super) fn show(
             notice(
                 ui,
                 Tone::Danger,
-                "Cleanup aborted before deleting candidates. Check the backup directory and permissions.",
+                i18n::t(
+                    lang,
+                    TextKey::WizardDoneCleanupAbortedBeforeDeletingCandidatesCheckThe,
+                ),
             );
         }
         ui.add_space(8.0);
@@ -164,15 +199,20 @@ pub(super) fn show(
             notice(
                 ui,
                 Tone::Warning,
-                "Close the programs using these files, then run Find leftovers again.",
+                i18n::t(lang, TextKey::WizardDoneCloseTheProgramsUsingTheseFilesThen),
             );
         } else if !locked.is_empty() {
             let count = locked.len();
             card(ui, |ui| {
-                ui.label(theme::semibold("Locked files can still be removed", 12.0));
+                ui.label(theme::semibold(
+                    i18n::t(lang, TextKey::WizardDoneLockedFilesCanStillBeRemoved),
+                    12.0,
+                ));
                 ui.label(
-                    RichText::new(format!(
-                        "{count} locked leftover(s) were skipped because a running process holds them open. Retry with \"Schedule locked items for deletion on reboot\" enabled as Administrator; Windows removes them only after the next restart."
+                    RichText::new(i18n::fill(
+                        lang,
+                        TextKey::WizardDoneLockedLeftoverSWereSkippedBecauseA,
+                        &[("count", &count.to_string())],
                     ))
                     .size(11.0)
                     .color(tokens.text_muted),
@@ -182,11 +222,15 @@ pub(super) fn show(
                     notice(
                         ui,
                         Tone::Warning,
-                        "Requires Administrator privileges. Restart RBU as administrator to schedule these items for deletion on reboot.",
+                        i18n::t(lang, TextKey::WizardDoneRequiresAdministratorPrivilegesRestartRBUAsAdministrator),
                     );
                 }
                 ui.add_space(6.0);
-                let label = format!("Schedule {count} locked file(s) for deletion on reboot");
+                let label = i18n::fill(
+                    lang,
+                    TextKey::WizardDoneScheduleLockedFileSForDeletionOn,
+                    &[("count", &count.to_string())],
+                );
                 let clicked = ui
                     .add_enabled_ui(elevated && !wizard.cleanup_pending, |ui| {
                         secondary_button(ui, label)
@@ -212,15 +256,20 @@ pub(super) fn show(
                 {
                     // The worker channel is gone: clear the spinner instead of
                     // leaving the action looking busy forever.
-                    wizard.on_cleanup_failure("The engine worker is not running".to_owned());
+                    wizard.on_cleanup_failure(
+                        i18n::t(lang, TextKey::ActionsTheEngineWorkerIsNotRunning2).to_owned(),
+                    );
                 }
                 if wizard.cleanup_pending {
                     ui.horizontal(|ui| {
                         ui.spinner();
                         ui.label(
-                            RichText::new("Scheduling deletion on reboot…")
-                                .size(11.0)
-                                .color(tokens.text_muted),
+                            RichText::new(i18n::t(
+                                lang,
+                                TextKey::WizardDoneSchedulingDeletionOnReboot,
+                            ))
+                            .size(11.0)
+                            .color(tokens.text_muted),
                         );
                     });
                 }
@@ -248,7 +297,7 @@ pub(super) fn show(
                                         |ui| {
                                             badge(
                                                 ui,
-                                                cleanup_status_label(result.status),
+                                                cleanup_status_label(result.status, lang),
                                                 cleanup_status_tone(result.status),
                                                 &result.message,
                                             );
@@ -257,9 +306,12 @@ pub(super) fn show(
                                     ui.add_sized(
                                         egui::vec2(122., 24.),
                                         egui::Label::new(
-                                            RichText::new(result.kind.label())
-                                                .size(11.)
-                                                .color(tokens.text_muted),
+                                            RichText::new(i18n::display_text(
+                                                lang,
+                                                super::junk_kind_label(result.kind, lang),
+                                            ))
+                                            .size(11.)
+                                            .color(tokens.text_muted),
                                         )
                                         .truncate(),
                                     );
@@ -298,13 +350,18 @@ pub(super) fn show(
                 )
             })
             .count();
-        section_title(ui, "Uninstall summary");
+        section_title(ui, i18n::t(lang, TextKey::WizardDoneUninstallSummary));
         ui.add_space(6.0);
         ui.columns(2, |columns| {
-            stat(&mut columns[0], "Succeeded", succeeded, Tone::Success);
+            stat(
+                &mut columns[0],
+                i18n::t(lang, TextKey::CommonSucceeded),
+                succeeded,
+                Tone::Success,
+            );
             stat(
                 &mut columns[1],
-                "Failed",
+                i18n::t(lang, TextKey::CommonFailed),
                 failed,
                 if failed > 0 {
                     Tone::Danger
@@ -315,7 +372,11 @@ pub(super) fn show(
         });
         if wizard.aborted {
             ui.add_space(6.0);
-            notice(ui, Tone::Warning, "The queue was aborted.");
+            notice(
+                ui,
+                Tone::Warning,
+                i18n::t(lang, TextKey::WizardDoneTheQueueWasAborted),
+            );
         }
         let failures: Vec<_> = wizard
             .results
@@ -332,10 +393,13 @@ pub(super) fn show(
             card(ui, |ui| {
                 for result in failures {
                     ui.label(
-                        RichText::new(format!(
-                            "{}: {}",
-                            result.display_name,
-                            result.message.as_deref().unwrap_or("failed")
+                        RichText::new(i18n::fill(
+                            lang,
+                            TextKey::EventsText,
+                            &[
+                                ("name", &(result.display_name).to_string()),
+                                ("0", (result.message.as_deref().unwrap_or("failed"))),
+                            ],
                         ))
                         .size(12.0)
                         .color(tokens.danger),
@@ -346,12 +410,12 @@ pub(super) fn show(
     }
     ui.add_space(10.0);
     action_row(ui, |ui| {
-        if primary_button(ui, "Close").clicked() {
+        if primary_button(ui, i18n::t(lang, TextKey::CommonClose)).clicked() {
             wizard.close();
         }
         let dead_failed = wizard.dead_registry_failed_ids(dead);
         if !dead_failed.is_empty() {
-            let label = dead_action_label(dead_failed.len());
+            let label = dead_action_label(dead_failed.len(), lang);
             if secondary_button(ui, label).clicked() {
                 wizard.close();
                 remove_dead = Some(dead_failed);

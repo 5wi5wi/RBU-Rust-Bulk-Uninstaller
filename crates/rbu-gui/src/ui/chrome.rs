@@ -4,6 +4,7 @@ use egui::{
     ViewportCommand, WidgetInfo, WidgetType,
 };
 
+use crate::i18n::{self, TextKey, UiLanguage};
 use crate::theme;
 
 pub const BAR_HEIGHT: f32 = 42.0;
@@ -27,23 +28,40 @@ enum Glyph {
     Close,
 }
 
-pub fn window_controls(ui: &mut Ui, maximized: bool) -> Option<WindowAction> {
+pub fn window_controls(ui: &mut Ui, maximized: bool, lang: UiLanguage) -> Option<WindowAction> {
     let mut action = None;
     let spacing = ui.spacing().item_spacing;
     ui.spacing_mut().item_spacing = Vec2::ZERO;
     // Added right-to-left: close ends up at the far right, then maximize, then minimize.
-    if window_button(ui, Glyph::Close, "Close window", true).clicked() {
+    if window_button(
+        ui,
+        Glyph::Close,
+        i18n::t(lang, TextKey::WindowCloseWindow),
+        true,
+    )
+    .clicked()
+    {
         action = Some(WindowAction::Close);
     }
     let (glyph, label) = if maximized {
-        (Glyph::Restore, "Restore window")
+        (Glyph::Restore, i18n::t(lang, TextKey::WindowRestoreWindow))
     } else {
-        (Glyph::Maximize, "Maximize window")
+        (
+            Glyph::Maximize,
+            i18n::t(lang, TextKey::WindowMaximizeWindow),
+        )
     };
     if window_button(ui, glyph, label, false).clicked() {
         action = Some(WindowAction::ToggleMaximize);
     }
-    if window_button(ui, Glyph::Minimize, "Minimize window", false).clicked() {
+    if window_button(
+        ui,
+        Glyph::Minimize,
+        i18n::t(lang, TextKey::WindowMinimizeWindow),
+        false,
+    )
+    .clicked()
+    {
         action = Some(WindowAction::Minimize);
     }
     ui.spacing_mut().item_spacing = spacing;

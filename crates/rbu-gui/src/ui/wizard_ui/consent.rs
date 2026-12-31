@@ -1,9 +1,16 @@
 //! Consent modal: the processes that must end before an uninstall can continue.
 
+use crate::i18n::{self, TextKey, UiLanguage};
+
 use super::*;
 
-pub(super) fn show(ctx: &egui::Context, wizard: &mut WizardState, commands: &Sender<GuiCommand>) {
-    show_at(ctx, wizard, commands, std::time::Instant::now());
+pub(super) fn show(
+    ctx: &egui::Context,
+    wizard: &mut WizardState,
+    commands: &Sender<GuiCommand>,
+    lang: UiLanguage,
+) {
+    show_at(ctx, wizard, commands, std::time::Instant::now(), lang);
 }
 
 pub(super) fn show_at(
@@ -11,6 +18,7 @@ pub(super) fn show_at(
     wizard: &mut WizardState,
     commands: &Sender<GuiCommand>,
     now: std::time::Instant,
+    lang: UiLanguage,
 ) {
     wizard.consent.retain(|p| p.remaining_seconds(now) > 0);
     let Some(prompt) = wizard.consent.front().cloned() else {
@@ -32,19 +40,28 @@ pub(super) fn show_at(
         )
         .show(ctx, |ui| {
             ui.set_max_width(460.0);
-            ui.label(format!(
-                "Request #{} · {} · {} pending",
-                prompt.request_id,
-                prompt.app_id,
-                wizard.consent.len()
+            ui.label(i18n::fill(
+                lang,
+                TextKey::WizardConsentRequestPending,
+                &[
+                    ("0", &(prompt.request_id).to_string()),
+                    ("1", &(prompt.app_id).to_string()),
+                    ("2", &(wizard.consent.len()).to_string()),
+                ],
             ));
-            ui.label(theme::semibold("Processes are locking files", 16.0));
+            ui.label(theme::semibold(
+                i18n::t(lang, TextKey::WizardConsentProcessesAreLockingFiles),
+                16.0,
+            ));
             ui.add_space(4.0);
             ui.label(
-                RichText::new(format!(
-                    "The uninstaller for {} is waiting for {} process(es).",
-                    prompt.display_name,
-                    prompt.processes.len()
+                RichText::new(i18n::fill(
+                    lang,
+                    TextKey::WizardConsentTheUninstallerForIsWaitingForProcess,
+                    &[
+                        ("0", &(prompt.display_name).to_string()),
+                        ("1", &(prompt.processes.len()).to_string()),
+                    ],
                 ))
                 .size(12.0)
                 .color(tokens.text_muted),
@@ -60,9 +77,16 @@ pub(super) fn show_at(
                     ScrollArea::vertical().max_height(120.0).show(ui, |ui| {
                         for process in &prompt.processes {
                             ui.label(
-                                RichText::new(format!("{} (pid {})", process.name, process.pid))
-                                    .font(egui::FontId::monospace(11.5))
-                                    .color(tokens.text),
+                                RichText::new(i18n::fill(
+                                    lang,
+                                    TextKey::WizardConsentPid,
+                                    &[
+                                        ("0", &(process.name).to_string()),
+                                        ("1", &(process.pid).to_string()),
+                                    ],
+                                ))
+                                .font(egui::FontId::monospace(11.5))
+                                .color(tokens.text),
                             );
                         }
                     });
@@ -71,16 +95,25 @@ pub(super) fn show_at(
             let remaining = prompt.remaining_seconds(now);
             ui.label(
                 RichText::new(if remaining == 0 {
-                    "Consent is about to time out.".to_owned()
+                    i18n::t(lang, TextKey::WizardConsentConsentIsAboutToTimeOut).to_owned()
                 } else {
-                    format!("Consent times out in {remaining} seconds.")
+                    i18n::fill(
+                        lang,
+                        TextKey::WizardConsentConsentTimesOutInSeconds,
+                        &[("remaining", &remaining.to_string())],
+                    )
                 })
                 .size(11.0)
                 .color(tokens.text_muted),
             );
             ui.add_space(10.0);
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if danger_button(ui, "End processes and continue").clicked() {
+                if danger_button(
+                    ui,
+                    i18n::t(lang, TextKey::WizardConsentEndProcessesAndContinue),
+                )
+                .clicked()
+                {
                     action = Some(QueueControl::AllowKill {
                         app_id: prompt.app_id.clone(),
                         request_id: prompt.request_id,
@@ -88,7 +121,7 @@ pub(super) fn show_at(
                 }
                 // `Skip current` lives on the Progress step; offering two near
                 // identical skips next to the danger action only adds doubt.
-                if secondary_button(ui, "Skip app").clicked() {
+                if secondary_button(ui, i18n::t(lang, TextKey::WizardConsentSkipApp)).clicked() {
                     action = Some(QueueControl::DenyKill {
                         app_id: prompt.app_id.clone(),
                         request_id: prompt.request_id,

@@ -4,6 +4,9 @@
 
 pub mod app;
 pub mod fixture;
+pub mod i18n;
+#[cfg(test)]
+mod locale_layout_tests;
 pub mod persist;
 pub mod render_screens;
 pub mod state;
@@ -57,6 +60,7 @@ pub fn run() -> eframe::Result {
                     | state::cli_args::RENDER_SCREENS_FLAG
                     | state::cli_args::THEME_FLAG
                     | state::cli_args::DPI_FLAG
+                    | state::cli_args::LANG_FLAG
             )
         )
     });
@@ -76,6 +80,7 @@ pub fn run() -> eframe::Result {
                     &dir,
                     args.theme.unwrap_or_default(),
                     args.dpi.unwrap_or_default(),
+                    args.lang.unwrap_or_default(),
                 ) {
                     Ok(paths) => {
                         for path in paths {
@@ -111,7 +116,7 @@ pub fn run() -> eframe::Result {
     let saved = if fixture_mode {
         fixture::persisted_state(fixture::Screen::AppsMain)
     } else {
-        state::settings::load_state(&state::settings::state_path()).state
+        state::settings::load_state(&state::settings::state_path(), i18n::UiLanguage::En).state
     };
     let mut auto_elevate_notice = None;
     if !fixture_mode {
@@ -211,6 +216,7 @@ pub fn run() -> eframe::Result {
                     &cc.egui_ctx,
                     fixture::Screen::AppsMain,
                     state::settings::ThemeSetting::Dark,
+                    i18n::UiLanguage::En,
                 )))
             } else {
                 Ok(Box::new(RbuApp::new(

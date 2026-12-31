@@ -9,6 +9,7 @@ use egui::{
 use egui_extras::{Column, TableBuilder};
 use rbu_core::{StartupEntry, StartupListing, StartupScope, StartupSource};
 
+use crate::i18n::{self, TextKey, UiLanguage};
 use crate::state::startup::{
     matches_search_query, plan_bulk, retain_present_delete_targets, scope_label, source_label,
     startup_warning_ids, BulkAction, BulkPlan, StartupFilters, StartupSelection, StartupSort,
@@ -74,8 +75,12 @@ pub const MIN_TABLE_WIDTH: f32 = SELECT_WIDTH
     + 7.0 * COLUMN_GAP;
 
 /// Why a machine-wide entry cannot be changed while RBU runs unelevated.
-pub const MACHINE_ELEVATION_REASON: &str =
-    "Restart RBU as administrator to change machine-wide entries";
+pub fn machine_elevation_reason(lang: UiLanguage) -> &'static str {
+    i18n::t(
+        lang,
+        TextKey::StartupRestartRBUAsAdministratorToChangeMachine,
+    )
+}
 
 /// Actions the Startup view hands back to `App` so this module stays free of
 /// clipboard, status-bar and worker plumbing.
@@ -196,7 +201,7 @@ impl StartupUiState {
 
     /// Re-filters and re-sorts only when the listing, query, chips or sort
     /// changed; a plain repaint reuses the cached row order.
-    fn sync_view(&mut self) {
+    fn sync_view(&mut self, lang: UiLanguage) {
         let entries: &[StartupEntry] = self
             .listing
             .as_ref()
@@ -208,6 +213,7 @@ impl StartupUiState {
             self.filters,
             self.sort,
             &self.warnings,
+            lang,
         );
     }
 
@@ -215,23 +221,29 @@ impl StartupUiState {
         self.warnings.len()
     }
 
-    pub fn sidebar_counts(&self) -> crate::state::startup::StartupSidebarCounts {
+    pub fn sidebar_counts(&self, lang: UiLanguage) -> crate::state::startup::StartupSidebarCounts {
         let entries: &[StartupEntry] = self
             .listing
             .as_ref()
             .map_or(&[], |listing| listing.entries.as_slice());
-        crate::state::startup::sidebar_counts(entries, &self.query, self.filters, &self.warnings)
+        crate::state::startup::sidebar_counts(
+            entries,
+            &self.query,
+            self.filters,
+            &self.warnings,
+            lang,
+        )
     }
 
     /// Rows that survive the chips and the search.
-    pub fn row_count(&mut self) -> usize {
-        self.sync_view();
+    pub fn row_count(&mut self, lang: UiLanguage) -> usize {
+        self.sync_view(lang);
         self.view.indices().len()
     }
 
     /// Row position of the keyboard-focused entry inside the visible order.
-    pub fn focused_row(&mut self) -> Option<usize> {
-        self.sync_view();
+    pub fn focused_row(&mut self, lang: UiLanguage) -> Option<usize> {
+        self.sync_view(lang);
         let id = self.focused.as_deref()?;
         self.view
             .indices()
@@ -269,8 +281,8 @@ impl StartupUiState {
     }
 
     /// `Ctrl+A`: selects every row the chips and the search left on screen.
-    pub fn select_all_visible(&mut self) {
-        self.sync_view();
+    pub fn select_all_visible(&mut self, lang: UiLanguage) {
+        self.sync_view(lang);
         let visible = self.visible_ids();
         self.selection.select_all(&visible);
     }
@@ -278,7 +290,7 @@ impl StartupUiState {
     /// Reveal one Startup row for a Boot/Inspector jump. Only filters that
     /// actually exclude the target are relaxed; the entry is then focused and
     /// the table receives a one-shot scroll-to-row request.
-    pub fn reveal_entry(&mut self, entry_id: &str) -> Option<StartupReveal> {
+    pub fn reveal_entry(&mut self, entry_id: &str, lang: UiLanguage) -> Option<StartupReveal> {
         let entry = self
             .listing
             .as_ref()?
@@ -289,7 +301,7 @@ impl StartupUiState {
         let warning = self.warnings.contains(entry_id);
         let mut adjusted = false;
 
-        if !matches_search_query(&entry, &self.query) {
+        if !matches_search_query(&entry, &self.query, lang) {
             self.query.clear();
             adjusted = true;
         }
@@ -314,7 +326,7 @@ impl StartupUiState {
             adjusted = true;
         }
 
-        self.sync_view();
+        self.sync_view(lang);
         if !self.view.indices().iter().any(|index| {
             self.listing
                 .as_ref()
@@ -325,7 +337,7 @@ impl StartupUiState {
             // target is visible rather than landing on a filtered-empty table.
             self.query.clear();
             self.filters = StartupFilters::default();
-            self.sync_view();
+            self.sync_view(lang);
             adjusted = true;
         }
         let visible = self.view.indices().iter().any(|index| {
@@ -374,8 +386,8 @@ impl StartupUiState {
     ///
     /// Returns the new entry id; `scroll_to` is set so the caller's frame scrolls
     /// exactly once. Stepping clamps at both ends, matching the app table.
-    pub fn step_focus(&mut self, delta: i32) -> Option<String> {
-        self.sync_view();
+    pub fn step_focus(&mut self, delta: i32, lang: UiLanguage) -> Option<String> {
+        self.sync_view(lang);
         let indices: Vec<usize> = self.view.indices().to_vec();
         let current = self.focused.as_deref().and_then(|id| {
             indices
@@ -390,19 +402,19 @@ impl StartupUiState {
     }
 
     /// Drop a focus target that the current filter no longer shows.
-    fn prune_focus(&mut self) {
-        if self.focused.is_some() && self.focused_row().is_none() {
+    fn prune_focus(&mut self, lang: UiLanguage) {
+        if self.focused.is_some() && self.focused_row(lang).is_none() {
             self.focused = None;
             self.scroll_to = None;
         }
     }
 }
 
-fn send_startup_load(state: &mut StartupUiState, commands: &Sender<GuiCommand>) {
+fn send_startup_load(state: &mut StartupUiState, commands: &Sender<GuiCommand>, lang: UiLanguage) {
     state.loading = true;
     if commands.send(GuiCommand::LoadStartup).is_err() {
         state.loading = false;
-        state.error = Some("The engine worker is not running.".to_owned());
+        state.error = Some(i18n::t(lang, TextKey::ActionsTheEngineWorkerIsNotRunning).to_owned());
     }
 }
 
@@ -411,6 +423,7 @@ fn send_startup_toggle(
     commands: &Sender<GuiCommand>,
     id: String,
     enabled: bool,
+    lang: UiLanguage,
 ) {
     state.busy = true;
     state.error = None;
@@ -419,15 +432,15 @@ fn send_startup_toggle(
         .is_err()
     {
         state.busy = false;
-        state.error = Some("The engine worker is not running.".to_owned());
+        state.error = Some(i18n::t(lang, TextKey::ActionsTheEngineWorkerIsNotRunning).to_owned());
     }
 }
 
-fn uninstall_label(name: &str) -> String {
+fn uninstall_label(name: &str, lang: UiLanguage) -> String {
     if name.chars().count() <= 20 {
-        format!("Uninstall {name}…")
+        i18n::fill(lang, TextKey::StartupTableUninstall, &[("0", name)])
     } else {
-        "Uninstall app…".to_owned()
+        i18n::t(lang, TextKey::CommonUninstallApp).to_owned()
     }
 }
 
@@ -455,17 +468,18 @@ pub fn show(
     state: &mut StartupUiState,
     context: &mut StartupContext<'_>,
     actions: &mut Vec<StartupAction>,
+    lang: UiLanguage,
 ) {
     let tokens = *theme::tokens(ui);
     let elevated = context.elevated;
     // A refresh or a chip change re-derives the row set: drop the ids and the
     // anchor it no longer shows so the bar can never act on an unseen entry.
-    state.sync_view();
+    state.sync_view(lang);
     if !state.selection.is_empty() {
         let visible = state.visible_ids();
         state.selection.retain_visible(&visible);
     }
-    state.prune_focus();
+    state.prune_focus(lang);
 
     let plan = state.bulk_plan(elevated);
     let owner = if state.selection.count() == 1 {
@@ -483,6 +497,7 @@ pub fn show(
         &plan,
         context.sidebar_collapsed,
         owner.map(|app| app.display_name.as_str()),
+        lang,
     );
     if let Some(app) = owner.filter(|_| bar.uninstall) {
         actions.push(StartupAction::UninstallApp {
@@ -490,7 +505,7 @@ pub fn show(
         });
     }
     if bar.rescan && !state.busy {
-        send_startup_load(state, context.commands);
+        send_startup_load(state, context.commands, lang);
     }
     if let Some(action) = bar.action {
         match action {
@@ -510,7 +525,9 @@ pub fn show(
                     {
                         state.busy = false;
                         state.batch_pending = false;
-                        state.error = Some("The engine worker is not running.".to_owned());
+                        state.error = Some(
+                            i18n::t(lang, TextKey::ActionsTheEngineWorkerIsNotRunning).to_owned(),
+                        );
                     }
                 }
             }
@@ -530,20 +547,20 @@ pub fn show(
     }
 
     let Some(total) = state.listing.as_ref().map(|listing| listing.entries.len()) else {
-        chrome::loading_card(ui, &tokens);
+        chrome::loading_card(ui, &tokens, lang);
         return;
     };
     let warnings_shown = state
         .listing
         .as_ref()
-        .is_some_and(|listing| chrome::warnings(ui, listing, &state.warnings, &tokens));
+        .is_some_and(|listing| chrome::warnings(ui, listing, &state.warnings, &tokens, lang));
     if warnings_shown {
         ui.add_space(8.0);
     }
     let chips = state.filters.active_chips();
     if !chips.is_empty() {
-        let labels: Vec<String> = chips.iter().map(|chip| chip.label()).collect();
-        let bar = crate::ui::active_filter_bar(ui, &labels);
+        let labels: Vec<String> = chips.iter().map(|chip| chip.label(lang)).collect();
+        let bar = crate::ui::active_filter_bar(ui, &labels, lang);
         let mut changed = false;
         if let Some(index) = bar.dismissed {
             if let Some(chip) = chips.get(index) {
@@ -556,19 +573,19 @@ pub fn show(
             changed = true;
         }
         if changed {
-            state.sync_view();
+            state.sync_view(lang);
             let visible = state.visible_ids();
             state.selection.retain_visible(&visible);
-            state.prune_focus();
+            state.prune_focus(lang);
         }
         ui.add_space(6.0);
     }
     if total == 0 {
-        chrome::empty_hint(ui);
+        chrome::empty_hint(ui, lang);
         return;
     }
     if state.view.indices().is_empty() {
-        chrome::filtered_empty(ui, state, &tokens);
+        chrome::filtered_empty(ui, state, &tokens, lang);
         return;
     }
 
@@ -598,6 +615,7 @@ pub fn show(
         context.icons,
         context.requests,
         actions,
+        lang,
     );
 
     if let Some(id) = outcome.focus {
@@ -607,7 +625,7 @@ pub fn show(
         state.sort.toggle(column);
     }
     if outcome.refresh {
-        send_startup_load(state, context.commands);
+        send_startup_load(state, context.commands, lang);
     }
     if let Some((id, extend)) = outcome.select {
         if extend {
@@ -628,7 +646,7 @@ pub fn show(
         actions.push(StartupAction::GoToApp { app_id });
     }
     if let Some((id, enabled)) = outcome.toggle {
-        send_startup_toggle(state, context.commands, id, enabled);
+        send_startup_toggle(state, context.commands, id, enabled, lang);
     }
     if !outcome.delete.is_empty() {
         state.delete_targets = outcome.delete;
@@ -643,12 +661,12 @@ pub fn show(
 /// selected rows this run may remove and is a no-op when none are permitted.
 /// Enable/disable stays on the status cell and the Inspector, so a stray
 /// keypress never changes what starts with Windows.
-pub fn handle_keys(state: &mut StartupUiState, ctx: &Context, elevated: bool) {
+pub fn handle_keys(state: &mut StartupUiState, ctx: &Context, elevated: bool, lang: UiLanguage) {
     if ctx.input_mut(|input| input.consume_key(Modifiers::NONE, Key::ArrowDown)) {
-        let _ = state.step_focus(1);
+        let _ = state.step_focus(1, lang);
     }
     if ctx.input_mut(|input| input.consume_key(Modifiers::NONE, Key::ArrowUp)) {
-        let _ = state.step_focus(-1);
+        let _ = state.step_focus(-1, lang);
     }
     if ctx.input_mut(|input| input.consume_key(Modifiers::NONE, Key::Space)) {
         if let Some(id) = state.focused.clone() {
@@ -656,7 +674,7 @@ pub fn handle_keys(state: &mut StartupUiState, ctx: &Context, elevated: bool) {
         }
     }
     if ctx.input_mut(|input| input.consume_key(Modifiers::CTRL, Key::A)) {
-        state.select_all_visible();
+        state.select_all_visible(lang);
     }
     if ctx.input_mut(|input| input.consume_key(Modifiers::NONE, Key::Delete)) {
         let plan = state.bulk_plan(elevated);
@@ -685,6 +703,7 @@ mod tests {
         handle_keys, show, show_delete_confirm, StartupAction, StartupContext, StartupUiState,
         MIN_TABLE_WIDTH, NAME_MAX,
     };
+    use crate::i18n::UiLanguage;
     use crate::state::settings::ThemeSetting;
     use crate::state::startup::{
         startup_source_index, StartupFilters, StartupSort, StartupSortColumn,
@@ -754,7 +773,7 @@ mod tests {
         spotify.uninstall_string = Some("uninstall.exe".into());
         spotify.install_location = Some(PathBuf::from(r"C:\__rbu_missing__\Spotify"));
         let mut model = AppListModel::default();
-        model.set_apps(vec![spotify]);
+        model.set_apps(vec![spotify], UiLanguage::En);
         model
     }
 
@@ -847,7 +866,7 @@ mod tests {
                             commands,
                             sidebar_collapsed: false,
                         };
-                        show(ui, state, &mut context, actions);
+                        show(ui, state, &mut context, actions, UiLanguage::En);
                     });
             })
         }
@@ -883,7 +902,14 @@ mod tests {
             } = self;
             let output = ctx.run_ui(input, |ui| {
                 let tokens = *theme::tokens(ui);
-                super::sidebar::show_panel(ui, state, sidebar_width, sidebar_collapsed, false);
+                super::sidebar::show_panel(
+                    ui,
+                    state,
+                    sidebar_width,
+                    sidebar_collapsed,
+                    false,
+                    UiLanguage::En,
+                );
                 egui::CentralPanel::default()
                     .frame(
                         egui::Frame::new()
@@ -899,7 +925,7 @@ mod tests {
                             commands,
                             sidebar_collapsed: *sidebar_collapsed,
                         };
-                        show(ui, state, &mut context, actions);
+                        show(ui, state, &mut context, actions, UiLanguage::En);
                     });
             });
             // Mirror `RbuApp::apply_startup_actions` for the collapse toggle.
@@ -956,7 +982,7 @@ mod tests {
                 .collect();
             Painted {
                 available: width - 24.0,
-                rows: self.state.row_count(),
+                rows: self.state.row_count(UiLanguage::En),
                 escaped,
                 clipped,
                 labels,
@@ -1038,7 +1064,7 @@ mod tests {
                 .collect();
             Painted {
                 available: width - 24.0,
-                rows: self.state.row_count(),
+                rows: self.state.row_count(UiLanguage::En),
                 escaped,
                 clipped,
                 labels,
@@ -1284,7 +1310,9 @@ mod tests {
             scope: Some(StartupScope::User),
             sources: run,
         };
-        let reveal = state.reveal_entry(&id).expect("Spotify is listed");
+        let reveal = state
+            .reveal_entry(&id, UiLanguage::En)
+            .expect("Spotify is listed");
         assert!(!reveal.adjusted_filters, "nothing hid the target");
         assert_eq!(state.query, "spotify");
         assert_eq!(state.filters.enabled, Some(true));
@@ -1300,7 +1328,7 @@ mod tests {
             sources: folder,
         };
         let reveal = state
-            .reveal_entry(&id)
+            .reveal_entry(&id, UiLanguage::En)
             .expect("relaxed filters reveal Spotify");
         assert!(reveal.adjusted_filters);
         assert!(state.query.is_empty());
@@ -1313,7 +1341,7 @@ mod tests {
         );
         assert_eq!(state.focused.as_deref(), Some(id.as_str()));
         assert_eq!(state.scroll_to.as_deref(), Some(id.as_str()));
-        assert!(state.focused_row().is_some());
+        assert!(state.focused_row(UiLanguage::En).is_some());
     }
 
     #[test]
@@ -1412,12 +1440,12 @@ mod tests {
         assert!(super::uninstall_owner(entry, &model).is_none());
         entry.launch_path = app_path;
         let id = super::uninstall_owner(entry, &model).unwrap().id.clone();
-        model.toggle_protected(&id);
+        model.toggle_protected(&id, UiLanguage::En);
         assert!(super::uninstall_owner(entry, &model).is_none());
         let mut duplicate = model.apps[0].clone();
         duplicate.id = "second".into();
-        model.toggle_protected(&id);
-        model.set_apps(vec![model.apps[0].clone(), duplicate]);
+        model.toggle_protected(&id, UiLanguage::En);
+        model.set_apps(vec![model.apps[0].clone(), duplicate], UiLanguage::En);
         assert!(super::uninstall_owner(entry, &model).is_none());
         let mut harness = Harness::new(state, ThemeSetting::Dark, false);
         select_first(&mut harness.state, 1);
@@ -1473,7 +1501,12 @@ mod tests {
         for (width, height) in [(1280.0, 800.0), (960.0, 600.0)] {
             let ctx = egui::Context::default();
             theme::install_fonts(&ctx);
-            let mut app = crate::app::RbuApp::fixture(&ctx, Screen::Startup, ThemeSetting::Dark);
+            let mut app = crate::app::RbuApp::fixture(
+                &ctx,
+                Screen::Startup,
+                ThemeSetting::Dark,
+                crate::i18n::UiLanguage::En,
+            );
             let active = ctx.theme();
             let mut style = (*ctx.style_of(active)).clone();
             style.animation_time = 0.0;
@@ -1567,7 +1600,9 @@ mod tests {
         // step; four rows means four distinct landings.
         let mut seen = Vec::new();
         for _ in 0..4 {
-            let id = state.step_focus(1).expect("a visible startup row");
+            let id = state
+                .step_focus(1, UiLanguage::En)
+                .expect("a visible startup row");
             assert_eq!(
                 state.scroll_to.as_deref(),
                 Some(id.as_str()),
@@ -1580,41 +1615,49 @@ mod tests {
         }
         assert_eq!(seen.len(), 4, "each step landed on a new row");
 
-        let last = state.step_focus(1);
+        let last = state.step_focus(1, UiLanguage::En);
         assert_eq!(last, state.focused, "Down clamps on the last row");
         assert_eq!(
-            state.focused_row(),
+            state.focused_row(UiLanguage::En),
             Some(3),
             "the focus stays on the last of the four rows"
         );
 
         // Up clamps at the top the same way.
         for _ in 0..6 {
-            state.step_focus(-1);
+            state.step_focus(-1, UiLanguage::En);
         }
         let top = state.focused.clone();
-        assert_eq!(state.step_focus(-1), top, "Up clamps on the first row");
-        assert_eq!(state.focused_row(), Some(0));
+        assert_eq!(
+            state.step_focus(-1, UiLanguage::En),
+            top,
+            "Up clamps on the first row"
+        );
+        assert_eq!(state.focused_row(UiLanguage::En), Some(0));
     }
 
     #[test]
     fn keyboard_focus_restarts_when_a_filter_hides_the_target() {
         let mut state = state();
-        state.step_focus(1).expect("first row focused");
+        state
+            .step_focus(1, UiLanguage::En)
+            .expect("first row focused");
 
         // Only the Adobe entry survives this query.
         state.query = "adobe".into();
-        let id = state.step_focus(1).expect("the remaining row");
+        let id = state
+            .step_focus(1, UiLanguage::En)
+            .expect("the remaining row");
         assert_eq!(state.focused.as_deref(), Some(id.as_str()));
-        assert_eq!(state.focused_row(), Some(0));
+        assert_eq!(state.focused_row(UiLanguage::En), Some(0));
     }
 
     #[test]
     fn keyboard_focus_on_an_empty_listing_stays_absent() {
         let mut state = StartupUiState::default();
-        assert_eq!(state.step_focus(1), None);
+        assert_eq!(state.step_focus(1, UiLanguage::En), None);
         state.set_listing(StartupListing::default());
-        state.step_focus(1);
+        state.step_focus(1, UiLanguage::En);
         assert_eq!(state.focused, None);
         assert_eq!(state.scroll_to, None);
     }
@@ -1622,7 +1665,7 @@ mod tests {
     #[test]
     fn the_keyboard_scroll_request_is_consumed_by_one_paint() {
         let mut harness = Harness::new(state(), ThemeSetting::Light, false);
-        let id = harness.state.step_focus(1).expect("row");
+        let id = harness.state.step_focus(1, UiLanguage::En).expect("row");
         assert_eq!(harness.state.scroll_to.as_deref(), Some(id.as_str()));
 
         let _ = harness.paint(960.0, 600.0);
@@ -1893,7 +1936,7 @@ mod tests {
         let mut harness = Harness::new(state(), ThemeSetting::Light, false);
         let _ = harness.paint(960.0, 600.0);
         let _ = harness.paint(1400.0, 600.0);
-        let id = harness.state.step_focus(1).expect("row");
+        let id = harness.state.step_focus(1, UiLanguage::En).expect("row");
         assert_eq!(harness.state.scroll_to.as_deref(), Some(id.as_str()));
 
         // Inspector-width repaint after the resize consumes the one-shot
@@ -1920,7 +1963,9 @@ mod tests {
             }],
             ..Default::default()
         };
-        let _ = ctx.run_ui(input, |_ui| handle_keys(state, &ctx, elevated));
+        let _ = ctx.run_ui(input, |_ui| {
+            handle_keys(state, &ctx, elevated, UiLanguage::En)
+        });
     }
 
     #[test]
@@ -2008,7 +2053,7 @@ mod tests {
         theme::install_fonts(&ctx);
         let (commands, sent) = mpsc::channel();
         let _ = ctx.run_ui(egui::RawInput::default(), |_ui| {
-            show_delete_confirm(&ctx, &mut state, &commands);
+            show_delete_confirm(&ctx, &mut state, &commands, UiLanguage::En);
         });
         assert_eq!(state.delete_targets, vec![ids[0].clone(), ids[1].clone()]);
         assert!(
@@ -2019,7 +2064,7 @@ mod tests {
         // All stale: the confirm early-returns with no targets left.
         state.delete_targets = vec!["run:gone".to_owned()];
         let _ = ctx.run_ui(egui::RawInput::default(), |_ui| {
-            show_delete_confirm(&ctx, &mut state, &commands);
+            show_delete_confirm(&ctx, &mut state, &commands, UiLanguage::En);
         });
         assert!(state.delete_targets.is_empty());
     }
@@ -2087,7 +2132,7 @@ mod tests {
                 events,
                 ..Default::default()
             },
-            |_ui| show_delete_confirm(ctx, state, commands),
+            |_ui| show_delete_confirm(ctx, state, commands, UiLanguage::En),
         )
     }
 
@@ -2448,29 +2493,33 @@ mod tests {
         assert_eq!(harness.state.filters, StartupFilters::default());
         let cleared = harness.paint_shell(960.0, 600.0);
         assert!(!cleared.labels.iter().any(|label| label == "Active filters"));
-        assert_eq!(harness.state.row_count(), 4);
+        assert_eq!(harness.state.row_count(UiLanguage::En), 4);
     }
 
     #[test]
     fn startup_sidebar_only_scope_status_and_clear_filters_drive_the_table() {
         let mut harness = Harness::new(state(), ThemeSetting::Light, false);
         let _ = harness.paint_shell(960.0, 600.0);
-        assert_eq!(harness.state.row_count(), 4);
+        assert_eq!(harness.state.row_count(UiLanguage::En), 4);
 
         harness.click_shell("Only", 0, 960.0, 600.0);
         assert!(harness.state.filters.source_is_only(StartupSource::Run));
         let _ = harness.paint_shell(960.0, 600.0);
-        assert_eq!(harness.state.row_count(), 1, "Only Run keeps one row");
+        assert_eq!(
+            harness.state.row_count(UiLanguage::En),
+            1,
+            "Only Run keeps one row"
+        );
 
         harness.click_shell("Only", 0, 960.0, 600.0);
         assert_eq!(harness.state.filters.sources, 0);
         let _ = harness.paint_shell(960.0, 600.0);
-        assert_eq!(harness.state.row_count(), 4);
+        assert_eq!(harness.state.row_count(UiLanguage::En), 4);
 
         harness.click_shell("Enabled 2", 0, 960.0, 600.0);
         assert_eq!(harness.state.filters.enabled, Some(true));
         let filtered = harness.paint_shell(960.0, 600.0);
-        assert_eq!(harness.state.row_count(), 2);
+        assert_eq!(harness.state.row_count(UiLanguage::En), 2);
         assert!(filtered
             .labels
             .iter()
@@ -2479,7 +2528,7 @@ mod tests {
         harness.click_shell("Clear filters (1)", 0, 960.0, 600.0);
         assert_eq!(harness.state.filters, StartupFilters::default());
         let _ = harness.paint_shell(960.0, 600.0);
-        assert_eq!(harness.state.row_count(), 4);
+        assert_eq!(harness.state.row_count(UiLanguage::En), 4);
     }
 
     #[test]
@@ -2574,7 +2623,7 @@ mod tests {
             let mut harness = Harness::new(state(), theme_setting, false);
             let painted = harness.paint_shell(960.0, 600.0);
             for source in crate::state::startup::STARTUP_SOURCES {
-                let label = crate::state::startup::source_label(source);
+                let label = crate::state::startup::source_label(source, UiLanguage::En);
                 let pills = painted_pills_for_label(&painted.shapes, label);
                 let (sidebar, table): (Vec<_>, Vec<_>) =
                     pills.into_iter().partition(|(rect, _)| {
@@ -2600,7 +2649,7 @@ mod tests {
             ] {
                 harness.state.filters.scope = active_tokens;
                 let painted = harness.paint_shell(960.0, 600.0);
-                let label = crate::state::startup::scope_label(scope);
+                let label = crate::state::startup::scope_label(scope, UiLanguage::En);
                 // The sidebar pill includes its live count; the table pill is
                 // the bare scope label. They must still resolve the same triplet.
                 let pills = painted_pills_for_label(&painted.shapes, &format!("{label} 2"));

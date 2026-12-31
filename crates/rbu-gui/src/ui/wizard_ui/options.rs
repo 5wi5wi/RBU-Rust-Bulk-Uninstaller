@@ -1,5 +1,7 @@
 //! Options stage: uninstall behavior and safety switches.
 
+use crate::i18n::{self, TextKey, UiLanguage};
+
 use super::*;
 
 fn option_row(ui: &mut Ui, value: &mut bool, label: &str, description: &str, tooltip: &str) {
@@ -23,32 +25,44 @@ fn option_row(ui: &mut Ui, value: &mut bool, label: &str, description: &str, too
     });
 }
 
-pub(super) fn show(ui: &mut Ui, wizard: &mut WizardState, elevated: bool) -> bool {
+pub(super) fn show(
+    ui: &mut Ui,
+    wizard: &mut WizardState,
+    elevated: bool,
+    lang: UiLanguage,
+) -> bool {
     let force = wizard.is_force();
     let tokens = *theme::tokens(ui);
     card(ui, |ui| {
         ui.spacing_mut().item_spacing.y = 4.0;
-        section_title(ui, "Uninstall behavior");
+        section_title(ui, i18n::t(lang, TextKey::WizardOptionsUninstallBehavior));
         ui.add_space(4.0);
         if force {
             ui.horizontal(|ui| {
                 badge(
                     ui,
-                    "Force mode",
+                    i18n::t(lang, TextKey::WizardOptionsForceMode),
                     Tone::Danger,
-                    "Vendor uninstallers are skipped for this run",
+                    i18n::t(
+                        lang,
+                        TextKey::WizardOptionsVendorUninstallersAreSkippedForThisRun,
+                    ),
                 );
                 ui.label(
-                    RichText::new("Native uninstaller skipped · quiet options do not apply")
-                        .size(12.0)
-                        .color(tokens.text_muted),
+                    RichText::new(i18n::t(
+                        lang,
+                        TextKey::WizardOptionsNativeUninstallerSkippedQuietOptionsDoNot,
+                    ))
+                    .size(12.0)
+                    .color(tokens.text_muted),
                 );
             });
             ui.add_space(4.0);
             ui.label(
-                RichText::new(
-                    "Locking processes stay open. Entire reviewed folders go to the Recycle Bin. RBU removes registration and linked startup entries without running the vendor uninstaller.",
-                )
+                RichText::new(i18n::t(
+                    lang,
+                    TextKey::WizardOptionsLockingProcessesStayOpenEntireReviewedFolders,
+                ))
                 .size(11.5)
                 .color(tokens.text_muted),
             );
@@ -56,60 +70,78 @@ pub(super) fn show(ui: &mut Ui, wizard: &mut WizardState, elevated: bool) -> boo
             option_row(
                 ui,
                 &mut wizard.options.quiet,
-                "Quiet mode",
-                "Use a silent command when available. Otherwise, open the app’s uninstaller.",
-                "Use silent uninstall commands when available; otherwise run interactively. The choice is saved for new uninstall runs.",
+                i18n::t(lang, TextKey::CommonQuietMode),
+                i18n::t(
+                    lang,
+                    TextKey::WizardOptionsUseASilentCommandWhenAvailableOtherwise,
+                ),
+                i18n::t(
+                    lang,
+                    TextKey::WizardOptionsUseSilentUninstallCommandsWhenAvailableOtherwise,
+                ),
             );
             ui.add_space(4.0);
             option_row(
                 ui,
                 &mut wizard.options.kill_locking,
-                "Automatically end locking processes",
-                "Turn this off to confirm before RBU closes a process that is using the app.",
-                "When off, each locked app asks for consent before processes are ended. The choice is saved for new uninstall runs.",
+                i18n::t(lang, TextKey::SettingsAutomaticallyEndLockingProcesses),
+                i18n::t(lang, TextKey::WizardOptionsTurnThisOffToConfirmBeforeRBU),
+                i18n::t(lang, TextKey::WizardOptionsWhenOffEachLockedAppAsksFor),
             );
         }
     });
     ui.add_space(8.0);
-    let restart = elevation_notice(ui, wizard, elevated);
+    let restart = elevation_notice(ui, wizard, elevated, lang);
     card(ui, |ui| {
         ui.spacing_mut().item_spacing.y = 4.0;
-        section_title(ui, "Safety and cleanup");
+        section_title(ui, i18n::t(lang, TextKey::WizardOptionsSafetyAndCleanup));
         ui.add_space(4.0);
         if force {
             ui.horizontal(|ui| {
                 badge(
                     ui,
-                    "Backups mandatory",
+                    i18n::t(lang, TextKey::WizardOptionsBackupsMandatory),
                     Tone::Warning,
-                    "Force Uninstall always backs up registry leftovers before cleanup",
+                    i18n::t(
+                        lang,
+                        TextKey::WizardOptionsForceUninstallAlwaysBacksUpRegistryLeftovers,
+                    ),
                 );
                 ui.label(
-                    RichText::new("Registry leftovers are backed up as .reg files before cleanup.")
-                        .size(11.5)
-                        .color(tokens.text_muted),
+                    RichText::new(i18n::t(
+                        lang,
+                        TextKey::WizardOptionsRegistryLeftoversAreBackedUpAsReg,
+                    ))
+                    .size(11.5)
+                    .color(tokens.text_muted),
                 );
             });
         } else {
             option_row(
                 ui,
                 &mut wizard.options.restore_point,
-                "Create restore point",
-                "Requires administrator rights. If the restore point fails, RBU stops before uninstalling.",
-                "Restore point creation needs elevation; failure aborts the bulk run. The choice is saved for new uninstall runs.",
+                i18n::t(lang, TextKey::CommonCreateRestorePoint),
+                i18n::t(
+                    lang,
+                    TextKey::WizardOptionsRequiresAdministratorRightsIfTheRestorePoint,
+                ),
+                i18n::t(
+                    lang,
+                    TextKey::WizardOptionsRestorePointCreationNeedsElevationFailureAborts,
+                ),
             );
             ui.add_space(4.0);
             option_row(
                 ui,
                 &mut wizard.options.backup_registry,
-                "Clean up registry leftovers",
-                "RBU backs up each selected key to a .reg file before deleting it. Turn this off to keep all leftover keys.",
-                "If a backup fails, RBU stops the entire cleanup before deleting any leftovers. This choice is saved.",
+                i18n::t(lang, TextKey::SettingsCleanUpRegistryLeftovers),
+                i18n::t(lang, TextKey::WizardOptionsRBUBacksUpEachSelectedKeyTo),
+                i18n::t(lang, TextKey::WizardOptionsIfABackupFailsRBUStopsThe),
             );
         }
         ui.add_space(8.0);
         ui.label(
-            RichText::new("Leftover scan depth")
+            RichText::new(i18n::t(lang, TextKey::CommonLeftoverScanDepth))
                 .size(12.0)
                 .color(tokens.text),
         );
@@ -121,27 +153,34 @@ pub(super) fn show(ui: &mut Ui, wizard: &mut WizardState, elevated: bool) -> boo
             &[
                 (
                     JunkScanDepth::Safe,
-                    "Safe",
-                    "Only exact install folders and exact uninstall/software registry keys",
+                    i18n::t(lang, TextKey::CommonSafe),
+                    i18n::t(
+                        lang,
+                        TextKey::SettingsOnlyExactInstallFoldersAndExactUninstall,
+                    ),
                 ),
                 (
                     JunkScanDepth::Moderate,
-                    "Moderate",
-                    "The standard AppData, shortcut, task and publisher coverage",
+                    i18n::t(lang, TextKey::CommonModerate),
+                    i18n::t(
+                        lang,
+                        TextKey::SettingsTheStandardAppDataShortcutTaskAndPublisher,
+                    ),
                 ),
                 (
                     JunkScanDepth::Advanced,
-                    "Advanced",
-                    "Also check Common Files, shell folders and saved-game locations (review only)",
+                    i18n::t(lang, TextKey::CommonAdvanced),
+                    i18n::t(lang, TextKey::SettingsAlsoCheckCommonFilesShellFoldersAnd),
                 ),
             ],
         ) {
             wizard.options.junk_scan_depth = picked;
         }
         ui.label(
-            RichText::new(
-                "Advanced locations are always listed for review, never auto-selected. Saved games stay opt-in.",
-            )
+            RichText::new(i18n::t(
+                lang,
+                TextKey::SettingsAdvancedLocationsAreAlwaysListedForReview,
+            ))
             .size(11.5)
             .color(tokens.text_muted),
         );
@@ -164,11 +203,11 @@ pub(super) fn show(ui: &mut Ui, wizard: &mut WizardState, elevated: bool) -> boo
                 ui,
                 Tone::Warning,
                 &match missing_quiet {
-                    1 => {
-                        "One app has no quiet command and may open its own uninstaller.".to_owned()
-                    }
-                    n => format!(
-                        "{n} apps have no quiet command and may open their own uninstallers."
+                    1 => i18n::t(lang, TextKey::WizardOptionsOneAppHasNoQuietCommandAnd).to_owned(),
+                    n => i18n::fill(
+                        lang,
+                        TextKey::WizardOptionsAppsHaveNoQuietCommandAndMay,
+                        &[("n", &n.to_string())],
                     ),
                 },
             );
@@ -183,7 +222,11 @@ pub(super) fn show(ui: &mut Ui, wizard: &mut WizardState, elevated: bool) -> boo
             notice(
                 ui,
                 Tone::Accent,
-                &format!("{overridden} app(s) run with custom quiet flags saved in the Inspector."),
+                &i18n::fill(
+                    lang,
+                    TextKey::WizardOptionsAppSRunWithCustomQuietFlags,
+                    &[("overridden", &overridden.to_string())],
+                ),
             );
         }
     }
@@ -193,11 +236,15 @@ pub(super) fn show(ui: &mut Ui, wizard: &mut WizardState, elevated: bool) -> boo
         let fs = rbu_win32::Win32FileSystem;
         let run = wizard.options.uninstall_options();
         let rights = if elevated {
-            "Administrator"
+            i18n::t(lang, TextKey::CommonAdministrator)
         } else {
-            "Standard user"
+            i18n::t(lang, TextKey::WizardOptionsStandardUser)
         };
-        ui.strong(format!("Custom commands · {rights}"));
+        ui.strong(i18n::fill(
+            lang,
+            TextKey::WizardOptionsCustomCommands,
+            &[("rights", rights)],
+        ));
         let mut valid = true;
         for app in &wizard.apps {
             ui.label(&app.display_name);
@@ -230,7 +277,10 @@ pub(super) fn show(ui: &mut Ui, wizard: &mut WizardState, elevated: bool) -> boo
                         ui.label(message);
                     }
                     Err(_) => {
-                        ui.label("Managed by Windows or no native command available.");
+                        ui.label(i18n::t(
+                            lang,
+                            TextKey::WizardOptionsManagedByWindowsOrNoNativeCommand,
+                        ));
                     }
                 }
             }
@@ -242,7 +292,10 @@ pub(super) fn show(ui: &mut Ui, wizard: &mut WizardState, elevated: bool) -> boo
         if fluent_checkbox_row(
             ui,
             approved && valid,
-            "Allow these custom commands for this run",
+            i18n::t(
+                lang,
+                TextKey::WizardOptionsAllowTheseCustomCommandsForThisRun,
+            ),
             valid,
         )
         .clicked()
@@ -256,20 +309,28 @@ pub(super) fn show(ui: &mut Ui, wizard: &mut WizardState, elevated: bool) -> boo
     restart
 }
 
-pub(super) fn actions(ui: &mut Ui, wizard: &mut WizardState, commands: &Sender<GuiCommand>) {
+pub(super) fn actions(
+    ui: &mut Ui,
+    wizard: &mut WizardState,
+    commands: &Sender<GuiCommand>,
+    lang: UiLanguage,
+) {
     let force = wizard.is_force();
     let start = ui
         .add_enabled_ui(wizard.can_execute(), |ui| {
-            primary_button(ui, "Start uninstall")
+            primary_button(ui, i18n::t(lang, TextKey::WizardOptionsStartUninstall))
         })
         .inner;
     let start = if force && !wizard.force_confirmed {
-        start.on_disabled_hover_text("Confirm Force Uninstall on the Review step first")
+        start.on_disabled_hover_text(i18n::t(
+            lang,
+            TextKey::WizardOptionsConfirmForceUninstallOnTheReviewStep,
+        ))
     } else {
         start
     };
     if deliberate_click(ui, &start) {
-        let ids = wizard.start();
+        let ids = wizard.start(lang);
         if !ids.is_empty()
             && commands
                 .send(GuiCommand::StartUninstall {
@@ -282,13 +343,14 @@ pub(super) fn actions(ui: &mut Ui, wizard: &mut WizardState, commands: &Sender<G
                 })
                 .is_err()
         {
-            wizard.worker_failed("The engine worker is not running".into());
+            wizard
+                .worker_failed(i18n::t(lang, TextKey::ActionsTheEngineWorkerIsNotRunning2).into());
         }
     }
-    if secondary_button(ui, "Back").clicked() {
+    if secondary_button(ui, i18n::t(lang, TextKey::CommonBack)).clicked() {
         wizard.back_to_review();
     }
-    if ghost_button(ui, "Cancel").clicked() {
+    if ghost_button(ui, i18n::t(lang, TextKey::CommonCancel)).clicked() {
         wizard.close();
     }
 }
@@ -296,6 +358,7 @@ pub(super) fn actions(ui: &mut Ui, wizard: &mut WizardState, commands: &Sender<G
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::i18n::UiLanguage;
     use crate::state::settings::ThemeSetting;
     use crate::test_support::{paint, texts, THEMES};
 
@@ -304,7 +367,7 @@ mod tests {
         for theme_setting in THEMES {
             let mut wizard = WizardState::default();
             let shapes = paint(1280.0, 800.0, theme_setting, |ui| {
-                let _ = show(ui, &mut wizard, false);
+                let _ = show(ui, &mut wizard, false, UiLanguage::En);
             });
             let labels: Vec<String> = texts(&shapes).into_iter().map(|(text, _)| text).collect();
             for expected in ["Leftover scan depth", "Safe", "Moderate", "Advanced"] {
@@ -339,7 +402,7 @@ mod tests {
                     ..Default::default()
                 },
                 |ui| {
-                    let _ = show(ui, &mut wizard, false);
+                    let _ = show(ui, &mut wizard, false, UiLanguage::En);
                 },
             ));
         }
@@ -368,7 +431,7 @@ mod tests {
                     ..Default::default()
                 },
                 |ui| {
-                    let _ = show(ui, &mut wizard, false);
+                    let _ = show(ui, &mut wizard, false, UiLanguage::En);
                 },
             );
         }

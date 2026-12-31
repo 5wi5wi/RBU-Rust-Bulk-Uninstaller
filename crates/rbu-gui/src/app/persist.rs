@@ -1,6 +1,8 @@
 //! Persistence: the debounced window write, history recording, and the
 //! settings flush at the end of a frame.
 
+use crate::i18n::{self, TextKey};
+
 use super::*;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -34,6 +36,7 @@ impl RbuApp {
         PersistedState {
             version: crate::state::settings::STATE_VERSION,
             theme: self.pending_theme.unwrap_or(self.theme),
+            language: self.pending_language.unwrap_or(self.language),
             search_engine: self.search_engine,
             filters: self.model.filters.clone(),
             sort: self.model.sort.clone(),
@@ -137,7 +140,7 @@ impl RbuApp {
         if self.history.is_none() {
             return;
         }
-        let entries = self.wizard.take_history();
+        let entries = self.wizard.take_history(self.language);
         if entries.is_empty() {
             return;
         }
@@ -147,7 +150,11 @@ impl RbuApp {
                     let _ = self.command_tx.send(GuiCommand::LoadHistory);
                 }
                 Err(error) => {
-                    self.set_error(format!("Could not save uninstall history: {error}"));
+                    self.set_error(i18n::fill(
+                        self.language,
+                        TextKey::PersistCouldNotSaveUninstallHistory,
+                        &[("error", &error.to_string())],
+                    ));
                 }
             }
         }
@@ -175,7 +182,7 @@ impl RbuApp {
                         .as_deref()
                         .and_then(|file| file.parent())
                         .map(|dir| crate::state::history::BackupRecord {
-                            stage: "Dead registry".into(),
+                            stage: i18n::t(self.language, TextKey::PersistDeadRegistry).into(),
                             directory: dir.to_owned(),
                             owners: results
                                 .iter()
@@ -192,8 +199,8 @@ impl RbuApp {
                     publisher: app.and_then(|app| app.publisher.clone()),
                     version: app.and_then(|app| app.version.clone()),
                     source: app.map_or_else(
-                        || source_label(rbu_core::AppSource::Registry).to_owned(),
-                        |app| source_label(app.source).to_owned(),
+                        || source_label(rbu_core::AppSource::Registry, self.language).to_owned(),
+                        |app| source_label(app.source, self.language).to_owned(),
                     ),
                     reclaimed_bytes: 0,
                     outcome: RemovalOutcome::DeadEntryRemoved,
@@ -215,7 +222,11 @@ impl RbuApp {
                     let _ = self.command_tx.send(GuiCommand::LoadHistory);
                 }
                 Err(error) => {
-                    self.set_error(format!("Could not save uninstall history: {error}"));
+                    self.set_error(i18n::fill(
+                        self.language,
+                        TextKey::PersistCouldNotSaveUninstallHistory,
+                        &[("error", &error.to_string())],
+                    ));
                 }
             }
         }
@@ -230,7 +241,11 @@ impl RbuApp {
             .as_ref()
             .and_then(|persist| persist.poll_error())
         {
-            self.set_error(format!("Could not save settings: {error}"));
+            self.set_error(i18n::fill(
+                self.language,
+                TextKey::PersistCouldNotSaveSettings,
+                &[("error", &error.to_string())],
+            ));
         }
         let mut save_error = None;
         if self.settings_dirty {
@@ -247,7 +262,11 @@ impl RbuApp {
             }
         }
         if let Some(error) = save_error {
-            self.set_error(format!("Could not save settings: {error}"));
+            self.set_error(i18n::fill(
+                self.language,
+                TextKey::PersistCouldNotSaveSettings,
+                &[("error", &error.to_string())],
+            ));
         }
         if let Some(status) = &self.status {
             if status.at.elapsed() > Duration::from_secs(12) {
@@ -304,6 +323,7 @@ mod tests {
         let loaded = crate::state::settings::load_state_with_elevation(
             &path,
             &crate::test_support::FakeElevation(true),
+            UiLanguage::En,
         );
         assert!(loaded.warning.is_none());
         let restored = WizardPreferences::from_persisted(&loaded.state);
@@ -346,6 +366,7 @@ mod tests {
             crate::state::settings::load_state_with_elevation(
                 &path,
                 &crate::test_support::FakeElevation(true),
+                UiLanguage::En
             )
             .state,
             newest

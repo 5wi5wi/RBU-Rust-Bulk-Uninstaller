@@ -1,6 +1,8 @@
 //! Status bar: tab-aware counts, shown footprint, on disk selection
 //! wording, clickable mode pills, and the transient status message.
 
+use crate::i18n::{self, TextKey, UiLanguage};
+
 use super::*;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -99,6 +101,7 @@ fn status_bar_row(
     scanning: bool,
     cancel_scan: &mut bool,
     add_right: impl FnOnce(&mut egui::Ui),
+    lang: UiLanguage,
 ) -> Option<egui::Rect> {
     let tokens = *theme::tokens(ui);
     let row_width = ui.available_width();
@@ -139,10 +142,15 @@ fn status_bar_row(
                     egui::WidgetInfo::labeled(
                         egui::WidgetType::Button,
                         true,
-                        format!("{selection}. View selected apps."),
+                        i18n::fill(
+                            lang,
+                            TextKey::BottomBarViewSelectedApps,
+                            &[("selection", selection)],
+                        ),
                     )
                 });
-                let response = response.on_hover_text("View selected apps");
+                let response =
+                    response.on_hover_text(i18n::t(lang, TextKey::CommonViewSelectedApps));
                 if response.clicked() {
                     clicked = Some(rect);
                 }
@@ -157,11 +165,14 @@ fn status_bar_row(
         if scanning {
             ui.add(egui::Spinner::new().size(12.0));
             ui.label(
-                egui::RichText::new("Scanning installed apps…")
+                egui::RichText::new(i18n::t(lang, TextKey::CommonScanningInstalledApps))
                     .size(11.0)
                     .color(tokens.accent_text),
             );
-            if ui.button("Cancel scan").clicked() {
+            if ui
+                .button(i18n::t(lang, TextKey::CommonCancelScan))
+                .clicked()
+            {
                 *cancel_scan = true;
             }
         }
@@ -212,23 +223,29 @@ impl RbuApp {
                         self.model.apps.len(),
                         self.model.sized_visible(),
                         self.model.visible_total_bytes(),
+                        self.language,
                     ),
                     Tab::Startup => match self.startup.listing.as_ref() {
-                        None => "Loading startup entries…".to_owned(),
+                        None => {
+                            i18n::t(self.language, TextKey::CommonLoadingStartupEntries).to_owned()
+                        }
                         Some(listing) => {
                             let enabled =
                                 listing.entries.iter().filter(|entry| entry.enabled).count();
                             let total = listing.entries.len();
                             let filtered = !self.startup.query.is_empty()
                                 || self.startup.filters.active_count() > 0;
-                            let shown = self.startup.row_count();
-                            startup_summary(shown, total, enabled, filtered)
+                            let shown = self.startup.row_count(self.language);
+                            startup_summary(shown, total, enabled, filtered, self.language)
                         }
                     },
-                    Tab::Hidden => format!(
-                        "{} hidden · {} shown",
-                        self.model.hidden_count(),
-                        self.model.visible_count()
+                    Tab::Hidden => i18n::fill(
+                        self.language,
+                        TextKey::BottomBarHiddenShown,
+                        &[
+                            ("0", &self.model.hidden_count().to_string()),
+                            ("1", &self.model.visible_count().to_string()),
+                        ],
                     ),
                 };
                 let (selected, selected_bytes) = match self.tab {
@@ -238,11 +255,13 @@ impl RbuApp {
                     ),
                     Tab::Startup => (self.startup.selection.count(), None),
                 };
-                let selection = (selected > 0).then(|| selection_summary(selected, selected_bytes));
+                let selection = (selected > 0)
+                    .then(|| selection_summary(selected, selected_bytes, self.language));
                 let selection_clickable =
                     matches!(self.tab, Tab::Applications | Tab::Hidden) && selected > 0;
                 let selection_open = self.selected_popover.is_open();
                 let mut cancel_scan = false;
+                let lang = self.language;
                 let anchor = status_bar_row(
                     ui,
                     &summary,
@@ -252,104 +271,129 @@ impl RbuApp {
                     self.scanning,
                     &mut cancel_scan,
                     |ui| {
-                    let show_hint = ui.ctx().content_rect().width() >= 900.0;
-                    if show_hint {
-                        ui.label(
-                            egui::RichText::new("F5 rescan  ·  Ctrl+F search")
+                        let show_hint = ui.ctx().content_rect().width() >= 900.0;
+                        if show_hint {
+                            ui.label(
+                                egui::RichText::new(i18n::t(
+                                    self.language,
+                                    TextKey::BottomBarF5RescanCtrlFSearch,
+                                ))
                                 .size(11.0)
                                 .color(tokens.text_faint),
-                        );
-                    }
-                    if let Some(status) = &self.status {
-                        if status.at.elapsed() < Duration::from_secs(10) {
-                            let color = if status.error {
-                                tokens.danger
-                            } else {
-                                tokens.success
-                            };
-                            ui.label(egui::RichText::new("●").size(8.0).color(color));
-                            let label = egui::Label::new(
-                                egui::RichText::new(&status.text).size(11.0).color(color),
-                            )
-                            .truncate();
-                            ui.add(label).on_hover_text(&status.text);
+                            );
                         }
-                    }
+                        if let Some(status) = &self.status {
+                            if status.at.elapsed() < Duration::from_secs(10) {
+                                let color = if status.error {
+                                    tokens.danger
+                                } else {
+                                    tokens.success
+                                };
+                                ui.label(egui::RichText::new("●").size(8.0).color(color));
+                                let label = egui::Label::new(
+                                    egui::RichText::new(&status.text).size(11.0).color(color),
+                                )
+                                .truncate();
+                                ui.add(label).on_hover_text(&status.text);
+                            }
+                        }
 
-                    ui.add_space(4.0);
-                    // Right-to-left: add Admin first so the visual order is
-                    // Quiet | Restore Point | Admin.
-                    let can_elevate = !self.wizard.open && !self.scanning;
-                    if self.elevated {
-                        mode_pill(
-                            ui,
-                            "Admin",
-                            ModePillTone::Success,
-                            false,
-                            "Running with administrator rights",
-                        );
-                    } else if can_elevate {
-                        if mode_pill(
-                            ui,
-                            "Admin",
-                            ModePillTone::Accent,
-                            true,
-                            "Restart with administrator rights for machine-wide apps",
-                        )
-                        .clicked()
-                        {
-                            self.restart_elevated();
+                        ui.add_space(4.0);
+                        // Right-to-left: add Admin first so the visual order is
+                        // Quiet | Restore Point | Admin.
+                        let can_elevate = !self.wizard.open && !self.scanning;
+                        if self.elevated {
+                            mode_pill(
+                                ui,
+                                i18n::t(self.language, TextKey::BottomBarAdmin),
+                                ModePillTone::Success,
+                                false,
+                                i18n::t(
+                                    self.language,
+                                    TextKey::BottomBarRunningWithAdministratorRights,
+                                ),
+                            );
+                        } else if can_elevate {
+                            if mode_pill(
+                                ui,
+                                i18n::t(self.language, TextKey::BottomBarAdmin),
+                                ModePillTone::Accent,
+                                true,
+                                i18n::t(
+                                    self.language,
+                                    TextKey::BottomBarRestartWithAdministratorRightsForMachineWide,
+                                ),
+                            )
+                            .clicked()
+                            {
+                                self.restart_elevated();
+                            }
+                        } else {
+                            mode_pill(
+                                ui,
+                                i18n::t(self.language, TextKey::BottomBarAdmin),
+                                ModePillTone::Disabled,
+                                false,
+                                i18n::t(
+                                    self.language,
+                                    TextKey::BottomBarWaitForTheCurrentOperationToFinish,
+                                ),
+                            );
                         }
-                    } else {
-                        mode_pill(
+                        let restore_on = self.wizard_prefs.restore_point;
+                        let restore = mode_pill(
                             ui,
-                            "Admin",
-                            ModePillTone::Disabled,
-                            false,
-                            "Wait for the current operation to finish",
+                            i18n::t(self.language, TextKey::BottomBarRestorePoint),
+                            if restore_on {
+                                ModePillTone::Accent
+                            } else {
+                                ModePillTone::Neutral
+                            },
+                            true,
+                            if restore_on {
+                                i18n::t(
+                                    self.language,
+                                    TextKey::BottomBarCreateRestorePointIsOnForNew,
+                                )
+                            } else {
+                                i18n::t(
+                                    self.language,
+                                    TextKey::BottomBarCreateRestorePointIsOffForNew,
+                                )
+                            },
                         );
-                    }
-                    let restore_on = self.wizard_prefs.restore_point;
-                    let restore = mode_pill(
-                        ui,
-                        "Restore Point",
-                        if restore_on {
-                            ModePillTone::Accent
-                        } else {
-                            ModePillTone::Neutral
-                        },
-                        true,
-                        if restore_on {
-                            "Create restore point is on for new uninstall runs · click to toggle"
-                        } else {
-                            "Create restore point is off for new uninstall runs · click to toggle"
-                        },
-                    );
-                    if restore.clicked() {
-                        self.wizard_prefs.restore_point = !self.wizard_prefs.restore_point;
-                        self.settings_dirty = true;
-                    }
-                    let quiet_on = self.wizard_prefs.quiet;
-                    let quiet = mode_pill(
-                        ui,
-                        "Quiet",
-                        if quiet_on {
-                            ModePillTone::Accent
-                        } else {
-                            ModePillTone::Neutral
-                        },
-                        true,
-                        if quiet_on {
-                            "Quiet mode is on for new uninstall runs · click to toggle"
-                        } else {
-                            "Quiet mode is off for new uninstall runs · click to toggle"
-                        },
-                    );
-                    if quiet.clicked() {
-                        self.wizard_prefs.quiet = !self.wizard_prefs.quiet;
-                        self.settings_dirty = true;
-                    }
+                        if restore.clicked() {
+                            self.wizard_prefs.restore_point = !self.wizard_prefs.restore_point;
+                            self.settings_dirty = true;
+                        }
+                        let quiet_on = self.wizard_prefs.quiet;
+                        let quiet = mode_pill(
+                            ui,
+                            i18n::t(self.language, TextKey::CommonQuiet),
+                            if quiet_on {
+                                ModePillTone::Accent
+                            } else {
+                                ModePillTone::Neutral
+                            },
+                            true,
+                            if quiet_on {
+                                i18n::t(
+                                    self.language,
+                                    TextKey::BottomBarQuietModeIsOnForNewUninstall,
+                                )
+                            } else {
+                                i18n::t(
+                                    self.language,
+                                    TextKey::BottomBarQuietModeIsOffForNewUninstall,
+                                )
+                            },
+                        );
+                        if quiet.clicked() {
+                            self.wizard_prefs.quiet = !self.wizard_prefs.quiet;
+                            self.settings_dirty = true;
+                        }
                     },
+                    lang,
                 );
                 if cancel_scan {
                     self.cancel_scan();
@@ -366,11 +410,27 @@ pub(super) fn startup_summary(
     total: usize,
     enabled: usize,
     filtered: bool,
+    lang: UiLanguage,
 ) -> String {
     if filtered {
-        format!("{shown} shown / {total} startup items · {enabled} enabled")
+        i18n::fill(
+            lang,
+            TextKey::BottomBarShownStartupItemsEnabled,
+            &[
+                ("shown", &shown.to_string()),
+                ("total", &total.to_string()),
+                ("enabled", &enabled.to_string()),
+            ],
+        )
     } else {
-        format!("{enabled} enabled · {total} startup items")
+        i18n::fill(
+            lang,
+            TextKey::BottomBarEnabledStartupItems,
+            &[
+                ("enabled", &enabled.to_string()),
+                ("total", &total.to_string()),
+            ],
+        )
     }
 }
 
@@ -381,47 +441,65 @@ pub(super) fn format_shown_summary(
     total: usize,
     sized_visible: usize,
     total_bytes: u64,
+    lang: UiLanguage,
 ) -> String {
     if sized_visible > 0 {
-        format!(
-            "{shown} shown ({}) · {total} total",
-            format_size(Some(total_bytes))
+        i18n::fill(
+            lang,
+            TextKey::BottomBarShownTotal,
+            &[
+                ("shown", &shown.to_string()),
+                ("0", &format_size(Some(total_bytes))),
+                ("total", &total.to_string()),
+            ],
         )
     } else {
-        format!("{shown} shown · {total} total")
+        i18n::fill(
+            lang,
+            TextKey::BottomBarShownTotal2,
+            &[("shown", &shown.to_string()), ("total", &total.to_string())],
+        )
     }
 }
 
 /// Applications and Hidden include the selected byte total with explicit
 /// on disk wording; Startup entries have no size, so they stay count-only.
-fn selection_summary(count: usize, bytes: Option<u64>) -> String {
+fn selection_summary(count: usize, bytes: Option<u64>, lang: UiLanguage) -> String {
     match bytes {
-        Some(bytes) => format!("{count} selected ({} on disk)", format_size(Some(bytes))),
-        None => format!("{count} selected"),
+        Some(bytes) => i18n::fill(
+            lang,
+            TextKey::BottomBarSelectedOnDisk,
+            &[
+                ("count", &count.to_string()),
+                ("0", &format_size(Some(bytes))),
+            ],
+        ),
+        None => i18n::count(lang, TextKey::BottomBarSelected, count),
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::{format_shown_summary, selection_summary};
+    use crate::i18n::UiLanguage;
 
     #[test]
     fn selection_summary_omits_size_only_for_startup() {
         assert_eq!(
-            selection_summary(3, Some(2_048)),
+            selection_summary(3, Some(2_048), UiLanguage::En),
             "3 selected (2.0 KB on disk)"
         );
-        assert_eq!(selection_summary(3, None), "3 selected");
+        assert_eq!(selection_summary(3, None, UiLanguage::En), "3 selected");
     }
 
     #[test]
     fn shown_summary_includes_footprint_only_when_rows_are_sized() {
         assert_eq!(
-            format_shown_summary(247, 518, 118, 24_600_000_000),
+            format_shown_summary(247, 518, 118, 24_600_000_000, UiLanguage::En),
             "247 shown (22.9 GB) · 518 total"
         );
         assert_eq!(
-            format_shown_summary(247, 518, 0, 0),
+            format_shown_summary(247, 518, 0, 0, UiLanguage::En),
             "247 shown · 518 total"
         );
     }
@@ -432,8 +510,8 @@ mod tests {
         use crate::test_support::{paint, THEMES};
 
         let summaries = [
-            format_shown_summary(284, 518, 118, 24_600_000_000),
-            startup_summary(30, 50, 30, false),
+            format_shown_summary(284, 518, 118, 24_600_000_000, UiLanguage::En),
+            startup_summary(30, 50, 30, false, UiLanguage::En),
             "0 hidden · 284 shown".to_owned(),
         ];
         for width in [1280.0_f32, 960.0] {
@@ -495,7 +573,7 @@ mod tests {
                                         );
                                     }
                                     },
-                                );
+                                 UiLanguage::En);
                             });
                     });
 
@@ -560,7 +638,7 @@ mod tests {
         use crate::test_support::{paint, THEMES};
         use egui::{Context, Event, Modifiers, PointerButton, Pos2, RawInput, Rect, Vec2};
 
-        let summary = format_shown_summary(284, 518, 118, 24_600_000_000);
+        let summary = format_shown_summary(284, 518, 118, 24_600_000_000, UiLanguage::En);
         let selection = "2 selected (4.0 KB on disk)";
         for theme_setting in THEMES {
             for width in [1280.0_f32, 960.0, 640.0] {
@@ -587,7 +665,7 @@ mod tests {
                                         "Target Window armed — move over a window and press Space, or drag and release",
                                     );
                                 },
-                            );
+                             UiLanguage::En);
                         });
                 });
                 let (summary_shape, summary_clip) = shapes
@@ -680,6 +758,7 @@ mod tests {
                                 false,
                                 &mut false,
                                 |_ui| {},
+                                UiLanguage::En,
                             );
                         });
                 },

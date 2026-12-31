@@ -8,6 +8,7 @@ use egui::{
 use egui_extras::{Column, TableBuilder};
 use rbu_core::{AppEntry, AppSource, CertificateStatus, QuietSupport};
 
+use crate::i18n::{self, TextKey, UiLanguage};
 use crate::state::filters::AppTag;
 use crate::state::grouping::{self, FlatRow};
 use crate::state::sort::{source_label, SortKey};
@@ -141,6 +142,7 @@ pub fn show(
     can_remove: bool,
     options: TableOptions<'_>,
     actions: &mut Vec<RowAction>,
+    lang: UiLanguage,
 ) {
     let TableOptions {
         group_by,
@@ -182,9 +184,9 @@ pub fn show(
                 table_rect.bottom(),
             ),
         );
-        let columns = visible_columns(layout_width, column_visibility, inspector_open);
+        let columns = visible_columns_for(layout_width, column_visibility, inspector_open, lang);
         let ordered: Vec<TableColumn> = columns.ordered_visible(column_order);
-        let widths = column_widths(layout_width);
+        let widths = column_widths_for(layout_width, lang);
         let ctx = ui.ctx().clone();
         // Group header rows and leaf app rows share the virtualized table index
         // space. Production passes the revision-keyed cache; standalone callers
@@ -198,6 +200,7 @@ pub fn show(
                     &model.filtered_indices,
                     group_by,
                     collapsed_groups,
+                    lang,
                 );
                 &computed
             }
@@ -326,6 +329,7 @@ pub fn show(
                                         all_selected,
                                         some_selected,
                                         actions,
+                                        lang,
                                     );
                                     header_bottom = Some(bottom);
                                     header_response = Some(response);
@@ -345,6 +349,7 @@ pub fn show(
                                                     row_rect,
                                                     &tokens,
                                                     &mut local_group_hits,
+                                                    lang,
                                                 );
                                             }
                                             FlatRow::App(index) => {
@@ -374,6 +379,7 @@ pub fn show(
                                                     &mut view,
                                                     &mut *icons,
                                                     icon_requests,
+                                                    lang,
                                                 );
                                             }
                                         }
@@ -421,7 +427,11 @@ pub fn show(
                     egui::WidgetType::Button,
                     true,
                     !hit.collapsed,
-                    format!("{} group", hit.label),
+                    i18n::fill(
+                        lang,
+                        TextKey::CommonGroup,
+                        &[("0", &(hit.label).to_string())],
+                    ),
                 )
             });
             if response.clicked() {
@@ -433,7 +443,7 @@ pub fn show(
             egui::Popup::open_id(&ctx, chooser_id);
         }
         if let Some(band) = header_response {
-            menu::column_chooser(ui, &band, column_visibility, column_order, actions);
+            menu::column_chooser(ui, &band, column_visibility, column_order, actions, lang);
         }
 
         if let Some(bottom) = header_bottom {
@@ -465,6 +475,7 @@ pub fn show(
             &header_column_rects,
             column_order,
             actions,
+            lang,
         );
         if hover_sync.table != previous_table_hover {
             ui.ctx().request_repaint();
@@ -475,6 +486,7 @@ pub fn show(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::i18n::UiLanguage;
 
     static NO_GROUPS: BTreeSet<String> = BTreeSet::new();
 
@@ -543,6 +555,7 @@ mod tests {
                         false,
                         default_options(&mut hover),
                         &mut actions,
+                        UiLanguage::En,
                     );
                 });
         })
@@ -599,6 +612,7 @@ mod tests {
                         false,
                         default_options(&mut hover),
                         actions,
+                        UiLanguage::En,
                     );
                 });
         })
@@ -655,7 +669,7 @@ mod tests {
         orphan.quiet_support = QuietSupport::Supported;
         apps.push(orphan);
         let mut model = AppListModel::default();
-        model.set_apps(apps);
+        model.set_apps(apps, UiLanguage::En);
         model.mark_verifying("checking");
         model
     }
@@ -708,21 +722,24 @@ mod tests {
     #[test]
     fn header_selection_state_excludes_protected_rows() {
         let mut model = AppListModel::default();
-        model.set_apps(vec![
-            AppEntry::new("alpha", "Alpha", AppSource::Registry),
-            AppEntry::new("beta", "Beta", AppSource::Registry),
-            AppEntry::new("gamma", "Gamma", AppSource::Registry),
-        ]);
-        model.toggle_protected("beta");
+        model.set_apps(
+            vec![
+                AppEntry::new("alpha", "Alpha", AppSource::Registry),
+                AppEntry::new("beta", "Beta", AppSource::Registry),
+                AppEntry::new("gamma", "Gamma", AppSource::Registry),
+            ],
+            UiLanguage::En,
+        );
+        model.toggle_protected("beta", UiLanguage::En);
         assert_eq!(model.visible_count(), 3);
 
         // Protected + visible, nothing selected.
         assert_eq!(header_selection_state(&model), (false, false));
 
-        model.toggle_selection("alpha");
+        model.toggle_selection("alpha", UiLanguage::En);
         assert_eq!(header_selection_state(&model), (false, true));
 
-        model.select_all_filtered();
+        model.select_all_filtered(UiLanguage::En);
         assert!(!model.selected.contains("beta"));
         assert_eq!(
             header_selection_state(&model),
@@ -730,33 +747,36 @@ mod tests {
             "every selectable row is selected, so the header clears on the next click"
         );
 
-        model.toggle_selection("beta");
+        model.toggle_selection("beta", UiLanguage::En);
         assert!(model.selected.contains("beta"));
-        model.toggle_select_all_filtered();
+        model.toggle_select_all_filtered(UiLanguage::En);
         assert!(model.selected.is_empty());
 
         // No selectable rows at all: never vacuously all-selected.
-        model.toggle_protected("alpha");
-        model.toggle_protected("gamma");
+        model.toggle_protected("alpha", UiLanguage::En);
+        model.toggle_protected("gamma", UiLanguage::En);
         assert_eq!(header_selection_state(&model), (false, false));
     }
 
     #[test]
     fn header_selection_state_ignores_off_filter_selection() {
         let mut model = AppListModel::default();
-        model.set_apps(vec![
-            AppEntry::new("alpha", "Alpha", AppSource::Registry),
-            AppEntry::new("beta", "Beta", AppSource::Registry),
-        ]);
-        model.toggle_selection("Beta");
-        model.set_search("alpha".into());
+        model.set_apps(
+            vec![
+                AppEntry::new("alpha", "Alpha", AppSource::Registry),
+                AppEntry::new("beta", "Beta", AppSource::Registry),
+            ],
+            UiLanguage::En,
+        );
+        model.toggle_selection("Beta", UiLanguage::En);
+        model.set_search("alpha".into(), UiLanguage::En);
         assert_eq!(model.selected_count(), 1);
         assert_eq!(model.visible_count(), 1);
         assert_eq!(header_selection_state(&model), (false, false));
 
-        model.select_all_filtered();
+        model.select_all_filtered(UiLanguage::En);
         assert_eq!(header_selection_state(&model), (true, false));
-        model.toggle_select_all_filtered();
+        model.toggle_select_all_filtered(UiLanguage::En);
         assert!(!model.selected.contains("Alpha"));
         assert!(model.selected.contains("Beta"));
     }
@@ -771,13 +791,16 @@ mod tests {
 
         for theme_setting in THEMES {
             let mut model = AppListModel::default();
-            model.set_apps(vec![
-                AppEntry::new("alpha", "Alpha", AppSource::Registry),
-                AppEntry::new("beta", "Beta", AppSource::Msi),
-            ]);
-            model.hide_apps(&["beta".to_string()]);
+            model.set_apps(
+                vec![
+                    AppEntry::new("alpha", "Alpha", AppSource::Registry),
+                    AppEntry::new("beta", "Beta", AppSource::Msi),
+                ],
+                UiLanguage::En,
+            );
+            model.hide_apps(&["beta".to_string()], UiLanguage::En);
             model.show_hidden = true;
-            model.recompute();
+            model.recompute(UiLanguage::En);
             assert_eq!(model.visible_count(), 1);
 
             let mut icons = IconCache::default();
@@ -797,6 +820,7 @@ mod tests {
                             false,
                             default_options(&mut hover),
                             &mut actions,
+                            UiLanguage::En,
                         );
                     });
             });
@@ -828,11 +852,14 @@ mod tests {
 
         for theme_setting in THEMES {
             let mut model = AppListModel::default();
-            model.set_apps(vec![
-                AppEntry::new("alpha", "Alpha", AppSource::Registry),
-                AppEntry::new("beta", "Beta", AppSource::Msi),
-            ]);
-            model.toggle_protected("alpha");
+            model.set_apps(
+                vec![
+                    AppEntry::new("alpha", "Alpha", AppSource::Registry),
+                    AppEntry::new("beta", "Beta", AppSource::Msi),
+                ],
+                UiLanguage::En,
+            );
+            model.toggle_protected("alpha", UiLanguage::En);
             let tokens = theme::tokens_for(theme_setting == ThemeSetting::Dark);
 
             let mut icons = IconCache::default();
@@ -852,6 +879,7 @@ mod tests {
                             false,
                             default_options(&mut hover),
                             &mut actions,
+                            UiLanguage::En,
                         );
                     });
             });
@@ -889,7 +917,7 @@ mod tests {
             let mut app = AppEntry::new("orphan", "Alpha", AppSource::Orphaned);
             app.is_orphaned = true;
             let mut model = AppListModel::default();
-            model.set_apps(vec![app]);
+            model.set_apps(vec![app], UiLanguage::En);
             let shapes = paint_apps_table(theme_setting, &model);
             let painted = texts(&shapes);
             let header_left = |label: &str| {
@@ -994,7 +1022,7 @@ mod tests {
             for app in &mut apps {
                 app.install_location = Some(PathBuf::from(format!(r"C:\Apps\{}", app.id)));
             }
-            model.set_apps(apps);
+            model.set_apps(apps, UiLanguage::En);
             let entries = vec![
                 rbu_core::StartupEntry::new(
                     "Enabled One",
@@ -1021,7 +1049,10 @@ mod tests {
                     "run:disabled-one",
                 ),
             ];
-            model.set_startup_links(StartupLinkIndex::build(&entries, model.install_owners()));
+            model.set_startup_links(
+                StartupLinkIndex::build(&entries, model.install_owners(), UiLanguage::En),
+                UiLanguage::En,
+            );
             let shapes = paint_apps_table(theme_setting, &model);
             let mut origins = Vec::new();
             for (label, pill_colors) in [
@@ -1146,7 +1177,10 @@ mod tests {
         let mut model = AppListModel::default();
         let mut alpha = AppEntry::new("alpha", "Alpha", AppSource::Registry);
         alpha.install_location = Some(PathBuf::from(r"C:\Apps\alpha"));
-        model.set_apps(vec![alpha, AppEntry::new("beta", "Beta", AppSource::Msi)]);
+        model.set_apps(
+            vec![alpha, AppEntry::new("beta", "Beta", AppSource::Msi)],
+            UiLanguage::En,
+        );
         let disabled = StartupEntry::new(
             "Alpha Disabled",
             r"C:\Apps\alpha\off.exe",
@@ -1163,10 +1197,14 @@ mod tests {
             true,
             "run:alpha-on",
         );
-        model.set_startup_links(StartupLinkIndex::build(
-            &[disabled, enabled.clone()],
-            model.install_owners(),
-        ));
+        model.set_startup_links(
+            StartupLinkIndex::build(
+                &[disabled, enabled.clone()],
+                model.install_owners(),
+                UiLanguage::En,
+            ),
+            UiLanguage::En,
+        );
         let mut icons = IconCache::default();
         let (requests, _service) = mpsc::channel::<IconRequest>();
         let mut actions = Vec::new();
@@ -1190,6 +1228,7 @@ mod tests {
                     false,
                     default_options(&mut hover),
                     actions,
+                    UiLanguage::En,
                 );
             })
         };
@@ -1248,7 +1287,7 @@ mod tests {
                 for app in &mut apps {
                     app.install_location = Some(PathBuf::from(format!(r"C:\Apps\{}", app.id)));
                 }
-                model.set_apps(apps);
+                model.set_apps(apps, UiLanguage::En);
                 let entries = vec![
                     StartupEntry::new(
                         "On One",
@@ -1275,7 +1314,10 @@ mod tests {
                         "run:off-one",
                     ),
                 ];
-                model.set_startup_links(StartupLinkIndex::build(&entries, model.install_owners()));
+                model.set_startup_links(
+                    StartupLinkIndex::build(&entries, model.install_owners(), UiLanguage::En),
+                    UiLanguage::En,
+                );
                 let shapes = paint(width, height, theme_setting, |ui| {
                     let mut icons = IconCache::default();
                     let (requests, _service) = mpsc::channel::<IconRequest>();
@@ -1290,6 +1332,7 @@ mod tests {
                         false,
                         default_options(&mut hover),
                         &mut actions,
+                        UiLanguage::En,
                     );
                 });
                 let painted = texts(&shapes);
@@ -1341,11 +1384,11 @@ mod tests {
             let mut model = AppListModel::default();
             model.filters.show_windows_features = true;
             model.filters.show_windows_updates = true;
-            model.set_apps(apps);
+            model.set_apps(apps, UiLanguage::En);
             for scale in [1.0, 1.25, 1.5, 2.0] {
                 let shapes = paint_apps_table_at_scale(theme_setting, &model, scale);
                 for source in sources {
-                    let label = source_label(source);
+                    let label = source_label(source, UiLanguage::En);
                     let expected = tokens.source_pill(source);
                     let (text_rect, text_clip, color, rows) = shapes
                         .iter()
@@ -1435,10 +1478,13 @@ mod tests {
             let mut model = AppListModel::default();
             model.filters.show_windows_features = true;
             model.filters.show_windows_updates = true;
-            model.set_apps(vec![
-                AppEntry::new("feature", "Feature", AppSource::WindowsFeature),
-                AppEntry::new("update", "Update", AppSource::WindowsUpdate),
-            ]);
+            model.set_apps(
+                vec![
+                    AppEntry::new("feature", "Feature", AppSource::WindowsFeature),
+                    AppEntry::new("update", "Update", AppSource::WindowsUpdate),
+                ],
+                UiLanguage::En,
+            );
             let shapes = paint_apps_table(theme_setting, &model);
             for (label, source) in [
                 ("Windows feature", AppSource::WindowsFeature),
@@ -1742,10 +1788,13 @@ mod tests {
 
                 let mut model = AppListModel::default();
                 model.sort = sort.clone();
-                model.set_apps(vec![
-                    AppEntry::new("a", "Alpha", AppSource::Registry),
-                    AppEntry::new("b", "Beta", AppSource::Msi),
-                ]);
+                model.set_apps(
+                    vec![
+                        AppEntry::new("a", "Alpha", AppSource::Registry),
+                        AppEntry::new("b", "Beta", AppSource::Msi),
+                    ],
+                    UiLanguage::En,
+                );
                 let mut icons = IconCache::default();
                 let (requests, _service) = mpsc::channel::<IconRequest>();
                 let mut actions = Vec::new();
@@ -1773,6 +1822,7 @@ mod tests {
                                     false,
                                     default_options(&mut hover),
                                     &mut actions,
+                                    UiLanguage::En,
                                 );
                             });
                     });
@@ -1855,6 +1905,7 @@ mod tests {
                             false,
                             default_options(&mut hover),
                             actions,
+                            UiLanguage::En,
                         );
                     });
             })
@@ -1871,10 +1922,13 @@ mod tests {
             &mut applied_dark,
         );
         let mut model = AppListModel::default();
-        model.set_apps(vec![
-            AppEntry::new("a", "Alpha", AppSource::Registry),
-            AppEntry::new("b", "Beta", AppSource::Msi),
-        ]);
+        model.set_apps(
+            vec![
+                AppEntry::new("a", "Alpha", AppSource::Registry),
+                AppEntry::new("b", "Beta", AppSource::Msi),
+            ],
+            UiLanguage::En,
+        );
         let mut icons = IconCache::default();
         let (requests, _service) = mpsc::channel::<IconRequest>();
         let mut actions = Vec::new();
@@ -2137,14 +2191,17 @@ mod tests {
         );
         ctx.all_styles_mut(|style| style.animation_time = 0.0);
         let mut model = AppListModel::default();
-        model.set_apps(vec![
-            AppEntry::new("a", "Alpha", AppSource::Registry),
-            AppEntry::new("b", "Beta", AppSource::Msi),
-        ]);
+        model.set_apps(
+            vec![
+                AppEntry::new("a", "Alpha", AppSource::Registry),
+                AppEntry::new("b", "Beta", AppSource::Msi),
+            ],
+            UiLanguage::En,
+        );
         let hidden: Vec<String> = model.apps.iter().map(|app| app.id.clone()).collect();
-        model.hide_apps(&hidden);
+        model.hide_apps(&hidden, UiLanguage::En);
         model.show_hidden = true;
-        model.recompute();
+        model.recompute(UiLanguage::En);
         assert_eq!(model.visible_count(), 2);
 
         let mut icons = IconCache::default();
@@ -2256,10 +2313,13 @@ mod tests {
         );
         ctx.all_styles_mut(|style| style.animation_time = 0.0);
         let mut model = AppListModel::default();
-        model.set_apps(vec![
-            AppEntry::new("a", "Alpha", AppSource::Registry),
-            AppEntry::new("b", "Beta", AppSource::Msi),
-        ]);
+        model.set_apps(
+            vec![
+                AppEntry::new("a", "Alpha", AppSource::Registry),
+                AppEntry::new("b", "Beta", AppSource::Msi),
+            ],
+            UiLanguage::En,
+        );
         let mut icons = IconCache::default();
         let (requests, _service) = mpsc::channel::<IconRequest>();
         let mut actions = Vec::new();
@@ -2403,7 +2463,7 @@ mod tests {
         app.certificate_status = CertificateStatus::Unsigned;
         app.quiet_support = QuietSupport::Uncertain;
         let mut model = AppListModel::default();
-        model.set_apps(vec![app]);
+        model.set_apps(vec![app], UiLanguage::En);
         let mut icons = IconCache::default();
         let (requests, _service) = mpsc::channel::<IconRequest>();
         let mut actions = Vec::new();
@@ -2428,6 +2488,7 @@ mod tests {
                         false,
                         default_options(&mut hover),
                         &mut actions,
+                        UiLanguage::En,
                     );
                 });
         });
@@ -2532,7 +2593,7 @@ mod tests {
             unsigned.publisher = Some("Acme Corp".to_owned());
             unsigned.estimated_size_bytes = Some(1_048_576);
             let mut model = AppListModel::default();
-            model.set_apps(vec![unsigned]);
+            model.set_apps(vec![unsigned], UiLanguage::En);
             let size_text = model.size_text(0).to_owned();
             let tokens = theme::tokens_for(theme_setting == ThemeSetting::Dark);
             let mut icons = IconCache::default();
@@ -2555,6 +2616,7 @@ mod tests {
                                 false,
                                 options,
                                 &mut actions,
+                                UiLanguage::En,
                             );
                         });
                 })
@@ -2629,7 +2691,7 @@ mod tests {
         let mut beta = AppEntry::new("beta", "Beta", AppSource::Registry);
         beta.estimated_size_bytes = Some(2048);
         let gamma = AppEntry::new("gamma", "Gamma", AppSource::Msi);
-        model.set_apps(vec![alpha, beta, gamma]);
+        model.set_apps(vec![alpha, beta, gamma], UiLanguage::En);
         let mut icons = IconCache::default();
         let (requests, _service) = mpsc::channel::<IconRequest>();
         let mut actions = Vec::new();
@@ -2670,6 +2732,7 @@ mod tests {
                                 flat_rows: None,
                             },
                             actions,
+                            UiLanguage::En,
                         );
                     });
             })
@@ -2766,6 +2829,7 @@ mod tests {
                     app
                 })
                 .collect(),
+            UiLanguage::En,
         );
         let collapsed = BTreeSet::from(["publisher:vendor 00".to_owned()]);
 
@@ -2818,6 +2882,7 @@ mod tests {
                                     flat_rows: None,
                                 },
                                 &mut actions,
+                                UiLanguage::En,
                             );
                         });
                 })
@@ -2896,6 +2961,7 @@ mod tests {
                             flat_rows: None,
                         },
                         &mut actions,
+                        UiLanguage::En,
                     );
                 });
         });
@@ -2922,10 +2988,13 @@ mod tests {
             &mut applied_dark,
         );
         let mut model = AppListModel::default();
-        model.set_apps(vec![
-            AppEntry::new("alpha", "Alpha", AppSource::Registry),
-            AppEntry::new("beta", "Beta", AppSource::Msi),
-        ]);
+        model.set_apps(
+            vec![
+                AppEntry::new("alpha", "Alpha", AppSource::Registry),
+                AppEntry::new("beta", "Beta", AppSource::Msi),
+            ],
+            UiLanguage::En,
+        );
         let mut icons = IconCache::default();
         let (requests, _service) = mpsc::channel::<IconRequest>();
         let mut actions = Vec::new();
@@ -2954,6 +3023,7 @@ mod tests {
                                 false,
                                 default_options(hover),
                                 &mut actions,
+                                UiLanguage::En,
                             );
                         });
                 })
@@ -3021,7 +3091,7 @@ mod tests {
         for app in &mut apps {
             app.install_location = Some(PathBuf::from(format!(r"C:\Apps\{}", app.id)));
         }
-        model.set_apps(apps);
+        model.set_apps(apps, UiLanguage::En);
         let entries = vec![
             rbu_core::StartupEntry::new(
                 "Alpha",
@@ -3040,7 +3110,10 @@ mod tests {
                 "run:beta",
             ),
         ];
-        model.set_startup_links(StartupLinkIndex::build(&entries, model.install_owners()));
+        model.set_startup_links(
+            StartupLinkIndex::build(&entries, model.install_owners(), UiLanguage::En),
+            UiLanguage::En,
+        );
         assert_eq!(model.startup_presence("alpha"), StartupPresence::Enabled(1));
         assert_eq!(model.startup_presence("gamma"), StartupPresence::None);
 
@@ -3078,6 +3151,7 @@ mod tests {
                         flat_rows: None,
                     },
                     &mut actions,
+                    UiLanguage::En,
                 );
                 assert!(actions.is_empty());
             });
@@ -3115,10 +3189,13 @@ mod tests {
             &mut applied_dark,
         );
         let mut model = AppListModel::default();
-        model.set_apps(vec![
-            AppEntry::new("alpha", "Alpha", AppSource::Registry),
-            AppEntry::new("beta", "Beta", AppSource::Msi),
-        ]);
+        model.set_apps(
+            vec![
+                AppEntry::new("alpha", "Alpha", AppSource::Registry),
+                AppEntry::new("beta", "Beta", AppSource::Msi),
+            ],
+            UiLanguage::En,
+        );
         let mut icons = IconCache::default();
         let (requests, _service) = mpsc::channel::<IconRequest>();
         let mut actions = Vec::new();
@@ -3157,6 +3234,7 @@ mod tests {
                                     flat_rows: None,
                                 },
                                 actions,
+                                UiLanguage::En,
                             );
                         });
                 })
@@ -3267,7 +3345,7 @@ mod tests {
                 app
             })
             .collect();
-        model.set_apps(apps);
+        model.set_apps(apps, UiLanguage::En);
 
         for theme_setting in THEMES {
             let dark = theme_setting == crate::state::settings::ThemeSetting::Dark;
@@ -3293,6 +3371,7 @@ mod tests {
                                     false,
                                     options,
                                     &mut actions,
+                                    UiLanguage::En,
                                 );
                             });
                     });
@@ -3442,7 +3521,7 @@ mod tests {
                 app
             })
             .collect();
-        model.set_apps(apps);
+        model.set_apps(apps, UiLanguage::En);
         let mut icons = IconCache::default();
         let (requests, _service) = mpsc::channel::<IconRequest>();
         let mut actions = Vec::new();
@@ -3730,7 +3809,7 @@ mod tests {
                     app
                 })
                 .collect();
-            model.set_apps(apps);
+            model.set_apps(apps, UiLanguage::En);
             let mut icons = IconCache::default();
             let (requests, _service) = mpsc::channel::<IconRequest>();
             let mut actions = Vec::new();
@@ -4017,7 +4096,7 @@ mod tests {
                 )
             })
             .collect();
-        model.set_apps(apps);
+        model.set_apps(apps, UiLanguage::En);
         let mut icons = IconCache::default();
         let (requests, _service) = mpsc::channel::<IconRequest>();
         let mut actions = Vec::new();
@@ -4193,7 +4272,7 @@ mod tests {
             time::Date::from_calendar_date(2025, time::Month::February, 18).expect("valid date"),
         );
         let mut model = AppListModel::default();
-        model.set_apps(vec![largest, medium]);
+        model.set_apps(vec![largest, medium], UiLanguage::En);
         assert_eq!(model.size_text(0), "~999.9 MB");
         assert_eq!(model.size_text(1), "~464.0 MB");
         assert_eq!(model.date_text(0), "~2026-12-31");
@@ -4257,7 +4336,7 @@ mod tests {
         app.version = Some("1.0".into());
         app.estimated_size_bytes = Some(1024 * 1024);
         let mut model = AppListModel::default();
-        model.set_apps(vec![app]);
+        model.set_apps(vec![app], UiLanguage::En);
 
         let custom_order = ColumnOrder::from_columns(&[
             TableColumn::Source,
@@ -4288,6 +4367,7 @@ mod tests {
                     flat_rows: None,
                 },
                 &mut actions,
+                UiLanguage::En,
             );
         });
         let painted = texts(&shapes);
@@ -4325,7 +4405,10 @@ mod tests {
             &mut applied_dark,
         );
         let mut model = AppListModel::default();
-        model.set_apps(vec![AppEntry::new("alpha", "Alpha", AppSource::Steam)]);
+        model.set_apps(
+            vec![AppEntry::new("alpha", "Alpha", AppSource::Steam)],
+            UiLanguage::En,
+        );
         let mut icons = IconCache::default();
         let (requests, _service) = mpsc::channel::<IconRequest>();
         let mut time = 0.0;
@@ -4363,6 +4446,7 @@ mod tests {
                         flat_rows: None,
                     },
                     actions,
+                    UiLanguage::En,
                 );
             })
         };

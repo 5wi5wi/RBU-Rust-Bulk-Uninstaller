@@ -1,5 +1,7 @@
 //! Keyboard: the shortcut gate, global shortcuts, and table navigation.
 
+use crate::i18n::{self, TextKey};
+
 use super::*;
 
 impl RbuApp {
@@ -40,7 +42,7 @@ impl RbuApp {
         if self.target_drag_active {
             if ctx.input_mut(|input| input.consume_key(Modifiers::NONE, Key::Escape)) {
                 self.target_drag_active = false;
-                self.set_status("Target Window cancelled");
+                self.set_status(i18n::t(self.language, TextKey::CommonTargetWindowCancelled));
                 return;
             }
             if ctx.input_mut(|input| input.consume_key(Modifiers::NONE, Key::Space)) {
@@ -99,7 +101,12 @@ impl RbuApp {
     /// Inspector own enable/disable, so a stray keypress is harmless.
     pub(super) fn table_keys(&mut self, ctx: &egui::Context) {
         match self.tab {
-            Tab::Startup => crate::ui::startup::handle_keys(&mut self.startup, ctx, self.elevated),
+            Tab::Startup => crate::ui::startup::handle_keys(
+                &mut self.startup,
+                ctx,
+                self.elevated,
+                self.language,
+            ),
             Tab::Applications | Tab::Hidden => {
                 if ctx.input_mut(|input| input.consume_key(Modifiers::NONE, Key::ArrowDown)) {
                     let leaves = self.visible_leaf_indices();
@@ -123,7 +130,7 @@ impl RbuApp {
                             self.model.apps.get(*index).is_some_and(|app| app.id == id)
                         });
                         if visible {
-                            self.model.toggle_selection(&id);
+                            self.model.toggle_selection(&id, self.language);
                         }
                     }
                 }
@@ -134,9 +141,9 @@ impl RbuApp {
                     if self.tab == Tab::Applications {
                         let leaves = self.visible_leaf_indices();
                         let all = self.model.selection_state_in(leaves.iter().copied()).0;
-                        self.model.set_selection_in(&leaves, !all);
+                        self.model.set_selection_in(&leaves, !all, self.language);
                     } else {
-                        self.model.toggle_select_all_filtered();
+                        self.model.toggle_select_all_filtered(self.language);
                     }
                 }
                 if self.tab != Tab::Applications || self.scanning {
@@ -155,6 +162,7 @@ impl RbuApp {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::i18n::UiLanguage;
     use crate::worker::icons::{IconRequest, IconResult, IconService};
     use rbu_core::AppEntry;
 
@@ -168,6 +176,8 @@ mod tests {
             model: Default::default(),
             theme: ThemeSetting::System,
             pending_theme: None,
+            language: Default::default(),
+            pending_language: None,
             search_engine: Default::default(),
             tab: Tab::Applications,
             pending_restore: None,
@@ -283,12 +293,15 @@ mod tests {
     fn switching_hidden_tab_clears_selection() {
         let ctx = egui::Context::default();
         let mut app = test_app(&ctx);
-        app.model.set_apps(vec![
-            AppEntry::new("alpha", "Alpha", rbu_core::AppSource::Registry),
-            AppEntry::new("beta", "Beta", rbu_core::AppSource::Registry),
-        ]);
-        app.model.toggle_selection("alpha");
-        app.model.toggle_selection("beta");
+        app.model.set_apps(
+            vec![
+                AppEntry::new("alpha", "Alpha", rbu_core::AppSource::Registry),
+                AppEntry::new("beta", "Beta", rbu_core::AppSource::Registry),
+            ],
+            UiLanguage::En,
+        );
+        app.model.toggle_selection("alpha", UiLanguage::En);
+        app.model.toggle_selection("beta", UiLanguage::En);
         assert_eq!(app.model.selected_count(), 2);
 
         app.tab = Tab::Hidden;
@@ -398,7 +411,7 @@ mod tests {
         let mut app = test_app(&ctx);
         let mut alpha = rbu_core::AppEntry::new("alpha", "Alpha", rbu_core::AppSource::Registry);
         alpha.uninstall_string = Some("unins000.exe".to_owned());
-        app.model.set_apps(vec![alpha]);
+        app.model.set_apps(vec![alpha], UiLanguage::En);
         app.model.focus("alpha");
         let input = egui::RawInput {
             screen_rect: Some(egui::Rect::from_min_size(
@@ -411,7 +424,7 @@ mod tests {
         assert_eq!(app.inspector_last_app.as_deref(), Some("alpha"));
 
         // The next scan no longer contains the focused app.
-        app.model.set_apps(Vec::new());
+        app.model.set_apps(Vec::new(), UiLanguage::En);
         let _ = ctx.run_ui(input, |ui| app.inspector_panel(ui));
         assert_eq!(app.inspector_last_app, None);
     }
@@ -600,11 +613,14 @@ mod tests {
     fn phase2_row_actions_update_view_state_and_use_flattened_leaf_ranges() {
         let ctx = egui::Context::default();
         let mut app = test_app(&ctx);
-        app.model.set_apps(vec![
-            AppEntry::new("alpha", "Alpha", rbu_core::AppSource::Registry),
-            AppEntry::new("beta", "Beta", rbu_core::AppSource::Registry),
-            AppEntry::new("gamma", "Gamma", rbu_core::AppSource::Msi),
-        ]);
+        app.model.set_apps(
+            vec![
+                AppEntry::new("alpha", "Alpha", rbu_core::AppSource::Registry),
+                AppEntry::new("beta", "Beta", rbu_core::AppSource::Registry),
+                AppEntry::new("gamma", "Gamma", rbu_core::AppSource::Msi),
+            ],
+            UiLanguage::En,
+        );
         app.settings_dirty = false;
         let visibility = ColumnVisibility {
             boot: false,
@@ -668,15 +684,18 @@ mod tests {
         let mut app = test_app(&ctx);
         let mut recent = AppEntry::new("new", "New", rbu_core::AppSource::Registry);
         recent.install_date = Some(rbu_win32::local_today());
-        app.model.set_apps(vec![
-            recent,
-            AppEntry::new("old", "Old", rbu_core::AppSource::Msi),
-        ]);
+        app.model.set_apps(
+            vec![
+                recent,
+                AppEntry::new("old", "Old", rbu_core::AppSource::Msi),
+            ],
+            UiLanguage::En,
+        );
         app.group_by = GroupBy::Recent;
         app.collapsed_groups.insert("recent:other".to_owned());
         app.apply_actions(&ctx, vec![RowAction::SelectAllFiltered]);
         assert_eq!(app.model.selected, BTreeSet::from(["new".to_owned()]));
-        app.model.toggle_selection("old");
+        app.model.toggle_selection("old", UiLanguage::En);
         app.apply_actions(&ctx, vec![RowAction::DeselectVisible]);
         assert_eq!(app.model.selected, BTreeSet::from(["old".to_owned()]));
     }
@@ -685,11 +704,14 @@ mod tests {
     fn grouped_arrow_keys_skip_a_collapsed_focused_group_and_scroll_to_the_visible_leaf() {
         let ctx = egui::Context::default();
         let mut app = test_app(&ctx);
-        app.model.set_apps(vec![
-            AppEntry::new("alpha", "Alpha", rbu_core::AppSource::Registry),
-            AppEntry::new("beta", "Beta", rbu_core::AppSource::Registry),
-            AppEntry::new("gamma", "Gamma", rbu_core::AppSource::Msi),
-        ]);
+        app.model.set_apps(
+            vec![
+                AppEntry::new("alpha", "Alpha", rbu_core::AppSource::Registry),
+                AppEntry::new("beta", "Beta", rbu_core::AppSource::Registry),
+                AppEntry::new("gamma", "Gamma", rbu_core::AppSource::Msi),
+            ],
+            UiLanguage::En,
+        );
         app.group_by = GroupBy::Source;
         app.collapsed_groups = BTreeSet::from(["source:registry".to_owned()]);
         app.model.focus("alpha");
@@ -771,7 +793,7 @@ mod tests {
         let mut app = test_app(&ctx);
         let mut alpha = AppEntry::new("alpha", "Alpha", rbu_core::AppSource::Registry);
         alpha.estimated_size_bytes = Some(100_000_000);
-        app.model.set_apps(vec![alpha]);
+        app.model.set_apps(vec![alpha], UiLanguage::En);
         app.show_treemap = true;
         app.treemap_height = 160.0;
         app.settings_dirty = false;
@@ -978,9 +1000,12 @@ mod tests {
         msi.install_location = Some(std::path::PathBuf::from(r"C:\Apps\Msi"));
         let mut store = AppEntry::new("store", "Store Tool", rbu_core::AppSource::AppX);
         store.install_location = Some(std::path::PathBuf::from(r"C:\Apps\Store"));
-        app.model.set_apps(vec![eligible, protected, msi, store]);
         app.model
-            .set_protected(["protected".to_owned()].into_iter().collect());
+            .set_apps(vec![eligible, protected, msi, store], UiLanguage::En);
+        app.model.set_protected(
+            ["protected".to_owned()].into_iter().collect(),
+            UiLanguage::En,
+        );
         app.model.selected = ["eligible", "protected", "msi", "store"]
             .into_iter()
             .map(str::to_owned)
@@ -1028,11 +1053,14 @@ mod tests {
         let mut app = test_app(&ctx);
         let (command_tx, command_rx) = std::sync::mpsc::channel::<GuiCommand>();
         app.command_tx = command_tx;
-        app.model.set_apps(vec![AppEntry::new(
-            "alpha",
-            "Alpha",
-            rbu_core::AppSource::Registry,
-        )]);
+        app.model.set_apps(
+            vec![AppEntry::new(
+                "alpha",
+                "Alpha",
+                rbu_core::AppSource::Registry,
+            )],
+            UiLanguage::En,
+        );
         app.apply_actions(&ctx, vec![RowAction::ToggleProtect("alpha".to_owned())]);
         match command_rx.try_recv() {
             Ok(GuiCommand::SetProtectedIds { ids }) => {

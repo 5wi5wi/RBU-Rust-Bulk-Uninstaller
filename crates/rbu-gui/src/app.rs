@@ -6,6 +6,7 @@ use egui::{Key, Modifiers};
 use rbu_core::{CancellationToken, PortableFolderConfig, ProviderFailure};
 
 use crate::fixture::{self, Screen};
+use crate::i18n::{self, TextKey, UiLanguage};
 use crate::persist::PersistService;
 use crate::state::dead_registry::{DeadRegistryState, DeadRegistryTarget};
 use crate::state::export::ExportState;
@@ -52,6 +53,9 @@ pub struct RbuApp {
     theme: ThemeSetting,
     /// Theme chosen in the UI and applied at the start of the next frame.
     pending_theme: Option<ThemeSetting>,
+    language: UiLanguage,
+    /// Language chosen in the UI and applied at the start of the next frame.
+    pending_language: Option<UiLanguage>,
     search_engine: SearchEngine,
     tab: Tab,
     pending_restore: Option<RestartState>,
@@ -212,6 +216,7 @@ fn load_app_icon(ctx: &egui::Context) -> egui::TextureHandle {
 struct SavedUiState {
     model: AppListModel,
     theme: ThemeSetting,
+    language: UiLanguage,
     search_engine: SearchEngine,
     tab: Tab,
     show_treemap: bool,
@@ -245,6 +250,7 @@ impl SavedUiState {
         let wizard_prefs = WizardPreferences::from_persisted(&state);
         let PersistedState {
             theme,
+            language,
             search_engine,
             last_tab,
             show_treemap,
@@ -281,16 +287,17 @@ impl SavedUiState {
         let mut model = AppListModel::default();
         model.filters = filters;
         model.sort = sort;
-        model.load_notes(notes);
+        model.load_notes(notes, language);
         model.show_hidden = last_tab == Tab::Hidden;
-        model.set_hidden(hidden_app_ids);
-        model.set_protected(protected_ids);
+        model.set_hidden(hidden_app_ids, language);
+        model.set_protected(protected_ids, language);
         model.set_quiet_overrides(quiet_overrides);
-        model.load_tags(app_tags);
-        model.recompute();
+        model.load_tags(app_tags, language);
+        model.recompute(language);
         Self {
             model,
             theme,
+            language,
             search_engine,
             tab: last_tab,
             show_treemap,
@@ -360,18 +367,31 @@ impl RbuApp {
             }
         }
         if self.exit == ExitChoice::Ask {
+            let lang = self.language;
             egui::Modal::new(egui::Id::new("confirm-exit")).show(ctx, |ui| {
-                ui.heading("Close RBU?");
-                ui.label("Wait for the current operation to finish and save its history.");
-                if ui.button("Stay in RBU").clicked() {
+                ui.heading(i18n::t(lang, TextKey::ExitCloseRbu));
+                ui.label(i18n::t(
+                    lang,
+                    TextKey::ExitWaitForTheCurrentOperationToFinishAndSave,
+                ));
+                if ui.button(i18n::t(lang, TextKey::ExitStayInRbu)).clicked() {
                     self.exit = ExitChoice::Stay;
                 }
-                if ui.button("Finish and close").clicked() {
+                if ui
+                    .button(i18n::t(lang, TextKey::ExitFinishAndClose))
+                    .clicked()
+                {
                     self.exit = ExitChoice::Wait;
                 }
                 if self.wizard.queue_running {
-                    ui.label("Aborting may leave partial installations.");
-                    if ui.button("Abort queue and close").clicked() {
+                    ui.label(i18n::t(
+                        lang,
+                        TextKey::ExitAbortingMayLeavePartialInstallations,
+                    ));
+                    if ui
+                        .button(i18n::t(lang, TextKey::ExitAbortQueueAndClose))
+                        .clicked()
+                    {
                         self.abort_and_wait();
                     }
                 }
@@ -406,7 +426,9 @@ impl RbuApp {
             &mut applied_dark,
         );
         cc.egui_ctx.request_repaint_after(REVEAL_FALLBACK);
-        theme::install_fonts_async(&cc.egui_ctx);
+        // Load every script face before the first frame so non-Latin startup
+        // languages and the always-visible language endonyms never flash tofu.
+        theme::install_fonts(&cc.egui_ctx);
         let scan_cancel = CancellationToken::new();
         let (command_tx, event_rx) = worker::spawn(cc.egui_ctx.clone(), scan_cancel.clone());
         let icon_service = IconService::spawn(cc.egui_ctx.clone());
@@ -460,6 +482,8 @@ impl RbuApp {
             model: saved.model,
             theme: saved.theme,
             pending_theme: None,
+            language: saved.language,
+            pending_language: None,
             search_engine: saved.search_engine,
             tab: saved.tab,
             pending_restore: restore,
@@ -561,9 +585,15 @@ impl RbuApp {
     /// Build the app with deterministic fixture data. No worker, icon service,
     /// update check, or persistence channel is created; the caller installs the
     /// fonts (the renderer does so synchronously) and applies no host state.
-    pub fn fixture(ctx: &egui::Context, screen: Screen, theme: ThemeSetting) -> Self {
+    pub fn fixture(
+        ctx: &egui::Context,
+        screen: Screen,
+        theme: ThemeSetting,
+        language: UiLanguage,
+    ) -> Self {
         let mut state = fixture::persisted_state(screen);
         state.theme = theme;
+        state.language = language;
         let saved = SavedUiState::from_persisted(state);
         let started_at = Instant::now();
         let mut applied_theme = None;
@@ -678,14 +708,17 @@ impl RbuApp {
             .is_err()
         {
             self.scanning = false;
-            self.set_error("The engine worker is not running.");
+            self.set_error(i18n::t(
+                self.language,
+                TextKey::ActionsTheEngineWorkerIsNotRunning,
+            ));
         }
     }
 
     pub(super) fn cancel_scan(&mut self) {
         if self.scanning {
             self.scan_cancel.abort();
-            self.set_status("Cancelling scan…");
+            self.set_status(i18n::t(self.language, TextKey::CommonCancellingScan));
         }
     }
 
@@ -705,7 +738,10 @@ impl RbuApp {
             })
             .is_err()
         {
-            self.set_error("The engine worker is not running.");
+            self.set_error(i18n::t(
+                self.language,
+                TextKey::ActionsTheEngineWorkerIsNotRunning,
+            ));
             return false;
         }
         true
@@ -719,7 +755,7 @@ impl RbuApp {
             .is_err()
         {
             self.dead_registry
-                .on_failed("The worker is not running.".into());
+                .on_failed(i18n::t(self.language, TextKey::ActionsTheWorkerIsNotRunning).into());
         }
     }
 
@@ -735,14 +771,14 @@ impl RbuApp {
                 self.windows_features_loaded,
                 self.windows_features_loading,
                 rbu_core::AppSource::WindowsFeature,
-                "Windows features",
+                i18n::t(self.language, TextKey::CommonWindowsFeatures),
             ),
             (
                 self.model.filters.show_windows_updates,
                 self.windows_updates_loaded,
                 self.windows_updates_loading,
                 rbu_core::AppSource::WindowsUpdate,
-                "Windows updates",
+                i18n::t(self.language, TextKey::CommonWindowsUpdates),
             ),
         ] {
             if !shown || loaded || loading {
@@ -753,7 +789,10 @@ impl RbuApp {
                 .send(GuiCommand::LoadWindowsComponent { source })
                 .is_err()
             {
-                self.set_error("The engine worker is not running.");
+                self.set_error(i18n::t(
+                    self.language,
+                    TextKey::ActionsTheEngineWorkerIsNotRunning,
+                ));
                 continue;
             }
             match source {
@@ -761,7 +800,11 @@ impl RbuApp {
                 rbu_core::AppSource::WindowsUpdate => self.windows_updates_loading = true,
                 _ => {}
             }
-            self.set_status(format!("Loading {label}…"));
+            self.set_status(i18n::fill(
+                self.language,
+                TextKey::CommonLoadingLabel,
+                &[("label", label)],
+            ));
         }
     }
 
@@ -775,7 +818,10 @@ impl RbuApp {
         self.startup.loading = true;
         if self.command_tx.send(GuiCommand::LoadStartup).is_err() {
             self.startup.loading = false;
-            self.set_error("The engine worker is not running.");
+            self.set_error(i18n::t(
+                self.language,
+                TextKey::ActionsTheEngineWorkerIsNotRunning,
+            ));
         }
     }
 
@@ -789,6 +835,7 @@ impl RbuApp {
             &model.filtered_indices,
             self.group_by,
             &self.collapsed_groups,
+            self.language,
         );
     }
 
@@ -842,7 +889,11 @@ impl RbuApp {
                     let _ = self.command_tx.send(GuiCommand::LoadHistory);
                 }
             }
-            Err(error) => self.set_error(format!("Could not save uninstall history: {error}")),
+            Err(error) => self.set_error(i18n::fill(
+                self.language,
+                TextKey::PersistCouldNotSaveUninstallHistory,
+                &[("error", &error.to_string())],
+            )),
         }
     }
 }
@@ -861,7 +912,7 @@ use bottom_bar::startup_summary;
 #[cfg(test)]
 use top_bar::{
     compact_top_bar, top_bar_budget, top_bar_density, TopBarDensity, FULL_TOP_BAR_WIDTH,
-    TIGHT_TOP_BAR_WIDTH,
+    NON_ENGLISH_FULL_TOP_BAR_WIDTH, TIGHT_TOP_BAR_WIDTH,
 };
 
 impl RbuApp {
@@ -870,6 +921,12 @@ impl RbuApp {
         if let Some(next) = self.pending_theme.take() {
             if next != self.theme {
                 self.theme = next;
+                self.settings_dirty = true;
+            }
+        }
+        if let Some(next) = self.pending_language.take() {
+            if next != self.language {
+                self.language = next;
                 self.settings_dirty = true;
             }
         }
@@ -1010,39 +1067,69 @@ impl eframe::App for RbuApp {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::i18n::UiLanguage;
 
     #[test]
     fn top_bar_goes_compact_below_1180() {
-        assert!(compact_top_bar(960.0));
-        assert!(compact_top_bar(1179.9));
-        assert!(!compact_top_bar(1180.0));
+        assert!(compact_top_bar(960.0, UiLanguage::En));
+        assert!(compact_top_bar(1179.9, UiLanguage::En));
+        assert!(!compact_top_bar(1180.0, UiLanguage::En));
+        // Localized product names run longer, so the full bar waits for 1380.
+        assert!(compact_top_bar(1179.9, UiLanguage::Ru));
+        assert!(compact_top_bar(1379.9, UiLanguage::Ru));
+        assert!(!compact_top_bar(1380.0, UiLanguage::Ru));
     }
 
     #[test]
     fn startup_summary_leads_with_shown_rows_only_when_filtered() {
         // Unfiltered keeps the documented total.
         assert_eq!(
-            startup_summary(50, 50, 44, false),
+            startup_summary(50, 50, 44, false, UiLanguage::En),
             "44 enabled · 50 startup items"
         );
         // Filtered leads with what survived the chips and search.
         assert_eq!(
-            startup_summary(12, 50, 44, true),
+            startup_summary(12, 50, 44, true, UiLanguage::En),
             "12 shown / 50 startup items · 44 enabled"
         );
         // A filtered view that matches nothing still states the totals.
         assert_eq!(
-            startup_summary(0, 50, 44, true),
+            startup_summary(0, 50, 44, true, UiLanguage::En),
             "0 shown / 50 startup items · 44 enabled"
         );
     }
 
     #[test]
     fn minimum_window_width_uses_the_tight_bar() {
-        assert_eq!(top_bar_density(960.0), TopBarDensity::Tight);
-        assert_eq!(top_bar_density(1079.9), TopBarDensity::Tight);
-        assert_eq!(top_bar_density(1080.0), TopBarDensity::Compact);
-        assert_eq!(top_bar_density(1180.0), TopBarDensity::Full);
+        assert_eq!(top_bar_density(960.0, UiLanguage::En), TopBarDensity::Tight);
+        assert_eq!(
+            top_bar_density(1079.9, UiLanguage::En),
+            TopBarDensity::Tight
+        );
+        assert_eq!(
+            top_bar_density(1080.0, UiLanguage::En),
+            TopBarDensity::Compact
+        );
+        assert_eq!(top_bar_density(1180.0, UiLanguage::En), TopBarDensity::Full);
+        assert_eq!(
+            top_bar_density(1280.0, UiLanguage::Ru),
+            TopBarDensity::Compact
+        );
+        assert_eq!(
+            top_bar_density(1379.9, UiLanguage::Ru),
+            TopBarDensity::Compact
+        );
+        assert_eq!(top_bar_density(1380.0, UiLanguage::Ru), TopBarDensity::Full);
+        for &lang in i18n::ALL {
+            assert_eq!(top_bar_density(960.0, lang), TopBarDensity::Tight);
+        }
+        for &lang in i18n::ALL {
+            if lang == UiLanguage::En {
+                assert_eq!(top_bar_density(1280.0, lang), TopBarDensity::Full);
+            } else {
+                assert_eq!(top_bar_density(1280.0, lang), TopBarDensity::Compact);
+            }
+        }
     }
 
     #[test]
@@ -1060,6 +1147,11 @@ mod tests {
         );
         assert!(
             top_bar_budget(TopBarDensity::Full) <= FULL_TOP_BAR_WIDTH,
+            "full bar needs {:.0}px",
+            top_bar_budget(TopBarDensity::Full)
+        );
+        assert!(
+            top_bar_budget(TopBarDensity::Full) <= NON_ENGLISH_FULL_TOP_BAR_WIDTH,
             "full bar needs {:.0}px",
             top_bar_budget(TopBarDensity::Full)
         );

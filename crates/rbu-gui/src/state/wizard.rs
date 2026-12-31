@@ -9,6 +9,7 @@ use rbu_core::{
 };
 use serde::{Deserialize, Serialize};
 
+use crate::i18n::{self, TextKey, UiLanguage};
 use crate::state::history::{now_seconds, RemovalOutcome, UninstallHistoryEntry};
 use crate::state::settings::PersistedState;
 use crate::state::sort::source_label;
@@ -744,7 +745,7 @@ impl WizardState {
                 || self.approved_commands.as_ref() == Some(&self.options))
     }
 
-    pub fn start(&mut self) -> Vec<String> {
+    pub fn start(&mut self, lang: UiLanguage) -> Vec<String> {
         if !self.can_execute() {
             return Vec::new();
         }
@@ -767,18 +768,22 @@ impl WizardState {
         self.retry_pending.clear();
         self.terminate_requested.clear();
         if self.is_force() {
-            self.log.push(format!(
-                "Starting {} Force Uninstall run(s) — native uninstaller skipped; registry backups mandatory",
-                self.apps.len()
+            self.log.push(i18n::fill(
+                lang,
+                TextKey::WizardStateStartingForceUninstallRunSNativeUninstaller,
+                &[("0", &self.apps.len().to_string())],
             ));
         } else {
-            self.log
-                .push(format!("Starting {} uninstall(s)", self.apps.len()));
+            self.log.push(i18n::fill(
+                lang,
+                TextKey::WizardStateStartingUninstallS,
+                &[("0", &self.apps.len().to_string())],
+            ));
         }
         self.apps.iter().map(|app| app.id.clone()).collect()
     }
 
-    pub fn apply_event(&mut self, event: QueueEvent) {
+    pub fn apply_event(&mut self, event: QueueEvent, lang: UiLanguage) {
         match event {
             QueueEvent::Started { total, dry_run } => {
                 self.total = total;
@@ -794,15 +799,31 @@ impl WizardState {
                 self.retry_pending.clear();
                 self.terminate_requested.clear();
                 self.log.push(if dry_run {
-                    format!("Dry run started for {total} app(s)")
+                    i18n::fill(
+                        lang,
+                        TextKey::WizardStateDryRunStartedForAppS,
+                        &[("total", &total.to_string())],
+                    )
                 } else {
-                    format!("Queue started with {total} app(s)")
+                    i18n::fill(
+                        lang,
+                        TextKey::WizardStateQueueStartedWithAppS,
+                        &[("total", &total.to_string())],
+                    )
                 });
             }
-            QueueEvent::RestorePointCreating => self.log.push("Creating restore point".into()),
-            QueueEvent::RestorePointCreated => self.log.push("Restore point created".into()),
+            QueueEvent::RestorePointCreating => self
+                .log
+                .push(i18n::t(lang, TextKey::WizardStateCreatingRestorePoint).into()),
+            QueueEvent::RestorePointCreated => self
+                .log
+                .push(i18n::t(lang, TextKey::WizardStateRestorePointCreated).into()),
             QueueEvent::RestorePointFailed { message } => {
-                self.log.push(format!("Restore point failed: {message}"));
+                self.log.push(i18n::error(
+                    lang,
+                    TextKey::WizardStateRestorePointFailed,
+                    &message,
+                ));
             }
             QueueEvent::AppStarted {
                 app_id,
@@ -824,8 +845,14 @@ impl WizardState {
                 self.terminate_requested.remove(&app_id);
                 self.active_running_apps
                     .insert(app_id, std::time::Instant::now());
-                self.log.push(format!(
-                    "Starting {display_name} (attempt {attempt}): {command}"
+                self.log.push(i18n::fill(
+                    lang,
+                    TextKey::WizardStateStartingAttempt,
+                    &[
+                        ("display_name", &display_name),
+                        ("attempt", &attempt.to_string()),
+                        ("command", &command),
+                    ],
                 ));
             }
             QueueEvent::AppRetrying {
@@ -838,8 +865,16 @@ impl WizardState {
                 self.active_running_apps.remove(&app_id);
                 self.terminate_requested.remove(&app_id);
                 self.retrying_apps.insert(app_id);
-                self.log.push(format!(
-                    "Retry {attempt} in {delay_ms} ms after exit {exit_code:?}: {reason}"
+                let exit_code = format!("{exit_code:?}");
+                self.log.push(i18n::fill(
+                    lang,
+                    TextKey::WizardStateRetryInMsAfterExit,
+                    &[
+                        ("attempt", &attempt.to_string()),
+                        ("delay_ms", &delay_ms.to_string()),
+                        ("exit_code", &exit_code),
+                        ("reason", &reason),
+                    ],
                 ));
             }
             QueueEvent::AppAwaitingKillConsent {
@@ -861,10 +896,10 @@ impl WizardState {
             }
             QueueEvent::AppKillingProcesses { app_id, processes } => {
                 self.consent.retain(|prompt| prompt.app_id != app_id);
-                self.log.push(format!(
-                    "Ending {} locking process(es) for {}",
-                    processes.len(),
-                    app_id
+                self.log.push(i18n::fill(
+                    lang,
+                    TextKey::WizardStateEndingLockingProcessEsFor,
+                    &[("0", &processes.len().to_string()), ("1", &app_id)],
                 ));
             }
             QueueEvent::AppFinished { result } => {
@@ -883,15 +918,16 @@ impl WizardState {
                 self.retrying_apps.remove(&result.app_id);
                 self.retry_pending.remove(&result.app_id);
                 self.terminate_requested.remove(&result.app_id);
+                let suffix = result
+                    .message
+                    .as_deref()
+                    .map(|message| {
+                        i18n::fill(lang, TextKey::WizardStateText, &[("message", message)])
+                    })
+                    .unwrap_or_default();
                 self.log.push(format!(
                     "{}: {:?}{}",
-                    result.display_name,
-                    result.status,
-                    result
-                        .message
-                        .as_deref()
-                        .map(|message| format!(" ({message})"))
-                        .unwrap_or_default()
+                    result.display_name, result.status, suffix
                 ));
             }
             QueueEvent::Finished { summary } => {
@@ -912,14 +948,21 @@ impl WizardState {
                 self.aborted = summary.aborted;
                 self.finished = self.results.len();
                 self.consent.clear();
-                self.log.push(format!(
-                    "Finished: {succeeded} succeeded, {reboot_required} reboot required, {failed} failed, {skipped} skipped"
+                self.log.push(i18n::fill(
+                    lang,
+                    TextKey::WizardStateFinishedSucceededRebootRequiredFailedSkipped,
+                    &[
+                        ("succeeded", &succeeded.to_string()),
+                        ("reboot_required", &reboot_required.to_string()),
+                        ("failed", &failed.to_string()),
+                        ("skipped", &skipped.to_string()),
+                    ],
                 ));
             }
         }
     }
 
-    pub fn on_leftover_scanning(&mut self) {
+    pub fn on_leftover_scanning(&mut self, lang: UiLanguage) {
         if self.is_force() {
             self.step = WizardStep::Running;
             if self.results.is_empty() {
@@ -947,14 +990,21 @@ impl WizardState {
                             app.installer_type,
                             QueueItemStatus::Succeeded,
                         );
-                        result.message = Some("Force Uninstall: native uninstaller skipped".into());
+                        result.message = Some(
+                            i18n::t(
+                                lang,
+                                TextKey::WizardStateForceUninstallNativeUninstallerSkipped,
+                            )
+                            .into(),
+                        );
                         result
                     })
                     .collect();
             }
-            self.log.push(format!(
-                "Force scanning leftovers for {} app(s)…",
-                self.apps.len()
+            self.log.push(i18n::fill(
+                lang,
+                TextKey::WizardStateForceScanningLeftoversForAppS,
+                &[("0", &self.apps.len().to_string())],
             ));
         } else if !self.has_failures() {
             self.step = WizardStep::Leftovers;
@@ -972,9 +1022,17 @@ impl WizardState {
         self.task_scopes.clear();
     }
 
-    pub fn on_pre_hook_failed(&mut self, app_id: String, app_name: String, message: String) {
-        self.log.push(format!(
-            "Pre-uninstall hook failed for {app_name}: {message}"
+    pub fn on_pre_hook_failed(
+        &mut self,
+        app_id: String,
+        app_name: String,
+        message: String,
+        lang: UiLanguage,
+    ) {
+        self.log.push(i18n::fill(
+            lang,
+            TextKey::WizardStatePreUninstallHookFailedFor,
+            &[("app_name", &app_name), ("message", &message)],
         ));
         self.force_hook_failures.insert(app_id, message);
     }
@@ -1070,7 +1128,7 @@ impl WizardState {
         self.step = WizardStep::Done;
     }
 
-    pub fn on_cleanup(&mut self, report: rbu_core::CleanupReport) {
+    pub fn on_cleanup(&mut self, report: rbu_core::CleanupReport, lang: UiLanguage) {
         self.cleanup_pending = false;
         self.did_execute_apps = true;
         self.did_modify_apps |= report.results.iter().any(|result| {
@@ -1083,9 +1141,10 @@ impl WizardState {
             )
         });
         if report.reboot_recommended() {
-            self.log.push(format!(
-                "{} leftover(s) scheduled for deletion on reboot",
-                report.scheduled_on_reboot()
+            self.log.push(i18n::count(
+                lang,
+                TextKey::WizardStateLeftoverSScheduledForDeletionOnReboot,
+                report.scheduled_on_reboot(),
             ));
         }
         // A follow-up report (reboot scheduling from the Done screen) merges
@@ -1256,7 +1315,7 @@ impl WizardState {
     /// Empty while the wizard is open before the Done screen, and while a
     /// leftover scan or cleanup it started is still reporting, so the recorded
     /// byte totals include the leftovers that were actually deleted.
-    pub fn take_history(&mut self) -> Vec<UninstallHistoryEntry> {
+    pub fn take_history(&mut self, lang: UiLanguage) -> Vec<UninstallHistoryEntry> {
         let terminal = !self.open || self.step == WizardStep::Done;
         if !terminal || self.history_recorded || self.leftover_scanning || self.cleanup_pending {
             return Vec::new();
@@ -1400,7 +1459,7 @@ impl WizardState {
                         .iter()
                         .filter(|_| backed_up.contains(&result.app_id))
                         .map(|dir| crate::state::history::BackupRecord {
-                            stage: "Cleanup".into(),
+                            stage: i18n::t(lang, TextKey::WizardStateCleanup).into(),
                             directory: dir.clone(),
                             owners: backed_up.iter().cloned().collect(),
                         })
@@ -1410,8 +1469,8 @@ impl WizardState {
                     publisher: app.and_then(|app| app.publisher.clone()),
                     version: app.and_then(|app| app.version.clone()),
                     source: app.map_or_else(
-                        || "Unknown".to_owned(),
-                        |app| source_label(app.source).to_owned(),
+                        || i18n::t(lang, TextKey::CommonUnknown).to_owned(),
+                        |app| source_label(app.source, lang).to_owned(),
                     ),
                     reclaimed_bytes,
                     outcome,
@@ -1428,16 +1487,16 @@ impl WizardState {
                 entries.push(UninstallHistoryEntry {
                     timestamp,
                     display_name: if startup_cleanup {
-                        "Startup cleanup".to_owned()
+                        i18n::t(lang, TextKey::WizardStateStartupCleanup).to_owned()
                     } else {
-                        "Leftover cleanup".to_owned()
+                        i18n::t(lang, TextKey::WizardStateLeftoverCleanup).to_owned()
                     },
                     publisher: None,
                     version: None,
                     source: if startup_cleanup {
-                        "Startup".to_owned()
+                        i18n::t(lang, TextKey::CommonStartup).to_owned()
                     } else {
-                        "Leftovers".to_owned()
+                        i18n::t(lang, TextKey::CommonLeftovers).to_owned()
                     },
                     reclaimed_bytes: cleanup_only_reclaimed,
                     outcome: RemovalOutcome::PartialCleanup,
@@ -1755,6 +1814,7 @@ pub fn sample_candidate(
     kind: JunkKind,
     confidence: ConfidenceLevel,
     manual_only: bool,
+    lang: UiLanguage,
 ) -> JunkCandidate {
     JunkCandidate {
         id: id.into(),
@@ -1772,7 +1832,7 @@ pub fn sample_candidate(
         registration: None,
         curated: None,
         confidence,
-        match_reason: "Matched the removed application.".into(),
+        match_reason: i18n::t(lang, TextKey::WizardStateMatchedTheRemovedApplication).into(),
         exact_auto_select: false,
         hard_blocked: false,
         reasons: Vec::new(),
@@ -1784,6 +1844,7 @@ pub fn sample_candidate(
 
 #[cfg(test)]
 mod tests {
+    use crate::i18n::UiLanguage;
     use std::collections::BTreeMap;
     use std::path::PathBuf;
 
@@ -1808,6 +1869,7 @@ mod tests {
             JunkKind::InstallDirectory,
             ConfidenceLevel::Good,
             false,
+            UiLanguage::En,
         );
         candidate.path = Some(std::path::PathBuf::from(path));
         candidate.reasons = vec!["leftover install directory".into()];
@@ -1835,25 +1897,29 @@ mod tests {
             JunkKind::InstallDirectory,
             ConfidenceLevel::Good,
             false,
+            UiLanguage::En,
         );
         candidate.size_bytes = Some(400);
         wizard.on_leftovers(vec![candidate], Vec::new());
         assert!(wizard.begin_cleanup());
         let batch = PathBuf::from(r"C:\Users\demo\AppData\Local\rbu\quarantine\batch-1");
-        wizard.on_cleanup(CleanupReport {
-            results: vec![CleanupResult {
-                candidate_id: "junk:q".into(),
-                kind: JunkKind::InstallDirectory,
-                display: r"C:\Program Files\Demo".into(),
-                status: CleanupStatus::Quarantined,
-                message: "moved to quarantine".into(),
-            }],
-            backup_directory: None,
-            aborted: false,
-            locked_paths: Vec::new(),
-            scheduled_on_reboot_paths: Vec::new(),
-            quarantine_directory: Some(batch.clone()),
-        });
+        wizard.on_cleanup(
+            CleanupReport {
+                results: vec![CleanupResult {
+                    candidate_id: "junk:q".into(),
+                    kind: JunkKind::InstallDirectory,
+                    display: r"C:\Program Files\Demo".into(),
+                    status: CleanupStatus::Quarantined,
+                    message: "moved to quarantine".into(),
+                }],
+                backup_directory: None,
+                aborted: false,
+                locked_paths: Vec::new(),
+                scheduled_on_reboot_paths: Vec::new(),
+                quarantine_directory: Some(batch.clone()),
+            },
+            UiLanguage::En,
+        );
         assert_eq!(
             wizard
                 .cleanup
@@ -1863,7 +1929,7 @@ mod tests {
                 .as_deref(),
             Some(batch.as_path())
         );
-        let entries = wizard.take_history();
+        let entries = wizard.take_history(UiLanguage::En);
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].quarantine_dir.as_deref(), Some(batch.as_path()));
         assert_eq!(entries[0].outcome, RemovalOutcome::Uninstalled);
@@ -1882,6 +1948,7 @@ mod tests {
             JunkKind::InstallDirectory,
             ConfidenceLevel::Good,
             false,
+            UiLanguage::En,
         );
         cleaned.size_bytes = Some(400);
         let mut quarantined = sample_candidate(
@@ -1889,41 +1956,48 @@ mod tests {
             JunkKind::InstallDirectory,
             ConfidenceLevel::Good,
             false,
+            UiLanguage::En,
         );
         quarantined.size_bytes = Some(250);
         wizard.on_leftovers(vec![cleaned, quarantined], Vec::new());
         let batch = PathBuf::from(r"C:\Users\demo\AppData\Local\rbu\quarantine\batch-finder");
-        wizard.on_cleanup(CleanupReport {
-            results: vec![
-                CleanupResult {
-                    candidate_id: "junk:cleaned".into(),
-                    kind: JunkKind::InstallDirectory,
-                    display: r"C:\Program Files\Demo\cleaned".into(),
-                    status: CleanupStatus::Cleaned,
-                    message: "deleted".into(),
-                },
-                CleanupResult {
-                    candidate_id: "junk:quarantined".into(),
-                    kind: JunkKind::InstallDirectory,
-                    display: r"C:\Program Files\Demo\quarantined".into(),
-                    status: CleanupStatus::Quarantined,
-                    message: "moved to quarantine".into(),
-                },
-            ],
-            backup_directory: None,
-            aborted: false,
-            locked_paths: Vec::new(),
-            scheduled_on_reboot_paths: Vec::new(),
-            quarantine_directory: Some(batch.clone()),
-        });
+        wizard.on_cleanup(
+            CleanupReport {
+                results: vec![
+                    CleanupResult {
+                        candidate_id: "junk:cleaned".into(),
+                        kind: JunkKind::InstallDirectory,
+                        display: r"C:\Program Files\Demo\cleaned".into(),
+                        status: CleanupStatus::Cleaned,
+                        message: "deleted".into(),
+                    },
+                    CleanupResult {
+                        candidate_id: "junk:quarantined".into(),
+                        kind: JunkKind::InstallDirectory,
+                        display: r"C:\Program Files\Demo\quarantined".into(),
+                        status: CleanupStatus::Quarantined,
+                        message: "moved to quarantine".into(),
+                    },
+                ],
+                backup_directory: None,
+                aborted: false,
+                locked_paths: Vec::new(),
+                scheduled_on_reboot_paths: Vec::new(),
+                quarantine_directory: Some(batch.clone()),
+            },
+            UiLanguage::En,
+        );
         assert!(wizard.results.is_empty());
-        let entries = wizard.take_history();
+        let entries = wizard.take_history(UiLanguage::En);
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].display_name, "Leftover cleanup");
         assert_eq!(entries[0].outcome, RemovalOutcome::PartialCleanup);
         assert_eq!(entries[0].reclaimed_bytes, 400);
         assert_eq!(entries[0].quarantine_dir.as_deref(), Some(batch.as_path()));
-        assert!(wizard.take_history().is_empty(), "recorded exactly once");
+        assert!(
+            wizard.take_history(UiLanguage::En).is_empty(),
+            "recorded exactly once"
+        );
 
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("uninstall-history.json");
@@ -1938,26 +2012,29 @@ mod tests {
         let mut wizard = WizardState::default();
         wizard.open_startup_review("Startup review".into());
         let batch = PathBuf::from(r"C:\Users\demo\AppData\Local\rbu\quarantine\batch-startup");
-        wizard.on_cleanup(CleanupReport {
-            results: vec![CleanupResult {
-                candidate_id: "startup:1".into(),
-                kind: JunkKind::AppRegistryKey,
-                display: "StartupApproved".into(),
-                status: CleanupStatus::Quarantined,
-                message: "moved to quarantine".into(),
-            }],
-            backup_directory: None,
-            aborted: false,
-            locked_paths: Vec::new(),
-            scheduled_on_reboot_paths: Vec::new(),
-            quarantine_directory: Some(batch.clone()),
-        });
-        let entries = wizard.take_history();
+        wizard.on_cleanup(
+            CleanupReport {
+                results: vec![CleanupResult {
+                    candidate_id: "startup:1".into(),
+                    kind: JunkKind::AppRegistryKey,
+                    display: "StartupApproved".into(),
+                    status: CleanupStatus::Quarantined,
+                    message: "moved to quarantine".into(),
+                }],
+                backup_directory: None,
+                aborted: false,
+                locked_paths: Vec::new(),
+                scheduled_on_reboot_paths: Vec::new(),
+                quarantine_directory: Some(batch.clone()),
+            },
+            UiLanguage::En,
+        );
+        let entries = wizard.take_history(UiLanguage::En);
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].display_name, "Startup cleanup");
         assert_eq!(entries[0].outcome, RemovalOutcome::PartialCleanup);
         assert_eq!(entries[0].quarantine_dir.as_deref(), Some(batch.as_path()));
-        assert!(wizard.take_history().is_empty());
+        assert!(wizard.take_history(UiLanguage::En).is_empty());
     }
 
     #[test]
@@ -1973,8 +2050,8 @@ mod tests {
             scheduled_on_reboot_paths: Vec::new(),
             quarantine_directory: Some(batch.clone()),
         };
-        wizard.on_cleanup(report(&first));
-        wizard.on_cleanup(report(&second));
+        wizard.on_cleanup(report(&first), UiLanguage::En);
+        wizard.on_cleanup(report(&second), UiLanguage::En);
         assert_eq!(
             wizard
                 .cleanup
@@ -2014,37 +2091,41 @@ mod tests {
             JunkKind::InstallDirectory,
             ConfidenceLevel::Good,
             false,
+            UiLanguage::En,
         );
         other.size_bytes = Some(500);
         wizard.on_leftovers(vec![locked, other], Vec::new());
-        wizard.on_cleanup(CleanupReport {
-            results: vec![
-                CleanupResult {
-                    candidate_id: "junk:locked".into(),
-                    kind: JunkKind::UninstallRegistryKey,
-                    display: path.into(),
-                    status: CleanupStatus::Failed,
-                    message: "sharing violation".into(),
-                },
-                CleanupResult {
-                    candidate_id: "junk:other".into(),
-                    kind: JunkKind::InstallDirectory,
-                    display: "other".into(),
-                    status: CleanupStatus::Cleaned,
-                    message: "deleted".into(),
-                },
-            ],
-            backup_directory: Some(backup.clone()),
-            aborted: false,
-            locked_paths: vec![
-                PathBuf::from(path),
-                PathBuf::from(r"C:\Program Files\Acme\Other"),
-            ],
-            scheduled_on_reboot_paths: Vec::new(),
-            quarantine_directory: None,
-        });
+        wizard.on_cleanup(
+            CleanupReport {
+                results: vec![
+                    CleanupResult {
+                        candidate_id: "junk:locked".into(),
+                        kind: JunkKind::UninstallRegistryKey,
+                        display: path.into(),
+                        status: CleanupStatus::Failed,
+                        message: "sharing violation".into(),
+                    },
+                    CleanupResult {
+                        candidate_id: "junk:other".into(),
+                        kind: JunkKind::InstallDirectory,
+                        display: "other".into(),
+                        status: CleanupStatus::Cleaned,
+                        message: "deleted".into(),
+                    },
+                ],
+                backup_directory: Some(backup.clone()),
+                aborted: false,
+                locked_paths: vec![
+                    PathBuf::from(path),
+                    PathBuf::from(r"C:\Program Files\Acme\Other"),
+                ],
+                scheduled_on_reboot_paths: Vec::new(),
+                quarantine_directory: None,
+            },
+            UiLanguage::En,
+        );
 
-        let entries = wizard.take_history();
+        let entries = wizard.take_history(UiLanguage::En);
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].outcome, RemovalOutcome::PartialCleanup);
         assert_eq!(entries[0].backup_dir.as_deref(), Some(backup.as_path()));
@@ -2083,20 +2164,23 @@ mod tests {
         let mut wizard = locked_run(path);
         assert!(wizard.locked_leftovers().is_empty(), "no cleanup ran yet");
 
-        wizard.on_cleanup(CleanupReport {
-            results: vec![CleanupResult {
-                candidate_id: "junk:locked".into(),
-                kind: JunkKind::InstallDirectory,
-                display: path.into(),
-                status: CleanupStatus::Failed,
-                message: "sharing violation".into(),
-            }],
-            backup_directory: None,
-            aborted: false,
-            locked_paths: vec![std::path::PathBuf::from(path)],
-            scheduled_on_reboot_paths: Vec::new(),
-            quarantine_directory: None,
-        });
+        wizard.on_cleanup(
+            CleanupReport {
+                results: vec![CleanupResult {
+                    candidate_id: "junk:locked".into(),
+                    kind: JunkKind::InstallDirectory,
+                    display: path.into(),
+                    status: CleanupStatus::Failed,
+                    message: "sharing violation".into(),
+                }],
+                backup_directory: None,
+                aborted: false,
+                locked_paths: vec![std::path::PathBuf::from(path)],
+                scheduled_on_reboot_paths: Vec::new(),
+                quarantine_directory: None,
+            },
+            UiLanguage::En,
+        );
 
         let offered: Vec<&str> = wizard
             .locked_leftovers()
@@ -2110,20 +2194,23 @@ mod tests {
     fn a_clean_run_offers_no_reboot_action() {
         let path = r"C:\Program Files\Acme\Acme Editor";
         let mut wizard = locked_run(path);
-        wizard.on_cleanup(CleanupReport {
-            results: vec![CleanupResult {
-                candidate_id: "junk:locked".into(),
-                kind: JunkKind::InstallDirectory,
-                display: path.into(),
-                status: CleanupStatus::Cleaned,
-                message: "deleted permanently".into(),
-            }],
-            backup_directory: None,
-            aborted: false,
-            locked_paths: Vec::new(),
-            scheduled_on_reboot_paths: Vec::new(),
-            quarantine_directory: None,
-        });
+        wizard.on_cleanup(
+            CleanupReport {
+                results: vec![CleanupResult {
+                    candidate_id: "junk:locked".into(),
+                    kind: JunkKind::InstallDirectory,
+                    display: path.into(),
+                    status: CleanupStatus::Cleaned,
+                    message: "deleted permanently".into(),
+                }],
+                backup_directory: None,
+                aborted: false,
+                locked_paths: Vec::new(),
+                scheduled_on_reboot_paths: Vec::new(),
+                quarantine_directory: None,
+            },
+            UiLanguage::En,
+        );
 
         assert!(wizard.locked_leftovers().is_empty());
     }
@@ -2134,20 +2221,23 @@ mod tests {
         let mut wizard = locked_run(path);
         wizard.results = vec![result("app", QueueItemStatus::Succeeded)];
         wizard.cleanup_pending = true;
-        wizard.on_cleanup(CleanupReport {
-            results: vec![CleanupResult {
-                candidate_id: "junk:locked".into(),
-                kind: JunkKind::InstallDirectory,
-                display: path.into(),
-                status: CleanupStatus::ScheduledOnReboot,
-                message: "locked; 2 path(s) scheduled for deletion on reboot".into(),
-            }],
-            backup_directory: None,
-            aborted: false,
-            locked_paths: vec![std::path::PathBuf::from(path)],
-            scheduled_on_reboot_paths: Vec::new(),
-            quarantine_directory: None,
-        });
+        wizard.on_cleanup(
+            CleanupReport {
+                results: vec![CleanupResult {
+                    candidate_id: "junk:locked".into(),
+                    kind: JunkKind::InstallDirectory,
+                    display: path.into(),
+                    status: CleanupStatus::ScheduledOnReboot,
+                    message: "locked; 2 path(s) scheduled for deletion on reboot".into(),
+                }],
+                backup_directory: None,
+                aborted: false,
+                locked_paths: vec![std::path::PathBuf::from(path)],
+                scheduled_on_reboot_paths: Vec::new(),
+                quarantine_directory: None,
+            },
+            UiLanguage::En,
+        );
 
         assert!(
             wizard
@@ -2159,7 +2249,7 @@ mod tests {
             wizard.log
         );
 
-        let entries = wizard.take_history();
+        let entries = wizard.take_history(UiLanguage::En);
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].outcome, RemovalOutcome::RebootScheduled);
         assert_eq!(
@@ -2177,20 +2267,23 @@ mod tests {
     fn a_scheduled_leftover_is_no_longer_offered() {
         let path = r"C:\Program Files\Acme\Acme Editor";
         let mut wizard = locked_run(path);
-        wizard.on_cleanup(CleanupReport {
-            results: vec![CleanupResult {
-                candidate_id: "junk:locked".into(),
-                kind: JunkKind::InstallDirectory,
-                display: path.into(),
-                status: CleanupStatus::Failed,
-                message: "sharing violation".into(),
-            }],
-            backup_directory: None,
-            aborted: false,
-            locked_paths: vec![std::path::PathBuf::from(path)],
-            scheduled_on_reboot_paths: Vec::new(),
-            quarantine_directory: None,
-        });
+        wizard.on_cleanup(
+            CleanupReport {
+                results: vec![CleanupResult {
+                    candidate_id: "junk:locked".into(),
+                    kind: JunkKind::InstallDirectory,
+                    display: path.into(),
+                    status: CleanupStatus::Failed,
+                    message: "sharing violation".into(),
+                }],
+                backup_directory: None,
+                aborted: false,
+                locked_paths: vec![std::path::PathBuf::from(path)],
+                scheduled_on_reboot_paths: Vec::new(),
+                quarantine_directory: None,
+            },
+            UiLanguage::En,
+        );
         assert_eq!(wizard.locked_leftovers().len(), 1);
         assert!(wizard.begin_reboot_schedule());
         assert!(
@@ -2199,20 +2292,23 @@ mod tests {
         );
 
         // The re-run reports the same candidates as scheduled.
-        wizard.on_cleanup(CleanupReport {
-            results: vec![CleanupResult {
-                candidate_id: "junk:locked".into(),
-                kind: JunkKind::InstallDirectory,
-                display: path.into(),
-                status: CleanupStatus::ScheduledOnReboot,
-                message: "locked; 3 path(s) scheduled for deletion on reboot".into(),
-            }],
-            backup_directory: None,
-            aborted: false,
-            locked_paths: vec![std::path::PathBuf::from(path)],
-            scheduled_on_reboot_paths: Vec::new(),
-            quarantine_directory: None,
-        });
+        wizard.on_cleanup(
+            CleanupReport {
+                results: vec![CleanupResult {
+                    candidate_id: "junk:locked".into(),
+                    kind: JunkKind::InstallDirectory,
+                    display: path.into(),
+                    status: CleanupStatus::ScheduledOnReboot,
+                    message: "locked; 3 path(s) scheduled for deletion on reboot".into(),
+                }],
+                backup_directory: None,
+                aborted: false,
+                locked_paths: vec![std::path::PathBuf::from(path)],
+                scheduled_on_reboot_paths: Vec::new(),
+                quarantine_directory: None,
+            },
+            UiLanguage::En,
+        );
 
         assert!(wizard.locked_leftovers().is_empty());
         assert!(!wizard.cleanup_pending);
@@ -2237,7 +2333,7 @@ mod tests {
             locked_paths: vec![std::path::PathBuf::from(path)],
             scheduled_on_reboot_paths: Vec::new(),
             quarantine_directory: None,
-        });
+        }, UiLanguage::En);
 
         assert!(!wizard.cleanup.as_ref().unwrap().requires_reboot());
         assert_eq!(
@@ -2302,7 +2398,7 @@ mod tests {
         assert_eq!(wizard.step, WizardStep::Review);
         wizard.begin_options();
         assert_eq!(wizard.step, WizardStep::Options);
-        assert_eq!(wizard.start(), vec!["a".to_string()]);
+        assert_eq!(wizard.start(UiLanguage::En), vec!["a".to_string()]);
         assert_eq!(wizard.step, WizardStep::Running);
     }
 
@@ -2443,6 +2539,7 @@ mod tests {
             JunkKind::AppDataDirectory,
             ConfidenceLevel::Good,
             false,
+            UiLanguage::En,
         );
         data.requires_review = true;
         let mut backup = data.clone();
@@ -2471,6 +2568,7 @@ mod tests {
             JunkKind::AppDataDirectory,
             ConfidenceLevel::Good,
             false,
+            UiLanguage::En,
         );
         data.requires_review = true;
         wizard.on_leftovers(vec![data], Vec::new());
@@ -2491,12 +2589,14 @@ mod tests {
                     JunkKind::InstallDirectory,
                     ConfidenceLevel::Good,
                     false,
+                    UiLanguage::En,
                 ),
                 sample_candidate(
                     "reg",
                     JunkKind::UninstallRegistryKey,
                     ConfidenceLevel::Good,
                     false,
+                    UiLanguage::En,
                 ),
             ],
             Vec::new(),
@@ -2516,12 +2616,14 @@ mod tests {
             JunkKind::InstallDirectory,
             ConfidenceLevel::Good,
             false,
+            UiLanguage::En,
         );
         let key = sample_candidate(
             "reg",
             JunkKind::UninstallRegistryKey,
             ConfidenceLevel::Good,
             false,
+            UiLanguage::En,
         );
         wizard.on_leftovers(vec![file, key.clone()], vec![]);
         assert_eq!(wizard.leftover_selected.len(), 1);
@@ -2545,13 +2647,15 @@ mod tests {
             "task",
             JunkKind::ScheduledTask,
             ConfidenceLevel::VeryGood,
-            true
+            true,
+            UiLanguage::En
         )));
         assert!(!is_selectable(&sample_candidate(
             "bad",
             JunkKind::InstallDirectory,
             ConfidenceLevel::Bad,
-            false
+            false,
+            UiLanguage::En
         )));
     }
 
@@ -2562,6 +2666,7 @@ mod tests {
             JunkKind::InstallDirectory,
             ConfidenceLevel::Bad,
             false,
+            UiLanguage::En,
         );
         bad.selected_by_default = false;
         let mut blocked = sample_candidate(
@@ -2569,6 +2674,7 @@ mod tests {
             JunkKind::InstallDirectory,
             ConfidenceLevel::Good,
             false,
+            UiLanguage::En,
         );
         blocked.hard_blocked = true;
         blocked.selected_by_default = false;
@@ -2591,26 +2697,32 @@ mod tests {
     fn rescan_only_after_closing_a_wizard_that_changed_apps() {
         let mut changed = WizardState::default();
         changed.open(vec![app("ok")]);
-        changed.start();
-        changed.apply_event(QueueEvent::Finished {
-            summary: QueueSummary {
-                results: vec![result("ok", QueueItemStatus::Succeeded)],
-                aborted: false,
+        changed.start(UiLanguage::En);
+        changed.apply_event(
+            QueueEvent::Finished {
+                summary: QueueSummary {
+                    results: vec![result("ok", QueueItemStatus::Succeeded)],
+                    aborted: false,
+                },
             },
-        });
+            UiLanguage::En,
+        );
         assert!(!changed.should_rescan(), "still open");
         changed.close();
         assert!(changed.should_rescan());
 
         let mut all_failed = WizardState::default();
         all_failed.open(vec![app("bad")]);
-        all_failed.start();
-        all_failed.apply_event(QueueEvent::Finished {
-            summary: QueueSummary {
-                results: vec![result("bad", QueueItemStatus::Failed)],
-                aborted: true,
+        all_failed.start(UiLanguage::En);
+        all_failed.apply_event(
+            QueueEvent::Finished {
+                summary: QueueSummary {
+                    results: vec![result("bad", QueueItemStatus::Failed)],
+                    aborted: true,
+                },
             },
-        });
+            UiLanguage::En,
+        );
         all_failed.close();
         assert!(
             all_failed.should_rescan(),
@@ -2619,17 +2731,23 @@ mod tests {
 
         let mut dry_run = WizardState::default();
         dry_run.open(vec![app("dry")]);
-        dry_run.start();
-        dry_run.apply_event(QueueEvent::Started {
-            total: 1,
-            dry_run: true,
-        });
-        dry_run.apply_event(QueueEvent::Finished {
-            summary: QueueSummary {
-                results: vec![result("dry", QueueItemStatus::DryRun)],
-                aborted: false,
+        dry_run.start(UiLanguage::En);
+        dry_run.apply_event(
+            QueueEvent::Started {
+                total: 1,
+                dry_run: true,
             },
-        });
+            UiLanguage::En,
+        );
+        dry_run.apply_event(
+            QueueEvent::Finished {
+                summary: QueueSummary {
+                    results: vec![result("dry", QueueItemStatus::DryRun)],
+                    aborted: false,
+                },
+            },
+            UiLanguage::En,
+        );
         dry_run.close();
         assert!(!dry_run.should_rescan(), "a dry run must not rescan");
 
@@ -2657,13 +2775,16 @@ mod tests {
     fn rescan_waits_for_leftover_scan_and_cleanup() {
         let mut wizard = WizardState::default();
         wizard.open(vec![app("ok")]);
-        wizard.start();
-        wizard.apply_event(QueueEvent::Finished {
-            summary: QueueSummary {
-                results: vec![result("ok", QueueItemStatus::Succeeded)],
-                aborted: false,
+        wizard.start(UiLanguage::En);
+        wizard.apply_event(
+            QueueEvent::Finished {
+                summary: QueueSummary {
+                    results: vec![result("ok", QueueItemStatus::Succeeded)],
+                    aborted: false,
+                },
             },
-        });
+            UiLanguage::En,
+        );
         wizard.close();
         wizard.leftover_scanning = true;
         assert!(!wizard.should_rescan());
@@ -2675,20 +2796,23 @@ mod tests {
         cleanup.close();
         cleanup.cleanup_pending = true;
         assert!(!cleanup.should_rescan());
-        cleanup.on_cleanup(CleanupReport {
-            results: vec![CleanupResult {
-                candidate_id: "c".into(),
-                kind: JunkKind::InstallDirectory,
-                display: "c".into(),
-                status: CleanupStatus::Cleaned,
-                message: String::new(),
-            }],
-            backup_directory: None,
-            aborted: false,
-            locked_paths: Vec::new(),
-            scheduled_on_reboot_paths: Vec::new(),
-            quarantine_directory: None,
-        });
+        cleanup.on_cleanup(
+            CleanupReport {
+                results: vec![CleanupResult {
+                    candidate_id: "c".into(),
+                    kind: JunkKind::InstallDirectory,
+                    display: "c".into(),
+                    status: CleanupStatus::Cleaned,
+                    message: String::new(),
+                }],
+                backup_directory: None,
+                aborted: false,
+                locked_paths: Vec::new(),
+                scheduled_on_reboot_paths: Vec::new(),
+                quarantine_directory: None,
+            },
+            UiLanguage::En,
+        );
         assert!(cleanup.should_rescan());
     }
 
@@ -2696,13 +2820,16 @@ mod tests {
     fn finished_event_sets_summary() {
         let mut wizard = WizardState::default();
         wizard.open(vec![app("a")]);
-        wizard.start();
-        wizard.apply_event(QueueEvent::Finished {
-            summary: QueueSummary {
-                results: vec![result("a", QueueItemStatus::Succeeded)],
-                aborted: false,
+        wizard.start(UiLanguage::En);
+        wizard.apply_event(
+            QueueEvent::Finished {
+                summary: QueueSummary {
+                    results: vec![result("a", QueueItemStatus::Succeeded)],
+                    aborted: false,
+                },
             },
-        });
+            UiLanguage::En,
+        );
         assert_eq!(wizard.results.len(), 1);
         assert_eq!(wizard.finished, 1);
     }
@@ -2718,24 +2845,27 @@ mod tests {
 
         let mut wizard = WizardState::default();
         wizard.open(vec![ok, failed]);
-        wizard.start();
-        wizard.apply_event(QueueEvent::Finished {
-            summary: QueueSummary {
-                results: vec![
-                    result("ok", QueueItemStatus::Succeeded),
-                    result("bad", QueueItemStatus::Failed),
-                ],
-                aborted: false,
+        wizard.start(UiLanguage::En);
+        wizard.apply_event(
+            QueueEvent::Finished {
+                summary: QueueSummary {
+                    results: vec![
+                        result("ok", QueueItemStatus::Succeeded),
+                        result("bad", QueueItemStatus::Failed),
+                    ],
+                    aborted: false,
+                },
             },
-        });
+            UiLanguage::En,
+        );
 
         assert!(
-            wizard.take_history().is_empty(),
+            wizard.take_history(UiLanguage::En).is_empty(),
             "an open wizard has not finished"
         );
 
         wizard.close();
-        let entries = wizard.take_history();
+        let entries = wizard.take_history(UiLanguage::En);
         assert_eq!(entries.len(), 2);
         assert_eq!(entries[0].display_name, "ok");
         assert_eq!(entries[0].outcome, RemovalOutcome::Uninstalled);
@@ -2748,19 +2878,26 @@ mod tests {
         assert_eq!(entries[1].reclaimed_bytes, 0);
 
         assert!(
-            wizard.take_history().is_empty(),
+            wizard.take_history(UiLanguage::En).is_empty(),
             "the same run is never recorded twice"
         );
         wizard.open(vec![app("next")]);
-        wizard.start();
-        wizard.apply_event(QueueEvent::Finished {
-            summary: QueueSummary {
-                results: vec![result("next", QueueItemStatus::Succeeded)],
-                aborted: false,
+        wizard.start(UiLanguage::En);
+        wizard.apply_event(
+            QueueEvent::Finished {
+                summary: QueueSummary {
+                    results: vec![result("next", QueueItemStatus::Succeeded)],
+                    aborted: false,
+                },
             },
-        });
+            UiLanguage::En,
+        );
         wizard.close();
-        assert_eq!(wizard.take_history().len(), 1, "a new run records again");
+        assert_eq!(
+            wizard.take_history(UiLanguage::En).len(),
+            1,
+            "a new run records again"
+        );
     }
 
     #[test]
@@ -2792,24 +2929,27 @@ mod tests {
         w.on_leftovers(vec![c], Vec::new());
         w.select_all_leftovers();
         w.toggle_entry("junk:locked", 3);
-        w.on_cleanup(CleanupReport {
-            results: (1..=3)
-                .map(|i| CleanupResult {
-                    candidate_id: "junk:locked".into(),
-                    kind: JunkKind::InstallDirectory,
-                    display: root.join(format!("{i}.txt")).display().to_string(),
-                    status: if i == 3 {
-                        CleanupStatus::Failed
-                    } else {
-                        CleanupStatus::Recycled
-                    },
-                    message: String::new(),
-                })
-                .collect(),
-            ..Default::default()
-        });
+        w.on_cleanup(
+            CleanupReport {
+                results: (1..=3)
+                    .map(|i| CleanupResult {
+                        candidate_id: "junk:locked".into(),
+                        kind: JunkKind::InstallDirectory,
+                        display: root.join(format!("{i}.txt")).display().to_string(),
+                        status: if i == 3 {
+                            CleanupStatus::Failed
+                        } else {
+                            CleanupStatus::Recycled
+                        },
+                        message: String::new(),
+                    })
+                    .collect(),
+                ..Default::default()
+            },
+            UiLanguage::En,
+        );
         w.close();
-        assert_eq!(w.take_history()[0].reclaimed_bytes, 1030);
+        assert_eq!(w.take_history(UiLanguage::En)[0].reclaimed_bytes, 1030);
     }
 
     #[test]
@@ -2818,13 +2958,16 @@ mod tests {
         installed.estimated_size_bytes = Some(1_000);
         let mut wizard = WizardState::default();
         wizard.open(vec![installed]);
-        wizard.start();
-        wizard.apply_event(QueueEvent::Finished {
-            summary: QueueSummary {
-                results: vec![result("app", QueueItemStatus::Succeeded)],
-                aborted: false,
+        wizard.start(UiLanguage::En);
+        wizard.apply_event(
+            QueueEvent::Finished {
+                summary: QueueSummary {
+                    results: vec![result("app", QueueItemStatus::Succeeded)],
+                    aborted: false,
+                },
             },
-        });
+            UiLanguage::En,
+        );
         wizard.close();
 
         let mut candidate = sample_candidate(
@@ -2832,25 +2975,29 @@ mod tests {
             JunkKind::InstallDirectory,
             ConfidenceLevel::Good,
             false,
+            UiLanguage::En,
         );
         candidate.size_bytes = Some(500);
         wizard.on_leftovers(vec![candidate], Vec::new());
-        wizard.on_cleanup(CleanupReport {
-            results: vec![CleanupResult {
-                candidate_id: "file".into(),
-                kind: JunkKind::InstallDirectory,
-                display: "file".into(),
-                status: CleanupStatus::Cleaned,
-                message: String::new(),
-            }],
-            backup_directory: None,
-            aborted: false,
-            locked_paths: Vec::new(),
-            scheduled_on_reboot_paths: Vec::new(),
-            quarantine_directory: None,
-        });
+        wizard.on_cleanup(
+            CleanupReport {
+                results: vec![CleanupResult {
+                    candidate_id: "file".into(),
+                    kind: JunkKind::InstallDirectory,
+                    display: "file".into(),
+                    status: CleanupStatus::Cleaned,
+                    message: String::new(),
+                }],
+                backup_directory: None,
+                aborted: false,
+                locked_paths: Vec::new(),
+                scheduled_on_reboot_paths: Vec::new(),
+                quarantine_directory: None,
+            },
+            UiLanguage::En,
+        );
 
-        let entries = wizard.take_history();
+        let entries = wizard.take_history(UiLanguage::En);
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].reclaimed_bytes, 1_500);
         assert_eq!(entries[0].outcome, RemovalOutcome::Uninstalled);
@@ -2862,19 +3009,22 @@ mod tests {
         installed.estimated_size_bytes = Some(2_048);
         let mut wizard = WizardState::default();
         wizard.open(vec![installed]);
-        wizard.start();
-        wizard.apply_event(QueueEvent::Finished {
-            summary: QueueSummary {
-                results: vec![result("app", QueueItemStatus::Succeeded)],
-                aborted: false,
+        wizard.start(UiLanguage::En);
+        wizard.apply_event(
+            QueueEvent::Finished {
+                summary: QueueSummary {
+                    results: vec![result("app", QueueItemStatus::Succeeded)],
+                    aborted: false,
+                },
             },
-        });
+            UiLanguage::En,
+        );
         wizard.on_leftovers(Vec::new(), Vec::new());
-        wizard.on_cleanup(CleanupReport::default());
+        wizard.on_cleanup(CleanupReport::default(), UiLanguage::En);
         assert_eq!(wizard.step, WizardStep::Done);
         assert!(wizard.open, "the Done screen is still open");
 
-        let entries = wizard.take_history();
+        let entries = wizard.take_history(UiLanguage::En);
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].reclaimed_bytes, 2_048);
         assert_eq!(entries[0].outcome, RemovalOutcome::Uninstalled);
@@ -2886,13 +3036,16 @@ mod tests {
         installed.estimated_size_bytes = Some(750);
         let mut wizard = WizardState::default();
         wizard.open(vec![installed]);
-        wizard.start();
-        wizard.apply_event(QueueEvent::Finished {
-            summary: QueueSummary {
-                results: vec![result("app", QueueItemStatus::Succeeded)],
-                aborted: false,
+        wizard.start(UiLanguage::En);
+        wizard.apply_event(
+            QueueEvent::Finished {
+                summary: QueueSummary {
+                    results: vec![result("app", QueueItemStatus::Succeeded)],
+                    aborted: false,
+                },
             },
-        });
+            UiLanguage::En,
+        );
         wizard.close();
 
         let mut candidate = sample_candidate(
@@ -2900,25 +3053,29 @@ mod tests {
             JunkKind::InstallDirectory,
             ConfidenceLevel::Good,
             false,
+            UiLanguage::En,
         );
         candidate.size_bytes = Some(500);
         wizard.on_leftovers(vec![candidate], Vec::new());
-        wizard.on_cleanup(CleanupReport {
-            results: vec![CleanupResult {
-                candidate_id: "file".into(),
-                kind: JunkKind::InstallDirectory,
-                display: "file".into(),
-                status: CleanupStatus::Failed,
-                message: "access denied".into(),
-            }],
-            backup_directory: None,
-            aborted: false,
-            locked_paths: Vec::new(),
-            scheduled_on_reboot_paths: Vec::new(),
-            quarantine_directory: None,
-        });
+        wizard.on_cleanup(
+            CleanupReport {
+                results: vec![CleanupResult {
+                    candidate_id: "file".into(),
+                    kind: JunkKind::InstallDirectory,
+                    display: "file".into(),
+                    status: CleanupStatus::Failed,
+                    message: "access denied".into(),
+                }],
+                backup_directory: None,
+                aborted: false,
+                locked_paths: Vec::new(),
+                scheduled_on_reboot_paths: Vec::new(),
+                quarantine_directory: None,
+            },
+            UiLanguage::En,
+        );
 
-        let entries = wizard.take_history();
+        let entries = wizard.take_history(UiLanguage::En);
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].outcome, RemovalOutcome::PartialCleanup);
         assert_eq!(entries[0].reclaimed_bytes, 750);
@@ -2928,21 +3085,24 @@ mod tests {
     fn failures_stay_on_progress_and_keep_scan_results() {
         let mut wizard = WizardState::default();
         wizard.open(vec![app("failed"), app("ok")]);
-        wizard.start();
-        wizard.apply_event(QueueEvent::Finished {
-            summary: QueueSummary {
-                results: vec![
-                    result("failed", QueueItemStatus::Failed),
-                    result("ok", QueueItemStatus::Succeeded),
-                ],
-                aborted: false,
+        wizard.start(UiLanguage::En);
+        wizard.apply_event(
+            QueueEvent::Finished {
+                summary: QueueSummary {
+                    results: vec![
+                        result("failed", QueueItemStatus::Failed),
+                        result("ok", QueueItemStatus::Succeeded),
+                    ],
+                    aborted: false,
+                },
             },
-        });
+            UiLanguage::En,
+        );
         assert_eq!(wizard.step, WizardStep::Running);
         assert!(wizard.has_failures());
         assert_eq!(wizard.succeeded_count(), 1);
 
-        wizard.on_leftover_scanning();
+        wizard.on_leftover_scanning(UiLanguage::En);
         assert_eq!(wizard.step, WizardStep::Running);
         wizard.on_leftovers(
             vec![sample_candidate(
@@ -2950,6 +3110,7 @@ mod tests {
                 JunkKind::InstallDirectory,
                 ConfidenceLevel::Good,
                 false,
+                UiLanguage::En,
             )],
             Vec::new(),
         );
@@ -3008,26 +3169,32 @@ mod tests {
         let mut wizard = WizardState::default();
         wizard.open(vec![app("gone")]);
         assert!(!wizard.queue_finished());
-        wizard.start();
+        wizard.start(UiLanguage::En);
         assert!(!wizard.queue_finished());
         let mut skipped = result("gone", QueueItemStatus::Skipped);
         skipped.message = Some("uninstaller executable missing".into());
         // Skips arrive as the app's single terminal event, never as a second
         // event on top of `AppFinished`.
-        wizard.apply_event(QueueEvent::AppFinished {
-            result: skipped.clone(),
-        });
+        wizard.apply_event(
+            QueueEvent::AppFinished {
+                result: skipped.clone(),
+            },
+            UiLanguage::En,
+        );
         assert!(wizard.queue_finished());
         // Skipped apps are not failures; they stay visible through their own
         // outcome group and never trip the failure banner.
         assert_eq!(wizard.failed_results().count(), 0);
         assert_eq!(wizard.skipped_results().count(), 1);
-        wizard.apply_event(QueueEvent::Finished {
-            summary: QueueSummary {
-                results: vec![skipped],
-                aborted: false,
+        wizard.apply_event(
+            QueueEvent::Finished {
+                summary: QueueSummary {
+                    results: vec![skipped],
+                    aborted: false,
+                },
             },
-        });
+            UiLanguage::En,
+        );
         assert_eq!(wizard.results.len(), 1);
         assert_eq!(wizard.results[0].status, QueueItemStatus::Skipped);
         assert_eq!(
@@ -3044,16 +3211,25 @@ mod tests {
         let dead: std::collections::BTreeSet<String> =
             ["a", "c"].into_iter().map(String::from).collect();
         assert_eq!(wizard.dead_registry_queued_ids(&dead), vec!["a", "c"]);
-        wizard.start();
-        wizard.apply_event(QueueEvent::AppFinished {
-            result: result("a", QueueItemStatus::Failed),
-        });
-        wizard.apply_event(QueueEvent::AppFinished {
-            result: result("b", QueueItemStatus::Succeeded),
-        });
-        wizard.apply_event(QueueEvent::AppFinished {
-            result: result("c", QueueItemStatus::Skipped),
-        });
+        wizard.start(UiLanguage::En);
+        wizard.apply_event(
+            QueueEvent::AppFinished {
+                result: result("a", QueueItemStatus::Failed),
+            },
+            UiLanguage::En,
+        );
+        wizard.apply_event(
+            QueueEvent::AppFinished {
+                result: result("b", QueueItemStatus::Succeeded),
+            },
+            UiLanguage::En,
+        );
+        wizard.apply_event(
+            QueueEvent::AppFinished {
+                result: result("c", QueueItemStatus::Skipped),
+            },
+            UiLanguage::En,
+        );
         assert_eq!(wizard.dead_registry_failed_ids(&dead), vec!["a"]);
         let only_c: std::collections::BTreeSet<String> =
             ["c"].into_iter().map(String::from).collect();
@@ -3066,13 +3242,16 @@ mod tests {
         // changed the machine; the post-wizard rescan must run for it.
         let mut wizard = WizardState::default();
         wizard.open(vec![app("a")]);
-        wizard.start();
-        wizard.apply_event(QueueEvent::Finished {
-            summary: QueueSummary {
-                results: vec![result("a", QueueItemStatus::RebootRequired)],
-                aborted: false,
+        wizard.start(UiLanguage::En);
+        wizard.apply_event(
+            QueueEvent::Finished {
+                summary: QueueSummary {
+                    results: vec![result("a", QueueItemStatus::RebootRequired)],
+                    aborted: false,
+                },
             },
-        });
+            UiLanguage::En,
+        );
         assert!(
             wizard.did_modify_apps,
             "a reboot-pending removal still modified the system"
@@ -3117,16 +3296,19 @@ mod tests {
 
         let mut wizard = WizardState::default();
         wizard.open(vec![registry_app, file_app]);
-        wizard.start();
-        wizard.apply_event(QueueEvent::Finished {
-            summary: QueueSummary {
-                results: vec![
-                    result("app", QueueItemStatus::Succeeded),
-                    result("other", QueueItemStatus::Succeeded),
-                ],
-                aborted: false,
+        wizard.start(UiLanguage::En);
+        wizard.apply_event(
+            QueueEvent::Finished {
+                summary: QueueSummary {
+                    results: vec![
+                        result("app", QueueItemStatus::Succeeded),
+                        result("other", QueueItemStatus::Succeeded),
+                    ],
+                    aborted: false,
+                },
             },
-        });
+            UiLanguage::En,
+        );
         wizard.close();
 
         let mut registry = sample_candidate(
@@ -3134,6 +3316,7 @@ mod tests {
             JunkKind::UninstallRegistryKey,
             ConfidenceLevel::Good,
             false,
+            UiLanguage::En,
         );
         registry.app_ids = vec!["app".into()];
         let mut file = sample_candidate(
@@ -3141,34 +3324,38 @@ mod tests {
             JunkKind::InstallDirectory,
             ConfidenceLevel::Good,
             false,
+            UiLanguage::En,
         );
         file.app_ids = vec!["other".into()];
         wizard.on_leftovers(vec![registry, file], Vec::new());
-        wizard.on_cleanup(CleanupReport {
-            results: vec![
-                CleanupResult {
-                    candidate_id: "key".into(),
-                    kind: JunkKind::UninstallRegistryKey,
-                    display: "key".into(),
-                    status: CleanupStatus::Cleaned,
-                    message: String::new(),
-                },
-                CleanupResult {
-                    candidate_id: "dir".into(),
-                    kind: JunkKind::InstallDirectory,
-                    display: "dir".into(),
-                    status: CleanupStatus::Cleaned,
-                    message: String::new(),
-                },
-            ],
-            backup_directory: Some(backup.clone()),
-            aborted: false,
-            locked_paths: Vec::new(),
-            scheduled_on_reboot_paths: Vec::new(),
-            quarantine_directory: None,
-        });
+        wizard.on_cleanup(
+            CleanupReport {
+                results: vec![
+                    CleanupResult {
+                        candidate_id: "key".into(),
+                        kind: JunkKind::UninstallRegistryKey,
+                        display: "key".into(),
+                        status: CleanupStatus::Cleaned,
+                        message: String::new(),
+                    },
+                    CleanupResult {
+                        candidate_id: "dir".into(),
+                        kind: JunkKind::InstallDirectory,
+                        display: "dir".into(),
+                        status: CleanupStatus::Cleaned,
+                        message: String::new(),
+                    },
+                ],
+                backup_directory: Some(backup.clone()),
+                aborted: false,
+                locked_paths: Vec::new(),
+                scheduled_on_reboot_paths: Vec::new(),
+                quarantine_directory: None,
+            },
+            UiLanguage::En,
+        );
 
-        let entries = wizard.take_history();
+        let entries = wizard.take_history(UiLanguage::En);
         assert_eq!(entries.len(), 2);
         assert_eq!(
             entries[0].backup_dir.as_deref(),
@@ -3187,21 +3374,27 @@ mod tests {
         installed.estimated_size_bytes = Some(10);
         let mut wizard = WizardState::default();
         wizard.open(vec![installed]);
-        wizard.start();
-        wizard.apply_event(QueueEvent::Finished {
-            summary: QueueSummary {
-                results: vec![result("app", QueueItemStatus::Succeeded)],
-                aborted: false,
+        wizard.start(UiLanguage::En);
+        wizard.apply_event(
+            QueueEvent::Finished {
+                summary: QueueSummary {
+                    results: vec![result("app", QueueItemStatus::Succeeded)],
+                    aborted: false,
+                },
             },
-        });
+            UiLanguage::En,
+        );
         wizard.close();
         wizard.on_leftovers(Vec::new(), Vec::new());
-        wizard.on_cleanup(CleanupReport {
-            backup_directory: Some(PathBuf::from("C:\\backups\\empty")),
-            ..CleanupReport::default()
-        });
+        wizard.on_cleanup(
+            CleanupReport {
+                backup_directory: Some(PathBuf::from("C:\\backups\\empty")),
+                ..CleanupReport::default()
+            },
+            UiLanguage::En,
+        );
 
-        let entries = wizard.take_history();
+        let entries = wizard.take_history(UiLanguage::En);
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].backup_dir, None);
     }
@@ -3249,8 +3442,13 @@ mod tests {
     #[test]
     fn a_new_scan_clears_manual_results_and_task_scopes() {
         let mut wizard = WizardState::default();
-        let mut candidate =
-            sample_candidate("task", JunkKind::ScheduledTask, ConfidenceLevel::Good, true);
+        let mut candidate = sample_candidate(
+            "task",
+            JunkKind::ScheduledTask,
+            ConfidenceLevel::Good,
+            true,
+            UiLanguage::En,
+        );
         candidate.app_ids = vec!["app".into()];
         wizard.on_leftovers(vec![candidate.clone()], Vec::new());
         wizard.set_task_scopes(std::collections::BTreeMap::from([(
@@ -3275,42 +3473,48 @@ mod tests {
         let path = r"C:\Program Files\Acme\Acme Editor";
         let mut wizard = locked_run(path);
         wizard.results = vec![result("app", QueueItemStatus::Succeeded)];
-        wizard.on_cleanup(CleanupReport {
-            results: vec![CleanupResult {
-                candidate_id: "junk:locked".into(),
-                kind: JunkKind::InstallDirectory,
-                display: path.into(),
-                status: CleanupStatus::Failed,
-                message: "sharing violation".into(),
-            }],
-            backup_directory: None,
-            aborted: false,
-            locked_paths: vec![std::path::PathBuf::from(path)],
-            scheduled_on_reboot_paths: Vec::new(),
-            quarantine_directory: None,
-        });
+        wizard.on_cleanup(
+            CleanupReport {
+                results: vec![CleanupResult {
+                    candidate_id: "junk:locked".into(),
+                    kind: JunkKind::InstallDirectory,
+                    display: path.into(),
+                    status: CleanupStatus::Failed,
+                    message: "sharing violation".into(),
+                }],
+                backup_directory: None,
+                aborted: false,
+                locked_paths: vec![std::path::PathBuf::from(path)],
+                scheduled_on_reboot_paths: Vec::new(),
+                quarantine_directory: None,
+            },
+            UiLanguage::En,
+        );
         assert!(wizard.begin_reboot_schedule());
-        wizard.on_cleanup(CleanupReport {
-            results: vec![CleanupResult {
-                candidate_id: "junk:locked".into(),
-                kind: JunkKind::InstallDirectory,
-                display: path.into(),
-                status: CleanupStatus::ScheduledOnReboot,
-                message: "locked; scheduled for deletion on reboot".into(),
-            }],
-            backup_directory: None,
-            aborted: false,
-            locked_paths: vec![std::path::PathBuf::from(path)],
-            scheduled_on_reboot_paths: Vec::new(),
-            quarantine_directory: None,
-        });
+        wizard.on_cleanup(
+            CleanupReport {
+                results: vec![CleanupResult {
+                    candidate_id: "junk:locked".into(),
+                    kind: JunkKind::InstallDirectory,
+                    display: path.into(),
+                    status: CleanupStatus::ScheduledOnReboot,
+                    message: "locked; scheduled for deletion on reboot".into(),
+                }],
+                backup_directory: None,
+                aborted: false,
+                locked_paths: vec![std::path::PathBuf::from(path)],
+                scheduled_on_reboot_paths: Vec::new(),
+                quarantine_directory: None,
+            },
+            UiLanguage::En,
+        );
 
         assert_eq!(
             wizard.take_reboot_history_update(),
             None,
             "nothing is queued because history had not been recorded yet"
         );
-        let entries = wizard.take_history();
+        let entries = wizard.take_history(UiLanguage::En);
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].outcome, RemovalOutcome::RebootScheduled);
     }
@@ -3321,23 +3525,26 @@ mod tests {
         let (mut wizard, dir, mut history, backup, timestamp) = partial_locked_run(path);
         assert!(wizard.begin_reboot_schedule());
 
-        wizard.on_cleanup(CleanupReport {
-            results: vec![CleanupResult {
-                candidate_id: "junk:locked".into(),
-                kind: JunkKind::UninstallRegistryKey,
-                display: path.into(),
-                status: CleanupStatus::ScheduledOnReboot,
-                message: "locked; scheduled for deletion on reboot".into(),
-            }],
-            backup_directory: Some(PathBuf::from(r"C:\backups\second")),
-            aborted: true,
-            locked_paths: vec![
-                PathBuf::from(path),
-                PathBuf::from(r"C:\Program Files\Acme\Second"),
-            ],
-            scheduled_on_reboot_paths: Vec::new(),
-            quarantine_directory: None,
-        });
+        wizard.on_cleanup(
+            CleanupReport {
+                results: vec![CleanupResult {
+                    candidate_id: "junk:locked".into(),
+                    kind: JunkKind::UninstallRegistryKey,
+                    display: path.into(),
+                    status: CleanupStatus::ScheduledOnReboot,
+                    message: "locked; scheduled for deletion on reboot".into(),
+                }],
+                backup_directory: Some(PathBuf::from(r"C:\backups\second")),
+                aborted: true,
+                locked_paths: vec![
+                    PathBuf::from(path),
+                    PathBuf::from(r"C:\Program Files\Acme\Second"),
+                ],
+                scheduled_on_reboot_paths: Vec::new(),
+                quarantine_directory: None,
+            },
+            UiLanguage::En,
+        );
 
         let cleanup = wizard.cleanup.as_ref().expect("merged cleanup report");
         assert_eq!(cleanup.results.len(), 2);
@@ -3374,7 +3581,7 @@ mod tests {
             "locked paths are a deduplicated union in first-seen order"
         );
         assert!(
-            wizard.take_history().is_empty(),
+            wizard.take_history(UiLanguage::En).is_empty(),
             "the recorded run is never recorded twice"
         );
 
@@ -3421,22 +3628,25 @@ mod tests {
         let (mut wizard, _dir, history, backup, _timestamp) = partial_locked_run(path);
         assert!(wizard.begin_reboot_schedule());
 
-        wizard.on_cleanup(CleanupReport {
-            results: vec![CleanupResult {
-                candidate_id: "junk:locked".into(),
-                kind: JunkKind::UninstallRegistryKey,
-                display: path.into(),
-                status: CleanupStatus::Failed,
-                message: "sharing violation; deletion on reboot not scheduled: \
+        wizard.on_cleanup(
+            CleanupReport {
+                results: vec![CleanupResult {
+                    candidate_id: "junk:locked".into(),
+                    kind: JunkKind::UninstallRegistryKey,
+                    display: path.into(),
+                    status: CleanupStatus::Failed,
+                    message: "sharing violation; deletion on reboot not scheduled: \
                           needs administrator rights"
-                    .into(),
-            }],
-            backup_directory: Some(PathBuf::from(r"C:\backups\second")),
-            aborted: false,
-            locked_paths: vec![PathBuf::from(path)],
-            scheduled_on_reboot_paths: Vec::new(),
-            quarantine_directory: None,
-        });
+                        .into(),
+                }],
+                backup_directory: Some(PathBuf::from(r"C:\backups\second")),
+                aborted: false,
+                locked_paths: vec![PathBuf::from(path)],
+                scheduled_on_reboot_paths: Vec::new(),
+                quarantine_directory: None,
+            },
+            UiLanguage::En,
+        );
 
         let cleanup = wizard.cleanup.as_ref().expect("merged cleanup report");
         assert_eq!(cleanup.results.len(), 2);
@@ -3453,7 +3663,7 @@ mod tests {
         assert_eq!(cleanup.results[1].status, CleanupStatus::Cleaned);
         assert_eq!(cleanup.backup_directory.as_deref(), Some(backup.as_path()));
         assert_eq!(wizard.cleanup_backup_dir.as_deref(), Some(backup.as_path()));
-        assert!(wizard.take_history().is_empty());
+        assert!(wizard.take_history(UiLanguage::En).is_empty());
         assert_eq!(
             wizard.take_reboot_history_update(),
             None,
@@ -3529,7 +3739,7 @@ mod tests {
         assert_eq!(wizard.step, WizardStep::Review);
         assert!(!wizard.force_confirmed);
         assert!(!wizard.can_start());
-        assert!(wizard.start().is_empty());
+        assert!(wizard.start(UiLanguage::En).is_empty());
         assert_eq!(wizard.step, WizardStep::Review);
         wizard.begin_options();
         assert_eq!(wizard.step, WizardStep::Review);
@@ -3537,7 +3747,7 @@ mod tests {
         wizard.confirm_test_review();
         wizard.begin_options();
         assert_eq!(wizard.step, WizardStep::Options);
-        assert_eq!(wizard.start(), vec!["a".to_string()]);
+        assert_eq!(wizard.start(UiLanguage::En), vec!["a".to_string()]);
         assert!(wizard
             .log
             .visible()
@@ -3579,8 +3789,8 @@ mod tests {
             },
         );
         wizard.confirm_test_review();
-        wizard.start();
-        wizard.on_leftover_scanning();
+        wizard.start(UiLanguage::En);
+        wizard.on_leftover_scanning(UiLanguage::En);
         assert_eq!(wizard.step, WizardStep::Running);
         assert!(wizard.leftover_scanning);
         assert_eq!(wizard.results.len(), 2);
@@ -3599,6 +3809,7 @@ mod tests {
             JunkKind::UninstallRegistryKey,
             ConfidenceLevel::Good,
             false,
+            UiLanguage::En,
         );
         wizard.on_leftovers(vec![registry], Vec::new());
         assert_eq!(wizard.step, WizardStep::Leftovers);
@@ -3622,13 +3833,14 @@ mod tests {
             },
         );
         wizard.confirm_test_review();
-        wizard.start();
+        wizard.start(UiLanguage::En);
         wizard.on_pre_hook_failed(
             "alpha".into(),
             "Alpha".into(),
             "pre-uninstall hook failed: exit 1".into(),
+            UiLanguage::En,
         );
-        wizard.on_leftover_scanning();
+        wizard.on_leftover_scanning(UiLanguage::En);
         let alpha = wizard
             .results
             .iter()
@@ -3658,31 +3870,40 @@ mod tests {
         ];
         let mut wizard = WizardState::default();
         wizard.open(apps);
-        wizard.start();
+        wizard.start(UiLanguage::En);
         assert!(wizard.queue_running);
         assert!(!wizard.can_terminate_hung());
         assert!(!wizard.can_retry_app("alpha"));
 
-        wizard.apply_event(QueueEvent::Started {
-            total: 2,
-            dry_run: false,
-        });
-        wizard.apply_event(QueueEvent::AppStarted {
-            app_id: "alpha".into(),
-            display_name: "Alpha".into(),
-            attempt: 1,
-            command: "alpha.exe /S".into(),
-        });
+        wizard.apply_event(
+            QueueEvent::Started {
+                total: 2,
+                dry_run: false,
+            },
+            UiLanguage::En,
+        );
+        wizard.apply_event(
+            QueueEvent::AppStarted {
+                app_id: "alpha".into(),
+                display_name: "Alpha".into(),
+                attempt: 1,
+                command: "alpha.exe /S".into(),
+            },
+            UiLanguage::En,
+        );
         assert!(wizard.can_terminate_hung());
         assert!(!wizard.can_retry_app("alpha"));
 
-        wizard.apply_event(QueueEvent::AppRetrying {
-            app_id: "alpha".into(),
-            attempt: 2,
-            exit_code: Some(1),
-            delay_ms: 200,
-            reason: "uninstall failed".into(),
-        });
+        wizard.apply_event(
+            QueueEvent::AppRetrying {
+                app_id: "alpha".into(),
+                attempt: 2,
+                exit_code: Some(1),
+                delay_ms: 200,
+                reason: "uninstall failed".into(),
+            },
+            UiLanguage::En,
+        );
         assert!(!wizard.can_terminate_hung());
         assert!(wizard.can_retry_app("alpha"));
 
@@ -3692,9 +3913,12 @@ mod tests {
             rbu_core::InstallerType::Unknown,
             QueueItemStatus::Failed,
         );
-        wizard.apply_event(QueueEvent::AppFinished {
-            result: failed.clone(),
-        });
+        wizard.apply_event(
+            QueueEvent::AppFinished {
+                result: failed.clone(),
+            },
+            UiLanguage::En,
+        );
         assert!(wizard.can_retry_app("alpha"));
 
         let succeeded = QueueResult::new(
@@ -3703,12 +3927,15 @@ mod tests {
             rbu_core::InstallerType::Unknown,
             QueueItemStatus::Succeeded,
         );
-        wizard.apply_event(QueueEvent::Finished {
-            summary: QueueSummary {
-                results: vec![failed, succeeded],
-                aborted: false,
+        wizard.apply_event(
+            QueueEvent::Finished {
+                summary: QueueSummary {
+                    results: vec![failed, succeeded],
+                    aborted: false,
+                },
             },
-        });
+            UiLanguage::En,
+        );
         assert!(!wizard.queue_running);
         assert!(!wizard.can_retry_app("alpha"));
         assert!(!wizard.can_terminate_hung());
@@ -3724,22 +3951,28 @@ mod tests {
         store.installer_type = InstallerType::AppX;
         let mut wizard = WizardState::default();
         wizard.open(vec![alpha, beta, store]);
-        wizard.start();
-        wizard.apply_event(QueueEvent::Started {
-            total: 3,
-            dry_run: false,
-        });
+        wizard.start(UiLanguage::En);
+        wizard.apply_event(
+            QueueEvent::Started {
+                total: 3,
+                dry_run: false,
+            },
+            UiLanguage::En,
+        );
         for (app_id, display_name) in [
             ("alpha", "Alpha"),
             ("beta", "Beta"),
             ("appx:foo", "Store Foo"),
         ] {
-            wizard.apply_event(QueueEvent::AppStarted {
-                app_id: app_id.into(),
-                display_name: display_name.into(),
-                attempt: 1,
-                command: "uninstall.exe".into(),
-            });
+            wizard.apply_event(
+                QueueEvent::AppStarted {
+                    app_id: app_id.into(),
+                    display_name: display_name.into(),
+                    attempt: 1,
+                    command: "uninstall.exe".into(),
+                },
+                UiLanguage::En,
+            );
         }
         assert_eq!(wizard.active_running_apps.len(), 3);
         assert!(wizard.can_terminate_app("alpha"));
@@ -3749,14 +3982,17 @@ mod tests {
         assert!(!wizard.can_terminate_app("alpha"));
         assert!(wizard.can_terminate_app("beta"));
 
-        wizard.apply_event(QueueEvent::AppFinished {
-            result: QueueResult::new(
-                "beta",
-                "Beta",
-                InstallerType::Nsis,
-                QueueItemStatus::Succeeded,
-            ),
-        });
+        wizard.apply_event(
+            QueueEvent::AppFinished {
+                result: QueueResult::new(
+                    "beta",
+                    "Beta",
+                    InstallerType::Nsis,
+                    QueueItemStatus::Succeeded,
+                ),
+            },
+            UiLanguage::En,
+        );
         assert!(wizard.active_running_apps.contains_key("alpha"));
         assert!(!wizard.active_running_apps.contains_key("beta"));
         assert!(
@@ -3764,13 +4000,16 @@ mod tests {
             "alpha's earlier End process request stays consumed until it finishes"
         );
 
-        wizard.apply_event(QueueEvent::AppRetrying {
-            app_id: "alpha".into(),
-            attempt: 2,
-            exit_code: Some(1),
-            delay_ms: 100,
-            reason: "failed".into(),
-        });
+        wizard.apply_event(
+            QueueEvent::AppRetrying {
+                app_id: "alpha".into(),
+                attempt: 2,
+                exit_code: Some(1),
+                delay_ms: 100,
+                reason: "failed".into(),
+            },
+            UiLanguage::En,
+        );
         assert!(!wizard.can_terminate_app("alpha"));
         assert!(wizard.can_retry_app("alpha"));
         wizard.note_retry_requested("alpha");
@@ -3786,20 +4025,26 @@ mod tests {
         alpha.installer_type = InstallerType::Nsis;
         let mut wizard = WizardState::default();
         wizard.open(vec![alpha]);
-        wizard.start();
-        wizard.apply_event(QueueEvent::Started {
-            total: 1,
-            dry_run: false,
-        });
+        wizard.start(UiLanguage::En);
+        wizard.apply_event(
+            QueueEvent::Started {
+                total: 1,
+                dry_run: false,
+            },
+            UiLanguage::En,
+        );
         let failed = QueueResult::new(
             "alpha",
             "Alpha",
             InstallerType::Nsis,
             QueueItemStatus::Failed,
         );
-        wizard.apply_event(QueueEvent::AppFinished {
-            result: failed.clone(),
-        });
+        wizard.apply_event(
+            QueueEvent::AppFinished {
+                result: failed.clone(),
+            },
+            UiLanguage::En,
+        );
         for attempt in 0..3 {
             assert!(
                 wizard.can_retry_app("alpha"),
@@ -3807,15 +4052,21 @@ mod tests {
             );
             wizard.note_retry_requested("alpha");
             assert!(!wizard.can_retry_app("alpha"));
-            wizard.apply_event(QueueEvent::AppStarted {
-                app_id: "alpha".into(),
-                display_name: "Alpha".into(),
-                attempt: attempt + 2,
-                command: "uninstall.exe".into(),
-            });
-            wizard.apply_event(QueueEvent::AppFinished {
-                result: failed.clone(),
-            });
+            wizard.apply_event(
+                QueueEvent::AppStarted {
+                    app_id: "alpha".into(),
+                    display_name: "Alpha".into(),
+                    attempt: attempt + 2,
+                    command: "uninstall.exe".into(),
+                },
+                UiLanguage::En,
+            );
+            wizard.apply_event(
+                QueueEvent::AppFinished {
+                    result: failed.clone(),
+                },
+                UiLanguage::En,
+            );
         }
         assert!(
             !wizard.can_retry_app("alpha"),
@@ -3834,18 +4085,24 @@ mod tests {
             },
         );
         wizard.confirm_test_review();
-        wizard.start();
+        wizard.start(UiLanguage::En);
         assert!(wizard.queue_running);
-        wizard.apply_event(QueueEvent::Started {
-            total: 2,
-            dry_run: false,
-        });
-        wizard.apply_event(QueueEvent::AppStarted {
-            app_id: "alpha".into(),
-            display_name: "Alpha".into(),
-            attempt: 1,
-            command: "Force Uninstall".into(),
-        });
+        wizard.apply_event(
+            QueueEvent::Started {
+                total: 2,
+                dry_run: false,
+            },
+            UiLanguage::En,
+        );
+        wizard.apply_event(
+            QueueEvent::AppStarted {
+                app_id: "alpha".into(),
+                display_name: "Alpha".into(),
+                attempt: 1,
+                command: "Force Uninstall".into(),
+            },
+            UiLanguage::En,
+        );
         assert!(wizard.can_terminate_app("alpha"));
         wizard.note_terminate_requested("alpha");
         assert!(!wizard.can_terminate_app("alpha"));
@@ -3856,15 +4113,21 @@ mod tests {
             InstallerType::Unknown,
             QueueItemStatus::Failed,
         );
-        wizard.apply_event(QueueEvent::AppFinished {
-            result: alpha_failed.clone(),
-        });
-        wizard.apply_event(QueueEvent::AppStarted {
-            app_id: "beta".into(),
-            display_name: "Beta".into(),
-            attempt: 1,
-            command: "Force Uninstall".into(),
-        });
+        wizard.apply_event(
+            QueueEvent::AppFinished {
+                result: alpha_failed.clone(),
+            },
+            UiLanguage::En,
+        );
+        wizard.apply_event(
+            QueueEvent::AppStarted {
+                app_id: "beta".into(),
+                display_name: "Beta".into(),
+                attempt: 1,
+                command: "Force Uninstall".into(),
+            },
+            UiLanguage::En,
+        );
         assert!(wizard.can_terminate_app("beta"));
 
         let beta_cancelled = QueueResult::new(
@@ -3873,12 +4136,15 @@ mod tests {
             InstallerType::Unknown,
             QueueItemStatus::Cancelled,
         );
-        wizard.apply_event(QueueEvent::Finished {
-            summary: QueueSummary {
-                results: vec![alpha_failed, beta_cancelled],
-                aborted: true,
+        wizard.apply_event(
+            QueueEvent::Finished {
+                summary: QueueSummary {
+                    results: vec![alpha_failed, beta_cancelled],
+                    aborted: true,
+                },
             },
-        });
+            UiLanguage::En,
+        );
         assert!(wizard.aborted);
         assert!(!wizard.queue_running);
         assert!(!wizard.can_terminate_hung());
@@ -3887,6 +4153,7 @@ mod tests {
             JunkKind::UninstallRegistryKey,
             ConfidenceLevel::Good,
             false,
+            UiLanguage::En,
         );
         wizard.on_leftovers(vec![registry], Vec::new());
         assert_ne!(
@@ -3904,17 +4171,23 @@ mod tests {
         second.installer_type = InstallerType::AppX;
         let mut wizard = WizardState::default();
         wizard.open(vec![first, second]);
-        wizard.start();
-        wizard.apply_event(QueueEvent::Started {
-            total: 2,
-            dry_run: false,
-        });
-        wizard.apply_event(QueueEvent::AppStarted {
-            app_id: "appx:one".into(),
-            display_name: "Store One".into(),
-            attempt: 1,
-            command: "RemovePackageAsync(One)".into(),
-        });
+        wizard.start(UiLanguage::En);
+        wizard.apply_event(
+            QueueEvent::Started {
+                total: 2,
+                dry_run: false,
+            },
+            UiLanguage::En,
+        );
+        wizard.apply_event(
+            QueueEvent::AppStarted {
+                app_id: "appx:one".into(),
+                display_name: "Store One".into(),
+                attempt: 1,
+                command: "RemovePackageAsync(One)".into(),
+            },
+            UiLanguage::En,
+        );
         assert!(wizard.can_terminate_app("appx:one"));
         wizard.note_terminate_requested("appx:one");
         assert!(!wizard.can_terminate_app("appx:one"));
@@ -3930,12 +4203,15 @@ mod tests {
             InstallerType::AppX,
             QueueItemStatus::Cancelled,
         );
-        wizard.apply_event(QueueEvent::Finished {
-            summary: QueueSummary {
-                results: vec![cancelled_one, cancelled_two],
-                aborted: true,
+        wizard.apply_event(
+            QueueEvent::Finished {
+                summary: QueueSummary {
+                    results: vec![cancelled_one, cancelled_two],
+                    aborted: true,
+                },
             },
-        });
+            UiLanguage::En,
+        );
         assert!(wizard.aborted);
         assert!(!wizard.queue_running);
         assert!(!wizard.can_terminate_hung());
@@ -3948,7 +4224,7 @@ mod tests {
         let mut wizard = WizardState::default();
         wizard.open(vec![app("a")]);
         wizard.options.pre_uninstall_command = "before.exe".into();
-        assert!(wizard.start().is_empty());
+        assert!(wizard.start(UiLanguage::En).is_empty());
         wizard.approved_commands = Some(wizard.options.clone());
         assert!(wizard.can_execute());
         wizard.options.post_uninstall_command = "after.exe".into();
@@ -3965,14 +4241,17 @@ mod tests {
         assert!(!wizard.options.kill_locking);
         let now = std::time::Instant::now();
         for (request_id, app_id) in [(1, "one"), (2, "two")] {
-            wizard.apply_event(QueueEvent::AppAwaitingKillConsent {
-                request_id,
-                requested_at: now,
-                app_id: app_id.into(),
-                display_name: app_id.into(),
-                processes: vec![],
-                timeout_ms: request_id * 1000,
-            });
+            wizard.apply_event(
+                QueueEvent::AppAwaitingKillConsent {
+                    request_id,
+                    requested_at: now,
+                    app_id: app_id.into(),
+                    display_name: app_id.into(),
+                    processes: vec![],
+                    timeout_ms: request_id * 1000,
+                },
+                UiLanguage::En,
+            );
         }
         let later = now + std::time::Duration::from_secs(1);
         assert_eq!(wizard.consent[0].remaining_seconds(later), 0);

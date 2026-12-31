@@ -942,6 +942,8 @@ struct LoadedFonts {
     mono: Option<Arc<FontData>>,
     cjk: Option<Arc<FontData>>,
     cjk_semibold: Option<Arc<FontData>>,
+    arabic: Option<Arc<FontData>>,
+    devanagari: Option<Arc<FontData>>,
 }
 
 const CJK_FONT_NAMES: &[&str] = &[
@@ -955,7 +957,16 @@ const CJK_FONT_NAMES: &[&str] = &[
     "malgun.ttf",
 ];
 
-/// Primary faces needed for the first frame. Never reads CJK files.
+/// Arabic-script fallback faces in preference order. Tahoma and Arial ship with
+/// every supported Windows release; Segoe UI covers Arabic on newer builds.
+const ARABIC_FONT_NAMES: &[&str] = &["tahoma.ttf", "arial.ttf", "segoeui.ttf"];
+
+/// Devanagari-script fallback faces in preference order. Nirmala UI ships with
+/// Windows 8 and later; Mangal covers older installs.
+const DEVANAGARI_FONT_NAMES: &[&str] = &["Nirmala.ttc", "NirmalaS.ttf", "mangal.ttf"];
+
+/// Primary faces and compact script fallbacks needed for the first frame. Only
+/// the large CJK faces are deferred to [`loaded_fonts`].
 fn base_fonts() -> &'static LoadedFonts {
     static BASE: OnceLock<LoadedFonts> = OnceLock::new();
     BASE.get_or_init(|| LoadedFonts {
@@ -964,6 +975,8 @@ fn base_fonts() -> &'static LoadedFonts {
         mono: load_font(&["CascadiaMono.ttf", "consola.ttf"]),
         cjk: None,
         cjk_semibold: None,
+        arabic: load_font(ARABIC_FONT_NAMES),
+        devanagari: load_font(DEVANAGARI_FONT_NAMES),
     })
 }
 
@@ -979,6 +992,10 @@ fn loaded_fonts() -> &'static LoadedFonts {
             // CJK fallback stays regular-weight: loading the second ~16 MiB bold
             // CJK face duplicates most outlines and is not needed for legibility.
             cjk_semibold: None,
+            // Arabic and Devanagari load into the base set so the Settings
+            // language picker always renders its endonyms under English.
+            arabic: base.arabic.clone(),
+            devanagari: base.devanagari.clone(),
         }
     })
 }
@@ -1033,6 +1050,29 @@ fn build_font_definitions(loaded: &LoadedFonts) -> FontDefinitions {
         }
     }
 
+    for (name, data) in [
+        ("rbu-arabic", &loaded.arabic),
+        ("rbu-devanagari", &loaded.devanagari),
+    ] {
+        let Some(data) = data else {
+            continue;
+        };
+        fonts.font_data.insert(name.to_owned(), Arc::clone(data));
+        // Same placement as the CJK fallback: right before the bundled
+        // emoji/icon faces, in both proportional and monospace text.
+        for family in [FontFamily::Proportional, FontFamily::Monospace] {
+            let names = fonts.families.entry(family).or_default();
+            if let Some(pos) = names
+                .iter()
+                .position(|candidate| candidate.contains("Emoji"))
+            {
+                names.insert(pos, name.to_owned());
+            } else {
+                names.push(name.to_owned());
+            }
+        }
+    }
+
     if let Some(data) = &loaded.cjk_semibold {
         fonts
             .font_data
@@ -1063,29 +1103,14 @@ fn build_font_definitions(loaded: &LoadedFonts) -> FontDefinitions {
     fonts
 }
 
-/// Installs Segoe UI, a monospace face, and CJK fallback faces into `ctx`.
+/// Installs Segoe UI, a monospace face, and CJK, Arabic and Devanagari fallback
+/// faces into `ctx`.
 ///
 /// Font files are read at most once per process; every call shares the cached
 /// `Arc<FontData>`s. Missing files are not fatal: egui's bundled fonts stay in
 /// each family as fallback, including non-Latin coverage for headings.
 pub fn install_fonts(ctx: &Context) {
     ctx.set_fonts(build_font_definitions(loaded_fonts()));
-}
-
-/// Installs the primary fonts synchronously, then loads the CJK fallback faces
-/// on a named background thread and swaps in the full set once they are ready.
-///
-/// Text that needs CJK glyphs before the fallback arrives can show replacement
-/// glyphs for a moment and re-shape afterwards; primary text never waits.
-pub fn install_fonts_async(ctx: &Context) {
-    ctx.set_fonts(build_font_definitions(base_fonts()));
-    let ctx = ctx.clone();
-    let _ = std::thread::Builder::new()
-        .name("rbu-cjk-fonts".to_owned())
-        .spawn(move || {
-            ctx.set_fonts(build_font_definitions(loaded_fonts()));
-            ctx.request_repaint();
-        });
 }
 
 fn load_first(names: &[&str]) -> Option<Vec<u8>> {
@@ -2387,7 +2412,18 @@ mod tests {
             mono: Some(fake_font(3)),
             cjk: Some(fake_font(4)),
             cjk_semibold: Some(fake_font(5)),
+            arabic: Some(fake_font(6)),
+            devanagari: Some(fake_font(7)),
         }
+    }
+
+    #[test]
+    fn script_fallback_candidates_prefer_the_faces_windows_ships() {
+        assert_eq!(ARABIC_FONT_NAMES[0], "tahoma.ttf");
+        assert!(ARABIC_FONT_NAMES.contains(&"arial.ttf"));
+        assert_eq!(DEVANAGARI_FONT_NAMES[0], "Nirmala.ttc");
+        assert!(DEVANAGARI_FONT_NAMES.contains(&"mangal.ttf"));
+        assert_eq!(CJK_FONT_NAMES[0], "msyh.ttc");
     }
 
     #[test]
@@ -2408,14 +2444,27 @@ mod tests {
                 .iter()
                 .position(|name| name == "rbu-cjk")
                 .expect("rbu-cjk present");
+            let arabic = family
+                .iter()
+                .position(|name| name == "rbu-arabic")
+                .expect("rbu-arabic present");
+            let devanagari = family
+                .iter()
+                .position(|name| name == "rbu-devanagari")
+                .expect("rbu-devanagari present");
             let emoji = family
                 .iter()
                 .position(|name| name.contains("Emoji"))
                 .expect("bundled Emoji fallback present");
             assert_eq!(
-                cjk + 1,
+                (cjk + 1, arabic + 1),
+                (arabic, devanagari),
+                "script fallbacks must sit between the primary faces and Emoji: {family:?}"
+            );
+            assert_eq!(
+                devanagari + 1,
                 emoji,
-                "rbu-cjk must sit right before Emoji: {family:?}"
+                "rbu-devanagari must sit right before Emoji: {family:?}"
             );
         }
         let semibold = fonts
@@ -2473,6 +2522,59 @@ mod tests {
     }
 
     #[test]
+    fn script_fallbacks_are_in_the_base_set_and_precede_emoji() {
+        let base = base_fonts();
+        assert!(
+            std::ptr::eq(base, base_fonts()),
+            "base cache must be stable"
+        );
+        let defs = build_font_definitions(base);
+        assert_eq!(
+            defs.font_data.contains_key("rbu-arabic"),
+            base.arabic.is_some()
+        );
+        assert_eq!(
+            defs.font_data.contains_key("rbu-devanagari"),
+            base.devanagari.is_some()
+        );
+        for family in [
+            FontFamily::Proportional,
+            FontFamily::Monospace,
+            semibold_family(),
+        ] {
+            let names = defs.families.get(&family).expect("family present");
+            if base.arabic.is_some() {
+                assert!(names.contains(&"rbu-arabic".to_owned()), "{family:?}");
+            }
+            if base.devanagari.is_some() {
+                assert!(names.contains(&"rbu-devanagari".to_owned()), "{family:?}");
+            }
+            // Only the full set inserts CJK faces; the first frame must not wait for them.
+            assert!(!names.iter().any(|name| name.starts_with("rbu-cjk")));
+        }
+        let prop = defs
+            .families
+            .get(&FontFamily::Proportional)
+            .expect("proportional family");
+        let emoji = prop
+            .iter()
+            .position(|name| name.contains("Emoji"))
+            .unwrap_or(usize::MAX);
+        for (name, present) in [
+            ("rbu-arabic", base.arabic.is_some()),
+            ("rbu-devanagari", base.devanagari.is_some()),
+        ] {
+            if present {
+                let pos = prop
+                    .iter()
+                    .position(|candidate| candidate == name)
+                    .expect("fallback present");
+                assert!(pos < emoji, "{name} must precede Emoji: {prop:?}");
+            }
+        }
+    }
+
+    #[test]
     fn loaded_font_bytes_are_cached_and_shared() {
         let first = loaded_fonts();
         let second = loaded_fonts();
@@ -2485,6 +2587,8 @@ mod tests {
             "rbu-mono",
             "rbu-cjk",
             "rbu-cjk-semibold",
+            "rbu-arabic",
+            "rbu-devanagari",
         ] {
             if let (Some(a), Some(b)) = (a.font_data.get(name), b.font_data.get(name)) {
                 assert!(Arc::ptr_eq(a, b), "{name} bytes must be shared");
@@ -2500,6 +2604,8 @@ mod tests {
             "rbu-mono",
             "rbu-cjk",
             "rbu-cjk-semibold",
+            "rbu-arabic",
+            "rbu-devanagari",
         ] {
             assert!(Arc::ptr_eq(
                 a.font_data.get(name).expect("injected font present"),
@@ -2522,9 +2628,11 @@ mod tests {
             (&base.regular, &full.regular),
             (&base.semibold, &full.semibold),
             (&base.mono, &full.mono),
+            (&base.arabic, &full.arabic),
+            (&base.devanagari, &full.devanagari),
         ] {
             if let (Some(base), Some(full)) = (base, full) {
-                assert!(Arc::ptr_eq(base, full), "primary bytes must be shared");
+                assert!(Arc::ptr_eq(base, full), "cached bytes must be shared");
             }
         }
 

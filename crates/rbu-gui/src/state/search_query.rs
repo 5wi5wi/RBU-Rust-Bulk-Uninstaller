@@ -3,6 +3,8 @@
 //! Owned by SA-3C. The query is compiled once by [`SearchQuery::parse`] and then
 //! evaluated per row by [`SearchQuery::matches`] without per-call recompilation.
 
+use crate::i18n::{self, TextKey, UiLanguage};
+
 use std::borrow::Cow;
 use std::ops::Range;
 
@@ -26,19 +28,24 @@ pub enum SearchField {
 }
 
 impl SearchField {
-    pub const ALL: [(Self, &'static str); 5] = [
-        (Self::Any, "Any field"),
-        (Self::Name, "Name"),
-        (Self::Publisher, "Publisher"),
-        (Self::Path, "Path"),
-        (Self::Registry, "Registry"),
-    ];
+    pub fn all(lang: UiLanguage) -> [(Self, &'static str); 5] {
+        [
+            (Self::Any, i18n::t(lang, TextKey::CommonAnyField)),
+            (Self::Name, i18n::t(lang, TextKey::CommonName)),
+            (Self::Publisher, i18n::t(lang, TextKey::CommonPublisher)),
+            (Self::Path, i18n::t(lang, TextKey::CommonPath)),
+            (Self::Registry, i18n::t(lang, TextKey::CommonRegistry)),
+        ]
+    }
 
-    pub fn label(self) -> &'static str {
-        Self::ALL
-            .iter()
-            .find_map(|(field, label)| (*field == self).then_some(*label))
-            .unwrap_or("Any field")
+    pub fn label(self, lang: UiLanguage) -> &'static str {
+        match self {
+            Self::Any => i18n::t(lang, TextKey::CommonAnyField),
+            Self::Name => i18n::t(lang, TextKey::CommonName),
+            Self::Publisher => i18n::t(lang, TextKey::CommonPublisher),
+            Self::Path => i18n::t(lang, TextKey::CommonPath),
+            Self::Registry => i18n::t(lang, TextKey::CommonRegistry),
+        }
     }
 }
 
@@ -55,17 +62,20 @@ pub enum SearchMode {
 }
 
 impl SearchMode {
-    pub const ALL: [(Self, &'static str); 3] = [
-        (Self::Contains, "Contains"),
-        (Self::Exact, "Exact"),
-        (Self::Regex, "Regex"),
-    ];
+    pub fn all(lang: UiLanguage) -> [(Self, &'static str); 3] {
+        [
+            (Self::Contains, i18n::t(lang, TextKey::CommonContains)),
+            (Self::Exact, i18n::t(lang, TextKey::CommonExact)),
+            (Self::Regex, i18n::t(lang, TextKey::CommonRegex)),
+        ]
+    }
 
-    pub fn label(self) -> &'static str {
-        Self::ALL
-            .iter()
-            .find_map(|(mode, label)| (*mode == self).then_some(*label))
-            .unwrap_or("Contains")
+    pub fn label(self, lang: UiLanguage) -> &'static str {
+        match self {
+            Self::Contains => i18n::t(lang, TextKey::CommonContains),
+            Self::Exact => i18n::t(lang, TextKey::CommonExact),
+            Self::Regex => i18n::t(lang, TextKey::CommonRegex),
+        }
     }
 }
 
@@ -260,7 +270,11 @@ pub struct SearchQuery {
 
 impl SearchQuery {
     /// Parse and compile a search query.
-    pub fn parse(input: &str, options: SearchOptions) -> Result<Self, SearchError> {
+    pub fn parse(
+        input: &str,
+        options: SearchOptions,
+        lang: UiLanguage,
+    ) -> Result<Self, SearchError> {
         let trimmed = input.trim();
         if trimmed.is_empty() {
             return Ok(Self {
@@ -272,7 +286,7 @@ impl SearchQuery {
         let matcher = match options.mode {
             SearchMode::Contains => compile_contains(trimmed, options.field),
             SearchMode::Exact => compile_exact(trimmed, options.field),
-            SearchMode::Regex => compile_regex(trimmed, options.field)?,
+            SearchMode::Regex => compile_regex(trimmed, options.field, lang)?,
         };
 
         Ok(Self { options, matcher })
@@ -551,11 +565,17 @@ fn compile_exact(trimmed: &str, field: SearchField) -> Matcher {
     }
 }
 
-fn compile_regex(trimmed: &str, field: SearchField) -> Result<Matcher, SearchError> {
+fn compile_regex(
+    trimmed: &str,
+    field: SearchField,
+    lang: UiLanguage,
+) -> Result<Matcher, SearchError> {
     let char_count = trimmed.chars().count();
     if char_count > 512 {
-        return Err(SearchError(format!(
-            "regex pattern is too long ({char_count} characters; maximum is 512)"
+        return Err(SearchError(i18n::fill(
+            lang,
+            TextKey::SearchQueryRegexPatternIsTooLongCharactersMaximum,
+            &[("char_count", &char_count.to_string())],
         )));
     }
 
@@ -634,6 +654,7 @@ mod tests {
                 mode,
                 invert,
             },
+            UiLanguage::En,
         )
         .expect("query should parse")
     }
@@ -886,6 +907,7 @@ mod tests {
                 mode: SearchMode::Regex,
                 invert: false,
             },
+            UiLanguage::En,
         )
         .expect_err("invalid regex must error");
         assert!(!err.0.is_empty(), "error message should be human-readable");
@@ -903,6 +925,7 @@ mod tests {
                 mode: SearchMode::Regex,
                 invert: false,
             },
+            UiLanguage::En,
         );
         assert!(lookahead.is_err(), "lookahead should be rejected");
 
@@ -913,6 +936,7 @@ mod tests {
                 mode: SearchMode::Regex,
                 invert: false,
             },
+            UiLanguage::En,
         );
         assert!(lookbehind.is_err(), "lookbehind should be rejected");
     }
@@ -927,6 +951,7 @@ mod tests {
                 mode: SearchMode::Regex,
                 invert: false,
             },
+            UiLanguage::En,
         );
         assert!(parsed.is_ok(), "512 chars should be accepted");
 
@@ -938,6 +963,7 @@ mod tests {
                 mode: SearchMode::Regex,
                 invert: false,
             },
+            UiLanguage::En,
         )
         .expect_err("513 chars should be rejected");
         let msg = err.to_string();
@@ -972,6 +998,7 @@ mod tests {
                         mode,
                         invert: true,
                     },
+                    UiLanguage::En,
                 )
                 .unwrap();
                 assert!(
@@ -1000,6 +1027,7 @@ mod tests {
                         mode,
                         invert: false,
                     },
+                    UiLanguage::En,
                 )
                 .unwrap();
                 assert!(q.matches(&entry, Some(r"HKLM\X"), Some("note"), "Registry"));

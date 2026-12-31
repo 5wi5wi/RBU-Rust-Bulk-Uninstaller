@@ -1,5 +1,7 @@
 //! Progress stage: fraction, progress bar, log, and per-app results.
 
+use crate::i18n::{self, TextKey, UiLanguage};
+
 use super::*;
 
 const LOG_COPY_CONFIRMATION: std::time::Duration = std::time::Duration::from_millis(1500);
@@ -7,7 +9,7 @@ const LOG_COPY_CONFIRMATION: std::time::Duration = std::time::Duration::from_mil
 /// Detail line for one result: the installer message when present, otherwise
 /// the exit code. A launch that never produced a process has neither, and the
 /// cell stays empty instead of printing `None`.
-fn result_detail(result: &QueueResult) -> String {
+fn result_detail(result: &QueueResult, lang: UiLanguage) -> String {
     if let Some(message) = result
         .message
         .as_deref()
@@ -16,7 +18,7 @@ fn result_detail(result: &QueueResult) -> String {
         return message.to_owned();
     }
     match result.exit_code {
-        Some(code) => format!("exit {code}"),
+        Some(code) => i18n::fill(lang, TextKey::CommonExit, &[("code", &code.to_string())]),
         None => String::new(),
     }
 }
@@ -26,6 +28,7 @@ fn active_row(
     wizard: &WizardState,
     app_id: &str,
     started: std::time::Instant,
+    lang: UiLanguage,
 ) -> bool {
     let tokens = *theme::tokens(ui);
     let confirm_id = egui::Id::new(("confirm-end", app_id, started));
@@ -41,22 +44,41 @@ fn active_row(
         ui.spinner();
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             if can_stop && !confirming {
-                let response = secondary_button(ui, "End process").on_hover_text(
-                    "Use only if the uninstaller is stuck. Stopping it can leave a partial installation.",
-                );
+                let response =
+                    secondary_button(ui, i18n::t(lang, TextKey::WizardRunningEndProcess))
+                        .on_hover_text(i18n::t(
+                            lang,
+                            TextKey::WizardRunningUseOnlyIfTheUninstallerIsStuck,
+                        ));
                 response.widget_info(|| {
                     egui::WidgetInfo::labeled(
                         egui::WidgetType::Button,
                         ui.is_enabled(),
-                        format!("End process for {name}"),
+                        i18n::fill(
+                            lang,
+                            TextKey::WizardRunningEndProcessFor,
+                            &[("name", &name.to_string())],
+                        ),
                     )
                 });
                 if response.clicked() {
                     ui.data_mut(|d| d.insert_temp(confirm_id, true));
                 }
             }
-            let time = format!("{}:{:02} elapsed", seconds / 60, seconds % 60);
-            ui.label(RichText::new(time).monospace().size(11.5).color(tokens.text_muted));
+            let time = i18n::fill(
+                lang,
+                TextKey::WizardRunningElapsed,
+                &[
+                    ("0", &(seconds / 60).to_string()),
+                    ("seconds", &format!("{:02}", seconds % 60)),
+                ],
+            );
+            ui.label(
+                RichText::new(time)
+                    .monospace()
+                    .size(11.5)
+                    .color(tokens.text_muted),
+            );
             ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                 ui.add(egui::Label::new(theme::semibold(&name, 13.0)).truncate())
                     .on_hover_text(name);
@@ -64,26 +86,39 @@ fn active_row(
         });
     });
     if confirming {
-        ui.label("Stopping the uninstaller can leave a partial installation.");
+        ui.label(i18n::t(
+            lang,
+            TextKey::WizardRunningStoppingTheUninstallerCanLeaveAPartial,
+        ));
         if msi {
-            ui.label("Windows Installer may continue in the background.");
+            ui.label(i18n::t(
+                lang,
+                TextKey::WizardRunningWindowsInstallerMayContinueInTheBackground,
+            ));
         }
         return ui
             .horizontal(|ui| {
-                if secondary_button(ui, "Keep waiting").clicked() {
+                if secondary_button(ui, i18n::t(lang, TextKey::WizardRunningKeepWaiting)).clicked()
+                {
                     ui.data_mut(|d| d.remove::<bool>(confirm_id));
                 }
-                danger_button(ui, "Stop uninstaller").clicked()
+                danger_button(ui, i18n::t(lang, TextKey::WizardRunningStopUninstaller)).clicked()
             })
             .inner;
     }
     if wizard.stop_pending(app_id) {
-        ui.label("Stop requested. Waiting for the uninstaller to exit…");
+        ui.label(i18n::t(
+            lang,
+            TextKey::WizardRunningStopRequestedWaitingForTheUninstallerTo,
+        ));
     } else if msi {
         ui.label(
-            RichText::new("Waiting for Windows Installer to finish. This can take a few minutes.")
-                .size(12.0)
-                .color(tokens.text_muted),
+            RichText::new(i18n::t(
+                lang,
+                TextKey::WizardRunningWaitingForWindowsInstallerToFinishThis,
+            ))
+            .size(12.0)
+            .color(tokens.text_muted),
         );
     }
     false
@@ -94,15 +129,20 @@ pub(super) fn show(
     wizard: &mut WizardState,
     commands: &Sender<GuiCommand>,
     dead: &BTreeSet<String>,
+    lang: UiLanguage,
 ) -> Option<Vec<String>> {
     let tokens = *theme::tokens(ui);
     let queue_finished = wizard.queue_finished();
     let mut remove_dead = None;
     if wizard.total > 1 {
         let fraction = (wizard.finished as f32 / wizard.total as f32).clamp(0.0, 1.0);
-        ui.add(egui::ProgressBar::new(fraction).text(format!(
-            "{} of {} apps finished",
-            wizard.finished, wizard.total
+        ui.add(egui::ProgressBar::new(fraction).text(i18n::fill(
+            lang,
+            TextKey::WizardRunningOfAppsFinished,
+            &[
+                ("0", &(wizard.finished).to_string()),
+                ("1", &(wizard.total).to_string()),
+            ],
         )));
         ui.add_space(6.0);
     } else if !queue_finished
@@ -112,9 +152,9 @@ pub(super) fn show(
         ui.horizontal(|ui| {
             ui.spinner();
             ui.label(if wizard.finished == 0 {
-                "Preparing uninstall…"
+                i18n::t(lang, TextKey::WizardRunningPreparingUninstall)
             } else {
-                "Finishing uninstall…"
+                i18n::t(lang, TextKey::WizardRunningFinishingUninstall)
             });
         });
     }
@@ -126,16 +166,23 @@ pub(super) fn show(
     if !queue_finished && !single_native {
         ui.horizontal(|ui| {
             if wizard.confirm_abort {
-                ui.label("Stopping can leave partial installations.");
-                if secondary_button(ui, "Keep running").clicked() {
+                ui.label(i18n::t(
+                    lang,
+                    TextKey::WizardRunningStoppingCanLeavePartialInstallations,
+                ));
+                if secondary_button(ui, i18n::t(lang, TextKey::WizardRunningKeepRunning)).clicked()
+                {
                     wizard.confirm_abort = false;
                 }
-                if danger_button(ui, "Confirm abort").clicked() {
+                if danger_button(ui, i18n::t(lang, TextKey::WizardRunningConfirmAbort)).clicked() {
                     wizard.confirm_abort = false;
                     let _ = commands.send(GuiCommand::QueueControl(QueueControl::Abort));
                 }
-            } else if danger_button(ui, "Abort")
-                .on_hover_text("Stop the current operation and cancel remaining apps. This can leave partial installations.")
+            } else if danger_button(ui, i18n::t(lang, TextKey::WizardRunningAbort))
+                .on_hover_text(i18n::t(
+                    lang,
+                    TextKey::WizardRunningStopTheCurrentOperationAndCancelRemaining,
+                ))
                 .clicked()
             {
                 wizard.confirm_abort = true;
@@ -145,8 +192,11 @@ pub(super) fn show(
                 && wizard.total > 1
                 && wizard.options.parallel_non_msi <= 1
                 && wizard.active_running_apps.len() == 1
-                && secondary_button(ui, "Skip current")
-                    .on_hover_text("Interrupt this uninstaller and continue with the queue")
+                && secondary_button(ui, i18n::t(lang, TextKey::WizardRunningSkipCurrent))
+                    .on_hover_text(i18n::t(
+                        lang,
+                        TextKey::WizardRunningInterruptThisUninstallerAndContinueWithThe,
+                    ))
                     .clicked()
             {
                 let _ = commands.send(GuiCommand::QueueControl(QueueControl::SkipCurrent));
@@ -165,7 +215,7 @@ pub(super) fn show(
             .show(ui, |ui| {
                 ui.set_min_width(ui.available_width());
                 for (app_id, started) in &wizard.active_running_apps {
-                    if active_row(ui, wizard, app_id, *started) {
+                    if active_row(ui, wizard, app_id, *started, lang) {
                         terminate_target = Some(app_id.clone());
                     }
                 }
@@ -173,19 +223,31 @@ pub(super) fn show(
                     let name = wizard.app_display_name(app_id);
                     ui.horizontal(|ui| {
                         ui.label(
-                            RichText::new(format!("Retry wait: {name}"))
-                                .size(12.0)
-                                .color(tokens.text),
+                            RichText::new(i18n::fill(
+                                lang,
+                                TextKey::WizardRunningRetryWait,
+                                &[("name", &name.to_string())],
+                            ))
+                            .size(12.0)
+                            .color(tokens.text),
                         );
                         if wizard.can_retry_app(app_id) {
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                let response = secondary_button(ui, "Retry")
-                                    .on_hover_text("Wake the automatic retry wait immediately");
+                                let response =
+                                    secondary_button(ui, i18n::t(lang, TextKey::CommonRetry))
+                                        .on_hover_text(i18n::t(
+                                        lang,
+                                        TextKey::WizardRunningWakeTheAutomaticRetryWaitImmediately,
+                                    ));
                                 response.widget_info(|| {
                                     egui::WidgetInfo::labeled(
                                         egui::WidgetType::Button,
                                         ui.is_enabled(),
-                                        format!("Retry {name}"),
+                                        i18n::fill(
+                                            lang,
+                                            TextKey::WizardRunningRetry,
+                                            &[("name", &name.to_string())],
+                                        ),
                                     )
                                 });
                                 if response.clicked() {
@@ -204,19 +266,30 @@ pub(super) fn show(
                     let name = &result.display_name;
                     ui.horizontal(|ui| {
                         ui.label(
-                            RichText::new(format!("Failed: {name}"))
-                                .size(12.0)
-                                .color(tokens.danger),
+                            RichText::new(i18n::fill(
+                                lang,
+                                TextKey::WizardRunningFailed,
+                                &[("name", &name.to_string())],
+                            ))
+                            .size(12.0)
+                            .color(tokens.danger),
                         );
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            let response = secondary_button(ui, "Retry").on_hover_text(
-                                "Re-enqueue this failed app (bounded manual retries)",
-                            );
+                            let response =
+                                secondary_button(ui, i18n::t(lang, TextKey::CommonRetry))
+                                    .on_hover_text(i18n::t(
+                                        lang,
+                                        TextKey::WizardRunningReEnqueueThisFailedAppBoundedManual,
+                                    ));
                             response.widget_info(|| {
                                 egui::WidgetInfo::labeled(
                                     egui::WidgetType::Button,
                                     ui.is_enabled(),
-                                    format!("Retry {name}"),
+                                    i18n::fill(
+                                        lang,
+                                        TextKey::WizardRunningRetry,
+                                        &[("name", &name.to_string())],
+                                    ),
                                 )
                             });
                             if response.clicked() {
@@ -248,8 +321,10 @@ pub(super) fn show(
             notice(
                 ui,
                 Tone::Danger,
-                &format!(
-                    "{failed_count} uninstall(s) failed. Leftovers were only scanned for apps that uninstalled successfully."
+                &i18n::fill(
+                    lang,
+                    TextKey::WizardRunningUninstallSFailedLeftoversWereOnlyScanned,
+                    &[("failed_count", &failed_count.to_string())],
                 ),
             );
             ui.add_space(4.0);
@@ -257,8 +332,10 @@ pub(super) fn show(
                 for result in wizard.failed_results() {
                     let exit = result
                         .exit_code
-                        .map(|code| format!("exit {code}"))
-                        .unwrap_or_else(|| "no exit code".into());
+                        .map(|code| {
+                            i18n::fill(lang, TextKey::CommonExit, &[("code", &code.to_string())])
+                        })
+                        .unwrap_or_else(|| i18n::t(lang, TextKey::CommonNoExitCode).into());
                     ui.label(
                         RichText::new(format!(
                             "{} — {} — {}",
@@ -275,11 +352,17 @@ pub(super) fn show(
         }
         if skipped_count > 0 {
             let message = if succeeded == 0 && failed_count == 0 {
-                format!(
-                    "{skipped_count} uninstall(s) were skipped. No applications were uninstalled; leftovers were not scanned."
+                i18n::fill(
+                    lang,
+                    TextKey::WizardRunningUninstallSWereSkippedNoApplicationsWere,
+                    &[("skipped_count", &skipped_count.to_string())],
                 )
             } else {
-                format!("{skipped_count} uninstall(s) were skipped.")
+                i18n::fill(
+                    lang,
+                    TextKey::WizardRunningUninstallSWereSkipped,
+                    &[("skipped_count", &skipped_count.to_string())],
+                )
             };
             notice(ui, Tone::Warning, &message);
             ui.add_space(4.0);
@@ -287,20 +370,26 @@ pub(super) fn show(
                 for result in wizard.skipped_results() {
                     ui.add(
                         egui::Label::new(
-                            RichText::new(format!(
-                                "{} — {}",
-                                result.display_name,
-                                result.message.as_deref().unwrap_or("skipped")
+                            RichText::new(i18n::fill(
+                                lang,
+                                TextKey::TreemapText,
+                                &[
+                                    ("name", &(result.display_name).to_string()),
+                                    ("0", (result.message.as_deref().unwrap_or("skipped"))),
+                                ],
                             ))
                             .size(12.0)
                             .color(tokens.text_muted),
                         )
                         .truncate(),
                     )
-                    .on_hover_text(format!(
-                        "{} — {}",
-                        result.display_name,
-                        result.message.as_deref().unwrap_or("skipped")
+                    .on_hover_text(i18n::fill(
+                        lang,
+                        TextKey::TreemapText,
+                        &[
+                            ("name", &(result.display_name).to_string()),
+                            ("0", (result.message.as_deref().unwrap_or("skipped"))),
+                        ],
                     ));
                 }
             });
@@ -310,7 +399,10 @@ pub(super) fn show(
             notice(
                 ui,
                 Tone::Warning,
-                "No applications were uninstalled; leftovers were not scanned.",
+                i18n::t(
+                    lang,
+                    TextKey::WizardRunningNoApplicationsWereUninstalledLeftoversWereNot,
+                ),
             );
             ui.add_space(6.0);
         }
@@ -318,7 +410,8 @@ pub(super) fn show(
             && (!wizard.leftovers.is_empty() || !wizard.leftover_failures.is_empty());
         action_row(ui, |ui| {
             if leftovers_ready {
-                let review = primary_button(ui, "Review leftovers");
+                let review =
+                    primary_button(ui, i18n::t(lang, TextKey::WizardRunningReviewLeftovers));
                 if review.clicked() {
                     record_advance(ui, &review);
                     wizard.step = WizardStep::Leftovers;
@@ -326,13 +419,13 @@ pub(super) fn show(
             }
             // Footer order is primary, secondary, ghost from the right edge in.
             if !dead_failed.is_empty() {
-                let label = dead_action_label(dead_failed.len());
+                let label = dead_action_label(dead_failed.len(), lang);
                 if secondary_button(ui, label).clicked() {
                     wizard.close();
                     remove_dead = Some(dead_failed);
                 }
             }
-            if ghost_button(ui, "Close").clicked() {
+            if ghost_button(ui, i18n::t(lang, TextKey::CommonClose)).clicked() {
                 wizard.close();
             }
         });
@@ -348,18 +441,21 @@ pub(super) fn show(
             ui.set_min_width(ui.available_width());
             ui.horizontal(|ui| {
                 ui.label(
-                    RichText::new("Live log")
+                    RichText::new(i18n::t(lang, TextKey::WizardRunningLiveLog))
                         .size(11.0)
                         .color(tokens.text_muted),
                 );
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     let copy = ui
                         .add_enabled_ui(!wizard.log.visible().is_empty(), |ui| {
-                            ghost_button(ui, "Copy log")
+                            ghost_button(ui, i18n::t(lang, TextKey::WizardRunningCopyLog))
                         })
                         .inner;
                     if copy
-                        .on_hover_text("Copy the full uninstall log to the clipboard")
+                        .on_hover_text(i18n::t(
+                            lang,
+                            TextKey::WizardRunningCopyTheFullUninstallLogToThe,
+                        ))
                         .clicked()
                     {
                         ui.ctx().copy_text(wizard.log.export());
@@ -368,7 +464,11 @@ pub(super) fn show(
                     if let Some(copied_at) = wizard.log_copied_at {
                         let elapsed = copied_at.elapsed();
                         if elapsed < LOG_COPY_CONFIRMATION {
-                            ui.label(RichText::new("Copied").size(11.0).color(tokens.success));
+                            ui.label(
+                                RichText::new(i18n::t(lang, TextKey::WizardRunningCopied))
+                                    .size(11.0)
+                                    .color(tokens.success),
+                            );
                             ui.ctx()
                                 .request_repaint_after(LOG_COPY_CONFIRMATION - elapsed);
                         } else {
@@ -380,9 +480,10 @@ pub(super) fn show(
             ui.add_space(2.0);
             let lines = wizard.log.visible();
             if wizard.log.has_archive() {
-                ui.small(format!(
-                    "Latest {} messages. Copy log includes earlier messages.",
-                    lines.len()
+                ui.small(i18n::fill(
+                    lang,
+                    TextKey::WizardRunningLatestMessagesCopyLogIncludesEarlierMessages,
+                    &[("0", &(lines.len()).to_string())],
                 ));
             }
             ScrollArea::vertical()
@@ -416,15 +517,15 @@ pub(super) fn show(
 
     if !wizard.results.is_empty() {
         ui.add_space(8.0);
-        results_card(ui, wizard);
+        results_card(ui, wizard, lang);
     }
     remove_dead
 }
 
-fn results_card(ui: &mut Ui, wizard: &WizardState) {
+fn results_card(ui: &mut Ui, wizard: &WizardState, lang: UiLanguage) {
     let tokens = *theme::tokens(ui);
     card(ui, |ui| {
-        section_title(ui, "Results");
+        section_title(ui, i18n::t(lang, TextKey::WizardRunningResults));
         ui.add_space(4.0);
         let spacing = 12.0;
         let column_width = ((ui.available_width() - spacing * 2.0) / 3.0).max(1.0);
@@ -440,16 +541,16 @@ fn results_card(ui: &mut Ui, wizard: &WizardState) {
                         .message
                         .as_deref()
                         .filter(|message| !message.is_empty())
-                        .unwrap_or_else(|| status_label(result.status));
+                        .unwrap_or_else(|| status_label(result.status, lang));
                     badge(
                         ui,
-                        status_label(result.status),
+                        status_label(result.status, lang),
                         status_tone(result.status),
                         tooltip,
                     );
                     ui.add(egui::Label::new(&result.display_name).truncate())
                         .on_hover_text(&result.display_name);
-                    let detail = result_detail(result);
+                    let detail = result_detail(result, lang);
                     let label = ui.add(
                         egui::Label::new(
                             RichText::new(&detail).size(11.0).color(tokens.text_muted),
@@ -468,6 +569,7 @@ fn results_card(ui: &mut Ui, wizard: &WizardState) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::i18n::UiLanguage;
 
     #[test]
     fn single_msi_shows_elapsed_time_without_implying_a_hang() {
@@ -478,17 +580,23 @@ mod tests {
             let mut wizard = WizardState::default();
             wizard.open(vec![AppEntry::new("demo", "Example Agent", AppSource::Msi)]);
             wizard.begin_options();
-            wizard.start();
-            wizard.apply_event(QueueEvent::Started {
-                total: 1,
-                dry_run: false,
-            });
-            wizard.apply_event(QueueEvent::AppStarted {
-                app_id: "demo".into(),
-                display_name: "Example Agent".into(),
-                attempt: 1,
-                command: "msiexec.exe /x {EXAMPLE} /qn".into(),
-            });
+            wizard.start(UiLanguage::En);
+            wizard.apply_event(
+                QueueEvent::Started {
+                    total: 1,
+                    dry_run: false,
+                },
+                UiLanguage::En,
+            );
+            wizard.apply_event(
+                QueueEvent::AppStarted {
+                    app_id: "demo".into(),
+                    display_name: "Example Agent".into(),
+                    attempt: 1,
+                    command: "msiexec.exe /x {EXAMPLE} /qn".into(),
+                },
+                UiLanguage::En,
+            );
             let (tx, rx) = std::sync::mpsc::channel();
             let ctx = egui::Context::default();
             crate::theme::install_fonts(&ctx);
@@ -503,7 +611,7 @@ mod tests {
                     ..Default::default()
                 };
                 let frame = ctx.run_ui(input, |ui| {
-                    let _ = show(ui, &mut wizard, &tx, &BTreeSet::new());
+                    let _ = show(ui, &mut wizard, &tx, &BTreeSet::new(), UiLanguage::En);
                 });
                 texts(&frame.shapes)
             };
@@ -578,15 +686,21 @@ mod tests {
 
     #[test]
     fn result_detail_prints_a_plain_exit_code() {
-        assert_eq!(result_detail(&result(Some(3), None)), "exit 3");
-        assert_eq!(result_detail(&result(Some(0), None)), "exit 0");
+        assert_eq!(
+            result_detail(&result(Some(3), None), UiLanguage::En),
+            "exit 3"
+        );
+        assert_eq!(
+            result_detail(&result(Some(0), None), UiLanguage::En),
+            "exit 0"
+        );
     }
 
     #[test]
     fn result_detail_omits_a_missing_exit_code() {
-        assert_eq!(result_detail(&result(None, None)), "");
+        assert_eq!(result_detail(&result(None, None), UiLanguage::En), "");
         assert_eq!(
-            result_detail(&result(Some(3), Some("blocked by policy"))),
+            result_detail(&result(Some(3), Some("blocked by policy")), UiLanguage::En),
             "blocked by policy"
         );
     }
@@ -598,7 +712,7 @@ mod tests {
             AppEntry::new("one", "One", AppSource::Registry),
             AppEntry::new("two", "Two", AppSource::Registry),
         ]);
-        wizard.start();
+        wizard.start(UiLanguage::En);
         let ctx = egui::Context::default();
         crate::theme::install_fonts(&ctx);
         let (tx, rx) = std::sync::mpsc::channel();
@@ -613,7 +727,7 @@ mod tests {
                     ..Default::default()
                 },
                 |ui| {
-                    let _ = show(ui, &mut wizard, &tx, &BTreeSet::new());
+                    let _ = show(ui, &mut wizard, &tx, &BTreeSet::new(), UiLanguage::En);
                 },
             );
             crate::test_support::texts(&frame.shapes)
@@ -652,20 +766,29 @@ mod tests {
             AppSource::Registry,
         )]);
         wizard.begin_options();
-        wizard.start();
-        wizard.apply_event(rbu_core::QueueEvent::Started {
-            total: 1,
-            dry_run: false,
-        });
-        wizard.apply_event(rbu_core::QueueEvent::AppFinished {
-            result: result.clone(),
-        });
-        wizard.apply_event(rbu_core::QueueEvent::Finished {
-            summary: rbu_core::QueueSummary {
-                results: vec![result],
-                aborted: false,
+        wizard.start(UiLanguage::En);
+        wizard.apply_event(
+            rbu_core::QueueEvent::Started {
+                total: 1,
+                dry_run: false,
             },
-        });
+            UiLanguage::En,
+        );
+        wizard.apply_event(
+            rbu_core::QueueEvent::AppFinished {
+                result: result.clone(),
+            },
+            UiLanguage::En,
+        );
+        wizard.apply_event(
+            rbu_core::QueueEvent::Finished {
+                summary: rbu_core::QueueSummary {
+                    results: vec![result],
+                    aborted: false,
+                },
+            },
+            UiLanguage::En,
+        );
         wizard
     }
 
@@ -695,7 +818,14 @@ mod tests {
                 let (commands, _rx) = std::sync::mpsc::channel();
                 let shapes = paint(width, height, theme, |ui| {
                     ui.set_min_size(ui.available_size());
-                    crate::ui::wizard_ui::show(ui, &mut wizard, &commands, false, &BTreeSet::new());
+                    crate::ui::wizard_ui::show(
+                        ui,
+                        &mut wizard,
+                        &commands,
+                        false,
+                        &BTreeSet::new(),
+                        UiLanguage::En,
+                    );
                 });
                 let labels = texts(&shapes);
                 let results = labels
@@ -750,7 +880,14 @@ mod tests {
             let (commands, _rx) = std::sync::mpsc::channel();
             let labels = texts(&paint(960.0, 600.0, theme, |ui| {
                 ui.set_min_size(ui.available_size());
-                crate::ui::wizard_ui::show(ui, &mut wizard, &commands, false, &BTreeSet::new());
+                crate::ui::wizard_ui::show(
+                    ui,
+                    &mut wizard,
+                    &commands,
+                    false,
+                    &BTreeSet::new(),
+                    UiLanguage::En,
+                );
             }));
             assert!(
                 labels.iter().any(|(text, _)| text.contains("were skipped")),
@@ -771,7 +908,7 @@ mod tests {
     fn frame_probe_log_5000() {
         let mut wizard = WizardState::default();
         wizard.open(vec![AppEntry::new("one", "One", AppSource::Registry)]);
-        wizard.start();
+        wizard.start(UiLanguage::En);
         wizard.log.clear();
         for i in 0..5000 {
             wizard.log.push(format!("Completed operation {i}"));
@@ -789,7 +926,7 @@ mod tests {
                     ..Default::default()
                 },
                 |ui| {
-                    let _ = show(ui, &mut wizard, &tx, &BTreeSet::new());
+                    let _ = show(ui, &mut wizard, &tx, &BTreeSet::new(), UiLanguage::En);
                 },
             );
             frame.shapes.len()

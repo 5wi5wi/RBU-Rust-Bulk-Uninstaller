@@ -30,6 +30,7 @@ use rbu_core::{
     AppEntry, AppSource, CleanupStatus, ConfidenceLevel, QueueItemStatus, StartupEntry,
 };
 
+use crate::i18n::{self, TextKey, UiLanguage};
 use crate::state::filters::AppTag;
 use crate::theme;
 use crate::worker::icons::{edge_for_size, startup_icon_spec, IconCache, IconRequest};
@@ -351,6 +352,7 @@ pub fn app_icon(
 
 /// Startup entry icon: the entry's own executable, else the linked app's icon,
 /// else a file or command symbol when the target has no artwork.
+#[allow(clippy::too_many_arguments)]
 pub fn startup_icon(
     ui: &mut Ui,
     entry: &StartupEntry,
@@ -359,6 +361,7 @@ pub fn startup_icon(
     icons: &mut IconCache,
     requests: &Sender<IconRequest>,
     dim: bool,
+    lang: UiLanguage,
 ) {
     let edge = edge_for_size(size);
     if let Some(texture) = icons.texture(&entry.id, edge) {
@@ -366,7 +369,7 @@ pub fn startup_icon(
     } else if let Some(texture) = owner.and_then(|app| icons.texture(&app.id, edge)) {
         ui.add(egui::Image::new(texture).fit_to_exact_size(Vec2::splat(size)));
     } else {
-        startup_fallback(ui, entry, size, dim);
+        startup_fallback(ui, entry, size, dim, lang);
     }
     // Request both sources: a command whose own executable yields no icon still
     // picks up the owning app's icon once that texture arrives.
@@ -380,7 +383,7 @@ pub fn startup_icon(
     }
 }
 
-fn startup_fallback(ui: &mut Ui, entry: &StartupEntry, size: f32, dim: bool) {
+fn startup_fallback(ui: &mut Ui, entry: &StartupEntry, size: f32, dim: bool, lang: UiLanguage) {
     let (rect, response) = ui.allocate_exact_size(Vec2::splat(size), Sense::hover());
     let tokens = theme::tokens(ui);
     let missing = entry.missing_target.is_some();
@@ -404,12 +407,12 @@ fn startup_fallback(ui: &mut Ui, entry: &StartupEntry, size: f32, dim: bool) {
         );
         p.line_segment([pt(8., 8.), pt(12., 12.)], stroke);
         p.line_segment([pt(8., 12.), pt(12., 8.)], stroke);
-        response.on_hover_text("Target missing");
+        response.on_hover_text(i18n::t(lang, TextKey::CommonTargetMissing));
     } else {
         p.line_segment([pt(5., 6.), pt(9., 10.)], stroke);
         p.line_segment([pt(9., 10.), pt(5., 14.)], stroke);
         p.line_segment([pt(10., 14.), pt(15., 14.)], stroke);
-        response.on_hover_text("Startup command");
+        response.on_hover_text(i18n::t(lang, TextKey::CommonStartupCommand));
     }
 }
 
@@ -626,7 +629,7 @@ pub struct FilterBarOutput {
 
 /// Pinned, dismissible summary of every active filter. Rendered above the
 /// table so it stays visible when the sidebar is collapsed or scrolled away.
-pub fn active_filter_bar(ui: &mut Ui, labels: &[String]) -> FilterBarOutput {
+pub fn active_filter_bar(ui: &mut Ui, labels: &[String], lang: UiLanguage) -> FilterBarOutput {
     if labels.is_empty() {
         return FilterBarOutput::default();
     }
@@ -642,7 +645,7 @@ pub fn active_filter_bar(ui: &mut Ui, labels: &[String]) -> FilterBarOutput {
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing = Vec2::new(6.0, 4.0);
                 ui.label(
-                    RichText::new("Active filters")
+                    RichText::new(i18n::t(lang, TextKey::CommonActiveFilters))
                         .size(11.0)
                         .strong()
                         .color(tokens.text_muted),
@@ -655,18 +658,22 @@ pub fn active_filter_bar(ui: &mut Ui, labels: &[String]) -> FilterBarOutput {
                 for (index, label) in labels.iter().enumerate() {
                     if pill_button(
                         ui,
-                        &format!("{label}  ×"),
+                        &i18n::fill(lang, TextKey::CommonText, &[("label", &label.to_string())]),
                         colors,
                         false,
-                        &format!("Remove filter: {label}"),
+                        &i18n::fill(
+                            lang,
+                            TextKey::CommonRemoveFilter,
+                            &[("label", &label.to_string())],
+                        ),
                     )
                     .clicked()
                     {
                         output.dismissed = Some(index);
                     }
                 }
-                if ghost_button(ui, "Clear all")
-                    .on_hover_text("Clear every active filter")
+                if ghost_button(ui, i18n::t(lang, TextKey::CommonClearAll))
+                    .on_hover_text(i18n::t(lang, TextKey::CommonClearEveryActiveFilter))
                     .clicked()
                 {
                     output.clear_all = true;
@@ -1179,17 +1186,25 @@ pub fn certificate_tone(status: rbu_core::CertificateStatus) -> Tone {
 
 /// Tooltip for a certificate result, including signer identity and catalog
 /// provenance when available.
-pub fn certificate_tooltip(app: &AppEntry) -> String {
+pub fn certificate_tooltip(app: &AppEntry, lang: UiLanguage) -> String {
     use rbu_core::CertificateStatus;
     let mut tip = match app.certificate_status {
-        CertificateStatus::Valid => "Signed (offline — revocation not checked)",
-        CertificateStatus::ValidWithRevocation => "Signed — revocation checked",
-        CertificateStatus::Invalid => "The uninstaller signature is invalid",
-        CertificateStatus::Tampered => {
-            "The uninstaller was modified after it was signed (tampered)"
+        CertificateStatus::Valid => {
+            i18n::t(lang, TextKey::ViewModelSignedOfflineRevocationNotChecked)
         }
-        CertificateStatus::Unsigned => "The uninstaller is not code-signed",
-        CertificateStatus::Unchecked => "Authenticode status has not been checked yet",
+        CertificateStatus::ValidWithRevocation => {
+            i18n::t(lang, TextKey::ViewModelSignedRevocationChecked)
+        }
+        CertificateStatus::Invalid => {
+            i18n::t(lang, TextKey::CommonTheUninstallerSignatureIsInvalid)
+        }
+        CertificateStatus::Tampered => {
+            i18n::t(lang, TextKey::CommonTheUninstallerWasModifiedAfterItWas)
+        }
+        CertificateStatus::Unsigned => i18n::t(lang, TextKey::CommonTheUninstallerIsNotCodeSigned),
+        CertificateStatus::Unchecked => {
+            i18n::t(lang, TextKey::CommonAuthenticodeStatusHasNotBeenCheckedYet)
+        }
     }
     .to_owned();
     if let Some(signer) = app
@@ -1198,11 +1213,11 @@ pub fn certificate_tooltip(app: &AppEntry) -> String {
         .map(str::trim)
         .filter(|signer| !signer.is_empty())
     {
-        tip.push_str("\nSigner: ");
+        tip.push_str(i18n::t(lang, TextKey::CommonSigner));
         tip.push_str(signer);
     }
     if app.certificate_catalog_signed {
-        tip.push_str("\nVerified through a Windows catalog");
+        tip.push_str(i18n::t(lang, TextKey::CommonVerifiedThroughAWindowsCatalog));
     }
     tip
 }
@@ -1229,18 +1244,18 @@ pub fn status_tone(status: QueueItemStatus) -> Tone {
     }
 }
 
-pub fn status_label(status: QueueItemStatus) -> &'static str {
+pub fn status_label(status: QueueItemStatus, lang: UiLanguage) -> &'static str {
     match status {
-        QueueItemStatus::Pending => "Pending",
-        QueueItemStatus::Running => "Running",
-        QueueItemStatus::Succeeded => "Succeeded",
-        QueueItemStatus::Unconfirmed => "Removal unconfirmed",
-        QueueItemStatus::RebootRequired => "Reboot required",
-        QueueItemStatus::Failed => "Failed",
-        QueueItemStatus::TimedOut => "Timed out",
-        QueueItemStatus::Skipped => "Skipped",
-        QueueItemStatus::DryRun => "Dry run",
-        QueueItemStatus::Cancelled => "Cancelled",
+        QueueItemStatus::Pending => i18n::t(lang, TextKey::CommonPending),
+        QueueItemStatus::Running => i18n::t(lang, TextKey::CommonRunning),
+        QueueItemStatus::Succeeded => i18n::t(lang, TextKey::CommonSucceeded),
+        QueueItemStatus::Unconfirmed => i18n::t(lang, TextKey::CommonRemovalUnconfirmed),
+        QueueItemStatus::RebootRequired => i18n::t(lang, TextKey::CommonRebootRequired),
+        QueueItemStatus::Failed => i18n::t(lang, TextKey::CommonFailed),
+        QueueItemStatus::TimedOut => i18n::t(lang, TextKey::CommonTimedOut),
+        QueueItemStatus::Skipped => i18n::t(lang, TextKey::CommonSkipped),
+        QueueItemStatus::DryRun => i18n::t(lang, TextKey::CommonDryRun),
+        QueueItemStatus::Cancelled => i18n::t(lang, TextKey::CommonCancelled),
     }
 }
 
@@ -1264,21 +1279,22 @@ pub fn cleanup_status_tone(status: CleanupStatus) -> Tone {
     }
 }
 
-pub fn cleanup_status_label(status: CleanupStatus) -> &'static str {
+pub fn cleanup_status_label(status: CleanupStatus, lang: UiLanguage) -> &'static str {
     match status {
-        CleanupStatus::Cleaned => "Deleted",
-        CleanupStatus::Recycled => "Recycled",
-        CleanupStatus::Quarantined => "Quarantined",
-        CleanupStatus::ScheduledOnReboot => "Scheduled for reboot",
-        CleanupStatus::Skipped => "Skipped",
-        CleanupStatus::Failed => "Failed",
-        CleanupStatus::DryRun => "Dry run",
+        CleanupStatus::Cleaned => i18n::t(lang, TextKey::CommonDeleted),
+        CleanupStatus::Recycled => i18n::t(lang, TextKey::CommonRecycled),
+        CleanupStatus::Quarantined => i18n::t(lang, TextKey::CommonQuarantined),
+        CleanupStatus::ScheduledOnReboot => i18n::t(lang, TextKey::CommonScheduledForReboot),
+        CleanupStatus::Skipped => i18n::t(lang, TextKey::CommonSkipped),
+        CleanupStatus::Failed => i18n::t(lang, TextKey::CommonFailed),
+        CleanupStatus::DryRun => i18n::t(lang, TextKey::CommonDryRun),
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::i18n::UiLanguage;
     use crate::test_support::{paint, THEMES};
 
     /// Widths of the painted strokes in `color`, so a test can prove a ring or a
@@ -1604,7 +1620,7 @@ mod tests {
                     egui::Frame::new()
                         .inner_margin(Margin::symmetric(12, 10))
                         .show(ui, |ui| {
-                            let output = active_filter_bar(ui, &labels);
+                            let output = active_filter_bar(ui, &labels, UiLanguage::En);
                             assert_eq!(output, FilterBarOutput::default());
                         });
                 });
@@ -1642,7 +1658,7 @@ mod tests {
         let mut row = AppEntry::new("x", "Test", rbu_core::AppSource::Registry);
         row.certificate_status = CertificateStatus::Valid;
         assert_eq!(
-            super::certificate_tooltip(&row),
+            super::certificate_tooltip(&row, UiLanguage::En),
             "Signed (offline — revocation not checked)"
         );
         assert_eq!(
@@ -1650,16 +1666,16 @@ mod tests {
             Tone::Success
         );
         assert_eq!(
-            crate::state::view_model::certificate_label(row.certificate_status),
+            crate::state::view_model::certificate_label(row.certificate_status, UiLanguage::En),
             "Signed (offline — revocation not checked)"
         );
         row.certificate_status = CertificateStatus::ValidWithRevocation;
         assert_eq!(
-            super::certificate_tooltip(&row),
+            super::certificate_tooltip(&row, UiLanguage::En),
             "Signed — revocation checked"
         );
         assert_eq!(
-            crate::state::view_model::certificate_label(row.certificate_status),
+            crate::state::view_model::certificate_label(row.certificate_status, UiLanguage::En),
             "Signed — revocation checked"
         );
     }
@@ -1672,7 +1688,7 @@ mod tests {
         app.certificate_catalog_signed = true;
 
         assert_eq!(certificate_tone(app.certificate_status), Tone::Danger);
-        let tooltip = certificate_tooltip(&app);
+        let tooltip = certificate_tooltip(&app, UiLanguage::En);
         assert!(tooltip.contains("tampered"));
         assert!(tooltip.contains("Contoso Ltd"));
         assert!(tooltip.contains("catalog"));

@@ -2,6 +2,7 @@
 
 use egui::{Align, Id, Layout, RichText, ScrollArea, Stroke};
 
+use crate::i18n::{self, TextKey, UiLanguage};
 use crate::state::dead_registry::DeadRegistryState;
 use crate::state::view_model::format_size;
 use crate::theme;
@@ -15,6 +16,7 @@ pub fn show(
     commands: &std::sync::mpsc::Sender<GuiCommand>,
     elevated: bool,
     can_remove: bool,
+    lang: UiLanguage,
 ) -> (bool, Option<Vec<String>>) {
     if !state.open {
         return (false, None);
@@ -34,9 +36,9 @@ pub fn show(
             ui.set_width(460.0);
             ui.horizontal(|ui| {
                 let title = if state.targets.len() == 1 {
-                    "Remove dead registry entry"
+                    i18n::t(lang, TextKey::DeadRegistryRemoveDeadRegistryEntry)
                 } else {
-                    "Remove dead registry entries"
+                    i18n::t(lang, TextKey::DeadRegistryRemoveDeadRegistryEntries)
                 };
                 // Modal titles are 16 semibold, matching the update modal.
                 ui.label(theme::semibold(title, 16.0));
@@ -54,18 +56,19 @@ pub fn show(
                 .filter_map(|target| target.size_bytes)
                 .sum();
             let cleared = if total > 0 {
-                format!(
-                    "Windows reports {} for these entries. Removing the keys clears that footprint.",
-                    format_size(Some(total))
+                i18n::fill(
+                    lang,
+                    TextKey::DeadRegistryWindowsReportsForTheseEntriesRemovingThe,
+                    &[("0", &(format_size(Some(total))).to_string())],
                 )
             } else {
-                "Removing the keys clears these entries from installed-app lists.".into()
+                i18n::t(
+                    lang,
+                    TextKey::DeadRegistryRemovingTheKeysClearsTheseEntriesFrom,
+                )
+                .into()
             };
-            ui.label(
-                RichText::new(cleared)
-                    .size(12.0)
-                    .color(tokens.text_muted),
-            );
+            ui.label(RichText::new(cleared).size(12.0).color(tokens.text_muted));
             ui.add_space(8.0);
 
             // Recessed well: opaque border, radius 6. A well never sits directly on
@@ -77,28 +80,26 @@ pub fn show(
                 .inner_margin(egui::Margin::symmetric(10, 8))
                 .show(ui, |ui| {
                     ui.set_min_width(ui.available_width());
-                    ScrollArea::vertical()
-                        .max_height(180.0)
-                        .show(ui, |ui| {
-                            for target in &state.targets {
-                                ui.label(
-                                    RichText::new(&target.display_name)
-                                        .size(12.5)
-                                        .color(tokens.text),
-                                );
-                                ui.add(
-                                    egui::Label::new(
-                                        RichText::new(&target.key_path)
-                                            .monospace()
-                                            .size(11.5)
-                                            .color(tokens.text_muted),
-                                    )
-                                    .truncate(),
+                    ScrollArea::vertical().max_height(180.0).show(ui, |ui| {
+                        for target in &state.targets {
+                            ui.label(
+                                RichText::new(&target.display_name)
+                                    .size(12.5)
+                                    .color(tokens.text),
+                            );
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(&target.key_path)
+                                        .monospace()
+                                        .size(11.5)
+                                        .color(tokens.text_muted),
                                 )
-                                .on_hover_text(&target.key_path);
-                                ui.add_space(6.0);
-                            }
-                        });
+                                .truncate(),
+                            )
+                            .on_hover_text(&target.key_path);
+                            ui.add_space(6.0);
+                        }
+                    });
                 });
 
             let hklm = state.targets.iter().any(|target| target.requires_elevation);
@@ -107,27 +108,35 @@ pub fn show(
                 notice(
                     ui,
                     Tone::Warning,
-                    "Removing machine-wide HKLM registry entries requires Administrator privileges",
+                    i18n::t(
+                        lang,
+                        TextKey::DeadRegistryRemovingMachineWideHKLMRegistryEntriesRequires,
+                    ),
                 );
-                if secondary_button(ui, "Restart as admin").clicked() {
+                if secondary_button(ui, i18n::t(lang, TextKey::CommonRestartAsAdmin)).clicked() {
                     restart = true;
                 }
             }
 
-            if state.targets.iter().any(|target| target.install_location_exists) {
+            if state
+                .targets
+                .iter()
+                .any(|target| target.install_location_exists)
+            {
                 ui.add_space(6.0);
                 notice(
                     ui,
                     Tone::Neutral,
-                    "An install folder still exists. Only the registry key is removed; files are untouched.",
+                    i18n::t(lang, TextKey::DeadRegistryAnInstallFolderStillExistsOnlyThe),
                 );
             }
 
             ui.add_space(6.0);
             ui.label(
-                RichText::new(
-                    "A timestamped .reg backup is written to %LOCALAPPDATA%\\rbu\\backups\\ before the key is deleted.",
-                )
+                RichText::new(i18n::t(
+                    lang,
+                    TextKey::DeadRegistryATimestampedRegBackupIsWrittenTo,
+                ))
                 .size(11.5)
                 .color(tokens.text_muted),
             );
@@ -135,9 +144,12 @@ pub fn show(
             if state.busy {
                 ui.add_space(8.0);
                 ui.label(
-                    RichText::new("Removing entries and writing backups…")
-                        .size(12.0)
-                        .color(tokens.text_muted),
+                    RichText::new(i18n::t(
+                        lang,
+                        TextKey::DeadRegistryRemovingEntriesAndWritingBackups,
+                    ))
+                    .size(12.0)
+                    .color(tokens.text_muted),
                 );
             } else if let Some(results) = &state.results {
                 ui.add_space(8.0);
@@ -151,20 +163,33 @@ pub fn show(
                     } else {
                         Tone::Warning
                     },
-                    &format!("{removed} of {} entries removed.", results.len()),
+                    &i18n::fill(
+                        lang,
+                        TextKey::DeadRegistryOfEntriesRemoved,
+                        &[
+                            ("removed", &removed.to_string()),
+                            ("0", &results.len().to_string()),
+                        ],
+                    ),
                 );
                 for result in results.iter().filter(|result| result.error.is_some()) {
                     if let Some(error) = &result.error {
                         ui.label(
-                            RichText::new(format!("{}: {error}", result.display_name))
-                                .size(11.5)
-                                .color(tokens.danger),
+                            RichText::new(i18n::fill(
+                                lang,
+                                TextKey::DeadRegistryText,
+                                &[("0", &result.display_name), ("error", error)],
+                            ))
+                            .size(11.5)
+                            .color(tokens.danger),
                         );
                     }
                 }
                 if let Some(directory) = state.backup_dir() {
                     ui.add_space(6.0);
-                    if secondary_button(ui, "Open backup folder").clicked() {
+                    if secondary_button(ui, i18n::t(lang, TextKey::CommonOpenBackupFolder))
+                        .clicked()
+                    {
                         commands
                             .send(GuiCommand::OpenFolder { path: directory })
                             .ok();
@@ -184,14 +209,14 @@ pub fn show(
             ui.horizontal(|ui| {
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if state.results.is_some() {
-                        if ghost_button(ui, "Close").clicked() {
+                        if ghost_button(ui, i18n::t(lang, TextKey::CommonClose)).clicked() {
                             state.close();
                         }
                     } else {
                         let label = if state.targets.len() == 1 {
-                            "Remove entry"
+                            i18n::t(lang, TextKey::CommonRemoveEntry)
                         } else {
-                            "Remove entries"
+                            i18n::t(lang, TextKey::CommonRemoveEntries)
                         };
                         let enabled = (elevated || !hklm)
                             && can_remove
@@ -207,7 +232,9 @@ pub fn show(
                             }
                         }
                         if ui
-                            .add_enabled_ui(!state.busy, |ui| ghost_button(ui, "Cancel"))
+                            .add_enabled_ui(!state.busy, |ui| {
+                                ghost_button(ui, i18n::t(lang, TextKey::CommonCancel))
+                            })
                             .inner
                             .clicked()
                         {
@@ -227,6 +254,7 @@ pub fn show(
 #[cfg(test)]
 mod tests {
     use super::show;
+    use crate::i18n::UiLanguage;
     use crate::state::dead_registry::{DeadRegistryState, DeadRegistryTarget};
     use crate::test_support::{
         clipped_text, hairline_rects, is_opaque, paint, rects_with_radius, text_color, texts,
@@ -253,7 +281,7 @@ mod tests {
             state.begin(vec![target()]);
             let (commands, _rx) = mpsc::channel();
             let shapes = paint(900.0, 700.0, theme_setting, |ui| {
-                show(ui.ctx(), &mut state, &commands, true, true);
+                show(ui.ctx(), &mut state, &commands, true, true, UiLanguage::En);
             });
 
             let cards = rects_with_radius(&shapes, 8);

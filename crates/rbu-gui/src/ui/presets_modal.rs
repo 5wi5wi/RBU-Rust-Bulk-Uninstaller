@@ -5,6 +5,7 @@
 use egui::{Align, Context, Id, Layout, RichText};
 use rbu_core::{AppEntry, BculIgnoredRule, BculImportResult, PresetResolution, RbulPreset};
 
+use crate::i18n::{self, TextKey, UiLanguage};
 use crate::theme;
 use crate::ui::{modal, notice, primary_button, secondary_button, section_title, Tone};
 
@@ -84,7 +85,12 @@ impl PresetModalState {
 }
 
 /// Renders the preset review modal. Returns `apply` only on explicit confirm.
-pub fn show(ctx: &Context, state: &mut PresetModalState, apps: &[AppEntry]) -> PresetModalOutput {
+pub fn show(
+    ctx: &Context,
+    state: &mut PresetModalState,
+    apps: &[AppEntry],
+    lang: UiLanguage,
+) -> PresetModalOutput {
     if !state.open {
         return PresetModalOutput::default();
     }
@@ -114,7 +120,7 @@ pub fn show(ctx: &Context, state: &mut PresetModalState, apps: &[AppEntry]) -> P
     let keys = modal::show_with_keys(
         ctx,
         Id::new(PRESETS_MODAL_ID),
-        "Load preset",
+        i18n::t(lang, TextKey::PresetsLoadPreset),
         PRESETS_MODAL_WIDTH,
         false,
         false,
@@ -130,23 +136,32 @@ pub fn show(ctx: &Context, state: &mut PresetModalState, apps: &[AppEntry]) -> P
                 ui.add_space(6.0);
             }
             let summary = if is_bcul {
-                format!(
-                    "Bulk Crap Uninstaller list \u{00b7} {} matched installed app(s) \u{00b7} {} unmatched rule(s)",
-                    resolution.selected.len(),
-                    resolution.missing.len()
+                i18n::fill(
+                    lang,
+                    TextKey::PresetsBulkCrapUninstallerListMatchedUnmatched,
+                    &[
+                        ("matched", &resolution.selected.len().to_string()),
+                        ("unmatched", &resolution.missing.len().to_string()),
+                    ],
                 )
             } else if ambiguous_count > 0 {
-                format!(
-                    "{} app reference(s) in preset \u{00b7} {} matched installed app(s) \u{00b7} {} ambiguous",
-                    preset.apps.len(),
-                    resolution.selected.len(),
-                    ambiguous_count
+                i18n::fill(
+                    lang,
+                    TextKey::PresetsReferencesMatchedAmbiguous,
+                    &[
+                        ("references", &preset.apps.len().to_string()),
+                        ("matched", &resolution.selected.len().to_string()),
+                        ("ambiguous", &ambiguous_count.to_string()),
+                    ],
                 )
             } else {
-                format!(
-                    "{} app reference(s) in preset \u{00b7} {} matched installed app(s)",
-                    preset.apps.len(),
-                    resolution.selected.len()
+                i18n::fill(
+                    lang,
+                    TextKey::PresetsReferencesMatched,
+                    &[
+                        ("references", &preset.apps.len().to_string()),
+                        ("matched", &resolution.selected.len().to_string()),
+                    ],
                 )
             };
             ui.label(RichText::new(summary).size(12.0).color(tokens.text));
@@ -155,9 +170,10 @@ pub fn show(ctx: &Context, state: &mut PresetModalState, apps: &[AppEntry]) -> P
                 notice(
                     ui,
                     Tone::Neutral,
-                    &format!(
-                        "{} unsupported or command-targeting rule(s) were safely ignored. RBU only uses its own freshly discovered uninstall commands.",
-                        loaded.ignored_rules.len()
+                    &i18n::fill(
+                        lang,
+                        TextKey::PresetsUnsupportedOrCommandTargetingRuleSWere,
+                        &[("0", &(loaded.ignored_rules.len()).to_string())],
                     ),
                 );
             }
@@ -166,15 +182,16 @@ pub fn show(ctx: &Context, state: &mut PresetModalState, apps: &[AppEntry]) -> P
                 notice(
                     ui,
                     Tone::Warning,
-                    &format!(
-                        "{} preset app reference(s) matched multiple installed apps. They were left unselected; use an exact installed app id in the preset to choose one.",
-                        ambiguous_count
+                    &i18n::fill(
+                        lang,
+                        TextKey::PresetsPresetAppReferenceSMatchedMultipleInstalled,
+                        &[("0", &(ambiguous_count).to_string())],
                     ),
                 );
             }
             ui.add_space(8.0);
             if has_matches {
-                section_title(ui, "Matched apps");
+                section_title(ui, i18n::t(lang, TextKey::PresetsMatchedApps));
                 ui.add_space(4.0);
                 egui::ScrollArea::vertical()
                     .max_height(170.0)
@@ -185,9 +202,12 @@ pub fn show(ctx: &Context, state: &mut PresetModalState, apps: &[AppEntry]) -> P
                     });
             } else {
                 let no_match = if ambiguous_count > 0 {
-                    "No uniquely matched installed apps. Resolve the ambiguous references to select apps."
+                    i18n::t(
+                        lang,
+                        TextKey::PresetsNoUniquelyMatchedInstalledAppsResolveThe,
+                    )
                 } else {
-                    "No installed apps match this preset. Nothing will be selected."
+                    i18n::t(lang, TextKey::PresetsNoInstalledAppsMatchThisPresetNothing)
                 };
                 notice(ui, Tone::Warning, no_match);
             }
@@ -198,19 +218,30 @@ pub fn show(ctx: &Context, state: &mut PresetModalState, apps: &[AppEntry]) -> P
                     .max_height(180.0)
                     .show(ui, |ui| {
                         if !resolution.ambiguous.is_empty() {
-                            section_title(ui, "Ambiguous references");
+                            section_title(ui, i18n::t(lang, TextKey::PresetsAmbiguousReferences));
                             ui.add_space(4.0);
                             for ambiguous in &resolution.ambiguous {
                                 let name = ambiguous.reference.name.trim();
                                 let label = if name.is_empty() {
                                     ambiguous.reference.id.clone()
                                 } else {
-                                    format!("{} (preset id {})", name, ambiguous.reference.id)
+                                    i18n::fill(
+                                        lang,
+                                        TextKey::PresetsPresetId,
+                                        &[
+                                            ("0", (name)),
+                                            ("1", &(ambiguous.reference.id).to_string()),
+                                        ],
+                                    )
                                 };
                                 ui.label(
-                                    RichText::new(format!(
-                                        "{label}: {}",
-                                        ambiguous.candidate_ids.join(", ")
+                                    RichText::new(i18n::fill(
+                                        lang,
+                                        TextKey::PresetsText,
+                                        &[
+                                            ("label", &label),
+                                            ("0", &ambiguous.candidate_ids.join(", ")),
+                                        ],
                                     ))
                                     .size(11.5)
                                     .color(tokens.warning),
@@ -224,9 +255,9 @@ pub fn show(ctx: &Context, state: &mut PresetModalState, apps: &[AppEntry]) -> P
                             section_title(
                                 ui,
                                 if is_bcul {
-                                    "Unmatched rules"
+                                    i18n::t(lang, TextKey::PresetsUnmatchedRules)
                                 } else {
-                                    "Missing from this PC"
+                                    i18n::t(lang, TextKey::PresetsMissingFromThisPC)
                                 },
                             );
                             ui.add_space(4.0);
@@ -238,30 +269,36 @@ pub fn show(ctx: &Context, state: &mut PresetModalState, apps: &[AppEntry]) -> P
             }
             ui.add_space(10.0);
             ui.label(
-                RichText::new(
-                    "Applying selects the matched apps and updates view filters. It never starts an uninstall.",
-                )
+                RichText::new(i18n::t(
+                    lang,
+                    TextKey::PresetsApplyingSelectsTheMatchedAppsAndUpdates,
+                ))
                 .size(11.0)
                 .color(tokens.text_faint),
             );
             modal::footer(ui, |ui| {
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     let apply_button = ui
-                        .add_enabled_ui(has_matches, |ui| primary_button(ui, "Apply preset"))
+                        .add_enabled_ui(has_matches, |ui| {
+                            primary_button(ui, i18n::t(lang, TextKey::PresetsApplyPreset))
+                        })
                         .inner;
                     let apply_button = if has_matches {
                         apply_button
                     } else {
                         apply_button.on_disabled_hover_text(if ambiguous_count > 0 {
-                            "Resolve ambiguous preset entries before applying"
+                            i18n::t(
+                                lang,
+                                TextKey::PresetsResolveAmbiguousPresetEntriesBeforeApplying,
+                            )
                         } else {
-                            "No installed apps match this preset"
+                            i18n::t(lang, TextKey::PresetsNoInstalledAppsMatchThisPreset)
                         })
                     };
                     if apply_button.clicked() {
                         apply = true;
                     }
-                    if secondary_button(ui, "Cancel").clicked() {
+                    if secondary_button(ui, i18n::t(lang, TextKey::CommonCancel)).clicked() {
                         cancel = true;
                     }
                 });
@@ -287,6 +324,7 @@ pub fn show(ctx: &Context, state: &mut PresetModalState, apps: &[AppEntry]) -> P
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::i18n::UiLanguage;
     use crate::test_support::{paint, texts, THEMES};
     use rbu_core::{AppSource, PresetApp, PresetFilters};
 
@@ -336,7 +374,7 @@ mod tests {
                 loaded: Some(loaded()),
             };
             let shapes = paint(960.0, 720.0, theme, |ui| {
-                let _ = show(ui.ctx(), &mut state, &apps);
+                let _ = show(ui.ctx(), &mut state, &apps, UiLanguage::En);
             });
             let labels: Vec<String> = texts(&shapes).into_iter().map(|(text, _)| text).collect();
             for expected in [
@@ -373,7 +411,7 @@ mod tests {
         };
         let mut out = PresetModalOutput::default();
         let _ = ctx.run_ui(input, |ui| {
-            out = show(ui.ctx(), &mut state, &apps);
+            out = show(ui.ctx(), &mut state, &apps, UiLanguage::En);
         });
         assert!(out.apply.is_none(), "opening the modal must not apply");
         assert!(state.open);
@@ -420,7 +458,7 @@ mod tests {
                     }),
                 };
                 let shapes = paint(width, height, theme, |ui| {
-                    let _ = show(ui.ctx(), &mut state, &apps);
+                    let _ = show(ui.ctx(), &mut state, &apps, UiLanguage::En);
                 });
                 let labels = texts(&shapes);
                 let all = labels
@@ -483,7 +521,7 @@ mod tests {
                     })
                     .collect();
                 let shapes = paint(width, height, theme, |ui| {
-                    let _ = show(ui.ctx(), &mut state, &apps);
+                    let _ = show(ui.ctx(), &mut state, &apps, UiLanguage::En);
                 });
                 let labels = texts(&shapes);
                 for expected in ["Apply preset", "Cancel"] {
@@ -531,7 +569,7 @@ mod tests {
                 loaded: Some(loaded),
             };
             let shapes = paint(960.0, 600.0, theme, |ui| {
-                let _ = show(ui.ctx(), &mut state, &apps);
+                let _ = show(ui.ctx(), &mut state, &apps, UiLanguage::En);
             });
             let labels = texts(&shapes);
             let all = labels
@@ -590,7 +628,7 @@ mod tests {
                 .map(|index| format!("Missing Application With A Long Vendor Name {index:02}"))
                 .collect();
             let shapes = paint(960.0, 600.0, theme, |ui| {
-                let _ = show(ui.ctx(), &mut state, &apps);
+                let _ = show(ui.ctx(), &mut state, &apps, UiLanguage::En);
             });
             let labels = texts(&shapes);
             for expected in ["Apply preset", "Cancel"] {

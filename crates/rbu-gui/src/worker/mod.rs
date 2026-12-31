@@ -515,7 +515,7 @@ fn run_worker(
     let history_path = state_path.with_file_name(HISTORY_FILE);
     let mut warnings = runtime.warnings();
     warnings.extend(enrichment.warnings.iter().cloned());
-    let loaded_state = load_state(&state_path);
+    let loaded_state = load_state(&state_path, crate::i18n::UiLanguage::En);
     let mut protected_ids = loaded_state.state.protected_ids.clone();
     let portable_folders = loaded_state.state.custom_portable_folders.clone();
     runtime.set_junk_scan_depth(loaded_state.state.junk_scan_depth);
@@ -1119,7 +1119,10 @@ fn run_worker(
                             .map(|(name, reason)| {
                                 format!(
                                     "{name} ({})",
-                                    crate::state::view_model::force_ineligibility_label(*reason)
+                                    crate::state::view_model::force_ineligibility_label(
+                                        *reason,
+                                        crate::i18n::UiLanguage::En,
+                                    )
                                 )
                             })
                             .collect::<Vec<_>>()
@@ -1863,7 +1866,12 @@ fn run_worker(
                 let result = std::env::current_exe()
                     .map_err(|error| ElevationError::Failed(error.to_string()))
                     .and_then(|path| {
-                        restart::spawn_restart(&path, &state, runtime.elevation.as_ref())
+                        restart::spawn_restart(
+                            &path,
+                            &state,
+                            runtime.elevation.as_ref(),
+                            crate::i18n::UiLanguage::En,
+                        )
                     });
                 match result {
                     Ok(()) => emit(&ctx, &events, GuiEvent::ElevationStarted),
@@ -2114,7 +2122,9 @@ fn begin_enrichment_with_options(
 fn history_backup_cache(
     entries: &[UninstallHistoryEntry],
 ) -> BTreeMap<usize, crate::state::history::BackupFolder> {
-    history_backup_cache_with(entries, crate::state::history::inspect_backup_folder)
+    history_backup_cache_with(entries, |directory| {
+        crate::state::history::inspect_backup_folder(directory, crate::i18n::UiLanguage::En)
+    })
 }
 
 fn history_backup_cache_with(
@@ -2155,10 +2165,13 @@ fn history_backup_cache_with(
 }
 
 fn load_history_snapshot(ctx: &Context, events: &Sender<GuiEvent>, history_path: &Path) {
-    let history =
-        UninstallHistory::from_loaded(history_path.to_path_buf(), load_history(history_path));
+    let history = UninstallHistory::from_loaded(
+        history_path.to_path_buf(),
+        load_history(history_path, crate::i18n::UiLanguage::En),
+    );
     let backups = history_backup_cache(history.entries());
-    let quarantines = crate::state::history::quarantine_cache(history.entries());
+    let quarantines =
+        crate::state::history::quarantine_cache(history.entries(), crate::i18n::UiLanguage::En);
     emit(
         ctx,
         events,
@@ -2174,8 +2187,10 @@ fn append_history_entries(
     history_path: &Path,
     entries: Vec<UninstallHistoryEntry>,
 ) -> Result<(), String> {
-    let mut history =
-        UninstallHistory::from_loaded(history_path.to_path_buf(), load_history(history_path));
+    let mut history = UninstallHistory::from_loaded(
+        history_path.to_path_buf(),
+        load_history(history_path, crate::i18n::UiLanguage::En),
+    );
     history.record(entries)
 }
 
@@ -3125,6 +3140,7 @@ fn open_services() -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
+    use crate::i18n::UiLanguage;
     #[test]
     fn rescan_distinguishes_a_dead_key_from_a_reinstalled_or_pending_app() {
         use rbu_core::{
@@ -3389,7 +3405,7 @@ mod tests {
         let mut calls = 0;
         let mut inspect = |path: &Path| {
             calls += 1;
-            crate::state::history::inspect_backup_folder(path)
+            crate::state::history::inspect_backup_folder(path, UiLanguage::En)
         };
         assert_eq!(history_backup_cache_with(&entries, &mut inspect).len(), 100);
         std::fs::remove_file(file).unwrap();

@@ -4,6 +4,7 @@
 mod contents;
 
 use super::*;
+use crate::i18n::{self, TextKey, UiLanguage};
 use crate::state::wizard::LeftoverGroup;
 use rbu_core::JunkFailure;
 
@@ -19,7 +20,7 @@ enum ManualRequest {
     OpenServices,
 }
 
-fn search_heading(ui: &mut Ui, wizard: &mut WizardState) {
+fn search_heading(ui: &mut Ui, wizard: &mut WizardState, lang: UiLanguage) {
     let busy = wizard.is_busy();
     if wizard.finder_searched {
         ui.horizontal_wrapped(|ui| {
@@ -27,7 +28,8 @@ fn search_heading(ui: &mut Ui, wizard: &mut WizardState) {
                 wizard.finder_name.as_deref().unwrap_or_default(),
                 14.0,
             ));
-            if !busy && ghost_button(ui, "New search").clicked() {
+            if !busy && ghost_button(ui, i18n::t(lang, TextKey::WizardLeftoversNewSearch)).clicked()
+            {
                 let name = wizard.finder_name.take();
                 wizard.open_finder();
                 wizard.finder_name = name;
@@ -37,9 +39,9 @@ fn search_heading(ui: &mut Ui, wizard: &mut WizardState) {
 }
 
 /// Kept outside the scrolling tree so bulk actions are reachable at any depth.
-pub(super) fn toolbar(ui: &mut Ui, wizard: &mut WizardState) {
+pub(super) fn toolbar(ui: &mut Ui, wizard: &mut WizardState, lang: UiLanguage) {
     if wizard.finder_name.is_some() {
-        search_heading(ui, wizard);
+        search_heading(ui, wizard, lang);
         if !wizard.finder_searched {
             return;
         }
@@ -60,33 +62,40 @@ pub(super) fn toolbar(ui: &mut Ui, wizard: &mut WizardState) {
         }
         if ui
             .add_enabled_ui(can_select_more && !wizard.cleanup_pending, |ui| {
-                secondary_button(ui, "Select all")
+                secondary_button(ui, i18n::t(lang, TextKey::WizardLeftoversSelectAll))
             })
             .inner
-            .on_hover_text(
-                "Includes app data. Backups and Public launchers are selected separately.",
-            )
+            .on_hover_text(i18n::t(
+                lang,
+                TextKey::WizardLeftoversIncludesAppDataBackupsAndPublicLaunchers,
+            ))
             .on_disabled_hover_text(if wizard.cleanup_pending {
-                "Cleanup is in progress."
+                i18n::t(lang, TextKey::WizardLeftoversCleanupIsInProgress)
             } else if wizard.leftover_selected.is_empty() {
-                "No items are available for selection."
+                i18n::t(
+                    lang,
+                    TextKey::WizardLeftoversNoItemsAreAvailableForSelection,
+                )
             } else {
-                "All available items are selected."
+                i18n::t(lang, TextKey::WizardLeftoversAllAvailableItemsAreSelected)
             })
             .clicked()
         {
             wizard.select_all_leftovers();
         }
         if groups.contains_key(&LeftoverGroup::Likely)
-            && secondary_button(ui, "Select likely")
-                .on_hover_text("Select only likely leftovers. This clears all other selections.")
+            && secondary_button(ui, i18n::t(lang, TextKey::WizardLeftoversSelectLikely))
+                .on_hover_text(i18n::t(
+                    lang,
+                    TextKey::WizardLeftoversSelectOnlyLikelyLeftoversThisClearsAll,
+                ))
                 .clicked()
         {
             wizard.select_safe_leftovers();
         }
         if ui
             .add_enabled_ui(!wizard.leftover_selected.is_empty(), |ui| {
-                ghost_button(ui, "Clear")
+                ghost_button(ui, i18n::t(lang, TextKey::CommonClear))
             })
             .inner
             .clicked()
@@ -99,9 +108,9 @@ pub(super) fn toolbar(ui: &mut Ui, wizard: &mut WizardState) {
             .any(|c| c.contents.as_ref().is_some_and(|t| !t.entries.is_empty()))
         {
             let label = if wizard.trees_open {
-                "Collapse all"
+                i18n::t(lang, TextKey::WizardLeftoversCollapseAll)
             } else {
-                "Expand all"
+                i18n::t(lang, TextKey::WizardLeftoversExpandAll)
             };
             if ghost_button(ui, label).clicked() {
                 wizard.set_trees_open(!wizard.trees_open);
@@ -109,14 +118,15 @@ pub(super) fn toolbar(ui: &mut Ui, wizard: &mut WizardState) {
         }
         if has_risky {
             let label = if risky_unlocked {
-                "Lock risky items"
+                i18n::t(lang, TextKey::WizardLeftoversLockRiskyItems)
             } else {
-                "Unlock risky items"
+                i18n::t(lang, TextKey::WizardLeftoversUnlockRiskyItems)
             };
             if ghost_button(ui, label)
-                .on_hover_text(
-                    "Locking clears risky selections. Backups and Public launchers still require individual selection.",
-                )
+                .on_hover_text(i18n::t(
+                    lang,
+                    TextKey::WizardLeftoversLockingClearsRiskySelectionsBackupsAndPublic,
+                ))
                 .clicked()
             {
                 wizard.set_leftover_risky_unlocked(!risky_unlocked);
@@ -130,42 +140,71 @@ pub(super) fn toolbar(ui: &mut Ui, wizard: &mut WizardState) {
             .count();
         let unavailable = wizard.leftovers.len() - available;
         let (count, total, bytes) = wizard.selection_totals();
-        let mut summary = format!("{count} of {total} selected");
+        let mut summary = i18n::fill_raw(
+            lang,
+            TextKey::WizardLeftoversOfSelected,
+            &[("count", &count.to_string()), ("total", &total.to_string())],
+        );
         if count > 0 && bytes.is_some() {
             summary.push_str(&format!(" · {}", format_size(bytes)));
         }
         if unavailable > 0 {
-            summary.push_str(&format!(" · {unavailable} unavailable"));
+            summary.push_str(&i18n::fill_raw(
+                lang,
+                TextKey::WizardLeftoversUnavailable,
+                &[("unavailable", &unavailable.to_string())],
+            ));
         }
-        ui.label(RichText::new(summary).size(11.0).color(tokens.text_muted))
-            .on_hover_text("Logical file sizes can exceed space freed because of hard links and sparse files.");
+        ui.label(
+            RichText::new(i18n::display_text(lang, &summary))
+                .size(11.0)
+                .color(tokens.text_muted),
+        )
+        .on_hover_text(i18n::t(
+            lang,
+            TextKey::WizardLeftoversLogicalFileSizesCanExceedSpaceFreed,
+        ));
     });
     if wizard.leftover_risky_unlocked {
         ui.add_space(6.0);
         notice(
             ui,
             Tone::Danger,
-            "Risky items are unlocked. Review each reason before selecting. Locking clears risky selections.",
+            i18n::t(
+                lang,
+                TextKey::WizardLeftoversRiskyItemsAreUnlockedReviewEachReason,
+            ),
         );
     }
     ui.separator();
 }
 
 /// Returns true while no results list should be shown.
-fn finder(ui: &mut Ui, wizard: &mut WizardState, commands: &Sender<GuiCommand>) -> bool {
+fn finder(
+    ui: &mut Ui,
+    wizard: &mut WizardState,
+    commands: &Sender<GuiCommand>,
+    lang: UiLanguage,
+) -> bool {
     let tokens = *theme::tokens(ui);
     if wizard.leftovers.is_empty() {
-        search_heading(ui, wizard);
+        search_heading(ui, wizard, lang);
     }
     if !wizard.finder_searched {
-        ui.label("Enter the name of an app you already removed.");
-        ui.label("RBU checks app data, backups, launchers, registry entries and empty Task Scheduler folders.");
+        ui.label(i18n::t(
+            lang,
+            TextKey::WizardLeftoversEnterTheNameOfAnAppYou,
+        ));
+        ui.label(i18n::t(
+            lang,
+            TextKey::WizardLeftoversRBUChecksAppDataBackupsLaunchersRegistry,
+        ));
         ui.add_space(8.0);
         let depth = wizard.options.junk_scan_depth;
         let name = wizard.finder_name.as_mut().expect("finder open");
         let input = ui.add(
             egui::TextEdit::singleline(name)
-                .hint_text("App name")
+                .hint_text(i18n::t(lang, TextKey::WizardLeftoversAppName))
                 .desired_width(ui.available_width())
                 .char_limit(255),
         );
@@ -181,7 +220,9 @@ fn finder(ui: &mut Ui, wizard: &mut WizardState, commands: &Sender<GuiCommand>) 
         ui.add_space(8.0);
         action_row(ui, |ui| {
             let find = ui
-                .add_enabled_ui(ready, |ui| primary_button(ui, "Find leftovers"))
+                .add_enabled_ui(ready, |ui| {
+                    primary_button(ui, i18n::t(lang, TextKey::CommonFindLeftovers))
+                })
                 .inner;
             if ready && (enter || find.clicked()) {
                 if commands
@@ -195,10 +236,11 @@ fn finder(ui: &mut Ui, wizard: &mut WizardState, commands: &Sender<GuiCommand>) 
                     wizard.finder_searched = true;
                     wizard.error = None;
                 } else {
-                    wizard.error = Some("The scanner is unavailable.".into());
+                    wizard.error =
+                        Some(i18n::t(lang, TextKey::WizardLeftoversTheScannerIsUnavailable).into());
                 }
             }
-            if ghost_button(ui, "Close").clicked() {
+            if ghost_button(ui, i18n::t(lang, TextKey::CommonClose)).clicked() {
                 wizard.open = false;
             }
         });
@@ -207,17 +249,23 @@ fn finder(ui: &mut Ui, wizard: &mut WizardState, commands: &Sender<GuiCommand>) 
     if wizard.leftover_scanning {
         ui.horizontal(|ui| {
             ui.spinner();
-            ui.label("Checking folders and registrations…");
+            ui.label(i18n::t(
+                lang,
+                TextKey::WizardLeftoversCheckingFoldersAndRegistrations,
+            ));
         });
         return true;
     }
     if wizard.leftovers.is_empty() {
         if wizard.leftover_failures.is_empty() {
-            ui.label("No matching leftovers found in the locations checked.");
+            ui.label(i18n::t(
+                lang,
+                TextKey::WizardLeftoversNoMatchingLeftoversFoundInTheLocations,
+            ));
         } else {
-            failure_warning(ui, &wizard.leftover_failures, &tokens);
+            failure_warning(ui, &wizard.leftover_failures, &tokens, lang);
         }
-        if secondary_button(ui, "Close").clicked() {
+        if secondary_button(ui, i18n::t(lang, TextKey::CommonClose)).clicked() {
             wizard.close();
         }
         return true;
@@ -230,23 +278,28 @@ fn startup_rows(
     wizard: &mut WizardState,
     commands: &Sender<GuiCommand>,
     elevated: bool,
+    lang: UiLanguage,
 ) {
     if wizard.linked_startup.is_empty() {
         return;
     }
     card(ui, |ui| {
-        section_title(ui, "Startup entries");
-        ui.label(
-            "These entries still point to a missing app. Removing an entry stops future launches.",
-        );
+        section_title(ui, i18n::t(lang, TextKey::CommonStartupEntries));
+        ui.label(i18n::t(
+            lang,
+            TextKey::WizardLeftoversTheseEntriesStillPointToAMissing,
+        ));
         for entry in &wizard.linked_startup {
             let confirming = wizard.confirm_startup.as_ref() == Some(&entry.id);
             ui.horizontal_wrapped(|ui| {
                 ui.label(theme::semibold(&entry.name, 13.0));
                 ui.label(entry.source.label());
                 if entry.scope == rbu_core::StartupScope::Machine && !elevated {
-                    ui.label("Administrator required");
-                } else if !confirming && ghost_button(ui, "Remove entry…").clicked() {
+                    ui.label(i18n::t(lang, TextKey::WizardLeftoversAdministratorRequired));
+                } else if !confirming
+                    && ghost_button(ui, i18n::t(lang, TextKey::WizardLeftoversRemoveEntry))
+                        .clicked()
+                {
                     wizard.confirm_startup = Some(entry.id.clone());
                 }
             });
@@ -255,28 +308,41 @@ fn startup_rows(
             if confirming {
                 if entry.source == rbu_core::StartupSource::StartupFolder {
                     let file = rbu_win32::startup::startup_file(entry);
-                    ui.label(format!(
-                        "Permanently delete this Startup file or shortcut?\n{}",
-                        file.display()
+                    ui.label(i18n::fill(
+                        lang,
+                        TextKey::WizardLeftoversPermanentlyDeleteThisStartupFileOrShortcut,
+                        &[("0", &(file.display()).to_string())],
                     ));
                 } else {
-                    ui.label("Permanently remove this startup registration?");
+                    ui.label(i18n::t(
+                        lang,
+                        TextKey::WizardLeftoversPermanentlyRemoveThisStartupRegistration,
+                    ));
                 }
-                ui.label(
-                    "RBU saves a copy in %LOCALAPPDATA%\\rbu\\startup-backups first. A new scan clears file selections.",
-                );
+                ui.label(i18n::t(
+                    lang,
+                    TextKey::WizardLeftoversRBUSavesACopyInLOCALAPPDATABu,
+                ));
                 ui.horizontal(|ui| {
-                    if secondary_button(ui, "Cancel").clicked() {
+                    if secondary_button(ui, i18n::t(lang, TextKey::CommonCancel)).clicked() {
                         wizard.confirm_startup = None;
                     }
-                    if danger_button(ui, "Remove and scan").clicked() {
+                    if danger_button(ui, i18n::t(lang, TextKey::WizardLeftoversRemoveAndScan))
+                        .clicked()
+                    {
                         let command = GuiCommand::RemoveLinkedStartup {
                             entry: Box::new(entry.clone()),
                         };
                         if commands.send(command).is_ok() {
                             wizard.cleanup_pending = true;
                         } else {
-                            wizard.error = Some("The startup manager is unavailable.".into());
+                            wizard.error = Some(
+                                i18n::t(
+                                    lang,
+                                    TextKey::WizardLeftoversTheStartupManagerIsUnavailable,
+                                )
+                                .into(),
+                            );
                             wizard.confirm_startup = None;
                         }
                     }
@@ -292,9 +358,10 @@ pub(super) fn show(
     wizard: &mut WizardState,
     commands: &Sender<GuiCommand>,
     elevated: bool,
+    lang: UiLanguage,
 ) {
     let tokens = *theme::tokens(ui);
-    if wizard.finder_name.is_some() && finder(ui, wizard, commands) {
+    if wizard.finder_name.is_some() && finder(ui, wizard, commands, lang) {
         return;
     }
     let force = wizard.is_force();
@@ -305,7 +372,10 @@ pub(super) fn show(
         notice(
             ui,
             Tone::Danger,
-            "Force Uninstall run: the vendor uninstaller was skipped. Only detected leftover files, registry keys, and shortcuts are shown. Registry backups are mandatory.",
+            i18n::t(
+                lang,
+                TextKey::WizardLeftoversForceUninstallRunTheVendorUninstallerWas,
+            ),
         );
         ui.add_space(8.0);
     }
@@ -319,9 +389,15 @@ pub(super) fn show(
                 ui.spinner();
                 ui.label(
                     RichText::new(if wizard.startup_review.is_some() {
-                        "Checking launchers, app data and registrations…"
+                        i18n::t(
+                            lang,
+                            TextKey::WizardLeftoversCheckingLaunchersAppDataAndRegistrations,
+                        )
                     } else {
-                        "Checking files, folders, shortcuts and registry entries for removed apps…"
+                        i18n::t(
+                            lang,
+                            TextKey::WizardLeftoversCheckingFilesFoldersShortcutsAndRegistryEntries,
+                        )
                     })
                     .size(12.0)
                     .color(tokens.text_muted),
@@ -332,18 +408,21 @@ pub(super) fn show(
     }
 
     if wizard.startup_review.is_some() && !wizard.leftovers.is_empty() {
-        ui.label("Review the selected items before cleanup.");
+        ui.label(i18n::t(
+            lang,
+            TextKey::WizardLeftoversReviewTheSelectedItemsBeforeCleanup,
+        ));
         ui.add_space(6.0);
     }
     if wizard.cleanup_pending && wizard.confirm_startup.is_some() {
         ui.horizontal(|ui| {
             ui.spinner();
-            ui.label("Removing startup entry…");
+            ui.label(i18n::t(lang, TextKey::WizardLeftoversRemovingStartupEntry));
         });
         return;
     }
     ui.add_enabled_ui(!wizard.cleanup_pending, |ui| {
-        startup_rows(ui, wizard, commands, elevated)
+        startup_rows(ui, wizard, commands, elevated, lang)
     });
     if wizard.cleanup_pending && wizard.confirm_startup.is_some() {
         return;
@@ -353,15 +432,17 @@ pub(super) fn show(
         notice(
             ui,
             Tone::Warning,
-            &format!(
-                "{failed_count} uninstall(s) failed; leftovers only cover apps that uninstalled successfully."
+            &i18n::fill(
+                lang,
+                TextKey::WizardLeftoversUninstallSFailedLeftoversOnlyCoverApps,
+                &[("failed_count", &failed_count.to_string())],
             ),
         );
         for result in wizard.failed_results() {
             let exit = result
                 .exit_code
-                .map(|code| format!("exit {code}"))
-                .unwrap_or_else(|| "no exit code".into());
+                .map(|code| i18n::fill(lang, TextKey::CommonExit, &[("code", &code.to_string())]))
+                .unwrap_or_else(|| i18n::t(lang, TextKey::CommonNoExitCode).into());
             ui.label(
                 RichText::new(format!(
                     "{} — {} — {}",
@@ -382,33 +463,45 @@ pub(super) fn show(
             notice(
                 ui,
                 Tone::Warning,
-                "No apps uninstalled successfully, so leftovers were not scanned.",
+                i18n::t(
+                    lang,
+                    TextKey::WizardLeftoversNoAppsUninstalledSuccessfullySoLeftoversWere,
+                ),
             );
         } else if !wizard.leftover_failures.is_empty() {
-            failure_warning(ui, &wizard.leftover_failures, &tokens);
+            failure_warning(ui, &wizard.leftover_failures, &tokens, lang);
         } else if wizard.startup_review.is_some() {
-            ui.label("No matching leftovers found in the locations checked.");
+            ui.label(i18n::t(
+                lang,
+                TextKey::WizardLeftoversNoMatchingLeftoversFoundInTheLocations,
+            ));
         } else if !wizard.linked_startup.is_empty() {
-            ui.label("No other leftovers found.");
+            ui.label(i18n::t(lang, TextKey::WizardLeftoversNoOtherLeftoversFound));
         } else if wizard.has_failures() {
             notice(
                 ui,
                 Tone::Warning,
-                "No leftover candidates found for the apps that uninstalled successfully, but some uninstalls failed.",
+                i18n::t(
+                    lang,
+                    TextKey::WizardLeftoversNoLeftoverCandidatesFoundForTheApps,
+                ),
             );
         } else {
             notice(
                 ui,
                 Tone::Success,
-                "No matching files, folders or registry entries found in the locations checked.",
+                i18n::t(
+                    lang,
+                    TextKey::WizardLeftoversNoMatchingFilesFoldersOrRegistryEntries,
+                ),
             );
         }
         ui.add_space(8.0);
         action_row(ui, |ui| {
             if succeeded > 0 || wizard.startup_review.is_some() {
-                rescan_button(ui, wizard, commands);
+                rescan_button(ui, wizard, commands, lang);
             }
-            if primary_button(ui, "Close").clicked() {
+            if primary_button(ui, i18n::t(lang, TextKey::CommonClose)).clicked() {
                 wizard.close();
             }
         });
@@ -441,32 +534,50 @@ pub(super) fn show(
     let other = wizard.leftovers.len() - folders - registry_count;
     if wizard.finder_name.is_none() {
         ui.label(
-        RichText::new(format!(
-            "Top-level folders  {folders}     Registry entries  {registry_count}     Other items  {other}"
-        ))
-        .strong(),
-    );
+            RichText::new(i18n::fill(
+                lang,
+                TextKey::WizardLeftoversTopLevelFoldersRegistryEntriesOtherItems,
+                &[
+                    ("folders", &folders.to_string()),
+                    ("registry_count", &registry_count.to_string()),
+                    ("other", &other.to_string()),
+                ],
+            ))
+            .strong(),
+        );
     }
     if folders > 0 {
-        if let Some(summary) = folder_summary(&wizard.leftovers) {
+        if let Some(summary) = folder_summary(&wizard.leftovers, lang) {
             ui.label(theme::semibold(summary, 12.5));
         }
         let guidance = if wizard.finder_name.is_some() {
-            "Name matches can belong to other apps. Select items to clean. Uncheck anything you want to keep."
+            i18n::t(
+                lang,
+                TextKey::WizardLeftoversNameMatchesCanBelongToOtherApps,
+            )
         } else {
-            "Selecting a folder includes everything inside it. Uncheck anything you want to keep."
+            i18n::t(
+                lang,
+                TextKey::WizardLeftoversSelectingAFolderIncludesEverythingInsideIt,
+            )
         };
         ui.label(RichText::new(guidance).size(12.0).color(tokens.text_muted));
     }
     ui.add_space(6.0);
     if backup_registry && registry_count > 0 {
-        ui.label("RBU saves a .reg backup before removing selected registry entries.");
+        ui.label(i18n::t(
+            lang,
+            TextKey::WizardLeftoversRBUSavesARegBackupBeforeRemoving,
+        ));
     }
     if !backup_registry && registry_count > 0 {
         notice(
             ui,
             Tone::Warning,
-            "Registry cleanup is off. RBU will keep all leftover registry entries.",
+            i18n::t(
+                lang,
+                TextKey::WizardLeftoversRegistryCleanupIsOffRBUWillKeep,
+            ),
         );
         ui.add_space(8.0);
     }
@@ -479,16 +590,22 @@ pub(super) fn show(
                     ui,
                     can_schedule && wizard.leftover_delete_on_reboot,
                     false,
-                    "Schedule locked items for deletion on reboot",
+                    i18n::t(
+                        lang,
+                        TextKey::WizardLeftoversScheduleLockedItemsForDeletionOnReboot,
+                    ),
                 );
                 ui.label(
-                    RichText::new("Schedule locked items for deletion on reboot")
-                        .size(11.0)
-                        .color(if can_schedule {
-                            tokens.text
-                        } else {
-                            tokens.text_faint
-                        }),
+                    RichText::new(i18n::t(
+                        lang,
+                        TextKey::WizardLeftoversScheduleLockedItemsForDeletionOnReboot,
+                    ))
+                    .size(11.0)
+                    .color(if can_schedule {
+                        tokens.text
+                    } else {
+                        tokens.text_faint
+                    }),
                 );
                 checkbox
             })
@@ -496,18 +613,28 @@ pub(super) fn show(
         })
         .inner;
     let reboot_response = if can_schedule {
-        reboot_response.on_hover_text(
-            "If a selected leftover is locked by a running process, register it for deletion at the next reboot.",
-        )
+        reboot_response.on_hover_text(i18n::t(
+            lang,
+            TextKey::WizardLeftoversIfASelectedLeftoverIsLockedBy,
+        ))
     } else if elevated {
         let message = if wizard.finder_name.is_some() || wizard.startup_review.is_some() {
-            "Only available during leftover review after an uninstall."
+            i18n::t(
+                lang,
+                TextKey::WizardLeftoversOnlyAvailableDuringLeftoverReviewAfterAn,
+            )
         } else {
-            "Only available for complete selections after uninstall."
+            i18n::t(
+                lang,
+                TextKey::WizardLeftoversOnlyAvailableForCompleteSelectionsAfterUninstall,
+            )
         };
         reboot_response.on_disabled_hover_text(message)
     } else {
-        reboot_response.on_disabled_hover_text("Requires Administrator privileges")
+        reboot_response.on_disabled_hover_text(i18n::t(
+            lang,
+            TextKey::WizardLeftoversRequiresAdministratorPrivileges,
+        ))
     };
     if reboot_response.clicked() {
         wizard.leftover_delete_on_reboot = !wizard.leftover_delete_on_reboot;
@@ -520,23 +647,56 @@ pub(super) fn show(
     for (group, indices) in groups {
         card(ui, |ui| {
             let (label, tone) = match group {
-                LeftoverGroup::Likely => ("Likely leftovers", Tone::Accent),
-                LeftoverGroup::Registrations => ("Windows registrations", Tone::Accent),
-                LeftoverGroup::AppData => ("Review app data", Tone::Accent),
-                LeftoverGroup::Backups => ("Backups · select separately", Tone::Neutral),
-                LeftoverGroup::Public => ("Public launchers · select separately", Tone::Neutral),
-                LeftoverGroup::Uncertain => ("Check first", Tone::Warning),
-                LeftoverGroup::Risky if wizard.leftover_risky_unlocked => {
-                    ("Extra review · unlocked", Tone::Danger)
+                LeftoverGroup::Likely => (
+                    i18n::t(lang, TextKey::WizardLeftoversLikelyLeftovers),
+                    Tone::Accent,
+                ),
+                LeftoverGroup::Registrations => (
+                    i18n::t(lang, TextKey::WizardLeftoversWindowsRegistrations),
+                    Tone::Accent,
+                ),
+                LeftoverGroup::AppData => (
+                    i18n::t(lang, TextKey::WizardLeftoversReviewAppData),
+                    Tone::Accent,
+                ),
+                LeftoverGroup::Backups => (
+                    i18n::t(lang, TextKey::WizardLeftoversBackupsSelectSeparately),
+                    Tone::Neutral,
+                ),
+                LeftoverGroup::Public => (
+                    i18n::t(
+                        lang,
+                        TextKey::WizardLeftoversPublicLaunchersSelectSeparately,
+                    ),
+                    Tone::Neutral,
+                ),
+                LeftoverGroup::Uncertain => (
+                    i18n::t(lang, TextKey::WizardLeftoversCheckFirst),
+                    Tone::Warning,
+                ),
+                LeftoverGroup::Risky if wizard.leftover_risky_unlocked => (
+                    i18n::t(lang, TextKey::WizardLeftoversExtraReviewUnlocked),
+                    Tone::Danger,
+                ),
+                LeftoverGroup::Risky => (
+                    i18n::t(lang, TextKey::WizardLeftoversExtraReviewLocked),
+                    Tone::Danger,
+                ),
+                LeftoverGroup::Manual => (
+                    i18n::t(lang, TextKey::WizardLeftoversManualReview),
+                    Tone::Warning,
+                ),
+                LeftoverGroup::RegistryOff => (
+                    i18n::t(lang, TextKey::WizardLeftoversRegistryCleanupOff),
+                    Tone::Neutral,
+                ),
+                LeftoverGroup::Blocked => {
+                    (i18n::t(lang, TextKey::WizardLeftoversBlocked), Tone::Danger)
                 }
-                LeftoverGroup::Risky => ("Extra review · locked", Tone::Danger),
-                LeftoverGroup::Manual => ("Manual review", Tone::Warning),
-                LeftoverGroup::RegistryOff => ("Registry cleanup off", Tone::Neutral),
-                LeftoverGroup::Blocked => ("Blocked", Tone::Danger),
             };
             ui.horizontal(|ui| {
                 badge(ui, label, tone, label);
-                ui.label(theme::semibold(item_count(indices.len()), 12.0));
+                ui.label(theme::semibold(item_count(indices.len(), lang), 12.0));
             });
             ui.add_space(4.0);
             for (row, index) in indices.into_iter().enumerate() {
@@ -551,50 +711,67 @@ pub(super) fn show(
                 let reasons = candidate
                     .reasons
                     .iter()
-                    .map(|r| r.trim_end_matches('.'))
+                    .map(|r| localize_fixture_reason(lang, r.trim_end_matches('.')))
                     .collect::<Vec<_>>()
                     .join(". ");
                 let reasons = if reasons.is_empty() {
                     reasons
                 } else {
-                    format!("{reasons}.")
+                    i18n::fill(
+                        lang,
+                        TextKey::WizardLeftoversText,
+                        &[("reasons", &reasons.to_string())],
+                    )
                 };
                 ui.horizontal(|ui| {
-                        let response = ui
-                            .add_enabled_ui(selectable, |ui| {
-                                fluent_checkbox(ui, selected, wizard.partial.contains_key(&candidate.id), &location)
-                            })
-                            .inner;
-                        let response = if selectable {
-                            response
-                        } else if candidate.hard_blocked {
-                            response.on_disabled_hover_text(&reasons)
-                        } else if !backup_registry && candidate.kind.is_registry() {
-                            response.on_disabled_hover_text("Registry cleanup was turned off in Options.")
-                        } else if is_risky(candidate) {
-                            response.on_disabled_hover_text(
-                                "Risky item locked. Use \"Unlock risky items\" in the toolbar to select it.",
+                    let response = ui
+                        .add_enabled_ui(selectable, |ui| {
+                            fluent_checkbox(
+                                ui,
+                                selected,
+                                wizard.partial.contains_key(&candidate.id),
+                                &location,
                             )
-                        } else {
-                            response.on_disabled_hover_text(
-                                "This candidate is handled by its manual-review action.",
-                            )
-                        };
-                        if response.clicked() {
-                            toggled = Some(candidate.id.clone());
-                        }
-                        ui.add(egui::Label::new(theme::semibold(&location,12.5)).wrap())
-                            .on_hover_text(format!("{location}\n{reasons}"));
-                    });
+                        })
+                        .inner;
+                    let response = if selectable {
+                        response
+                    } else if candidate.hard_blocked {
+                        response.on_disabled_hover_text(&reasons)
+                    } else if !backup_registry && candidate.kind.is_registry() {
+                        response.on_disabled_hover_text(i18n::t(
+                            lang,
+                            TextKey::WizardLeftoversRegistryCleanupWasTurnedOffInOptions,
+                        ))
+                    } else if is_risky(candidate) {
+                        response.on_disabled_hover_text(i18n::t(
+                            lang,
+                            TextKey::WizardLeftoversRiskyItemLockedUseUnlockRiskyItems,
+                        ))
+                    } else {
+                        response.on_disabled_hover_text(i18n::t(
+                            lang,
+                            TextKey::WizardLeftoversThisCandidateIsHandledByItsManual,
+                        ))
+                    };
+                    if response.clicked() {
+                        toggled = Some(candidate.id.clone());
+                    }
+                    ui.add(egui::Label::new(theme::semibold(&location, 12.5)).wrap())
+                        .on_hover_text(format!("{location}\n{reasons}"));
+                });
                 ui.horizontal_top(|ui| {
                     ui.add_space(16.0 + ui.spacing().item_spacing.x);
                     ui.vertical(|ui| {
                         if !candidate.match_reason.trim().is_empty() {
                             ui.add(
                                 egui::Label::new(
-                                    RichText::new(candidate.match_reason.trim())
-                                        .size(11.5)
-                                        .color(tokens.text_muted),
+                                    RichText::new(localize_fixture_reason(
+                                        lang,
+                                        candidate.match_reason.trim(),
+                                    ))
+                                    .size(11.5)
+                                    .color(tokens.text_muted),
                                 )
                                 .wrap(),
                             );
@@ -616,13 +793,15 @@ pub(super) fn show(
                             )
                         {
                             if let Some(path) = &candidate.path {
-                                if ghost_button(ui, "Open folder").clicked() {
+                                if ghost_button(ui, i18n::t(lang, TextKey::CommonOpenFolder))
+                                    .clicked()
+                                {
                                     let _ = commands
                                         .send(GuiCommand::OpenFolder { path: path.clone() });
                                 }
                             }
                         }
-                        if let Some(i) = show_details(ui, candidate, &reasons, wizard) {
+                        if let Some(i) = show_details(ui, candidate, &reasons, wizard, lang) {
                             entry_toggle = Some((candidate.id.clone(), i));
                         }
                     });
@@ -630,7 +809,7 @@ pub(super) fn show(
                 // Services and scheduled tasks are never deleted
                 // automatically: the row carries the repair action instead.
                 if candidate.manual_only {
-                    manual_action_row(ui, wizard, candidate, elevated, &tokens, &mut pending);
+                    manual_action_row(ui, wizard, candidate, elevated, &tokens, &mut pending, lang);
                 }
             }
         });
@@ -638,7 +817,7 @@ pub(super) fn show(
     }
     if !wizard.leftover_failures.is_empty() {
         ui.add_space(2.0);
-        failure_warning(ui, &wizard.leftover_failures, &tokens);
+        failure_warning(ui, &wizard.leftover_failures, &tokens, lang);
     }
     if let Some((id, index)) = entry_toggle {
         wizard.toggle_entry(&id, index);
@@ -647,7 +826,7 @@ pub(super) fn show(
         wizard.toggle_leftover(&id);
     }
     for (candidate_id, request) in pending {
-        apply_manual_request(wizard, commands, &candidate_id, request);
+        apply_manual_request(wizard, commands, &candidate_id, request, lang);
     }
 
     let has_cleanable = wizard
@@ -663,21 +842,33 @@ pub(super) fn show(
             ui,
             Tone::Neutral,
             if all_hard_blocked {
-                "All remaining candidates are blocked. RBU cannot remove these items."
+                i18n::t(
+                    lang,
+                    TextKey::WizardLeftoversAllRemainingCandidatesAreBlockedRBUCannot,
+                )
             } else {
-                "Only blocked or manual-review candidates remain, so Clean is disabled; use the row actions above."
+                i18n::t(
+                    lang,
+                    TextKey::WizardLeftoversOnlyBlockedOrManualReviewCandidatesRemain,
+                )
             },
         );
     }
 }
 
-pub(super) fn rescan_button(ui: &mut Ui, wizard: &mut WizardState, commands: &Sender<GuiCommand>) {
+pub(super) fn rescan_button(
+    ui: &mut Ui,
+    wizard: &mut WizardState,
+    commands: &Sender<GuiCommand>,
+    lang: UiLanguage,
+) {
     if !wizard.cleanup_pending
         && !wizard.leftover_scanning
-        && ghost_button(ui, "Scan again")
-            .on_hover_text(
-                "Refresh leftovers and clear selections. The uninstaller will not run again.",
-            )
+        && ghost_button(ui, i18n::t(lang, TextKey::WizardLeftoversScanAgain))
+            .on_hover_text(i18n::t(
+                lang,
+                TextKey::WizardLeftoversRefreshLeftoversAndClearSelectionsTheUninstaller,
+            ))
             .clicked()
     {
         let command = match wizard.finder_name.clone() {
@@ -690,7 +881,8 @@ pub(super) fn rescan_button(ui: &mut Ui, wizard: &mut WizardState, commands: &Se
         if commands.send(command).is_ok() {
             wizard.request_leftover_rescan();
         } else {
-            wizard.error = Some("The scanner is unavailable.".into());
+            wizard.error =
+                Some(i18n::t(lang, TextKey::WizardLeftoversTheScannerIsUnavailable).into());
         }
     }
 }
@@ -707,6 +899,7 @@ pub(super) fn actions(
     wizard: &mut WizardState,
     commands: &Sender<GuiCommand>,
     elevated: bool,
+    lang: UiLanguage,
 ) {
     let tokens = *theme::tokens(ui);
     let backup_registry = wizard.registry_cleanup_enabled();
@@ -720,7 +913,14 @@ pub(super) fn actions(
         let (count, total, bytes) = wizard.selection_totals();
         let clean = ui
             .add_enabled_ui(!candidate_ids.is_empty() && !wizard.cleanup_pending, |ui| {
-                primary_button(ui, format!("Clean {}", item_count(count)))
+                primary_button(
+                    ui,
+                    i18n::fill(
+                        lang,
+                        TextKey::WizardLeftoversClean,
+                        &[("0", &item_count_raw(count, lang))],
+                    ),
+                )
             })
             .inner;
         if deliberate_click(ui, &clean)
@@ -745,29 +945,45 @@ pub(super) fn actions(
                 })
                 .is_err()
         {
-            wizard.on_cleanup_failure("The engine worker is not running".into());
+            wizard.on_cleanup_failure(
+                i18n::t(lang, TextKey::ActionsTheEngineWorkerIsNotRunning2).into(),
+            );
         }
         if wizard.cleanup_pending {
             ui.spinner();
             ui.label(
-                RichText::new("Cleaning selected leftovers…")
-                    .size(11.0)
-                    .color(tokens.text_muted),
+                RichText::new(i18n::t(
+                    lang,
+                    TextKey::WizardLeftoversCleaningSelectedLeftovers,
+                ))
+                .size(11.0)
+                .color(tokens.text_muted),
             );
         }
-        rescan_button(ui, wizard, commands);
+        rescan_button(ui, wizard, commands, lang);
         if ui
-            .add_enabled_ui(!wizard.cleanup_pending, |ui| ghost_button(ui, "Close"))
+            .add_enabled_ui(!wizard.cleanup_pending, |ui| {
+                ghost_button(ui, i18n::t(lang, TextKey::CommonClose))
+            })
             .inner
             .clicked()
         {
             wizard.close();
         }
         if !wizard.partial.is_empty() {
-            let mut summary = format!("{} kept", total - count);
+            let mut summary = i18n::fill_raw(
+                lang,
+                TextKey::WizardLeftoversKept,
+                &[("0", &(total - count).to_string())],
+            );
             if bytes.is_some() {
-                summary.push_str(&format!(" · {} logical size selected", format_size(bytes)));
+                summary.push_str(&i18n::fill_raw(
+                    lang,
+                    TextKey::WizardLeftoversLogicalSizeSelected,
+                    &[("0", &(format_size(bytes)).to_string())],
+                ));
             }
+            let summary = i18n::display_text(lang, &summary);
             ui.add(
                 egui::Label::new(RichText::new(&summary).size(11.5).color(tokens.text_muted))
                     .truncate(),
@@ -795,11 +1011,31 @@ fn location_text(candidate: &rbu_core::JunkCandidate) -> String {
     candidate.display.clone()
 }
 
-fn counted(n: u64, noun: &str) -> String {
-    format!("{n} {noun}{}", if n == 1 { "" } else { "s" })
+fn counted(lang: UiLanguage, n: u64, noun: i18n::NounKind) -> String {
+    i18n::fill(
+        lang,
+        TextKey::WizardLeftoversText2,
+        &[
+            ("n", &n.to_string()),
+            ("noun", i18n::noun(lang, n as usize, noun)),
+            ("0", ""),
+        ],
+    )
 }
 
-fn folder_summary(items: &[rbu_core::JunkCandidate]) -> Option<String> {
+fn counted_raw(lang: UiLanguage, n: u64, noun: i18n::NounKind) -> String {
+    i18n::fill_raw(
+        lang,
+        TextKey::WizardLeftoversText2,
+        &[
+            ("n", &n.to_string()),
+            ("noun", i18n::noun(lang, n as usize, noun)),
+            ("0", ""),
+        ],
+    )
+}
+
+fn folder_summary(items: &[rbu_core::JunkCandidate], lang: UiLanguage) -> Option<String> {
     use rbu_core::util::normalize_path_key;
     let mut roots = BTreeSet::new();
     let (mut files, mut folders, mut bytes) = (0u64, 0u64, 0u64);
@@ -823,44 +1059,108 @@ fn folder_summary(items: &[rbu_core::JunkCandidate]) -> Option<String> {
         bytes = bytes.saturating_add(c.size_bytes?);
     }
     (folders > 0).then(|| {
-        format!(
-            "{} in scanned folders   ·   {} · {} · {} logical size",
-            counted(files + folders, "item"),
-            counted(folders, "folder"),
-            counted(files, "file"),
-            format_size(Some(bytes))
+        i18n::fill(
+            lang,
+            TextKey::WizardLeftoversInScannedFoldersLogicalSize,
+            &[
+                (
+                    "0",
+                    &counted_raw(lang, files + folders, i18n::NounKind::Item),
+                ),
+                ("1", &counted_raw(lang, folders, i18n::NounKind::Folder)),
+                ("2", &counted_raw(lang, files, i18n::NounKind::File)),
+                ("3", &(format_size(Some(bytes))).to_string()),
+            ],
         )
     })
 }
 
-fn warning_summary(failures: &[JunkFailure]) -> &'static str {
+fn warning_summary(failures: &[JunkFailure], lang: UiLanguage) -> &'static str {
     if !failures.is_empty() && failures.iter().all(JunkFailure::requires_administrator) {
-        "Some machine-wide locations require administrator privileges to scan"
+        i18n::t(
+            lang,
+            TextKey::WizardLeftoversSomeMachineWideLocationsRequireAdministratorPrivileges,
+        )
     } else {
-        "Some leftover locations could not be scanned."
+        i18n::t(
+            lang,
+            TextKey::WizardLeftoversSomeLeftoverLocationsCouldNotBeScanned,
+        )
     }
 }
 
-fn warning_headline(failure: &JunkFailure) -> String {
+fn scan_warning_reason_label(
+    reason: rbu_core::ScanWarningReason,
+    lang: UiLanguage,
+) -> &'static str {
+    use rbu_core::ScanWarningReason::*;
+    i18n::t(
+        lang,
+        match reason {
+            RequiresAdministrator => TextKey::ScanWarningRequiresAdministrator,
+            AccessDenied => TextKey::ScanWarningAccessDenied,
+            IoError => TextKey::ScanWarningIoError,
+            Timeout => TextKey::ScanWarningTimeout,
+            ReparsePoint => TextKey::ScanWarningRedirectedFolderSkipped,
+            Changed => TextKey::ScanWarningChangedDuringScan,
+            Other => TextKey::ScanWarningScanFailed,
+        },
+    )
+}
+
+fn localize_fixture_reason(lang: UiLanguage, reason: &str) -> String {
+    match reason.trim_end_matches('.') {
+        "Folder name matches the removed application" => i18n::t(
+            lang,
+            TextKey::WizardLeftoversReasonFolderNameMatchesRemovedApplication,
+        )
+        .to_owned(),
+        "Inside a protected shared registration; review manually before removing" => i18n::t(
+            lang,
+            TextKey::WizardLeftoversReasonProtectedSharedRegistration,
+        )
+        .to_owned(),
+        _ => reason.to_owned(),
+    }
+}
+
+fn warning_headline(failure: &JunkFailure, lang: UiLanguage) -> String {
     let reason = failure
         .reason
-        .map(|reason| reason.label())
-        .unwrap_or("scan failed");
+        .map(|reason| scan_warning_reason_label(reason, lang))
+        .unwrap_or(i18n::t(lang, TextKey::WizardLeftoversScanFailed));
     match failure.scope.as_deref() {
-        Some(scope) => format!("{} ({scope}) — {reason}", failure.label),
-        None => format!("{} — {reason}", failure.label),
+        Some(scope) => i18n::fill(
+            lang,
+            TextKey::WizardLeftoversText3,
+            &[("0", &failure.label), ("scope", scope), ("reason", reason)],
+        ),
+        None => i18n::fill(
+            lang,
+            TextKey::WizardLeftoversText4,
+            &[("0", &failure.label), ("1", reason)],
+        ),
     }
 }
 
-fn failure_warning(ui: &mut Ui, failures: &[JunkFailure], tokens: &theme::Tokens) {
+fn failure_warning(
+    ui: &mut Ui,
+    failures: &[JunkFailure],
+    tokens: &theme::Tokens,
+    lang: UiLanguage,
+) {
     if failures.is_empty() {
         return;
     }
-    notice(ui, Tone::Warning, warning_summary(failures));
+    notice(ui, Tone::Warning, warning_summary(failures, lang));
     egui::CollapsingHeader::new(
-        RichText::new(format!("Details ({})", failures.len()))
-            .size(11.5)
-            .color(tokens.text),
+        RichText::new(i18n::fill(
+            lang,
+            TextKey::WizardLeftoversDetails,
+            &[("0", &(failures.len()).to_string())],
+        ))
+        .size(11.5)
+        .color(tokens.text),
     )
     .id_salt("leftover-scan-warning-details")
     .default_open(false)
@@ -869,13 +1169,16 @@ fn failure_warning(ui: &mut Ui, failures: &[JunkFailure], tokens: &theme::Tokens
         for failure in failures {
             ui.add(
                 egui::Label::new(
-                    RichText::new(warning_headline(failure))
+                    RichText::new(warning_headline(failure, lang))
                         .size(11.5)
                         .color(tokens.warning),
                 )
                 .wrap(),
             );
-            let reason = failure.reason.map(|reason| reason.label()).unwrap_or("");
+            let reason = failure
+                .reason
+                .map(|reason| scan_warning_reason_label(reason, lang))
+                .unwrap_or("");
             if !failure.message.is_empty() && !failure.message.eq_ignore_ascii_case(reason) {
                 ui.add(
                     egui::Label::new(
@@ -895,39 +1198,62 @@ fn show_details(
     candidate: &rbu_core::JunkCandidate,
     reasons: &str,
     wizard: &WizardState,
+    lang: UiLanguage,
 ) -> Option<usize> {
     let tokens = *theme::tokens(ui);
     if candidate.registration.is_some() {
         ui.add(egui::Label::new(RichText::new(reasons).size(12.0).color(tokens.text_muted)).wrap());
         return None;
     }
-    let mut details = candidate.kind.label().to_owned();
+    let mut details = super::junk_kind_label(candidate.kind, lang).to_owned();
     if let Some(tree) = &candidate.contents {
         if !tree.entries.is_empty() {
             if !reasons.is_empty() {
                 ui.label(RichText::new(reasons).color(tokens.text_muted).size(11.5));
             }
-            return contents::show(ui, candidate, tree, wizard);
+            return contents::show(ui, candidate, tree, wizard, lang);
         }
-        details.push_str(&format!(" · {}", counted(1 + tree.subfolders, "folder")));
+        details.push_str(&format!(
+            " · {}",
+            counted_raw(lang, 1 + tree.subfolders, i18n::NounKind::Folder)
+        ));
     }
     if let Some(n) = candidate.file_count {
-        details.push_str(&format!(" · {}", counted(n, "file")));
+        details.push_str(&format!(
+            " · {}",
+            counted_raw(lang, n, i18n::NounKind::File)
+        ));
     }
     if candidate.size_bytes.is_some() {
         details.push_str(&format!(" · {}", format_size(candidate.size_bytes)));
     } else if candidate.path.is_some() && !candidate.manual_only {
-        details.push_str(" · Size not measured");
+        details.push_str(i18n::raw_t(lang, TextKey::WizardLeftoversSizeNotMeasured));
     }
-    ui.label(RichText::new(details).size(11.5).color(tokens.text_muted));
+    ui.label(
+        RichText::new(i18n::display_text(lang, &details))
+            .size(11.5)
+            .color(tokens.text_muted),
+    );
     if !reasons.is_empty() {
         ui.add(egui::Label::new(RichText::new(reasons).size(12.0).color(tokens.text)).wrap());
     }
     None
 }
 
-fn item_count(n: usize) -> String {
-    format!("{n} item{}", if n == 1 { "" } else { "s" })
+fn item_count(n: usize, lang: UiLanguage) -> String {
+    i18n::fill(
+        lang,
+        TextKey::WizardLeftoversItem,
+        &[("n", &n.to_string()), ("0", if n == 1 { "" } else { "s" })],
+    )
+}
+
+fn item_count_raw(n: usize, lang: UiLanguage) -> String {
+    i18n::fill_raw(
+        lang,
+        TextKey::WizardLeftoversItem,
+        &[("n", &n.to_string()), ("0", if n == 1 { "" } else { "s" })],
+    )
 }
 
 /// Whether disabling a task must wait for elevation.
@@ -951,11 +1277,12 @@ fn manual_action_row(
     elevated: bool,
     tokens: &theme::Tokens,
     pending: &mut Vec<(String, ManualRequest)>,
+    lang: UiLanguage,
 ) {
     let action = wizard.manual_action(&candidate.id);
     ui.horizontal(|ui| {
         ui.add_space(24.0);
-        status_text(ui, &action, tokens);
+        status_text(ui, &action, tokens, lang);
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             match candidate.kind {
                 rbu_core::JunkKind::ScheduledTask => {
@@ -969,41 +1296,63 @@ fn manual_action_row(
                     // The label stays constant; the status line names the
                     // progress, so the row never reads as two different actions.
                     let response = ui
-                        .add_enabled_ui(enabled, |ui| secondary_button(ui, "Disable task"))
+                        .add_enabled_ui(enabled, |ui| {
+                            secondary_button(ui, i18n::t(lang, TextKey::WizardLeftoversDisableTask))
+                        })
                         .inner;
                     let response = if scope.is_none() {
                         if enabled {
-                            response.on_hover_text("The task's scope could not be determined")
+                            response.on_hover_text(i18n::t(
+                                lang,
+                                TextKey::WizardLeftoversTheTaskSScopeCouldNotBe,
+                            ))
                         } else {
-                            response
-                                .on_disabled_hover_text("The task's scope could not be determined")
+                            response.on_disabled_hover_text(i18n::t(
+                                lang,
+                                TextKey::WizardLeftoversTheTaskSScopeCouldNotBe,
+                            ))
                         }
                     } else if blocked {
-                        response.on_disabled_hover_text(
-                            "Restart RBU as administrator to disable a machine-wide task",
-                        )
+                        response.on_disabled_hover_text(i18n::t(
+                            lang,
+                            TextKey::WizardLeftoversRestartRBUAsAdministratorToDisableA,
+                        ))
                     } else {
-                        response.on_hover_text("Disable this task without deleting it")
+                        response.on_hover_text(i18n::t(
+                            lang,
+                            TextKey::WizardLeftoversDisableThisTaskWithoutDeletingIt,
+                        ))
                     };
                     if response.clicked() {
                         pending.push((candidate.id.clone(), ManualRequest::DisableTask));
                     }
                 }
                 rbu_core::JunkKind::Service => {
-                    if ghost_button(ui, "Open Services")
-                        .on_hover_text("Open the Windows Services console")
+                    if ghost_button(ui, i18n::t(lang, TextKey::WizardLeftoversOpenServices))
+                        .on_hover_text(i18n::t(
+                            lang,
+                            TextKey::WizardLeftoversOpenTheWindowsServicesConsole,
+                        ))
                         .clicked()
                     {
                         pending.push((candidate.id.clone(), ManualRequest::OpenServices));
                     }
                     let has_key = candidate.registry_key.is_some();
                     let response = ui
-                        .add_enabled_ui(has_key, |ui| secondary_button(ui, "Open in Regedit"))
+                        .add_enabled_ui(has_key, |ui| {
+                            secondary_button(ui, i18n::t(lang, TextKey::CommonOpenInRegedit))
+                        })
                         .inner;
                     let response = if has_key {
-                        response.on_hover_text("Jump to this service's registry key")
+                        response.on_hover_text(i18n::t(
+                            lang,
+                            TextKey::WizardLeftoversJumpToThisServiceSRegistryKey,
+                        ))
                     } else {
-                        response.on_disabled_hover_text("This candidate has no registry key")
+                        response.on_disabled_hover_text(i18n::t(
+                            lang,
+                            TextKey::WizardLeftoversThisCandidateHasNoRegistryKey,
+                        ))
                     };
                     if response.clicked() {
                         pending.push((candidate.id.clone(), ManualRequest::OpenRegedit));
@@ -1017,11 +1366,19 @@ fn manual_action_row(
 }
 
 /// One-line result of the row's last action; the full text stays in a tooltip.
-fn status_text(ui: &mut Ui, action: &crate::state::wizard::ManualAction, tokens: &theme::Tokens) {
+fn status_text(
+    ui: &mut Ui,
+    action: &crate::state::wizard::ManualAction,
+    tokens: &theme::Tokens,
+    lang: UiLanguage,
+) {
     use crate::state::wizard::ManualAction;
     let (text, color) = match action {
         ManualAction::Idle => return,
-        ManualAction::Busy => ("Disabling…", tokens.text_muted),
+        ManualAction::Busy => (
+            i18n::t(lang, TextKey::WizardLeftoversDisabling),
+            tokens.text_muted,
+        ),
         ManualAction::Done(message) => (message.as_str(), tokens.success),
         ManualAction::Failed(message) => (message.as_str(), tokens.danger),
     };
@@ -1038,6 +1395,7 @@ fn apply_manual_request(
     commands: &Sender<GuiCommand>,
     candidate_id: &str,
     request: ManualRequest,
+    lang: UiLanguage,
 ) {
     match request {
         ManualRequest::DisableTask => {
@@ -1052,7 +1410,11 @@ fn apply_manual_request(
             let Some(task_file) = task_file else {
                 wizard.finish_manual_action(
                     candidate_id,
-                    Err("The task definition file is unavailable.".to_owned()),
+                    Err(i18n::t(
+                        lang,
+                        TextKey::WizardLeftoversTheTaskDefinitionFileIsUnavailable,
+                    )
+                    .to_owned()),
                 );
                 return;
             };
@@ -1065,7 +1427,7 @@ fn apply_manual_request(
             {
                 wizard.finish_manual_action(
                     candidate_id,
-                    Err("The engine worker is not running".to_owned()),
+                    Err(i18n::t(lang, TextKey::ActionsTheEngineWorkerIsNotRunning2).to_owned()),
                 );
             }
         }
@@ -1080,13 +1442,17 @@ fn apply_manual_request(
                     let _ = commands.send(GuiCommand::OpenRegeditKey { key });
                 }
                 None => {
-                    wizard.error = Some("This candidate has no registry key".to_owned());
+                    wizard.error = Some(
+                        i18n::t(lang, TextKey::WizardLeftoversThisCandidateHasNoRegistryKey)
+                            .to_owned(),
+                    );
                 }
             }
         }
         ManualRequest::OpenServices => {
             if commands.send(GuiCommand::OpenServices).is_err() {
-                wizard.error = Some("The engine worker is not running".to_owned());
+                wizard.error =
+                    Some(i18n::t(lang, TextKey::ActionsTheEngineWorkerIsNotRunning2).to_owned());
             }
         }
     }
@@ -1095,6 +1461,7 @@ fn apply_manual_request(
 #[cfg(test)]
 mod tests {
     use super::{disable_task_blocked, show, warning_summary};
+    use crate::i18n::UiLanguage;
     use crate::state::settings::ThemeSetting;
     use crate::state::wizard::{sample_candidate, WizardState};
     use crate::test_support::{clipped_text, paint, texts, THEMES};
@@ -1147,10 +1514,10 @@ mod tests {
             },
             |ui| {
                 if !wizard.leftover_scanning && !wizard.leftovers.is_empty() {
-                    super::toolbar(ui, wizard);
+                    super::toolbar(ui, wizard, UiLanguage::En);
                 }
-                show(ui, wizard, commands, elevated);
-                super::actions(ui, wizard, commands, elevated);
+                show(ui, wizard, commands, elevated, UiLanguage::En);
+                super::actions(ui, wizard, commands, elevated, UiLanguage::En);
             },
         )
     }
@@ -1261,7 +1628,13 @@ mod tests {
         confidence: ConfidenceLevel,
         hard_blocked: bool,
     ) -> rbu_core::JunkCandidate {
-        let mut candidate = sample_candidate(id, JunkKind::InstallDirectory, confidence, false);
+        let mut candidate = sample_candidate(
+            id,
+            JunkKind::InstallDirectory,
+            confidence,
+            false,
+            UiLanguage::En,
+        );
         candidate.display = display.into();
         candidate.hard_blocked = hard_blocked;
         candidate.selected_by_default = confidence != ConfidenceLevel::Bad;
@@ -1307,16 +1680,19 @@ mod tests {
             ),
         ];
         assert_eq!(
-            warning_summary(&machine_failures),
+            warning_summary(&machine_failures, UiLanguage::En),
             "Some machine-wide locations require administrator privileges to scan"
         );
         assert_eq!(
-            warning_summary(&[JunkFailure::warning(
-                "Files",
-                "C:\\Example",
-                ScanWarningReason::IoError,
-                "disk error",
-            )]),
+            warning_summary(
+                &[JunkFailure::warning(
+                    "Files",
+                    "C:\\Example",
+                    ScanWarningReason::IoError,
+                    "disk error",
+                )],
+                UiLanguage::En
+            ),
             "Some leftover locations could not be scanned."
         );
 
@@ -1327,6 +1703,7 @@ mod tests {
                 JunkKind::InstallDirectory,
                 ConfidenceLevel::Good,
                 false,
+                UiLanguage::En,
             )],
             machine_failures,
         );
@@ -1374,6 +1751,7 @@ mod tests {
             JunkKind::AppDataDirectory,
             ConfidenceLevel::Questionable,
             false,
+            UiLanguage::En,
         );
         c.path = Some(r"C:\Local\Editor".into());
         c.requires_review = true;
@@ -1404,7 +1782,13 @@ mod tests {
             (roaming, ConfidenceLevel::Good, 8, 10, 39739),
             (local, ConfidenceLevel::Bad, 106, 18, 84058988),
         ] {
-            let mut c = sample_candidate(path, JunkKind::AppDataDirectory, level, false);
+            let mut c = sample_candidate(
+                path,
+                JunkKind::AppDataDirectory,
+                level,
+                false,
+                UiLanguage::En,
+            );
             c.requires_review = true;
             c.display = "Editor".into();
             c.path = Some(path.into());
@@ -1432,7 +1816,9 @@ mod tests {
         let mut nested = items[0].clone();
         nested.path = Some(std::path::Path::new(roaming).join("nested"));
         items.push(nested);
-        assert!(super::folder_summary(&items).unwrap().contains("144 items"));
+        assert!(super::folder_summary(&items, UiLanguage::En)
+            .unwrap()
+            .contains("144 items"));
         items.pop();
         let mut wizard = leftover_wizard(items);
         wizard.select_safe_leftovers();
@@ -1692,7 +2078,14 @@ mod tests {
                         ..Default::default()
                     },
                     |ui| {
-                        super::super::show(ui, &mut w, &commands, true, &Default::default());
+                        super::super::show(
+                            ui,
+                            &mut w,
+                            &commands,
+                            true,
+                            &Default::default(),
+                            UiLanguage::En,
+                        );
                     },
                 )
             };
@@ -1778,6 +2171,7 @@ mod tests {
             JunkKind::AppDataDirectory,
             ConfidenceLevel::Questionable,
             false,
+            UiLanguage::En,
         );
         local.requires_review = true;
         local.path = Some(r"C:\Local\Editor".into());
@@ -1810,12 +2204,19 @@ mod tests {
             path_candidate("ok", "Example", ConfidenceLevel::Good, false),
             path_candidate("risky", "Driver", ConfidenceLevel::Bad, false),
             path_candidate("blocked", "System", ConfidenceLevel::Bad, true),
-            sample_candidate("manual", JunkKind::Service, ConfidenceLevel::Good, true),
+            sample_candidate(
+                "manual",
+                JunkKind::Service,
+                ConfidenceLevel::Good,
+                true,
+                UiLanguage::En,
+            ),
             sample_candidate(
                 "reg",
                 JunkKind::AppRegistryKey,
                 ConfidenceLevel::Good,
                 false,
+                UiLanguage::En,
             ),
         ]);
         wizard.options.backup_registry = false;
@@ -2135,7 +2536,7 @@ mod tests {
                 let mut wizard = leftover_wizard(vec![candidate]);
                 let (commands, _received) = mpsc::channel();
                 let shapes = paint(width, height, theme_setting, |ui| {
-                    show(ui, &mut wizard, &commands, false);
+                    show(ui, &mut wizard, &commands, false, UiLanguage::En);
                 });
                 let labels = texts(&shapes);
                 assert!(

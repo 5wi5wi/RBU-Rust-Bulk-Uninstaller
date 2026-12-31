@@ -2,6 +2,7 @@
 //! states. Search and filters live in the collapsible left sidebar.
 
 use super::*;
+use crate::i18n::{self, TextKey, UiLanguage};
 use crate::ui::toolbar::{rescan_button, sidebar_toggle_button};
 
 /// What the command bar asked the view to apply after the paint.
@@ -14,7 +15,7 @@ pub(super) struct BarOutput {
     pub toggle_sidebar: bool,
 }
 
-pub(super) fn loading_card(ui: &mut Ui, tokens: &theme::Tokens) {
+pub(super) fn loading_card(ui: &mut Ui, tokens: &theme::Tokens, lang: UiLanguage) {
     egui::Frame::new()
         .fill(tokens.surface)
         .stroke(egui::Stroke::new(1.0, tokens.border))
@@ -25,7 +26,7 @@ pub(super) fn loading_card(ui: &mut Ui, tokens: &theme::Tokens) {
             ui.horizontal(|ui| {
                 ui.spinner();
                 ui.label(
-                    RichText::new("Loading startup entries…")
+                    RichText::new(i18n::t(lang, TextKey::CommonLoadingStartupEntries))
                         .size(12.0)
                         .color(tokens.text_muted),
                 );
@@ -38,6 +39,7 @@ pub(super) fn warnings(
     listing: &StartupListing,
     warning_ids: &BTreeSet<String>,
     tokens: &theme::Tokens,
+    lang: UiLanguage,
 ) -> bool {
     let missing: Vec<&StartupEntry> = listing
         .entries
@@ -56,10 +58,14 @@ pub(super) fn warnings(
         .show(ui, |ui| {
             ui.set_min_width(ui.available_width());
             egui::CollapsingHeader::new(
-                RichText::new(format!("Startup warnings ({total})"))
-                    .size(12.0)
-                    .strong()
-                    .color(tokens.warning),
+                RichText::new(i18n::fill(
+                    lang,
+                    TextKey::StartupChromeStartupWarnings,
+                    &[("total", &total.to_string())],
+                ))
+                .size(12.0)
+                .strong()
+                .color(tokens.warning),
             )
             .id_salt("startup-warnings")
             .default_open(false)
@@ -67,9 +73,16 @@ pub(super) fn warnings(
             .show(ui, |ui| {
                 for failure in &listing.failures {
                     ui.label(
-                        RichText::new(format!("{}: {}", failure.source.label(), failure.message))
-                            .size(12.0)
-                            .color(tokens.text),
+                        RichText::new(i18n::fill(
+                            lang,
+                            TextKey::EventsText,
+                            &[
+                                ("name", (failure.source.label())),
+                                ("0", &(failure.message).to_string()),
+                            ],
+                        ))
+                        .size(12.0)
+                        .color(tokens.text),
                     );
                 }
                 for entry in &missing {
@@ -78,10 +91,19 @@ pub(super) fn warnings(
                         .clone()
                         .or_else(|| rbu_core::util::exe_path_from_command(&entry.command));
                     let reason = match target {
-                        Some(path) => {
-                            format!("{}: target not found ({})", entry.name, path.display())
-                        }
-                        None => format!("{}: missing startup command", entry.name),
+                        Some(path) => i18n::fill(
+                            lang,
+                            TextKey::StartupChromeTargetNotFound,
+                            &[
+                                ("0", &(entry.name).to_string()),
+                                ("1", &(path.display()).to_string()),
+                            ],
+                        ),
+                        None => i18n::fill(
+                            lang,
+                            TextKey::StartupChromeMissingStartupCommand,
+                            &[("0", &(entry.name).to_string())],
+                        ),
                     };
                     ui.label(RichText::new(reason).size(12.0).color(tokens.text));
                 }
@@ -98,18 +120,19 @@ pub(super) fn toolbar(
     plan: &BulkPlan,
     sidebar_collapsed: bool,
     owner: Option<&str>,
+    lang: UiLanguage,
 ) -> BarOutput {
     let mut output = BarOutput::default();
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 6.0;
-        if sidebar_toggle_button(ui, sidebar_collapsed).clicked() {
+        if sidebar_toggle_button(ui, sidebar_collapsed, lang).clicked() {
             output.toggle_sidebar = true;
         }
-        action_cluster(ui, state, plan, owner, &mut output);
+        action_cluster(ui, state, plan, owner, &mut output, lang);
     });
 
     if plan.skipped > 0 {
-        elevation_notice(ui, plan, &mut output);
+        elevation_notice(ui, plan, &mut output, lang);
     }
     output
 }
@@ -120,17 +143,22 @@ fn action_cluster(
     plan: &BulkPlan,
     owner: Option<&str>,
     output: &mut BarOutput,
+    lang: UiLanguage,
 ) {
     let selected = state.selection.count();
     let busy = state.busy;
     let blocked = selected > 0 && plan.is_empty();
     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
         let label = if selected == 1 {
-            "Remove entry".to_owned()
+            i18n::t(lang, TextKey::CommonRemoveEntry).to_owned()
         } else if selected > 0 {
-            format!("Remove entries ({selected})")
+            i18n::fill(
+                lang,
+                TextKey::StartupChromeRemoveEntries,
+                &[("selected", &selected.to_string())],
+            )
         } else {
-            "Remove entries".to_owned()
+            i18n::t(lang, TextKey::CommonRemoveEntries).to_owned()
         };
         let delete = ui
             .add_enabled_ui(!busy && selected > 0 && !blocked, |ui| {
@@ -138,26 +166,30 @@ fn action_cluster(
             })
             .inner;
         let delete = if blocked {
-            delete.on_disabled_hover_text(MACHINE_ELEVATION_REASON)
+            delete.on_disabled_hover_text(machine_elevation_reason(lang))
         } else if selected == 0 {
-            delete.on_disabled_hover_text("Select startup entries to remove")
+            delete.on_disabled_hover_text(i18n::t(
+                lang,
+                TextKey::StartupChromeSelectStartupEntriesToRemove,
+            ))
         } else {
-            delete.on_hover_text(
-                "Review removal of startup entries without running an app uninstaller.",
-            )
+            delete.on_hover_text(i18n::t(
+                lang,
+                TextKey::StartupChromeReviewRemovalOfStartupEntriesWithoutRunning,
+            ))
         };
         if delete.clicked() {
             output.action = Some(BulkAction::Delete);
         }
 
         let rescan = ui
-            .add_enabled_ui(!state.loading, |ui| rescan_button(ui, state.loading))
+            .add_enabled_ui(!state.loading, |ui| rescan_button(ui, state.loading, lang))
             .inner;
         if rescan
             .on_hover_text(if state.loading {
-                "Reloading startup entries…"
+                i18n::t(lang, TextKey::StartupChromeReloadingStartupEntries)
             } else {
-                "Reload startup entries (F5)"
+                i18n::t(lang, TextKey::StartupChromeReloadStartupEntriesF5)
             })
             .clicked()
         {
@@ -167,10 +199,14 @@ fn action_cluster(
         if let Some(name) = owner {
             output.uninstall = ui
                 .add_enabled_ui(!busy && !state.loading, |ui| {
-                    secondary_button(ui, "Uninstall app…")
+                    secondary_button(ui, i18n::t(lang, TextKey::CommonUninstallApp))
                 })
                 .inner
-                .on_hover_text(format!("Review uninstalling {name}"))
+                .on_hover_text(i18n::fill(
+                    lang,
+                    TextKey::CommonReviewUninstalling,
+                    &[("0", name)],
+                ))
                 .clicked();
         }
 
@@ -178,18 +214,24 @@ fn action_cluster(
         // Applications Rescan.
         if selected > 0 {
             for (action, label) in [
-                (BulkAction::Disable, "Disable"),
-                (BulkAction::Enable, "Enable"),
+                (BulkAction::Disable, i18n::t(lang, TextKey::CommonDisable)),
+                (BulkAction::Enable, i18n::t(lang, TextKey::CommonEnable)),
             ] {
                 let button = ui
                     .add_enabled_ui(!busy && !blocked, |ui| secondary_button(ui, label))
                     .inner;
                 let button = if blocked {
-                    button.on_disabled_hover_text(MACHINE_ELEVATION_REASON)
+                    button.on_disabled_hover_text(machine_elevation_reason(lang))
                 } else {
                     button.on_hover_text(match action {
-                        BulkAction::Enable => "Start every selected entry with Windows",
-                        _ => "Stop every selected entry from starting with Windows",
+                        BulkAction::Enable => i18n::t(
+                            lang,
+                            TextKey::StartupChromeStartEverySelectedEntryWithWindows,
+                        ),
+                        _ => i18n::t(
+                            lang,
+                            TextKey::StartupChromeStopEverySelectedEntryFromStartingWith,
+                        ),
                     })
                 };
                 if button.clicked() {
@@ -201,12 +243,20 @@ fn action_cluster(
 }
 
 /// Compact administration notice under the bar, never a banner over the table.
-fn elevation_notice(ui: &mut Ui, plan: &BulkPlan, output: &mut BarOutput) {
+fn elevation_notice(ui: &mut Ui, plan: &BulkPlan, output: &mut BarOutput, lang: UiLanguage) {
     let tokens = *theme::tokens(ui);
     let text = if plan.skipped == 1 {
-        "1 machine-wide entry needs administrator".to_owned()
+        i18n::t(
+            lang,
+            TextKey::StartupChrome1MachineWideEntryNeedsAdministrator,
+        )
+        .to_owned()
     } else {
-        format!("{} machine-wide entries need administrator", plan.skipped)
+        i18n::fill(
+            lang,
+            TextKey::StartupChromeMachineWideEntriesNeedAdministrator,
+            &[("0", &(plan.skipped).to_string())],
+        )
     };
     ui.add_space(4.0);
     egui::Frame::new()
@@ -217,9 +267,12 @@ fn elevation_notice(ui: &mut Ui, plan: &BulkPlan, output: &mut BarOutput) {
         .show(ui, |ui| {
             ui.horizontal_wrapped(|ui| {
                 ui.label(RichText::new(text).size(11.5).color(tokens.warning))
-                    .on_hover_text(MACHINE_ELEVATION_REASON);
-                if ghost_button(ui, "Restart as admin")
-                    .on_hover_text("Relaunch RBU elevated to reach machine-wide entries")
+                    .on_hover_text(machine_elevation_reason(lang));
+                if ghost_button(ui, i18n::t(lang, TextKey::CommonRestartAsAdmin))
+                    .on_hover_text(i18n::t(
+                        lang,
+                        TextKey::StartupChromeRelaunchRBUElevatedToReachMachineWide,
+                    ))
                     .clicked()
                 {
                     output.restart_as_admin = true;
@@ -228,7 +281,12 @@ fn elevation_notice(ui: &mut Ui, plan: &BulkPlan, output: &mut BarOutput) {
         });
 }
 
-pub(super) fn filtered_empty(ui: &mut Ui, state: &mut StartupUiState, tokens: &theme::Tokens) {
+pub(super) fn filtered_empty(
+    ui: &mut Ui,
+    state: &mut StartupUiState,
+    tokens: &theme::Tokens,
+    lang: UiLanguage,
+) {
     let mut cleared = false;
     egui::Frame::new()
         .fill(tokens.surface)
@@ -240,15 +298,26 @@ pub(super) fn filtered_empty(ui: &mut Ui, state: &mut StartupUiState, tokens: &t
             ui.set_min_height(120.0);
             ui.vertical_centered(|ui| {
                 ui.add_space(18.0);
-                ui.label(theme::semibold("No startup entries match", 13.0));
+                ui.label(theme::semibold(
+                    i18n::t(lang, TextKey::StartupChromeNoStartupEntriesMatch),
+                    13.0,
+                ));
                 ui.add_space(2.0);
                 ui.label(
-                    RichText::new("Adjust the search or clear the filter chips.")
-                        .size(12.0)
-                        .color(tokens.text_muted),
+                    RichText::new(i18n::t(
+                        lang,
+                        TextKey::StartupChromeAdjustTheSearchOrClearTheFilter,
+                    ))
+                    .size(12.0)
+                    .color(tokens.text_muted),
                 );
                 ui.add_space(8.0);
-                if ghost_button(ui, "Clear search and filters").clicked() {
+                if ghost_button(
+                    ui,
+                    i18n::t(lang, TextKey::StartupChromeClearSearchAndFilters),
+                )
+                .clicked()
+                {
                     cleared = true;
                 }
             });
@@ -259,7 +328,7 @@ pub(super) fn filtered_empty(ui: &mut Ui, state: &mut StartupUiState, tokens: &t
     }
 }
 
-pub(super) fn empty_hint(ui: &mut Ui) {
+pub(super) fn empty_hint(ui: &mut Ui, lang: UiLanguage) {
     let tokens = *theme::tokens(ui);
     egui::Frame::new()
         .fill(tokens.surface)
@@ -271,12 +340,16 @@ pub(super) fn empty_hint(ui: &mut Ui) {
             ui.set_min_height(140.0);
             ui.vertical_centered(|ui| {
                 ui.add_space(24.0);
-                ui.label(theme::semibold("No startup entries found", 14.0));
+                ui.label(theme::semibold(
+                    i18n::t(lang, TextKey::StartupChromeNoStartupEntriesFound),
+                    14.0,
+                ));
                 ui.add_space(2.0);
                 ui.label(
-                    RichText::new(
-                        "No Run keys, Startup folder items, or scheduled tasks were found.",
-                    )
+                    RichText::new(i18n::t(
+                        lang,
+                        TextKey::StartupChromeNoRunKeysStartupFolderItemsOr,
+                    ))
                     .size(12.0)
                     .color(tokens.text_muted),
                 );

@@ -1,6 +1,7 @@
 //! Header row: the tri-state select-all box and one sortable, draggable button
 //! per visible column, sharing the painted 7x4 chevron with the Startup table.
 
+use crate::i18n::{self, TextKey, UiLanguage};
 use crate::state::table_prefs::{ColumnOrder, TableColumn};
 
 use super::columns::*;
@@ -42,6 +43,7 @@ pub(super) fn header(
     all_selected: bool,
     some_selected: bool,
     actions: &mut Vec<RowAction>,
+    lang: UiLanguage,
 ) -> (f32, egui::Response, Vec<(TableColumn, Rect)>) {
     header.col(|ui| {
         pad_checkbox(ui);
@@ -50,9 +52,9 @@ pub(super) fn header(
             all_selected,
             some_selected,
             if all_selected {
-                "Clear selection"
+                i18n::t(lang, TextKey::CommonClearSelection)
             } else {
-                "Select all shown applications"
+                i18n::t(lang, TextKey::TableHeaderSelectAllShownApplications)
             },
         );
         if response.clicked() {
@@ -68,7 +70,7 @@ pub(super) fn header(
     let mut column_rects = Vec::with_capacity(ordered.len());
     for (index, &column) in ordered.iter().enumerate() {
         let is_last = index + 1 == ordered.len();
-        let rect = sortable_header(header, column, sorted, ascending, is_last, actions);
+        let rect = sortable_header(header, column, sorted, ascending, is_last, actions, lang);
         column_rects.push((column, rect));
     }
 
@@ -84,6 +86,7 @@ fn sortable_header(
     ascending: bool,
     is_last: bool,
     actions: &mut Vec<RowAction>,
+    lang: UiLanguage,
 ) -> Rect {
     let mut cell_rect = Rect::NOTHING;
     header.col(|ui| {
@@ -116,7 +119,7 @@ fn sortable_header(
             Sense::drag(),
         );
 
-        let text = column.label();
+        let text = column.label(lang);
         let key = column.sort_key();
         let right_aligned = column.right_aligned();
         let active = current == key;
@@ -191,9 +194,17 @@ fn sortable_header(
         let any_active_drag = drag_state.as_ref().is_some_and(|drag| drag.active);
         if response
             .on_hover_text(if key == SortKey::Size {
-                "Sort by private disk use, including matched app data and caches. Shared files are excluded. ~ means estimated and ≥ means incomplete. Drag to reorder.".to_owned()
+                i18n::t(
+                    lang,
+                    TextKey::TableHeaderSortByPrivateDiskUseIncludingMatched,
+                )
+                .to_owned()
             } else {
-                format!("Sort by {text} · Drag to reorder")
+                i18n::fill(
+                    lang,
+                    TextKey::TableHeaderSortByDragToReorder,
+                    &[("text", text)],
+                )
             })
             .clicked()
             && !any_active_drag
@@ -214,6 +225,7 @@ pub(super) fn finish_column_drag(
     column_rects: &[(TableColumn, Rect)],
     current_order: ColumnOrder,
     actions: &mut Vec<RowAction>,
+    lang: UiLanguage,
 ) {
     let Some(mut drag) = load_drag(ui) else {
         return;
@@ -282,7 +294,7 @@ pub(super) fn finish_column_drag(
 
         // Floating pill ghost showing the dragged column's label.
         let font = FontId::new(11.0, theme::semibold_family());
-        let galley = painter.layout_no_wrap(drag.column.label().to_owned(), font, tokens.text);
+        let galley = painter.layout_no_wrap(drag.column.label(lang).to_owned(), font, tokens.text);
         let pill_width = galley.size().x + 18.0;
         let pill_height = 24.0;
         let pill_x = (x - pill_width * 0.5).clamp(

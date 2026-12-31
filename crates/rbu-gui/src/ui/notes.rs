@@ -2,6 +2,7 @@ use std::collections::BTreeSet;
 
 use egui::{Align, Context, Key, Layout, TextEdit};
 
+use crate::i18n::{self, TextKey, UiLanguage};
 use crate::state::filters::AppTag;
 use crate::theme;
 use crate::ui::{chip_toned, ghost_button, modal, primary_button, section_title, tag_tone};
@@ -18,6 +19,7 @@ pub struct NoteEditor {
 pub fn show(
     ctx: &Context,
     editor: &mut Option<NoteEditor>,
+    lang: UiLanguage,
 ) -> Option<(String, String, BTreeSet<AppTag>)> {
     let edit = editor.as_mut()?;
     let dark = ctx.style_of(ctx.theme()).visuals.dark_mode;
@@ -28,7 +30,7 @@ pub fn show(
     let keys = modal::show_with_keys(
         ctx,
         egui::Id::new("rbu-note-modal"),
-        "Custom note",
+        i18n::t(lang, TextKey::NotesCustomNote),
         460.0,
         true,
         false,
@@ -40,25 +42,26 @@ pub fn show(
                     .color(tokens.text_muted),
             );
             ui.add_space(10.0);
-            section_title(ui, "Note");
+            section_title(ui, i18n::t(lang, TextKey::NotesNote));
             ui.add_space(4.0);
             let response = ui.add(
                 TextEdit::multiline(&mut edit.text)
                     .desired_rows(6)
                     .desired_width(ui.available_width())
-                    .hint_text("Notes are stored by stable app id and survive rescans"),
+                    .hint_text(i18n::t(lang, TextKey::NotesNotesAreStoredByStableAppId)),
             );
             if edit.focus_pending {
                 response.request_focus();
                 edit.focus_pending = false;
             }
             ui.add_space(10.0);
-            section_title(ui, "Safety / bloatware tags");
+            section_title(ui, i18n::t(lang, TextKey::NotesSafetyBloatwareTags));
             ui.add_space(4.0);
             ui.label(
-                egui::RichText::new(
-                    "Local-only labels stored with this app; used by the sidebar filter.",
-                )
+                egui::RichText::new(i18n::t(
+                    lang,
+                    TextKey::NotesLocalOnlyLabelsStoredWithThisApp,
+                ))
                 .size(11.0)
                 .color(tokens.text_muted),
             );
@@ -70,8 +73,8 @@ pub fn show(
                         ui,
                         active,
                         tag_tone(tag),
-                        tag.label(),
-                        "Local tag saved with this app's note",
+                        tag.label(lang),
+                        i18n::t(lang, TextKey::NotesLocalTagSavedWithThisAppS),
                     );
                     if chip.clicked() {
                         if active {
@@ -87,10 +90,10 @@ pub fn show(
             }
             modal::footer(ui, |ui| {
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if primary_button(ui, "Save").clicked() {
+                    if primary_button(ui, i18n::t(lang, TextKey::NotesSave)).clicked() {
                         save = Some((edit.app_id.clone(), edit.text.clone(), edit.tags.clone()));
                     }
-                    if ghost_button(ui, "Cancel").clicked() {
+                    if ghost_button(ui, i18n::t(lang, TextKey::CommonCancel)).clicked() {
                         cancel = true;
                     }
                 });
@@ -113,6 +116,7 @@ pub fn show(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::i18n::UiLanguage;
     use crate::state::settings::ThemeSetting;
     use crate::test_support::{
         clipped_text, hairline_rects, is_opaque, paint, rects_with_radius, texts, THEMES,
@@ -130,7 +134,7 @@ mod tests {
                 focus_pending: false,
             });
             let shapes = paint(700.0, 700.0, theme, |ui| {
-                let _ = show(ui.ctx(), &mut editor);
+                let _ = show(ui.ctx(), &mut editor, UiLanguage::En);
             });
             let tokens = theme::tokens_for(theme == ThemeSetting::Dark);
             assert!(editor.is_some(), "painting must not dismiss the editor");
@@ -215,7 +219,7 @@ mod tests {
             ..Default::default()
         };
         let _ = ctx.run_ui(input, |ui| {
-            result = show(ui.ctx(), editor);
+            result = show(ui.ctx(), editor, UiLanguage::En);
         });
         result
     }

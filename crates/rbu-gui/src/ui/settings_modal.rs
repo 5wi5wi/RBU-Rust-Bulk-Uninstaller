@@ -7,6 +7,7 @@ use egui::{
 };
 use rbu_core::{JunkScanDepth, PortableFolderConfig};
 
+use crate::i18n::{self, TextKey, UiLanguage, ALL as ALL_LANGUAGES};
 use crate::state::settings::{SearchEngine, ThemeSetting};
 use crate::state::wizard::WizardPreferences;
 use crate::theme;
@@ -34,6 +35,7 @@ const NAV_ITEM_LEFT_PADDING: f32 = 12.0;
 pub struct SettingsModalOutput {
     pub dirty: bool,
     pub theme: ThemeSetting,
+    pub language: UiLanguage,
     pub preferences: WizardPreferences,
     pub classic_bcu_row_tint: bool,
     pub search_engine: SearchEngine,
@@ -72,12 +74,12 @@ impl SettingsCategory {
         Self::PortableHooks,
     ];
 
-    fn label(self) -> &'static str {
+    fn label(self, lang: UiLanguage) -> &'static str {
         match self {
-            Self::General => "General",
-            Self::Uninstall => "Uninstall",
-            Self::LeftoversSafety => "Leftovers & Safety",
-            Self::PortableHooks => "Portable & Hooks",
+            Self::General => i18n::t(lang, TextKey::SettingsGeneral),
+            Self::Uninstall => i18n::t(lang, TextKey::CommonUninstall),
+            Self::LeftoversSafety => i18n::t(lang, TextKey::SettingsLeftoversSafety),
+            Self::PortableHooks => i18n::t(lang, TextKey::SettingsPortableHooks),
         }
     }
 }
@@ -140,6 +142,7 @@ impl Drop for AreaFadeGuard {
 
 struct SettingsDraft {
     theme: ThemeSetting,
+    language: UiLanguage,
     preferences: WizardPreferences,
     classic_bcu_row_tint: bool,
     search_engine: SearchEngine,
@@ -157,12 +160,22 @@ fn hook_error(command: &str) -> Option<String> {
     rbu_core::validate_hook(Some(command), &rbu_core::RealFileSystem).err()
 }
 
-fn hook_warning(ui: &mut Ui, label: &str, command: &str, tokens: &crate::theme::Tokens) {
+fn hook_warning(
+    ui: &mut Ui,
+    label: &str,
+    command: &str,
+    tokens: &crate::theme::Tokens,
+    lang: UiLanguage,
+) {
     if let Some(error) = hook_error(command) {
         ui.label(
-            RichText::new(format!("{label}: {error}"))
-                .size(11.0)
-                .color(tokens.danger),
+            RichText::new(i18n::fill(
+                lang,
+                TextKey::SettingsText,
+                &[("label", label), ("error", &error.to_string())],
+            ))
+            .size(11.0)
+            .color(tokens.danger),
         );
     }
 }
@@ -233,25 +246,42 @@ fn show_general(
     elevated: bool,
     restart_as_admin: &mut bool,
     tokens: &crate::theme::Tokens,
+    lang: UiLanguage,
 ) {
     let palette = *tokens;
-    section_title(ui, "Appearance");
+    section_title(ui, i18n::t(lang, TextKey::SettingsAppearance));
     ui.add_space(6.0);
-    ui.label(RichText::new("Theme").size(12.0).color(palette.text));
+    ui.label(
+        RichText::new(i18n::t(lang, TextKey::CommonTheme))
+            .size(12.0)
+            .color(palette.text),
+    );
     ui.add_space(2.0);
     let mut selected_theme = draft.theme;
     ui.scope(|ui| {
         theme::style_combo_button(ui, palette);
         egui::ComboBox::from_id_salt("settings-theme")
-            .selected_text(theme_label(selected_theme))
+            .selected_text(theme_label(selected_theme, lang))
             .width(ui.available_width().clamp(140.0, 240.0))
             .popup_style(egui::style::StyleModifier::new(move |style| {
                 theme::style_combo_popup(style, palette)
             }))
             .show_ui(ui, |ui| {
-                ui.selectable_value(&mut selected_theme, ThemeSetting::System, "System");
-                ui.selectable_value(&mut selected_theme, ThemeSetting::Light, "Light");
-                ui.selectable_value(&mut selected_theme, ThemeSetting::Dark, "Dark");
+                ui.selectable_value(
+                    &mut selected_theme,
+                    ThemeSetting::System,
+                    i18n::t(lang, TextKey::CommonSystem),
+                );
+                ui.selectable_value(
+                    &mut selected_theme,
+                    ThemeSetting::Light,
+                    i18n::t(lang, TextKey::CommonLight),
+                );
+                ui.selectable_value(
+                    &mut selected_theme,
+                    ThemeSetting::Dark,
+                    i18n::t(lang, TextKey::CommonDark),
+                );
             });
     });
     if selected_theme != draft.theme {
@@ -260,26 +290,54 @@ fn show_general(
         ui.ctx().request_repaint();
     }
     ui.add_space(8.0);
+    ui.label(
+        RichText::new(i18n::t(lang, TextKey::SettingsLanguage))
+            .size(12.0)
+            .color(palette.text),
+    );
+    ui.add_space(2.0);
+    let mut selected_language = draft.language;
+    ui.scope(|ui| {
+        theme::style_combo_button(ui, palette);
+        egui::ComboBox::from_id_salt("settings-language")
+            .selected_text(selected_language.endonym())
+            .width(ui.available_width().clamp(140.0, 240.0))
+            .height(360.0)
+            .popup_style(egui::style::StyleModifier::new(move |style| {
+                theme::style_combo_popup(style, palette)
+            }))
+            .show_ui(ui, |ui| {
+                for &language in ALL_LANGUAGES {
+                    ui.selectable_value(&mut selected_language, language, language.endonym());
+                }
+            });
+    });
+    if selected_language != draft.language {
+        draft.language = selected_language;
+        *dirty = true;
+        ui.ctx().request_repaint();
+    }
+    ui.add_space(8.0);
     if toggle_row(
         ui,
         &mut draft.classic_bcu_row_tint,
-        "Classic BCU row tinting",
-        "Tint whole rows by status instead of only the left rail; off keeps the calm default.",
+        i18n::t(lang, TextKey::SettingsClassicBCURowTinting),
+        i18n::t(lang, TextKey::SettingsTintWholeRowsByStatusInsteadOf),
     ) {
         *dirty = true;
     }
     helper_text(
         ui,
-        "Tint whole rows by status instead of only the left rail; off keeps the calm default.",
+        i18n::t(lang, TextKey::SettingsTintWholeRowsByStatusInsteadOf),
         &palette,
     );
 
     section_divider(ui, &palette);
 
-    section_title(ui, "Web search");
+    section_title(ui, i18n::t(lang, TextKey::SettingsWebSearch));
     ui.add_space(6.0);
     ui.label(
-        RichText::new("Web search engine")
+        RichText::new(i18n::t(lang, TextKey::SettingsWebSearchEngine))
             .size(12.0)
             .color(palette.text),
     );
@@ -287,7 +345,7 @@ fn show_general(
     ui.scope(|ui| {
         theme::style_combo_button(ui, palette);
         egui::ComboBox::from_id_salt("settings-web-search-engine")
-            .selected_text(draft.search_engine.label())
+            .selected_text(draft.search_engine.label(lang))
             .width(ui.available_width().clamp(140.0, 240.0))
             .popup_style(egui::style::StyleModifier::new(move |style| {
                 theme::style_combo_popup(style, palette)
@@ -295,7 +353,7 @@ fn show_general(
             .show_ui(ui, |ui| {
                 for engine in SearchEngine::ALL {
                     if ui
-                        .selectable_label(draft.search_engine == engine, engine.label())
+                        .selectable_label(draft.search_engine == engine, engine.label(lang))
                         .clicked()
                     {
                         if draft.search_engine != engine {
@@ -309,51 +367,65 @@ fn show_general(
     });
     helper_text(
         ui,
-        "Auto uses your default browser's own search, with a Google fallback. Explicit engines open their encoded search URL.",
+        i18n::t(lang, TextKey::SettingsAutoUsesYourDefaultBrowserSOwn),
         &palette,
     );
 
     section_divider(ui, &palette);
 
-    section_title(ui, "Explorer integration");
+    section_title(ui, i18n::t(lang, TextKey::SettingsExplorerIntegration));
     ui.add_space(6.0);
     if toggle_row(
         ui,
         &mut draft.context_menu_enabled,
-        "Uninstall with RBU in Explorer",
-        "Per-user only (HKCU): adds RBU's context-menu verbs for files, folders and shortcuts. Off removes only RBU's own verbs.",
+        i18n::t(lang, TextKey::SettingsUninstallWithRBUInExplorer),
+        i18n::t(lang, TextKey::SettingsPerUserOnlyHKCUAddsRBUS),
     ) {
         *dirty = true;
     }
     helper_text(
         ui,
-        "Current user only. No administrator rights; turns off cleanly.",
+        i18n::t(
+            lang,
+            TextKey::SettingsCurrentUserOnlyNoAdministratorRightsTurns,
+        ),
         &palette,
     );
 
     section_divider(ui, &palette);
 
-    section_title(ui, "Privileges");
+    section_title(ui, i18n::t(lang, TextKey::SettingsPrivileges));
     ui.add_space(6.0);
     if toggle_row(
         ui,
         &mut draft.run_as_admin_by_default,
-        "Always launch as administrator",
-        "Request administrator privileges automatically on every launch. Declining the Windows UAC prompt continues in standard mode.",
+        i18n::t(lang, TextKey::SettingsAlwaysLaunchAsAdministrator),
+        i18n::t(
+            lang,
+            TextKey::SettingsRequestAdministratorPrivilegesAutomaticallyOnEveryLaunch,
+        ),
     ) {
         *dirty = true;
     }
     helper_text(
         ui,
-        "Prompts for Windows administrator approval when RBU starts. Declining opens RBU in standard mode.",
+        i18n::t(
+            lang,
+            TextKey::SettingsPromptsForWindowsAdministratorApprovalWhenRBU,
+        ),
         &palette,
     );
     if draft.run_as_admin_by_default && !elevated {
         ui.add_space(6.0);
         if ui
-            .horizontal(|ui| secondary_button(ui, "Restart as admin now"))
+            .horizontal(|ui| {
+                secondary_button(ui, i18n::t(lang, TextKey::SettingsRestartAsAdminNow))
+            })
             .inner
-            .on_hover_text("Relaunch this session with administrator rights immediately")
+            .on_hover_text(i18n::t(
+                lang,
+                TextKey::SettingsRelaunchThisSessionWithAdministratorRightsImmediately,
+            ))
             .clicked()
         {
             *restart_as_admin = true;
@@ -366,15 +438,16 @@ fn show_uninstall(
     draft: &mut SettingsDraft,
     dirty: &mut bool,
     tokens: &crate::theme::Tokens,
+    lang: UiLanguage,
 ) {
     let palette = *tokens;
-    section_title(ui, "Uninstall defaults");
+    section_title(ui, i18n::t(lang, TextKey::CommonUninstallDefaults));
     ui.add_space(6.0);
     if toggle_row(
         ui,
         &mut draft.preferences.quiet,
-        "Quiet mode",
-        "New uninstall runs start with this choice; the wizard's Options step changes it per run",
+        i18n::t(lang, TextKey::CommonQuietMode),
+        i18n::t(lang, TextKey::SettingsNewUninstallRunsStartWithThisChoice),
     ) {
         *dirty = true;
     }
@@ -382,8 +455,8 @@ fn show_uninstall(
     if toggle_row(
         ui,
         &mut draft.preferences.kill_locking,
-        "Automatically end locking processes",
-        "New uninstall runs start with this choice; the wizard's Options step changes it per run",
+        i18n::t(lang, TextKey::SettingsAutomaticallyEndLockingProcesses),
+        i18n::t(lang, TextKey::SettingsNewUninstallRunsStartWithThisChoice),
     ) {
         *dirty = true;
     }
@@ -391,18 +464,18 @@ fn show_uninstall(
     if toggle_row(
         ui,
         &mut draft.preferences.restore_point,
-        "Create restore point",
-        "New uninstall runs start with this choice; the wizard's Safety step changes it per run",
+        i18n::t(lang, TextKey::CommonCreateRestorePoint),
+        i18n::t(lang, TextKey::SettingsNewUninstallRunsStartWithThisChoice2),
     ) {
         *dirty = true;
     }
 
     section_divider(ui, &palette);
 
-    section_title(ui, "Uninstall execution");
+    section_title(ui, i18n::t(lang, TextKey::SettingsUninstallExecution));
     ui.add_space(6.0);
     ui.label(
-        RichText::new("Parallel non-MSI uninstallers")
+        RichText::new(i18n::t(lang, TextKey::SettingsParallelNonMSIUninstallers))
             .size(12.0)
             .color(palette.text),
     );
@@ -411,10 +484,26 @@ fn show_uninstall(
         ui,
         draft.parallel_non_msi,
         &[
-            (1, "1", "One uninstaller at a time"),
-            (2, "2", "Two non-MSI uninstallers in parallel"),
-            (3, "3", "Three non-MSI uninstallers in parallel"),
-            (4, "4", "Four non-MSI uninstallers in parallel"),
+            (
+                1,
+                "1",
+                i18n::t(lang, TextKey::SettingsOneUninstallerAtATime),
+            ),
+            (
+                2,
+                "2",
+                i18n::t(lang, TextKey::SettingsTwoNonMSIUninstallersInParallel),
+            ),
+            (
+                3,
+                "3",
+                i18n::t(lang, TextKey::SettingsThreeNonMSIUninstallersInParallel),
+            ),
+            (
+                4,
+                "4",
+                i18n::t(lang, TextKey::SettingsFourNonMSIUninstallersInParallel),
+            ),
         ],
     ) {
         if picked != draft.parallel_non_msi {
@@ -422,17 +511,21 @@ fn show_uninstall(
             *dirty = true;
         }
     }
-    helper_text(ui, "MSI installers always run one at a time.", &palette);
+    helper_text(
+        ui,
+        i18n::t(lang, TextKey::SettingsMSIInstallersAlwaysRunOneAtA),
+        &palette,
+    );
 
     section_divider(ui, &palette);
 
-    section_title(ui, "Completion alerts");
+    section_title(ui, i18n::t(lang, TextKey::SettingsCompletionAlerts));
     ui.add_space(6.0);
     if toggle_row(
         ui,
         &mut draft.flash_taskbar,
-        "Flash taskbar when finished",
-        "Flashes the RBU taskbar button once when a non-dry-run queue finishes. Manually aborted runs stay silent.",
+        i18n::t(lang, TextKey::SettingsFlashTaskbarWhenFinished),
+        i18n::t(lang, TextKey::SettingsFlashesTheRBUTaskbarButtonOnceWhen),
     ) {
         *dirty = true;
     }
@@ -440,14 +533,17 @@ fn show_uninstall(
     if toggle_row(
         ui,
         &mut draft.completion_chime,
-        "Play completion chime",
-        "Plays the Windows notification sound once when a non-dry-run queue finishes. Manually aborted runs stay silent.",
+        i18n::t(lang, TextKey::SettingsPlayCompletionChime),
+        i18n::t(
+            lang,
+            TextKey::SettingsPlaysTheWindowsNotificationSoundOnceWhen,
+        ),
     ) {
         *dirty = true;
     }
     helper_text(
         ui,
-        "Triggered once when a non-dry-run uninstall queue finishes; manually aborted runs stay silent.",
+        i18n::t(lang, TextKey::SettingsTriggeredOnceWhenANonDryRun),
         &palette,
     );
 }
@@ -457,45 +553,55 @@ fn show_leftovers_safety(
     draft: &mut SettingsDraft,
     dirty: &mut bool,
     tokens: &crate::theme::Tokens,
+    lang: UiLanguage,
 ) {
     let palette = *tokens;
-    section_title(ui, "Registry cleanup");
+    section_title(ui, i18n::t(lang, TextKey::SettingsRegistryCleanup));
     ui.add_space(6.0);
     if toggle_row(
         ui,
         &mut draft.preferences.backup_registry,
-        "Clean up registry leftovers",
-        "Back up selected registry keys before deletion. Turn off to keep all registry leftovers.",
+        i18n::t(lang, TextKey::SettingsCleanUpRegistryLeftovers),
+        i18n::t(
+            lang,
+            TextKey::SettingsBackUpSelectedRegistryKeysBeforeDeletion,
+        ),
     ) {
         *dirty = true;
     }
     helper_text(
         ui,
-        "Back up selected registry keys before deletion. Turn off to keep all registry leftovers.",
+        i18n::t(
+            lang,
+            TextKey::SettingsBackUpSelectedRegistryKeysBeforeDeletion,
+        ),
         &palette,
     );
 
     section_divider(ui, &palette);
 
-    section_title(ui, "Leftover disposal");
+    section_title(ui, i18n::t(lang, TextKey::SettingsLeftoverDisposal));
     ui.add_space(6.0);
     if toggle_row(
         ui,
         &mut draft.quarantine_leftovers,
-        "Keep undo copies in Quarantine",
-        "Cleaned leftovers can be restored from Uninstall History. Quarantined copies stay on disk until you restore or delete them.",
+        i18n::t(lang, TextKey::SettingsKeepUndoCopiesInQuarantine),
+        i18n::t(
+            lang,
+            TextKey::SettingsCleanedLeftoversCanBeRestoredFromUninstall,
+        ),
     ) {
         *dirty = true;
     }
     helper_text(
         ui,
-        "Lets you Restore all from Uninstall History. Quarantined copies use disk space until restored or deleted.",
+        i18n::t(lang, TextKey::SettingsLetsYouRestoreAllFromUninstallHistory),
         &palette,
     );
 
     section_divider(ui, &palette);
 
-    section_title(ui, "Leftover scan depth");
+    section_title(ui, i18n::t(lang, TextKey::CommonLeftoverScanDepth));
     ui.add_space(6.0);
     let depth = draft.preferences.junk_scan_depth;
     if let Some(picked) = crate::ui::segmented_toggle(
@@ -504,18 +610,24 @@ fn show_leftovers_safety(
         &[
             (
                 JunkScanDepth::Safe,
-                "Safe",
-                "Only exact install folders and exact uninstall/software registry keys",
+                i18n::t(lang, TextKey::CommonSafe),
+                i18n::t(
+                    lang,
+                    TextKey::SettingsOnlyExactInstallFoldersAndExactUninstall,
+                ),
             ),
             (
                 JunkScanDepth::Moderate,
-                "Moderate",
-                "The standard AppData, shortcut, task and publisher coverage",
+                i18n::t(lang, TextKey::CommonModerate),
+                i18n::t(
+                    lang,
+                    TextKey::SettingsTheStandardAppDataShortcutTaskAndPublisher,
+                ),
             ),
             (
                 JunkScanDepth::Advanced,
-                "Advanced",
-                "Also check Common Files, shell folders and saved-game locations (review only)",
+                i18n::t(lang, TextKey::CommonAdvanced),
+                i18n::t(lang, TextKey::SettingsAlsoCheckCommonFilesShellFoldersAnd),
             ),
         ],
     ) {
@@ -526,53 +638,63 @@ fn show_leftovers_safety(
     }
     helper_text(
         ui,
-        "Advanced locations are always listed for review, never auto-selected. Saved games stay opt-in.",
+        i18n::t(
+            lang,
+            TextKey::SettingsAdvancedLocationsAreAlwaysListedForReview,
+        ),
         &palette,
     );
 }
 
-fn show_hooks(ui: &mut Ui, draft: &mut SettingsDraft, tokens: &crate::theme::Tokens) {
+fn show_hooks(
+    ui: &mut Ui,
+    draft: &mut SettingsDraft,
+    tokens: &crate::theme::Tokens,
+    lang: UiLanguage,
+) {
     let palette = *tokens;
-    section_title(ui, "Uninstall hooks");
+    section_title(ui, i18n::t(lang, TextKey::SettingsUninstallHooks));
     ui.add_space(6.0);
     helper_text(
         ui,
-        "Runs only when you configure a command; executed directly without a shell. Env: RBU_APP_ID, RBU_APP_NAME, RBU_PHASE.",
+        i18n::t(lang, TextKey::SettingsRunsOnlyWhenYouConfigureACommand),
         &palette,
     );
     ui.add_space(4.0);
     ui.label(
-        RichText::new("Pre-uninstall command")
+        RichText::new(i18n::t(lang, TextKey::SettingsPreUninstallCommand))
             .size(12.0)
             .color(palette.text),
     );
     ui.add(
         TextEdit::singleline(&mut draft.pre_uninstall_command)
             .desired_width(ui.available_width())
-            .hint_text("powershell.exe -File before.ps1"),
+            .hint_text(i18n::t(lang, TextKey::SettingsPowershellExeFileBeforePs1)),
     );
     hook_warning(
         ui,
-        "Pre-uninstall command",
+        i18n::t(lang, TextKey::SettingsPreUninstallCommand),
         &draft.pre_uninstall_command,
         &palette,
+        lang,
     );
     ui.add_space(6.0);
     ui.label(
-        RichText::new("Post-uninstall command")
+        RichText::new(i18n::t(lang, TextKey::SettingsPostUninstallCommand))
             .size(12.0)
             .color(palette.text),
     );
     ui.add(
         TextEdit::singleline(&mut draft.post_uninstall_command)
             .desired_width(ui.available_width())
-            .hint_text("powershell.exe -File after.ps1"),
+            .hint_text(i18n::t(lang, TextKey::SettingsPowershellExeFileAfterPs1)),
     );
     hook_warning(
         ui,
-        "Post-uninstall command",
+        i18n::t(lang, TextKey::SettingsPostUninstallCommand),
         &draft.post_uninstall_command,
         &palette,
+        lang,
     );
 }
 
@@ -583,19 +705,23 @@ fn show_portable_folders(
     add_folder: &mut bool,
     folders_changed: &mut bool,
     tokens: &crate::theme::Tokens,
+    lang: UiLanguage,
 ) {
     let palette = *tokens;
-    section_title(ui, "Portable app folders");
+    section_title(ui, i18n::t(lang, TextKey::SettingsPortableAppFolders));
     ui.add_space(6.0);
     helper_text(
         ui,
-        "Extra folders scanned for portable apps. Removing a folder never deletes its files.",
+        i18n::t(
+            lang,
+            TextKey::SettingsExtraFoldersScannedForPortableAppsRemoving,
+        ),
         &palette,
     );
     ui.add_space(6.0);
     if portable_folders.is_empty() {
         ui.label(
-            RichText::new("No custom portable folders yet.")
+            RichText::new(i18n::t(lang, TextKey::SettingsNoCustomPortableFoldersYet))
                 .size(11.5)
                 .color(palette.text_muted),
         );
@@ -607,7 +733,7 @@ fn show_portable_folders(
             ui.push_id(index, |ui| {
                 ui.horizontal(|ui| {
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if ghost_button(ui, "Remove").clicked() {
+                        if ghost_button(ui, i18n::t(lang, TextKey::CommonRemove)).clicked() {
                             remove_index = Some(index);
                         }
                         let path = folder.path.display().to_string();
@@ -621,14 +747,14 @@ fn show_portable_folders(
                 if toggle_row(
                     ui,
                     &mut folder.include_subfolders,
-                    "Include subfolders",
-                    "Scan folders below this root as app candidates, bounded by the maximum depth",
+                    i18n::t(lang, TextKey::SettingsIncludeSubfolders),
+                    i18n::t(lang, TextKey::SettingsScanFoldersBelowThisRootAsApp),
                 ) {
                     *folders_changed = true;
                 }
                 ui.horizontal_wrapped(|ui| {
                     ui.label(
-                        RichText::new("Maximum depth")
+                        RichText::new(i18n::t(lang, TextKey::SettingsMaximumDepth))
                             .size(11.5)
                             .color(palette.text_muted),
                     );
@@ -645,12 +771,13 @@ fn show_portable_folders(
                             }
                         })
                         .response
-                        .on_hover_text(
-                            "Folders to descend below the root: 1 is direct children, 5 is the maximum",
-                        );
+                        .on_hover_text(i18n::t(
+                            lang,
+                            TextKey::SettingsFoldersToDescendBelowTheRoot1,
+                        ));
                 });
                 ui.label(
-                    RichText::new("Exclude folders")
+                    RichText::new(i18n::t(lang, TextKey::SettingsExcludeFolders))
                         .size(11.5)
                         .color(palette.text_muted),
                 );
@@ -659,12 +786,13 @@ fn show_portable_folders(
                     .add(
                         TextEdit::singleline(&mut exclusions)
                             .id_salt(("portable-exclusions", index))
-                            .hint_text("Folder name or Games/Old")
+                            .hint_text(i18n::t(lang, TextKey::SettingsFolderNameOrGamesOld))
                             .desired_width(f32::INFINITY),
                     )
-                    .on_hover_text(
-                        "Comma- or semicolon-separated folder names or relative subpaths; matching is case-insensitive",
-                    );
+                    .on_hover_text(i18n::t(
+                        lang,
+                        TextKey::SettingsCommaOrSemicolonSeparatedFolderNamesOr,
+                    ));
                 if response.changed() {
                     folder.exclusions = exclusions
                         .split([',', ';'])
@@ -693,21 +821,27 @@ fn show_portable_folders(
     ui.add_space(8.0);
     let add = ui
         .add_enabled_ui(!add_folder_pending, |ui| {
-            ui.horizontal(|ui| secondary_button(ui, "Add folder…"))
+            ui.horizontal(|ui| secondary_button(ui, i18n::t(lang, TextKey::SettingsAddFolder)))
                 .inner
         })
         .inner;
     let add = if add_folder_pending {
-        add.on_disabled_hover_text("Choose a folder in the Windows dialog…")
+        add.on_disabled_hover_text(i18n::t(
+            lang,
+            TextKey::SettingsChooseAFolderInTheWindowsDialog,
+        ))
     } else {
-        add.on_hover_text("Choose a folder to scan for portable apps")
+        add.on_hover_text(i18n::t(
+            lang,
+            TextKey::SettingsChooseAFolderToScanForPortable,
+        ))
     };
     if add.clicked() {
         *add_folder = true;
     }
     if add_folder_pending {
         ui.label(
-            RichText::new("Folder picker is open…")
+            RichText::new(i18n::t(lang, TextKey::SettingsFolderPickerIsOpen))
                 .size(11.0)
                 .color(palette.text_muted),
         );
@@ -727,13 +861,14 @@ fn show_category(
     elevated: bool,
     restart_as_admin: &mut bool,
     tokens: &crate::theme::Tokens,
+    lang: UiLanguage,
 ) {
     match category {
         SettingsCategory::General => {
-            show_general(ui, draft, dirty, elevated, restart_as_admin, tokens)
+            show_general(ui, draft, dirty, elevated, restart_as_admin, tokens, lang)
         }
-        SettingsCategory::Uninstall => show_uninstall(ui, draft, dirty, tokens),
-        SettingsCategory::LeftoversSafety => show_leftovers_safety(ui, draft, dirty, tokens),
+        SettingsCategory::Uninstall => show_uninstall(ui, draft, dirty, tokens, lang),
+        SettingsCategory::LeftoversSafety => show_leftovers_safety(ui, draft, dirty, tokens, lang),
         SettingsCategory::PortableHooks => {
             show_portable_folders(
                 ui,
@@ -742,9 +877,10 @@ fn show_category(
                 add_folder,
                 folders_changed,
                 tokens,
+                lang,
             );
             section_divider(ui, tokens);
-            show_hooks(ui, draft, tokens);
+            show_hooks(ui, draft, tokens, lang);
         }
     }
 }
@@ -762,6 +898,7 @@ fn show_content(
     folders_changed: &mut bool,
     elevated: bool,
     restart_as_admin: &mut bool,
+    lang: UiLanguage,
 ) {
     let tokens = *theme::tokens(ui);
     ui.spacing_mut().scroll = theme::gutter_scroll_style();
@@ -791,6 +928,7 @@ fn show_content(
                         elevated,
                         restart_as_admin,
                         &tokens,
+                        lang,
                     );
                 });
         });
@@ -816,6 +954,8 @@ pub fn show(
     run_as_admin_by_default: &mut bool,
     elevated: bool,
     theme: ThemeSetting,
+    language: UiLanguage,
+    lang: UiLanguage,
 ) -> SettingsModalOutput {
     let pre_draft_id = Id::new(SETTINGS_MODAL_ID).with("pre-hook-draft");
     let post_draft_id = Id::new(SETTINGS_MODAL_ID).with("post-hook-draft");
@@ -827,6 +967,7 @@ pub fn show(
         return SettingsModalOutput {
             dirty: false,
             theme,
+            language,
             preferences: *preferences,
             classic_bcu_row_tint: *classic_bcu_row_tint,
             search_engine: *search_engine,
@@ -853,6 +994,7 @@ pub fn show(
     });
     let mut draft = SettingsDraft {
         theme,
+        language,
         preferences: *preferences,
         classic_bcu_row_tint: *classic_bcu_row_tint,
         search_engine: *search_engine,
@@ -899,14 +1041,24 @@ pub fn show(
                 Layout::left_to_right(Align::Center),
                 |ui| {
                     ui.add_space(16.0);
-                    ui.label(theme::semibold("Settings", 16.0));
+                    ui.label(theme::semibold(
+                        i18n::t(lang, TextKey::CommonSettings),
+                        16.0,
+                    ));
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         ui.add_space(16.0);
                         let close = ghost_button(ui, "×");
                         close.widget_info(|| {
-                            WidgetInfo::labeled(WidgetType::Button, true, "Close settings")
+                            WidgetInfo::labeled(
+                                WidgetType::Button,
+                                true,
+                                i18n::t(lang, TextKey::SettingsCloseSettings),
+                            )
                         });
-                        if close.on_hover_text("Close settings (Esc)").clicked() {
+                        if close
+                            .on_hover_text(i18n::t(lang, TextKey::SettingsCloseSettingsEsc))
+                            .clicked()
+                        {
                             close_clicked = true;
                         }
                     });
@@ -928,10 +1080,10 @@ pub fn show(
                                 ui.horizontal_wrapped(|ui| {
                                     ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
                                     for candidate in SettingsCategory::ALL {
-                                        let width = category_item_width(ui, candidate.label());
+                                        let width = category_item_width(ui, candidate.label(lang));
                                         if category_item(
                                             ui,
-                                            candidate.label(),
+                                            candidate.label(lang),
                                             candidate == category,
                                             width,
                                             28.0,
@@ -955,6 +1107,7 @@ pub fn show(
                             &mut folders_changed,
                             elevated,
                             &mut restart_as_admin,
+                            lang,
                         );
                     } else {
                         ui.allocate_ui_with_layout(
@@ -976,7 +1129,7 @@ pub fn show(
                                                 for candidate in SettingsCategory::ALL {
                                                     if category_item(
                                                         ui,
-                                                        candidate.label(),
+                                                        candidate.label(lang),
                                                         candidate == category,
                                                         NAV_RAIL_WIDTH - 20.0,
                                                         32.0,
@@ -1011,6 +1164,7 @@ pub fn show(
                                             &mut folders_changed,
                                             elevated,
                                             &mut restart_as_admin,
+                                            lang,
                                         );
                                     },
                                 );
@@ -1029,12 +1183,17 @@ pub fn show(
                 |ui| {
                     ui.add_space(16.0);
                     let done = ui
-                        .add_enabled_ui(hooks_valid, |ui| primary_button(ui, "Done"))
+                        .add_enabled_ui(hooks_valid, |ui| {
+                            primary_button(ui, i18n::t(lang, TextKey::SettingsDone))
+                        })
                         .inner;
                     let done = if hooks_valid {
                         done
                     } else {
-                        done.on_disabled_hover_text("Fix the invalid uninstall hook before closing")
+                        done.on_disabled_hover_text(i18n::t(
+                            lang,
+                            TextKey::SettingsFixTheInvalidUninstallHookBeforeClosing,
+                        ))
                     };
                     if done.clicked() {
                         close_clicked = true;
@@ -1081,6 +1240,7 @@ pub fn show(
     SettingsModalOutput {
         dirty,
         theme: draft.theme,
+        language: draft.language,
         preferences: *preferences,
         classic_bcu_row_tint: *classic_bcu_row_tint,
         search_engine: *search_engine,
@@ -1098,17 +1258,18 @@ pub fn show(
     }
 }
 
-fn theme_label(theme: ThemeSetting) -> &'static str {
+fn theme_label(theme: ThemeSetting, lang: UiLanguage) -> &'static str {
     match theme {
-        ThemeSetting::System => "System",
-        ThemeSetting::Light => "Light",
-        ThemeSetting::Dark => "Dark",
+        ThemeSetting::System => i18n::t(lang, TextKey::CommonSystem),
+        ThemeSetting::Light => i18n::t(lang, TextKey::CommonLight),
+        ThemeSetting::Dark => i18n::t(lang, TextKey::CommonDark),
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::i18n::UiLanguage;
     use crate::state::settings::ThemeSetting;
     use crate::test_support::{
         clipped_text, hairline_rects, is_opaque, paint, paint_at_scale, rects_with_radius,
@@ -1154,6 +1315,8 @@ mod tests {
             &mut run_as_admin,
             false,
             ThemeSetting::System,
+            UiLanguage::En,
+            UiLanguage::En,
         )
     }
 
@@ -1384,7 +1547,15 @@ mod tests {
                     let mut add = false;
                     let mut changed = false;
                     let tokens = *theme::tokens(ui);
-                    show_portable_folders(ui, &mut folders, false, &mut add, &mut changed, &tokens);
+                    show_portable_folders(
+                        ui,
+                        &mut folders,
+                        false,
+                        &mut add,
+                        &mut changed,
+                        &tokens,
+                        UiLanguage::En,
+                    );
                 });
                 let labels: Vec<String> =
                     texts(&shapes).into_iter().map(|(text, _)| text).collect();
@@ -1437,7 +1608,15 @@ mod tests {
                 },
                 |ui| {
                     let tokens = *theme::tokens(ui);
-                    show_portable_folders(ui, &mut folders, false, &mut add, &mut changed, &tokens);
+                    show_portable_folders(
+                        ui,
+                        &mut folders,
+                        false,
+                        &mut add,
+                        &mut changed,
+                        &tokens,
+                        UiLanguage::En,
+                    );
                 },
             )
         };
@@ -1629,6 +1808,8 @@ mod tests {
                             &mut run_as_admin,
                             false,
                             ThemeSetting::Light,
+                            UiLanguage::En,
+                            UiLanguage::En,
                         );
                     },
                 );
@@ -1796,6 +1977,8 @@ mod tests {
                         &mut run_as_admin,
                         false,
                         theme,
+                        UiLanguage::En,
+                        UiLanguage::En,
                     );
                 });
                 let labels: Vec<String> =
@@ -1946,6 +2129,8 @@ mod tests {
                             &mut run_as_admin,
                             false,
                             ThemeSetting::Light,
+                            UiLanguage::En,
+                            UiLanguage::En,
                         );
                     },
                 );
@@ -2130,6 +2315,8 @@ mod tests {
                             &mut run_as_admin,
                             false,
                             ThemeSetting::Light,
+                            UiLanguage::En,
+                            UiLanguage::En,
                         );
                     },
                 );
@@ -2272,6 +2459,8 @@ mod tests {
                             &mut run_as_admin,
                             false,
                             ThemeSetting::Light,
+                            UiLanguage::En,
+                            UiLanguage::En,
                         );
                     },
                 );
@@ -2385,6 +2574,8 @@ mod tests {
                             &mut run_as_admin,
                             false,
                             theme_setting,
+                            UiLanguage::En,
+                            UiLanguage::En,
                         );
                     },
                 )
@@ -2397,7 +2588,7 @@ mod tests {
             }
             let combo = texts(&settled)
                 .into_iter()
-                .find(|(text, _)| text == SearchEngine::default().label())
+                .find(|(text, _)| text == SearchEngine::default().label(UiLanguage::En))
                 .map(|(_, rect)| rect.center())
                 .expect("settings search-engine combo paints");
             let _ = run(vec![egui::Event::PointerMoved(combo)]);
@@ -2602,6 +2793,126 @@ mod tests {
         assert_eq!(prefs.junk_scan_depth, JunkScanDepth::Advanced);
         assert_eq!(output.preferences.junk_scan_depth, JunkScanDepth::Advanced);
         assert!(open);
+    }
+
+    #[test]
+    fn language_selector_offers_every_endonym_and_updates_the_draft() {
+        let ctx = Context::default();
+        crate::theme::install_fonts(&ctx);
+        let mut applied_theme = None;
+        let mut applied_dark = None;
+        crate::theme::apply(
+            &ctx,
+            ThemeSetting::Light,
+            &mut applied_theme,
+            &mut applied_dark,
+        );
+        ctx.all_styles_mut(|style| style.animation_time = 0.0);
+        let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(960.0, 600.0));
+        let open_state = std::cell::Cell::new(true);
+        let pending_language = std::cell::Cell::new(None::<UiLanguage>);
+        let last_language = std::cell::Cell::new(UiLanguage::En);
+        let dirty_seen = std::cell::Cell::new(false);
+        let mut prefs = WizardPreferences::default();
+        let mut tint = false;
+        let mut engine = SearchEngine::default();
+        let mut folders = Vec::new();
+        let mut parallel = 1usize;
+        let mut pre = String::new();
+        let mut post = String::new();
+        let mut flash = true;
+        let mut chime = false;
+        let mut quarantine = true;
+        let mut context_menu = false;
+        let mut run_as_admin = false;
+        let mut run = |events: Vec<egui::Event>| -> (egui::FullOutput, bool) {
+            let mut open = open_state.get();
+            let language = pending_language.get().unwrap_or(UiLanguage::En);
+            let full = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(rect),
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    let output = show(
+                        ui.ctx(),
+                        &mut open,
+                        &mut prefs,
+                        &mut tint,
+                        &mut engine,
+                        &mut folders,
+                        false,
+                        &mut parallel,
+                        &mut pre,
+                        &mut post,
+                        &mut flash,
+                        &mut chime,
+                        &mut quarantine,
+                        &mut context_menu,
+                        &mut run_as_admin,
+                        false,
+                        ThemeSetting::Light,
+                        language,
+                        UiLanguage::En,
+                    );
+                    last_language.set(output.language);
+                    if output.dirty {
+                        dirty_seen.set(true);
+                        if output.language != language {
+                            pending_language.set(Some(output.language));
+                        }
+                    }
+                },
+            );
+            open_state.set(open);
+            (full, open)
+        };
+
+        let (mut frame, mut open) = run(Vec::new());
+        for _ in 0..3 {
+            let (next, still_open) = run(Vec::new());
+            frame = next;
+            open = still_open;
+        }
+        assert!(open);
+        assert!(has_text(&frame.shapes, "Language"));
+        assert!(has_text(&frame.shapes, UiLanguage::En.endonym()));
+
+        let (next, still_open) = click_text(&mut run, &frame.shapes, UiLanguage::En.endonym());
+        frame = next;
+        open = still_open;
+        assert!(open);
+        for &language in crate::i18n::ALL {
+            assert!(
+                has_text(&frame.shapes, language.endonym()),
+                "language selector is missing {:?}",
+                language.endonym()
+            );
+        }
+        let clipped = clipped_text(&frame.shapes);
+        assert!(
+            clipped.is_empty(),
+            "open language selector at 960x600 clipped: {clipped:?}"
+        );
+        let past = text_past(&frame.shapes, 960.0);
+        assert!(
+            past.is_empty(),
+            "open language selector at 960x600 paints outside the viewport: {past:?}"
+        );
+
+        let (next, still_open) = click_text(&mut run, &frame.shapes, UiLanguage::Ru.endonym());
+        frame = next;
+        open = still_open;
+        assert!(open);
+        assert_eq!(last_language.get(), UiLanguage::Ru);
+        assert_eq!(pending_language.get(), Some(UiLanguage::Ru));
+        assert!(
+            dirty_seen.get(),
+            "changing the language must mark Settings dirty"
+        );
+        assert!(has_text(&frame.shapes, UiLanguage::Ru.endonym()));
+        assert!(!has_text(&frame.shapes, UiLanguage::En.endonym()));
     }
 
     fn has_text(shapes: &[egui::epaint::ClippedShape], label: &str) -> bool {
@@ -3400,6 +3711,8 @@ mod tests {
                                 &mut run_as_admin,
                                 elevated,
                                 theme_setting,
+                                UiLanguage::En,
+                                UiLanguage::En,
                             );
                         },
                     );

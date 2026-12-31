@@ -1,5 +1,7 @@
 //! Review stage: the selected apps, their warnings, and the remove action.
 
+use crate::i18n::{self, TextKey, UiLanguage};
+
 use super::*;
 
 pub(super) fn show(
@@ -9,28 +11,37 @@ pub(super) fn show(
     dead: &BTreeSet<String>,
     remove_dead: &mut Vec<String>,
     mut icons: Option<IconResources<'_>>,
+    lang: UiLanguage,
 ) -> bool {
     let tokens = *theme::tokens(ui);
-    let restart = elevation_notice(ui, wizard, elevated);
+    let restart = elevation_notice(ui, wizard, elevated, lang);
     if wizard.is_force() {
         notice(
             ui,
             Tone::Danger,
-            "Force Uninstall skips the vendor uninstaller. Entire folders below go to the Recycle Bin. RBU backs up and deletes registration keys and removes linked startup entries.",
+            i18n::t(
+                lang,
+                TextKey::WizardReviewForceUninstallSkipsTheVendorUninstallerEntire,
+            ),
         );
         ui.add_space(4.0);
         match &wizard.force_review {
             None => {
-                ui.label("Checking folder contents and installed apps…");
+                ui.label(i18n::t(
+                    lang,
+                    TextKey::WizardReviewCheckingFolderContentsAndInstalledApps,
+                ));
             }
             Some(Err(message)) => {
                 notice(ui, Tone::Danger, message);
             }
             Some(Ok(_)) => {
-                force_confirmation_checkbox(ui, &mut wizard.force_confirmed);
+                force_confirmation_checkbox(ui, &mut wizard.force_confirmed, lang);
             }
         }
-        if wizard.force_review.is_some() && secondary_button(ui, "Check folders again").clicked() {
+        if wizard.force_review.is_some()
+            && secondary_button(ui, i18n::t(lang, TextKey::WizardReviewCheckFoldersAgain)).clicked()
+        {
             wizard.clear_force_review();
         }
         ui.add_space(6.0);
@@ -41,9 +52,17 @@ pub(super) fn show(
         notice(
             ui,
             Tone::Warning,
-            "Some selected apps have no uninstaller executable and cannot run normally.",
+            i18n::t(
+                lang,
+                TextKey::WizardReviewSomeSelectedAppsHaveNoUninstallerExecutable,
+            ),
         );
-        if secondary_button(ui, "Remove dead entries instead…").clicked() {
+        if secondary_button(
+            ui,
+            i18n::t(lang, TextKey::WizardReviewRemoveDeadEntriesInstead),
+        )
+        .clicked()
+        {
             remove_dead.extend(dead_ids);
             wizard.close();
         }
@@ -59,16 +78,25 @@ pub(super) fn show(
             .join(", ");
         let more = wizard.protected_skipped.len().saturating_sub(3);
         let suffix = if more > 0 {
-            format!(" and {more} more")
+            i18n::fill(
+                lang,
+                TextKey::WizardReviewAndMore,
+                &[("more", &more.to_string())],
+            )
         } else {
             String::new()
         };
         notice(
             ui,
             Tone::Neutral,
-            &format!(
-                "Skipped {} protected app(s): {names}{suffix}. Unprotect an app to include it.",
-                wizard.protected_skipped.len()
+            &i18n::fill(
+                lang,
+                TextKey::WizardReviewSkippedProtectedAppSUnprotectAnApp,
+                &[
+                    ("0", &wizard.protected_skipped.len().to_string()),
+                    ("names", &names),
+                    ("suffix", &suffix),
+                ],
             ),
         );
     }
@@ -83,16 +111,25 @@ pub(super) fn show(
             .join(", ");
         let more = wizard.force_skipped.len().saturating_sub(3);
         let suffix = if more > 0 {
-            format!(" and {more} more")
+            i18n::fill(
+                lang,
+                TextKey::WizardReviewAndMore,
+                &[("more", &more.to_string())],
+            )
         } else {
             String::new()
         };
         notice(
             ui,
             Tone::Warning,
-            &format!(
-                "Skipped {} app(s) that Force Uninstall cannot safely remove: {names}{suffix}.",
-                wizard.force_skipped.len()
+            &i18n::fill(
+                lang,
+                TextKey::WizardReviewSkippedAppSThatForceUninstallCannot,
+                &[
+                    ("0", &wizard.force_skipped.len().to_string()),
+                    ("names", &names),
+                    ("suffix", &suffix),
+                ],
             ),
         );
     }
@@ -101,14 +138,17 @@ pub(super) fn show(
         section_title(
             ui,
             if wizard.apps.len() == 1 {
-                "Selected app"
+                i18n::t(lang, TextKey::WizardReviewSelectedApp)
             } else {
-                "Selected apps"
+                i18n::t(lang, TextKey::WizardReviewSelectedApps)
             },
         );
         ui.add_space(4.0);
         if wizard.apps.is_empty() {
-            ui.label("No apps left in this list. Cancel to return to Applications.");
+            ui.label(i18n::t(
+                lang,
+                TextKey::WizardReviewNoAppsLeftInThisListCancel,
+            ));
         }
         for (index, app) in wizard.apps.iter().enumerate() {
             ui.push_id(&app.id, |ui| {
@@ -132,7 +172,7 @@ pub(super) fn show(
                             );
                             ui.add(
                                 egui::Label::new(
-                                    RichText::new(details(app))
+                                    RichText::new(details(app, lang))
                                         .size(11.5)
                                         .color(tokens.text_muted),
                                 )
@@ -141,11 +181,7 @@ pub(super) fn show(
                             if let Some(candidate) = &app.local_uninstaller {
                                 ui.add(
                                     egui::Label::new(
-                                        RichText::new(format!(
-                                            "Local uninstaller: {} — {}",
-                                            candidate.path.display(),
-                                            candidate.match_reason
-                                        ))
+                                        RichText::new(i18n::fill(lang, TextKey::WizardReviewLocalUninstaller, &[("0", &(candidate.path.display()).to_string()), ("1", &(candidate.match_reason).to_string())]))
                                         .size(11.0)
                                         .color(tokens.accent_text),
                                     )
@@ -153,9 +189,9 @@ pub(super) fn show(
                                 );
                             } else if !app.local_uninstaller_candidates.is_empty() {
                                 let heading = if app.local_uninstaller_candidates.len() > 1 {
-                                    "Multiple local uninstallers found — review before running"
+                                    i18n::t(lang, TextKey::InspectorMultipleLocalUninstallersFoundReviewBeforeRunning)
                                 } else {
-                                    "Local uninstaller candidate (review before running)"
+                                    i18n::t(lang, TextKey::InspectorLocalUninstallerCandidateReviewBeforeRunning)
                                 };
                                 ui.add(
                                     egui::Label::new(
@@ -166,11 +202,7 @@ pub(super) fn show(
                                 for candidate in &app.local_uninstaller_candidates {
                                     ui.add(
                                         egui::Label::new(
-                                            RichText::new(format!(
-                                                "{} — {}",
-                                                candidate.path.display(),
-                                                candidate.match_reason
-                                            ))
+                                            RichText::new(i18n::fill(lang, TextKey::TreemapText, &[("name", &(candidate.path.display()).to_string()), ("0", &(candidate.match_reason).to_string())]))
                                             .size(11.0)
                                             .color(tokens.text_muted),
                                         )
@@ -179,7 +211,7 @@ pub(super) fn show(
                                 }
                             }
                             if !wizard.is_force() {
-                                for warning in app_warnings(app) {
+                                for warning in app_warnings(app, lang) {
                                     ui.label(
                                         RichText::new(warning).size(11.0).color(tokens.warning),
                                     );
@@ -193,10 +225,7 @@ pub(super) fn show(
                                 }
                                 if let Some(location) = &app.install_location {
                                     ui.label(
-                                        RichText::new(format!(
-                                            "Entire folder: {}",
-                                            location.display()
-                                        ))
+                                        RichText::new(i18n::fill(lang, TextKey::WizardReviewEntireFolder, &[("0", &(location.display()).to_string())]))
                                         .size(11.0)
                                         .color(tokens.text_muted),
                                     );
@@ -206,7 +235,7 @@ pub(super) fn show(
                                 && wizard.options.quiet_overrides.contains_key(&app.id)
                             {
                                 ui.label(
-                                    RichText::new("Custom quiet flags")
+                                    RichText::new(i18n::t(lang, TextKey::CommonCustomQuietFlags))
                                         .size(11.0)
                                         .color(tokens.accent_text),
                                 );
@@ -214,8 +243,8 @@ pub(super) fn show(
                         },
                     );
                     ui.with_layout(Layout::right_to_left(Align::TOP), |ui| {
-                        if ghost_button(ui, "Remove from list")
-                            .on_hover_text("Exclude this app from this run. It stays installed.")
+                        if ghost_button(ui, i18n::t(lang, TextKey::WizardReviewRemoveFromList))
+                            .on_hover_text(i18n::t(lang, TextKey::WizardReviewExcludeThisAppFromThisRunIt))
                             .clicked()
                         {
                             remove = Some(index);
@@ -231,9 +260,15 @@ pub(super) fn show(
     if !wizard.is_force() {
         ui.add_space(4.0);
         let message = if wizard.options.backup_registry {
-            "After uninstall, review leftover files, folders and registry keys before cleanup."
+            i18n::t(
+                lang,
+                TextKey::WizardReviewAfterUninstallReviewLeftoverFilesFoldersAnd,
+            )
         } else {
-            "After uninstall, review leftover files and folders. Registry cleanup is off in Options."
+            i18n::t(
+                lang,
+                TextKey::WizardReviewAfterUninstallReviewLeftoverFilesAndFolders,
+            )
         };
         ui.label(RichText::new(message).size(12.0).color(tokens.text_muted));
     }
@@ -243,7 +278,7 @@ pub(super) fn show(
     restart
 }
 
-fn details(app: &AppEntry) -> String {
+fn details(app: &AppEntry, lang: UiLanguage) -> String {
     let mut parts = Vec::new();
     for field in [app.publisher.as_deref(), app.version.as_deref()]
         .into_iter()
@@ -257,10 +292,10 @@ fn details(app: &AppEntry) -> String {
             parts.push(text);
         }
     }
-    parts.push(app.source_label());
+    parts.push(app.source_label(lang));
     for label in [
-        installer_label(app.installer_type),
-        quiet_label(app.quiet_support),
+        installer_label(app.installer_type, lang),
+        quiet_label(app.quiet_support, lang),
     ] {
         if label != "Unknown" && !parts.contains(&label) {
             parts.push(label);
@@ -269,14 +304,17 @@ fn details(app: &AppEntry) -> String {
     parts.join(" · ")
 }
 
-pub(super) fn actions(ui: &mut Ui, wizard: &mut WizardState) {
+pub(super) fn actions(ui: &mut Ui, wizard: &mut WizardState, lang: UiLanguage) {
     let next = ui
-        .add_enabled_ui(wizard.can_start(), |ui| primary_button(ui, "Next"))
+        .add_enabled_ui(wizard.can_start(), |ui| {
+            primary_button(ui, i18n::t(lang, TextKey::CommonNext))
+        })
         .inner;
     let next = if wizard.is_force() && !wizard.force_confirmed {
-        next.on_disabled_hover_text(
-            "Confirm that you understand Force Uninstall skips the native uninstaller",
-        )
+        next.on_disabled_hover_text(i18n::t(
+            lang,
+            TextKey::WizardReviewConfirmThatYouUnderstandForceUninstallSkips,
+        ))
     } else {
         next
     };
@@ -284,17 +322,21 @@ pub(super) fn actions(ui: &mut Ui, wizard: &mut WizardState) {
         record_advance(ui, &next);
         wizard.begin_options();
     }
-    if ghost_button(ui, "Cancel").clicked() {
+    if ghost_button(ui, i18n::t(lang, TextKey::CommonCancel)).clicked() {
         wizard.close();
     }
 }
 
-fn force_confirmation_checkbox(ui: &mut Ui, confirmed: &mut bool) -> egui::Response {
+fn force_confirmation_checkbox(
+    ui: &mut Ui,
+    confirmed: &mut bool,
+    lang: UiLanguage,
+) -> egui::Response {
     let before = *confirmed;
     let response = fluent_checkbox_row(
         ui,
         *confirmed,
-        "I agree to remove the entire folders listed below",
+        i18n::t(lang, TextKey::WizardReviewIAgreeToRemoveTheEntireFolders),
         true,
     );
     if response.clicked() {
@@ -306,15 +348,22 @@ fn force_confirmation_checkbox(ui: &mut Ui, confirmed: &mut bool) -> egui::Respo
     if response.has_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter)) {
         *confirmed = before;
     }
-    response.on_hover_text(
-        "Required before a Force Uninstall run can start. Click or press Space with the checkbox focused; Enter never confirms it.",
-    )
+    response.on_hover_text(i18n::t(
+        lang,
+        TextKey::WizardReviewRequiredBeforeAForceUninstallRunCan,
+    ))
 }
 
-fn app_warnings(app: &AppEntry) -> Vec<String> {
+fn app_warnings(app: &AppEntry, lang: UiLanguage) -> Vec<String> {
     let mut warnings = Vec::new();
     if app.source == AppSource::Steam {
-        warnings.push("Steam apps must be uninstalled through Steam.".into());
+        warnings.push(
+            i18n::t(
+                lang,
+                TextKey::WizardReviewSteamAppsMustBeUninstalledThroughSteam,
+            )
+            .into(),
+        );
     }
     if app.source != AppSource::AppX
         && app
@@ -326,39 +375,43 @@ fn app_warnings(app: &AppEntry) -> Vec<String> {
             .as_deref()
             .is_none_or(|value| value.trim().is_empty())
     {
-        warnings.push("No uninstall command; this app will fail.".into());
+        warnings.push(i18n::t(lang, TextKey::WizardReviewNoUninstallCommandThisAppWillFail).into());
     }
     if app.is_system_component {
-        warnings.push("System component selected.".into());
+        warnings.push(i18n::t(lang, TextKey::WizardReviewSystemComponentSelected).into());
     }
     if app.quiet_support == rbu_core::QuietSupport::Unsupported {
-        warnings.push("Installer is known to be interactive.".into());
+        warnings.push(i18n::t(lang, TextKey::WizardReviewInstallerIsKnownToBeInteractive).into());
     }
     if app
         .uninstaller_command()
         .is_some_and(rbu_core::util::is_launcher_protocol)
     {
         warnings.push(
-            "Uninstall hands off to an external launcher and cannot run unattended; RBU will skip it."
-                .into(),
+            i18n::t(
+                lang,
+                TextKey::WizardReviewUninstallHandsOffToAnExternalLauncher,
+            )
+            .into(),
         );
     }
     warnings
 }
 
 trait AppSourceLabel {
-    fn source_label(&self) -> &'static str;
+    fn source_label(&self, lang: UiLanguage) -> &'static str;
 }
 
 impl AppSourceLabel for AppEntry {
-    fn source_label(&self) -> &'static str {
-        crate::state::sort::source_label(self.source)
+    fn source_label(&self, lang: UiLanguage) -> &'static str {
+        crate::state::sort::source_label(self.source, lang)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::force_confirmation_checkbox;
+    use crate::i18n::UiLanguage;
     use egui::{Context, Event, Key, Modifiers, RawInput};
 
     fn key_event(key: Key) -> Event {
@@ -376,7 +429,7 @@ mod tests {
         let ctx = Context::default();
         let mut confirmed = false;
         let _ = ctx.run_ui(RawInput::default(), |ui| {
-            let response = force_confirmation_checkbox(ui, &mut confirmed);
+            let response = force_confirmation_checkbox(ui, &mut confirmed, UiLanguage::En);
             response.request_focus();
         });
         let _ = ctx.run_ui(
@@ -385,7 +438,7 @@ mod tests {
                 ..Default::default()
             },
             |ui| {
-                let _ = force_confirmation_checkbox(ui, &mut confirmed);
+                let _ = force_confirmation_checkbox(ui, &mut confirmed, UiLanguage::En);
             },
         );
         assert!(
@@ -398,7 +451,7 @@ mod tests {
                 ..Default::default()
             },
             |ui| {
-                let _ = force_confirmation_checkbox(ui, &mut confirmed);
+                let _ = force_confirmation_checkbox(ui, &mut confirmed, UiLanguage::En);
             },
         );
         assert!(confirmed, "Space toggles the focused Force Review checkbox");

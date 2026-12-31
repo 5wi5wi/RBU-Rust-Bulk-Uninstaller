@@ -7,6 +7,7 @@ use egui::{
 };
 use rbu_core::{AppEntry, QuietSupport};
 
+use crate::i18n::{self, TextKey, UiLanguage};
 use crate::state::sort::source_label;
 use crate::state::view_model::{
     architecture_label, certificate_label, format_date, format_size, installer_label, quiet_label,
@@ -90,6 +91,7 @@ pub fn show(
     model: &AppListModel,
     context: &mut InspectorContext<'_>,
     actions: &mut Vec<RowAction>,
+    lang: UiLanguage,
 ) {
     let tokens = *theme::tokens(ui);
     let card = egui::Frame::new()
@@ -111,7 +113,7 @@ pub fn show(
             .show(ui, |ui| {
                 ui.set_min_width(content_width);
                 ui.set_max_width(content_width);
-                body(ui, app, model, context, actions);
+                body(ui, app, model, context, actions, lang);
             });
 
         // The split primary CTA is pinned below the scroll region, not scrolled
@@ -126,9 +128,9 @@ pub fn show(
         let protected = model.is_protected(&app.id);
         let enabled = !model.show_hidden && !protected;
         let tip = if model.show_hidden {
-            "Unhide the app to uninstall it"
+            i18n::t(lang, TextKey::InspectorUnhideTheAppToUninstallIt)
         } else {
-            "Unprotect the app to uninstall it"
+            i18n::t(lang, TextKey::InspectorUnprotectTheAppToUninstallIt)
         };
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 2.0;
@@ -137,7 +139,9 @@ pub fn show(
             // card instead of widening the whole right panel past its bounds.
             let cta_width = (ui.available_width() - 28.0).max(0.0);
             let uninstall = ui
-                .add_enabled_ui(enabled, |ui| primary_cta(ui, "Uninstall", cta_width))
+                .add_enabled_ui(enabled, |ui| {
+                    primary_cta(ui, i18n::t(lang, TextKey::CommonUninstall), cta_width)
+                })
                 .inner;
             if uninstall.on_disabled_hover_text(tip).clicked() {
                 actions.push(RowAction::Uninstall(app.id.clone()));
@@ -179,10 +183,14 @@ pub fn show(
             );
             focus_ring(ui, &response, 6);
             response.widget_info(|| {
-                WidgetInfo::labeled(WidgetType::Button, enabled, "More uninstall options")
+                WidgetInfo::labeled(
+                    WidgetType::Button,
+                    enabled,
+                    i18n::t(lang, TextKey::InspectorMoreUninstallOptions),
+                )
             });
             let response = response.on_hover_text(if enabled {
-                "More uninstall options"
+                i18n::t(lang, TextKey::InspectorMoreUninstallOptions)
             } else {
                 tip
             });
@@ -190,27 +198,34 @@ pub fn show(
                 egui::Popup::menu(&response).show(|ui| {
                     ui.set_min_width(176.0);
                     let quietly = ui.add(
-                        egui::Button::new(RichText::new("Uninstall Quietly").size(12.5))
-                            .min_size(Vec2::new(168.0, 28.0))
-                            .corner_radius(6),
+                        egui::Button::new(
+                            RichText::new(i18n::t(lang, TextKey::CommonUninstallQuietly))
+                                .size(12.5),
+                        )
+                        .min_size(Vec2::new(168.0, 28.0))
+                        .corner_radius(6),
                     );
                     if quietly.clicked() {
                         actions.push(RowAction::UninstallQuietly(app.id.clone()));
                         ui.close();
                     }
-                    let force_block = crate::state::view_model::force_block_reason(app, protected);
+                    let force_block =
+                        crate::state::view_model::force_block_reason(app, protected, lang);
                     let force = ui.add_enabled(
                         force_block.is_none(),
-                        egui::Button::new(RichText::new("Force Uninstall").size(12.5))
-                            .min_size(Vec2::new(168.0, 28.0))
-                            .corner_radius(6),
+                        egui::Button::new(
+                            RichText::new(i18n::t(lang, TextKey::CommonForceUninstall)).size(12.5),
+                        )
+                        .min_size(Vec2::new(168.0, 28.0))
+                        .corner_radius(6),
                     );
                     let force = if let Some(reason) = force_block.as_deref() {
                         force.on_disabled_hover_text(reason)
                     } else {
-                        force.on_hover_text(
-                            "Skip the vendor uninstaller and remove entire reviewed installation folders",
-                        )
+                        force.on_hover_text(i18n::t(
+                            lang,
+                            TextKey::InspectorSkipTheVendorUninstallerAndRemoveEntire,
+                        ))
                     };
                     if force.clicked() {
                         actions.push(RowAction::ForceUninstall(app.id.clone()));
@@ -358,6 +373,7 @@ fn body(
     model: &AppListModel,
     context: &mut InspectorContext<'_>,
     actions: &mut Vec<RowAction>,
+    lang: UiLanguage,
 ) {
     let tokens = *theme::tokens(ui);
     let command = app.uninstaller_command();
@@ -367,7 +383,7 @@ fn body(
         app_icon(ui, app, 36.0, context.icons, context.requests);
         ui.add_space(2.0);
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            if close_button(ui) {
+            if close_button(ui, lang) {
                 actions.push(RowAction::ClearFocus);
             }
             ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
@@ -382,13 +398,21 @@ fn body(
                     .on_hover_text(&app.display_name);
                     ui.add(
                         egui::Label::new(
-                            RichText::new(app.publisher.as_deref().unwrap_or("Unknown publisher"))
-                                .size(11.5)
-                                .color(tokens.text_muted),
+                            RichText::new(
+                                app.publisher
+                                    .as_deref()
+                                    .unwrap_or(i18n::t(lang, TextKey::CommonUnknownPublisher)),
+                            )
+                            .size(11.5)
+                            .color(tokens.text_muted),
                         )
                         .truncate(),
                     )
-                    .on_hover_text(app.publisher.as_deref().unwrap_or("Unknown publisher"));
+                    .on_hover_text(
+                        app.publisher
+                            .as_deref()
+                            .unwrap_or(i18n::t(lang, TextKey::CommonUnknownPublisher)),
+                    );
                 });
             });
         });
@@ -402,11 +426,11 @@ fn body(
             ActionIcon::Folder,
             open,
             false,
-            "Open folder",
+            i18n::t(lang, TextKey::CommonOpenFolder),
             if open {
-                "Open install folder"
+                i18n::t(lang, TextKey::InspectorOpenInstallFolder)
             } else {
-                "No registered install location"
+                i18n::t(lang, TextKey::InspectorNoRegisteredInstallLocation)
             },
         )
         .clicked()
@@ -419,11 +443,11 @@ fn body(
             ActionIcon::Registry,
             regedit,
             false,
-            "Regedit",
+            i18n::t(lang, TextKey::InspectorRegedit),
             if regedit {
-                "Open the uninstall registry key"
+                i18n::t(lang, TextKey::InspectorOpenTheUninstallRegistryKey)
             } else {
-                "No registry key recorded for this app"
+                i18n::t(lang, TextKey::InspectorNoRegistryKeyRecordedForThisApp)
             },
         )
         .clicked()
@@ -432,18 +456,21 @@ fn body(
         }
         let can_verify = has_uninstaller && !verifying;
         let verify_tip = if verifying {
-            "Checking the uninstaller signature…"
+            i18n::t(lang, TextKey::InspectorCheckingTheUninstallerSignature)
         } else if has_uninstaller {
-            "Check the Authenticode signature of the uninstaller"
+            i18n::t(
+                lang,
+                TextKey::InspectorCheckTheAuthenticodeSignatureOfTheUninstaller,
+            )
         } else {
-            "No local uninstaller executable was found"
+            i18n::t(lang, TextKey::InspectorNoLocalUninstallerExecutableWasFound)
         };
         if icon_action_button(
             ui,
             ActionIcon::Verify,
             can_verify,
             verifying,
-            "Verify signature",
+            i18n::t(lang, TextKey::CommonVerifySignature),
             verify_tip,
         )
         .clicked()
@@ -455,8 +482,8 @@ fn body(
             ActionIcon::Web,
             true,
             false,
-            "Search web",
-            "Search the web for this app",
+            i18n::t(lang, TextKey::CommonSearchWeb),
+            i18n::t(lang, TextKey::InspectorSearchTheWebForThisApp),
         )
         .clicked()
         {
@@ -464,14 +491,14 @@ fn body(
         }
         let protected = model.is_protected(&app.id);
         let protect_label = if protected {
-            "Unprotect app"
+            i18n::t(lang, TextKey::CommonUnprotectApp)
         } else {
-            "Protect app"
+            i18n::t(lang, TextKey::CommonProtectApp)
         };
         let protect_tip = if protected {
-            "Include this app in bulk uninstalls again"
+            i18n::t(lang, TextKey::InspectorIncludeThisAppInBulkUninstallsAgain)
         } else {
-            "Exclude this app from bulk uninstalls and queues"
+            i18n::t(lang, TextKey::InspectorExcludeThisAppFromBulkUninstallsAnd)
         };
         if icon_action_button(
             ui,
@@ -486,14 +513,14 @@ fn body(
             actions.push(RowAction::ToggleProtect(app.id.clone()));
         }
         let hide_label = if model.show_hidden {
-            "Unhide app"
+            i18n::t(lang, TextKey::CommonUnhideApp)
         } else {
-            "Hide app"
+            i18n::t(lang, TextKey::CommonHideApp)
         };
         let hide_tip = if model.show_hidden {
-            "Return this app to the Applications list"
+            i18n::t(lang, TextKey::InspectorReturnThisAppToTheApplicationsList)
         } else {
-            "Keep this app out of the Applications list"
+            i18n::t(lang, TextKey::InspectorKeepThisAppOutOfTheApplications)
         };
         if icon_action_button(
             ui,
@@ -514,10 +541,10 @@ fn body(
     });
     ui.add_space(10.0);
     ui.horizontal_wrapped(|ui| {
-        let certificate_tip = certificate_tooltip(app);
+        let certificate_tip = certificate_tooltip(app, lang);
         badge(
             ui,
-            certificate_label(app.certificate_status),
+            certificate_label(app.certificate_status, lang),
             certificate_tone(app.certificate_status),
             &certificate_tip,
         );
@@ -529,86 +556,124 @@ fn body(
         {
             badge(
                 ui,
-                &format!("Signer: {signer}"),
+                &i18n::fill(lang, TextKey::InspectorSigner, &[("signer", signer)]),
                 Tone::Neutral,
-                "Signing certificate identity",
+                i18n::t(lang, TextKey::InspectorSigningCertificateIdentity),
             );
         }
         if app.certificate_catalog_signed {
             badge(
                 ui,
-                "Catalog-signed",
+                i18n::t(lang, TextKey::InspectorCatalogSigned),
                 Tone::Neutral,
-                "Verified through a Windows catalog rather than an embedded signature",
+                i18n::t(
+                    lang,
+                    TextKey::InspectorVerifiedThroughAWindowsCatalogRatherThan,
+                ),
             );
         }
         badge(
             ui,
-            quiet_label(app.quiet_support),
+            quiet_label(app.quiet_support, lang),
             quiet_tone(app.quiet_support),
-            "Whether a silent uninstall command is known",
+            i18n::t(
+                lang,
+                TextKey::InspectorWhetherASilentUninstallCommandIsKnown,
+            ),
         );
         if let Some(quirk) = rbu_core::resolve_quirk(app) {
             badge(
                 ui,
-                &format!("Quirk: {}", quirk.label),
+                &i18n::fill(lang, TextKey::InspectorQuirk, &[("0", (quirk.label))]),
                 Tone::Neutral,
-                quirk
-                    .user_note
-                    .unwrap_or("Matched installer behavior profile"),
+                quirk.user_note.unwrap_or(i18n::t(
+                    lang,
+                    TextKey::InspectorMatchedInstallerBehaviorProfile,
+                )),
             );
         }
         if app.is_orphaned {
             badge(
                 ui,
-                "Orphaned",
+                i18n::t(lang, TextKey::CommonOrphaned),
                 Tone::Orphan,
-                "No registered install location",
+                i18n::t(lang, TextKey::InspectorNoRegisteredInstallLocation),
             );
         }
         if app.is_system_component {
-            badge(ui, "System", Tone::Neutral, "Flagged as a system component");
+            badge(
+                ui,
+                i18n::t(lang, TextKey::CommonSystem),
+                Tone::Neutral,
+                i18n::t(lang, TextKey::InspectorFlaggedAsASystemComponent),
+            );
         }
         if model.is_protected(&app.id) {
             badge(
                 ui,
-                "Protected",
+                i18n::t(lang, TextKey::CommonProtected),
                 Tone::Accent,
-                "Excluded from bulk uninstalls and uninstall queues",
+                i18n::t(
+                    lang,
+                    TextKey::InspectorExcludedFromBulkUninstallsAndUninstallQueues,
+                ),
             );
         }
     });
 
-    show_uninstall_command(ui, app, command, has_uninstaller, verifying, actions);
+    show_uninstall_command(ui, app, command, has_uninstaller, verifying, actions, lang);
 
     if let Some(usage) = app.disk_usage {
-        storage_section(ui, usage, app.estimated_size_bytes);
+        storage_section(ui, usage, app.estimated_size_bytes, lang);
     }
-    section(ui, "Package");
-    field(ui, "Version", app.version.as_deref().unwrap_or("—"), true);
+    section(ui, i18n::t(lang, TextKey::InspectorPackage));
+    field(
+        ui,
+        i18n::t(lang, TextKey::CommonVersion),
+        app.version.as_deref().unwrap_or("—"),
+        true,
+    );
     if app.disk_usage.is_none() {
         field(
             ui,
-            "Size estimate",
+            i18n::t(lang, TextKey::InspectorSizeEstimate),
             &format_size(app.estimated_size_bytes),
             true,
         );
     }
-    field(ui, "Installed", &format_date(app.install_date), true);
-    if app.install_date_estimated {
-        ui.weak("Installation date estimated from Windows metadata.");
-    }
-    field(ui, "Source", source_label(app.source), false);
-    field(ui, "Installer", installer_label(app.installer_type), false);
     field(
         ui,
-        "Architecture",
-        architecture_label(app.architecture),
+        i18n::t(lang, TextKey::InspectorInstalled),
+        &format_date(app.install_date),
+        true,
+    );
+    if app.install_date_estimated {
+        ui.weak(i18n::t(
+            lang,
+            TextKey::InspectorInstallationDateEstimatedFromWindowsMetadata,
+        ));
+    }
+    field(
+        ui,
+        i18n::t(lang, TextKey::CommonSource),
+        source_label(app.source, lang),
+        false,
+    );
+    field(
+        ui,
+        i18n::t(lang, TextKey::InspectorInstaller),
+        installer_label(app.installer_type, lang),
+        false,
+    );
+    field(
+        ui,
+        i18n::t(lang, TextKey::InspectorArchitecture),
+        architecture_label(app.architecture, lang),
         false,
     );
 
     if let Some(links) = model.startup_links().app_links(&app.id) {
-        section(ui, "Startup entries");
+        section(ui, i18n::t(lang, TextKey::CommonStartupEntries));
         for entry in &links.entries {
             if startup_entry_link(ui, entry) {
                 actions.push(RowAction::OpenStartupEntry(entry.entry_id.clone()));
@@ -616,57 +681,76 @@ fn body(
         }
     }
 
-    section(ui, "Location");
+    section(ui, i18n::t(lang, TextKey::InspectorLocation));
     let location = app
         .install_location
         .as_ref()
         .map(|path| path.display().to_string());
-    mono_block(ui, location.as_deref().unwrap_or("Not recorded"), false);
+    mono_block(
+        ui,
+        location
+            .as_deref()
+            .unwrap_or(i18n::t(lang, TextKey::InspectorNotRecorded)),
+        false,
+    );
 
     let registry = registry_path(app);
     ui.add_space(6.0);
     ui.label(
-        RichText::new("Registry key")
+        RichText::new(i18n::t(lang, TextKey::CommonRegistryKey))
             .size(11.0)
             .color(tokens.text_faint),
     );
-    mono_block(ui, registry.as_deref().unwrap_or("Not recorded"), false);
+    mono_block(
+        ui,
+        registry
+            .as_deref()
+            .unwrap_or(i18n::t(lang, TextKey::InspectorNotRecorded)),
+        false,
+    );
 
     if has_uninstaller {
-        section(ui, "Custom quiet flags");
-        quiet_flags_editor(ui, app, model, context.quiet_edit, actions);
+        section(ui, i18n::t(lang, TextKey::CommonCustomQuietFlags));
+        quiet_flags_editor(ui, app, model, context.quiet_edit, actions, lang);
     }
 
     if model.is_dead_registry(&app.id) {
         ui.add_space(6.0);
         let remove = ui
             .add_enabled_ui(context.can_remove, |ui| {
-                danger_ghost_button(ui, "Remove dead entry…")
+                danger_ghost_button(ui, i18n::t(lang, TextKey::InspectorRemoveDeadEntry))
             })
             .inner;
         if remove
-            .on_hover_text("Delete the orphaned uninstall registry key")
+            .on_hover_text(i18n::t(
+                lang,
+                TextKey::InspectorDeleteTheOrphanedUninstallRegistryKey,
+            ))
             .clicked()
         {
             actions.push(RowAction::RemoveDeadRegistry(app.id.clone()));
         }
     }
 
-    section(ui, "Note & tags");
+    section(ui, i18n::t(lang, TextKey::InspectorNoteTags));
     match model.note_for(app) {
         Some(note) => {
             ui.label(RichText::new(note).size(12.0).color(tokens.text));
         }
         None => {
-            ui.label(RichText::new("No note").size(12.0).color(tokens.text_faint));
+            ui.label(
+                RichText::new(i18n::t(lang, TextKey::InspectorNoNote))
+                    .size(12.0)
+                    .color(tokens.text_faint),
+            );
         }
     }
     if ghost_button(
         ui,
         if model.note_for(app).is_some() {
-            "Edit tags & note"
+            i18n::t(lang, TextKey::CommonEditTagsNote)
         } else {
-            "Add tags & note"
+            i18n::t(lang, TextKey::InspectorAddTagsNote)
         },
     )
     .clicked()
@@ -682,33 +766,37 @@ fn show_uninstall_command(
     has_uninstaller: bool,
     verifying: bool,
     actions: &mut Vec<RowAction>,
+    lang: UiLanguage,
 ) {
     let tokens = *theme::tokens(ui);
-    section(ui, "Uninstall");
+    section(ui, i18n::t(lang, TextKey::CommonUninstall));
     ui.label(
         RichText::new(if app.quiet_uninstall_string.is_some() {
-            "Silent command"
+            i18n::t(lang, TextKey::InspectorSilentCommand)
         } else {
-            "Command"
+            i18n::t(lang, TextKey::CommonCommand)
         })
         .size(11.0)
         .color(tokens.text_faint),
     );
     mono_block(
         ui,
-        command.unwrap_or("No uninstall command recorded"),
+        command.unwrap_or(i18n::t(lang, TextKey::InspectorNoUninstallCommandRecorded)),
         false,
     );
-    show_local_uninstaller(ui, app);
+    show_local_uninstaller(ui, app, lang);
     ui.add_space(8.0);
     if verifying {
         // Inline indicator while WinVerifyTrust runs on the worker thread.
         ui.horizontal(|ui| {
             ui.spinner();
             ui.label(
-                RichText::new("Checking the uninstaller signature…")
-                    .size(11.5)
-                    .color(tokens.text_muted),
+                RichText::new(i18n::t(
+                    lang,
+                    TextKey::InspectorCheckingTheUninstallerSignature,
+                ))
+                .size(11.5)
+                .color(tokens.text_muted),
             );
         });
         ui.add_space(4.0);
@@ -721,13 +809,13 @@ fn show_uninstall_command(
         let copy = row_button(
             ui,
             has_command,
-            row_action_button(ui, "Copy cmd", has_command),
+            row_action_button(ui, i18n::t(lang, TextKey::CommonCopyCmd), has_command),
         )
-        .on_hover_text("Copy uninstall command");
+        .on_hover_text(i18n::t(lang, TextKey::InspectorCopyUninstallCommand));
         if copy.clicked() {
             if let Some(command) = command {
                 actions.push(RowAction::Copy {
-                    label: "uninstall command".to_owned(),
+                    label: i18n::t(lang, TextKey::CommonUninstallCommand).to_owned(),
                     text: command.to_owned(),
                 });
             }
@@ -737,15 +825,21 @@ fn show_uninstall_command(
             has_uninstaller,
             row_action_button(ui, "SHA-256", has_uninstaller),
         )
-        .on_hover_text("Copy the SHA-256 of the uninstaller executable")
-        .on_disabled_hover_text("No local uninstaller executable was found");
+        .on_hover_text(i18n::t(
+            lang,
+            TextKey::InspectorCopyTheSHA256OfTheUninstaller,
+        ))
+        .on_disabled_hover_text(i18n::t(
+            lang,
+            TextKey::InspectorNoLocalUninstallerExecutableWasFound,
+        ));
         if digest.clicked() {
             actions.push(RowAction::CopyUninstallerDigest(app.id.clone()));
         }
     });
 }
 
-fn show_local_uninstaller(ui: &mut Ui, app: &AppEntry) {
+fn show_local_uninstaller(ui: &mut Ui, app: &AppEntry, lang: UiLanguage) {
     let tokens = *theme::tokens(ui);
     let candidates = &app.local_uninstaller_candidates;
     if candidates.is_empty() {
@@ -754,7 +848,7 @@ fn show_local_uninstaller(ui: &mut Ui, app: &AppEntry) {
     ui.add_space(6.0);
     if let Some(candidate) = &app.local_uninstaller {
         ui.label(
-            RichText::new("Local uninstaller candidate")
+            RichText::new(i18n::t(lang, TextKey::InspectorLocalUninstallerCandidate))
                 .size(11.0)
                 .color(tokens.text_faint),
         );
@@ -770,9 +864,15 @@ fn show_local_uninstaller(ui: &mut Ui, app: &AppEntry) {
         return;
     }
     let heading = if candidates.len() > 1 {
-        "Multiple local uninstallers found — review before running"
+        i18n::t(
+            lang,
+            TextKey::InspectorMultipleLocalUninstallersFoundReviewBeforeRunning,
+        )
     } else {
-        "Local uninstaller candidate (review before running)"
+        i18n::t(
+            lang,
+            TextKey::InspectorLocalUninstallerCandidateReviewBeforeRunning,
+        )
     };
     ui.add(
         egui::Label::new(
@@ -811,25 +911,32 @@ fn quiet_flags_editor(
     model: &AppListModel,
     quiet_edit: &mut QuietEdit,
     actions: &mut Vec<RowAction>,
+    lang: UiLanguage,
 ) {
     let tokens = *theme::tokens(ui);
     let Some(program) = model.uninstaller_paths.get(&app.id) else {
         ui.label(
-            RichText::new("No local uninstaller executable was found")
-                .size(11.0)
-                .color(tokens.text_faint),
+            RichText::new(i18n::t(
+                lang,
+                TextKey::InspectorNoLocalUninstallerExecutableWasFound,
+            ))
+            .size(11.0)
+            .color(tokens.text_faint),
         );
         return;
     };
     let hint = match app.quiet_support {
         QuietSupport::Unknown | QuietSupport::Uncertain => "/S or /VERYSILENT",
-        _ => "Extra silent flags",
+        _ => i18n::t(lang, TextKey::InspectorExtraSilentFlags),
     };
     ui.add_sized(
         [ui.available_width(), 26.0],
         egui::TextEdit::singleline(&mut quiet_edit.text).hint_text(hint),
     )
-    .on_hover_text("Appended to the resolved uninstaller; never passed through a shell");
+    .on_hover_text(i18n::t(
+        lang,
+        TextKey::InspectorAppendedToTheResolvedUninstallerNeverPassed,
+    ));
     let parsed = rbu_core::quiet_override_tokens(&quiet_edit.text);
     match &parsed {
         Ok(overrides) => {
@@ -855,10 +962,13 @@ fn quiet_flags_editor(
         if row_button(
             ui,
             can_apply,
-            row_ghost_button(ui, "Apply flags", can_apply),
+            row_ghost_button(ui, i18n::t(lang, TextKey::InspectorApplyFlags), can_apply),
         )
-        .on_hover_text("Save these flags for future uninstall runs")
-        .on_disabled_hover_text("Fix the flags before saving")
+        .on_hover_text(i18n::t(
+            lang,
+            TextKey::InspectorSaveTheseFlagsForFutureUninstallRuns,
+        ))
+        .on_disabled_hover_text(i18n::t(lang, TextKey::InspectorFixTheFlagsBeforeSaving))
         .clicked()
         {
             actions.push(RowAction::ApplyQuietOverride {
@@ -867,9 +977,13 @@ fn quiet_flags_editor(
             });
         }
         let active = model.quiet_override_for(&app.id).is_some();
-        if row_button(ui, active, row_ghost_button(ui, "Clear", active))
-            .on_hover_text("Remove the saved silent flags")
-            .clicked()
+        if row_button(
+            ui,
+            active,
+            row_ghost_button(ui, i18n::t(lang, TextKey::CommonClear), active),
+        )
+        .on_hover_text(i18n::t(lang, TextKey::InspectorRemoveTheSavedSilentFlags))
+        .clicked()
         {
             actions.push(RowAction::ClearQuietOverride(app.id.clone()));
         }
@@ -877,7 +991,7 @@ fn quiet_flags_editor(
 }
 
 /// Compact 26x26 painted × ghost icon button for Close.
-pub(crate) fn close_button(ui: &mut Ui) -> bool {
+pub(crate) fn close_button(ui: &mut Ui, lang: UiLanguage) -> bool {
     let tokens = *theme::tokens(ui);
     let (rect, response) = ui.allocate_exact_size(Vec2::splat(26.0), Sense::click());
     let hovered = response.hovered();
@@ -916,9 +1030,16 @@ pub(crate) fn close_button(ui: &mut Ui) -> bool {
     if response.has_focus() {
         super::focus_ring(ui, &response, 6);
     }
+    response.widget_info(|| {
+        egui::WidgetInfo::labeled(
+            egui::WidgetType::Button,
+            true,
+            i18n::t(lang, TextKey::InspectorCloseDetails),
+        )
+    });
     response
-        .widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, "Close details"));
-    response.on_hover_text("Close details").clicked()
+        .on_hover_text(i18n::t(lang, TextKey::InspectorCloseDetails))
+        .clicked()
 }
 
 /// Full-width 30px primary CTA used for the inspector footer.
@@ -995,25 +1116,36 @@ pub(crate) fn row_button(ui: &mut Ui, enabled: bool, button: egui::Button<'stati
     response
 }
 
-fn storage_section(ui: &mut Ui, usage: rbu_core::model::DiskUsage, estimate: Option<u64>) {
+fn storage_section(
+    ui: &mut Ui,
+    usage: rbu_core::model::DiskUsage,
+    estimate: Option<u64>,
+    lang: UiLanguage,
+) {
     let tokens = *theme::tokens(ui);
-    section(ui, "Disk usage");
+    section(ui, i18n::t(lang, TextKey::InspectorDiskUsage));
     if let Some(at) = usage.cached_at {
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default()
             .as_secs();
         let minutes = now.saturating_sub(at) / 60;
-        ui.label(format!(
-            "Cached {} h {} min ago. Press F5 to measure again.",
-            minutes / 60,
-            minutes % 60
+        ui.label(i18n::fill(
+            lang,
+            TextKey::InspectorCachedHMinAgoPressF5To,
+            &[
+                ("0", &(minutes / 60).to_string()),
+                ("1", &(minutes % 60).to_string()),
+            ],
         ));
     } else {
-        ui.label("Measured this session. Press F5 to measure again.");
+        ui.label(i18n::t(
+            lang,
+            TextKey::InspectorMeasuredThisSessionPressF5ToMeasure,
+        ));
     }
     ui.horizontal(|ui| {
-        ui.label(RichText::new("Private space").strong());
+        ui.label(RichText::new(i18n::t(lang, TextKey::InspectorPrivateSpace)).strong());
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             ui.label(
                 RichText::new(format_size(Some(usage.private())))
@@ -1024,40 +1156,62 @@ fn storage_section(ui: &mut Ui, usage: rbu_core::model::DiskUsage, estimate: Opt
     });
     if usage.partial {
         ui.label(
-            RichText::new(
-                "Partial measurement. Some files were unavailable or the scan limit was reached.",
-            )
+            RichText::new(i18n::t(
+                lang,
+                TextKey::InspectorPartialMeasurementSomeFilesWereUnavailableOr,
+            ))
             .size(11.5)
             .color(tokens.warning),
         );
     }
     for (label, bytes) in [
-        ("Program / other", usage.program),
-        ("Likely cache", usage.cache),
-        ("Likely app data", usage.data),
+        (i18n::t(lang, TextKey::InspectorProgramOther), usage.program),
+        (i18n::t(lang, TextKey::CommonLikelyCache), usage.cache),
+        (i18n::t(lang, TextKey::CommonLikelyAppData), usage.data),
     ] {
         if bytes == 0 && label == "Likely app data" {
-            field(ui, label, "None identified", false);
+            field(
+                ui,
+                label,
+                i18n::t(lang, TextKey::InspectorNoneIdentified),
+                false,
+            );
         } else {
             field(ui, label, &format_size(Some(bytes)), true);
         }
     }
     ui.separator();
-    field(ui, "Shared", &format_size(Some(usage.shared)), true);
     field(
         ui,
-        "Total on disk",
+        i18n::t(lang, TextKey::InspectorShared),
+        &format_size(Some(usage.shared)),
+        true,
+    );
+    field(
+        ui,
+        i18n::t(lang, TextKey::InspectorTotalOnDisk),
         &format_size(Some(usage.private().saturating_add(usage.shared))),
         true,
     );
-    field(ui, "File sizes", &format_size(Some(usage.logical)), true);
+    field(
+        ui,
+        i18n::t(lang, TextKey::InspectorFileSizes),
+        &format_size(Some(usage.logical)),
+        true,
+    );
     if let Some(bytes) = estimate {
-        field(ui, "Reported size", &format_size(Some(bytes)), true);
+        field(
+            ui,
+            i18n::t(lang, TextKey::InspectorReportedSize),
+            &format_size(Some(bytes)),
+            true,
+        );
     }
     ui.label(
-        RichText::new(format!(
-            "{} unique files. Private space excludes known shared files. Cache and data labels use folder names. Hard links and sparse files can make the space freed smaller than the sum of file sizes.",
-            usage.files
+        RichText::new(i18n::fill(
+            lang,
+            TextKey::InspectorUniqueFilesPrivateSpaceExcludesKnownShared,
+            &[("0", &(usage.files).to_string())],
         ))
         .size(11.5)
         .color(tokens.text_muted),
@@ -1200,6 +1354,7 @@ pub(crate) fn mono_block(ui: &mut Ui, text: &str, selectable: bool) {
 #[cfg(test)]
 mod tests {
     use super::{width_range, DEFAULT_WIDTH, MAX_WIDTH, MIN_WIDTH};
+    use crate::i18n::UiLanguage;
     use crate::state::settings::ThemeSetting;
     use crate::state::view_model::AppListModel;
     use crate::test_support::{
@@ -1240,14 +1395,14 @@ mod tests {
             requests,
             can_remove: true,
         };
-        super::show(ui, app, model, &mut context, actions);
+        super::show(ui, app, model, &mut context, actions, UiLanguage::En);
     }
 
     #[test]
     fn inspector_content_stays_inside_the_right_panel() {
         let app = sample_app();
         let mut model = AppListModel::default();
-        model.set_apps(vec![app.clone()]);
+        model.set_apps(vec![app.clone()], UiLanguage::En);
         let mut icons = IconCache::default();
         let (requests, _service) = mpsc::channel::<IconRequest>();
 
@@ -1345,7 +1500,7 @@ mod tests {
     fn inspector_card_matches_the_design_tokens_in_both_themes() {
         let app = sample_app();
         let mut model = AppListModel::default();
-        model.set_apps(vec![app.clone()]);
+        model.set_apps(vec![app.clone()], UiLanguage::En);
         let mut icons = IconCache::default();
         let (requests, _service) = mpsc::channel::<IconRequest>();
 
@@ -1416,7 +1571,7 @@ mod tests {
     fn uninstaller_actions_are_disabled_without_a_resolved_path() {
         let app = sample_app();
         let mut model = AppListModel::default();
-        model.set_apps(vec![app.clone()]);
+        model.set_apps(vec![app.clone()], UiLanguage::En);
         let mut icons = IconCache::default();
         let (requests, _service) = mpsc::channel::<IconRequest>();
         let tokens = theme::tokens_for(false);
@@ -1461,7 +1616,7 @@ mod tests {
 
     fn model_with_uninstaller(app: &AppEntry) -> AppListModel {
         let mut model = AppListModel::default();
-        model.set_apps(vec![app.clone()]);
+        model.set_apps(vec![app.clone()], UiLanguage::En);
         let mut paths = std::collections::BTreeMap::new();
         paths.insert(
             app.id.clone(),
@@ -1477,7 +1632,10 @@ mod tests {
     fn protected_app_paints_its_badge_and_blocks_the_cta_in_both_themes() {
         let app = sample_app();
         let mut model = model_with_uninstaller(&app);
-        model.set_protected(std::collections::BTreeSet::from(["alpha".to_owned()]));
+        model.set_protected(
+            std::collections::BTreeSet::from(["alpha".to_owned()]),
+            UiLanguage::En,
+        );
         for theme_setting in THEMES {
             let tokens = theme::tokens_for(theme_setting == ThemeSetting::Dark);
             let mut icons = IconCache::default();
@@ -1604,7 +1762,7 @@ mod tests {
         let mut plain = AppEntry::new("plain", "Plain", AppSource::Registry);
         plain.certificate_status = CertificateStatus::Valid;
         let mut plain_model = AppListModel::default();
-        plain_model.set_apps(vec![plain.clone()]);
+        plain_model.set_apps(vec![plain.clone()], UiLanguage::En);
         let mut icons = IconCache::default();
         let shapes = paint(DEFAULT_WIDTH, 1400.0, ThemeSetting::Light, |ui| {
             show_inspector(
@@ -1767,7 +1925,10 @@ mod tests {
     fn protected_app_uninstall_cta_shows_disabled_tip_on_hover() {
         let app = sample_app();
         let mut model = model_with_uninstaller(&app);
-        model.set_protected(std::collections::BTreeSet::from(["alpha".to_owned()]));
+        model.set_protected(
+            std::collections::BTreeSet::from(["alpha".to_owned()]),
+            UiLanguage::En,
+        );
         let painted = HoverHarness::new(model).hover_uninstall_cta();
         assert!(
             painted
@@ -1782,7 +1943,10 @@ mod tests {
         let app = sample_app();
         let mut model = model_with_uninstaller(&app);
         // Protected too: the hidden explanation keeps precedence.
-        model.set_protected(std::collections::BTreeSet::from(["alpha".to_owned()]));
+        model.set_protected(
+            std::collections::BTreeSet::from(["alpha".to_owned()]),
+            UiLanguage::En,
+        );
         model.show_hidden = true;
         let painted = HoverHarness::new(model).hover_uninstall_cta();
         assert!(
@@ -1836,10 +2000,14 @@ mod tests {
             false,
             "runonce:alpha-update",
         );
-        model.set_startup_links(StartupLinkIndex::build(
-            &[enabled.clone(), disabled],
-            model.install_owners(),
-        ));
+        model.set_startup_links(
+            StartupLinkIndex::build(
+                &[enabled.clone(), disabled],
+                model.install_owners(),
+                UiLanguage::En,
+            ),
+            UiLanguage::En,
+        );
         let mut harness = HoverHarness::new(model);
         let shapes = harness.run(Vec::new());
         let painted = texts(&shapes);
@@ -1897,7 +2065,7 @@ mod tests {
 
         let app = sample_app();
         let mut model = AppListModel::default();
-        model.set_apps(vec![app.clone()]);
+        model.set_apps(vec![app.clone()], UiLanguage::En);
 
         for theme_setting in THEMES {
             let tokens = theme::tokens_for(theme_setting == ThemeSetting::Dark);
@@ -1998,7 +2166,7 @@ mod tests {
         theme_setting: ThemeSetting,
     ) -> Vec<String> {
         let mut model = AppListModel::default();
-        model.set_apps(vec![app.clone()]);
+        model.set_apps(vec![app.clone()], UiLanguage::En);
         let tokens = theme::tokens_for(theme_setting == ThemeSetting::Dark);
         let frame = egui::Frame::new()
             .fill(tokens.canvas)

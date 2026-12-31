@@ -3,6 +3,7 @@
 use std::ffi::{OsStr, OsString};
 use std::path::{Component, PathBuf};
 
+use crate::i18n::{self, UiLanguage};
 use crate::state::restart::RESTORE_FLAG;
 use crate::state::settings::ThemeSetting;
 
@@ -12,6 +13,7 @@ pub const FIXTURE_FLAG: &str = "--fixture";
 pub const RENDER_SCREENS_FLAG: &str = "--render-screens";
 pub const THEME_FLAG: &str = "--theme";
 pub const DPI_FLAG: &str = "--dpi";
+pub const LANG_FLAG: &str = "--lang";
 
 /// Palettes the headless renderer emits. Defaults to both.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -63,6 +65,16 @@ pub struct CliArgs {
     pub theme: Option<RenderTheme>,
     /// Renderer output scale; defaults to 1.0 when omitted.
     pub dpi: Option<RenderDpi>,
+    /// Renderer UI language; defaults to English when omitted.
+    pub lang: Option<UiLanguage>,
+}
+
+fn language_codes() -> String {
+    i18n::ALL
+        .iter()
+        .map(|language| language.code())
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 fn has_bad_path_chars(path: &OsStr) -> bool {
@@ -176,6 +188,22 @@ where
                 Some("1.5") => RenderDpi::OneHalf,
                 _ => return Err(format!("{DPI_FLAG} must be 1.0 or 1.5")),
             });
+        } else if arg.as_os_str() == OsStr::new(LANG_FLAG) {
+            if parsed.lang.is_some() {
+                return Err(format!("duplicate option {LANG_FLAG}"));
+            }
+            let value = iter.next().ok_or_else(|| {
+                format!(
+                    "{LANG_FLAG} requires a language code ({})",
+                    language_codes()
+                )
+            })?;
+            parsed.lang = Some(
+                value
+                    .to_str()
+                    .and_then(UiLanguage::from_code)
+                    .ok_or_else(|| format!("{LANG_FLAG} must be one of: {}", language_codes()))?,
+            );
         } else if text.is_some_and(|text| text.starts_with('-')) {
             return Err(format!("unknown option: {}", text.unwrap_or_default()));
         } else {
@@ -202,6 +230,9 @@ where
         }
         if parsed.dpi.is_some() {
             return Err(format!("{DPI_FLAG} requires {RENDER_SCREENS_FLAG}"));
+        }
+        if parsed.lang.is_some() {
+            return Err(format!("{LANG_FLAG} requires {RENDER_SCREENS_FLAG}"));
         }
     }
     if parsed.fixture && (parsed.target_path.is_some() || parsed.restore_state.is_some()) {
@@ -271,6 +302,7 @@ mod tests {
         assert!(fixture.render_screens.is_none());
         assert!(fixture.theme.is_none());
         assert!(fixture.dpi.is_none());
+        assert!(fixture.lang.is_none());
 
         let rendered = parse_cli_args(args(&[
             "--render-screens",
@@ -279,6 +311,8 @@ mod tests {
             "light",
             "--dpi",
             "1.5",
+            "--lang",
+            "tr",
         ]))
         .unwrap();
         assert_eq!(
@@ -287,6 +321,7 @@ mod tests {
         );
         assert_eq!(rendered.theme, Some(RenderTheme::Light));
         assert_eq!(rendered.dpi, Some(RenderDpi::OneHalf));
+        assert_eq!(rendered.lang, Some(UiLanguage::Tr));
         assert!(
             !rendered.fixture,
             "--render-screens implies fixture in run()"
@@ -295,6 +330,7 @@ mod tests {
         let defaults = parse_cli_args(args(&["--render-screens", r"C:\tmp\shots"])).unwrap();
         assert!(defaults.theme.is_none());
         assert!(defaults.dpi.is_none());
+        assert!(defaults.lang.is_none());
         assert_eq!(RenderTheme::default(), RenderTheme::Both);
         assert_eq!(RenderDpi::default(), RenderDpi::One);
         assert_eq!(RenderDpi::One.pixels_per_point(), 1.0);
@@ -323,12 +359,62 @@ mod tests {
     }
 
     #[test]
+    fn parses_every_language_code_and_rejects_bad_values() {
+        for &language in i18n::ALL {
+            let parsed = parse_cli_args(args(&[
+                "--render-screens",
+                r"C:\tmp\shots",
+                "--lang",
+                language.code(),
+            ]))
+            .unwrap();
+            assert_eq!(parsed.lang, Some(language));
+        }
+        // Persistence codes are parsed through the same case-insensitive helper.
+        let parsed = parse_cli_args(args(&[
+            "--render-screens",
+            r"C:\tmp\shots",
+            "--lang",
+            "ZH-CN",
+        ]))
+        .unwrap();
+        assert_eq!(parsed.lang, Some(UiLanguage::ZhCn));
+
+        let code_list = language_codes();
+        for bad in [
+            vec!["--render-screens", r"C:\tmp\shots", "--lang", "de"],
+            vec!["--render-screens", r"C:\tmp\shots", "--lang"],
+        ] {
+            let error = parse_cli_args(args(&bad)).unwrap_err();
+            assert!(error.contains(LANG_FLAG), "{bad:?}: {error}");
+            assert!(error.contains(&code_list), "{bad:?}: {error}");
+        }
+        let error = parse_cli_args(args(&[
+            "--render-screens",
+            r"C:\tmp\shots",
+            "--lang",
+            "en",
+            "--lang",
+            "ru",
+        ]))
+        .unwrap_err();
+        assert!(error.contains("duplicate option --lang"), "{error}");
+
+        for bad in [vec!["--lang", "tr"], vec!["--fixture", "--lang", "tr"]] {
+            let error = parse_cli_args(args(&bad)).unwrap_err();
+            assert!(error.contains("--render-screens"), "{bad:?}: {error}");
+        }
+    }
+
+    #[test]
     fn rejects_bad_render_values_and_conflicts() {
         for bad in [
             vec!["--theme", "dark"],
             vec!["--dpi", "1.5"],
+            vec!["--lang", "tr"],
             vec!["--fixture", "--theme", "dark"],
             vec!["--fixture", "--dpi", "1.0"],
+            vec!["--fixture", "--lang", "tr"],
             vec!["--render-screens"],
             vec!["--render-screens", "--theme", "dark"],
             vec!["--render-screens", r"C:\tmp\s", "--theme"],
@@ -338,6 +424,9 @@ mod tests {
             vec!["--render-screens", r"C:\tmp\s", "--dpi", "1"],
             vec!["--render-screens", r"C:\tmp\s", "--dpi", "2.0"],
             vec!["--render-screens", r"C:\tmp\s", "--dpi", "100%"],
+            vec!["--render-screens", r"C:\tmp\s", "--lang"],
+            vec!["--render-screens", r"C:\tmp\s", "--lang", "de"],
+            vec!["--render-screens", r"C:\tmp\s", "--lang", "EN-US"],
             vec![
                 "--render-screens",
                 r"C:\tmp\s",
@@ -359,6 +448,14 @@ mod tests {
                 "1.0",
                 "--dpi",
                 "1.5",
+            ],
+            vec![
+                "--render-screens",
+                r"C:\tmp\s",
+                "--lang",
+                "en",
+                "--lang",
+                "de",
             ],
             vec!["--render-screens", r"C:\tmp\s", "--fixture", "--fixture"],
             vec!["--fixture", "--fixture"],

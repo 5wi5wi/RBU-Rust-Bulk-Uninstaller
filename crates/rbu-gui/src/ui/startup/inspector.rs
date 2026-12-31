@@ -4,6 +4,7 @@
 use rbu_core::ports::{RegistryHive, RegistryKey, RegistryView};
 
 use super::*;
+use crate::i18n::{self, TextKey, UiLanguage};
 use crate::ui::inspector::{close_button, danger_cta, field, mono_block, row_button, section};
 use crate::ui::{focus_ring, row_action_button, secondary_visuals};
 
@@ -17,6 +18,7 @@ pub(crate) fn show(
     state: &mut StartupUiState,
     context: &mut StartupContext<'_>,
     actions: &mut Vec<StartupAction>,
+    lang: UiLanguage,
 ) {
     let tokens = *theme::tokens(ui);
     let card = egui::Frame::new()
@@ -55,10 +57,11 @@ pub(crate) fn show(
                         context.icons,
                         context.requests,
                         !entry.enabled,
+                        lang,
                     );
                     ui.add_space(2.0);
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if close_button(ui) {
+                        if close_button(ui, lang) {
                             close = true;
                         }
                         ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
@@ -74,7 +77,7 @@ pub(crate) fn show(
                                 let subtitle = format!(
                                     "{} · {}",
                                     entry.source.label(),
-                                    scope_label(entry.scope)
+                                    scope_label(entry.scope, lang)
                                 );
                                 ui.add(
                                     egui::Label::new(
@@ -88,47 +91,57 @@ pub(crate) fn show(
                 });
                 ui.add_space(10.0);
 
-                section(ui, "Entry");
+                section(ui, i18n::t(lang, TextKey::StartupInspectorEntry));
                 field(
                     ui,
-                    "Status",
-                    if entry.enabled { "Enabled" } else { "Disabled" },
+                    i18n::t(lang, TextKey::CommonStatus),
+                    if entry.enabled {
+                        i18n::t(lang, TextKey::CommonEnabled)
+                    } else {
+                        i18n::t(lang, TextKey::CommonDisabled)
+                    },
                     false,
                 );
 
                 field(
                     ui,
-                    "Scope",
+                    i18n::t(lang, TextKey::CommonScope),
                     if entry.scope == StartupScope::Machine {
-                        "Machine — every user"
+                        i18n::t(lang, TextKey::StartupInspectorMachineEveryUser)
                     } else {
-                        "User — this user"
+                        i18n::t(lang, TextKey::StartupInspectorUserThisUser)
                     },
                     false,
                 );
-                if let Some(app_id) = owner_field(ui, owner) {
+                if let Some(app_id) = owner_field(ui, owner, lang) {
                     go_to_app = Some(app_id);
                 }
 
                 if let Some(path) = &entry.missing_target {
-                    ui.label(RichText::new("Target missing").color(tokens.warning));
+                    ui.label(
+                        RichText::new(i18n::t(lang, TextKey::CommonTargetMissing))
+                            .color(tokens.warning),
+                    );
                     mono_block(ui, &path.display().to_string(), true);
                     if entry.launch_path.is_some() {
-                        ui.label("After removal, review the launcher files for cleanup.");
+                        ui.label(i18n::t(
+                            lang,
+                            TextKey::StartupInspectorAfterRemovalReviewTheLauncherFilesFor,
+                        ));
                     }
                 }
-                section(ui, "Command");
+                section(ui, i18n::t(lang, TextKey::CommonCommand));
                 mono_block(ui, &entry.command, true);
                 ui.add_space(6.0);
                 ui.label(
-                    RichText::new("Location / Registry key")
+                    RichText::new(i18n::t(lang, TextKey::StartupInspectorLocationRegistryKey))
                         .size(11.0)
                         .color(tokens.text_faint),
                 );
                 mono_block(ui, &entry.location, true);
 
                 ui.add_space(10.0);
-                let block = edit_block_reason(entry, context.elevated);
+                let block = edit_block_reason(entry, context.elevated, lang);
                 let busy = state.busy;
                 ui.horizontal_wrapped(|ui| {
                     // The row must wrap at the panel minimum, so it applies the
@@ -136,37 +149,68 @@ pub(crate) fn show(
                     // true size.
                     secondary_visuals(ui);
                     let enabled = block.is_none() && !busy;
-                    let label = if entry.enabled { "Disable" } else { "Enable" };
+                    let label = if entry.enabled {
+                        i18n::t(lang, TextKey::CommonDisable)
+                    } else {
+                        i18n::t(lang, TextKey::CommonEnable)
+                    };
                     let toggle_button =
                         row_button(ui, enabled, row_action_button(ui, label, enabled));
                     let toggle_button = match block {
                         Some(reason) => toggle_button.on_disabled_hover_text(reason),
-                        None if busy => {
-                            toggle_button.on_disabled_hover_text("An entry operation is running")
-                        }
+                        None if busy => toggle_button.on_disabled_hover_text(i18n::t(
+                            lang,
+                            TextKey::StartupInspectorAnEntryOperationIsRunning,
+                        )),
                         None => toggle_button,
                     };
                     if toggle_button.clicked() {
                         toggle = Some(!entry.enabled);
                     }
 
-                    if row_button(ui, true, row_action_button(ui, "Open folder", true))
-                        .on_hover_text("Open the folder that holds this command's executable")
-                        .clicked()
+                    if row_button(
+                        ui,
+                        true,
+                        row_action_button(ui, i18n::t(lang, TextKey::CommonOpenFolder), true),
+                    )
+                    .on_hover_text(i18n::t(
+                        lang,
+                        TextKey::StartupInspectorOpenTheFolderThatHoldsThisCommand,
+                    ))
+                    .clicked()
                     {
                         open_location = true;
                     }
                     if let Some(key) = registry_key(entry) {
-                        if row_button(ui, true, row_action_button(ui, "Open in Regedit", true))
-                            .on_hover_text(format!("Open Regedit at {}", key.path))
-                            .clicked()
+                        if row_button(
+                            ui,
+                            true,
+                            row_action_button(
+                                ui,
+                                i18n::t(lang, TextKey::CommonOpenInRegedit),
+                                true,
+                            ),
+                        )
+                        .on_hover_text(i18n::fill(
+                            lang,
+                            TextKey::StartupInspectorOpenRegeditAt,
+                            &[("0", &(key.path).to_string())],
+                        ))
+                        .clicked()
                         {
                             open_key = Some(key);
                         }
                     }
-                    if row_button(ui, true, row_action_button(ui, "Copy cmd", true))
-                        .on_hover_text("Copy the startup command")
-                        .clicked()
+                    if row_button(
+                        ui,
+                        true,
+                        row_action_button(ui, i18n::t(lang, TextKey::CommonCopyCmd), true),
+                    )
+                    .on_hover_text(i18n::t(
+                        lang,
+                        TextKey::StartupInspectorCopyTheStartupCommand,
+                    ))
+                    .clicked()
                     {
                         copy = true;
                     }
@@ -174,9 +218,13 @@ pub(crate) fn show(
                         if row_button(
                             ui,
                             !busy,
-                            row_action_button(ui, uninstall_label(&app.display_name), !busy),
+                            row_action_button(ui, uninstall_label(&app.display_name, lang), !busy),
                         )
-                        .on_hover_text(format!("Review uninstalling {}", app.display_name))
+                        .on_hover_text(i18n::fill(
+                            lang,
+                            TextKey::CommonReviewUninstalling,
+                            &[("0", &(app.display_name).to_string())],
+                        ))
                         .clicked()
                         {
                             actions.push(StartupAction::UninstallApp {
@@ -185,7 +233,16 @@ pub(crate) fn show(
                         }
                     }
                     if owner.is_some()
-                        && row_button(ui, true, row_action_button(ui, "Go to app", true)).clicked()
+                        && row_button(
+                            ui,
+                            true,
+                            row_action_button(
+                                ui,
+                                i18n::t(lang, TextKey::StartupInspectorGoToApp),
+                                true,
+                            ),
+                        )
+                        .clicked()
                     {
                         go_to_app = owner.map(|(app_id, _)| app_id.to_owned());
                     }
@@ -201,17 +258,27 @@ pub(crate) fn show(
         let blocked = entry.scope == StartupScope::Machine && !context.elevated;
         let delete = ui
             .add_enabled_ui(!state.busy && !blocked, |ui| {
-                danger_cta(ui, "Remove startup entry")
+                danger_cta(
+                    ui,
+                    i18n::t(lang, TextKey::StartupInspectorRemoveStartupEntry),
+                )
             })
             .inner;
         let delete = if blocked {
-            delete.on_disabled_hover_text(
-                "Restart RBU as administrator to remove machine-wide entries",
-            )
+            delete.on_disabled_hover_text(i18n::t(
+                lang,
+                TextKey::StartupInspectorRestartRBUAsAdministratorToRemoveMachine,
+            ))
         } else if state.busy {
-            delete.on_disabled_hover_text("An entry operation is running")
+            delete.on_disabled_hover_text(i18n::t(
+                lang,
+                TextKey::StartupInspectorAnEntryOperationIsRunning,
+            ))
         } else {
-            delete.on_hover_text("Review removing this entry without running an app uninstaller.")
+            delete.on_hover_text(i18n::t(
+                lang,
+                TextKey::StartupInspectorReviewRemovingThisEntryWithoutRunningAn,
+            ))
         };
         if delete.clicked() {
             state.delete_targets = vec![entry.id.clone()];
@@ -221,7 +288,7 @@ pub(crate) fn show(
             state.clear_focus();
         }
         if let Some(enabled) = toggle {
-            super::send_startup_toggle(state, context.commands, entry.id.clone(), enabled);
+            super::send_startup_toggle(state, context.commands, entry.id.clone(), enabled, lang);
         }
         if open_location {
             actions.push(StartupAction::OpenLocation {
@@ -233,7 +300,7 @@ pub(crate) fn show(
         }
         if copy {
             actions.push(StartupAction::Copy {
-                label: "startup command".to_owned(),
+                label: i18n::t(lang, TextKey::StartupInspectorStartupCommand).to_owned(),
                 text: entry.command.clone(),
             });
         }
@@ -243,19 +310,23 @@ pub(crate) fn show(
     });
 }
 
-fn edit_block_reason(entry: &StartupEntry, elevated: bool) -> Option<&'static str> {
-    (entry.scope == StartupScope::Machine && !elevated).then_some(MACHINE_ELEVATION_REASON)
+fn edit_block_reason(
+    entry: &StartupEntry,
+    elevated: bool,
+    lang: UiLanguage,
+) -> Option<&'static str> {
+    (entry.scope == StartupScope::Machine && !elevated).then_some(machine_elevation_reason(lang))
 }
 
 /// The owning app as a quiet accent link, or a faint em dash.
-fn owner_field(ui: &mut Ui, owner: Option<(&str, &str)>) -> Option<String> {
+fn owner_field(ui: &mut Ui, owner: Option<(&str, &str)>, lang: UiLanguage) -> Option<String> {
     let tokens = *theme::tokens(ui);
     let mut picked = None;
     ui.horizontal(|ui| {
         ui.add_sized(
             [92.0, 18.0],
             egui::Label::new(
-                RichText::new("Owning app")
+                RichText::new(i18n::t(lang, TextKey::StartupInspectorOwningApp))
                     .size(11.0)
                     .color(tokens.text_faint),
             ),
@@ -268,7 +339,11 @@ fn owner_field(ui: &mut Ui, owner: Option<(&str, &str)>) -> Option<String> {
                 );
                 focus_ring(ui, &response, 4);
                 if response
-                    .on_hover_text(format!("Go to {name} in Applications"))
+                    .on_hover_text(i18n::fill(
+                        lang,
+                        TextKey::StartupInspectorGoToInApplications,
+                        &[("name", name)],
+                    ))
                     .clicked()
                 {
                     picked = Some(app_id.to_owned());
@@ -276,7 +351,10 @@ fn owner_field(ui: &mut Ui, owner: Option<(&str, &str)>) -> Option<String> {
             }
             None => {
                 ui.label(RichText::new("—").size(12.0).color(tokens.text_faint))
-                    .on_hover_text("No installed app could be matched");
+                    .on_hover_text(i18n::t(
+                        lang,
+                        TextKey::StartupInspectorNoInstalledAppCouldBeMatched,
+                    ));
             }
         });
     });
@@ -306,6 +384,7 @@ fn registry_key(entry: &StartupEntry) -> Option<RegistryKey> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::i18n::UiLanguage;
     use crate::state::settings::ThemeSetting;
     use crate::state::view_model::AppListModel;
     use crate::test_support::{
@@ -349,7 +428,7 @@ mod tests {
         let mut spotify = AppEntry::new("Spotify", "app:spotify", AppSource::Registry);
         spotify.install_location = Some(PathBuf::from(r"C:\Users\azizm\AppData\Roaming\Spotify"));
         let mut model = AppListModel::default();
-        model.set_apps(vec![spotify]);
+        model.set_apps(vec![spotify], UiLanguage::En);
         model
     }
 
@@ -383,10 +462,14 @@ mod tests {
             });
             state.focused = Some(entry.id.clone());
             let mut model = model();
-            model.set_startup_links(crate::state::startup::StartupLinkIndex::build(
-                std::slice::from_ref(&entry),
-                model.install_owners(),
-            ));
+            model.set_startup_links(
+                crate::state::startup::StartupLinkIndex::build(
+                    std::slice::from_ref(&entry),
+                    model.install_owners(),
+                    UiLanguage::En,
+                ),
+                UiLanguage::En,
+            );
             let (requests, _request_rx) = mpsc::channel();
             let (commands, _sent) = mpsc::channel();
             Self {
@@ -435,7 +518,15 @@ mod tests {
                     commands,
                     sidebar_collapsed: false,
                 };
-                show(ui, entry, owner, state, &mut context, actions);
+                show(
+                    ui,
+                    entry,
+                    owner,
+                    state,
+                    &mut context,
+                    actions,
+                    UiLanguage::En,
+                );
             })
             .shapes
         }
@@ -647,7 +738,15 @@ mod tests {
                                 commands,
                                 sidebar_collapsed: false,
                             };
-                            show(ui, entry, owner, state, &mut context, actions);
+                            show(
+                                ui,
+                                entry,
+                                owner,
+                                state,
+                                &mut context,
+                                actions,
+                                UiLanguage::En,
+                            );
                         });
                 });
                 let card = shapes

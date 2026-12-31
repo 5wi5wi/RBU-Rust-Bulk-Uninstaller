@@ -1,6 +1,8 @@
 use rbu_core::{AppEntry, AppSource, CertificateStatus};
 use serde::{Deserialize, Serialize};
 
+use crate::i18n::{self, TextKey, UiLanguage};
+
 /// Local, user-assigned safety/bloatware label for an installed app.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -13,11 +15,11 @@ pub enum AppTag {
 impl AppTag {
     pub const ALL: [Self; 3] = [Self::Safe, Self::Bloatware, Self::Caution];
 
-    pub fn label(self) -> &'static str {
+    pub fn label(self, lang: UiLanguage) -> &'static str {
         match self {
-            Self::Safe => "Safe",
-            Self::Bloatware => "Bloatware",
-            Self::Caution => "Caution",
+            Self::Safe => i18n::t(lang, TextKey::CommonSafe),
+            Self::Bloatware => i18n::t(lang, TextKey::FiltersBloatware),
+            Self::Caution => i18n::t(lang, TextKey::FiltersCaution),
         }
     }
 }
@@ -57,26 +59,72 @@ pub enum AppFilterChip {
 }
 
 impl AppFilterChip {
-    pub fn label(self) -> String {
+    pub fn label(self, lang: UiLanguage) -> String {
         match self {
-            Self::SystemIncluded => "System apps included".to_owned(),
-            Self::StoreExcluded => "Store/AppX excluded".to_owned(),
-            Self::OrphanedExcluded => "Orphaned excluded".to_owned(),
-            Self::WindowsFeatures => "Windows features".to_owned(),
-            Self::WindowsUpdates => "Windows updates".to_owned(),
-            Self::InvalidOnly => "Invalid uninstallers".to_owned(),
-            Self::UnsignedOnly => "Unsigned".to_owned(),
-            Self::ProtectedOnly => "Protected".to_owned(),
-            Self::Source(source) => {
-                let label = SOURCE_FILTERS
-                    .iter()
-                    .find_map(|(candidate, label)| (*candidate == source).then_some(*label))
-                    .unwrap_or("Unknown");
-                format!("Source: {label}")
+            Self::SystemIncluded => {
+                i18n::raw_t(lang, TextKey::FiltersSystemAppsIncluded).to_owned()
             }
-            Self::Drive(drive) => format!("Drive: {drive}:\\"),
-            Self::Tag(tag) => format!("Tag: {}", tag.label()),
+            Self::StoreExcluded => i18n::raw_t(lang, TextKey::FiltersStoreAppXExcluded).to_owned(),
+            Self::OrphanedExcluded => {
+                i18n::raw_t(lang, TextKey::FiltersOrphanedExcluded).to_owned()
+            }
+            Self::WindowsFeatures => i18n::raw_t(lang, TextKey::CommonWindowsFeatures).to_owned(),
+            Self::WindowsUpdates => i18n::raw_t(lang, TextKey::CommonWindowsUpdates).to_owned(),
+            Self::InvalidOnly => i18n::raw_t(lang, TextKey::CommonInvalidUninstallers).to_owned(),
+            Self::UnsignedOnly => i18n::raw_t(lang, TextKey::CommonUnsigned).to_owned(),
+            Self::ProtectedOnly => i18n::raw_t(lang, TextKey::CommonProtected).to_owned(),
+            Self::Source(source) => i18n::fill_raw(
+                lang,
+                TextKey::FiltersSource,
+                &[("label", source_filter_label_raw(source, lang))],
+            ),
+            Self::Drive(drive) => i18n::fill_raw(
+                lang,
+                TextKey::FiltersDrive,
+                &[("drive", &drive.to_string())],
+            ),
+            Self::Tag(tag) => i18n::fill_raw(lang, TextKey::FiltersTag, &[("0", tag.label(lang))]),
         }
+    }
+}
+
+/// Localized label for one source-filter entry.
+pub fn source_filter_label(source: AppSource, lang: UiLanguage) -> &'static str {
+    match source {
+        AppSource::Registry => i18n::t(lang, TextKey::CommonRegistry),
+        AppSource::Msi => "MSI",
+        AppSource::AppX => i18n::t(lang, TextKey::FiltersStoreAppX),
+        AppSource::Winget => i18n::t(lang, TextKey::CommonWinget),
+        AppSource::Scoop => i18n::t(lang, TextKey::CommonScoop),
+        AppSource::Chocolatey => i18n::t(lang, TextKey::CommonChocolatey),
+        AppSource::Steam => i18n::t(lang, TextKey::CommonSteam),
+        AppSource::Epic => i18n::t(lang, TextKey::CommonEpic),
+        AppSource::Gog => "GOG",
+        AppSource::Ea => "EA",
+        AppSource::Ubisoft => i18n::t(lang, TextKey::CommonUbisoft),
+        AppSource::Orphaned => i18n::t(lang, TextKey::CommonOrphaned),
+        AppSource::WindowsFeature => i18n::t(lang, TextKey::CommonWindowsFeature),
+        AppSource::WindowsUpdate => i18n::t(lang, TextKey::CommonWindowsUpdate),
+    }
+}
+
+/// Raw counterpart of [`source_filter_label`], for filling into another template.
+pub fn source_filter_label_raw(source: AppSource, lang: UiLanguage) -> &'static str {
+    match source {
+        AppSource::Registry => i18n::raw_t(lang, TextKey::CommonRegistry),
+        AppSource::Msi => "MSI",
+        AppSource::AppX => i18n::raw_t(lang, TextKey::FiltersStoreAppX),
+        AppSource::Winget => i18n::raw_t(lang, TextKey::CommonWinget),
+        AppSource::Scoop => i18n::raw_t(lang, TextKey::CommonScoop),
+        AppSource::Chocolatey => i18n::raw_t(lang, TextKey::CommonChocolatey),
+        AppSource::Steam => i18n::raw_t(lang, TextKey::CommonSteam),
+        AppSource::Epic => i18n::raw_t(lang, TextKey::CommonEpic),
+        AppSource::Gog => "GOG",
+        AppSource::Ea => "EA",
+        AppSource::Ubisoft => i18n::raw_t(lang, TextKey::CommonUbisoft),
+        AppSource::Orphaned => i18n::raw_t(lang, TextKey::CommonOrphaned),
+        AppSource::WindowsFeature => i18n::raw_t(lang, TextKey::CommonWindowsFeature),
+        AppSource::WindowsUpdate => i18n::raw_t(lang, TextKey::CommonWindowsUpdate),
     }
 }
 

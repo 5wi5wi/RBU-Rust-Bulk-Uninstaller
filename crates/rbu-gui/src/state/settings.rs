@@ -8,6 +8,7 @@ use rbu_core::ports::ElevationService;
 use rbu_core::{JunkScanDepth, PortableFolderConfig};
 use rbu_win32::plain_file::read_plain_user_file;
 
+use crate::i18n::{self, TextKey, UiLanguage};
 use crate::state::filters::{AppTag, Filters};
 use crate::state::sort::SortSpec;
 use crate::state::table_prefs::{ColumnOrder, ColumnVisibility, GroupBy};
@@ -73,13 +74,13 @@ impl SearchEngine {
         Self::Bing,
     ];
 
-    pub fn label(self) -> &'static str {
+    pub fn label(self, lang: UiLanguage) -> &'static str {
         match self {
-            Self::BrowserDefault => "Default browser (auto)",
-            Self::Google => "Google",
-            Self::DuckDuckGo => "DuckDuckGo",
-            Self::Brave => "Brave",
-            Self::Bing => "Bing",
+            Self::BrowserDefault => i18n::t(lang, TextKey::SettingsStateDefaultBrowserAuto),
+            Self::Google => i18n::t(lang, TextKey::SettingsStateGoogle),
+            Self::DuckDuckGo => i18n::t(lang, TextKey::SettingsStateDuckDuckGo),
+            Self::Brave => i18n::t(lang, TextKey::SettingsStateBrave),
+            Self::Bing => i18n::t(lang, TextKey::SettingsStateBing),
         }
     }
 }
@@ -266,6 +267,10 @@ fn default_treemap_height() -> f32 {
 pub struct PersistedState {
     pub version: u32,
     pub theme: ThemeSetting,
+    /// UI language. Missing, null or unknown values deserialize to English
+    /// instead of failing: a load warning would make `save_state` abort.
+    #[serde(default)]
+    pub language: UiLanguage,
     #[serde(default)]
     pub search_engine: SearchEngine,
     pub filters: Filters,
@@ -414,6 +419,7 @@ impl Default for PersistedState {
         Self {
             version: STATE_VERSION,
             theme: ThemeSetting::default(),
+            language: UiLanguage::default(),
             search_engine: SearchEngine::default(),
             filters: Filters::default(),
             sort: SortSpec::default(),
@@ -468,11 +474,15 @@ pub fn state_path() -> PathBuf {
     rbu_core::footprint::gui_state_path()
 }
 
-pub fn load_state(path: &Path) -> LoadOutcome {
-    load_state_with_elevation(path, &rbu_win32::Win32Elevation::new())
+pub fn load_state(path: &Path, lang: UiLanguage) -> LoadOutcome {
+    load_state_with_elevation(path, &rbu_win32::Win32Elevation::new(), lang)
 }
 
-pub fn load_state_with_elevation(path: &Path, _elevation: &dyn ElevationService) -> LoadOutcome {
+pub fn load_state_with_elevation(
+    path: &Path,
+    _elevation: &dyn ElevationService,
+    lang: UiLanguage,
+) -> LoadOutcome {
     let text = match read_plain_user_file(path, 8 * 1024 * 1024)
         .and_then(|bytes| String::from_utf8(bytes).map_err(io::Error::other))
     {
@@ -486,7 +496,11 @@ pub fn load_state_with_elevation(path: &Path, _elevation: &dyn ElevationService)
         Err(error) => {
             return LoadOutcome {
                 state: PersistedState::default(),
-                warning: Some(format!("Could not read GUI settings: {error}")),
+                warning: Some(i18n::fill(
+                    lang,
+                    TextKey::SettingsStateCouldNotReadGUISettings,
+                    &[("error", &error.to_string())],
+                )),
             };
         }
     };
@@ -500,30 +514,39 @@ pub fn load_state_with_elevation(path: &Path, _elevation: &dyn ElevationService)
         }
         Ok(state) => LoadOutcome {
             state: PersistedState::default(),
-            warning: Some(format!(
-                "GUI state version {} is newer than supported version {}; using defaults",
-                state.version, STATE_VERSION
+            warning: Some(i18n::fill(
+                lang,
+                TextKey::SettingsStateGUIStateVersionIsNewerThanSupported,
+                &[
+                    ("0", &(state.version).to_string()),
+                    ("1", &(STATE_VERSION).to_string()),
+                ],
             )),
         },
         Err(error) => LoadOutcome {
             state: PersistedState::default(),
-            warning: Some(format!("Could not parse GUI settings: {error}")),
+            warning: Some(i18n::fill(
+                lang,
+                TextKey::SettingsStateCouldNotParseGUISettings,
+                &[("error", &error.to_string())],
+            )),
         },
     }
 }
 
-pub fn save_state(path: &Path, state: &PersistedState) -> Result<(), String> {
-    save_state_with_elevation(path, state, &rbu_win32::Win32Elevation::new())
+pub fn save_state(path: &Path, state: &PersistedState, lang: UiLanguage) -> Result<(), String> {
+    save_state_with_elevation(path, state, &rbu_win32::Win32Elevation::new(), lang)
 }
 
 pub fn save_state_with_elevation(
     path: &Path,
     state: &PersistedState,
     _elevation: &dyn ElevationService,
+    lang: UiLanguage,
 ) -> Result<(), String> {
     // Settings use the last successfully committed snapshot.
     let tx = rbu_win32::plain_file::StateLock::acquire(path).map_err(|e| e.to_string())?;
-    if let Some(warning) = load_state(path).warning {
+    if let Some(warning) = load_state(path, lang).warning {
         return Err(warning);
     }
     let json = serde_json::to_vec_pretty(state).map_err(|e| e.to_string())?;
@@ -536,6 +559,7 @@ mod tests {
         save_state_with_elevation, PersistedState, SearchEngine, ThemeSetting, TreemapScale,
         WindowPlacement,
     };
+    use crate::i18n::UiLanguage;
     use crate::state::filters::Filters;
     use crate::state::table_prefs::{ColumnOrder, ColumnVisibility, GroupBy};
     use rbu_core::{JunkScanDepth, PortableFolderConfig};
@@ -544,11 +568,20 @@ mod tests {
     use std::path::{Path, PathBuf};
 
     fn save_for_test(path: &Path, state: &PersistedState) -> Result<(), String> {
-        save_state_with_elevation(path, state, &crate::test_support::FakeElevation(false))
+        save_state_with_elevation(
+            path,
+            state,
+            &crate::test_support::FakeElevation(false),
+            UiLanguage::En,
+        )
     }
 
     fn load_for_test(path: &Path) -> super::LoadOutcome {
-        super::load_state_with_elevation(path, &crate::test_support::FakeElevation(false))
+        super::load_state_with_elevation(
+            path,
+            &crate::test_support::FakeElevation(false),
+            UiLanguage::En,
+        )
     }
 
     fn placement() -> WindowPlacement {
@@ -581,6 +614,59 @@ mod tests {
             right: 1920,
             bottom: 1040,
         })
+    }
+
+    #[test]
+    fn missing_null_or_unknown_language_loads_as_english_without_warning() {
+        use crate::i18n::UiLanguage;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("gui-state.json");
+
+        // Legacy file written before `language` existed.
+        std::fs::write(
+            &path,
+            r#"{"version":1,"theme":"dark","notes":{"a":"keep"}}"#,
+        )
+        .unwrap();
+        let loaded = load_for_test(&path);
+        assert!(loaded.warning.is_none());
+        assert_eq!(loaded.state.language, UiLanguage::En);
+        assert_eq!(loaded.state.theme, ThemeSetting::Dark);
+        assert_eq!(
+            loaded.state.notes.get("a").map(String::as_str),
+            Some("keep")
+        );
+
+        // Null and unknown codes must not fail deserialization: a load warning
+        // would make `save_state` refuse to write the rest of the settings.
+        for language in [r#""language":null"#, r#""language":"klingon""#] {
+            std::fs::write(
+                &path,
+                format!(r#"{{"version":1,{language},"theme":"light","notes":{{"b":"kept"}}}}"#),
+            )
+            .unwrap();
+            let loaded = load_for_test(&path);
+            assert!(loaded.warning.is_none(), "{language}: {:?}", loaded.warning);
+            assert_eq!(loaded.state.language, UiLanguage::En);
+            assert_eq!(loaded.state.theme, ThemeSetting::Light);
+            assert_eq!(
+                loaded.state.notes.get("b").map(String::as_str),
+                Some("kept")
+            );
+            save_for_test(&path, &loaded.state)
+                .unwrap_or_else(|error| panic!("save after {language} must succeed: {error}"));
+        }
+
+        // A known code round-trips through the file.
+        let state = PersistedState {
+            language: UiLanguage::Ar,
+            ..PersistedState::default()
+        };
+        save_for_test(&path, &state).unwrap();
+        let loaded = load_for_test(&path);
+        assert!(loaded.warning.is_none());
+        assert_eq!(loaded.state.language, UiLanguage::Ar);
     }
 
     #[test]
@@ -1448,21 +1534,21 @@ mod tests {
             assert_eq!(loaded, state);
         }
         assert_eq!(
-            SearchEngine::BrowserDefault.label(),
+            SearchEngine::BrowserDefault.label(UiLanguage::En),
             "Default browser (auto)"
         );
         assert!(SearchEngine::ALL
             .iter()
-            .any(|engine| engine.label() == "DuckDuckGo"));
+            .any(|engine| engine.label(UiLanguage::En) == "DuckDuckGo"));
         assert!(SearchEngine::ALL
             .iter()
-            .any(|engine| engine.label() == "Brave"));
+            .any(|engine| engine.label(UiLanguage::En) == "Brave"));
         assert!(SearchEngine::ALL
             .iter()
-            .any(|engine| engine.label() == "Bing"));
+            .any(|engine| engine.label(UiLanguage::En) == "Bing"));
         assert!(SearchEngine::ALL
             .iter()
-            .any(|engine| engine.label() == "Google"));
+            .any(|engine| engine.label(UiLanguage::En) == "Google"));
     }
 
     #[test]
@@ -1479,12 +1565,13 @@ mod tests {
                             theme,
                             ..Default::default()
                         },
+                        UiLanguage::En,
                     )
                     .unwrap()
                 });
             }
         });
-        let result = super::load_state(&path);
+        let result = super::load_state(&path, UiLanguage::En);
         assert!(result.warning.is_none());
         assert!(matches!(
             result.state.theme,
@@ -1510,15 +1597,15 @@ mod tests {
         assert!(!path.with_extension("json.tmp").exists());
 
         let elevation = crate::test_support::FakeElevation(true);
-        save_state_with_elevation(&path, &old, &elevation).unwrap();
+        save_state_with_elevation(&path, &old, &elevation, UiLanguage::En).unwrap();
         assert_eq!(
-            super::load_state_with_elevation(&path, &elevation)
+            super::load_state_with_elevation(&path, &elevation, UiLanguage::En)
                 .state
                 .quiet,
             old.quiet
         );
         assert!(!path.with_extension("json.tmp").exists());
-        let loaded = super::load_state_with_elevation(&path, &elevation);
+        let loaded = super::load_state_with_elevation(&path, &elevation, UiLanguage::En);
         assert!(loaded.warning.is_none());
         assert_eq!(loaded.state.quiet, old.quiet);
     }

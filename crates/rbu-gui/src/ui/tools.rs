@@ -3,6 +3,7 @@
 use egui::{Align, Button, Id, Layout, RichText, Stroke, TextEdit, Vec2};
 use rbu_core::{ConfidenceLevel, ProgramFilesCandidate, ProgramFilesReport, RemoveOutcome};
 
+use crate::i18n::{self, TextKey, UiLanguage};
 use crate::state::tools::{is_selectable, ProgramFilesState, RestorePointState, ToolsState};
 use crate::state::view_model::format_size;
 use crate::theme;
@@ -52,6 +53,7 @@ pub fn menu(
     tools: &mut ToolsState,
     history: &mut HistoryUiState,
     context: MenuContext<'_>,
+    lang: UiLanguage,
 ) -> MenuOutput {
     let MenuContext {
         commands,
@@ -64,7 +66,11 @@ pub fn menu(
     let font = egui::FontId::proportional(12.5);
     let text_width = ui
         .painter()
-        .layout_no_wrap("Tools".to_owned(), font.clone(), tokens.text)
+        .layout_no_wrap(
+            i18n::t(lang, TextKey::ToolsTools).to_owned(),
+            font.clone(),
+            tokens.text,
+        )
         .size()
         .x;
     // 10 px left inset, 7.5 px gap before the 8 px chevron, 10 px right inset.
@@ -75,7 +81,11 @@ pub fn menu(
     );
     let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
     response.widget_info(|| {
-        egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), "Tools")
+        egui::WidgetInfo::labeled(
+            egui::WidgetType::Button,
+            ui.is_enabled(),
+            i18n::t(lang, TextKey::ToolsTools),
+        )
     });
 
     let popup_id = egui::Popup::default_response_id(&response);
@@ -111,9 +121,11 @@ pub fn menu(
         .rect_stroke(rect, 6.0, border, egui::StrokeKind::Inside);
 
     let text_color = if lit { tokens.text } else { tokens.text_muted };
-    let galley = ui
-        .painter()
-        .layout_no_wrap("Tools".to_owned(), font, text_color);
+    let galley = ui.painter().layout_no_wrap(
+        i18n::t(lang, TextKey::ToolsTools).to_owned(),
+        font,
+        text_color,
+    );
     ui.painter().galley(
         egui::pos2(rect.left() + 10.0, rect.center().y - galley.size().y / 2.0),
         galley,
@@ -168,11 +180,18 @@ pub fn menu(
             ui.set_min_width(MENU_WIDTH);
             let cleanup_enabled = can_scan && !wizard_open;
             if ui
-                .add_enabled(cleanup_enabled, menu_item("Find leftovers…"))
-                .on_hover_text(
-                    "Find files, registry entries and empty task folders for a removed app",
+                .add_enabled(
+                    cleanup_enabled,
+                    menu_item(i18n::t(lang, TextKey::ToolsFindLeftovers)),
                 )
-                .on_disabled_hover_text("Wait for scanning to finish and close the current wizard.")
+                .on_hover_text(i18n::t(
+                    lang,
+                    TextKey::ToolsFindFilesRegistryEntriesAndEmptyTask,
+                ))
+                .on_disabled_hover_text(i18n::t(
+                    lang,
+                    TextKey::ToolsWaitForScanningToFinishAndClose,
+                ))
                 .clicked()
             {
                 find_leftovers = true;
@@ -181,18 +200,21 @@ pub fn menu(
             let cleanup = ui
                 .add_enabled(
                     cleanup_enabled,
-                    menu_item("Clean up \"Program Files\" folders…"),
+                    menu_item(i18n::t(lang, TextKey::ToolsCleanUpProgramFilesFolders)),
                 )
                 .on_disabled_hover_text(if wizard_open {
-                    "Close the uninstall wizard first"
+                    i18n::t(lang, TextKey::ToolsCloseTheUninstallWizardFirst)
                 } else {
-                    "Wait for the app scan to finish"
+                    i18n::t(lang, TextKey::ToolsWaitForTheAppScanToFinish)
                 });
             if cleanup.clicked() {
                 action = Some(MenuAction::Cleanup);
                 ui.close();
             }
-            if ui.add(menu_item("Start Disk Cleanup")).clicked() {
+            if ui
+                .add(menu_item(i18n::t(lang, TextKey::ToolsStartDiskCleanup)))
+                .clicked()
+            {
                 action = Some(MenuAction::DiskCleanup);
                 ui.close();
             }
@@ -201,7 +223,13 @@ pub fn menu(
             ui.separator();
             ui.add_space(3.0);
 
-            if ui.add(menu_item("Create a new restore point")).clicked() {
+            if ui
+                .add(menu_item(i18n::t(
+                    lang,
+                    TextKey::ToolsCreateANewRestorePoint,
+                )))
+                .clicked()
+            {
                 action = Some(MenuAction::RestorePoint);
                 ui.close();
             }
@@ -209,8 +237,11 @@ pub fn menu(
             // entry stays disabled until then: opening an unloaded modal would
             // paint nothing while still suppressing every shortcut.
             if ui
-                .add_enabled(history_ready, menu_item("Uninstall history…"))
-                .on_disabled_hover_text("The app scan is still starting")
+                .add_enabled(
+                    history_ready,
+                    menu_item(i18n::t(lang, TextKey::ToolsUninstallHistory)),
+                )
+                .on_disabled_hover_text(i18n::t(lang, TextKey::ToolsTheAppScanIsStillStarting))
                 .clicked()
             {
                 action = Some(MenuAction::History);
@@ -224,9 +255,15 @@ pub fn menu(
             // Exporting acts on the table selection, so the entry is present
             // but disabled until at least one app is selected.
             if ui
-                .add_enabled(selected > 0, menu_item("Export selected…"))
-                .on_hover_text("Write the selected apps as app IDs, CSV, or JSON")
-                .on_disabled_hover_text("Select one or more apps in the table first")
+                .add_enabled(
+                    selected > 0,
+                    menu_item(i18n::t(lang, TextKey::CommonExportSelected)),
+                )
+                .on_hover_text(i18n::t(
+                    lang,
+                    TextKey::TableMenuWriteTheSelectedAppsAsAppIDs,
+                ))
+                .on_disabled_hover_text(i18n::t(lang, TextKey::ToolsSelectOneOrMoreAppsInThe))
                 .clicked()
             {
                 export = true;
@@ -237,13 +274,19 @@ pub fn menu(
             ui.add_space(3.0);
             let preset_enabled = can_scan && !wizard_open;
             let preset_disabled_hover = if wizard_open {
-                "Close the uninstall wizard first"
+                i18n::t(lang, TextKey::ToolsCloseTheUninstallWizardFirst)
             } else {
-                "Wait for the app scan to finish"
+                i18n::t(lang, TextKey::ToolsWaitForTheAppScanToFinish)
             };
             if ui
-                .add_enabled(preset_enabled, menu_item("Save preset…"))
-                .on_hover_text("Save the current selection/filtered apps as a .rbul JSON preset")
+                .add_enabled(
+                    preset_enabled,
+                    menu_item(i18n::t(lang, TextKey::ToolsSavePreset)),
+                )
+                .on_hover_text(i18n::t(
+                    lang,
+                    TextKey::ToolsSaveTheCurrentSelectionFilteredAppsAs,
+                ))
                 .on_disabled_hover_text(preset_disabled_hover)
                 .clicked()
             {
@@ -251,8 +294,14 @@ pub fn menu(
                 ui.close();
             }
             if ui
-                .add_enabled(preset_enabled, menu_item("Load preset…"))
-                .on_hover_text("Review matched and missing apps before applying a .rbul preset or read-only .bcul list")
+                .add_enabled(
+                    preset_enabled,
+                    menu_item(i18n::t(lang, TextKey::ToolsLoadPreset)),
+                )
+                .on_hover_text(i18n::t(
+                    lang,
+                    TextKey::ToolsReviewMatchedAndMissingAppsBeforeApplying,
+                ))
                 .on_disabled_hover_text(preset_disabled_hover)
                 .clicked()
             {
@@ -346,13 +395,14 @@ fn delete_program_files(
 fn create_restore_point(
     state: &mut RestorePointState,
     commands: &std::sync::mpsc::Sender<GuiCommand>,
+    lang: UiLanguage,
 ) {
     if let Some(description) = state.begin_create() {
         if commands
             .send(GuiCommand::CreateRestorePoint { description })
             .is_err()
         {
-            state.on_finished(Err(WORKER_NOT_RUNNING.into()));
+            state.on_finished(Err(WORKER_NOT_RUNNING.into()), lang);
         }
     }
 }
@@ -374,6 +424,7 @@ pub fn show(
     commands: &std::sync::mpsc::Sender<GuiCommand>,
     elevated: bool,
     can_scan: bool,
+    lang: UiLanguage,
 ) -> bool {
     let mut restart = false;
 
@@ -384,7 +435,7 @@ pub fn show(
         let keys = modal::show_with_keys(
             ctx,
             Id::new("rbu-program-files-modal"),
-            "Clean up \"Program Files\" folders",
+            i18n::t(lang, TextKey::ToolsCleanUpProgramFilesFolders2),
             640.0,
             false,
             true,
@@ -396,12 +447,9 @@ pub fn show(
             |ui| {
                 ui.vertical(|ui| {
                     ui.label(
-                        RichText::new(
-                            "Finds direct child folders that no installed app claims. \
-                             Empty folders are selected by default and removed without the Recycle Bin only if still empty. Other folders go to the Recycle Bin.",
-                        )
-                        .size(12.0)
-                        .color(tokens.text_muted),
+                        RichText::new(i18n::t(lang, TextKey::ToolsEmptyFoldersDescription))
+                            .size(12.0)
+                            .color(tokens.text_muted),
                     );
 
                     if !elevated {
@@ -409,9 +457,14 @@ pub fn show(
                         notice(
                             ui,
                             Tone::Warning,
-                            "Removing folders under Program Files requires Administrator privileges.",
+                            i18n::t(
+                                lang,
+                                TextKey::ToolsRemovingFoldersUnderProgramFilesRequiresAdministrator,
+                            ),
                         );
-                        if secondary_button(ui, "Restart as admin").clicked() {
+                        if secondary_button(ui, i18n::t(lang, TextKey::CommonRestartAsAdmin))
+                            .clicked()
+                        {
                             restart = true;
                         }
                     }
@@ -420,19 +473,26 @@ pub fn show(
                     if state.scanning {
                         ui.horizontal(|ui| {
                             ui.spinner();
-                            ui.label(RichText::new("Scanning Program Files…").size(12.0));
+                            ui.label(
+                                RichText::new(i18n::t(lang, TextKey::ToolsScanningProgramFiles))
+                                    .size(12.0),
+                            );
                         });
                     } else if let Some(report) = state.report.clone() {
-                        folder_summary(ui, &report, state.selected_size(), tokens);
+                        folder_summary(ui, &report, state.selected_size(), tokens, lang);
                         ui.add_space(6.0);
                         if report.candidates.is_empty() {
-                            notice(ui, Tone::Success, "No loose Program Files folders found.");
+                            notice(
+                                ui,
+                                Tone::Success,
+                                i18n::t(lang, TextKey::ToolsNoLooseProgramFilesFoldersFound),
+                            );
                         } else {
                             egui::ScrollArea::vertical()
                                 .max_height(340.0)
                                 .show(ui, |ui| {
                                     for candidate in &report.candidates {
-                                        folder_row(ui, candidate, state, commands, tokens);
+                                        folder_row(ui, candidate, state, commands, tokens, lang);
                                     }
                                 });
                         }
@@ -440,9 +500,16 @@ pub fn show(
                             ui.add_space(6.0);
                             for failure in &report.failures {
                                 ui.label(
-                                    RichText::new(format!("{}: {}", failure.label, failure.message))
-                                        .size(11.0)
-                                        .color(tokens.warning),
+                                    RichText::new(i18n::fill(
+                                        lang,
+                                        TextKey::ToolsText,
+                                        &[
+                                            ("0", &(failure.label).to_string()),
+                                            ("reason", &(failure.message).to_string()),
+                                        ],
+                                    ))
+                                    .size(11.0)
+                                    .color(tokens.warning),
                                 );
                             }
                         }
@@ -450,7 +517,7 @@ pub fn show(
 
                     if !state.deletions.is_empty() {
                         ui.add_space(6.0);
-                        deletion_summary(ui, &state.deletions, tokens);
+                        deletion_summary(ui, &state.deletions, tokens, lang);
                     }
                     if let Some(error) = &state.error {
                         ui.add_space(6.0);
@@ -458,44 +525,65 @@ pub fn show(
                     }
 
                     modal::footer(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        let can_delete =
-                            elevated && can_scan && !state.deleting && !state.scanning
+                        ui.horizontal(|ui| {
+                            let can_delete = elevated
+                                && can_scan
+                                && !state.deleting
+                                && !state.scanning
                                 && !state.selected.is_empty();
-                        let count = state.selected.len();
-                        ui.add_enabled_ui(can_delete, |ui| {
-                            if state.delete_armed {
-                                if danger_button(ui, format!("Confirm delete ({count})")).clicked()
-                                {
-                                    delete_program_files(state, commands);
-                                }
-                                if ghost_button(ui, "Keep").clicked() {
-                                    state.delete_armed = false;
-                                }
-                            } else if danger_button(ui, format!("Delete selected ({count})"))
+                            let count = state.selected.len();
+                            ui.add_enabled_ui(can_delete, |ui| {
+                                if state.delete_armed {
+                                    if danger_button(
+                                        ui,
+                                        i18n::fill(
+                                            lang,
+                                            TextKey::ToolsConfirmDelete,
+                                            &[("count", &count.to_string())],
+                                        ),
+                                    )
+                                    .clicked()
+                                    {
+                                        delete_program_files(state, commands);
+                                    }
+                                    if ghost_button(ui, i18n::t(lang, TextKey::CommonKeep))
+                                        .clicked()
+                                    {
+                                        state.delete_armed = false;
+                                    }
+                                } else if danger_button(
+                                    ui,
+                                    i18n::fill(
+                                        lang,
+                                        TextKey::ToolsDeleteSelected,
+                                        &[("count", &count.to_string())],
+                                    ),
+                                )
                                 .clicked()
+                                {
+                                    // Deleting folders is irreversible, so the first
+                                    // click only arms the action.
+                                    state.delete_armed = true;
+                                }
+                            });
+
+                            if ui
+                                .add_enabled_ui(can_scan && !state.deleting, |ui| {
+                                    ghost_button(ui, i18n::t(lang, TextKey::CommonRescan)).clicked()
+                                })
+                                .inner
                             {
-                                // Deleting folders is irreversible, so the first
-                                // click only arms the action.
-                                state.delete_armed = true;
+                                rescan_program_files(state, commands);
                             }
-                        });
 
-                        if ui
-                            .add_enabled_ui(can_scan && !state.deleting, |ui| {
-                                ghost_button(ui, "Rescan").clicked()
-                            })
-                            .inner
-                        {
-                            rescan_program_files(state, commands);
-                        }
-
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            if ghost_button(ui, "Close").clicked() && !state.deleting {
-                                state.open = false;
-                            }
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if ghost_button(ui, i18n::t(lang, TextKey::CommonClose)).clicked()
+                                    && !state.deleting
+                                {
+                                    state.open = false;
+                                }
+                            });
                         });
-                    });
                     });
                 });
             },
@@ -513,22 +601,22 @@ pub fn show(
         let keys = modal::show_with_keys(
             ctx,
             Id::new("rbu-restore-point-modal"),
-            "Create a new restore point",
+            i18n::t(lang, TextKey::ToolsCreateANewRestorePoint),
             460.0,
             can_enter,
             false,
             |_| {},
             |ui| {
                 ui.label(
-                    RichText::new(
-                        "Windows may reject new restore points if System Protection is disabled \
-                         or one was created in the last 24 hours.",
-                    )
+                    RichText::new(i18n::t(
+                        lang,
+                        TextKey::ToolsRestorePointSystemProtectionNote,
+                    ))
                     .size(12.0)
                     .color(tokens.text_muted),
                 );
                 ui.add_space(8.0);
-                ui.label(RichText::new("Description").size(12.0));
+                ui.label(RichText::new(i18n::t(lang, TextKey::ToolsDescription)).size(12.0));
                 let edit = ui.add(
                     TextEdit::singleline(&mut state.description)
                         .char_limit(crate::state::tools::MAX_RESTORE_DESCRIPTION)
@@ -544,9 +632,13 @@ pub fn show(
                     notice(
                         ui,
                         Tone::Warning,
-                        "Creating a restore point requires Administrator privileges.",
+                        i18n::t(
+                            lang,
+                            TextKey::ToolsCreatingARestorePointRequiresAdministratorPrivileges,
+                        ),
                     );
-                    if secondary_button(ui, "Restart as admin").clicked() {
+                    if secondary_button(ui, i18n::t(lang, TextKey::CommonRestartAsAdmin)).clicked()
+                    {
                         restart = true;
                     }
                 }
@@ -555,7 +647,10 @@ pub fn show(
                     ui.add_space(8.0);
                     ui.horizontal(|ui| {
                         ui.spinner();
-                        ui.label(RichText::new("Creating restore point…").size(12.0));
+                        ui.label(
+                            RichText::new(i18n::t(lang, TextKey::ToolsCreatingRestorePoint))
+                                .size(12.0),
+                        );
                     });
                 }
 
@@ -573,13 +668,16 @@ pub fn show(
                             elevated && !state.busy && !state.description.trim().is_empty();
                         let mut create = false;
                         ui.add_enabled_ui(can_create, |ui| {
-                            create = ui::primary_button(ui, "Create").clicked();
+                            create = ui::primary_button(ui, i18n::t(lang, TextKey::ToolsCreate))
+                                .clicked();
                         });
                         if create {
-                            create_restore_point(state, commands);
+                            create_restore_point(state, commands, lang);
                         }
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            if ghost_button(ui, "Close").clicked() && !state.busy {
+                            if ghost_button(ui, i18n::t(lang, TextKey::CommonClose)).clicked()
+                                && !state.busy
+                            {
                                 state.open = false;
                             }
                         });
@@ -589,7 +687,7 @@ pub fn show(
         );
 
         if keys.confirm && !tools.restore.busy {
-            create_restore_point(&mut tools.restore, commands);
+            create_restore_point(&mut tools.restore, commands, lang);
         }
         if keys.close_requested && !tools.restore.busy {
             tools.restore.open = false;
@@ -604,6 +702,7 @@ fn folder_summary(
     report: &ProgramFilesReport,
     selected_size: u64,
     tokens: &theme::Tokens,
+    lang: UiLanguage,
 ) {
     let empty = report
         .candidates
@@ -613,15 +712,23 @@ fn folder_summary(
     let loose = report.candidates.len().saturating_sub(empty);
     ui.horizontal(|ui| {
         ui.label(
-            RichText::new(format!("{empty} empty · {loose} unclaimed"))
-                .size(12.0)
-                .color(tokens.text_muted),
+            RichText::new(i18n::fill(
+                lang,
+                TextKey::ToolsEmptyUnclaimed,
+                &[("empty", &empty.to_string()), ("loose", &loose.to_string())],
+            ))
+            .size(12.0)
+            .color(tokens.text_muted),
         );
         ui.separator();
         ui.label(
-            RichText::new(format!("{} selected", format_size(Some(selected_size))))
-                .size(12.0)
-                .color(tokens.text_muted),
+            RichText::new(i18n::fill(
+                lang,
+                TextKey::BottomBarSelected,
+                &[("count", &(format_size(Some(selected_size))).to_string())],
+            ))
+            .size(12.0)
+            .color(tokens.text_muted),
         );
     });
 }
@@ -632,6 +739,7 @@ fn folder_row(
     state: &mut crate::state::tools::ProgramFilesState,
     commands: &std::sync::mpsc::Sender<GuiCommand>,
     tokens: &theme::Tokens,
+    lang: UiLanguage,
 ) {
     let name = candidate
         .path
@@ -657,15 +765,15 @@ fn folder_row(
             badge(
                 ui,
                 if candidate.empty {
-                    "Empty folder"
+                    i18n::t(lang, TextKey::CommonEmptyFolder)
                 } else {
-                    "Unclaimed leftover"
+                    i18n::t(lang, TextKey::ToolsUnclaimedLeftover)
                 },
                 tone,
                 if candidate.empty {
-                    "The folder is empty and can be removed safely"
+                    i18n::t(lang, TextKey::ToolsTheFolderIsEmptyAndCanBe)
                 } else {
-                    "No installed application claims this folder"
+                    i18n::t(lang, TextKey::ToolsNoInstalledApplicationClaimsThisFolder)
                 },
             );
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -675,7 +783,7 @@ fn folder_row(
                         .size(11.5)
                         .color(tokens.text_muted),
                 );
-                if ghost_button(ui, "Open folder").clicked() {
+                if ghost_button(ui, i18n::t(lang, TextKey::CommonOpenFolder)).clicked() {
                     open_program_files_folder(state, candidate.path.clone(), commands);
                 }
             });
@@ -683,7 +791,7 @@ fn folder_row(
         ui.horizontal(|ui| {
             ui.add_space(22.0);
             let reason = if candidate.reasons.is_empty() {
-                "no installed app claims this folder".to_string()
+                i18n::t(lang, TextKey::ToolsNoInstalledAppClaimsThisFolder).to_string()
             } else {
                 candidate.reasons.join(" · ")
             };
@@ -693,20 +801,36 @@ fn folder_row(
             ui.horizontal(|ui| {
                 ui.add_space(22.0);
                 ui.label(
-                    RichText::new("Contains binaries outside an app install; not selectable.")
-                        .size(11.0)
-                        .color(tokens.warning),
+                    RichText::new(i18n::t(
+                        lang,
+                        TextKey::ToolsContainsBinariesOutsideAnAppInstallNot,
+                    ))
+                    .size(11.0)
+                    .color(tokens.warning),
                 );
             });
         }
     });
 }
 
-fn deletion_summary(ui: &mut egui::Ui, deletions: &[FolderDeletion], tokens: &theme::Tokens) {
+fn deletion_summary(
+    ui: &mut egui::Ui,
+    deletions: &[FolderDeletion],
+    tokens: &theme::Tokens,
+    lang: UiLanguage,
+) {
     let failed: Vec<&FolderDeletion> = deletions.iter().filter(|d| d.error.is_some()).collect();
     let removed = deletions.len().saturating_sub(failed.len());
     if failed.is_empty() {
-        notice(ui, Tone::Success, &format!("Removed {removed} folder(s)."));
+        notice(
+            ui,
+            Tone::Success,
+            &i18n::fill(
+                lang,
+                TextKey::ToolsRemovedFolderS,
+                &[("removed", &removed.to_string())],
+            ),
+        );
     } else {
         notice(
             ui,
@@ -717,7 +841,10 @@ fn deletion_summary(ui: &mut egui::Ui, deletions: &[FolderDeletion], tokens: &th
             ),
         );
         for deletion in failed {
-            let reason = deletion.error.as_deref().unwrap_or("unknown error");
+            let reason = deletion
+                .error
+                .as_deref()
+                .unwrap_or(i18n::t(lang, TextKey::ToolsUnknownError));
             ui.label(
                 RichText::new(format!("{}: {reason}", deletion.path.display()))
                     .size(11.0)
@@ -730,8 +857,8 @@ fn deletion_summary(ui: &mut egui::Ui, deletions: &[FolderDeletion], tokens: &th
         .find_map(|deletion| deletion.outcome.as_ref())
     {
         let label = match outcome {
-            RemoveOutcome::Recycled => "Moved to the Recycle Bin",
-            RemoveOutcome::PermanentlyDeleted => "Deleted permanently",
+            RemoveOutcome::Recycled => i18n::t(lang, TextKey::ToolsMovedToTheRecycleBin),
+            RemoveOutcome::PermanentlyDeleted => i18n::t(lang, TextKey::ToolsDeletedPermanently),
         };
         ui.label(RichText::new(label).size(11.0).color(tokens.text_faint));
     }
@@ -740,6 +867,7 @@ fn deletion_summary(ui: &mut egui::Ui, deletions: &[FolderDeletion], tokens: &th
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::i18n::UiLanguage;
     use egui::{Event, Modifiers, PointerButton, Pos2};
 
     #[test]
@@ -770,6 +898,7 @@ mod tests {
                         history_ready: true,
                         selected: 0,
                     },
+                    UiLanguage::En,
                 );
             });
         };
@@ -821,6 +950,7 @@ mod tests {
                         history_ready: true,
                         selected: 0,
                     },
+                    UiLanguage::En,
                 );
             })
             .shapes
@@ -899,7 +1029,7 @@ mod tests {
         let mut state = RestorePointState::default();
         state.begin();
         state.description = "Before cleanup".to_string();
-        create_restore_point(&mut state, &commands);
+        create_restore_point(&mut state, &commands, UiLanguage::En);
         assert!(!state.busy);
         assert_eq!(state.result, Some(Err(WORKER_NOT_RUNNING.to_string())));
     }
@@ -952,7 +1082,7 @@ mod tests {
             tools.program_files.open = true;
             tools.program_files.error = Some(WORKER_NOT_RUNNING.to_string());
             let shapes = paint(900.0, 700.0, theme, |ui| {
-                let _ = show(ui.ctx(), &mut tools, &commands, true, true);
+                let _ = show(ui.ctx(), &mut tools, &commands, true, true, UiLanguage::En);
             });
             let tokens =
                 crate::theme::tokens_for(theme == crate::state::settings::ThemeSetting::Dark);
@@ -1023,7 +1153,7 @@ mod tests {
             ..Default::default()
         };
         ctx.run_ui(input, |ui| {
-            let _ = show(ui.ctx(), tools, commands, true, true);
+            let _ = show(ui.ctx(), tools, commands, true, true, UiLanguage::En);
         })
     }
 
@@ -1123,6 +1253,7 @@ mod tests {
                         history_ready: true,
                         selected: 0,
                     },
+                    UiLanguage::En,
                 );
             });
             let label = texts(&shapes)

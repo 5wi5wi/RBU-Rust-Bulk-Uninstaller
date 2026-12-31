@@ -15,6 +15,7 @@ use egui::{Pos2, RawInput, Rect};
 
 use rbu_core::model::{AppEntry, AppSource, CertificateStatus};
 use rbu_core::{RegistryHive, RegistryKey, RegistryView};
+use rbu_gui::i18n::UiLanguage;
 use rbu_gui::state::filters::AppTag;
 use rbu_gui::state::grouping;
 use rbu_gui::state::search_query::{SearchField, SearchMode, SearchOptions};
@@ -64,7 +65,7 @@ fn fixture() -> AppListModel {
         apps.push(app);
     }
     let mut model = AppListModel::default();
-    model.set_apps(apps);
+    model.set_apps(apps, UiLanguage::En);
     model
 }
 
@@ -149,9 +150,9 @@ fn realistic_fixture(count: usize) -> AppListModel {
         apps.push(app);
     }
     let mut model = AppListModel::default();
-    model.set_apps(apps);
-    model.load_tags(tags);
-    model.load_notes(notes);
+    model.set_apps(apps, UiLanguage::En);
+    model.load_tags(tags, UiLanguage::En);
+    model.load_notes(notes, UiLanguage::En);
     model
 }
 
@@ -227,6 +228,7 @@ impl Frame {
             &model.filtered_indices,
             GroupBy::None,
             &BTreeSet::new(),
+            UiLanguage::En,
         );
         Self {
             ctx,
@@ -246,6 +248,7 @@ impl Frame {
             &self.model.filtered_indices,
             GroupBy::None,
             &BTreeSet::new(),
+            UiLanguage::En,
         );
     }
 
@@ -285,6 +288,7 @@ impl Frame {
                             flat_rows: Some(flat_rows),
                         },
                         actions,
+                        UiLanguage::En,
                     );
                     if let Some((expanded, hide_games)) = treemap_panel {
                         treemap::show(
@@ -297,6 +301,7 @@ impl Frame {
                             treemap::TREEMAP_DEFAULT_HEIGHT,
                             &mut hover_sync,
                             None,
+                            UiLanguage::En,
                         );
                     }
                 });
@@ -305,7 +310,7 @@ impl Frame {
     }
 
     fn run_typing(&mut self, query: &str, treemap_panel: Option<(bool, bool)>) {
-        self.model.set_search(query.to_owned());
+        self.model.set_search(query.to_owned(), UiLanguage::En);
         self.refresh_flat_rows();
         self.run(treemap_panel);
     }
@@ -351,11 +356,14 @@ fn bench_frames(c: &mut Criterion) {
         });
 
         let mut typing = Frame::with_model(realistic_fixture(count));
-        typing.model.set_search_options(SearchOptions {
-            field: SearchField::Any,
-            mode: SearchMode::Contains,
-            invert: false,
-        });
+        typing.model.set_search_options(
+            SearchOptions {
+                field: SearchField::Any,
+                mode: SearchMode::Contains,
+                invert: false,
+            },
+            UiLanguage::En,
+        );
         warm(&mut typing, None);
         let mut flip = false;
         c.bench_function(
@@ -374,11 +382,14 @@ fn bench_frames(c: &mut Criterion) {
         );
 
         let mut tree_typing = Frame::with_model(realistic_fixture(count));
-        tree_typing.model.set_search_options(SearchOptions {
-            field: SearchField::Any,
-            mode: SearchMode::Contains,
-            invert: false,
-        });
+        tree_typing.model.set_search_options(
+            SearchOptions {
+                field: SearchField::Any,
+                mode: SearchMode::Contains,
+                invert: false,
+            },
+            UiLanguage::En,
+        );
         warm(&mut tree_typing, Some((true, false)));
         let mut flip = false;
         c.bench_function(
@@ -401,24 +412,27 @@ fn bench_frames(c: &mut Criterion) {
 fn bench_recompute(c: &mut Criterion) {
     let mut model = fixture();
     c.bench_function("model_recompute_500_apps", |b| {
-        b.iter(|| model.recompute());
+        b.iter(|| model.recompute(UiLanguage::En));
     });
     c.bench_function("model_search_recompute_500_apps", |b| {
-        b.iter(|| model.set_search("vendor".to_string()));
+        b.iter(|| model.set_search("vendor".to_string(), UiLanguage::En));
     });
 }
 
 fn bench_search_matrix(c: &mut Criterion) {
     for count in [APP_COUNT, STRESS_COUNT] {
-        for (field, _) in SearchField::ALL {
-            for (mode, _) in SearchMode::ALL {
+        for (field, _) in SearchField::all(UiLanguage::En) {
+            for (mode, _) in SearchMode::all(UiLanguage::En) {
                 for invert in [false, true] {
                     let mut model = realistic_fixture(count);
-                    model.set_search_options(SearchOptions {
-                        field,
-                        mode,
-                        invert,
-                    });
+                    model.set_search_options(
+                        SearchOptions {
+                            field,
+                            mode,
+                            invert,
+                        },
+                        UiLanguage::En,
+                    );
                     let (first, second) = search_queries(field, mode);
                     let mut flip = false;
                     let name = format!(
@@ -431,7 +445,7 @@ fn bench_search_matrix(c: &mut Criterion) {
                         b.iter(|| {
                             let query: &str = if flip { &second } else { &first };
                             flip = !flip;
-                            model.set_search(query.to_owned());
+                            model.set_search(query.to_owned(), UiLanguage::En);
                             black_box(model.filtered_indices.len());
                         });
                     });
@@ -460,11 +474,14 @@ fn combined_model(count: usize, field: SearchField, mode: SearchMode) -> AppList
         key: SortKey::Size,
         ascending: false,
     };
-    model.set_search_options(SearchOptions {
-        field,
-        mode,
-        invert: false,
-    });
+    model.set_search_options(
+        SearchOptions {
+            field,
+            mode,
+            invert: false,
+        },
+        UiLanguage::En,
+    );
     model
 }
 
@@ -484,12 +501,13 @@ fn bench_combined(c: &mut Criterion) {
                     b.iter(|| {
                         let query: &str = if flip { &second } else { &first };
                         flip = !flip;
-                        model.set_search(query.to_owned());
+                        model.set_search(query.to_owned(), UiLanguage::En);
                         let rows = grouping::flatten(
                             &model.apps,
                             &model.filtered_indices,
                             GroupBy::Publisher,
                             &collapsed,
+                            UiLanguage::En,
                         );
                         black_box(rows.len());
                     });
