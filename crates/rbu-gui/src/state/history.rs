@@ -432,6 +432,29 @@ pub struct UninstallHistory {
     generation: u64,
 }
 
+/// Canonical, case-folded key for `path`, resolving its longest existing
+/// ancestor so a directory already deleted by a purge still matches the long
+/// (or 8.3 short) spelling captured before deletion.
+pub(crate) fn canonical_path_key(path: &Path) -> String {
+    let mut missing = Vec::new();
+    let mut current = path;
+    while let Some(parent) = current.parent() {
+        if let Ok(resolved) = fs::canonicalize(current) {
+            let mut resolved = resolved;
+            for part in missing.iter().rev() {
+                resolved.push(part);
+            }
+            return rbu_core::util::normalize_path_key(&resolved);
+        }
+        let Some(name) = current.file_name() else {
+            break;
+        };
+        missing.push(name.to_os_string());
+        current = parent;
+    }
+    rbu_core::util::normalize_path_key(path)
+}
+
 impl UninstallHistory {
     pub fn load(path: PathBuf) -> Self {
         Self::load_with_elevation(path, Arc::new(rbu_win32::Win32Elevation::new()))
@@ -548,16 +571,23 @@ impl UninstallHistory {
     /// persists the log. Returns how many entries changed; a failed save leaves
     /// the in-memory entries untouched.
     pub fn clear_quarantine_dir(&mut self, directory: &Path) -> Result<usize, String> {
-        let target = rbu_core::util::normalize_path_key(directory);
+        let target = canonical_path_key(directory);
         let mut entries = self.entries.clone();
         let mut changed = 0;
         for entry in &mut entries {
             if entry
                 .quarantine_dir
                 .as_deref()
-                .is_some_and(|dir| rbu_core::util::normalize_path_key(dir) == target)
+                .is_some_and(|dir| canonical_path_key(dir) == target)
             {
                 entry.quarantine_dir = None;
+                // A nested registry backup lived inside the batch and went with
+                // it; an external legacy backup keeps its pointer.
+                if entry.backup_dir.as_deref().is_some_and(|backup| {
+                    rbu_core::util::path_is_within(&canonical_path_key(backup), &target)
+                }) {
+                    entry.backup_dir = None;
+                }
                 changed += 1;
             }
         }
@@ -1087,6 +1117,62 @@ mod tests {
         let reloaded = load_history_for_test(&path);
         assert_eq!(reloaded.entries[0].quarantine_dir, None);
         assert_eq!(history.clear_quarantine_dir(&batch).unwrap(), 0);
+    }
+
+    #[test]
+    fn clear_quarantine_dir_clears_nested_backup_across_path_forms_and_deletion() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("uninstall-history.json");
+        let batch = dir.path().join("quarantine").join("batch-1");
+        let nested = batch.join("registry-backup");
+        let external = dir.path().join("legacy-backup");
+        std::fs::create_dir_all(&nested).unwrap();
+        std::fs::create_dir_all(&external).unwrap();
+        let mut canonical_batch = std::fs::canonicalize(&batch).unwrap();
+        let mut canonical_nested = std::fs::canonicalize(&nested).unwrap();
+        // Windows paths are case-insensitive: the canonical form differs from
+        // the raw tempdir spelling (8.3 short on CI), and upper-casing adds a
+        // third spelling the comparison must still fold together.
+        if cfg!(windows) {
+            canonical_batch =
+                std::path::PathBuf::from(canonical_batch.to_string_lossy().to_ascii_uppercase());
+            canonical_nested =
+                std::path::PathBuf::from(canonical_nested.to_string_lossy().to_ascii_uppercase());
+        }
+        save_for_test(
+            &path,
+            &[
+                UninstallHistoryEntry {
+                    quarantine_dir: Some(canonical_batch),
+                    backup_dir: Some(canonical_nested),
+                    ..entry("Nested", 1, 1)
+                },
+                UninstallHistoryEntry {
+                    quarantine_dir: Some(batch.clone()),
+                    backup_dir: Some(external.clone()),
+                    ..entry("Legacy", 2, 1)
+                },
+            ],
+        )
+        .unwrap();
+
+        // The clean purge removed the batch before the history log is updated.
+        std::fs::remove_dir_all(&batch).unwrap();
+        let mut history = UninstallHistory::load_for_test(path.clone());
+        assert_eq!(history.clear_quarantine_dir(&batch).unwrap(), 2);
+        assert_eq!(history.entries()[0].quarantine_dir, None);
+        assert_eq!(history.entries()[0].backup_dir, None);
+        assert_eq!(history.entries()[1].quarantine_dir, None);
+        assert_eq!(
+            history.entries()[1].backup_dir.as_deref(),
+            Some(external.as_path())
+        );
+        let reloaded = load_history_for_test(&path);
+        assert_eq!(reloaded.entries[0].backup_dir, None);
+        assert_eq!(
+            reloaded.entries[1].backup_dir.as_deref(),
+            Some(external.as_path())
+        );
     }
 
     #[test]

@@ -9,8 +9,8 @@ use egui::{Align, CornerRadius, Id, Layout, Margin, Rect, RichText, Stroke, Vec2
 use egui_extras::{Column, TableBuilder};
 
 use crate::state::history::{
-    BackupFolder, HistoryView, QuarantineBatch, RemovalOutcome, UninstallHistory,
-    UninstallHistoryEntry,
+    canonical_path_key, BackupFolder, HistoryView, QuarantineBatch, RemovalOutcome,
+    UninstallHistory, UninstallHistoryEntry,
 };
 use crate::state::view_model::format_size;
 use crate::theme;
@@ -285,18 +285,19 @@ impl HistoryUiState {
         self.restore_armed = false;
         self.purge_armed = false;
         if result.as_ref().is_ok_and(|report| !report.has_failures()) {
-            let purged = self
-                .quarantines
-                .iter()
-                .find_map(|(index, batch)| (batch.directory == directory).then_some(*index));
+            let directory_key = canonical_path_key(&directory);
+            let purged = self.quarantines.iter().find_map(|(index, batch)| {
+                (canonical_path_key(&batch.directory) == directory_key).then_some(*index)
+            });
             if let Some(index) = purged {
                 self.quarantines.remove(&index);
                 // A nested registry backup lived inside the batch and went
                 // with it; an external legacy backup keeps its cache.
                 let nested = self.backups.get(&index).is_some_and(|folder| {
-                    let root = rbu_core::util::normalize_path_key(&directory);
-                    let path = rbu_core::util::normalize_path_key(&folder.directory);
-                    path == root || path.starts_with(&format!("{root}\\"))
+                    rbu_core::util::path_is_within(
+                        &canonical_path_key(&folder.directory),
+                        &directory_key,
+                    )
                 });
                 if nested {
                     self.backups.remove(&index);
@@ -2556,6 +2557,38 @@ mod tests {
             text_runs(&shapes, message).len() == 1,
             "clean purge keeps its success notice"
         );
+    }
+
+    /// A clean purge must match the batch and evict its nested backup cache even
+    /// when the worker canonicalized the paths and the batch is already gone.
+    #[test]
+    fn purge_evicts_nested_backup_across_canonical_forms_and_deletion() {
+        let dir = tempfile::tempdir().unwrap();
+        let (history, batch) = with_quarantine(dir.path());
+        let mut state = HistoryUiState {
+            open: true,
+            ..HistoryUiState::default()
+        };
+        install_cache(&mut state, &history);
+        assert!(state.quarantines.contains_key(&0));
+        assert!(state.backups.contains_key(&0));
+        // Canonical long form vs the raw tempdir spelling (8.3 short on CI).
+        state.quarantines.get_mut(&0).unwrap().directory = std::fs::canonicalize(&batch).unwrap();
+        state.backups.get_mut(&0).unwrap().directory =
+            std::fs::canonicalize(batch.join("registry-backup")).unwrap();
+        // The clean purge removes the batch before the UI folds in the report.
+        std::fs::remove_dir_all(&batch).unwrap();
+        state.on_quarantine_purged(
+            batch,
+            Ok(rbu_core::quarantine::PurgeReport {
+                files_purged: 1,
+                registry_purged: 1,
+                startup_purged: 0,
+                errors: Vec::new(),
+            }),
+        );
+        assert!(!state.quarantines.contains_key(&0), "batch matched");
+        assert!(!state.backups.contains_key(&0), "nested backup evicted");
     }
 
     /// While a run is active both destructive actions stay visible, disabled,
