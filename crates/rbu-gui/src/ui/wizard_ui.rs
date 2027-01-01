@@ -372,7 +372,7 @@ fn step_indicator(ui: &mut Ui, step: WizardStep, lang: UiLanguage) {
                     TextKey::WizardStepOf4,
                     &[
                         ("0", &(i + 1).to_string()),
-                        ("1", i18n::t(lang, STEPS[i].1)),
+                        ("1", i18n::raw_t(lang, STEPS[i].1)),
                     ],
                 ),
                 12.0,

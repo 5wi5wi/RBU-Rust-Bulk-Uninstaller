@@ -335,21 +335,28 @@ pub(super) fn show(
             ui.add_space(4.0);
             card(ui, |ui| {
                 for result in wizard.failed_results() {
+                    // Compose raw pieces, then compensate the whole banner once:
+                    // a pre-compensated exit fragment would be reversed twice.
                     let exit = result
                         .exit_code
                         .map(|code| {
-                            i18n::fill(lang, TextKey::CommonExit, &[("code", &code.to_string())])
+                            i18n::fill_raw(
+                                lang,
+                                TextKey::CommonExit,
+                                &[("code", &code.to_string())],
+                            )
                         })
-                        .unwrap_or_else(|| i18n::t(lang, TextKey::CommonNoExitCode).into());
+                        .unwrap_or_else(|| i18n::raw_t(lang, TextKey::CommonNoExitCode).to_owned());
+                    let banner = format!(
+                        "{} — {} — {}",
+                        result.display_name,
+                        exit,
+                        result.message.as_deref().unwrap_or("failed")
+                    );
                     ui.label(
-                        RichText::new(format!(
-                            "{} — {} — {}",
-                            result.display_name,
-                            exit,
-                            result.message.as_deref().unwrap_or("failed")
-                        ))
-                        .size(12.0)
-                        .color(tokens.danger),
+                        RichText::new(i18n::display_text(lang, &banner))
+                            .size(12.0)
+                            .color(tokens.danger),
                     );
                 }
             });

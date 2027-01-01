@@ -75,10 +75,13 @@ pub(crate) fn show(
                                     .truncate(),
                                 )
                                 .on_hover_text(&entry.name);
-                                let subtitle = format!(
-                                    "{} · {}",
-                                    entry.source.label(),
-                                    scope_label(entry.scope, lang)
+                                let subtitle = i18n::display_text(
+                                    lang,
+                                    &format!(
+                                        "{} · {}",
+                                        entry.source.label(),
+                                        scope_label_raw(entry.scope, lang)
+                                    ),
                                 );
                                 ui.add(
                                     egui::Label::new(
@@ -425,11 +428,11 @@ mod tests {
         )
     }
 
-    fn model() -> AppListModel {
+    fn model(lang: UiLanguage) -> AppListModel {
         let mut spotify = AppEntry::new("Spotify", "app:spotify", AppSource::Registry);
         spotify.install_location = Some(PathBuf::from(r"C:\Users\azizm\AppData\Roaming\Spotify"));
         let mut model = AppListModel::default();
-        model.set_apps(vec![spotify], UiLanguage::En);
+        model.set_apps(vec![spotify], lang);
         model
     }
 
@@ -447,10 +450,20 @@ mod tests {
         _sent: Receiver<GuiCommand>,
         actions: Vec<StartupAction>,
         elevated: bool,
+        lang: UiLanguage,
     }
 
     impl Panel {
         fn new(theme_setting: ThemeSetting, entry: StartupEntry, elevated: bool) -> Self {
+            Self::with_lang(theme_setting, entry, elevated, UiLanguage::En)
+        }
+
+        fn with_lang(
+            theme_setting: ThemeSetting,
+            entry: StartupEntry,
+            elevated: bool,
+            lang: UiLanguage,
+        ) -> Self {
             let ctx = egui::Context::default();
             theme::install_fonts(&ctx);
             let mut applied_theme = None;
@@ -462,14 +475,14 @@ mod tests {
                 failures: Vec::new(),
             });
             state.focused = Some(entry.id.clone());
-            let mut model = model();
+            let mut model = model(lang);
             model.set_startup_links(
                 crate::state::startup::StartupLinkIndex::build(
                     std::slice::from_ref(&entry),
                     model.install_owners(),
-                    UiLanguage::En,
+                    lang,
                 ),
-                UiLanguage::En,
+                lang,
             );
             let (requests, _request_rx) = mpsc::channel();
             let (commands, _sent) = mpsc::channel();
@@ -485,6 +498,7 @@ mod tests {
                 _sent,
                 actions: Vec::new(),
                 elevated,
+                lang,
             }
         }
 
@@ -507,6 +521,7 @@ mod tests {
                 commands,
                 actions,
                 elevated,
+                lang,
                 ..
             } = self;
             let owner = model.startup_links().owner_for_entry(&entry.id);
@@ -519,15 +534,7 @@ mod tests {
                     commands,
                     sidebar_collapsed: false,
                 };
-                show(
-                    ui,
-                    entry,
-                    owner,
-                    state,
-                    &mut context,
-                    actions,
-                    UiLanguage::En,
-                );
+                show(ui, entry, owner, state, &mut context, actions, *lang);
             })
             .shapes
         }
@@ -537,6 +544,49 @@ mod tests {
             let _ = self.run(Vec::new());
             self.run(Vec::new())
         }
+    }
+
+    #[test]
+    fn the_arabic_machine_subtitle_shapes_the_scope_forward() {
+        let entry = StartupEntry::new(
+            "Acme Agent",
+            r"C:\Program Files\Acme\agent.exe",
+            StartupSource::Run,
+            StartupScope::Machine,
+            true,
+            r"HKLM64\Software\Microsoft\Windows\CurrentVersion\Run",
+        );
+        let mut panel = Panel::with_lang(ThemeSetting::Dark, entry, false, UiLanguage::Ar);
+        let shapes = panel.paint();
+        let (logical, visual) = shapes
+            .iter()
+            .find_map(|clipped| match &clipped.shape {
+                egui::Shape::Text(text)
+                    if text.galley.text().contains('·')
+                        && (text.galley.text().contains("Run")
+                            || text.galley.text().contains("nuR")) =>
+                {
+                    let visual: String = text
+                        .galley
+                        .rows
+                        .iter()
+                        .flat_map(|row| row.glyphs.iter())
+                        .filter(|glyph| glyph.advance_width > 0.0 && glyph.chr != '\u{061C}')
+                        .map(|glyph| glyph.chr)
+                        .collect();
+                    Some((text.galley.text().to_owned(), visual))
+                }
+                _ => None,
+            })
+            .expect("the inspector paints its subtitle");
+        assert_eq!(
+            logical,
+            i18n::display_text(UiLanguage::Ar, "Run · الجهاز"),
+            "the subtitle is compensated exactly once"
+        );
+        assert!(visual.contains("زاهجلا"), "{visual:?}");
+        assert!(!visual.contains("الجهاز"), "{visual:?}");
+        assert!(!visual.contains("زاه جلا"), "{visual:?}");
     }
 
     #[test]

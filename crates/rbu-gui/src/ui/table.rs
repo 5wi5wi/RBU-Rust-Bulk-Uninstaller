@@ -11,7 +11,7 @@ use rbu_core::{AppEntry, AppSource, CertificateStatus, QuietSupport};
 use crate::i18n::{self, TextKey, UiLanguage};
 use crate::state::filters::AppTag;
 use crate::state::grouping::{self, FlatRow};
-use crate::state::sort::{source_label, SortKey};
+use crate::state::sort::{source_label, source_label_raw, SortKey};
 use crate::state::table_prefs::{ColumnOrder, ColumnVisibility, GroupBy, HoverSync, TableColumn};
 use crate::state::view_model::{
     architecture_label, installer_label, quiet_label, registry_path, AppListModel,

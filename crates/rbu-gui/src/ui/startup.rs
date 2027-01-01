@@ -11,9 +11,9 @@ use rbu_core::{StartupEntry, StartupListing, StartupScope, StartupSource};
 
 use crate::i18n::{self, TextKey, UiLanguage};
 use crate::state::startup::{
-    matches_search_query, plan_bulk, retain_present_delete_targets, scope_label, source_label,
-    startup_warning_ids, BulkAction, BulkPlan, StartupFilters, StartupSelection, StartupSort,
-    StartupSortColumn, StartupView,
+    matches_search_query, plan_bulk, retain_present_delete_targets, scope_label, scope_label_raw,
+    source_label, startup_warning_ids, BulkAction, BulkPlan, StartupFilters, StartupSelection,
+    StartupSort, StartupSortColumn, StartupView,
 };
 use crate::state::view_model::AppListModel;
 use crate::theme;

@@ -776,16 +776,16 @@ fn name_tooltip(entry: &StartupEntry, owner: Option<&str>, lang: UiLanguage) -> 
         "{}\n{}\n{}\n{}",
         entry.name,
         entry.source.label(),
-        scope_label(entry.scope, lang),
+        scope_label_raw(entry.scope, lang),
         entry.location
     );
     match owner {
         Some(name) => i18n::fill(
             lang,
             TextKey::StartupTableOwnedBy,
-            &[("base", &base.to_string()), ("name", name)],
+            &[("base", &base), ("name", name)],
         ),
-        None => base,
+        None => i18n::display_text(lang, &base),
     }
 }
 
