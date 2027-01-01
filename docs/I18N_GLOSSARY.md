@@ -95,6 +95,8 @@ plural, verb conjugation) but do not switch to a different synonym.
   `Підписано`/`Перевірено` for Signed/Verified. Keep `засіб видалення` for
   uninstaller, `елемент` for item, `Тихий режим` for quiet/silent mode,
   `Зайве ПЗ` for Bloatware, and `Портативність і хуки` for Portable & Hooks.
+  Use `Вимкнено` for Disabled, and keep the registry key `Run` untranslated
+  in Startup source labels.
 
 ## Do Not Translate
 
