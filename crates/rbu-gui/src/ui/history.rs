@@ -776,7 +776,7 @@ fn quarantine_strip(
                     if !busy && state.restore_armed {
                         let confirm = ui
                             .add_enabled_ui(!restore_blocked, |ui| {
-                                danger_button(ui, &restore_confirmation(lang))
+                                danger_button(ui, restore_confirmation(lang))
                             })
                             .inner;
                         if confirm
