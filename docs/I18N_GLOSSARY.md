@@ -1,40 +1,40 @@
 # RBU GUI Localization Glossary
 
-Scope: `crates/rbu-gui/src/i18n/*.rs` for the nine non-English locales
-(`ar`, `fr`, `es`, `pt`, `ru`, `tr`, `hi`, `zh_cn`, `id`). This glossary locks
+Scope: `crates/rbu-gui/src/i18n/*.rs` for the ten non-English locales
+(`ar`, `fr`, `es`, `pt`, `ru`, `tr`, `hi`, `zh_cn`, `id`, `uk`). This glossary locks
 the canonical wording for core RBU terms so every screen uses the same term.
 It is a review aid, not a replacement for `en.rs`: English stays the source of
 truth for meaning and placeholders.
 
 ## Canonical terms
 
-| English term | ar | fr | es | pt | ru | tr | hi | zh_cn | id |
-|---|---|---|---|---|---|---|---|---|---|
-| Quarantine | الحجر الصحي | Quarantaine | Cuarentena | Quarentena | Карантин | Karantina | क्वारंटीन | 隔离区 | Karantina |
-| Leftovers | البقايا | Résidus | Restos | Sobras | Остатки | Artıklar | अवशेष | 残留项 | Sisa |
-| Restore Point | نقطة استعادة | Point de restauration | Punto de restauración | Ponto de restauração | Точка восстановления | Geri yükleme noktası | पुनर्स्थापना बिंदु | 还原点 | Titik pemulihan |
-| Force Uninstall | فرض إلغاء التثبيت | Désinstallation forcée | Desinstalación forzada | Desinstalação forçada | Принудительное удаление | Zorla kaldırma | बलपूर्वक अनइंस्टॉल | 强制卸载 | Hapus instalan paksa |
-| Startup | بدء التشغيل | Démarrage | Inicio | Inicialização | Автозагрузка | Başlangıç | प्रारंभ | 启动项 | Startup |
-| Hidden | مخفي | Caché | Oculto | Oculto | Скрытый | Gizli | छिपा हुआ | 隐藏 | Tersembunyi |
-| Registry | سجل النظام | Registre | Registro | Registro | Реестр | Kayıt Defteri | रजिस्ट्री | 注册表 | Registri |
-| Dry Run | تشغيل تجريبي | Exécution à blanc | Ejecución de prueba | Simulação | Пробный запуск | Deneme çalışması | ड्राई रन | 试运行 | Simulasi |
-| Delete on Reboot | الحذف عند إعادة التشغيل | Suppression au redémarrage | Eliminación al reiniciar | Exclusão na reinicialização | Удаление при перезагрузке | Yeniden başlatmada silme | रीबूट पर हटाना | 重启时删除 | Hapus saat reboot |
-| Signed | موقّع | Signé | Firmado | Assinado | Подписано | İmzalı | हस्ताक्षरित | 已签名 | Ditandatangani |
-| Verified | تم التحقق منه | Vérifié | Verificado | Verificado | Проверено | Doğrulandı | सत्यापित | 已验证 | Terverifikasi |
-| Orphaned | يتيم (التطبيقات اليتيمة) | Orphelin | Huérfano | Órfão | Осиротевший | Sahipsiz | अनाथ | 孤立 | Yatim piatu |
-| Protected | محمي | Protégé | Protegido | Protegido | Защищено | Korumalı | सुरक्षित | 已保护 | Dilindungi |
-| System Component | مكوّن النظام | Composant système | Componente del sistema | Componente do sistema | Системный компонент | Sistem bileşeni | सिस्टम घटक | 系统组件 | Komponen sistem |
-| Preset | إعداد مسبق | Préréglage | Preajuste | Predefinição | Пресет | Ön ayar | प्रीसेट | 预设 | Preset |
-| Backup | نسخة احتياطية | Sauvegarde | Copia de seguridad | Backup | Резервная копия | Yedek | बैकअप | 备份 | Cadangan |
-| Restore | استعادة | Restaurer | Restaurar | Restaurar | Восстановить | Geri yükle | पुनर्स्थापित करें | 恢复（还原点用“还原点”） | Pulihkan |
-| Purge | تطهير | Purger | Purgar | Limpar | Очистить | Temizle | साफ़ करें | 清除 | Bersihkan |
-| Inspector | المفتش | Inspecteur | Inspector | Inspetor | Инспектор | Denetçi | इंस्पेक्टर | 检查器 | Inspektur |
-| Treemap | المخطط الهيكلي | Arborescence | Mapa de árbol | Mapa de árvore | Древовидная карта | Ağaç haritası | ट्रीमैप | 树形图 | Peta hierarki |
-| Bulk Uninstall | إلغاء التثبيت الجماعي | Désinstallation groupée | Desinstalación masiva | Desinstalação em massa | Массовое удаление | Toplu Kaldırma | बल्क अनइंस्टॉल | 批量卸载 | Hapus Instalan Massal |
-| Elevate / Run as Administrator | رفع الصلاحيات / التشغيل كمسؤول | Élever / Exécuter en tant qu'administrateur | Elevar / Ejecutar como administrador | Elevar / Executar como administrador | Повысить права / Запуск от имени администратора | Yükselt / Yönetici olarak çalıştır | अधिकार बढ़ाएँ / व्यवस्थापक के रूप में चलाएँ | 提升 / 以管理员身份运行 | Tingkatkan hak / Jalankan sebagai administrator |
-| Filter | مرشحات (تصفية) | Filtres (Filtrer) | Filtros (Filtrar) | Filtros (Filtrar) | Фильтр (Фильтровать) | Filtre (Filtrele) | फ़िल्टर | 筛选器 | Filter |
-| Sort | فرز | Trier | Ordenar | Classificar | Сортировать | Sırala | क्रमबद्ध करें | 排序 | Urutkan |
-| Group by | التجميع حسب | Grouper par | Agrupar por | Agrupar por | Группировать по | Gruplandırma ölçütü | इसके अनुसार समूहित करें | 分组依据 | Kelompokkan berdasarkan |
+| English term | ar | fr | es | pt | ru | tr | hi | zh_cn | id | uk |
+|---|---|---|---|---|---|---|---|---|---|---|
+| Quarantine | الحجر الصحي | Quarantaine | Cuarentena | Quarentena | Карантин | Karantina | क्वारंटीन | 隔离区 | Karantina | Карантин |
+| Leftovers | البقايا | Résidus | Restos | Sobras | Остатки | Artıklar | अवशेष | 残留项 | Sisa | Залишки |
+| Restore Point | نقطة استعادة | Point de restauration | Punto de restauración | Ponto de restauração | Точка восстановления | Geri yükleme noktası | पुनर्स्थापना बिंदु | 还原点 | Titik pemulihan | Точка відновлення |
+| Force Uninstall | فرض إلغاء التثبيت | Désinstallation forcée | Desinstalación forzada | Desinstalação forçada | Принудительное удаление | Zorla kaldırma | बलपूर्वक अनइंस्टॉल | 强制卸载 | Hapus instalan paksa | Примусове видалення |
+| Startup | بدء التشغيل | Démarrage | Inicio | Inicialização | Автозагрузка | Başlangıç | प्रारंभ | 启动项 | Startup | Автозапуск |
+| Hidden | مخفي | Caché | Oculto | Oculto | Скрытый | Gizli | छिपा हुआ | 隐藏 | Tersembunyi | Прихований |
+| Registry | سجل النظام | Registre | Registro | Registro | Реестр | Kayıt Defteri | रजिस्ट्री | 注册表 | Registri | Реєстр |
+| Dry Run | تشغيل تجريبي | Exécution à blanc | Ejecución de prueba | Simulação | Пробный запуск | Deneme çalışması | ड्राई रन | 试运行 | Simulasi | Пробний запуск |
+| Delete on Reboot | الحذف عند إعادة التشغيل | Suppression au redémarrage | Eliminación al reiniciar | Exclusão na reinicialização | Удаление при перезагрузке | Yeniden başlatmada silme | रीबूट पर हटाना | 重启时删除 | Hapus saat reboot | Видалення під час перезавантаження |
+| Signed | موقّع | Signé | Firmado | Assinado | Подписано | İmzalı | हस्ताक्षरित | 已签名 | Ditandatangani | Підписано |
+| Verified | تم التحقق منه | Vérifié | Verificado | Verificado | Проверено | Doğrulandı | सत्यापित | 已验证 | Terverifikasi | Перевірено |
+| Orphaned | يتيم (التطبيقات اليتيمة) | Orphelin | Huérfano | Órfão | Осиротевший | Sahipsiz | अनाथ | 孤立 | Yatim piatu | Осиротілий |
+| Protected | محمي | Protégé | Protegido | Protegido | Защищено | Korumalı | सुरक्षित | 已保护 | Dilindungi | Захищено |
+| System Component | مكوّن النظام | Composant système | Componente del sistema | Componente do sistema | Системный компонент | Sistem bileşeni | सिस्टम घटक | 系统组件 | Komponen sistem | Системний компонент |
+| Preset | إعداد مسبق | Préréglage | Preajuste | Predefinição | Пресет | Ön ayar | प्रीसेट | 预设 | Preset | Пресет |
+| Backup | نسخة احتياطية | Sauvegarde | Copia de seguridad | Backup | Резервная копия | Yedek | बैकअप | 备份 | Cadangan | Резервна копія |
+| Restore | استعادة | Restaurer | Restaurar | Restaurar | Восстановить | Geri yükle | पुनर्स्थापित करें | 恢复（还原点用“还原点”） | Pulihkan | Відновити |
+| Purge | تطهير | Purger | Purgar | Limpar | Очистить | Temizle | साफ़ करें | 清除 | Bersihkan | Очистити |
+| Inspector | المفتش | Inspecteur | Inspector | Inspetor | Инспектор | Denetçi | इंस्पेक्टर | 检查器 | Inspektur | Інспектор |
+| Treemap | المخطط الهيكلي | Arborescence | Mapa de árbol | Mapa de árvore | Древовидная карта | Ağaç haritası | ट्रीमैप | 树形图 | Peta hierarki | Деревна карта |
+| Bulk Uninstall | إلغاء التثبيت الجماعي | Désinstallation groupée | Desinstalación masiva | Desinstalação em massa | Массовое удаление | Toplu Kaldırma | बल्क अनइंस्टॉल | 批量卸载 | Hapus Instalan Massal | Масове видалення |
+| Elevate / Run as Administrator | رفع الصلاحيات / التشغيل كمسؤول | Élever / Exécuter en tant qu'administrateur | Elevar / Ejecutar como administrador | Elevar / Executar como administrador | Повысить права / Запуск от имени администратора | Yükselt / Yönetici olarak çalıştır | अधिकार बढ़ाएँ / व्यवस्थापक के रूप में चलाएँ | 提升 / 以管理员身份运行 | Tingkatkan hak / Jalankan sebagai administrator | Підвищити права / Запуск від імені адміністратора |
+| Filter | مرشحات (تصفية) | Filtres (Filtrer) | Filtros (Filtrar) | Filtros (Filtrar) | Фильтр (Фильтровать) | Filtre (Filtrele) | फ़िल्टर | 筛选器 | Filter | Фільтр (Фільтрувати) |
+| Sort | فرز | Trier | Ordenar | Classificar | Сортировать | Sırala | क्रमबद्ध करें | 排序 | Urutkan | Сортувати |
+| Group by | التجميع حسب | Grouper par | Agrupar por | Agrupar por | Группировать по | Gruplandırma ölçütü | इसके अनुसार समूहित करें | 分组依据 | Kelompokkan berdasarkan | Групувати за |
 
 Inflect canonical nouns/verbs as the target grammar requires (case, gender,
 plural, verb conjugation) but do not switch to a different synonym.
@@ -90,6 +90,11 @@ plural, verb conjugation) but do not switch to a different synonym.
 - **Chinese (Simplified):** System Component is `系统组件` (not `系统组成`);
   Inspector is `检查器` (not `Inspector`); Restore is `还原`.
 - **Indonesian:** Orphaned is `Yatim piatu` (not `Tanpa induk`).
+- **Ukrainian:** use `Кошик` for Recycle Bin (not `корзина`), `Залишки`
+  (not `залишки їжі`), `Менеджер автозапуску` (not `менеджер стартапу`), and
+  `Підписано`/`Перевірено` for Signed/Verified. Keep `засіб видалення` for
+  uninstaller, `елемент` for item, `Тихий режим` for quiet/silent mode,
+  `Зайве ПЗ` for Bloatware, and `Портативність і хуки` for Portable & Hooks.
 
 ## Do Not Translate
 
