@@ -13,16 +13,14 @@ use rbu_core::{RegistryHive, RegistryKey, RegistryView};
 use windows::Win32::System::Registry::REG_SZ;
 
 use crate::error::Win32Error;
-use crate::process::{system32_executable, CREATE_NO_WINDOW};
+use crate::process::system32_executable;
 use crate::registry::write_raw_value;
-
-#[cfg(windows)]
-use std::os::windows::process::CommandExt;
 
 /// Upper bound on one restore: a run writes at most one `.reg` per registry
 /// key, and this keeps a hostile folder from turning one click into thousands
-/// of child processes.
+/// of transactions.
 const MAX_BACKUP_FILES: usize = 512;
+pub(crate) const MAX_REG_BACKUP_BYTES: u64 = 64 * 1024 * 1024;
 
 /// Resolve `regedit.exe` from `%SystemRoot%` rather than `PATH`, mirroring
 /// the `explorer.exe` resolution in the GUI worker.
@@ -109,7 +107,7 @@ pub struct RegistryImportFailure {
 /// Outcome of restoring a backup folder.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RegistryImport {
-    /// Files `reg.exe` reported as imported.
+    /// Successfully committed files.
     pub imported: usize,
     pub failures: Vec<RegistryImportFailure>,
 }
@@ -175,13 +173,13 @@ fn open_verified_handle(path: &Path) -> std::io::Result<fs::File> {
 #[derive(Debug)]
 struct VerifiedBackupFileGuard {
     path: PathBuf,
-    _handle: fs::File,
+    handle: fs::File,
 }
 
 /// Re-open, read and hash one manifest-listed `.reg` file from a single
 /// read-only handle, refusing reparse points, path escapes and any byte-length
 /// or SHA-256 mismatch. The returned guard keeps a no-write/no-delete handle
-/// open so the verified bytes cannot be swapped before `reg.exe` reads them.
+/// open so the verified bytes cannot be swapped during restore.
 fn open_verified_backup_file(
     root: &Path,
     verified: &VerifiedBackupFile,
@@ -225,7 +223,6 @@ fn open_verified_backup_file(
     if is_reparse(&handle_meta) || !handle_meta.is_file() {
         return Err(format!("{} is not a plain file", verified.file));
     }
-    const MAX_REG_BACKUP_BYTES: u64 = 64 * 1024 * 1024;
     if verified.bytes > MAX_REG_BACKUP_BYTES || handle_meta.len() > MAX_REG_BACKUP_BYTES {
         return Err(format!(
             "backup file {} exceeds maximum size ({MAX_REG_BACKUP_BYTES} bytes)",
@@ -275,21 +272,19 @@ fn open_verified_backup_file(
             verified.file, verified.sha256
         ));
     }
-    let reg_path = reg_exe_compatible_path(&canonical_path);
+    let reg_path = local_drive_path(&canonical_path);
     Ok(VerifiedBackupFileGuard {
         path: reg_path,
-        _handle: handle,
+        handle,
     })
 }
 
-/// `reg.exe import` can reject `\\?\C:\...` verbatim prefixes on standard-length
-/// drive paths. Strip `\\?\` when the plain path stays under MAX_PATH while the
-/// verified file handle remains pinned in `VerifiedBackupFileGuard`.
-fn reg_exe_compatible_path(canonical: &Path) -> PathBuf {
+/// Compare canonical drive paths to the same spelling used by Known Folders.
+fn local_drive_path(canonical: &Path) -> PathBuf {
     let text = canonical.to_string_lossy();
     if let Some(stripped) = text.strip_prefix(r"\\?\").filter(|rest| {
         let b = rest.as_bytes();
-        b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':' && rest.len() < 260
+        b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':'
     }) {
         return PathBuf::from(stripped);
     }
@@ -304,161 +299,50 @@ pub fn verify_backup_file_for_import(
     open_verified_backup_file(root, verified).map(|guard| guard.path)
 }
 
-// reg.exe exports UTF-16LE. Reject other encodings and every section
-// outside HKCU before invoking it, including in legacy backups.
-fn authorize_import(path: &Path) -> Result<(), String> {
-    crate::quarantine::require_user_owner(path)?;
-    let file = fs::File::open(path).map_err(|e| e.to_string())?;
-    check_user_export(std::io::BufReader::new(file))
-}
+mod restore;
 
-fn check_user_export(mut input: impl std::io::BufRead) -> Result<(), String> {
-    let mut bom = [0; 2];
-    input.read_exact(&mut bom).map_err(|e| e.to_string())?;
-    if bom != [255, 254] {
-        return Err("Expected a UTF-16LE registry export".into());
-    }
-    let mut line = String::new();
-    let mut section = false;
-    let mut bytes = input.bytes();
-    while let Some(low) = bytes.next() {
-        let high = bytes.next().ok_or("Truncated registry export")?;
-        let unit = u16::from_le_bytes([
-            low.map_err(|e| e.to_string())?,
-            high.map_err(|e| e.to_string())?,
-        ]);
-        if unit == 0 {
-            return Err("Embedded NUL in registry export".into());
+fn import_checked(
+    root: &Path,
+    file: &VerifiedBackupFile,
+    entry: Option<&rbu_core::junk::BackupEntry>,
+    startup_view: Option<u32>,
+) -> Result<(), String> {
+    let mut guard = open_verified_backup_file(root, file)?;
+    let view = match startup_view {
+        Some(32) => RegistryView::Native32,
+        Some(64) | None => RegistryView::Native64,
+        _ => return Err("Invalid registry view".into()),
+    };
+    let machine = crate::recovery::elevated();
+    if machine {
+        if entry.is_none() && startup_view.is_none() {
+            return Err("Machine restore requires a verified manifest".into());
         }
-        if matches!(unit, 10 | 13) {
-            section |= user_section(&line)?;
-            line.clear();
-        } else if line.is_empty() && matches!(unit, 9 | 32) {
-            continue;
-        } else if line.len() < 256 {
-            line.push(char::from_u32(unit as u32).unwrap_or(char::REPLACEMENT_CHARACTER));
-        }
-    }
-    if user_section(&line)? || section {
-        Ok(())
+        crate::recovery::machine_artifact(&guard.path, startup_view.is_some())?;
     } else {
-        Err("Missing user registry section".into())
+        crate::quarantine::require_user_owner(&guard.path)?;
     }
+    restore::restore(&mut guard.handle, entry, view, machine)
 }
 
-fn user_section(line: &str) -> Result<bool, String> {
-    let line = line.trim_start();
-    if !line.starts_with('[') {
-        return Ok(false);
-    }
-    if !line.starts_with("[HKEY_CURRENT_USER\\") {
-        return Err("Only HKEY_CURRENT_USER backups can be restored".into());
-    }
-    Ok(true)
-}
-
-#[test]
-fn r05_registry_scope() {
-    let user = r"[HKEY_CURRENT_USER\Software\App]";
-    for (text, ok) in [
-        (user.to_owned(), true),
-        (
-            format!(
-                "{user}\r\n{}[HKEY_LOCAL_MACHINE\\Software\\App]",
-                " ".repeat(512)
-            ),
-            false,
-        ),
-    ] {
-        let encoded: Vec<u8> = std::iter::once(0xfeff)
-            .chain(text.encode_utf16())
-            .flat_map(u16::to_le_bytes)
-            .collect();
-        assert_eq!(check_user_export(&encoded[..]).is_ok(), ok);
-    }
-
-    assert_eq!(user_section(r"[HKEY_CURRENT_USER\Software\App]"), Ok(true));
-    assert!(user_section(r" [HKEY_LOCAL_MACHINE\Software\App]").is_err());
-    assert!(user_section(r"[-HKEY_CURRENT_USER\Software\App]").is_err());
-}
-
-/// Import one manifest-verified `.reg` file with a single `reg.exe import`
-/// invocation. Refuses tampered/missing/reparse files before spawning.
+/// Restore a verified user export without overwriting existing values.
 pub fn import_verified_registry_backup(
     root: &Path,
     verified: &VerifiedBackupFile,
 ) -> Result<(), String> {
-    import_verified_registry_backup_with_view(root, verified, None)
+    import_checked(root, verified, None, None)
 }
 
-/// Same pinned/no-follow verification as [`import_verified_registry_backup`],
-/// optionally selecting `/reg:32` or `/reg:64` for startup Run/RunOnce
-/// artifacts exported from a specific registry view.
+/// Startup exports use logical paths with an explicit registry view.
 pub fn import_verified_registry_backup_with_view(
     root: &Path,
     verified: &VerifiedBackupFile,
     view: Option<u32>,
 ) -> Result<(), String> {
-    if let Some(view) = view {
-        if !matches!(view, 32 | 64) {
-            return Err(format!("invalid registry view: {view}"));
-        }
-    }
-    let guard = open_verified_backup_file(root, verified)?;
-    authorize_import(&guard.path)?;
-    let program = system32_executable("reg.exe").map_err(|error| error.to_string())?;
-    let mut command = Command::new(&program);
-    command.arg("import").arg(&guard.path);
-    if let Some(view) = view {
-        command.arg(format!("/reg:{view}"));
-    }
-    let job = crate::job::Win32Job::create().map_err(|error| error.to_string())?;
-    let mut child = command
-        .stdin(std::process::Stdio::null())
-        .creation_flags(CREATE_NO_WINDOW)
-        .spawn()
-        .map_err(|error| error.to_string())?;
-    use std::os::windows::io::AsRawHandle as _;
-    let raw_handle = windows::Win32::Foundation::HANDLE(child.as_raw_handle());
-    if let Err(error) = job.assign(raw_handle) {
-        let _ = child.kill();
-        let _ = child.wait();
-        return Err(error.to_string());
-    }
-    const REG_IMPORT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
-    let deadline = std::time::Instant::now() + REG_IMPORT_TIMEOUT;
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break status,
-            Ok(None) => {
-                if std::time::Instant::now() >= deadline {
-                    let _ = job.terminate(1);
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return Err("reg.exe import timed out after 60 seconds".to_owned());
-                }
-                std::thread::sleep(std::time::Duration::from_millis(20));
-            }
-            Err(error) => {
-                let _ = job.terminate(1);
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(error.to_string());
-            }
-        }
-    };
-    if status.success() {
-        Ok(())
-    } else {
-        Err(match status.code() {
-            Some(code) => format!("reg.exe exited with code {code}"),
-            None => "reg.exe was terminated".to_owned(),
-        })
-    }
+    import_checked(root, verified, None, view)
 }
 
-/// Verify a whole backup folder then import each verified file one process at
-/// a time.
+/// Restore each verified export in its own transaction.
 pub fn import_verified_backup(verified: &VerifiedBackup) -> RegistryImport {
     let mut report = RegistryImport::default();
     if verified.files.len() > MAX_BACKUP_FILES {
@@ -472,9 +356,15 @@ pub fn import_verified_backup(verified: &VerifiedBackup) -> RegistryImport {
             .collect();
         return report;
     }
-    for file in &verified.files {
+    for (i, file) in verified.files.iter().enumerate() {
         let path = verified.directory.join(&file.file);
-        match import_verified_registry_backup(&verified.directory, file) {
+        let result = verified
+            .entries
+            .get(i)
+            .filter(|e| e.file == file.file && e.bytes == file.bytes && e.sha256 == file.sha256)
+            .ok_or_else(|| "Backup manifest and file list differ".to_string())
+            .and_then(|entry| import_checked(&verified.directory, file, Some(entry), None));
+        match result {
             Ok(()) => report.imported += 1,
             Err(message) => report
                 .failures
@@ -484,13 +374,7 @@ pub fn import_verified_backup(verified: &VerifiedBackup) -> RegistryImport {
     report
 }
 
-/// Restore every listed `.reg` backup with `reg.exe import`.
-///
-/// `reg.exe` is used rather than `regedit.exe /s` because it is the documented
-/// non-interactive import and never paints a dialog over the app. The binary is
-/// resolved from `%SystemRoot%\System32` (never `PATH`), each path is validated
-/// before any child process starts, and no shell is involved, so a file name
-/// cannot become a command.
+/// Only legacy HKCU exports are eligible for unverified user restore.
 pub fn import_registry_backups(files: &[PathBuf]) -> RegistryImport {
     let mut report = RegistryImport::default();
     if files.len() > MAX_BACKUP_FILES {
@@ -506,20 +390,6 @@ pub fn import_registry_backups(files: &[PathBuf]) -> RegistryImport {
     if files.is_empty() {
         return report;
     }
-    let program = match system32_executable("reg.exe") {
-        Ok(program) => program,
-        Err(error) => {
-            report.failures = files
-                .iter()
-                .map(|path| RegistryImportFailure {
-                    path: path.clone(),
-                    message: error.to_string(),
-                })
-                .collect();
-            return report;
-        }
-    };
-
     for path in files {
         if let Err(message) = validate_backup_file(path) {
             report.failures.push(RegistryImportFailure {
@@ -528,7 +398,7 @@ pub fn import_registry_backups(files: &[PathBuf]) -> RegistryImport {
             });
             continue;
         }
-        // Hold a read-only no-follow handle across `reg.exe import` so a
+        // Hold a read-only no-follow handle during restore so a
         // concurrent writer cannot replace or truncate the legacy `.reg` file
         // between validation and import.
         let canonical = match fs::canonicalize(path) {
@@ -541,7 +411,7 @@ pub fn import_registry_backups(files: &[PathBuf]) -> RegistryImport {
                 continue;
             }
         };
-        let _pinned = match open_verified_handle(&canonical).and_then(|file| {
+        let mut pinned = match open_verified_handle(&canonical).and_then(|file| {
             let meta = file.metadata()?;
             if is_reparse(&meta) || !meta.is_file() {
                 return Err(std::io::Error::new(
@@ -560,31 +430,13 @@ pub fn import_registry_backups(files: &[PathBuf]) -> RegistryImport {
                 continue;
             }
         };
-        if let Err(message) = authorize_import(&canonical) {
-            report.failures.push(RegistryImportFailure {
+        let result = crate::quarantine::require_user_owner(&canonical)
+            .and_then(|_| restore::restore(&mut pinned, None, RegistryView::Native64, false));
+        match result {
+            Ok(()) => report.imported += 1,
+            Err(message) => report.failures.push(RegistryImportFailure {
                 path: path.clone(),
                 message,
-            });
-            continue;
-        }
-        let reg_path = reg_exe_compatible_path(&canonical);
-        let status = Command::new(&program)
-            .arg("import")
-            .arg(&reg_path)
-            .creation_flags(CREATE_NO_WINDOW)
-            .status();
-        match status {
-            Ok(status) if status.success() => report.imported += 1,
-            Ok(status) => report.failures.push(RegistryImportFailure {
-                path: path.clone(),
-                message: match status.code() {
-                    Some(code) => format!("reg.exe exited with code {code}"),
-                    None => "reg.exe was terminated".to_owned(),
-                },
-            }),
-            Err(error) => report.failures.push(RegistryImportFailure {
-                path: path.clone(),
-                message: error.to_string(),
             }),
         }
     }
@@ -592,10 +444,6 @@ pub fn import_registry_backups(files: &[PathBuf]) -> RegistryImport {
 }
 
 /// Rejects anything that is not an existing, absolute `.reg` file.
-///
-/// A double quote is refused outright: `reg.exe` parses its own command line,
-/// so a quote in a file name is the one character that could change the
-/// meaning of the argument.
 fn validate_backup_file(path: &Path) -> Result<(), String> {
     let text = path.to_string_lossy();
     if text.contains('"') {
@@ -791,7 +639,7 @@ mod tests {
         };
         assert!(verify_backup_file_for_import(root, &verified).is_ok());
 
-        // Same-length tamper is caught by SHA-256 before any reg.exe spawn.
+        // Same-length tamper is caught by SHA-256 before the first registry write.
         let mut tampered = original.to_vec();
         let last = tampered.len() - 1;
         tampered[last] ^= 0x01;

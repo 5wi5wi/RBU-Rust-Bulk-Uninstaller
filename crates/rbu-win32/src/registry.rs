@@ -629,6 +629,106 @@ impl Drop for OwnedHkey {
     }
 }
 
+// Keep comparison and insertion in the same transaction. On any failure,
+// closing the uncommitted transaction rolls back every change in this file.
+pub(crate) struct RestoreTransaction {
+    key: Option<OwnedHkey>,
+    transaction: std::os::windows::io::OwnedHandle,
+}
+
+impl RestoreTransaction {
+    pub(crate) fn new() -> Result<Self, String> {
+        use std::os::windows::io::FromRawHandle;
+        use windows::Win32::Storage::FileSystem::CreateTransaction;
+        // SAFETY: all optional arguments are null. The new handle is owned
+        // exclusively by this object and closed by OwnedHandle.
+        let transaction = unsafe {
+            let h = CreateTransaction(
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                0,
+                0,
+                0,
+                60000,
+                PCWSTR::null(),
+            )
+            .map_err(|e| e.to_string())?;
+            std::os::windows::io::OwnedHandle::from_raw_handle(h.0)
+        };
+        Ok(Self {
+            key: None,
+            transaction,
+        })
+    }
+
+    fn handle(&self) -> windows::Win32::Foundation::HANDLE {
+        use std::os::windows::io::AsRawHandle;
+        windows::Win32::Foundation::HANDLE(self.transaction.as_raw_handle())
+    }
+
+    pub(crate) fn open(&mut self, key: &RegistryKey) -> Result<(), String> {
+        use windows::Win32::System::Registry::RegCreateKeyTransactedW;
+        let path = to_wide(&key.path);
+        let mut h = HKEY::default();
+        // SAFETY: the UTF-16 path and transaction outlive the call. The
+        // output becomes an owned registry handle only after success.
+        let rc = unsafe {
+            RegCreateKeyTransactedW(
+                hive_handle(key.hive),
+                PCWSTR(path.as_ptr()),
+                None,
+                PCWSTR::null(),
+                REG_OPTION_NON_VOLATILE,
+                KEY_QUERY_VALUE | KEY_SET_VALUE | view_flags(key.view),
+                None,
+                &mut h,
+                None,
+                self.handle(),
+                None,
+            )
+        };
+        if rc != ERROR_SUCCESS {
+            return Err(registry_error(rc).to_string());
+        }
+        self.key = Some(OwnedHkey(h));
+        Ok(())
+    }
+
+    pub(crate) fn insert_missing(&self, name: &str, kind: u32, bytes: &[u8]) -> Result<(), String> {
+        let h = self.key.as_ref().ok_or("Value before registry section")?.0;
+        if let Some(current) = read_raw_value_from(h, name).map_err(|e| e.to_string())? {
+            if current.kind.0 == kind && current.bytes == bytes {
+                return Ok(());
+            }
+            return Err(format!(
+                "Registry conflict: preserved existing value {name:?}. No changes from this file."
+            ));
+        }
+        let name = to_wide(name);
+        // SAFETY: h belongs to this transaction, both buffers are live and
+        // the name is NUL-terminated.
+        let rc = unsafe {
+            RegSetValueExW(
+                h,
+                PCWSTR(name.as_ptr()),
+                None,
+                REG_VALUE_TYPE(kind),
+                Some(bytes),
+            )
+        };
+        if rc != ERROR_SUCCESS {
+            return Err(registry_error(rc).to_string());
+        }
+        Ok(())
+    }
+
+    pub(crate) fn commit(mut self) -> Result<(), String> {
+        self.key = None;
+        // SAFETY: self owns the transaction until this call returns.
+        unsafe { windows::Win32::Storage::FileSystem::CommitTransaction(self.handle()) }
+            .map_err(|e| e.to_string())
+    }
+}
 #[cfg(test)]
 mod tests {
     use super::*;

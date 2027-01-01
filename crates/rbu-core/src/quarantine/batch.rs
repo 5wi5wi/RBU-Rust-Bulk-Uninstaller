@@ -70,15 +70,30 @@ impl BatchLock {
     }
 }
 
+type StoreCheck = fn(&Path) -> Result<(), String>;
+
 /// Owns the quarantine root (`%LOCALAPPDATA%\rbu\quarantine` by default).
 #[derive(Debug, Clone)]
 pub struct QuarantineStore {
     root: PathBuf,
+    prepare: Option<StoreCheck>,
+    authorize: Option<StoreCheck>,
 }
 
 impl QuarantineStore {
     pub fn new(root: impl Into<PathBuf>) -> Self {
-        Self { root: root.into() }
+        Self {
+            root: root.into(),
+            prepare: None,
+            authorize: None,
+        }
+    }
+
+    /// Initialize protected storage only when writing, never on a preview.
+    pub fn with_preparation(mut self, prepare: StoreCheck, authorize: StoreCheck) -> Self {
+        self.prepare = Some(prepare);
+        self.authorize = Some(authorize);
+        self
     }
 
     /// `<local_appdata>\rbu\quarantine` for an explicit base.
@@ -111,6 +126,9 @@ impl QuarantineStore {
         &self,
         apps: Vec<QuarantineApp>,
     ) -> Result<QuarantineBatch, QuarantineError> {
+        if let Some(prepare) = self.prepare {
+            prepare(&self.root).map_err(QuarantineError::Platform)?;
+        }
         create_dir_chain(&self.root)?;
         ensure_plain_dir(&self.root)?;
         let created_unix = time::OffsetDateTime::now_utc().unix_timestamp();
@@ -144,6 +162,14 @@ impl QuarantineStore {
                     if let Err(error) = write_manifest_atomic(&dir, &manifest) {
                         let _ = fs::remove_dir(&dir);
                         return Err(error);
+                    }
+                    if let Some(check) = self.authorize {
+                        if let Err(message) = check(&dir) {
+                            let _ = fs::remove_file(dir.join(super::QUARANTINE_MANIFEST_FILE));
+                            drop(lease);
+                            let _ = fs::remove_dir(&dir);
+                            return Err(QuarantineError::Platform(message));
+                        }
                     }
                     return Ok(QuarantineBatch {
                         lease: Some(lease),

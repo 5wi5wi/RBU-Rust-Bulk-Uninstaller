@@ -265,7 +265,7 @@ pub fn run(args: QuarantineArgs, context: &Context) -> Result<ExitStatus, Comman
     };
     let Some(store) = context.quarantine_store.as_ref() else {
         return Err(CommandError::fatal(
-            "could not resolve %LOCALAPPDATA% for quarantine",
+            "could not verify the quarantine directory for this session",
             json,
         ));
     };
@@ -296,7 +296,10 @@ pub fn run(args: QuarantineArgs, context: &Context) -> Result<ExitStatus, Comman
             if op.dry_run {
                 return preview(&batch, Operation::Restore, op.json);
             }
-            rbu_win32::quarantine::authorize_user_restore(batch.dir())
+            if op.machine != rbu_win32::recovery::elevated() {
+                return Err(CommandError::fatal("Machine restore (including HKLM) requires an elevated session and --machine --yes. For user restore run without elevation or --machine.", op.json));
+            }
+            rbu_win32::recovery::authorize_restore(batch.dir())
                 .map_err(|error| CommandError::fatal(error, op.json))?;
             let report = restore_batch(
                 batch.dir(),
@@ -409,7 +412,7 @@ fn render_restore(batch_id: &str, report: &RestoreReport, state: BatchState) -> 
         .filter(|error| error.reason == rbu_core::quarantine::RestoreErrorReason::ConflictExists)
         .count();
     let mut text = format!(
-        "restored {batch_id}: {} file(s), {} registry backup(s), {} startup backup(s), {} conflict(s), {} in Recycle Bin\n",
+        "restored {batch_id}: {} file(s), {} registry backup(s), {} startup backup(s), {} file conflict(s), {} in Recycle Bin\n",
         report.files_restored,
         report.registry_restored,
         report.startup_restored,

@@ -77,8 +77,8 @@ https://github.com/user-attachments/assets/6d4133b4-62cc-4216-a092-bf14dd74c99d
 Read the [private reporting guidance](SECURITY.md) before sharing sensitive details. For ordinary fixes, see the [contribution guide](CONTRIBUTING.md).
 
 - **Starts unelevated** by design—elevate only when removing all-users apps, HKLM keys, or creating restore points. Opt-in **Settings → General → Always launch as administrator** requests UAC when the GUI opens; cancelling continues unelevated.
-- **Same-volume quarantine:** Leftover files and folders on the same volume move to SHA-256 verified quarantine under `%LOCALAPPDATA%\rbu\quarantine`; cross-volume leftovers fall back to the Windows Recycle Bin.
-- **Registry backups:** Registry keys are exported to `.reg` backups with SHA-256 authenticated manifests before deletion; tampered, reparse-point, or unverified legacy backups require explicit confirmation.
+- **Quarantine:** Restore with the same account and elevation level. Ordinary sessions use `%LOCALAPPDATA%\rbu\quarantine` for user data. Elevated sessions use `%ProgramData%\RBU-Recovery-v1\<SID>\quarantine`. Older user batches cannot be restored with elevation. Cross-volume cleanup requires a confirmed Recycle Bin transfer.
+- **Registry backups:** Restore HKCU without elevation. For HKLM, preview the batch as administrator and confirm with `rbu quarantine restore BATCH_ID --machine --yes`. Restore preserves the registry view and skips identical values. Conflicting values roll back the affected file.
 - **Hard guardrails:** System-path denylist, shared-leftover protection, generic-name guards, and strict Force Uninstall blocks for Protected, system, Store/AppX, game-launcher, MSI, and system-root entries.
 - **Memory safety:** `rbu-core`, `rbu-cli`, and `rbu-gui` enforce `#![forbid(unsafe_code)]`; all Win32/WinRT FFI is isolated in `rbu-win32`.
 

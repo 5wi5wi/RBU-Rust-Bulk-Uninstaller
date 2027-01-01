@@ -772,6 +772,11 @@ impl ShortcutError {
 
 /// Small writable seam for backup and manifest files.
 pub trait FileWriter: Send + Sync {
+    /// Production backup stores may restrict which hive can be restored.
+    fn supports_backup_hive(&self, _hive: RegistryHive) -> bool {
+        true
+    }
+
     /// Production storage must reserve a fresh operation directory and
     /// validate its durable contents before any destructive registry work.
     fn reserve_backup(&self, root: &Path) -> io::Result<PathBuf> {

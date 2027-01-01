@@ -776,7 +776,7 @@ fn quarantine_strip(
                     if !busy && state.restore_armed {
                         let confirm = ui
                             .add_enabled_ui(!restore_blocked, |ui| {
-                                danger_button(ui, i18n::t(lang, TextKey::HistoryConfirmRestore))
+                                danger_button(ui, &restore_confirmation(lang))
                             })
                             .inner;
                         if confirm
@@ -1032,6 +1032,19 @@ fn restore_notice(report: &RestoreReport, lang: UiLanguage) -> (Tone, String) {
             TextKey::HistoryOtherItemSCouldNotBeRestored,
             other,
         ));
+        // Include the reason for registry failures, especially a value that
+        // has changed since capture. The summary alone cannot explain a retry.
+        for error in report.errors.iter().filter(|e| {
+            e.reason == RestoreErrorReason::Platform
+                && matches!(
+                    e.category,
+                    rbu_core::quarantine::RestoreCategory::Registry
+                        | rbu_core::quarantine::RestoreCategory::Startup
+                )
+        }) {
+            message.push('\n');
+            message.push_str(&error.message);
+        }
     }
     let tone = if report.has_failures() {
         Tone::Warning
@@ -1069,6 +1082,15 @@ fn purge_notice(report: &PurgeReport, lang: UiLanguage) -> (Tone, String) {
                 ],
             ),
         )
+    }
+}
+
+fn restore_confirmation(lang: UiLanguage) -> String {
+    let label = i18n::t(lang, TextKey::HistoryConfirmRestore);
+    if rbu_win32::recovery::elevated() {
+        format!("{label} (HKLM)")
+    } else {
+        label.to_owned()
     }
 }
 
@@ -1127,10 +1149,11 @@ fn backup_strip(
     } else {
         i18n::t(lang, TextKey::HistoryRestoreReg)
     };
+    let verified_label = state.restore_armed.then(|| restore_confirmation(lang));
     let confirm_label = if unverified {
         i18n::t(lang, TextKey::HistoryConfirmUnverifiedRestore)
     } else {
-        i18n::t(lang, TextKey::HistoryConfirmRestore)
+        verified_label.as_deref().unwrap_or_default()
     };
 
     egui::Frame::new()
@@ -1974,6 +1997,11 @@ mod tests {
     /// success notice, and the confirm step never fires twice.
     #[test]
     fn backup_actions_track_the_folder_and_the_confirmation() {
+        let expected = if rbu_win32::recovery::elevated() {
+            "Confirm restore (HKLM)"
+        } else {
+            "Confirm restore"
+        };
         let dir = tempfile::tempdir().unwrap();
         let (mut history, backup) = with_backup(dir.path());
         std::fs::remove_dir_all(&backup).unwrap();
@@ -2003,7 +2031,7 @@ mod tests {
         install_cache(&mut state, &history);
         let shapes = paint_modal(ThemeSetting::Dark, &mut history, &mut state);
         let painted = texts(&shapes);
-        assert!(painted.iter().any(|(text, _)| text == "Confirm restore"));
+        assert!(painted.iter().any(|(text, _)| text == expected));
         assert!(painted.iter().any(|(text, _)| text == "Keep"));
         assert!(!painted.iter().any(|(text, _)| text == "Restore .reg"));
 
@@ -2019,7 +2047,7 @@ mod tests {
             "the success notice is painted"
         );
         assert!(
-            !painted.iter().any(|(text, _)| text == "Confirm restore"),
+            !painted.iter().any(|(text, _)| text == expected),
             "a finished restore disarms the confirmation"
         );
 
@@ -2530,7 +2558,14 @@ mod tests {
     /// and survives the cache reload that flips the batch to Partially restored.
     #[test]
     fn partial_conflict_notice_names_every_path_and_survives_reload() {
-        let report = partial_conflict_report();
+        let mut report = partial_conflict_report();
+        report.errors.push(RestoreItemError {
+            category: RestoreCategory::Registry,
+            id: "backup-0001".into(),
+            path: "registry".into(),
+            reason: RestoreErrorReason::Platform,
+            message: "Registry conflict: preserved Number".into(),
+        });
         let (expected_tone, expected_message) = super::restore_notice(&report, UiLanguage::En);
         assert_eq!(expected_tone, Tone::Warning);
         for theme_setting in THEMES {
@@ -2551,6 +2586,7 @@ mod tests {
                     r"C:\Program Files (x86)\Example Corporation\Ghost App\data\resources\ghost.bin",
                     r"C:\Users\someuser\AppData\Local\Packages\ExampleCorporation.GhostApp_8wekyb3d8bbwe\LocalState\ghost.db",
                     "already exist at the destination and were kept in quarantine",
+                    "Registry conflict: preserved Number",
                     "Recycle Bin",
                 ] {
                     assert!(
@@ -2688,6 +2724,11 @@ mod tests {
         assert!(has_label(&shapes, "Delete quarantine"));
 
         // Restore: arm, cancel, arm again and confirm.
+        let confirm = if rbu_win32::recovery::elevated() {
+            "Confirm restore (HKLM)"
+        } else {
+            "Confirm restore"
+        };
         let _ = harness.click(&mut history, &mut state, "Restore all");
         assert!(state.restore_armed);
         assert!(
@@ -2695,14 +2736,14 @@ mod tests {
             "arming must not restore"
         );
         let shapes = harness.frame(&mut history, &mut state);
-        assert!(has_label(&shapes, "Confirm restore"));
+        assert!(has_label(&shapes, confirm));
         assert!(has_label(&shapes, "Keep"));
         assert!(!has_label(&shapes, "Restore all"));
         let _ = harness.click(&mut history, &mut state, "Keep");
         assert!(!state.restore_armed);
 
         let _ = harness.click(&mut history, &mut state, "Restore all");
-        let _ = harness.click(&mut history, &mut state, "Confirm restore");
+        let _ = harness.click(&mut history, &mut state, confirm);
         let commands = harness.take_commands();
         assert_eq!(commands.len(), 1, "confirm dispatches exactly one restore");
         match &commands[0] {
@@ -2713,7 +2754,7 @@ mod tests {
         assert!(!state.restore_armed);
         let shapes = harness.frame(&mut history, &mut state);
         assert!(has_label(&shapes, "Restoring…"));
-        assert!(!has_label(&shapes, "Confirm restore"));
+        assert!(!has_label(&shapes, confirm));
         // Busy: Restore all is painted but disabled, so clicking it is inert.
         let _ = harness.click(&mut history, &mut state, "Restore all");
         assert!(!state.restore_armed);

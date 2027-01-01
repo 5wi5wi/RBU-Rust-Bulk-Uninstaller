@@ -248,7 +248,6 @@ impl CleanupEngine {
         self.options.delete_mode == DeleteMode::RecycleBin
             && self.quarantine_mover.is_some()
             && self.quarantine_platform.is_some()
-            && self.paths.local_appdata.is_some()
     }
 
     /// Opt in to registering locked leftovers for deletion at the next reboot.
@@ -290,6 +289,20 @@ impl CleanupEngine {
             let Some(choice) = choices.get(&candidate.id) else {
                 continue;
             };
+            let key = candidate.registry_key.as_ref().or_else(|| {
+                candidate
+                    .registration
+                    .as_ref()?
+                    .backup()
+                    .map(|(key, _)| key)
+            });
+            if key.is_some_and(|key| !self.writer.supports_backup_hive(key.hive)) {
+                report.results.push(skip(
+                    candidate,
+                    "Use an administrator session for HKLM and a normal session for HKCU.",
+                ));
+                continue;
+            }
             if let Some(conflict) = selection_conflict(candidate, candidates, choices) {
                 report.results.push(skip(candidate, &conflict));
                 continue;
@@ -625,10 +638,30 @@ impl CleanupEngine {
             .filter_map(|c| c.registration.as_ref()?.backup())
             .collect();
         let quarantine_store = if self.quarantine_active() {
-            self.paths
+            let store = self
+                .paths
                 .local_appdata
                 .as_deref()
-                .map(QuarantineStore::from_local_appdata)
+                .ok_or_else(|| "No local storage available".to_string())
+                .and_then(|local| {
+                    self.quarantine_platform
+                        .as_ref()
+                        .expect("active platform")
+                        .quarantine_store(local)
+                });
+            match store {
+                Ok(store) => Some(store),
+                Err(message) => {
+                    report.aborted = true;
+                    for candidate in &selected {
+                        report.results.push(failed(
+                            candidate,
+                            format!("Quarantine unavailable, nothing deleted: {message}"),
+                        ));
+                    }
+                    return report;
+                }
+            }
         } else {
             None
         };
