@@ -17,12 +17,14 @@
 //!   `translated_catalogs_match_english_placeholders` enforce both.
 //! - `t()` returns `&'static str` and performs no allocation, so table and
 //!   virtualized row loops can call it every frame.
-//! - Arabic: epaint shapes Arabic contextually, but its whole-buffer RTL layout
-//!   reverses embedded Latin/digit runs because egui has no UAX #9 BiDi. For
-//!   display, `arabic_display` pre-reverses embedded LTR runs; `t()` caches that
-//!   form for static strings and `fill()` applies it after substitution. Every
-//!   Arabic translation containing Arabic must begin with an Arabic word so the
-//!   shaper selects RTL. `is_rtl` is exposed for future layout mirroring.
+//! - Arabic: epaint shapes each paragraph left-to-right without UAX #9 BiDi, so
+//!   `arabic_display` pre-reverses embedded LTR units and prefixes each RTL line
+//!   with U+061C ALM so the shaper selects RTL. `t()` caches that form for static
+//!   strings and `fill()` applies it after substitution. Compose mixed-direction
+//!   text from raw pieces (`raw_t`/`fill_raw`) and call `display_text` once on
+//!   the finished string. epaint wraps paragraphs in visual glyph order, so
+//!   multi-line Arabic copy uses explicit `\n` paragraph breaks. `is_rtl` is
+//!   exposed for future layout mirroring.
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::collections::HashMap;
@@ -2751,27 +2753,42 @@ fn arabic_segment(segment: &str) -> String {
     out
 }
 
-/// egui lays out a whole shaped run left-to-right; for RTL-base text HarfBuzz
-/// reverses every character and mirrors brackets. Pre-reverse each embedded
-/// LTR unit (and mirror its paired brackets) per `·`-delimited segment so
-/// shortcut hints keep the right clause, then force RTL with an Arabic letter
-/// mark (U+061C) when the text opens with a size/number instead of an Arabic
-/// word.
-fn arabic_display(text: &str) -> String {
-    if !text.chars().any(is_arabic_char) {
-        return text.to_owned();
+/// Pre-reverses embedded LTR units of one line and forces RTL shaping with an
+/// Arabic letter mark (U+061C) when the line does not open with an Arabic word.
+/// egui shapes each `\n`-delimited paragraph separately, so every RTL line needs
+/// its own ALM; a line without Arabic is left untouched.
+fn arabic_line(line: &str) -> String {
+    if !line.chars().any(is_arabic_char) {
+        return line.to_owned();
     }
-    let mut out = String::with_capacity(text.len() + 3);
-    if !first_alphabetic_is_arabic(text) {
+    let mut out = String::with_capacity(line.len() + 3);
+    if !first_alphabetic_is_arabic(line) {
         out.push('\u{061C}');
     }
-    for (position, segment) in text.split('·').enumerate() {
+    for (position, segment) in line.split('·').enumerate() {
         if position > 0 {
             out.push('·');
         }
         out.push_str(&arabic_segment(segment));
     }
     out
+}
+
+/// egui lays out a whole shaped run left-to-right; for RTL-base text HarfBuzz
+/// reverses every character and mirrors brackets. Pre-reverse each embedded
+/// LTR unit (and mirror its paired brackets) per `·`-delimited segment so
+/// shortcut hints keep the right clause, then force RTL with an Arabic letter
+/// mark (U+061C) on each line that opens with a size/number/Latin word instead
+/// of an Arabic word. Lines are compensated independently because epaint splits
+/// paragraphs on `\n` before shaping and guesses direction per paragraph.
+fn arabic_display(text: &str) -> String {
+    if !text.chars().any(is_arabic_char) {
+        return text.to_owned();
+    }
+    text.split('\n')
+        .map(arabic_line)
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 static ARABIC_DISPLAY: OnceLock<HashMap<TextKey, &'static str>> = OnceLock::new();
@@ -2965,6 +2982,21 @@ mod tests {
         names
     }
 
+    fn placeholder_tokens(text: &str) -> Vec<&str> {
+        let mut tokens = Vec::new();
+        let mut rest = text;
+        while let Some(open) = rest.find('{') {
+            let after = &rest[open + 1..];
+            let Some(close) = after.find('}') else {
+                break;
+            };
+            tokens.push(&rest[open..open + close + 2]);
+            rest = &after[close + 1..];
+        }
+        tokens.sort_unstable();
+        tokens
+    }
+
     #[test]
     fn language_codes_round_trip_and_endonyms_are_exact() {
         assert_eq!(ALL.len(), 10);
@@ -3111,6 +3143,11 @@ mod tests {
                     placeholders(raw_catalog(UiLanguage::En, key)),
                     "{lang:?} changed the placeholders of {key:?}: {text:?}"
                 );
+                assert_eq!(
+                    placeholder_tokens(text),
+                    placeholder_tokens(raw_catalog(UiLanguage::En, key)),
+                    "{lang:?} changed the exact placeholder tokens of {key:?}: {text:?}"
+                );
             }
         }
     }
@@ -3227,6 +3264,100 @@ mod tests {
             arabic_display("إعادة الفحص F5 · Ctrl+F للبحث"),
             "إعادة الفحص 5F · F+lrtC للبحث"
         );
+    }
+
+    fn laid_out_rows(text: &str, wrap_width: f32) -> Vec<Vec<char>> {
+        let ctx = egui::Context::default();
+        crate::theme::install_fonts(&ctx);
+        let mut rows = Vec::new();
+        let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let job = egui::text::LayoutJob::simple(
+                text.to_owned(),
+                egui::FontId::proportional(11.0),
+                egui::Color32::WHITE,
+                wrap_width,
+            );
+            let galley = ui.ctx().fonts_mut(|fonts| fonts.layout_job(job));
+            rows = galley
+                .rows
+                .iter()
+                .map(|row| {
+                    row.glyphs
+                        .iter()
+                        // Skip zero-width continuation padding and the ALM.
+                        .filter(|glyph| glyph.advance_width > 0.0 && glyph.chr != '\u{061C}')
+                        .map(|glyph| glyph.chr)
+                        .collect()
+                })
+                .collect();
+        });
+        rows
+    }
+
+    #[test]
+    fn arabic_display_keeps_mixed_failure_banner_in_logical_order() {
+        // The banner composes raw pieces and compensates the whole line once:
+        // compensating the exit fragment alone double-reverses it.
+        let exit = fill_raw(UiLanguage::Ar, TextKey::CommonExit, &[("code", "1603")]);
+        assert_eq!(exit, "خروج 1603");
+        let banner = format!(
+            "{} — {} — {}",
+            "Northwind Weather", exit, "A fatal error occurred during removal. (0x643)"
+        );
+        let shown = display_text(UiLanguage::Ar, &banner);
+        assert_eq!(
+            shown,
+            "\u{061C}rehtaeW dniwhtroN — خروج .lavomer gnirud derrucco rorre lataf A — 3061 (346x0)"
+        );
+
+        // epaint glyph order is visual left-to-right: the name is rightmost
+        // (RTL reading starts there), the message is leftmost, and the exit
+        // phrase reads خروج 1603 right-to-left instead of 3061 جورخ.
+        let rows = laid_out_rows(&shown, 6_000.0);
+        assert_eq!(rows.len(), 1);
+        let visual: String = rows[0].iter().collect();
+        assert!(visual.ends_with("Northwind Weather"), "{visual:?}");
+        assert!(
+            visual.contains("A fatal error occurred during removal."),
+            "{visual:?}"
+        );
+        let digits = visual.find("1603").expect("exit code");
+        let word = visual.find("جورخ").expect("exit label");
+        assert!(digits < word, "{visual:?}");
+        assert!(!visual.contains("3061"), "{visual:?}");
+    }
+
+    #[test]
+    fn arabic_multiline_settings_helper_keeps_logical_line_order() {
+        // epaint wraps RTL paragraphs in visual glyph order, which would put
+        // the logical tail on the first row. The helper therefore uses an
+        // explicit paragraph break between its two sentences.
+        let shown = t(
+            UiLanguage::Ar,
+            TextKey::SettingsAutoUsesYourDefaultBrowserSOwn,
+        );
+        assert_eq!(
+            shown,
+            "يستخدم الوضع التلقائي البحث الخاص بالمتصفح الافتراضي، مع خيار elgooG الاحتياطي.\nتفتح المحركات الصريحة عنوان LRU للبحث المشفر الخاص بها."
+        );
+        let rows = laid_out_rows(shown, 6_000.0);
+        assert_eq!(rows.len(), 2);
+        let top: String = rows[0].iter().collect();
+        let bottom: String = rows[1].iter().collect();
+        assert!(top.contains("Google") && !top.contains("URL"), "{top:?}");
+        assert!(
+            bottom.contains("URL") && !bottom.contains("Google"),
+            "{bottom:?}"
+        );
+    }
+
+    #[test]
+    fn arabic_display_forces_rtl_on_later_lines_only() {
+        assert_eq!(
+            arabic_display("عربي\nNorthwind — خروج"),
+            "عربي\n\u{061C}dniwhtroN — خروج"
+        );
+        assert_eq!(arabic_display("عربي\nEnglish\n"), "عربي\nEnglish\n");
     }
 
     #[test]

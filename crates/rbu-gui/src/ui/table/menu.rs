@@ -404,7 +404,7 @@ fn copy_summary(app: &AppEntry, location: Option<&str>, lang: UiLanguage) -> Str
             ("0", &(app.display_name).to_string()),
             ("1", &(or_dash(app.publisher.as_deref())).to_string()),
             ("2", &(or_dash(app.version.as_deref())).to_string()),
-            ("3", (source_label(app.source, lang))),
+            ("3", (source_label_raw(app.source, lang))),
             ("4", &(or_dash(location)).to_string()),
             ("5", &(or_dash(command)).to_string()),
         ],

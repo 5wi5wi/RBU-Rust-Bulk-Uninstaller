@@ -5,7 +5,7 @@
 
 use super::*;
 use crate::i18n::{self, TextKey, UiLanguage};
-use crate::state::startup::{scope_label, source_label, startup_source_index, STARTUP_SOURCES};
+use crate::state::startup::{scope_label_raw, source_label, startup_source_index, STARTUP_SOURCES};
 use crate::ui::sidebar::{legend_row_optional, section_title, show_panel_shell, source_row_colors};
 use crate::ui::{chip_toned, pill_button};
 
@@ -155,7 +155,7 @@ pub(crate) fn show_panel(
                                     lang,
                                     TextKey::CommonText2,
                                     &[
-                                        ("0", scope_label(scope, lang)),
+                                        ("0", scope_label_raw(scope, lang)),
                                         ("count", &count.to_string()),
                                     ],
                                 ),
