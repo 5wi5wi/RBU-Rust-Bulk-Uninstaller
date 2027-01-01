@@ -49,6 +49,7 @@ pub(super) fn collect(
         TaskSnapshot::default()
     };
     let mut appdata_children: HashMap<PathBuf, Vec<(PathBuf, String)>> = HashMap::new();
+    let names: Vec<AppNames> = apps.iter().map(AppNames::new).collect();
 
     let mut found = Vec::new();
     for (app_index, app) in apps.iter().enumerate() {
@@ -89,16 +90,24 @@ pub(super) fn collect(
         collect_appdata(
             &appdata,
             app,
+            &names[app_index],
             app_index,
             &mut appdata_children,
             &mut found,
             failures,
         );
-        collect_shortcuts(&shortcut_snapshot, app, app_index, failures, &mut found);
+        collect_shortcuts(
+            &shortcut_snapshot,
+            &names[app_index],
+            app,
+            app_index,
+            failures,
+            &mut found,
+        );
         collect_tasks(&tasks, app, app_index, &mut found);
     }
     if depth == JunkScanDepth::Advanced {
-        collect_advanced(fs, shortcuts, paths, apps, failures, &mut found);
+        collect_advanced(fs, shortcuts, paths, apps, &names, failures, &mut found);
     }
     found
 }
@@ -331,6 +340,7 @@ fn collect_advanced(
     shortcuts: &dyn ShortcutResolver,
     paths: &SystemPaths,
     apps: &[AppEntry],
+    names: &[AppNames],
     _failures: &mut Vec<JunkFailure>,
     found: &mut Vec<ScannedPath>,
 ) {
@@ -424,12 +434,12 @@ fn collect_advanced(
     }
 
     for (app_index, app) in apps.iter().enumerate() {
-        let display_variants = app_name_variants(&app.display_name);
-        let publisher = app.publisher.as_deref().map(normalize_name_key);
+        let display_variants = &names[app_index].display_variants;
+        let publisher = &names[app_index].publisher;
 
         // Common Files: exact app-named folder, or an empty shared vendor folder.
         for dir in &common {
-            if display_variants.contains(&dir.leaf_key) {
+            if display_variants.binary_search(&dir.leaf_key).is_ok() {
                 found.push(ScannedPath {
                     app_index,
                     path: dir.path.clone(),
@@ -469,7 +479,7 @@ fn collect_advanced(
 
         // LocalLow: extend the existing Moderate publisher/app coverage deeper.
         for dir in &local_low {
-            if display_variants.contains(&dir.leaf_key) {
+            if display_variants.binary_search(&dir.leaf_key).is_ok() {
                 found.push(ScannedPath {
                     app_index,
                     path: dir.path.clone(),
@@ -488,8 +498,8 @@ fn collect_advanced(
 
         // Start Menu / Desktop folders (their shortcuts come from Moderate).
         for dir in &start_menu {
-            if display_variants.contains(&dir.leaf_key)
-                && shell_folder_is_app_owned(fs, shortcuts, &dir.path, app, &display_variants)
+            if display_variants.binary_search(&dir.leaf_key).is_ok()
+                && shell_folder_is_app_owned(fs, shortcuts, &dir.path, app, display_variants)
             {
                 found.push(ScannedPath {
                     app_index,
@@ -507,8 +517,8 @@ fn collect_advanced(
             }
         }
         for dir in &desktop {
-            if display_variants.contains(&dir.leaf_key)
-                && shell_folder_is_app_owned(fs, shortcuts, &dir.path, app, &display_variants)
+            if display_variants.binary_search(&dir.leaf_key).is_ok()
+                && shell_folder_is_app_owned(fs, shortcuts, &dir.path, app, display_variants)
             {
                 found.push(ScannedPath {
                     app_index,
@@ -526,8 +536,8 @@ fn collect_advanced(
             }
         }
         for dir in &quick_launch {
-            if display_variants.contains(&dir.leaf_key)
-                && shell_folder_is_app_owned(fs, shortcuts, &dir.path, app, &display_variants)
+            if display_variants.binary_search(&dir.leaf_key).is_ok()
+                && shell_folder_is_app_owned(fs, shortcuts, &dir.path, app, display_variants)
             {
                 found.push(ScannedPath {
                     app_index,
@@ -545,8 +555,8 @@ fn collect_advanced(
             }
         }
         for dir in &send_to {
-            if display_variants.contains(&dir.leaf_key)
-                && shell_folder_is_app_owned(fs, shortcuts, &dir.path, app, &display_variants)
+            if display_variants.binary_search(&dir.leaf_key).is_ok()
+                && shell_folder_is_app_owned(fs, shortcuts, &dir.path, app, display_variants)
             {
                 found.push(ScannedPath {
                     app_index,
@@ -576,7 +586,7 @@ fn collect_advanced(
                     .target
                     .as_deref()
                     .is_some_and(|target| target_belongs_to(target, app));
-                if target_inside || display_variants.contains(&link.leaf_key) {
+                if target_inside || display_variants.binary_search(&link.leaf_key).is_ok() {
                     found.push(ScannedPath {
                         app_index,
                         path: link.path.clone(),
@@ -599,7 +609,7 @@ fn collect_advanced(
 
         // Saved-game locations always require review and cleanup opt-in.
         for dir in &my_games {
-            if display_variants.contains(&dir.leaf_key) {
+            if display_variants.binary_search(&dir.leaf_key).is_ok() {
                 found.push(ScannedPath {
                     app_index,
                     path: dir.path.clone(),
@@ -616,7 +626,7 @@ fn collect_advanced(
             }
         }
         for dir in &saved_games {
-            if display_variants.contains(&dir.leaf_key) {
+            if display_variants.binary_search(&dir.leaf_key).is_ok() {
                 found.push(ScannedPath {
                     app_index,
                     path: dir.path.clone(),
@@ -635,14 +645,11 @@ fn collect_advanced(
     }
 }
 
-/// Directory children of one AppData root, captured once per batch scan.
-struct AppDataRoot {
-    dirs: Vec<(PathBuf, String)>,
-}
-
+/// Directory children of the shared AppData roots, captured once per batch scan.
 struct AppDataSnapshot<'a> {
     fs: &'a dyn FileSystem,
-    roots: Vec<AppDataRoot>,
+    dirs: Vec<(PathBuf, String)>,
+    by_leaf: HashMap<String, Vec<usize>>,
 }
 
 impl<'a> AppDataSnapshot<'a> {
@@ -667,13 +674,15 @@ impl<'a> AppDataSnapshot<'a> {
                 .map(|root| root.join("Programs")),
         )
         .collect();
-        let roots = roots
-            .into_iter()
-            .map(|root| AppDataRoot {
-                dirs: child_dirs(fs, &root, failures),
-            })
-            .collect();
-        Self { fs, roots }
+        let mut dirs = Vec::new();
+        let mut by_leaf: HashMap<String, Vec<usize>> = HashMap::new();
+        for root in roots {
+            for (path, leaf) in child_dirs(fs, &root, failures) {
+                by_leaf.entry(leaf.clone()).or_default().push(dirs.len());
+                dirs.push((path, leaf));
+            }
+        }
+        Self { fs, dirs, by_leaf }
     }
 }
 
@@ -719,96 +728,96 @@ pub(super) fn child_dirs(
 fn collect_appdata(
     snapshot: &AppDataSnapshot<'_>,
     app: &AppEntry,
+    names: &AppNames,
     app_index: usize,
     publisher_children: &mut HashMap<PathBuf, Vec<(PathBuf, String)>>,
     found: &mut Vec<ScannedPath>,
     failures: &mut Vec<JunkFailure>,
 ) {
-    let variants = name_variants(app);
-    // `variants` also contains the bare publisher, so it alone cannot tell an
-    // app folder named after its publisher (Spotify) from a publisher
-    // container (Acme for Acme Editor). The display-name variants can.
-    let display_variants = app_name_variants(&app.display_name);
-    let publisher = app.publisher.as_deref().map(normalize_name_key);
+    let mut matched = Vec::new();
+    for variant in &names.variants {
+        if let Some(indexes) = snapshot.by_leaf.get(variant) {
+            matched.extend_from_slice(indexes);
+        }
+    }
+    matched.sort_unstable();
+    matched.dedup();
 
-    for root in &snapshot.roots {
-        for (path, leaf_key) in &root.dirs {
-            if variants.contains(leaf_key) && display_variants.contains(leaf_key) {
+    for index in matched {
+        let (path, leaf_key) = &snapshot.dirs[index];
+        if names.display_variants.binary_search(leaf_key).is_ok() {
+            found.push(ScannedPath {
+                app_index,
+                path: path.clone(),
+                kind: JunkKind::AppDataDirectory,
+                role: PathRole::AppDataDirectory,
+                target: None,
+                exact: false,
+                advanced: false,
+                match_reason: format!("AppData folder named after {}.", app.display_name),
+            });
+            continue;
+        }
+        let is_publisher = names.publisher.as_deref() == Some(leaf_key.as_str());
+        if is_publisher {
+            // Publisher folders are only expanded for actual publisher
+            // matches, and only once even when several apps share it.
+            let children = publisher_children
+                .entry(path.clone())
+                .or_insert_with(|| child_dirs(snapshot.fs, path, failures));
+            // Empty means no entries at all: loose files count too, and
+            // an unreadable folder is treated as not empty.
+            let is_empty = !snapshot.fs.is_reparse_point(path)
+                && snapshot
+                    .fs
+                    .read_dir(path)
+                    .is_ok_and(|entries| entries.is_empty());
+            if is_empty {
                 found.push(ScannedPath {
                     app_index,
                     path: path.clone(),
-                    kind: JunkKind::AppDataDirectory,
-                    role: PathRole::AppDataDirectory,
+                    kind: JunkKind::PublisherDirectory,
+                    role: PathRole::PublisherDirectory,
                     target: None,
                     exact: false,
                     advanced: false,
-                    match_reason: format!("AppData folder named after {}.", app.display_name),
+                    match_reason: format!(
+                        "Empty shared publisher folder under AppData for {}; review before deleting.",
+                        app.display_name
+                    ),
                 });
                 continue;
             }
-            let is_publisher = publisher.as_deref() == Some(leaf_key.as_str());
-            if is_publisher {
-                // Publisher folders are only expanded for actual publisher
-                // matches, and only once even when several apps share it.
-                let children = publisher_children
-                    .entry(path.clone())
-                    .or_insert_with(|| child_dirs(snapshot.fs, path, failures));
-                // Empty means no entries at all: loose files count too, and
-                // an unreadable folder is treated as not empty.
-                let is_empty = !snapshot.fs.is_reparse_point(path)
-                    && snapshot
-                        .fs
-                        .read_dir(path)
-                        .is_ok_and(|entries| entries.is_empty());
-                if is_empty {
+            for (child_path, child_key) in children.iter() {
+                if names.variants.binary_search(child_key).is_ok() {
                     found.push(ScannedPath {
                         app_index,
-                        path: path.clone(),
-                        kind: JunkKind::PublisherDirectory,
-                        role: PathRole::PublisherDirectory,
+                        path: child_path.clone(),
+                        kind: JunkKind::AppDataDirectory,
+                        role: PathRole::AppDataDirectory,
                         target: None,
                         exact: false,
                         advanced: false,
                         match_reason: format!(
-                            "Empty shared publisher folder under AppData for {}; review before deleting.",
+                            "AppData folder under publisher {} for {}.",
+                            app.publisher.as_deref().unwrap_or_default(),
                             app.display_name
                         ),
                     });
-                    continue;
                 }
-                for (child_path, child_key) in children.iter() {
-                    if variants.contains(child_key) {
-                        found.push(ScannedPath {
-                            app_index,
-                            path: child_path.clone(),
-                            kind: JunkKind::AppDataDirectory,
-                            role: PathRole::AppDataDirectory,
-                            target: None,
-                            exact: false,
-                            advanced: false,
-                            match_reason: format!(
-                                "AppData folder under publisher {} for {}.",
-                                app.publisher.as_deref().unwrap_or_default(),
-                                app.display_name
-                            ),
-                        });
-                    }
-                }
-                continue;
             }
-            if variants.contains(leaf_key) {
-                found.push(ScannedPath {
-                    app_index,
-                    path: path.clone(),
-                    kind: JunkKind::AppDataDirectory,
-                    role: PathRole::AppDataDirectory,
-                    target: None,
-                    exact: false,
-                    advanced: false,
-                    match_reason: format!("AppData folder name matches {}.", app.display_name),
-                });
-            }
+            continue;
         }
+        found.push(ScannedPath {
+            app_index,
+            path: path.clone(),
+            kind: JunkKind::AppDataDirectory,
+            role: PathRole::AppDataDirectory,
+            target: None,
+            exact: false,
+            advanced: false,
+            match_reason: format!("AppData folder name matches {}.", app.display_name),
+        });
     }
 }
 
@@ -865,12 +874,13 @@ impl ShortcutSnapshot {
 
 fn collect_shortcuts(
     snapshot: &ShortcutSnapshot,
+    names: &AppNames,
     app: &AppEntry,
     app_index: usize,
     failures: &mut Vec<JunkFailure>,
     found: &mut Vec<ScannedPath>,
 ) {
-    let variants = name_variants(app);
+    let variants = &names.variants;
     for link in &snapshot.links {
         let target = match &link.target {
             Ok(target) => Some(target.clone()),
@@ -1052,22 +1062,40 @@ fn xml_tag(text: &str, tag: &str) -> Option<String> {
     Some(decode_xml_entities(text[start..end].trim()))
 }
 
-pub(super) fn name_variants(app: &AppEntry) -> Vec<String> {
-    let mut variants = app_name_variants(&app.display_name);
-    if let Some(publisher) = &app.publisher {
-        let publisher = normalize_name_key(publisher);
-        if !publisher.is_empty() {
-            variants.push(publisher.clone());
-            variants.push(normalize_name_key(&format!(
-                "{} {}",
-                app.display_name, publisher
-            )));
+struct AppNames {
+    variants: Vec<String>,
+    display_variants: Vec<String>,
+    publisher: Option<String>,
+}
+
+impl AppNames {
+    fn new(app: &AppEntry) -> Self {
+        let display_variants = app_name_variants(&app.display_name);
+        debug_assert!(display_variants.windows(2).all(|pair| pair[0] <= pair[1]));
+        let mut variants = display_variants.clone();
+        let publisher = app.publisher.as_deref().map(normalize_name_key);
+        if let Some(publisher) = &publisher {
+            if !publisher.is_empty() {
+                variants.push(publisher.clone());
+                variants.push(normalize_name_key(&format!(
+                    "{} {}",
+                    app.display_name, publisher
+                )));
+            }
+        }
+        variants.retain(|variant| !variant.is_empty());
+        variants.sort();
+        variants.dedup();
+        Self {
+            variants,
+            display_variants,
+            publisher,
         }
     }
-    variants.retain(|variant| !variant.is_empty());
-    variants.sort();
-    variants.dedup();
-    variants
+}
+
+pub(super) fn name_variants(app: &AppEntry) -> Vec<String> {
+    AppNames::new(app).variants
 }
 
 fn target_belongs_to(target: &Path, app: &AppEntry) -> bool {
@@ -1172,6 +1200,7 @@ mod tests {
         collect_appdata(
             &snapshot,
             &app,
+            &AppNames::new(&app),
             0,
             &mut children,
             &mut found,
@@ -1205,6 +1234,7 @@ mod tests {
         collect_appdata(
             &snapshot,
             &app,
+            &AppNames::new(&app),
             0,
             &mut children,
             &mut found,
@@ -1247,6 +1277,7 @@ mod tests {
         collect_appdata(
             &snapshot,
             &named,
+            &AppNames::new(&named),
             0,
             &mut children,
             &mut found,
@@ -1289,6 +1320,7 @@ mod tests {
         collect_appdata(
             &snapshot,
             &app,
+            &AppNames::new(&app),
             0,
             &mut children,
             &mut found,
@@ -1329,6 +1361,7 @@ mod tests {
         collect_appdata(
             &snapshot,
             &app,
+            &AppNames::new(&app),
             0,
             &mut children,
             &mut found,

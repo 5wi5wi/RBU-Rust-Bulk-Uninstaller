@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, HashMap};
+#[cfg(test)]
 use std::path::Path;
 
 use crate::model::{AppEntry, AppSource, Architecture, InstallerType};
@@ -6,6 +7,8 @@ use crate::ports::{RegistryHive, RegistryKey};
 use crate::util::{
     exe_path_from_command, is_launcher_protocol, normalize_name_key, normalize_path_key,
 };
+
+type RegistrationIdentity = (RegistryHive, Option<crate::ports::RegistryView>, String);
 
 /// Merge applications that describe the same installation.
 ///
@@ -32,19 +35,33 @@ pub fn dedupe(apps: Vec<AppEntry>) -> Vec<AppEntry> {
             )
         })
         .collect();
-    let mergeable_locations: Vec<Option<String>> = apps
+    let location_keys: Vec<Option<String>> = apps
         .iter()
-        .map(|app| app.install_location.as_deref().and_then(mergeable_location))
+        .map(|app| app.install_location.as_deref().map(normalize_path_key))
+        .collect();
+    let mergeable_locations: Vec<Option<&str>> = location_keys
+        .iter()
+        .map(|key| key.as_deref().and_then(mergeable_location_key))
+        .collect();
+    let product_codes: Vec<Option<String>> = apps.iter().map(msi_product_code).collect();
+    let registrations: Vec<Option<RegistrationIdentity>> = apps
+        .iter()
+        .map(|app| {
+            app.registry_key
+                .as_ref()
+                .map(RegistryKey::registration_identity)
+        })
         .collect();
 
     let mut groups = {
         let mut groups = UnionFind::new(apps.len());
-        let mut product_codes: HashMap<String, usize> = HashMap::with_capacity(apps.len());
+        let mut product_code_index: HashMap<&str, usize> = HashMap::with_capacity(apps.len());
         let mut locations: HashMap<(&str, &str), usize> = HashMap::with_capacity(apps.len());
         let mut identities: HashMap<(&str, &str, &str), usize> = HashMap::with_capacity(apps.len());
-        let mut uninstallers: HashMap<(String, String), usize> = HashMap::with_capacity(apps.len());
+        let mut uninstallers: HashMap<(&str, String), usize> = HashMap::with_capacity(apps.len());
         let mut name_versions: HashMap<(&str, &str), Vec<usize>> = HashMap::new();
-        let mut registrations = HashMap::with_capacity(apps.len());
+        let mut registration_index: HashMap<&RegistrationIdentity, usize> =
+            HashMap::with_capacity(apps.len());
 
         for (index, app) in apps.iter().enumerate() {
             // Windows Features and updates are identified by their own Windows
@@ -53,8 +70,8 @@ pub fn dedupe(apps: Vec<AppEntry>) -> Vec<AppEntry> {
             if app.source.is_windows_component() {
                 continue;
             }
-            if let Some(key) = app.registry_key.as_ref() {
-                match registrations.entry(key.registration_identity()) {
+            if let Some(registration) = registrations[index].as_ref() {
+                match registration_index.entry(registration) {
                     std::collections::hash_map::Entry::Occupied(entry) => {
                         groups.union(index, *entry.get());
                     }
@@ -63,8 +80,8 @@ pub fn dedupe(apps: Vec<AppEntry>) -> Vec<AppEntry> {
                     }
                 }
             }
-            if let Some(code) = msi_product_code(app) {
-                match product_codes.entry(code) {
+            if let Some(code) = product_codes[index].as_deref() {
+                match product_code_index.entry(code) {
                     std::collections::hash_map::Entry::Occupied(entry) => {
                         groups.union(index, *entry.get());
                     }
@@ -74,8 +91,8 @@ pub fn dedupe(apps: Vec<AppEntry>) -> Vec<AppEntry> {
                 }
             }
 
-            if let Some(location) = mergeable_locations[index].as_deref() {
-                match locations.entry((location, &keys[index].0)) {
+            if let Some(location) = mergeable_locations[index] {
+                match locations.entry((location, keys[index].0.as_str())) {
                     std::collections::hash_map::Entry::Occupied(entry) => {
                         groups.union(index, *entry.get());
                     }
@@ -97,7 +114,7 @@ pub fn dedupe(apps: Vec<AppEntry>) -> Vec<AppEntry> {
                 }
             }
             if let (false, Some(path)) = (name.is_empty(), uninstaller_identity(app)) {
-                match uninstallers.entry((name.clone(), path)) {
+                match uninstallers.entry((name.as_str(), path)) {
                     std::collections::hash_map::Entry::Occupied(entry) => {
                         groups.union(index, *entry.get());
                     }
@@ -126,8 +143,8 @@ pub fn dedupe(apps: Vec<AppEntry>) -> Vec<AppEntry> {
                 for &right in &indexes[position + 1..] {
                     if (apps[left].source.is_game() || apps[right].source.is_game())
                         && locations_compatible(
-                            mergeable_locations[left].as_deref(),
-                            mergeable_locations[right].as_deref(),
+                            mergeable_locations[left],
+                            mergeable_locations[right],
                         )
                     {
                         groups.union(left, right);
@@ -138,24 +155,38 @@ pub fn dedupe(apps: Vec<AppEntry>) -> Vec<AppEntry> {
         groups
     };
 
-    let mut buckets: BTreeMap<usize, Vec<AppEntry>> = BTreeMap::new();
+    let mut buckets: BTreeMap<usize, Vec<(usize, AppEntry)>> = BTreeMap::new();
     for (index, app) in apps.into_iter().enumerate() {
-        buckets.entry(groups.find(index)).or_default().push(app);
+        buckets
+            .entry(groups.find(index))
+            .or_default()
+            .push((index, app));
     }
     // Check whole components, not just the two rows that produced an edge.
     // A row with unknown architecture/path must not bridge incompatible installs.
     let mut result = Vec::new();
-    for mut rows in buckets.into_values() {
-        if rows.len() == 1 || !compatible_group(&rows) {
-            result.append(&mut rows);
+    for rows in buckets.into_values() {
+        if rows.len() == 1
+            || !compatible_group(&rows, &location_keys, &product_codes, &registrations)
+        {
+            result.extend(rows.into_iter().map(|(_, app)| app));
         } else {
-            result.push(merge_group(rows));
+            let same_msi = rows
+                .iter()
+                .all(|(index, _)| product_codes[*index].is_some());
+            let group = rows.into_iter().map(|(_, app)| app).collect();
+            result.push(merge_group(group, same_msi));
         }
     }
     result
 }
 
-fn compatible_group(rows: &[AppEntry]) -> bool {
+fn compatible_group(
+    rows: &[(usize, AppEntry)],
+    location_keys: &[Option<String>],
+    product_codes: &[Option<String>],
+    registrations: &[Option<RegistrationIdentity>],
+) -> bool {
     fn consistent<T: PartialEq>(mut values: impl Iterator<Item = T>) -> bool {
         let Some(first) = values.next() else {
             return true;
@@ -164,59 +195,68 @@ fn compatible_group(rows: &[AppEntry]) -> bool {
     }
     if !consistent(
         rows.iter()
-            .filter_map(|a| a.install_location.as_deref().map(normalize_path_key)),
+            .filter_map(|(index, _)| location_keys[*index].as_deref()),
     ) || !consistent(
         rows.iter()
+            .map(|(_, app)| app)
             .map(registration_architecture)
             .filter(|a| *a != Architecture::Neutral),
-    ) || !consistent(rows.iter().filter_map(msi_product_code))
-    {
+    ) || !consistent(
+        rows.iter()
+            .filter_map(|(index, _)| product_codes[*index].as_deref()),
+    ) {
         return false;
     }
     // Hidden MSI records may describe the payload of a visible Burn bundle.
     // They can restrict safety but never supply its commands or registration.
-    let visible = rows.iter().filter(|a| !a.is_system_component);
-    if !consistent_registrations(visible.clone().filter_map(|a| a.registry_key.as_ref()))
-        || !consistent_registrations(
-            rows.iter()
-                .filter(|a| a.is_system_component)
-                .filter_map(|a| a.registry_key.as_ref()),
-        )
-    {
+    let visible = rows.iter().filter(|(_, a)| !a.is_system_component);
+    if !consistent_registrations(
+        visible
+            .clone()
+            .filter_map(|(index, _)| registrations[*index].as_ref()),
+    ) || !consistent_registrations(
+        rows.iter()
+            .filter(|(_, a)| a.is_system_component)
+            .filter_map(|(index, _)| registrations[*index].as_ref()),
+    ) {
         return false;
     }
     let defined = |s: &str| !s.trim().is_empty();
     if !consistent(
         visible
             .clone()
-            .filter_map(|a| a.publisher.as_deref())
+            .filter_map(|(_, app)| app.publisher.as_deref())
             .filter(|s| defined(s))
             .map(normalize_name_key),
     ) || !consistent(
         visible
             .clone()
-            .filter_map(|a| a.version.as_deref())
+            .filter_map(|(_, app)| app.version.as_deref())
             .filter(|s| defined(s))
             .map(str::trim),
     ) {
         return false;
     }
-    if rows.iter().all(|a| msi_product_code(a).is_some()) {
+    if rows
+        .iter()
+        .all(|(index, _)| product_codes[*index].is_some())
+    {
         return true;
     }
-    let executable = visible.filter(|a| {
-        a.uninstaller_command()
+    let executable = visible.filter(|(_, app)| {
+        app.uninstaller_command()
             .is_some_and(|s| !crate::util::is_launcher_protocol(s))
     });
-    consistent(executable.map(|a| (&a.uninstall_string, &a.quiet_uninstall_string)))
+    consistent(executable.map(|(_, app)| (&app.uninstall_string, &app.quiet_uninstall_string)))
 }
 
-fn consistent_registrations<'a>(mut keys: impl Iterator<Item = &'a RegistryKey>) -> bool {
-    let Some(first) = keys.next() else {
+fn consistent_registrations<'a>(
+    mut registrations: impl Iterator<Item = &'a RegistrationIdentity>,
+) -> bool {
+    let Some(first) = registrations.next() else {
         return true;
     };
-    let first = first.registration_identity();
-    keys.all(|key| key.registration_identity() == first)
+    registrations.all(|registration| registration == first)
 }
 
 /// HKCU registrations share one physical key across WOW64 views, so a
@@ -233,8 +273,7 @@ fn registration_architecture(app: &AppEntry) -> Architecture {
     }
 }
 
-fn merge_group(mut group: Vec<AppEntry>) -> AppEntry {
-    let same_msi = group.iter().all(|a| msi_product_code(a).is_some());
+fn merge_group(mut group: Vec<AppEntry>, same_msi: bool) -> AppEntry {
     group.sort_by(|a, b| {
         // A visible, user-facing entry is the app's primary identity. Hidden
         // SystemComponent/update registrations only enrich it with metadata.
@@ -366,8 +405,13 @@ fn source_priority(source: AppSource) -> u8 {
     }
 }
 
+#[cfg(test)]
 fn mergeable_location(path: &Path) -> Option<String> {
     let key = normalize_path_key(path);
+    mergeable_location_key(&key).map(str::to_owned)
+}
+
+fn mergeable_location_key(key: &str) -> Option<&str> {
     const GENERIC_LOCATIONS: [&str; 6] = [
         r"c:\windows",
         r"c:\programdata",
@@ -376,7 +420,7 @@ fn mergeable_location(path: &Path) -> Option<String> {
         r"c:\users",
         r"c:\users\public",
     ];
-    if GENERIC_LOCATIONS.contains(&key.as_str()) {
+    if GENERIC_LOCATIONS.contains(&key) {
         return None;
     }
     let named_components = key
@@ -388,7 +432,7 @@ fn mergeable_location(path: &Path) -> Option<String> {
 
 fn uninstaller_identity(app: &AppEntry) -> Option<String> {
     let command = app.uninstaller_command()?;
-    if command.to_ascii_lowercase().contains("msiexec") || is_launcher_protocol(command) {
+    if contains_ascii_case_insensitive(command, "msiexec") || is_launcher_protocol(command) {
         return None;
     }
     let path = exe_path_from_command(command)?;
@@ -417,8 +461,17 @@ fn msi_product_code(app: &AppEntry) -> Option<String> {
     app.uninstall_string
         .iter()
         .chain(app.quiet_uninstall_string.iter())
-        .filter(|command| command.to_ascii_lowercase().contains("msiexec"))
+        .filter(|command| contains_ascii_case_insensitive(command, "msiexec"))
         .find_map(|command| find_braced_guid(command))
+}
+
+fn contains_ascii_case_insensitive(value: &str, needle: &str) -> bool {
+    let needle = needle.as_bytes();
+    !needle.is_empty()
+        && value
+            .as_bytes()
+            .windows(needle.len())
+            .any(|window| window.eq_ignore_ascii_case(needle))
 }
 
 fn find_braced_guid(value: &str) -> Option<String> {
@@ -493,7 +546,7 @@ mod tests {
             (declared.clone(), estimated.clone()),
             (estimated, declared.clone()),
         ] {
-            let merged = super::merge_group(vec![a, b]);
+            let merged = super::merge_group(vec![a, b], false);
             assert_eq!(merged.install_date, declared.install_date);
             assert!(!merged.install_date_estimated);
         }
@@ -505,7 +558,7 @@ mod tests {
         let mut second = app("msi:1", "Example", AppSource::Msi);
         second.provider_icon = Some(r"C:\Windows\Installer\example.ico".into());
 
-        let merged = super::merge_group(vec![first, second]);
+        let merged = super::merge_group(vec![first, second], false);
 
         assert_eq!(
             merged.provider_icon.as_deref(),

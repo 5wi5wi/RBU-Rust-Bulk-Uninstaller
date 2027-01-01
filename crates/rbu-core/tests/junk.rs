@@ -2612,4 +2612,97 @@ mod quarantine_cleanup {
         let legacy_json = serde_json::to_string(&report).unwrap();
         assert!(!legacy_json.contains("quarantine_directory"));
     }
+
+    #[test]
+    fn golden_leftover_candidates_and_safety_classifications() {
+        let (_temp, paths, app, fs, registry, shortcuts, install) = fixture();
+        let expected_appdata = paths.appdata.as_ref().unwrap().join("Acme Editor");
+        let expected_shortcut = paths
+            .start_menu_user
+            .as_ref()
+            .unwrap()
+            .join("Acme Editor.lnk");
+        let expected_key = RegistryKey::new(
+            RegistryHive::Hkcu,
+            RegistryView::Native64,
+            r"Software\Microsoft\Windows\CurrentVersion\Uninstall\AcmeEditor",
+        );
+        let scanner = JunkScanner::new(fs, registry, shortcuts, paths);
+        let report = scanner.scan(std::slice::from_ref(&app), &[]);
+        assert!(report.failures.is_empty(), "{:?}", report.failures);
+        let rows: Vec<_> = report
+            .candidates
+            .iter()
+            .map(|candidate| {
+                (
+                    candidate.kind,
+                    candidate.path.clone(),
+                    candidate.registry_key.clone(),
+                    candidate.confidence,
+                    candidate.selected_by_default,
+                    candidate.requires_review,
+                    candidate.hard_blocked,
+                    candidate.exact_auto_select,
+                    candidate.manual_only,
+                    candidate.reasons.clone(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            rows,
+            vec![
+                (
+                    JunkKind::InstallDirectory,
+                    Some(install),
+                    None,
+                    ConfidenceLevel::VeryGood,
+                    true,
+                    false,
+                    false,
+                    true,
+                    false,
+                    vec!["exact install location of removed app".to_string()],
+                ),
+                (
+                    JunkKind::UninstallRegistryKey,
+                    None,
+                    Some(expected_key),
+                    ConfidenceLevel::VeryGood,
+                    true,
+                    false,
+                    false,
+                    true,
+                    false,
+                    vec!["exact uninstall registry key of removed app".to_string()],
+                ),
+                (
+                    JunkKind::AppDataDirectory,
+                    Some(expected_appdata),
+                    None,
+                    ConfidenceLevel::Good,
+                    false,
+                    true,
+                    false,
+                    false,
+                    false,
+                    vec![
+                        "Folder name matches the app.".to_string(),
+                        "May contain settings or personal data.".to_string(),
+                    ],
+                ),
+                (
+                    JunkKind::StartMenuShortcut,
+                    Some(expected_shortcut),
+                    None,
+                    ConfidenceLevel::Good,
+                    true,
+                    false,
+                    false,
+                    true,
+                    false,
+                    vec!["shortcut target is inside the removed install location".to_string()],
+                ),
+            ]
+        );
+    }
 }

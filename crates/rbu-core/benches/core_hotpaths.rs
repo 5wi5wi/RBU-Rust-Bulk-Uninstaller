@@ -11,13 +11,16 @@ use criterion::{criterion_group, criterion_main, BatchSize, Criterion};
 use rbu_core::command::parse_command;
 use rbu_core::dedupe::dedupe;
 use rbu_core::heuristics::InstallerHeuristics;
+use rbu_core::junk::JunkScanner;
 use rbu_core::model::{AppEntry, AppSource};
 use rbu_core::paths::SystemPaths;
 use rbu_core::ports::{
-    DirEntryInfo, DirEntryMeta, FileSystem, RealFileSystem, RegistryHive, RegistryKey, RegistryView,
+    AppProvider, DirEntryInfo, DirEntryMeta, FileSystem, RealFileSystem, RegistryData,
+    RegistryError, RegistryHive, RegistryKey, RegistryReader, RegistryValue, RegistryValueKind,
+    RegistryView, ShortcutError, ShortcutResolver,
 };
 use rbu_core::providers::steam_vdf;
-use rbu_core::providers::OrphanScanner;
+use rbu_core::providers::{OrphanScanner, RegistryAppProvider};
 use rbu_core::safety::{PathRole, RegistryRole, SafetyEngine};
 use rbu_core::util::{normalize_name_key, normalize_path_key, path_is_within, InstallOwnerIndex};
 use rbu_core::ProgramFilesScanner;
@@ -473,6 +476,164 @@ fn bench_mocked_leftovers(c: &mut Criterion) {
     }
 }
 
+struct EmptyRegistry;
+
+impl RegistryReader for EmptyRegistry {
+    fn subkeys(&self, _key: &RegistryKey) -> Result<Vec<String>, RegistryError> {
+        Err(RegistryError::new(2, "not found"))
+    }
+
+    fn values(
+        &self,
+        _key: &RegistryKey,
+    ) -> Result<Vec<rbu_core::ports::RegistryValue>, RegistryError> {
+        Err(RegistryError::new(2, "not found"))
+    }
+}
+
+struct EmptyShortcuts;
+
+impl ShortcutResolver for EmptyShortcuts {
+    fn resolve(&self, _shortcut: &Path) -> Result<PathBuf, ShortcutError> {
+        Err(ShortcutError::new(1, "no shortcut"))
+    }
+}
+
+fn junk_fixture(count: usize) -> (Arc<BenchFs>, SystemPaths, Vec<AppEntry>) {
+    let root = PathBuf::from(r"C:\BenchRbu");
+    let paths = SystemPaths::for_test(&root);
+    let mut fs = BenchFs::new();
+    for root in [
+        &paths.program_files,
+        &paths.local_appdata,
+        &paths.appdata,
+        &paths.program_data,
+        &paths.public_root,
+        &paths.user_profile,
+        &paths.start_menu_user,
+        &paths.start_menu_common,
+        &paths.desktop_user,
+        &paths.desktop_public,
+        &paths.documents,
+    ]
+    .into_iter()
+    .flatten()
+    {
+        fs.ensure_dir(root);
+    }
+    let mut uninstalled = Vec::with_capacity(count);
+    for index in 0..count {
+        let name = format!("Unclaimed App {index:04}");
+        let install = paths.program_files.as_ref().unwrap().join(&name);
+        fs.ensure_dir(&install);
+        fs.add_file(&install.join("app.exe"), vec![b'M'; 2048]);
+        let data = paths.local_appdata.as_ref().unwrap().join(&name);
+        fs.ensure_dir(&data);
+        fs.add_file(&data.join("settings.bin"), vec![b'D'; 1024]);
+        let mut app = AppEntry::new(format!("bench:junk:{index}"), name, AppSource::Registry);
+        app.publisher = Some(format!("Publisher {}", index % 73));
+        app.install_location = Some(install);
+        uninstalled.push(app);
+    }
+    (Arc::new(fs), paths, uninstalled)
+}
+
+fn bench_mocked_junk_scanner(c: &mut Criterion) {
+    for count in [100usize, 500] {
+        let (fs, paths, uninstalled) = junk_fixture(count);
+        let scanner =
+            JunkScanner::new(fs, Arc::new(EmptyRegistry), Arc::new(EmptyShortcuts), paths);
+        c.bench_function(&format!("junk_scan_{count}_apps_moderate"), |b| {
+            b.iter(|| black_box(scanner.scan(black_box(&uninstalled), &[]).candidates.len()));
+        });
+    }
+}
+
+#[derive(Default)]
+struct BenchRegistry {
+    values: HashMap<RegistryKey, Vec<RegistryValue>>,
+}
+
+impl RegistryReader for BenchRegistry {
+    fn subkeys(&self, key: &RegistryKey) -> Result<Vec<String>, RegistryError> {
+        let prefix = format!("{}\\", key.path.to_lowercase());
+        let mut names = Vec::new();
+        for candidate in self.values.keys() {
+            if candidate.hive != key.hive || candidate.view != key.view {
+                continue;
+            }
+            let path = candidate.path.to_lowercase();
+            if let Some(rest) = path.strip_prefix(&prefix) {
+                if !rest.is_empty() && !rest.contains('\\') {
+                    names.push(candidate.path.rsplit('\\').next().unwrap().to_string());
+                }
+            }
+        }
+        names.sort();
+        Ok(names)
+    }
+
+    fn values(&self, key: &RegistryKey) -> Result<Vec<RegistryValue>, RegistryError> {
+        self.values
+            .get(key)
+            .cloned()
+            .ok_or_else(|| RegistryError::new(2, "not found"))
+    }
+}
+
+fn registry_fixture(count: usize) -> BenchRegistry {
+    let root = RegistryKey::new(
+        RegistryHive::Hkcu,
+        RegistryView::Native64,
+        r"Software\Microsoft\Windows\CurrentVersion\Uninstall",
+    );
+    let mut registry = BenchRegistry::default();
+    for index in 0..count {
+        let name = format!("Bench App {index:04}");
+        let location = format!(r"C:\Program Files\Vendor {}\App{index:04}", index % 73);
+        let version = format!("{}.{}.{}", index % 11, index % 7, index % 5);
+        let value = |name: &str, data: &str| {
+            RegistryValue::new(
+                name,
+                RegistryValueKind::String,
+                RegistryData::String(data.to_string()),
+            )
+        };
+        let key = root.child(&format!("Bench{index:04}"));
+        let values = vec![
+            value("DisplayName", &name),
+            value("Publisher", &format!("Publisher {}", index % 73)),
+            value("DisplayVersion", &version),
+            value("InstallLocation", &location),
+            value(
+                "UninstallString",
+                &format!(r#""{location}\uninstall.exe" /S"#),
+            ),
+            value(
+                "QuietUninstallString",
+                &format!(r#""{location}\uninstall.exe" /S /Q"#),
+            ),
+            value("InstallDate", "20260101"),
+            value("DisplayIcon", &format!(r#"{location}\app.exe,0"#)),
+            value("EstimatedSize", "1024"),
+            value("InstallSource", r"C:\Installers"),
+            value("Comments", "benchmark entry"),
+            value("URLInfoAbout", "https://example.invalid"),
+        ];
+        registry.values.insert(key, values);
+    }
+    registry
+}
+
+fn bench_mocked_registry_provider(c: &mut Criterion) {
+    for count in [100usize, 500] {
+        let provider = RegistryAppProvider::new(Arc::new(registry_fixture(count)));
+        c.bench_function(&format!("registry_discover_{count}_entries"), |b| {
+            b.iter(|| black_box(provider.discover().expect("discovery fixture").len()));
+        });
+    }
+}
+
 type OwnerTriple = (String, String, Option<PathBuf>);
 
 fn owner_fixture(count: usize) -> (Vec<OwnerTriple>, InstallOwnerIndex, Vec<String>) {
@@ -531,6 +692,8 @@ criterion_group!(
     bench_junk_safety,
     bench_mocked_discovery,
     bench_mocked_leftovers,
+    bench_mocked_junk_scanner,
+    bench_mocked_registry_provider,
     bench_mocked_startup_matching
 );
 criterion_main!(hotpaths);
