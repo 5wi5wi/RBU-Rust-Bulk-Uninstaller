@@ -18,6 +18,19 @@
     <a href="https://www.rust-lang.org/"><img src="https://img.shields.io/badge/Built_with-Rust-000000?style=for-the-badge&amp;logo=rust&amp;logoColor=white" alt="Built with Rust"></a>
     <a href="https://rustyard.store/apps/rbu/"><img src="https://rustyard.store/badge.svg" alt="Listed on Rustyard" height="28"></a>
   </p>
+  <p>
+    <strong>English</strong> ·
+    <a href="docs/readme/README.uk.md">Українська</a> ·
+    <a href="docs/readme/README.zh-CN.md">简体中文</a> ·
+    <a href="docs/readme/README.tr.md">Türkçe</a> ·
+    <a href="docs/readme/README.hi.md">हिन्दी</a> ·
+    <a href="docs/readme/README.es.md">Español</a> ·
+    <a href="docs/readme/README.ar.md">العربية</a> ·
+    <a href="docs/readme/README.fr.md">Français</a> ·
+    <a href="docs/readme/README.pt.md">Português</a> ·
+    <a href="docs/readme/README.id.md">Bahasa Indonesia</a> ·
+    <a href="docs/readme/README.ru.md">Русский</a>
+  </p>
   <!-- Pending listings: uncomment each line once the package is live.
     <img src="https://img.shields.io/badge/Scoop-RBU-2f81f7?style=for-the-badge" alt="Scoop">
     <img src="https://img.shields.io/badge/WinGet-RBU-0078D4?style=for-the-badge" alt="WinGet">
@@ -37,25 +50,35 @@ RBU is an independent, clean-room Rust rewrite of [Bulk Crap Uninstaller (BCU)](
 | --- | --- |
 | ![RBU Dark Theme](assets/screenshot-dark.png) | ![RBU Light Theme](assets/screenshot-light.png) |
 
+<details>
+<summary>More screens (Startup Manager, Leftovers, Settings)</summary>
+
+| Startup Manager | Wizard Leftovers | Settings |
+| --- | --- | --- |
+| ![Startup Manager](assets/screenshot-startup-dark.png) | ![Wizard Leftovers](assets/screenshot-leftovers-dark.png) | ![Settings](assets/screenshot-settings-dark.png) |
+
+</details>
+
 ### RBU vs BCU comparison
 
 https://github.com/user-attachments/assets/6d4133b4-62cc-4216-a092-bf14dd74c99d
 
 ## Highlights
 
-- **14-Source Parallel Discovery:** Scans Registry (HKLM/HKCU 32- and 64-bit), MSI, Microsoft Store/MSIX, Winget, Scoop, Chocolatey, Steam, Epic, GOG, EA App, Ubisoft Connect, orphaned apps and recursive custom portable folders with local Inno Setup uninstaller detection, plus opt-in Windows Optional Features and removable Windows Updates.
-- **Modern 4-Zone Fluent UI:** Redesigned Startup Manager with a 2-column collapsible sidebar, status rails, synced source/scope pills, warning banner, and bidirectional **Boot** ↔ Startup Manager jumps. Applications adds `DRIVES` filtering, freely resizable, drag-and-drop reorderable columns (including `Name` and `Command`), pinned active-filter chips, ranked search with inline highlights and a `shown / total` counter, a grouped virtualized table (flat A–Z by default, with optional `New programs`, `Source`, `Publisher`, `Certificate`, `Install date`, and `Size` grouping), resizable **Disk Footprint** treemap with app icons and hover sync, slide-over **Inspector**, flash-free Dark/Light/System themes, and opt-in Classic BCU row tinting.
-- **11-Language GUI:** Zero-dependency localization with live switching for English, Українська, 简体中文, Türkçe, हिन्दी, Español, العربية, Français, Português, Bahasa Indonesia, and Русский, with system script font fallbacks and Arabic RTL support.
-- **Smart Bulk & Force Uninstall:** Runs interactive installers before quiet ones, supports opt-in parallel non-MSI execution (with serialized MSI), Chromium-aware exit verification, manual **Retry** / **Terminate Hung**, pre/post hooks, and **Force Uninstall** for broken uninstallers. Consistent **Abort** / **Terminate Hung** cancellation reaches Force hooks, removal stages, and AppX removal; Installer Quirks surface in CLI `--dry-run` and the Inspector.
-- **Safe Leftover & Registry Cleanup:** Confidence-scored cleanup (`VeryGood` to `Bad`) for leftover folders, AppData/ProgramData, shortcuts, registry keys, scheduled tasks, dead uninstall entries, and unclaimed Program Files folders, with dedicated `WindowsComponent` guards, Leftovers v2 curated registry roots, reversible quarantine batches for leftover, startup, and registry removals (restore or purge in History or via `rbu quarantine`), SHA-256 authenticated `.reg` backup manifests (tamper/reparse refusal and explicit legacy-backup confirmation), personal-document/save-file review guardrails, and an opt-in elevated delete-on-reboot fallback for locked leftovers.
-- **Fast Triage & Power Tools:** Background signature verification and persistent disk-usage caching, persistent cross-search selection + **Selected Apps** popover, field/regex ranked search, local tags (`Safe`, `Bloatware`, `Caution`), **Target Window** crosshair + `.lnk`/folder drag-and-drop matching, optional per-user Explorer **Uninstall with RBU** context menu, reusable `.rbul` presets and read-only `.bcul` list import (GUI & CLI), Startup Manager with inline toggles, default-browser web search, uninstall history, and SHA-256 verified in-app updates.
+- **11-Language GUI:** Zero-dependency live switching for English, Українська, 简体中文, Türkçe, हिन्दी, Español, العربية, Français, Português, Bahasa Indonesia, and Русский, with script font fallbacks and Arabic RTL support.
+- **14-Source Parallel Discovery:** Registry (HKLM/HKCU 32- and 64-bit), MSI, Store/MSIX, WinGet, Scoop, Chocolatey, Steam, Epic, GOG, EA App, Ubisoft Connect, orphaned apps, and custom portable folders — plus opt-in Windows Features and Updates.
+- **Modern Fluent UI:** Four-zone layout, Startup Manager, grouped virtualized table, disk-footprint treemap, slide-over Inspector, ranked search, and flash-free Dark/Light/System themes.
+- **Smart Bulk & Force Uninstall:** Interactive-first ordering, opt-in parallel non-MSI runs, Chromium-aware exit checks, pre/post hooks, **Retry** / **Terminate Hung**, and **Force Uninstall** for broken uninstallers.
+- **Safe Leftover & Quarantine Cleanup:** Confidence-scored file and registry cleanup with review guardrails, SHA-256 verified quarantine, Recycle Bin fallback, and authenticated `.reg` backups.
+- **Fast Triage & Power Tools:** Signature checks, disk-usage cache, cross-search selection, tags, **Target Window** matching, `.rbul`/`.bcul` presets, Explorer context menu, history, and verified updates.
 
 ## Safety First
 
 Read the [private reporting guidance](SECURITY.md) before sharing sensitive details. For ordinary fixes, see the [contribution guide](CONTRIBUTING.md).
 
 - **Starts unelevated** by design—elevate only when removing all-users apps, HKLM keys, or creating restore points. Opt-in **Settings → General → Always launch as administrator** requests UAC when the GUI opens; cancelling continues unelevated.
-- **Backups & Recycle Bin:** Registry keys are exported to `.reg` backups with SHA-256 authenticated manifests before deletion; tampered, reparse-point, or unverified legacy backups require explicit confirmation. Files go to the Recycle Bin by default.
+- **Same-volume quarantine:** Leftover files and folders on the same volume move to SHA-256 verified quarantine under `%LOCALAPPDATA%\rbu\quarantine`; cross-volume leftovers fall back to the Windows Recycle Bin.
+- **Registry backups:** Registry keys are exported to `.reg` backups with SHA-256 authenticated manifests before deletion; tampered, reparse-point, or unverified legacy backups require explicit confirmation.
 - **Hard guardrails:** System-path denylist, shared-leftover protection, generic-name guards, and strict Force Uninstall blocks for Protected, system, Store/AppX, game-launcher, MSI, and system-root entries.
 - **Memory safety:** `rbu-core`, `rbu-cli`, and `rbu-gui` enforce `#![forbid(unsafe_code)]`; all Win32/WinRT FFI is isolated in `rbu-win32`.
 
@@ -75,7 +98,12 @@ Download the latest release from [GitHub Releases](https://github.com/5wi5wi/RBU
 > [!WARNING]
 > Authenticode signing is optional. Windows SmartScreen may warn about unsigned builds. A checksum detects file changes. Verify provenance with the attestation below.
 
+<details>
+<summary>Maintainer release &amp; signing checklist</summary>
+
 **Maintainers.** Wait for the main branch CI run, including release tests, to pass on the exact candidate commit before creating a new version tag. Protect release tags from edits and deletion in repository rules. A failed release needs a fresh tag if its commit changes. To sign releases, configure `RBU_SIGNING_PFX` (base64 PFX) and `RBU_SIGNING_PASSWORD` as Actions secrets. Set the repository variable `RBU_REQUIRE_SIGNATURE=true` to block unsigned releases. Signing runs only for tags. The publisher checks the tag again and compares every draft asset digest before publication.
+
+</details>
 
 ### Verify release provenance
 
@@ -114,12 +142,6 @@ Open a file, folder, or shortcut directly with `rbu-gui.exe --target-path <path>
 | `Esc` | Cancel **Target Window** or close active modal |
 
 ### CLI
-
-**Signature checks.** GUI background checks and `--verify-signatures` use offline Authenticode verification, including Windows catalogs. The JSON status `valid` excludes revocation checks; the legacy value `valid_offline` is read as `valid`. Add `--verify-revocation` to request Windows chain revocation checks, which may contact certificate authorities. Successful checks report `valid_with_revocation`. `unsigned` means no signature was found, while `unchecked` means no verdict was obtained. Rescan if an inspected executable changes before launch.
-
-**Windows commands.** RBU runs native EXE uninstallers. Bare names resolve only to an EXE in System32 or PATH. WinGet and Chocolatey require their native executables. Scoop installations with only a CMD or PowerShell shim are skipped. BAT, CMD, PS1 and MSI files cannot be launched directly. MSI removals use msiexec.exe. For a trusted custom hook, explicitly name an interpreter EXE and review the command before approving it in the wizard.
-
-**Script migration.** Preview with `--dry-run`, then replace it with `--yes` to authorize `uninstall`, `startup enable/disable/delete`, `dead-registry`, `program-files --remove` or `self-clean`. Missing confirmation exits with code 2 without a prompt. Keep the same mode for both runs. The CLI defaults to `--quiet` and skips apps without a silent command. Use `--interactive` to run the vendor's normal uninstaller. Pipes and `--json` affect only output. Skips return code 3 even during preview. Review the `plan` and cleanup report before running. Windows components need elevation and reboot cleanup also needs administrator rights. Vendor-specific requirements and live locks can still change the outcome.
 
 Plain `.bcul` lists accept at most 4,096 entries. Oversized imports fail as a whole. Supply an exact installed ID when a name is ambiguous. The GUI excludes protected apps from preset selections.
 
@@ -167,7 +189,19 @@ For portable updates, JSON reports `handed_off: true` when the helper starts. Th
 
 **Exit codes:** `0` success · `1` failure/aborted · `2` usage error · `3` partial success · `4` reboot required.
 
-### Reviewing leftovers and restoring startup entries
+<details>
+<summary>CLI technical contract (signature checks, Windows commands, script migration)</summary>
+
+**Signature checks.** GUI background checks and `--verify-signatures` use offline Authenticode verification, including Windows catalogs. The JSON status `valid` excludes revocation checks; the legacy value `valid_offline` is read as `valid`. Add `--verify-revocation` to request Windows chain revocation checks, which may contact certificate authorities. Successful checks report `valid_with_revocation`. `unsigned` means no signature was found, while `unchecked` means no verdict was obtained. Rescan if an inspected executable changes before launch.
+
+**Windows commands.** RBU runs native EXE uninstallers. Bare names resolve only to an EXE in System32 or PATH. WinGet and Chocolatey require their native executables. Scoop installations with only a CMD or PowerShell shim are skipped. BAT, CMD, PS1 and MSI files cannot be launched directly. MSI removals use msiexec.exe. For a trusted custom hook, explicitly name an interpreter EXE and review the command before approving it in the wizard.
+
+**Script migration.** Preview with `--dry-run`, then replace it with `--yes` to authorize `uninstall`, `startup enable/disable/delete`, `dead-registry`, `program-files --remove` or `self-clean`. Missing confirmation exits with code 2 without a prompt. Keep the same mode for both runs. The CLI defaults to `--quiet` and skips apps without a silent command. Use `--interactive` to run the vendor's normal uninstaller. Pipes and `--json` affect only output. Skips return code 3 even during preview. Review the `plan` and cleanup report before running. Windows components need elevation and reboot cleanup also needs administrator rights. Vendor-specific requirements and live locks can still change the outcome.
+
+</details>
+
+<details>
+<summary>Reviewing leftovers &amp; restoring startup backups</summary>
 
 Use the leftover finder to search by application name after the app is gone.
 Clear a checkbox to keep a specific file. RBU skips folders it cannot fully
@@ -189,6 +223,8 @@ has an `entry.txt` with the original location and enabled state.
 - For a Startup file, copy `item.bin` back to the exact path in `entry.txt`,
   including the disabled suffix if present.
 
+</details>
+
 ## Building from Source
 
 Requires Windows 10/11, Rust 1.92+ (MSVC), Visual Studio 2022 C++ Build Tools + Windows SDK, and PowerShell. Installer builds download a portable copy of Inno Setup 6.7.1 and verify the pinned SHA-256 before extraction.
@@ -208,7 +244,8 @@ Use the same target for compilation and packaging. For ARM64 replace `x86_64` wi
 .\scripts\build-installer.ps1 -Target x86_64-pc-windows-msvc -SourceDir .\target\x86_64-pc-windows-msvc\release
 ```
 
-### Frame measurements
+<details>
+<summary>Frame measurements</summary>
 
 Run the two 5,000-entry probes independently in the Windows test profile. Each records the median of 12 headless egui frames after warm-up. Measure the peak working set of each test executable separately. Results include layout and shape preparation, excluding GPU presentation.
 
@@ -218,6 +255,8 @@ cargo test --workspace --locked frame_probe_log_5000 -- --ignored --nocapture --
 ```
 
 The live log displays the latest 1,024 messages. Copy log exports the entire run.
+
+</details>
 
 ---
 
