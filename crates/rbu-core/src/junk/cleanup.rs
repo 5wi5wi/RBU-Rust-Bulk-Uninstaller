@@ -1032,6 +1032,10 @@ impl CleanupEngine {
                 }
                 Err(error) => error,
             };
+            if outcome.code == RemoveError::RECYCLE_REFUSED {
+                report.results.push(failed(candidate, outcome.to_string()));
+                continue;
+            }
             if outcome.is_not_found() && self.safely_absent(path) {
                 report.results.push(cleaned(candidate, "already absent"));
                 continue;

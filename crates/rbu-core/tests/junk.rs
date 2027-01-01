@@ -2416,6 +2416,79 @@ mod quarantine_cleanup {
     }
 
     #[test]
+    fn f07_cross_volume_refusal_keeps_original_without_history_or_retry() {
+        struct RefusingBin;
+        impl FileRemover for RefusingBin {
+            fn remove(&self, _: &Path, mode: DeleteMode) -> Result<RemoveOutcome, RemoveError> {
+                assert_eq!(mode, DeleteMode::RecycleBin, "unexpected permanent retry");
+                Err(RemoveError::recycle_refused("item too large"))
+            }
+        }
+
+        let (_temp, paths, app, fs, registry, shortcuts, install) = fixture();
+        let marker = install.join("f07.bin");
+        std::fs::write(&marker, b"sentinel").unwrap();
+        let apps = [app];
+        let scan = JunkScanner::new(fs.clone(), registry.clone(), shortcuts, paths.clone())
+            .scan(&apps, &[]);
+        let candidate = scan
+            .candidates
+            .iter()
+            .find(|c| c.path.as_deref() == Some(install.as_path()))
+            .unwrap();
+        let deleter = Arc::new(TestRebootDeleter::default());
+        let engine = CleanupEngine::new(
+            fs,
+            registry,
+            Arc::new(TestRegistryWriter::default()),
+            Arc::new(RefusingBin),
+            Arc::new(rbu_core::ports::RealFileWriter),
+            paths.clone(),
+            CleanupOptions {
+                permanent_fallback: true,
+                delete_on_reboot: true,
+                reviewed_user_data: true,
+                ..CleanupOptions::default()
+            },
+        )
+        .with_quarantine(
+            Arc::new(TestQuarantineMover {
+                behavior: MoverBehavior::CrossVolume,
+            }),
+            Arc::new(TestQuarantinePlatform::default()),
+        )
+        .with_reboot_deleter(deleter.clone());
+        let report = engine.run_reviewed(
+            std::slice::from_ref(candidate),
+            &apps,
+            &[],
+            &[(candidate.id.clone(), CleanupChoice::Whole)]
+                .into_iter()
+                .collect(),
+        );
+        assert_eq!(report.results.len(), 1, "{report:?}");
+        assert_eq!(
+            report.results[0].status,
+            CleanupStatus::Failed,
+            "{report:?}"
+        );
+        assert!(
+            report.results[0].message.contains("item too large"),
+            "{report:?}"
+        );
+        assert!(report.locked_paths.is_empty());
+        assert!(deleter.scheduled.lock().unwrap().is_empty());
+        assert_eq!(std::fs::read(marker).unwrap(), b"sentinel");
+        let store = QuarantineStore::from_local_appdata(paths.local_appdata.as_ref().unwrap());
+        for id in batch_ids(&paths) {
+            assert!(load_manifest(&store.root().join(id))
+                .unwrap()
+                .files
+                .is_empty());
+        }
+    }
+
+    #[test]
     fn cleanup_cross_volume_falls_back_to_recycle_bin_and_records_it() {
         let run = run_cleanup(MoverBehavior::CrossVolume, DeleteMode::RecycleBin, true);
         let report = &run.report;

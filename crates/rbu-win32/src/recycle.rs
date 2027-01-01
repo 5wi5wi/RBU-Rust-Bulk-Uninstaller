@@ -1,4 +1,4 @@
-//! Recycle Bin deletion through `IFileOperation`.
+//! Recycle-only transfers through the Windows Shell.
 
 use std::ffi::c_void;
 use std::io;
@@ -7,7 +7,8 @@ use std::os::windows::io::AsRawHandle;
 use std::path::{Component, Path, PathBuf};
 
 use rbu_core::ports::{DeleteMode, FileRemover, RemoveError, RemoveOutcome};
-use windows::core::{IUnknown, BOOL, PCWSTR};
+use rbu_core::quarantine::FileIdentity;
+use windows::core::PCWSTR;
 use windows::Win32::Foundation::{ERROR_ACCESS_DENIED, GENERIC_READ, HANDLE};
 use windows::Win32::Storage::FileSystem::{
     FileBasicInfo, FileDispositionInfo, SetFileInformationByHandle, DELETE, FILE_BASIC_INFO,
@@ -15,10 +16,12 @@ use windows::Win32::Storage::FileSystem::{
     FILE_INFO_BY_HANDLE_CLASS, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ,
     FILE_SHARE_WRITE, FILE_WRITE_ATTRIBUTES,
 };
-use windows::Win32::System::Com::{CoCreateInstance, IBindCtx, CLSCTX_ALL};
+use windows::Win32::System::Com::{CoTaskMemFree, IBindCtx};
 use windows::Win32::UI::Shell::{
-    FileOperation, IFileOperation, IShellItem, SHCreateItemFromParsingName, FOFX_RECYCLEONDELETE,
-    FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_NOERRORUI, FOF_SILENT,
+    BHID_Transfer, FOLDERID_RecycleBinFolder, IShellItem, ITransferSource,
+    SHCreateItemFromParsingName, SHGetKnownFolderItem, COPYENGINE_E_RECYCLE_BIN_NOT_FOUND,
+    COPYENGINE_E_RECYCLE_FORCE_NUKE, COPYENGINE_E_RECYCLE_PATH_TOO_LONG,
+    COPYENGINE_E_RECYCLE_SIZE_TOO_BIG, KF_FLAG_DEFAULT, SIGDN_FILESYSPATH, TSF_NORMAL,
 };
 
 use crate::com::with_sta;
@@ -53,9 +56,28 @@ impl FileRemover for Win32FileRemover {
             DeleteMode::Permanent => remove_permanent(path),
             DeleteMode::RecycleBin => {
                 let owned = path.to_path_buf();
-                with_sta(move || recycle(&owned)).map_err(to_remove_error)
+                with_sta(move || recycle(&owned)).map_err(recycle_failure)
             }
         }
+    }
+}
+
+fn recycle_failure(error: Win32Error) -> RemoveError {
+    // The copy engine often returns an HRESULT with no message.
+    match windows::core::HRESULT(error.code()) {
+        COPYENGINE_E_RECYCLE_SIZE_TOO_BIG => {
+            RemoveError::recycle_refused("item too large for the Recycle Bin")
+        }
+        COPYENGINE_E_RECYCLE_BIN_NOT_FOUND => {
+            RemoveError::recycle_refused("Recycle Bin unavailable on this volume")
+        }
+        COPYENGINE_E_RECYCLE_PATH_TOO_LONG => {
+            RemoveError::recycle_refused("path too long for the Recycle Bin")
+        }
+        COPYENGINE_E_RECYCLE_FORCE_NUKE => {
+            RemoveError::recycle_refused("Windows requested permanent deletion")
+        }
+        _ => RemoveError::recycle_refused(error),
     }
 }
 
@@ -66,38 +88,44 @@ fn recycle(path: &Path) -> Result<RemoveOutcome, Win32Error> {
             error.message
         ))
     })?;
-    // Pin the drive root and every ancestor without FILE_SHARE_DELETE so no
-    // junction can be swapped into the parent chain while IFileOperation runs.
-    // Release only the target handle because Shell moves the target into
-    // `$Recycle.Bin`.
-    let pins = open_pinned_chain(path).map_err(|error| {
-        Win32Error::Message(format!(
-            "refusing redirected cleanup path: {}",
-            error.message
-        ))
-    })?;
-    let pins = release_target_pin(pins);
+    let pins = open_pinned_chain(path).map_err(|e| Win32Error::Message(e.message))?;
+    let original = identity(
+        pins.last()
+            .ok_or_else(|| Win32Error::Message("missing pinned recycle target".into()))?,
+    )?;
     let wide = to_wide(path);
-    // SAFETY: `wide` is null-terminated and lives for the call. The returned
-    // shell item is reference-counted and owned locally.
-    let item: IShellItem =
-        unsafe { SHCreateItemFromParsingName(PCWSTR(wide.as_ptr()), None::<&IBindCtx>)? };
-    // SAFETY: standard COM activation of the documented FileOperation CLSID.
-    let operation: IFileOperation =
-        unsafe { CoCreateInstance(&FileOperation, None::<&IUnknown>, CLSCTX_ALL)? };
-    let flags =
-        FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_SILENT | FOF_NOERRORUI | FOFX_RECYCLEONDELETE;
-    // SAFETY: `operation` is a live IFileOperation; flags are documented. The
-    // progress sink is optional and null.
-    unsafe {
-        operation.SetOperationFlags(flags)?;
-        operation.DeleteItem(&item, None)?;
-        operation.PerformOperations()?;
-    }
-    // SAFETY: `operation` is still live; the out pointer is valid.
-    let aborted: BOOL = unsafe { operation.GetAnyOperationsAborted()? };
-    drop(pins);
-    finish_recycle(aborted.as_bool(), std::fs::symlink_metadata(path).is_ok())
+    // SAFETY: all interfaces stay in this STA. The path is NUL-terminated
+    // and the source and destination remain alive throughout the transfer.
+    let moved = unsafe {
+        let item: IShellItem =
+            SHCreateItemFromParsingName(PCWSTR(wide.as_ptr()), None::<&IBindCtx>)?;
+        let source: ITransferSource = item
+            .GetParent()?
+            .BindToHandler(None::<&IBindCtx>, &BHID_Transfer)?;
+        let bin: IShellItem =
+            SHGetKnownFolderItem(&FOLDERID_RecycleBinFolder, KF_FLAG_DEFAULT, None)?;
+        // DeleteItem may silently delete permanently when the bin is full.
+        // RecycleItem requests only a recycle transfer and returns its destination.
+        let pins = release_target_pin(pins);
+        let result = source.RecycleItem(&item, &bin, TSF_NORMAL.0 as u32)?;
+        drop(pins);
+        result
+    };
+    // SAFETY: the Shell owns the allocation until it is handed to us.
+    // Copy the UTF-16 path before freeing it once with the COM allocator.
+    let destination = unsafe {
+        use std::os::windows::ffi::OsStringExt;
+        let raw = moved.GetDisplayName(SIGDN_FILESYSPATH)?;
+        if raw.is_null() {
+            return Err(Win32Error::Message(
+                "missing Recycle Bin destination".into(),
+            ));
+        }
+        let path = std::ffi::OsString::from_wide(raw.as_wide());
+        CoTaskMemFree(Some(raw.as_ptr().cast()));
+        PathBuf::from(path)
+    };
+    verify_transfer(path, &destination, original)
 }
 
 /// Keep ancestor pins, but drop the target handle so the Shell can move it.
@@ -106,24 +134,27 @@ fn release_target_pin(mut pins: Vec<std::fs::File>) -> Vec<std::fs::File> {
     pins
 }
 
-/// Decide the outcome once `IFileOperation` has run.
-///
-/// Both failure branches carry `ERROR_ACCESS_DENIED` (5) rather than a
-/// message-only error: an aborted or silently ineffective recycle almost
-/// always means a live process still holds the path, and callers gate the
-/// reboot-delete fallback on `RemoveError::is_sharing_violation`.
-fn finish_recycle(aborted: bool, still_exists: bool) -> Result<RemoveOutcome, Win32Error> {
-    if aborted {
-        return Err(Win32Error::Windows {
-            code: ERROR_ACCESS_DENIED.0 as i32,
-            message: "IFileOperation aborted without recycling the path".into(),
-        });
-    }
-    if still_exists {
-        return Err(Win32Error::Windows {
-            code: ERROR_ACCESS_DENIED.0 as i32,
-            message: "IFileOperation did not remove the path".into(),
-        });
+fn identity(file: &std::fs::File) -> Result<FileIdentity, Win32Error> {
+    crate::quarantine::identity_of(file).map_err(|e| Win32Error::Message(e.to_string()))
+}
+
+fn verify_transfer(
+    source: &Path,
+    destination: &Path,
+    original: FileIdentity,
+) -> Result<RemoveOutcome, Win32Error> {
+    let moved = open_component(
+        destination,
+        ANCESTOR_ACCESS,
+        MUTABLE_SHARE | FILE_SHARE_DELETE.0,
+    )
+    .map_err(|e| Win32Error::Message(e.message))?;
+    if identity(&moved)? != original
+        || !matches!(std::fs::symlink_metadata(source), Err(error) if error.kind() == io::ErrorKind::NotFound)
+    {
+        return Err(Win32Error::Message(
+            "Recycle Bin transfer could not be verified".into(),
+        ));
     }
     Ok(RemoveOutcome::Recycled)
 }
@@ -408,10 +439,6 @@ fn to_io_remove_error(error: std::io::Error) -> RemoveError {
     RemoveError::new(error.raw_os_error().unwrap_or(0), error.to_string())
 }
 
-fn to_remove_error(error: Win32Error) -> RemoveError {
-    RemoveError::new(error.code(), error.to_string())
-}
-
 fn to_wide(path: &Path) -> Vec<u16> {
     use std::os::windows::ffi::OsStrExt;
     path.as_os_str()
@@ -423,14 +450,6 @@ fn to_wide(path: &Path) -> Vec<u16> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn recycle_flags_include_undo_and_recycle_only() {
-        let flags =
-            FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_SILENT | FOF_NOERRORUI | FOFX_RECYCLEONDELETE;
-        assert!(flags.contains(FOF_ALLOWUNDO));
-        assert!(flags.contains(FOFX_RECYCLEONDELETE));
-    }
 
     /// Junctions need no elevation, unlike symlinks, so this test runs anywhere.
     fn create_junction(link: &Path, target: &Path) -> bool {
@@ -588,52 +607,50 @@ mod tests {
     }
 
     #[test]
-    fn finish_recycle_aborted_is_a_sharing_violation() {
-        let error = finish_recycle(true, false).expect_err("aborted recycle must fail");
-        assert_eq!(error.code(), ERROR_ACCESS_DENIED.0 as i32);
-
-        let remove = to_remove_error(error);
-        assert!(remove.is_sharing_violation(), "{remove}");
-        assert!(
-            remove.message.contains("aborted without recycling"),
-            "{}",
-            remove.message
-        );
-    }
-
-    #[test]
-    fn finish_recycle_still_exists_is_a_sharing_violation() {
-        let error = finish_recycle(false, true).expect_err("unremoved path must fail");
-        assert_eq!(error.code(), ERROR_ACCESS_DENIED.0 as i32);
-
-        let remove = to_remove_error(error);
-        assert!(remove.is_sharing_violation(), "{remove}");
-        assert!(
-            remove.message.contains("did not remove the path"),
-            "{}",
-            remove.message
-        );
-    }
-
-    #[test]
-    fn finish_recycle_success_returns_recycled() {
+    fn recycle_verifies_same_file_after_transfer() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("source");
+        let target = dir.path().join("target");
+        std::fs::write(&source, b"sentinel").unwrap();
+        let id = identity(&std::fs::File::open(&source).unwrap()).unwrap();
+        std::fs::rename(&source, &target).unwrap();
         assert_eq!(
-            finish_recycle(false, false).expect("successful recycle"),
+            verify_transfer(&source, &target, id).unwrap(),
             RemoveOutcome::Recycled
         );
+        std::fs::write(&source, b"replacement").unwrap();
+        assert!(verify_transfer(&source, &target, id).is_err());
     }
 
     #[test]
-    fn hresult_sharing_codes_classify_as_sharing_violations() {
-        for code in [0x8007_0020_u32 as i32, 0x8027_0009_u32 as i32] {
-            let remove = to_remove_error(Win32Error::Windows {
+    fn recycle_rejects_missing_or_unrelated_destination() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("source");
+        let target = dir.path().join("target");
+        std::fs::write(&source, b"sentinel").unwrap();
+        let id = identity(&std::fs::File::open(&source).unwrap()).unwrap();
+        std::fs::rename(&source, dir.path().join("other")).unwrap();
+        assert!(verify_transfer(&source, &target, id).is_err());
+        std::fs::write(&target, b"sentinel").unwrap();
+        assert!(verify_transfer(&source, &target, id).is_err());
+    }
+
+    #[test]
+    fn recycle_refusal_never_looks_like_a_lock_or_absence() {
+        for code in [
+            5,
+            2,
+            32,
+            COPYENGINE_E_RECYCLE_SIZE_TOO_BIG.0,
+            COPYENGINE_E_RECYCLE_BIN_NOT_FOUND.0,
+        ] {
+            let error = Win32Error::Windows {
                 code,
-                message: "locked".into(),
-            });
-            assert!(
-                remove.is_sharing_violation(),
-                "code {code:#010x} must be a sharing violation"
-            );
+                message: "refused".into(),
+            };
+            let refused = recycle_failure(error);
+            assert!(!refused.is_sharing_violation());
+            assert!(!refused.is_not_found());
         }
     }
 

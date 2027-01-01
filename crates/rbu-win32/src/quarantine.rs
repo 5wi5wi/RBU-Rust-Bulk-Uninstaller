@@ -237,7 +237,7 @@ fn pin_ancestors(
     Ok(pins)
 }
 
-fn identity_of(file: &File) -> Result<FileIdentity, QuarantineFsError> {
+pub(crate) fn identity_of(file: &File) -> Result<FileIdentity, QuarantineFsError> {
     let mut info = BY_HANDLE_FILE_INFORMATION::default();
     // SAFETY: `file` owns a live handle for the duration of the call, and
     // `info` is a valid, aligned out pointer for BY_HANDLE_FILE_INFORMATION.
