@@ -561,10 +561,13 @@ impl StartupLinkIndex {
                     source: entry.source,
                     scope: entry.scope,
                     enabled: entry.enabled,
-                    meta: format!(
-                        "{} · {}",
-                        source_label(entry.source, lang),
-                        scope_label(entry.scope, lang)
+                    meta: i18n::display_text(
+                        lang,
+                        &format!(
+                            "{} · {}",
+                            source_label_raw(entry.source, lang),
+                            scope_label_raw(entry.scope, lang)
+                        ),
                     ),
                     tooltip: i18n::fill(
                         lang,

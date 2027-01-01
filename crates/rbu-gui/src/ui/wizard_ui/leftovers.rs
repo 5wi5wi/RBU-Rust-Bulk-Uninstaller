@@ -1138,7 +1138,7 @@ fn warning_headline(failure: &JunkFailure, lang: UiLanguage) -> String {
         None => i18n::fill(
             lang,
             TextKey::WizardLeftoversText4,
-            &[("0", &failure.label), ("1", reason)],
+            &[("0", &failure.label), ("reason", reason)],
         ),
     }
 }
@@ -1460,7 +1460,7 @@ fn apply_manual_request(
 
 #[cfg(test)]
 mod tests {
-    use super::{disable_task_blocked, show, warning_summary};
+    use super::{disable_task_blocked, show, warning_headline, warning_summary};
     use crate::i18n::UiLanguage;
     use crate::state::settings::ThemeSetting;
     use crate::state::wizard::{sample_candidate, WizardState};
@@ -1730,6 +1730,17 @@ mod tests {
             .iter()
             .any(|(text, _)| text == "HKLM Run (Machine) — access denied"));
         assert!(labels.iter().any(|(text, _)| text == "Access is denied."));
+
+        let unscoped = rbu_core::JunkFailure {
+            label: "Registry".into(),
+            message: "Access is denied.".into(),
+            scope: None,
+            reason: Some(ScanWarningReason::AccessDenied),
+        };
+        assert_eq!(
+            warning_headline(&unscoped, UiLanguage::En),
+            "Registry — access denied"
+        );
     }
 
     #[test]
