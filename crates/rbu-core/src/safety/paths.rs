@@ -122,7 +122,20 @@ pub struct PathProtection {
 
 impl PathProtection {
     pub fn new(fs: &dyn FileSystem, paths: &SystemPaths) -> Self {
-        let root_key = |path: &Path| normalize_path_key(&super::normalized_path(fs, path));
+        // A protected folder may be created after the snapshot. Resolve the
+        // existing prefix now so an 8.3 profile alias still matches later.
+        let root_key = |path: &Path| {
+            for ancestor in path.ancestors() {
+                if fs.exists(ancestor) {
+                    let mut resolved = super::normalized_path(fs, ancestor);
+                    if let Ok(tail) = path.strip_prefix(ancestor) {
+                        resolved.push(tail);
+                    }
+                    return normalize_path_key(&resolved);
+                }
+            }
+            normalize_path_key(path)
+        };
         // Keep both the shell's current paths and the conventional profile
         // directories: a redirection can leave personal data in either place.
         let personal = [

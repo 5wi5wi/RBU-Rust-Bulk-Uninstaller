@@ -141,8 +141,11 @@ pub(super) fn restore(
         return Err("Invalid or oversized UTF-16LE backup".into());
     }
     let words = data[2..]
-        .chunks_exact(2)
-        .map(|p| u16::from_le_bytes([p[0], p[1]]))
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .copied()
+        .map(u16::from_le_bytes)
         .collect::<Vec<_>>();
     let text = String::from_utf16(&words).map_err(|e| e.to_string())?;
     if text.contains('\0') {
