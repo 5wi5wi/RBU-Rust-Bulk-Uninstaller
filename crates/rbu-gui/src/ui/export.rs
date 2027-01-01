@@ -9,7 +9,7 @@
 
 use std::sync::mpsc::Sender;
 
-use egui::{Align, CornerRadius, Id, Layout, RichText, Stroke};
+use egui::{Align, Id, Layout, RichText};
 
 use crate::i18n::{self, TextKey, UiLanguage};
 use crate::state::export::{ExportFormat, ExportState};
@@ -42,24 +42,17 @@ pub fn show(
     ensure_default_dir_resolution(ctx, state);
 
     let tokens = theme::tokens_for(ctx.style_of(ctx.theme()).visuals.dark_mode);
-    let frame = egui::Frame::new()
-        .fill(tokens.surface)
-        .stroke(Stroke::new(1.0, tokens.border))
-        .corner_radius(CornerRadius::same(10))
-        .inner_margin(16.0);
+    let frame = modal::frame(tokens);
 
     let finished = state.done.is_some();
     let modal_id = Id::new("rbu-export-modal");
     let enter = modal::primary_enter(ctx, modal_id, !state.pending, false);
     let dialog = egui::Modal::new(modal_id)
         .frame(frame)
-        .backdrop_color(egui::Color32::from_black_alpha(128))
+        .backdrop_color(theme::SCRIM)
         .show(ctx, |ui| {
-            ui.set_width(MODAL_WIDTH);
-            ui.label(theme::semibold(
-                i18n::t(lang, TextKey::ExportExportSelectedApps),
-                16.0,
-            ));
+            ui.set_width(modal::clamped_width(ctx, MODAL_WIDTH));
+            modal::title_row(ui, i18n::t(lang, TextKey::ExportExportSelectedApps), |_| {});
             ui.add_space(2.0);
             ui.label(
                 RichText::new(i18n::fill(
@@ -128,8 +121,7 @@ pub fn show(
                 notice(ui, Tone::Success, done);
             }
 
-            ui.add_space(12.0);
-            ui.horizontal(|ui| {
+            modal::footer(ui, |ui| {
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if finished {
                         if primary_button(ui, i18n::t(lang, TextKey::CommonClose)).clicked() {

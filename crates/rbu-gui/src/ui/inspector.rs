@@ -17,7 +17,7 @@ use crate::theme;
 use crate::ui::table::RowAction;
 use crate::ui::{
     app_icon, badge, certificate_tone, certificate_tooltip, danger_ghost_button, focus_ring,
-    ghost_button, quiet_tone, row_action_button, row_ghost_button, section_title, Tone,
+    ghost_button, hairline, quiet_tone, row_action_button, row_ghost_button, section_title, Tone,
 };
 use crate::worker::icons::{IconCache, IconRequest};
 
@@ -153,11 +153,11 @@ pub fn show(
             let (fill, color) = if !enabled {
                 (tokens.sunken, tokens.text_faint)
             } else if pressed {
-                (tokens.accent_pressed, Color32::WHITE)
+                (tokens.accent_pressed, tokens.on_accent)
             } else if hovered {
-                (tokens.accent_hover, Color32::WHITE)
+                (tokens.accent_hover, tokens.on_accent)
             } else {
-                (tokens.accent, Color32::WHITE)
+                (tokens.accent, tokens.on_accent)
             };
             ui.painter().rect(
                 rect,
@@ -391,7 +391,8 @@ fn body(
                     ui.set_max_width(ui.available_width());
                     ui.add(
                         egui::Label::new(
-                            theme::semibold(&app.display_name, 14.0).color(tokens.text),
+                            theme::semibold(&app.display_name, theme::TYPE_SECTION)
+                                .color(tokens.text),
                         )
                         .truncate(),
                     )
@@ -1075,7 +1076,7 @@ fn cta(ui: &mut Ui, text: &str, danger: bool, width: f32) -> Response {
             tokens.accent_hover,
             tokens.accent_pressed,
             if enabled {
-                Color32::WHITE
+                tokens.on_accent
             } else {
                 tokens.text_faint
             },
@@ -1180,7 +1181,7 @@ fn storage_section(
             field(ui, label, &format_size(Some(bytes)), true);
         }
     }
-    ui.separator();
+    hairline(ui, tokens.divider);
     field(
         ui,
         i18n::t(lang, TextKey::InspectorShared),
@@ -1304,7 +1305,7 @@ fn startup_entry_link(ui: &mut Ui, entry: &crate::state::startup::StartupLinkSum
             ui.add(
                 egui::Label::new(
                     RichText::new(&entry.meta)
-                        .size(10.5)
+                        .size(theme::TYPE_CAPTION)
                         .color(tokens.text_muted),
                 )
                 .truncate(),

@@ -18,6 +18,25 @@ pub struct PillColors {
     pub text: Color32,
 }
 
+/// Compact desktop corner radii. Keep new controls on this scale so square
+/// surfaces, cards, and pills never drift apart by a pixel or two.
+pub const RADIUS_INLINE: u8 = 4;
+pub const RADIUS_CONTROL: u8 = 6;
+pub const RADIUS_CARD: u8 = 8;
+pub const RADIUS_PILL: u8 = 9;
+pub const RADIUS_CHIP: u8 = 13;
+/// Shared modal padding and scrim used by every dialog.
+pub const MODAL_MARGIN: i8 = 16;
+pub const SCRIM: Color32 = Color32::from_black_alpha(128);
+/// Typography scale shared by theme styles and bespoke surfaces.
+pub const TYPE_TITLE: f32 = 16.0;
+pub const TYPE_SECTION: f32 = 13.0;
+pub const TYPE_BODY: f32 = 13.0;
+pub const TYPE_SECONDARY: f32 = 12.0;
+pub const TYPE_TABLE_NAME: f32 = 12.5;
+pub const TYPE_CAPTION: f32 = 11.0;
+pub const TYPE_MONO: f32 = 11.5;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Tokens {
     pub canvas: Color32,
@@ -44,6 +63,9 @@ pub struct Tokens {
     pub accent_text: Color32,
     pub accent_soft: Color32,
     pub accent_border: Color32,
+    /// Foreground text or glyphs on accent-filled controls (WCAG AA on every
+    /// accent state in both palettes).
+    pub on_accent: Color32,
     /// Subtle search-match highlight behind Name/Publisher text; both text
     /// tokens clear WCAG AA (4.5:1) on it in Dark and Light.
     pub search_highlight: Color32,
@@ -51,6 +73,12 @@ pub struct Tokens {
     pub focus: Color32,
     pub chip_on_bg: Color32,
     pub chip_on_border: Color32,
+    /// Neutral backdrop behind transparent extracted app icons.
+    pub icon_backdrop: Color32,
+    /// Native Windows 11 caption close states, identical in both palettes.
+    pub caption_close_hover: Color32,
+    pub caption_close_pressed: Color32,
+    pub on_caption_close: Color32,
     pub success: Color32,
     pub success_soft: Color32,
     pub success_border: Color32,
@@ -199,11 +227,16 @@ pub const LIGHT: Tokens = Tokens {
     accent_text: Color32::from_rgb(0, 95, 184),
     accent_soft: Color32::from_rgb(221, 235, 250),
     accent_border: Color32::from_rgb(47, 127, 191),
+    on_accent: Color32::from_rgb(255, 255, 255),
     search_highlight: Color32::from_rgb(254, 240, 171),
     selection: Color32::from_rgb(222, 235, 250),
     focus: Color32::from_rgb(15, 108, 189),
     chip_on_bg: Color32::from_rgb(255, 255, 255),
     chip_on_border: Color32::from_rgb(107, 120, 137),
+    icon_backdrop: Color32::from_rgb(80, 80, 80),
+    caption_close_hover: Color32::from_rgb(196, 43, 28),
+    caption_close_pressed: Color32::from_rgb(172, 30, 18),
+    on_caption_close: Color32::from_rgb(255, 255, 255),
     success: Color32::from_rgb(21, 115, 71),
     success_soft: Color32::from_rgb(215, 240, 224),
     success_border: Color32::from_rgb(46, 139, 87),
@@ -387,11 +420,16 @@ pub const DARK: Tokens = Tokens {
     accent_text: Color32::from_rgb(128, 183, 255),
     accent_soft: Color32::from_rgb(25, 45, 71),
     accent_border: Color32::from_rgb(54, 96, 150),
+    on_accent: Color32::from_rgb(255, 255, 255),
     search_highlight: Color32::from_rgb(70, 58, 22),
     selection: Color32::from_rgb(29, 51, 78),
     focus: Color32::from_rgb(107, 173, 255),
     chip_on_bg: Color32::from_rgb(35, 44, 57),
     chip_on_border: Color32::from_rgb(104, 118, 138),
+    icon_backdrop: Color32::from_rgb(190, 190, 190),
+    caption_close_hover: Color32::from_rgb(196, 43, 28),
+    caption_close_pressed: Color32::from_rgb(172, 30, 18),
+    on_caption_close: Color32::from_rgb(255, 255, 255),
     success: Color32::from_rgb(110, 204, 144),
     success_soft: Color32::from_rgb(21, 47, 34),
     success_border: Color32::from_rgb(40, 92, 65),
@@ -811,7 +849,7 @@ pub fn style_combo_button(ui: &mut Ui, tokens: Tokens) {
 pub fn style_combo_popup(style: &mut egui::Style, tokens: Tokens) {
     style.visuals.window_fill = tokens.raised;
     style.visuals.window_stroke = Stroke::new(1.0, tokens.control_border_hover);
-    style.visuals.menu_corner_radius = CornerRadius::same(6);
+    style.visuals.menu_corner_radius = CornerRadius::same(RADIUS_CONTROL);
     let widgets = &mut style.visuals.widgets;
     widgets.inactive.weak_bg_fill = Color32::TRANSPARENT;
     widgets.inactive.bg_stroke = Stroke::NONE;
@@ -882,23 +920,25 @@ pub fn apply(
         style.spacing.icon_width = 16.0;
         style.spacing.icon_width_inner = 8.0;
         style.spacing.icon_spacing = 4.0;
-        style
-            .text_styles
-            .insert(TextStyle::Heading, FontId::new(16.0, semibold_family()));
-        style
-            .text_styles
-            .insert(TextStyle::Body, FontId::new(13.0, FontFamily::Proportional));
+        style.text_styles.insert(
+            TextStyle::Heading,
+            FontId::new(TYPE_TITLE, semibold_family()),
+        );
+        style.text_styles.insert(
+            TextStyle::Body,
+            FontId::new(TYPE_BODY, FontFamily::Proportional),
+        );
         style.text_styles.insert(
             TextStyle::Button,
-            FontId::new(13.0, FontFamily::Proportional),
+            FontId::new(TYPE_BODY, FontFamily::Proportional),
         );
         style.text_styles.insert(
             TextStyle::Small,
-            FontId::new(11.0, FontFamily::Proportional),
+            FontId::new(TYPE_CAPTION, FontFamily::Proportional),
         );
         style.text_styles.insert(
             TextStyle::Monospace,
-            FontId::new(11.5, FontFamily::Monospace),
+            FontId::new(TYPE_MONO, FontFamily::Monospace),
         );
         // egui 0.35 debug rect-change warnings false-positive on virtualized
         // rows and shifted conditional layouts (emilk/egui#8092). Re-apply on
@@ -1166,8 +1206,8 @@ fn palette(dark: bool) -> Visuals {
     visuals.warn_fg_color = tokens.warning;
     visuals.error_fg_color = tokens.danger;
     visuals.window_stroke = Stroke::new(1.0, tokens.border);
-    visuals.window_corner_radius = CornerRadius::same(8);
-    visuals.menu_corner_radius = CornerRadius::same(6);
+    visuals.window_corner_radius = CornerRadius::same(RADIUS_CARD);
+    visuals.menu_corner_radius = CornerRadius::same(RADIUS_CONTROL);
     visuals.window_shadow = egui::epaint::Shadow {
         offset: [0, 8],
         blur: 24,
@@ -1186,35 +1226,35 @@ fn palette(dark: bool) -> Visuals {
     widgets.noninteractive.weak_bg_fill = tokens.surface;
     widgets.noninteractive.bg_stroke = Stroke::new(1.0, tokens.border);
     widgets.noninteractive.fg_stroke = Stroke::new(1.0, tokens.text);
-    widgets.noninteractive.corner_radius = CornerRadius::same(4);
+    widgets.noninteractive.corner_radius = CornerRadius::same(RADIUS_INLINE);
     widgets.noninteractive.expansion = 0.0;
 
     widgets.inactive.bg_fill = tokens.surface;
     widgets.inactive.weak_bg_fill = tokens.surface;
     widgets.inactive.bg_stroke = Stroke::new(1.0, tokens.border);
     widgets.inactive.fg_stroke = Stroke::new(1.0, tokens.text);
-    widgets.inactive.corner_radius = CornerRadius::same(4);
+    widgets.inactive.corner_radius = CornerRadius::same(RADIUS_INLINE);
     widgets.inactive.expansion = 0.0;
 
     widgets.hovered.bg_fill = tokens.hover;
     widgets.hovered.weak_bg_fill = tokens.hover;
     widgets.hovered.bg_stroke = Stroke::new(1.0, tokens.border_strong);
     widgets.hovered.fg_stroke = Stroke::new(1.0, tokens.text);
-    widgets.hovered.corner_radius = CornerRadius::same(4);
+    widgets.hovered.corner_radius = CornerRadius::same(RADIUS_INLINE);
     widgets.hovered.expansion = 0.0;
 
     widgets.active.bg_fill = tokens.pressed;
     widgets.active.weak_bg_fill = tokens.pressed;
     widgets.active.bg_stroke = Stroke::new(1.0, tokens.border_strong);
     widgets.active.fg_stroke = Stroke::new(1.0, tokens.text);
-    widgets.active.corner_radius = CornerRadius::same(4);
+    widgets.active.corner_radius = CornerRadius::same(RADIUS_INLINE);
     widgets.active.expansion = 0.0;
 
     widgets.open.bg_fill = tokens.raised;
     widgets.open.weak_bg_fill = tokens.raised;
     widgets.open.bg_stroke = Stroke::new(1.0, tokens.border);
     widgets.open.fg_stroke = Stroke::new(1.0, tokens.text);
-    widgets.open.corner_radius = CornerRadius::same(4);
+    widgets.open.corner_radius = CornerRadius::same(RADIUS_INLINE);
     widgets.open.expansion = 0.0;
 
     visuals
@@ -1338,9 +1378,9 @@ mod tests {
             assert_contrast(LIGHT.text_faint, background, 4.5, "light faint");
         }
         assert_contrast(LIGHT.accent_text, LIGHT.surface, 4.5, "light accent");
-        assert_contrast(Color32::WHITE, LIGHT.accent, 4.5, "light on accent");
+        assert_contrast(LIGHT.on_accent, LIGHT.accent, 4.5, "light on accent");
         assert_contrast(
-            Color32::WHITE,
+            LIGHT.on_accent,
             LIGHT.accent_hover,
             4.5,
             "light on accent hover",
@@ -1386,9 +1426,9 @@ mod tests {
             assert_contrast(DARK.text_faint, background, 4.5, "dark faint");
         }
         assert_contrast(DARK.accent_text, DARK.surface, 4.5, "dark accent");
-        assert_contrast(Color32::WHITE, DARK.accent, 4.5, "dark on accent");
+        assert_contrast(DARK.on_accent, DARK.accent, 4.5, "dark on accent");
         assert_contrast(
-            Color32::WHITE,
+            DARK.on_accent,
             DARK.accent_hover,
             4.5,
             "dark on accent hover",
@@ -1411,6 +1451,44 @@ mod tests {
                 4.5,
                 "dark search highlight",
             );
+        }
+    }
+
+    #[test]
+    fn action_and_caption_foregrounds_meet_wcag_aa() {
+        for (label, tokens) in [("light", &LIGHT), ("dark", &DARK)] {
+            for (state, fill) in [
+                ("accent", tokens.accent),
+                ("accent_hover", tokens.accent_hover),
+                ("accent_pressed", tokens.accent_pressed),
+            ] {
+                assert_contrast(
+                    tokens.on_accent,
+                    fill,
+                    4.5,
+                    &format!("{label} on_accent on {state}"),
+                );
+            }
+            assert_contrast(
+                tokens.on_caption_close,
+                tokens.caption_close_hover,
+                4.5,
+                &format!("{label} caption close hover"),
+            );
+            assert_contrast(
+                tokens.on_caption_close,
+                tokens.caption_close_pressed,
+                4.5,
+                &format!("{label} caption close pressed"),
+            );
+            for background in [tokens.surface, tokens.canvas] {
+                assert_contrast(
+                    tokens.icon_backdrop,
+                    background,
+                    3.0,
+                    &format!("{label} icon backdrop"),
+                );
+            }
         }
     }
 

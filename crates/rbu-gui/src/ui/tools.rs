@@ -162,8 +162,8 @@ pub fn menu(
         .style(move |style: &mut egui::Style| {
             style.visuals.window_fill = tokens.raised;
             style.visuals.window_stroke = Stroke::new(1.0, tokens.border);
-            style.visuals.menu_corner_radius = egui::CornerRadius::same(8);
-            style.spacing.menu_margin = egui::Margin::same(5);
+            style.visuals.menu_corner_radius = egui::CornerRadius::same(theme::RADIUS_CONTROL);
+            style.spacing.menu_margin = egui::Margin::same(8);
 
             let widgets = &mut style.visuals.widgets;
             widgets.inactive.weak_bg_fill = egui::Color32::TRANSPARENT;
@@ -219,9 +219,9 @@ pub fn menu(
                 ui.close();
             }
 
-            ui.add_space(3.0);
+            ui.add_space(4.0);
             ui.separator();
-            ui.add_space(3.0);
+            ui.add_space(4.0);
 
             if ui
                 .add(menu_item(i18n::t(
@@ -248,9 +248,9 @@ pub fn menu(
                 ui.close();
             }
 
-            ui.add_space(3.0);
+            ui.add_space(4.0);
             ui.separator();
-            ui.add_space(3.0);
+            ui.add_space(4.0);
 
             // Exporting acts on the table selection, so the entry is present
             // but disabled until at least one app is selected.
@@ -269,9 +269,9 @@ pub fn menu(
                 export = true;
                 ui.close();
             }
-            ui.add_space(3.0);
+            ui.add_space(4.0);
             ui.separator();
-            ui.add_space(3.0);
+            ui.add_space(4.0);
             let preset_enabled = can_scan && !wizard_open;
             let preset_disabled_hover = if wizard_open {
                 i18n::t(lang, TextKey::ToolsCloseTheUninstallWizardFirst)
@@ -525,7 +525,7 @@ pub fn show(
                     }
 
                     modal::footer(ui, |ui| {
-                        ui.horizontal(|ui| {
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             let can_delete = elevated
                                 && can_scan
                                 && !state.deleting
@@ -576,13 +576,11 @@ pub fn show(
                                 rescan_program_files(state, commands);
                             }
 
-                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                if ghost_button(ui, i18n::t(lang, TextKey::CommonClose)).clicked()
-                                    && !state.deleting
-                                {
-                                    state.open = false;
-                                }
-                            });
+                            if ghost_button(ui, i18n::t(lang, TextKey::CommonClose)).clicked()
+                                && !state.deleting
+                            {
+                                state.open = false;
+                            }
                         });
                     });
                 });
@@ -663,7 +661,7 @@ pub fn show(
                 }
 
                 modal::footer(ui, |ui| {
-                    ui.horizontal(|ui| {
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         let can_create =
                             elevated && !state.busy && !state.description.trim().is_empty();
                         let mut create = false;
@@ -674,13 +672,11 @@ pub fn show(
                         if create {
                             create_restore_point(state, commands, lang);
                         }
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            if ghost_button(ui, i18n::t(lang, TextKey::CommonClose)).clicked()
-                                && !state.busy
-                            {
-                                state.open = false;
-                            }
-                        });
+                        if ghost_button(ui, i18n::t(lang, TextKey::CommonClose)).clicked()
+                            && !state.busy
+                        {
+                            state.open = false;
+                        }
                     });
                 });
             },
@@ -789,7 +785,7 @@ fn folder_row(
             });
         });
         ui.horizontal(|ui| {
-            ui.add_space(22.0);
+            ui.add_space(24.0);
             let reason = if candidate.reasons.is_empty() {
                 i18n::t(lang, TextKey::ToolsNoInstalledAppClaimsThisFolder).to_string()
             } else {
@@ -799,7 +795,7 @@ fn folder_row(
         });
         if candidate.confidence == ConfidenceLevel::Bad {
             ui.horizontal(|ui| {
-                ui.add_space(22.0);
+                ui.add_space(24.0);
                 ui.label(
                     RichText::new(i18n::t(
                         lang,

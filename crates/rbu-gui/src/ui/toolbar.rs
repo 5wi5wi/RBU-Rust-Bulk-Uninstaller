@@ -135,10 +135,9 @@ pub fn sidebar_search_field_with(
     };
     let show_keycap = width >= 246.0;
     ui.scope(|ui| {
-        ui.style_mut().text_styles.insert(
-            TextStyle::Body,
-            FontId::new(12.0, egui::FontFamily::Proportional),
-        );
+        ui.style_mut()
+            .text_styles
+            .insert(TextStyle::Body, FontId::proportional(theme::TYPE_SECONDARY));
         field(
             ui,
             id,
@@ -621,13 +620,13 @@ fn selected_apps_pill(
             ],
         )
     };
-    let font = FontId::new(12.0, theme::semibold_family());
+    let font = FontId::new(theme::TYPE_SECONDARY, theme::semibold_family());
     let galley = ui.painter().layout_no_wrap(label, font, tokens.accent_text);
     let text_width = galley.size().x;
     let width = (text_width + 30.0).ceil();
     let (rect, response) = ui.allocate_exact_size(Vec2::new(width, 26.0), Sense::click());
     let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
-    let radius = CornerRadius::same(13);
+    let radius = CornerRadius::same(theme::RADIUS_CHIP);
     ui.painter().rect_filled(rect, radius, tokens.accent_soft);
     if response.hovered() {
         ui.painter().rect_filled(rect, radius, tokens.overlay_hover);
@@ -664,7 +663,7 @@ fn selected_apps_pill(
         ],
         stroke,
     );
-    focus_ring(ui, &response, 13);
+    focus_ring(ui, &response, theme::RADIUS_CHIP);
     response.widget_info(|| {
         WidgetInfo::labeled(
             WidgetType::Button,

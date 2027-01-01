@@ -6,7 +6,7 @@ use egui::{Align, Id, Layout, RichText, Stroke};
 
 use crate::i18n::{self, TextKey, UiLanguage};
 use crate::theme;
-use crate::ui::{badge, ghost_button, hairline, notice, primary_button, secondary_button, Tone};
+use crate::ui::{badge, ghost_button, modal, notice, primary_button, secondary_button, Tone};
 use crate::update::{self, UpdateInfo, UpdateTarget};
 use crate::worker::GuiCommand;
 
@@ -123,31 +123,24 @@ pub fn show(
         return;
     };
     let tokens = theme::tokens_for(ctx.style_of(ctx.theme()).visuals.dark_mode);
-    let frame = egui::Frame::new()
-        .fill(tokens.surface)
-        .stroke(Stroke::new(1.0, tokens.border))
-        .corner_radius(8)
-        .inner_margin(16.0);
+    let frame = modal::frame(tokens);
 
-    let modal = egui::Modal::new(Id::new("rbu-update-modal"))
+    let dialog = egui::Modal::new(Id::new("rbu-update-modal"))
         .frame(frame)
-        .backdrop_color(egui::Color32::from_black_alpha(128))
+        .backdrop_color(theme::SCRIM)
         .show(ctx, |ui| {
-            ui.set_width(MODAL_WIDTH);
+            ui.set_width(modal::clamped_width(ctx, MODAL_WIDTH));
             ui.vertical(|ui| {
                 header(ui, &info, state, lang);
                 ui.add_space(10.0);
                 notes(ui, &info, tokens, lang);
                 ui.add_space(10.0);
                 status(ui, state, tokens, lang);
-                ui.add_space(8.0);
-                hairline(ui, tokens.divider);
-                ui.add_space(8.0);
-                footer(ui, state, &info, commands, lang);
+                modal::footer(ui, |ui| footer(ui, state, &info, commands, lang));
             });
         });
 
-    if modal.should_close() && state.can_dismiss() {
+    if dialog.should_close() && state.can_dismiss() {
         if state.phase.busy() {
             state.cancel(commands);
         }
@@ -156,21 +149,15 @@ pub fn show(
 }
 
 fn header(ui: &mut egui::Ui, info: &UpdateInfo, state: &UpdateUiState, lang: UiLanguage) {
-    ui.horizontal(|ui| {
-        ui.label(theme::semibold(
-            i18n::t(lang, TextKey::UpdateUpdateAvailable),
-            16.0,
-        ));
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            if let Some(target) = &state.target {
-                badge(
-                    ui,
-                    &target.label(),
-                    Tone::Accent,
-                    i18n::t(lang, TextKey::UpdateDetectedInstallType),
-                );
-            }
-        });
+    modal::title_row(ui, i18n::t(lang, TextKey::UpdateUpdateAvailable), |ui| {
+        if let Some(target) = &state.target {
+            badge(
+                ui,
+                &target.label(),
+                Tone::Accent,
+                i18n::t(lang, TextKey::UpdateDetectedInstallType),
+            );
+        }
     });
     ui.add_space(2.0);
     ui.label(
@@ -182,7 +169,7 @@ fn header(ui: &mut egui::Ui, info: &UpdateInfo, state: &UpdateUiState, lang: UiL
                 ("1", &(info.latest).to_string()),
             ],
         ))
-        .font(egui::FontId::monospace(12.5))
+        .font(egui::FontId::monospace(theme::TYPE_MONO))
         .color(theme::tokens(ui).text_muted),
     );
 }
@@ -194,7 +181,7 @@ fn notes(ui: &mut egui::Ui, info: &UpdateInfo, tokens: &theme::Tokens, lang: UiL
             .size(11.5)
             .color(tokens.text_faint),
     );
-    ui.add_space(3.0);
+    ui.add_space(4.0);
     if summary.is_empty() {
         // A missing section reads as a rendering bug; say there is nothing.
         ui.label(

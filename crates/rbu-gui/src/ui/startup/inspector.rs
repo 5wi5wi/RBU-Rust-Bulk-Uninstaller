@@ -69,7 +69,8 @@ pub(crate) fn show(
                                 ui.set_max_width(ui.available_width());
                                 ui.add(
                                     egui::Label::new(
-                                        theme::semibold(&entry.name, 14.0).color(tokens.text),
+                                        theme::semibold(&entry.name, theme::TYPE_SECTION)
+                                            .color(tokens.text),
                                     )
                                     .truncate(),
                                 )

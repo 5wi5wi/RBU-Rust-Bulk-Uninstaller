@@ -210,8 +210,8 @@ pub(super) fn show(
         egui::Frame::new()
             .fill(tokens.surface)
             .stroke(egui::Stroke::new(1.0, tokens.border))
-            .corner_radius(6)
-            .inner_margin(Margin::same(8))
+            .corner_radius(theme::RADIUS_CONTROL)
+            .inner_margin(Margin::same(10))
             .show(ui, |ui| {
                 ui.set_min_width(ui.available_width());
                 for (app_id, started) in &wizard.active_running_apps {
@@ -435,7 +435,7 @@ pub(super) fn show(
     egui::Frame::new()
         .fill(tokens.sunken)
         .stroke(egui::Stroke::new(1.0, tokens.border))
-        .corner_radius(6)
+        .corner_radius(theme::RADIUS_CONTROL)
         .inner_margin(Margin::same(10))
         .show(ui, |ui| {
             ui.set_min_width(ui.available_width());

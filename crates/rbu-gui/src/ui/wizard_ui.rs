@@ -176,7 +176,7 @@ pub(crate) fn show_with_icons(
         } else {
             i18n::t(lang, TextKey::WizardBulkUninstall)
         };
-        ui.label(theme::semibold(title, 18.0));
+        ui.label(theme::semibold(title, theme::TYPE_TITLE));
         ui.add_space(8.0);
         ui.label(
             RichText::new(wizard.startup_review.clone().unwrap_or_else(|| {
@@ -386,7 +386,7 @@ fn step_indicator(ui: &mut Ui, step: WizardStep, lang: UiLanguage) {
             let label = i18n::t(lang, *key);
             let (fill, stroke, color) = match state {
                 StepState::Complete => (tokens.accent_soft, tokens.accent_text, tokens.accent_text),
-                StepState::Current => (tokens.accent, tokens.accent, egui::Color32::WHITE),
+                StepState::Current => (tokens.accent, tokens.accent, tokens.on_accent),
                 StepState::Upcoming => (tokens.surface, tokens.border, tokens.text_muted),
             };
             let (rect, _) = ui.allocate_exact_size(egui::vec2(20.0, 20.0), egui::Sense::hover());
