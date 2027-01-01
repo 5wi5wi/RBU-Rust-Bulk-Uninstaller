@@ -362,6 +362,7 @@ pub fn show(
                                                 let mut view = rows::RowView {
                                                     model,
                                                     app,
+                                                    app_index: index,
                                                     app_id,
                                                     size_text: model.size_text(index),
                                                     date_text: model.date_text(index),

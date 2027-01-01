@@ -928,6 +928,7 @@ impl RbuApp {
             if next != self.language {
                 self.language = next;
                 self.settings_dirty = true;
+                self.model.recompute(next);
             }
         }
         let closing = ctx.input(|input| input.viewport().close_requested());
