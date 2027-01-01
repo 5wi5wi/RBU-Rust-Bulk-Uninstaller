@@ -82,8 +82,8 @@ Download the latest release from [GitHub Releases](https://github.com/5wi5wi/RBU
 Compare the download's SHA-256 with the entry for that exact filename in `SHA256SUMS.txt`. A match checks the local copy. To check the build's origin, verify the attestation against the expected repository, workflow and version tag. Substitute the version and filename you downloaded.
 
 ```powershell
-$tag = 'v0.9.0'
-$asset = 'rbu-0.9.0-x86_64-pc-windows-msvc.zip'
+$tag = 'v0.9.1'
+$asset = 'rbu-0.9.1-x86_64-pc-windows-msvc.zip'
 Get-FileHash -Algorithm SHA256 -LiteralPath $asset
 gh attestation verify $asset -R 5wi5wi/RBU-Rust-Bulk-Uninstaller --signer-workflow 5wi5wi/RBU-Rust-Bulk-Uninstaller/.github/workflows/release.yml --source-ref "refs/tags/$tag"
 ```

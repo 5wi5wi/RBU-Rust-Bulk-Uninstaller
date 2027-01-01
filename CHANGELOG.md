@@ -1,5 +1,25 @@
 ## [Unreleased]
 
+## [0.9.1] - 2027-01-01
+
+### Performance
+
+- **GUI search & indexing (#36):** Cached live-search highlight spans, incremental note-edit indexing, single-term query fast paths, and language-switch search index recompute.
+- **Core hot paths (#37):** Hoisted deduplication keys and indexed AppData leftover matching.
+
+### UI & Fluent Polish
+
+- **Fluent design (#38):** Adopted the Windows 11 Fluent design contract, unified modal chrome, and WCAG contrast tokens across Dark & Light themes; aligned Settings and Wizard Leftovers dividers, spacing, and typography with shared tokens.
+
+### Localization & Bug Fixes
+
+- **Ukrainian (#40):** Added complete Ukrainian (`uk` / Українська) GUI localization as the 11th language (thanks `@VoronUA1`).
+- **Localization polish (#41):** Glossary-driven localization polish (`docs/I18N_GLOSSARY.md`) across 9 non-English locales; fixed Arabic BiDi per-line ALM and single-pass composition (eliminating double-reversed exit codes and Startup labels), the `WizardLeftoversText4` missing placeholder argument, and Indonesian inspector signer badge wrapping.
+
+### Maintenance
+
+- **Dependencies:** Bumped `zip` 9.9.0 -> 9.10.1 (#30), `tracing` 0.1.44 -> 0.1.45 with `tracing-attributes` 0.1.31 -> 0.1.32 (#32), `tracing-subscriber` 0.3.23 -> 0.3.24, and `thiserror` 2.0.21 -> 2.0.27 (#33); grouped Dependabot updates in `.github/dependabot.yml` (#33).
+
 ## [0.9.0] - 2026-12-31
 
 ### Added
@@ -406,6 +426,7 @@
 - Exclude generated graph and tooling from github language stats
 - Ignore graphify-out and opencode.json
 
-[Unreleased]: https://github.com/5wi5wi/RBU-Rust-Bulk-Uninstaller/compare/v0.9.0...HEAD
+[Unreleased]: https://github.com/5wi5wi/RBU-Rust-Bulk-Uninstaller/compare/v0.9.1...HEAD
+[0.9.1]: https://github.com/5wi5wi/RBU-Rust-Bulk-Uninstaller/compare/v0.9.0...v0.9.1
 [0.9.0]: https://github.com/5wi5wi/RBU-Rust-Bulk-Uninstaller/compare/v0.8.0...v0.9.0
 [0.8.0]: https://github.com/5wi5wi/RBU-Rust-Bulk-Uninstaller/compare/v0.7.2...v0.8.0
