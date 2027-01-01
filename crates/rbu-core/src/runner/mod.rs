@@ -8,8 +8,9 @@ pub use events::{
     QueueControl, QueueEvent, QueueEvents, QueueItemStatus, QueueResult, QueueSummary,
 };
 pub use process::{
-    AppxRemover, CancelSignal, CancellationToken, LockingProcess, ProcessControl, ProcessLauncher,
-    ProcessOutcome, RunnerError, RunningProcess, Sleeper, SystemSleeper,
+    AppxRemover, CancelSignal, CancellationToken, LockingProcess, LockingProcessKind,
+    ProcessControl, ProcessLauncher, ProcessOutcome, RunnerError, RunningProcess, Sleeper,
+    SystemSleeper, HKCU_ELEVATED_REFUSAL,
 };
 pub use queue::{
     effective_command, plan_queue_orders, RunnerDeps, UninstallOptions, UninstallQueue,

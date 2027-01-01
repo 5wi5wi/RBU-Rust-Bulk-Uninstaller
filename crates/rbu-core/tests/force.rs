@@ -128,6 +128,7 @@ impl FakeControl {
     fn with_process(pid: u32) -> Arc<Self> {
         Arc::new(Self {
             processes: vec![LockingProcess {
+                kind: rbu_core::runner::LockingProcessKind::MainWindow,
                 started_at: 1,
                 pid,
                 name: "locked.exe".into(),
@@ -683,4 +684,36 @@ fn failed_history_write_after_force_export_prevents_removal() {
         .unwrap()
         .contains("history unavailable"));
     assert!(remover.calls().is_empty() && writer.deleted().is_empty());
+}
+
+#[test]
+fn f11_force_refuses_a_service_before_deletion() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let app = force_app(root, "Protected");
+    let mut control = FakeControl::with_process(42);
+    Arc::get_mut(&mut control).unwrap().processes[0].kind =
+        rbu_core::runner::LockingProcessKind::Service;
+    let remover = FakeRemover::new();
+    let writer = FakeRegistryWriter::new();
+    let deps = force_deps(
+        root,
+        FakeLauncher::new([LaunchBehavior::Exit(0), LaunchBehavior::Exit(0)]),
+        control.clone(),
+        FakeRegistry::new(app.registry_key.clone().unwrap()),
+        writer.clone(),
+        remover.clone(),
+    );
+    let mut options = force_options(root);
+    options.auto_kill_locking_processes = true;
+    let (queue, _events) = ForceQueue::new(vec![app.clone()], vec![app], options, deps);
+    let result = queue.run();
+    assert!(result.results[0]
+        .message
+        .as_deref()
+        .unwrap()
+        .contains("Windows service"));
+    assert!(control.killed.lock().unwrap().is_empty());
+    assert!(remover.calls().is_empty());
+    assert!(writer.deleted().is_empty());
 }
