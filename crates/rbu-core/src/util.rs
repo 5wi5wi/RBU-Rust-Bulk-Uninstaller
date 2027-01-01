@@ -10,7 +10,7 @@ use time::{Date, Month};
 /// per-game uninstaller. RBU renders these in the UI but cannot execute them
 /// through its process launcher, so callers treat them as a fallback command.
 pub fn is_launcher_protocol(command: &str) -> bool {
-    let command = command.trim().to_ascii_lowercase();
+    let command = command.trim();
     const PREFIXES: [&str; 6] = [
         "steam://",
         "com.epicgames.launcher://",
@@ -19,7 +19,11 @@ pub fn is_launcher_protocol(command: &str) -> bool {
         "ubisoftconnect://",
         "goggalaxy://",
     ];
-    PREFIXES.iter().any(|prefix| command.starts_with(prefix))
+    PREFIXES.iter().any(|prefix| {
+        command
+            .get(..prefix.len())
+            .is_some_and(|head| head.eq_ignore_ascii_case(prefix))
+    })
 }
 
 /// Lowercase path used as a deduplication key.
