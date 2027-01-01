@@ -2973,7 +2973,7 @@ mod tests {
 
     #[test]
     fn language_codes_round_trip_and_endonyms_are_exact() {
-        assert_eq!(ALL.len(), 10);
+        assert_eq!(ALL.len(), 11);
         assert_eq!(UiLanguage::default(), UiLanguage::En);
         for &lang in ALL {
             assert_eq!(UiLanguage::from_code(lang.code()), Some(lang));
@@ -2990,6 +2990,7 @@ mod tests {
             endonyms,
             [
                 "English",
+                "Українська",
                 "简体中文",
                 "Türkçe",
                 "हिन्दी",
