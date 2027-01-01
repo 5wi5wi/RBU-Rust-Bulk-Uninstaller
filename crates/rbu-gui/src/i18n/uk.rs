@@ -268,7 +268,7 @@ pub(super) fn s(key: TextKey) -> &'static str {
         TextKey::GroupingNewOrUpdatedStoreApps => "Нові або оновлені програми магазину",
         TextKey::GroupingOtherPrograms => "Інші програми",
         TextKey::GroupingRevocationChecked => "Перевірка скасування",
-        TextKey::GroupingSignedOffline => "Підписано (в автономному режимі)",
+        TextKey::GroupingSignedOffline => "Підписано (офлайн)",
         TextKey::GroupingUnknownInstallDate => "Дата встановлення невідома",
         TextKey::GroupingUnknownSize => "Розмір невідомий",
         TextKey::History1ItemWentToTheRecycleBin => "1 елемент переміщено до Кошика; його не можна відновити з цього пакета.",
