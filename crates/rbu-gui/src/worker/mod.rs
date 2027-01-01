@@ -377,6 +377,7 @@ pub enum GuiEvent {
     EnrichmentFinished {
         generation: u64,
     },
+    CopyBrowserLink(String),
     /// Lower-case SHA-256 of one app's uninstaller executable.
     UninstallerDigest {
         app_id: String,
@@ -948,17 +949,17 @@ fn run_worker(
                 }
             }
             GuiCommand::SearchWeb { query, engine } => match web_search_request(engine, &query) {
-                Ok(request) => {
-                    if let Err(error) = request.execute() {
-                        emit(
-                            &ctx,
-                            &events,
-                            GuiEvent::OperationFailed(format!(
-                                "Could not open web search: {error}"
-                            )),
-                        );
+                Ok(request) => match request.execute() {
+                    Ok(rbu_win32::browser::BrowserAction::Opened) => {}
+                    Ok(rbu_win32::browser::BrowserAction::CopyUrl(url)) => {
+                        emit(&ctx, &events, GuiEvent::CopyBrowserLink(url))
                     }
-                }
+                    Err(error) => emit(
+                        &ctx,
+                        &events,
+                        GuiEvent::OperationFailed(format!("Could not open web search: {error}")),
+                    ),
+                },
                 Err(message) => emit(&ctx, &events, GuiEvent::OperationFailed(message.to_owned())),
             },
             GuiCommand::Rescan {
@@ -2896,7 +2897,7 @@ enum WebSearchRequest {
 }
 
 impl WebSearchRequest {
-    fn execute(&self) -> Result<(), rbu_win32::Win32Error> {
+    fn execute(&self) -> Result<rbu_win32::browser::BrowserAction, rbu_win32::Win32Error> {
         match self {
             Self::DefaultBrowser(query) => rbu_win32::browser::open_default_browser_search(query),
             Self::Url(url) => rbu_win32::browser::open_url_in_default_browser(url),

@@ -111,17 +111,50 @@ pub fn spawn_check(ctx: egui::Context) -> Receiver<CheckResult> {
     rx
 }
 
-pub fn open_release(ctx: &egui::Context, url: &str) {
+/// Return true when the UI should show clipboard confirmation.
+pub fn open_release(ctx: &egui::Context, url: &str) -> bool {
+    use rbu_core::ports::ElevationService;
+    dispatch_release(ctx, url, rbu_win32::Win32Elevation::new().is_elevated())
+}
+
+fn dispatch_release(ctx: &egui::Context, url: &str, elevated: bool) -> bool {
     if !valid_release_url(url) {
         tracing::debug!("refusing to open invalid release URL");
-        return;
+        return false;
     }
-    ctx.open_url(egui::OpenUrl::new_tab(url));
+    if elevated {
+        ctx.copy_text(url.to_owned());
+    } else {
+        ctx.open_url(egui::OpenUrl::new_tab(url));
+    }
+    elevated
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn release_link_copies_only_valid_urls_when_elevated() {
+        let url = "https://github.com/5wi5wi/RBU-Rust-Bulk-Uninstaller/releases/tag/v0.9.1";
+        for elevated in [true, false] {
+            let ctx = egui::Context::default();
+            let output = ctx.run_ui(Default::default(), |ui| {
+                let ctx = ui.ctx();
+                assert!(!dispatch_release(ctx, "https://invalid.example", elevated));
+                assert_eq!(dispatch_release(ctx, url, elevated), elevated);
+            });
+            let commands = output.platform_output.commands;
+            assert_eq!(commands.len(), 1);
+            if elevated {
+                assert!(matches!(&commands[0],egui::OutputCommand::CopyText(text) if text==url));
+            } else {
+                assert!(
+                    matches!(&commands[0],egui::OutputCommand::OpenUrl(target) if target.url==url)
+                );
+            }
+        }
+    }
 
     #[test]
     fn target_labels_name_the_install_mode_and_architecture() {

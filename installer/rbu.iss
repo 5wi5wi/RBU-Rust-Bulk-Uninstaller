@@ -40,6 +40,10 @@ Compression=lzma2/ultra64
 SolidCompression=yes
 LZMAUseSeparateProcess=yes
 ChangesEnvironment=yes
+; Triggers SHChangeNotify(SHCNE_ASSOCCHANGED) on install/upgrade so Explorer
+; refreshes cached shortcut icons for replaced binaries. RBU registers no file
+; associations.
+ChangesAssociations=yes
 CloseApplications=yes
 UsePreviousTasks=yes
 #ifdef SignTool

@@ -43,7 +43,8 @@ pub struct UpdateUiState {
     pub info: Option<UpdateInfo>,
     pub target: Option<UpdateTarget>,
     pub phase: UpdatePhase,
-    pub verified: bool,
+    attestation: Option<AttestationOutcome>,
+    link_copied: bool,
 }
 
 impl UpdateUiState {
@@ -56,6 +57,8 @@ impl UpdateUiState {
             return;
         }
         self.target = update::detect_target().ok();
+        self.link_copied = false;
+        self.attestation = None;
         self.info = Some(info);
         self.phase = UpdatePhase::Idle;
         self.open = true;
@@ -65,7 +68,7 @@ impl UpdateUiState {
         let Some(info) = self.info.clone() else {
             return;
         };
-        self.verified = false;
+        self.attestation = None;
         self.phase = UpdatePhase::Downloading {
             downloaded: 0,
             total: 0,
@@ -85,7 +88,8 @@ impl UpdateUiState {
         };
     }
 
-    /// A skipped check needs explicit approval before applying.
+    /// A failed auth probe needs review. Missing credentials and missing gh
+    /// are informational. Strict refusals and mismatches never reach this event.
     ///
     /// Returns `false` when a cancelled download raced this event, so the caller
     /// must not apply a result the user gave up on.
@@ -93,11 +97,12 @@ impl UpdateUiState {
         if !self.phase.busy() {
             return false;
         }
-        self.verified = outcome == AttestationOutcome::Verified;
-        self.phase = if self.verified {
-            UpdatePhase::Applying
-        } else {
-            UpdatePhase::Review(outcome)
+        self.attestation = Some(outcome);
+        self.phase = match outcome {
+            AttestationOutcome::AuthCheckFailed => UpdatePhase::Review(outcome),
+            AttestationOutcome::Verified
+            | AttestationOutcome::MissingCli
+            | AttestationOutcome::Unauthenticated => UpdatePhase::Applying,
         };
         true
     }
@@ -148,6 +153,13 @@ pub fn show(
                 notes(ui, &info, tokens, lang);
                 ui.add_space(10.0);
                 status(ui, state, tokens, lang);
+                if state.link_copied {
+                    notice(
+                        ui,
+                        Tone::Success,
+                        &i18n::fill(lang, TextKey::ActionsCopiedToClipboard, &[("label", "URL")]),
+                    );
+                }
                 modal::footer(ui, |ui| footer(ui, state, &info, commands, lang));
             });
         });
@@ -227,27 +239,20 @@ fn status(ui: &mut egui::Ui, state: &UpdateUiState, tokens: &theme::Tokens, lang
             progress(ui, *downloaded, *total, tokens, lang);
         }
         UpdatePhase::Verifying => stage(ui, i18n::t(lang, TextKey::UpdateVerifyingSHA256), tokens),
-        UpdatePhase::Review(outcome) => {
-            let key = match outcome {
-                AttestationOutcome::MissingCli => TextKey::UpdateMissingCli,
-                AttestationOutcome::Unauthenticated => TextKey::UpdateUnauthenticated,
-                AttestationOutcome::AuthCheckFailed => TextKey::UpdateAuthCheckFailed,
-                AttestationOutcome::Verified => TextKey::UpdateVerified,
-            };
-            notice(ui, Tone::Warning, i18n::t(lang, key));
-        }
-        UpdatePhase::Applying => stage(
+        UpdatePhase::Review(_) => notice(
             ui,
-            i18n::t(
-                lang,
-                if state.verified {
-                    TextKey::UpdateVerified
-                } else {
-                    TextKey::UpdateLaunchingUpdater
-                },
-            ),
-            tokens,
+            Tone::Warning,
+            i18n::t(lang, TextKey::UpdateAuthCheckFailed),
         ),
+        UpdatePhase::Applying => {
+            let key = match state.attestation {
+                Some(AttestationOutcome::MissingCli) => TextKey::UpdateMissingCli,
+                Some(AttestationOutcome::Unauthenticated) => TextKey::UpdateUnauthenticated,
+                Some(AttestationOutcome::Verified) => TextKey::UpdateVerified,
+                _ => TextKey::UpdateLaunchingUpdater,
+            };
+            stage(ui, i18n::t(lang, key), tokens);
+        }
         UpdatePhase::Failed(message) => {
             notice(ui, Tone::Danger, message);
         }
@@ -323,7 +328,7 @@ fn footer(
                         state.start_download(commands);
                     }
                     if secondary_button(ui, i18n::t(lang, TextKey::UpdateOpenOnGitHub)).clicked() {
-                        update::open_release(ui.ctx(), &info.html_url);
+                        state.link_copied = update::open_release(ui.ctx(), &info.html_url);
                     }
                     if ghost_button(ui, i18n::t(lang, TextKey::UpdateLater)).clicked() {
                         state.open = false;
@@ -334,7 +339,7 @@ fn footer(
                         state.cancel(commands);
                     }
                     if secondary_button(ui, i18n::t(lang, TextKey::UpdateOpenOnGitHub)).clicked() {
-                        update::open_release(ui.ctx(), &info.html_url);
+                        state.link_copied = update::open_release(ui.ctx(), &info.html_url);
                     }
                 }
                 UpdatePhase::Review(_) => {
@@ -356,7 +361,7 @@ fn footer(
                         state.start_download(commands);
                     }
                     if secondary_button(ui, i18n::t(lang, TextKey::UpdateOpenOnGitHub)).clicked() {
-                        update::open_release(ui.ctx(), &info.html_url);
+                        state.link_copied = update::open_release(ui.ctx(), &info.html_url);
                     }
                     if ghost_button(ui, i18n::t(lang, TextKey::CommonClose)).clicked() {
                         state.open = false;
@@ -425,16 +430,32 @@ mod tests {
     }
 
     #[test]
-    fn r07_skipped_requires_confirmation_and_can_be_cancelled() {
+    fn missing_cli_and_signed_out_are_informational() {
+        for outcome in [
+            AttestationOutcome::MissingCli,
+            AttestationOutcome::Unauthenticated,
+        ] {
+            let mut state = state();
+            let (tx, _rx) = channel();
+            state.start_download(&tx);
+            assert!(state.on_ready(outcome));
+            assert_eq!(state.phase, UpdatePhase::Applying);
+            assert_eq!(state.attestation, Some(outcome));
+            assert!(!state.on_ready(outcome));
+        }
+    }
+
+    #[test]
+    fn auth_probe_error_requires_confirmation_and_can_be_cancelled() {
         let mut state = state();
         let (tx, rx) = channel();
         state.start_download(&tx);
         let _ = rx.recv().unwrap();
-        assert!(state.on_ready(AttestationOutcome::MissingCli));
+        assert!(state.on_ready(AttestationOutcome::AuthCheckFailed));
         state.on_progress(99, 100);
         assert!(matches!(
             state.phase,
-            UpdatePhase::Review(AttestationOutcome::MissingCli)
+            UpdatePhase::Review(AttestationOutcome::AuthCheckFailed)
         ));
         state.cancel(&tx);
         assert!(matches!(

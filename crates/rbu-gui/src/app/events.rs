@@ -352,6 +352,14 @@ impl RbuApp {
                         ctx.request_repaint();
                     }
                 }
+                GuiEvent::CopyBrowserLink(url) => {
+                    ctx.copy_text(url);
+                    self.set_status(i18n::fill(
+                        self.language,
+                        TextKey::ActionsCopiedToClipboard,
+                        &[("label", "URL")],
+                    ));
+                }
                 GuiEvent::UninstallerDigest { digest, .. } => {
                     ctx.copy_text(digest);
                     self.set_status(i18n::t(
@@ -838,7 +846,7 @@ impl RbuApp {
                     // A cancelled download can still finish its last chunk; never
                     // apply an update the user backed out of.
                     if self.update_ui.on_ready(prepared.attestation) {
-                        if self.update_ui.verified {
+                        if self.update_ui.phase == crate::ui::update::UpdatePhase::Applying {
                             let _ = self.command_tx.send(GuiCommand::ApplyPreparedUpdate);
                         }
                         tracing::info!(version = %prepared.plan.version, attestation=prepared.attestation.code(), "update prepared");

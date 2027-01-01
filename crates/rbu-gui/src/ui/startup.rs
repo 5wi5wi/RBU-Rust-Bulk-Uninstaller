@@ -48,19 +48,19 @@ const NAME_MIN: f32 = 160.0;
 /// Name is bounded so Command absorbs the window's extra width instead of
 /// leaving a wide empty gulf after short app names.
 const NAME_MAX: f32 = 480.0;
-const COMMAND_MIN: f32 = 132.0;
+const COMMAND_MIN: f32 = 78.0;
 /// Command is the flex column; its drag floor is below the auto-fill floor and
 /// its ceiling leaves room for long command lines.
-const COMMAND_RESIZE_MIN: f32 = 120.0;
+const COMMAND_RESIZE_MIN: f32 = 64.0;
 const COMMAND_MAX: f32 = 800.0;
 /// Owning application, shown when a startup command resolves into an install.
 const APP_MIN: f32 = 64.0;
 const APP_MAX: f32 = 360.0;
 const SOURCE_MIN: f32 = 64.0;
 const SOURCE_MAX: f32 = 360.0;
-const SCOPE_MIN: f32 = 64.0;
+const SCOPE_MIN: f32 = 92.0;
 const SCOPE_MAX: f32 = 360.0;
-const STATUS_MIN: f32 = 82.0;
+const STATUS_MIN: f32 = 108.0;
 const STATUS_MAX: f32 = 360.0;
 /// Narrowest table this layout needs with every column shown, inter-column gaps
 /// included. Fits the 936px central panel at the 960px minimum window.

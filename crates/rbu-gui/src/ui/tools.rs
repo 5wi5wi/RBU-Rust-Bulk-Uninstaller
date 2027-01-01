@@ -527,15 +527,19 @@ pub fn show(
                     if !personal_warnings.is_empty() {
                         ui.add_space(6.0);
                         let summary = if personal_warnings.len() == 1 {
-                            format!(
-                                "Personal files detected in selected folder ({}): {}",
-                                personal_warnings[0].0.display(),
-                                personal_warnings[0].1
+                            i18n::fill(
+                                lang,
+                                TextKey::ProgramFilesPersonalFolder,
+                                &[
+                                    ("path", &personal_warnings[0].0.display().to_string()),
+                                    ("warning", &personal_warnings[0].1),
+                                ],
                             )
                         } else {
-                            format!(
-                                "Personal files detected in {} selected folders. Review their contents before confirming deletion.",
-                                personal_warnings.len()
+                            i18n::count(
+                                lang,
+                                TextKey::ProgramFilesPersonalFolders,
+                                personal_warnings.len(),
                             )
                         };
                         notice(ui, Tone::Warning, &summary);
@@ -790,7 +794,12 @@ fn folder_row(
                 },
             );
             if let Some(warning) = candidate.personal_data_warning() {
-                badge(ui, "Personal files", Tone::Warning, &warning);
+                badge(
+                    ui,
+                    i18n::t(lang, TextKey::ProgramFilesPersonalFiles),
+                    Tone::Warning,
+                    &warning,
+                );
             }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.label(

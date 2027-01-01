@@ -159,19 +159,22 @@ pub fn default_https_browser_exe() -> Option<PathBuf> {
     (!path.as_os_str().is_empty()).then_some(path)
 }
 
-fn require_browser_user_token(elevated: bool) -> Result<(), Win32Error> {
-    if elevated {
-        return Err(Win32Error::Message(
-            "Restart RBU without administrator privileges to open your browser.".into(),
-        ));
-    }
-    Ok(())
+/// Elevated processes must never invoke user-configured browser handlers.
+/// The UI copies the validated link and notifies the user instead.
+#[derive(Debug, PartialEq, Eq)]
+#[must_use]
+pub enum BrowserAction {
+    Opened,
+    CopyUrl(String),
 }
 
-/// Open an `https` URL in the user's default browser.
-///
-/// Elevated callers must reopen RBU with the original user token.
-pub fn open_url_in_default_browser(url: &str) -> Result<(), Win32Error> {
+pub fn open_url_in_default_browser(url: &str) -> Result<BrowserAction, Win32Error> {
+    let elevated =
+        rbu_core::ports::ElevationService::is_elevated(&crate::elevation::Win32Elevation::new());
+    dispatch_url(url, elevated)
+}
+
+fn dispatch_url(url: &str, elevated: bool) -> Result<BrowserAction, Win32Error> {
     if !url.starts_with("https://")
         || url
             .chars()
@@ -181,9 +184,9 @@ pub fn open_url_in_default_browser(url: &str) -> Result<(), Win32Error> {
             "Refusing to open a non-https or malformed URL".into(),
         ));
     }
-    require_browser_user_token(rbu_core::ports::ElevationService::is_elevated(
-        &crate::elevation::Win32Elevation::new(),
-    ))?;
+    if elevated {
+        return Ok(BrowserAction::CopyUrl(url.to_owned()));
+    }
     let operation = wide("open");
     let target = wide(url);
     // SAFETY: `operation` and `target` are NUL-terminated UTF-16 buffers that
@@ -200,7 +203,7 @@ pub fn open_url_in_default_browser(url: &str) -> Result<(), Win32Error> {
     };
     let code = result.0 as isize;
     if code > 32 {
-        Ok(())
+        Ok(BrowserAction::Opened)
     } else {
         Err(Win32Error::Message(format!(
             "Could not open the default browser (ShellExecuteW code {code})"
@@ -242,7 +245,7 @@ fn is_safe_local_browser_exe(exe: &Path) -> bool {
 ///
 /// Known Gecko/Chromium executables get their native search argv when unelevated;
 /// unknown browsers use the HTTPS handler only from an unelevated process.
-pub fn open_default_browser_search(query: &str) -> Result<(), Win32Error> {
+pub fn open_default_browser_search(query: &str) -> Result<BrowserAction, Win32Error> {
     let query = sanitize_search_query(query);
     if query.is_empty() {
         return Err(Win32Error::Message("Search query is empty".into()));
@@ -256,7 +259,7 @@ pub fn open_default_browser_search(query: &str) -> Result<(), Win32Error> {
                 if let Some(arguments) = browser_search_arguments(family, &query) {
                     let borrowed: Vec<&OsStr> = arguments.iter().map(OsString::as_os_str).collect();
                     if crate::process::spawn_detached(&exe, &borrowed).is_ok() {
-                        return Ok(());
+                        return Ok(BrowserAction::Opened);
                     }
                 }
             }
@@ -371,9 +374,19 @@ mod tests {
     }
 
     #[test]
-    fn r08_browser_requires_original_user_token() {
-        assert!(super::require_browser_user_token(true).is_err());
-        assert!(super::require_browser_user_token(false).is_ok());
+    fn elevated_browser_returns_only_validated_links_for_copy() {
+        let url = fallback_search_url("a & b");
+        assert_eq!(
+            dispatch_url(&url, true).unwrap(),
+            BrowserAction::CopyUrl(url)
+        );
+        for unsafe_url in [
+            "file:///C:/test",
+            "https://example.com/\narg",
+            "http://example.com",
+        ] {
+            assert!(dispatch_url(unsafe_url, true).is_err());
+        }
     }
 
     #[test]
