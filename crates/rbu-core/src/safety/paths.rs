@@ -123,6 +123,16 @@ pub struct PathProtection {
 impl PathProtection {
     pub fn new(fs: &dyn FileSystem, paths: &SystemPaths) -> Self {
         let root_key = |path: &Path| normalize_path_key(&super::normalized_path(fs, path));
+        // Keep both the shell's current paths and the conventional profile
+        // directories: a redirection can leave personal data in either place.
+        let personal = [
+            ("desktop", paths.desktop_user.as_ref()),
+            ("documents", paths.documents.as_ref()),
+            ("downloads", paths.downloads.as_ref()),
+            ("pictures", paths.pictures.as_ref()),
+            ("videos", paths.videos.as_ref()),
+            ("music", paths.music.as_ref()),
+        ];
         let mut critical_paths: Vec<PathBuf> = [
             paths.program_files.clone(),
             paths.program_files_x86.clone(),
@@ -138,14 +148,13 @@ impl PathProtection {
             paths.start_menu_common.clone(),
             paths.startup_user.clone(),
             paths.startup_common.clone(),
-            paths.desktop_user.clone(),
             paths.desktop_public.clone(),
-            paths.documents.clone(),
             paths.windows_dir.clone(),
         ]
         .into_iter()
         .flatten()
         .collect();
+        critical_paths.extend(personal.iter().filter_map(|(_, path)| path.cloned()));
         if let Some(windows) = &paths.windows_dir {
             for relative in [
                 "System32",
@@ -203,11 +212,10 @@ impl PathProtection {
         .collect();
 
         let mut user_data: Vec<(&'static str, String)> = Vec::new();
-        if let Some(root) = &paths.desktop_user {
-            user_data.push(("desktop", root_key(root)));
-        }
-        if let Some(root) = &paths.documents {
-            user_data.push(("documents", root_key(root)));
+        for (label, path) in personal {
+            if let Some(root) = path {
+                user_data.push((label, root_key(root)));
+            }
         }
         if let Some(profile) = &paths.user_profile {
             for folder in USER_DATA_FOLDERS {

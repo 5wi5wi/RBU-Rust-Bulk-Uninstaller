@@ -2663,6 +2663,182 @@ mod quarantine_cleanup {
         }
     }
 
+    #[cfg(windows)]
+    mod hash_failures {
+        use super::*;
+        use std::os::windows::fs::OpenOptionsExt;
+
+        fn exclusive(path: &Path) -> std::fs::File {
+            std::fs::OpenOptions::new()
+                .read(true)
+                .share_mode(0)
+                .open(path)
+                .unwrap()
+        }
+
+        fn setup(
+            nested: bool,
+        ) -> (
+            tempfile::TempDir,
+            AppEntry,
+            SystemPaths,
+            JunkCandidate,
+            PathBuf,
+        ) {
+            let (temp, paths, app, fs, registry, shortcuts, install) = fixture();
+            let target = if nested {
+                install
+            } else {
+                paths
+                    .start_menu_user
+                    .as_ref()
+                    .unwrap()
+                    .join("Acme Editor.lnk")
+            };
+            let candidate = JunkScanner::new(fs, registry, shortcuts, paths.clone())
+                .scan(std::slice::from_ref(&app), &[])
+                .candidates
+                .into_iter()
+                .find(|c| c.path.as_ref() == Some(&target))
+                .unwrap();
+            let file = if nested {
+                target.join("editor.exe")
+            } else {
+                target
+            };
+            (temp, app, paths, candidate, file)
+        }
+
+        fn clean(
+            app: &AppEntry,
+            paths: &SystemPaths,
+            item: &JunkCandidate,
+            opt_in: bool,
+            blocked: bool,
+        ) -> rbu_core::junk::CleanupReport {
+            let deleter = Arc::new(TestRebootDeleter {
+                blocked,
+                ..Default::default()
+            });
+            let remover = Arc::new(TestRemover::default());
+            let engine = CleanupEngine::new(
+                Arc::new(RealFileSystem),
+                Arc::new(MockRegistry::default()),
+                Arc::new(TestRegistryWriter::default()),
+                remover.clone(),
+                Arc::new(rbu_core::ports::RealFileWriter),
+                paths.clone(),
+                CleanupOptions {
+                    delete_on_reboot: opt_in,
+                    permanent_fallback: true,
+                    ..Default::default()
+                },
+            )
+            .with_reboot_deleter(deleter.clone())
+            .with_quarantine(
+                Arc::new(TestQuarantineMover {
+                    behavior: MoverBehavior::Rename,
+                }),
+                Arc::new(TestQuarantinePlatform::default()),
+            );
+            let report = engine.run(std::slice::from_ref(item), std::slice::from_ref(app), &[]);
+            assert!(remover.removed.lock().unwrap().is_empty());
+            assert_eq!(
+                report.scheduled_on_reboot_paths(),
+                deleter.scheduled.lock().unwrap().as_slice()
+            );
+            report
+        }
+
+        #[test]
+        fn f03_exclusive_hash_lock_requires_opt_in_and_allows_retry() {
+            let (_temp, app, mut paths, item, file) = setup(false);
+            let held = exclusive(&file);
+            let report = clean(&app, &paths, &item, false, false);
+            assert_eq!(
+                report.locked_paths,
+                std::slice::from_ref(&file),
+                "{report:?}"
+            );
+            assert!(report.results[0].message.contains("retry"));
+            assert!(!report.reboot_recommended());
+            // Outside the allowed root, then inside a simulated admin root
+            // with and without permission. No real boot changes are made.
+            assert!(!clean(&app, &paths, &item, true, false).reboot_recommended());
+            paths.program_files_x86 = paths.start_menu_user.clone();
+            let refused = clean(&app, &paths, &item, true, true);
+            assert!(!refused.reboot_recommended());
+            assert!(
+                refused.results[0].message.contains("Administrator"),
+                "{refused:?}"
+            );
+            let allowed = clean(&app, &paths, &item, true, false);
+            assert_eq!(
+                allowed.scheduled_on_reboot_paths(),
+                std::slice::from_ref(&file),
+                "{allowed:?}"
+            );
+            drop(held);
+            assert_eq!(std::fs::read(&file).unwrap(), b"lnk");
+            let retry = clean(&app, &paths, &item, false, false);
+            assert_eq!(
+                retry.results[0].status,
+                CleanupStatus::Quarantined,
+                "{retry:?}"
+            );
+            assert!(!file.exists());
+        }
+
+        #[test]
+        fn f03_nested_hash_lock_never_schedules_parent() {
+            let (_temp, app, paths, item, file) = setup(true);
+            let held = exclusive(&file);
+            let report = clean(&app, &paths, &item, true, false);
+            assert!(
+                report.locked_paths.is_empty() && !report.reboot_recommended(),
+                "{report:?}"
+            );
+            assert!(
+                report.results[0].message.contains("editor.exe"),
+                "{report:?}"
+            );
+            drop(held);
+            assert_eq!(std::fs::read(file).unwrap(), b"exe");
+        }
+
+        #[test]
+        fn f03_access_denied_is_not_a_lock() {
+            let (_temp, app, mut paths, item, file) = setup(false);
+            paths.program_files_x86 = paths.start_menu_user.clone();
+            // Deny only FILE_READ_DATA on the disposable shortcut.
+            let acl = |args: &[&str]| {
+                let exe = PathBuf::from(std::env::var_os("SystemRoot").unwrap())
+                    .join(r"System32\icacls.exe");
+                assert!(std::process::Command::new(exe)
+                    .arg(&file)
+                    .args(args)
+                    .output()
+                    .unwrap()
+                    .status
+                    .success());
+            };
+            acl(&["/deny", "*S-1-1-0:(RD)"]);
+            let denied = std::fs::File::open(&file).unwrap_err();
+            let report = clean(&app, &paths, &item, true, false);
+            acl(&["/remove:d", "*S-1-1-0"]);
+            assert_eq!(denied.raw_os_error(), Some(5));
+            assert!(
+                report.locked_paths.is_empty() && !report.reboot_recommended(),
+                "{report:?}"
+            );
+            assert!(
+                report.results[0].message.contains("access denied"),
+                "{report:?}"
+            );
+            assert_eq!(std::fs::read(file).unwrap(), b"lnk");
+        }
+    }
+
     #[test]
     fn cleanup_move_failure_is_reported_and_not_claimed_quarantined() {
         let run = run_cleanup(MoverBehavior::Fail, DeleteMode::RecycleBin, true);

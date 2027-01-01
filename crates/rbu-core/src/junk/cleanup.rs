@@ -1018,19 +1018,10 @@ impl CleanupEngine {
                             fallback = Some((batch, kind, size_bytes));
                             self.remover.remove(path, DeleteMode::RecycleBin)
                         }
-                        Err(QuarantineError::Move(QuarantineFsError::Locked(locked))) => {
-                            Err(RemoveError::new(
-                                32,
-                                format!("locked by another process: {}", locked.display()),
-                            ))
-                        }
-                        Err(QuarantineError::Move(QuarantineFsError::AccessDenied(denied))) => Err(
-                            RemoveError::new(5, format!("access denied: {}", denied.display())),
-                        ),
                         Err(error) => {
-                            report
-                                .results
-                                .push(failed(candidate, quarantine_failure(&error)));
+                            let result =
+                                self.quarantine_error(candidate, path, &error, &mut report);
+                            report.results.push(result);
                             continue;
                         }
                     }
@@ -1105,23 +1096,12 @@ impl CleanupEngine {
                 }
             }
 
-            // A locked path is recorded even when the caller did not opt in:
-            // the GUI counts them to offer the reboot action.
-            if final_error.is_sharing_violation() {
-                report.locked_paths.push(path.clone());
-            }
-            if let Some((result, scheduled_paths)) =
-                self.schedule_reboot(candidate, path, &final_error, &failure_message)
-            {
-                for scheduled in scheduled_paths {
-                    if !report.scheduled_on_reboot_paths.contains(&scheduled) {
-                        report.scheduled_on_reboot_paths.push(scheduled);
-                    }
-                }
-                report.results.push(result);
+            let result = if final_error.is_sharing_violation() {
+                self.locked_result(candidate, path, &failure_message, &mut report)
             } else {
-                report.results.push(failed(candidate, failure_message));
-            }
+                failed(candidate, failure_message)
+            };
+            report.results.push(result);
         }
 
         for result in &mut report.results {
@@ -1206,8 +1186,8 @@ impl CleanupEngine {
                             handled = true;
                         }
                         Err(error) => {
-                            result.status = CleanupStatus::Failed;
-                            result.message = quarantine_failure(&error);
+                            result = self.quarantine_error(candidate, &path, &error, report);
+                            result.display = path.display().to_string();
                             handled = true;
                         }
                     }
@@ -1242,18 +1222,53 @@ impl CleanupEngine {
         }
     }
 
-    /// Opt-in reboot fallback for one locked path.
-    ///
-    /// Returns `None` when the caller did not ask for it or the failure was not
-    /// a sharing/lock error, so the ordinary failure path keeps its message.
+    fn quarantine_error(
+        &self,
+        candidate: &JunkCandidate,
+        path: &std::path::Path,
+        error: &QuarantineError,
+        report: &mut CleanupReport,
+    ) -> CleanupResult {
+        if let QuarantineError::Move(QuarantineFsError::Locked(locked)) = error {
+            let message = format!("{error}. Close the application and retry cleanup.");
+            // Never escalate a failed hash to permanent removal. Only the
+            // selected target itself can enter the opt-in reboot path.
+            if locked == path {
+                return self.locked_result(candidate, path, &message, report);
+            }
+            return failed(candidate, message);
+        }
+        // Access denied is not evidence of a lock.
+        failed(candidate, quarantine_failure(error))
+    }
+
+    fn locked_result(
+        &self,
+        candidate: &JunkCandidate,
+        path: &std::path::Path,
+        message: &str,
+        report: &mut CleanupReport,
+    ) -> CleanupResult {
+        report.locked_paths.push(path.to_owned());
+        let Some((result, scheduled_paths)) = self.schedule_reboot(candidate, path, message) else {
+            return failed(candidate, message.to_owned());
+        };
+        for scheduled in scheduled_paths {
+            if !report.scheduled_on_reboot_paths.contains(&scheduled) {
+                report.scheduled_on_reboot_paths.push(scheduled);
+            }
+        }
+        result
+    }
+
+    /// Opt-in reboot fallback for a confirmed lock on this path.
     fn schedule_reboot(
         &self,
         candidate: &JunkCandidate,
         path: &std::path::Path,
-        error: &crate::ports::RemoveError,
         failure_message: &str,
     ) -> Option<(CleanupResult, Vec<PathBuf>)> {
-        if !self.options.delete_on_reboot || !error.is_sharing_violation() {
+        if !self.options.delete_on_reboot {
             return None;
         }
         let Some(deleter) = self.rebooter.as_ref() else {

@@ -4,8 +4,9 @@ use rbu_core::ports::{KnownFolder, KnownFolderError, KnownFolders};
 use windows::core::{Error as CoreError, GUID, HRESULT, PWSTR};
 use windows::Win32::System::Com::CoTaskMemFree;
 use windows::Win32::UI::Shell::{
-    FOLDERID_CommonStartup, FOLDERID_Desktop, FOLDERID_Documents, FOLDERID_Startup,
-    SHGetKnownFolderPath, KF_FLAG_DEFAULT,
+    FOLDERID_CommonStartup, FOLDERID_Desktop, FOLDERID_Documents, FOLDERID_Downloads,
+    FOLDERID_Music, FOLDERID_Pictures, FOLDERID_Startup, FOLDERID_Videos, SHGetKnownFolderPath,
+    KF_FLAG_DEFAULT,
 };
 
 use crate::error::Win32Error;
@@ -56,6 +57,10 @@ impl KnownFolders for Win32KnownFolders {
         let id = match folder {
             KnownFolder::Desktop => &FOLDERID_Desktop,
             KnownFolder::Documents => &FOLDERID_Documents,
+            KnownFolder::Downloads => &FOLDERID_Downloads,
+            KnownFolder::Pictures => &FOLDERID_Pictures,
+            KnownFolder::Videos => &FOLDERID_Videos,
+            KnownFolder::Music => &FOLDERID_Music,
             KnownFolder::StartupUser => &FOLDERID_Startup,
             KnownFolder::StartupCommon => &FOLDERID_CommonStartup,
         };
@@ -71,5 +76,85 @@ impl Drop for TaskMemGuard {
         // SAFETY: the pointer came from SHGetKnownFolderPath, which allocates
         // with CoTaskMemAlloc, and is freed only here.
         unsafe { CoTaskMemFree(Some(self.0.as_ptr().cast())) };
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rbu_core::{
+        safety::{PathRole, SafetyEngine},
+        AppEntry, AppSource, RealFileSystem, SystemPaths,
+    };
+
+    #[test]
+    fn f12_native_folder_ids_match_the_shell() {
+        for (folder, id) in [
+            (KnownFolder::Downloads, FOLDERID_Downloads),
+            (KnownFolder::Pictures, FOLDERID_Pictures),
+            (KnownFolder::Videos, FOLDERID_Videos),
+            (KnownFolder::Music, FOLDERID_Music),
+        ] {
+            let expected = known_folder_path(&id).map_err(|e| e.code().0);
+            assert_eq!(Win32KnownFolders.path(folder).map_err(|e| e.code), expected);
+        }
+    }
+
+    // Model shell redirection in an isolated profile without changing the
+    // logged-in user's folders or moving any existing data.
+    struct Redirected(PathBuf);
+    impl KnownFolders for Redirected {
+        fn path(&self, folder: KnownFolder) -> Result<PathBuf, KnownFolderError> {
+            Ok(self.0.join(format!("Library-{folder:?}")))
+        }
+    }
+
+    fn check_profile(redirect: bool) {
+        let dir = tempfile::tempdir().unwrap();
+        let mut paths = SystemPaths::for_test(dir.path());
+        let target = dir.path().join("Redirected");
+        if redirect {
+            assert!(paths
+                .apply_known_folders(&Redirected(target.clone()))
+                .is_empty());
+        }
+        let app = AppEntry::new("demo", "Demo", AppSource::Registry);
+        let fs = RealFileSystem;
+        let safety = SafetyEngine::new(&fs, &paths, &[]);
+        for name in ["Downloads", "Pictures", "Videos", "Music"] {
+            let mut roots = vec![paths.user_profile.as_ref().unwrap().join(name)];
+            if redirect {
+                roots.push(target.join(format!("Library-{name}")));
+            }
+            for root in roots {
+                let child = root.join("Demo");
+                std::fs::create_dir_all(&child).unwrap();
+                for path in [&root, &child] {
+                    assert!(
+                        safety
+                            .assess_path(&app, path, &PathRole::InstallDirectory)
+                            .hard_blocked,
+                        "{}",
+                        path.display()
+                    );
+                }
+            }
+        }
+        let neighbor = target.join("Library-Downloads-Editor");
+        std::fs::create_dir_all(&neighbor).unwrap();
+        assert!(
+            !safety
+                .assess_path(&app, &neighbor, &PathRole::InstallDirectory)
+                .hard_blocked
+        );
+    }
+
+    #[test]
+    fn f12_redirected_roots_and_neighbors() {
+        check_profile(true);
+    }
+    #[test]
+    fn f12_standard_roots_and_neighbors() {
+        check_profile(false);
     }
 }

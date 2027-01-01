@@ -205,7 +205,7 @@ impl QuarantineStore {
         let dir = self.root.join(batch_id);
         let _lock = BatchLock::acquire(&dir)?;
         let manifest = if recover {
-            super::restore::recover_move(&dir)?
+            super::restore::recover_move(&dir, None)?
         } else {
             load_manifest(&dir)?
         };
@@ -388,7 +388,7 @@ impl QuarantineBatch {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                 return Err(QuarantineFsError::SourceMissing(source_path).into())
             }
-            Err(error) => return Err(QuarantineError::Io(error)),
+            Err(error) => return Err(super::fsops::read_error(&source_path, error)),
         };
         if is_reparse(&metadata) {
             return Err(QuarantineFsError::RefusedReparse(source_path).into());

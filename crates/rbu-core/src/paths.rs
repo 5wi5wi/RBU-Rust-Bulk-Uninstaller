@@ -24,6 +24,10 @@ pub struct SystemPaths {
     pub desktop_user: Option<PathBuf>,
     pub desktop_public: Option<PathBuf>,
     pub documents: Option<PathBuf>,
+    pub downloads: Option<PathBuf>,
+    pub pictures: Option<PathBuf>,
+    pub videos: Option<PathBuf>,
+    pub music: Option<PathBuf>,
     pub windows_dir: Option<PathBuf>,
     pub scoop_root: Option<PathBuf>,
     pub steam_root: Option<PathBuf>,
@@ -118,6 +122,10 @@ impl SystemPaths {
             local_appdata,
             appdata,
             program_data,
+            downloads: user_profile.as_ref().map(|root| root.join("Downloads")),
+            pictures: user_profile.as_ref().map(|root| root.join("Pictures")),
+            videos: user_profile.as_ref().map(|root| root.join("Videos")),
+            music: user_profile.as_ref().map(|root| root.join("Music")),
             user_profile,
             public_root,
             start_menu_user,
@@ -150,6 +158,10 @@ impl SystemPaths {
         for folder in [
             KnownFolder::Desktop,
             KnownFolder::Documents,
+            KnownFolder::Downloads,
+            KnownFolder::Pictures,
+            KnownFolder::Videos,
+            KnownFolder::Music,
             KnownFolder::StartupUser,
             KnownFolder::StartupCommon,
         ] {
@@ -157,6 +169,10 @@ impl SystemPaths {
                 Ok(path) => match folder {
                     KnownFolder::Desktop => self.desktop_user = Some(path),
                     KnownFolder::Documents => self.documents = Some(path),
+                    KnownFolder::Downloads => self.downloads = Some(path),
+                    KnownFolder::Pictures => self.pictures = Some(path),
+                    KnownFolder::Videos => self.videos = Some(path),
+                    KnownFolder::Music => self.music = Some(path),
                     KnownFolder::StartupUser => self.startup_user = Some(path),
                     KnownFolder::StartupCommon => self.startup_common = Some(path),
                 },
@@ -189,6 +205,10 @@ impl SystemPaths {
             desktop_user: Some(root.join(r"User\Desktop")),
             desktop_public: Some(root.join(r"Users\Public\Desktop")),
             documents: Some(root.join(r"User\Documents")),
+            downloads: Some(root.join(r"User\Downloads")),
+            pictures: Some(root.join(r"User\Pictures")),
+            videos: Some(root.join(r"User\Videos")),
+            music: Some(root.join(r"User\Music")),
             windows_dir: Some(root.join("Windows")),
             scoop_root: Some(root.join("scoop")),
             steam_root: Some(root.join("Steam")),
@@ -210,6 +230,16 @@ mod tests {
         let temp = tempfile::TempDir::new().unwrap();
         let mut paths = SystemPaths::for_test(temp.path());
         let known = MockKnownFolders::new()
+            .with_path(
+                KnownFolder::Downloads,
+                temp.path().join(r"Redirected\Downloads"),
+            )
+            .with_path(
+                KnownFolder::Pictures,
+                temp.path().join(r"Redirected\Pictures"),
+            )
+            .with_path(KnownFolder::Videos, temp.path().join(r"Redirected\Videos"))
+            .with_path(KnownFolder::Music, temp.path().join(r"Redirected\Music"))
             .with_path(KnownFolder::Desktop, temp.path().join(r"OneDrive\Desktop"))
             .with_path(
                 KnownFolder::Documents,
@@ -227,6 +257,17 @@ mod tests {
         let failures = paths.apply_known_folders(&known);
 
         assert!(failures.is_empty());
+        assert_eq!(
+            paths.downloads,
+            Some(temp.path().join(r"Redirected\Downloads"))
+        );
+        assert_eq!(
+            paths.pictures,
+            Some(temp.path().join(r"Redirected\Pictures"))
+        );
+        assert_eq!(paths.videos, Some(temp.path().join(r"Redirected\Videos")));
+        assert_eq!(paths.music, Some(temp.path().join(r"Redirected\Music")));
+
         assert_eq!(
             paths.desktop_user,
             Some(temp.path().join(r"OneDrive\Desktop"))
@@ -260,7 +301,12 @@ mod tests {
 
         let failures = paths.apply_known_folders(&known);
 
-        assert_eq!(failures.len(), 4);
+        assert_eq!(failures.len(), 8);
+        assert_eq!(paths.downloads, Some(temp.path().join(r"User\Downloads")));
+        assert_eq!(paths.pictures, Some(temp.path().join(r"User\Pictures")));
+        assert_eq!(paths.videos, Some(temp.path().join(r"User\Videos")));
+        assert_eq!(paths.music, Some(temp.path().join(r"User\Music")));
+
         assert_eq!(paths.documents, fallback);
     }
 }

@@ -245,14 +245,9 @@ fn destination_matches_entry(destination: &Path, entry: &QuarantineFileEntry) ->
     }
 }
 
-/// Called only under the batch lease. Never guess which of two copies is
-/// authoritative. A failed check leaves the journal intact for manual review.
-pub(super) fn recover_move(dir: &Path) -> Result<QuarantineManifest, QuarantineError> {
-    let mut manifest = load_manifest(dir)?;
-    if !manifest.pending_move {
-        return Ok(manifest);
-    }
-    let entry = manifest.files.last().expect("validated pending entry");
+/// A single matching source means the rename never happened. A single
+/// matching payload means it finished. Anything else needs manual review.
+fn pending_was_moved(dir: &Path, entry: &QuarantineFileEntry) -> Result<bool, QuarantineError> {
     let source = Path::new(&entry.original_path);
     let payload = rel_under(dir, &entry.quarantine_rel_path, QUARANTINE_FILES_DIR)?;
     let present = |path: &Path| -> Result<bool, QuarantineError> {
@@ -266,16 +261,44 @@ pub(super) fn recover_move(dir: &Path) -> Result<QuarantineManifest, QuarantineE
         }
     };
     match (present(source)?, present(&payload)?) {
-        (true, false) if destination_matches_entry(source, entry) => {
+        (true, false) if destination_matches_entry(source, entry) => Ok(false),
+        (false, true) if destination_matches_entry(&payload, entry) => Ok(true),
+        _ => Err(QuarantineError::Verify(format!(
+            "ambiguous source and payload: {} and {}",
+            source.display(),
+            payload.display()
+        ))),
+    }
+}
+
+/// Called under the batch lease. Only restore may continue past an unresolved
+/// journal entry. Manifest validation and persistence failures remain fatal.
+pub(super) fn recover_move(
+    dir: &Path,
+    report: Option<&mut RestoreReport>,
+) -> Result<QuarantineManifest, QuarantineError> {
+    let mut manifest = load_manifest(dir)?;
+    if !manifest.pending_move {
+        return Ok(manifest);
+    }
+    let entry = manifest.files.last().expect("validated pending entry");
+    match pending_was_moved(dir, entry) {
+        Ok(false) => {
             manifest.files.pop();
         }
-        (false, true) if destination_matches_entry(&payload, entry) => {}
-        _ => {
-            return Err(QuarantineError::Verify(format!(
-                "interrupted move needs review: {} and {}",
-                source.display(),
-                payload.display()
-            )))
+        Ok(true) => {}
+        Err(error) => {
+            let Some(report) = report else {
+                return Err(error);
+            };
+            report.errors.push(item_error(
+                RestoreCategory::File,
+                &entry.id,
+                &entry.original_path,
+                error_reason(&error),
+                format!("Interrupted move needs manual review: {error}"),
+            ));
+            return Ok(manifest);
         }
     }
     manifest.pending_move = false;
@@ -297,12 +320,22 @@ pub fn restore_quarantine_batch(
     platform: &dyn QuarantinePlatform,
 ) -> Result<RestoreReport, QuarantineError> {
     let _lease = BatchLock::acquire(batch_dir)?;
-    let mut manifest = recover_move(batch_dir)?;
     let mut report = RestoreReport::default();
+    let mut manifest = recover_move(batch_dir, Some(&mut report))?;
+    let pending = manifest.pending_move.then(|| {
+        let entry = manifest.files.last().expect("validated pending entry");
+        (
+            normalize_path_key(Path::new(&entry.original_path)),
+            normalize_path_key(&batch_dir.join(&entry.quarantine_rel_path)),
+        )
+    });
     let batch_key = normalize_path_key(batch_dir);
     let root_key = batch_dir.parent().map(normalize_path_key);
 
     for index in 0..manifest.files.len() {
+        if manifest.pending_move && index + 1 == manifest.files.len() {
+            continue; // Still journaled. Never reinterpret it as a completed move.
+        }
         let entry = manifest.files[index].clone();
         match entry.disposition {
             QuarantineDisposition::RecycleBin => {
@@ -317,6 +350,21 @@ pub fn restore_quarantine_batch(
         }
         let original = PathBuf::from(&entry.original_path);
         let original_key = normalize_path_key(&original);
+        if pending.as_ref().is_some_and(|(source, payload)| {
+            let held = normalize_path_key(&batch_dir.join(&entry.quarantine_rel_path));
+            [source, payload]
+                .iter()
+                .any(|key| paths_overlap(&original_key, key) || paths_overlap(&held, key))
+        }) {
+            report.errors.push(item_error(
+                RestoreCategory::File,
+                &entry.id,
+                &entry.original_path,
+                RestoreErrorReason::UnsafePath,
+                "path overlaps an interrupted move awaiting review",
+            ));
+            continue;
+        }
         if paths_overlap(&original_key, &batch_key)
             || root_key
                 .as_deref()
@@ -475,6 +523,19 @@ pub fn restore_quarantine_batch(
         if backup.restored {
             report.startup_restored += 1;
             continue;
+        }
+        if let (Some((source, payload)), Some(path)) = (&pending, &backup.original_path) {
+            let key = normalize_path_key(Path::new(path));
+            if paths_overlap(&key, source) || paths_overlap(&key, payload) {
+                report.errors.push(item_error(
+                    RestoreCategory::Startup,
+                    &backup.id,
+                    path,
+                    RestoreErrorReason::UnsafePath,
+                    "startup target overlaps an interrupted move awaiting review",
+                ));
+                continue;
+            }
         }
         match restore_startup_backup(batch_dir, &backup, platform) {
             Ok(()) => {

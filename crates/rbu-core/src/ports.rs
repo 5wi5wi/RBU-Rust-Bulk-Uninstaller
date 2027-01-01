@@ -1076,6 +1076,10 @@ pub trait RestorePointService: Send + Sync {
 pub enum KnownFolder {
     Desktop,
     Documents,
+    Downloads,
+    Pictures,
+    Videos,
+    Music,
     StartupUser,
     StartupCommon,
 }
