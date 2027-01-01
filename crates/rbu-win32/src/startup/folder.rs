@@ -1,6 +1,7 @@
 //! Startup-folder entries and their reversible rename convention.
 
 use std::fs;
+use std::os::windows::ffi::OsStrExt;
 use std::os::windows::fs::MetadataExt;
 use std::path::{Component, Path, PathBuf};
 
@@ -137,6 +138,13 @@ impl StartupFolders {
         entry: &StartupEntry,
         enabled: bool,
     ) -> Result<(), StartupError> {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows::core::PCWSTR;
+        use windows::Win32::Storage::FileSystem::{
+            MoveFileExW, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
+            FILE_READ_ATTRIBUTES, FILE_SHARE_READ, FILE_SHARE_WRITE, MOVE_FILE_FLAGS,
+        };
+
         let root = self.root_for(entry)?;
         let name = validate_name(&entry.name)?;
         let original = root.join(name);
@@ -148,25 +156,69 @@ impl StartupFolders {
             (&original, &disabled)
         };
 
-        if !from.exists() {
+        // Pin the Startup root directory without following reparse points so
+        // the directory cannot be swapped to a junction during the rename.
+        let root_pin = fs::OpenOptions::new()
+            .access_mode(FILE_READ_ATTRIBUTES.0)
+            .share_mode((FILE_SHARE_READ | FILE_SHARE_WRITE).0)
+            .custom_flags((FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS).0)
+            .open(&root)
+            .map_err(io_error)?;
+        let root_meta = root_pin.metadata().map_err(io_error)?;
+        if !root_meta.is_dir()
+            || root_meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0
+        {
             return Err(StartupError::new(
-                2,
-                format!("startup folder item not found: {}", from.display()),
+                5,
+                format!("refusing redirected startup folder: {}", root.display()),
             ));
         }
-        if to.exists() {
+
+        // Verify source is a plain file without following symlinks/reparse points.
+        let source_handle = fs::OpenOptions::new()
+            .access_mode(FILE_READ_ATTRIBUTES.0)
+            .share_mode((FILE_SHARE_READ | FILE_SHARE_WRITE).0)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0)
+            .open(from)
+            .map_err(io_error)?;
+        let source_meta = source_handle.metadata().map_err(io_error)?;
+        if source_meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0 {
             return Err(StartupError::new(
-                183,
-                format!("startup folder item already exists: {}", to.display()),
+                5,
+                format!("refusing reparse point startup item: {}", from.display()),
             ));
         }
-        if !fs::metadata(from).map_err(io_error)?.is_file() {
+        if !source_meta.is_file() {
             return Err(StartupError::new(
                 -1,
                 format!("startup folder item is not a file: {}", from.display()),
             ));
         }
-        fs::rename(from, to).map_err(io_error)
+        drop(source_handle);
+
+        // MoveFileExW without MOVEFILE_REPLACE_EXISTING atomically fails with
+        // ERROR_ALREADY_EXISTS (183) if `to` already exists, never overwriting it.
+        let from_wide: Vec<u16> = from
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let to_wide: Vec<u16> = to
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        // SAFETY: both buffers are NUL-terminated UTF-16 paths valid for the call.
+        unsafe {
+            MoveFileExW(
+                PCWSTR(from_wide.as_ptr()),
+                PCWSTR(to_wide.as_ptr()),
+                MOVE_FILE_FLAGS(0),
+            )
+        }
+        .map_err(|error| StartupError::new(error.code().0, error.to_string()))?;
+        drop(root_pin);
+        Ok(())
     }
 
     /// Capture a plain Startup item into `dir/item.bin` without deleting it.
@@ -508,5 +560,27 @@ mod tests {
                 "{name} must be rejected"
             );
         }
+    }
+
+    #[test]
+    fn r21_set_enabled_refuses_to_overwrite_existing_target_file() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = folders(temp.path());
+        let active = temp.path().join("demo.lnk");
+        let disabled = temp.path().join(format!("demo.lnk{DISABLED_SUFFIX}"));
+        fs::write(&active, b"original").unwrap();
+        fs::write(&disabled, b"preexisting").unwrap();
+
+        let entry = StartupEntry::new(
+            "demo.lnk",
+            "",
+            StartupSource::StartupFolder,
+            StartupScope::User,
+            true,
+            temp.path().to_string_lossy(),
+        );
+        assert!(store.set_enabled(&entry, false).is_err());
+        assert_eq!(fs::read(&active).unwrap(), b"original");
+        assert_eq!(fs::read(&disabled).unwrap(), b"preexisting");
     }
 }

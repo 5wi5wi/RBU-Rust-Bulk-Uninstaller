@@ -309,19 +309,44 @@ impl RbuApp {
     }
 
     pub(super) fn apply_loaded_preset(&mut self, loaded: ui::presets_modal::LoadedPreset) {
-        let ambiguous_count = loaded.resolution.ambiguous.len();
+        // Always resolve against the live app list by stable ID so a rescan
+        // between loading and applying can never select the wrong row by stale
+        // Vec index.
+        let (candidate_ids, ambiguous_count): (Vec<String>, usize) = if !loaded.is_bcul {
+            let live = rbu_core::resolve_preset(&loaded.preset, &self.model.apps);
+            let ids = live
+                .selected
+                .iter()
+                .filter_map(|index| self.model.apps.get(*index))
+                .map(|app| app.id.clone())
+                .collect();
+            (ids, live.ambiguous.len())
+        } else if !loaded.selected_ids.is_empty() {
+            let ids = loaded
+                .selected_ids
+                .iter()
+                .filter(|id| self.model.apps.iter().any(|app| app.id == **id))
+                .cloned()
+                .collect();
+            (ids, loaded.resolution.ambiguous.len())
+        } else {
+            let ids = loaded
+                .resolution
+                .selected
+                .iter()
+                .filter_map(|index| self.model.apps.get(*index))
+                .map(|app| app.id.clone())
+                .collect();
+            (ids, loaded.resolution.ambiguous.len())
+        };
         let mut protected_count = 0;
-        let ids: Vec<String> = loaded
-            .resolution
-            .selected
-            .iter()
-            .filter_map(|index| self.model.apps.get(*index))
-            .filter(|app| {
-                let protected = self.model.is_protected(&app.id);
+        let ids: Vec<String> = candidate_ids
+            .into_iter()
+            .filter(|id| {
+                let protected = self.model.is_protected(id);
                 protected_count += usize::from(protected);
                 !protected
             })
-            .map(|app| app.id.clone())
             .collect();
         if ids.is_empty() {
             self.model.selected.clear();

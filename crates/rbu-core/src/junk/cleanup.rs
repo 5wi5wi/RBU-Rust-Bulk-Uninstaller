@@ -17,8 +17,8 @@ use crate::ports::{
     RegistryKey, RegistryReader, RegistryWriter, RemoveError, RemoveOutcome,
 };
 use crate::quarantine::{
-    QuarantineApp, QuarantineBatch, QuarantineEntryKind, QuarantineError, QuarantineFsError,
-    QuarantineMover, QuarantinePlatform, QuarantineStore,
+    QuarantineApp, QuarantineAttempt, QuarantineBatch, QuarantineEntryKind, QuarantineError,
+    QuarantineFsError, QuarantineMover, QuarantinePlatform, QuarantineStore,
 };
 use crate::safety::{ConfidenceLevel, PathRole, RegistryRole, SafetyEngine};
 
@@ -642,19 +642,7 @@ impl CleanupEngine {
                     }
                     seen.push(app_id.as_str());
                     if let Some(app) = uninstalled.iter().find(|app| &app.id == app_id) {
-                        // Manifest item ids refuse separators, so map the app id
-                        // into a safe unique form (the manifest is informational).
-                        let base = quarantine_app_id(&app.id);
-                        let mut id = base.clone();
-                        let mut suffix = 2;
-                        while apps.iter().any(|existing| existing.id == id) {
-                            id = format!("{base}-{suffix}");
-                            suffix += 1;
-                        }
-                        apps.push(QuarantineApp {
-                            id,
-                            name: app.display_name.clone(),
-                        });
+                        apps.push(QuarantineApp::from_source(&app.id, &app.display_name));
                     }
                 }
             }
@@ -875,7 +863,7 @@ impl CleanupEngine {
         let mut quarantine_blocked = false;
         if let Some(store) = &quarantine_store {
             if quarantine.is_none() && !files.is_empty() {
-                match store.create_batch(quarantine_apps.clone()) {
+                match store.create_active_batch(quarantine_apps.clone()) {
                     Ok(batch) => {
                         report.quarantine_directory = Some(batch.dir().to_path_buf());
                         quarantine = Some(batch);
@@ -971,15 +959,15 @@ impl CleanupEngine {
                     continue;
                 }
             }
-            let mut recycled_via_fallback = false;
+            let mut fallback = None;
             let outcome = match quarantine.as_mut() {
                 Some(batch) => {
                     let mover = self
                         .quarantine_mover
                         .as_deref()
                         .expect("a live batch always has an injected mover");
-                    match batch.quarantine_file(mover, path) {
-                        Ok(_) => {
+                    match batch.quarantine_attempt(mover, path) {
+                        Ok(QuarantineAttempt::Moved(_)) => {
                             report.results.push(CleanupResult {
                                 candidate_id: candidate.id.clone(),
                                 kind: candidate.kind,
@@ -989,10 +977,12 @@ impl CleanupEngine {
                             });
                             continue;
                         }
-                        Err(QuarantineError::Move(QuarantineFsError::CrossVolume { .. })) => {
+                        Ok(QuarantineAttempt::CrossVolume {
+                            kind, size_bytes, ..
+                        }) => {
                             // Quarantine is same-volume only; cross-volume targets
                             // keep the reversible Recycle Bin disposition.
-                            recycled_via_fallback = true;
+                            fallback = Some((batch, kind, size_bytes));
                             self.remover.remove(path, DeleteMode::RecycleBin)
                         }
                         Err(QuarantineError::Move(QuarantineFsError::Locked(locked))) => {
@@ -1005,10 +995,9 @@ impl CleanupEngine {
                             RemoveError::new(5, format!("access denied: {}", denied.display())),
                         ),
                         Err(error) => {
-                            report.results.push(failed(
-                                candidate,
-                                format!("quarantine failed, nothing deleted: {error}"),
-                            ));
+                            report
+                                .results
+                                .push(failed(candidate, quarantine_failure(&error)));
                             continue;
                         }
                     }
@@ -1017,33 +1006,9 @@ impl CleanupEngine {
             };
             let outcome = match outcome {
                 Ok(RemoveOutcome::Recycled) => {
-                    let (status, message) = if recycled_via_fallback {
-                        let kind = if self.fs.is_dir(path) {
-                            QuarantineEntryKind::Directory
-                        } else {
-                            QuarantineEntryKind::File
-                        };
-                        match quarantine
-                            .as_mut()
-                            .map(|batch| batch.record_recycled(path, kind))
-                        {
-                            Some(Ok(_)) => (
-                                CleanupStatus::Recycled,
-                                "cross-volume: moved to Recycle Bin".to_string(),
-                            ),
-                            Some(Err(error)) => (
-                                CleanupStatus::Failed,
-                                format!(
-                                    "moved to Recycle Bin but the quarantine manifest could not record it: {error}"
-                                ),
-                            ),
-                            None => (
-                                CleanupStatus::Recycled,
-                                "moved to Recycle Bin".to_string(),
-                            ),
-                        }
-                    } else {
-                        (CleanupStatus::Recycled, "moved to Recycle Bin".to_string())
+                    let (status, message) = match fallback {
+                        Some((batch, kind, size)) => record_recycled(batch, path, kind, size),
+                        None => (CleanupStatus::Recycled, "moved to Recycle Bin".into()),
                     };
                     report.results.push(CleanupResult {
                         candidate_id: candidate.id.clone(),
@@ -1057,7 +1022,7 @@ impl CleanupEngine {
                 Ok(RemoveOutcome::PermanentlyDeleted) => {
                     report.results.push(cleaned(
                         candidate,
-                        if recycled_via_fallback {
+                        if fallback.is_some() {
                             "cross-volume fallback deleted permanently"
                         } else {
                             "deleted permanently"
@@ -1172,33 +1137,19 @@ impl CleanupEngine {
                         .quarantine_mover
                         .as_deref()
                         .expect("a live batch always has an injected mover");
-                    match batch.quarantine_file(mover, &path) {
-                        Ok(_) => {
+                    match batch.quarantine_attempt(mover, &path) {
+                        Ok(QuarantineAttempt::Moved(_)) => {
                             result.status = CleanupStatus::Quarantined;
                             result.message = "moved to quarantine".into();
                             handled = true;
                         }
-                        Err(QuarantineError::Move(QuarantineFsError::CrossVolume { .. })) => {
+                        Ok(QuarantineAttempt::CrossVolume {
+                            kind, size_bytes, ..
+                        }) => {
                             match self.remover.remove(&path, DeleteMode::RecycleBin) {
                                 Ok(RemoveOutcome::Recycled) => {
-                                    let kind = if self.fs.is_dir(&path) {
-                                        QuarantineEntryKind::Directory
-                                    } else {
-                                        QuarantineEntryKind::File
-                                    };
-                                    match batch.record_recycled(&path, kind) {
-                                        Ok(_) => {
-                                            result.status = CleanupStatus::Recycled;
-                                            result.message =
-                                                "cross-volume: moved to Recycle Bin".into();
-                                        }
-                                        Err(error) => {
-                                            result.status = CleanupStatus::Failed;
-                                            result.message = format!(
-                                                "moved to Recycle Bin but the quarantine manifest could not record it: {error}"
-                                            );
-                                        }
-                                    }
+                                    (result.status, result.message) =
+                                        record_recycled(batch, &path, kind, size_bytes);
                                 }
                                 Ok(RemoveOutcome::PermanentlyDeleted) => {
                                     result.status = CleanupStatus::Cleaned;
@@ -1219,7 +1170,7 @@ impl CleanupEngine {
                         }
                         Err(error) => {
                             result.status = CleanupStatus::Failed;
-                            result.message = format!("quarantine failed, nothing deleted: {error}");
+                            result.message = quarantine_failure(&error);
                             handled = true;
                         }
                     }
@@ -1351,28 +1302,29 @@ impl CleanupEngine {
     }
 }
 
-/// Map an application id into a manifest-safe item id (no separators/control).
-fn quarantine_app_id(id: &str) -> String {
-    let mut out: String = id
-        .chars()
-        .map(|ch| {
-            if ch.is_control() || matches!(ch, '/' | '\\' | ':') {
-                '_'
-            } else {
-                ch
-            }
-        })
-        .collect();
-    if out.is_empty() {
-        out.push_str("app");
+// Called only after the shell confirmed recycling. A history failure must
+// never trigger a second removal or turn that success into a failed delete.
+fn record_recycled(
+    batch: &mut QuarantineBatch,
+    path: &std::path::Path,
+    kind: QuarantineEntryKind,
+    size_bytes: u64,
+) -> (CleanupStatus, String) {
+    let mut message =
+        String::from("cross-volume: moved to Recycle Bin. Restore from the Windows Recycle Bin.");
+    if let Err(error) = batch.record_recycled_snapshot(path, kind, size_bytes) {
+        message.push_str(&format!(
+            " Warning: quarantine history was not saved: {error}"
+        ));
     }
-    while out.len() > 120 {
-        out.pop();
+    (CleanupStatus::Recycled, message)
+}
+
+fn quarantine_failure(error: &QuarantineError) -> String {
+    match error {
+        QuarantineError::Verify(_) => format!("quarantine needs review: {error}"),
+        _ => format!("quarantine failed: {error}"),
     }
-    if out.is_empty() || out == "." || out == ".." {
-        out = "app".to_string();
-    }
-    out
 }
 
 /// Create the run's batch on first use and publish its directory in the report.
@@ -1384,7 +1336,7 @@ fn ensure_quarantine_batch<'a>(
 ) -> Result<&'a mut QuarantineBatch, String> {
     if slot.is_none() {
         let batch = store
-            .create_batch(apps.to_vec())
+            .create_active_batch(apps.to_vec())
             .map_err(|error| error.to_string())?;
         report.quarantine_directory = Some(batch.dir().to_path_buf());
         *slot = Some(batch);
@@ -1515,4 +1467,31 @@ fn skip(candidate: &JunkCandidate, message: &str) -> CleanupResult {
         status: CleanupStatus::Skipped,
         message: message.into(),
     }
+}
+
+#[test]
+#[cfg(windows)]
+fn r10_recycle_history_write_denial_preserves_shell_success() {
+    use std::{fs, os::windows::fs::OpenOptionsExt};
+    let temp = tempfile::tempdir().unwrap();
+    let store = QuarantineStore::new(temp.path().join("quarantine"));
+    let mut batch = store.create_batch(vec![]).unwrap();
+    let source = temp.path().join("sample.bin");
+    fs::write(&source, b"data").unwrap();
+    let bin = temp.path().join("shell-owned");
+    fs::rename(&source, &bin).unwrap();
+    let lock = fs::OpenOptions::new()
+        .read(true)
+        .share_mode(1)
+        .open(batch.dir().join("manifest.json"))
+        .unwrap();
+    let (status, message) = record_recycled(&mut batch, &source, QuarantineEntryKind::File, 4);
+    assert_eq!(status, CleanupStatus::Recycled);
+    assert!(message.contains("history was not saved"));
+    assert!(message.contains("Restore from the Windows Recycle Bin"));
+    drop(lock);
+    assert_eq!(fs::read(bin).unwrap(), b"data");
+    let reopened = store.open_batch(batch.batch_id()).unwrap();
+    assert!(reopened.manifest().files.is_empty());
+    assert_eq!(batch.manifest(), reopened.manifest());
 }

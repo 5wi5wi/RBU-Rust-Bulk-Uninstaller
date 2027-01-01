@@ -226,14 +226,31 @@ fn stages() {
     );
 }
 
+fn print_usage() {
+    eprintln!("Usage: scan_profile [--one <provider> | --engine <old-default|after-gui> | --stages]");
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if matches!(args.first().map(String::as_str), Some("-h" | "--help")) {
+        print_usage();
+        return;
+    }
     if args.first().map(String::as_str) == Some("--one") {
-        one(&args[1]);
+        let Some(provider) = args.get(1) else {
+            eprintln!("error: --one requires a provider name");
+            print_usage();
+            std::process::exit(2);
+        };
+        one(provider);
         return;
     }
     if args.first().map(String::as_str) == Some("--engine") {
-        let mode = &args[1];
+        let Some(mode) = args.get(1) else {
+            eprintln!("error: --engine requires a mode name");
+            print_usage();
+            std::process::exit(2);
+        };
         let engine = engine_for(mode);
         let start = Instant::now();
         let report = engine.discover();
@@ -249,6 +266,11 @@ fn main() {
     if args.first().map(String::as_str) == Some("--stages") {
         stages();
         return;
+    }
+    if let Some(unknown) = args.first() {
+        eprintln!("error: unknown option {unknown:?}");
+        print_usage();
+        std::process::exit(2);
     }
 
     let exe = std::env::current_exe().expect("current exe");

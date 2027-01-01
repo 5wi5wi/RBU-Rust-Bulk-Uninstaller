@@ -161,9 +161,17 @@ where
     unsafe {
         SetEvent(HANDLE(worker.ready.as_raw_handle()))?;
     }
+    const STA_CALL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
     response
-        .recv()
-        .map_err(|_| Win32Error::Message("COM STA work did not complete".into()))?
+        .recv_timeout(STA_CALL_TIMEOUT)
+        .map_err(|error| match error {
+            mpsc::RecvTimeoutError::Timeout => {
+                Win32Error::Message("COM STA operation timed out after 30 seconds".into())
+            }
+            mpsc::RecvTimeoutError::Disconnected => {
+                Win32Error::Message("COM STA work did not complete".into())
+            }
+        })?
 }
 
 /// Reused Shell Link instance and path buffer, owned by the STA worker thread.

@@ -271,8 +271,11 @@ pub(super) fn finish_column_drag(
             return;
         };
         let target_slot = drop_slot_for_x(column_rects, x);
-        let guide_x = drop_guide_x(column_rects, target_slot)
-            .clamp(content_rect.left() + 2.0, content_rect.right() - 2.0);
+        let guide_x = crate::ui::column_resize::clamp_range(
+            drop_guide_x(column_rects, target_slot),
+            content_rect.left() + 2.0,
+            content_rect.right() - 2.0,
+        );
         let tokens = *theme::tokens(ui);
         let painter = ui
             .ctx()

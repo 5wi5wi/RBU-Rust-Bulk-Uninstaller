@@ -2,10 +2,13 @@
 
 use std::path::{Path, PathBuf};
 
+use super::shared::{ownership_key, registry_identity};
+use super::SafetyEngine;
 use crate::model::AppEntry;
-use crate::paths::SystemPaths;
-use crate::ports::{RegistryHive, RegistryKey, RegistryReader, RegistryValue, RegistryView};
-use crate::safety::shared::RemainingIndex;
+use crate::ports::{
+    FileSystem, RegistryError, RegistryHive, RegistryKey, RegistryReader, RegistryValue,
+    RegistryView,
+};
 use crate::safety::{ConfidenceLevel, PathRole, SafetyAssessment};
 use crate::util::{
     expand_env_vars, extract_drive_letter, is_non_disk_path, is_path_child,
@@ -348,7 +351,12 @@ fn path_only_text(raw: &str) -> Option<String> {
     Some(text.to_string())
 }
 
-fn parse_evidence_path(raw: &str, command: bool, install_key: &str) -> Option<String> {
+pub(crate) struct InstallKey<'a> {
+    key: String,
+    fs: &'a dyn FileSystem,
+}
+
+fn parse_evidence_path(raw: &str, command: bool, install_key: &InstallKey<'_>) -> Option<String> {
     let text = if command {
         command_executable_text(raw)?
     } else {
@@ -357,7 +365,7 @@ fn parse_evidence_path(raw: &str, command: bool, install_key: &str) -> Option<St
     let expanded = expand_env_vars(text.trim());
     if expanded.is_empty()
         || expanded.contains('%')
-        || expanded.contains('"')
+        || expanded.contains(['"', ';'])
         || expanded.chars().any(char::is_control)
     {
         return None;
@@ -373,8 +381,11 @@ fn parse_evidence_path(raw: &str, command: bool, install_key: &str) -> Option<St
     if extract_drive_letter(expanded.trim()).is_none() || is_non_disk_path(path) {
         return None;
     }
-    let key = normalize_path_key(path);
-    if key.contains('%') || !is_path_child(&key, install_key) {
+    if super::lexical_path_syntax_reason(path).is_some() {
+        return None;
+    }
+    let key = ownership_key(install_key.fs, path)?;
+    if key.contains('%') || !is_path_child(&key, &install_key.key) {
         return None;
     }
     Some(key)
@@ -481,32 +492,71 @@ fn unambiguous_base(base: &str) -> bool {
     !base.starts_with("software\\microsoft\\windows\\currentversion\\uninstall")
 }
 
-pub(crate) fn capabilities_correlates(app_key: Option<&RegistryKey>, base: &str) -> bool {
-    let Some(app_key) = app_key else {
-        return false;
-    };
-    let base = base.replace('/', "\\").to_ascii_lowercase();
-    let key = app_key.path.replace('/', "\\").to_ascii_lowercase();
-    if base.is_empty() || key.is_empty() {
-        return false;
+/// Probe both logical views and the explicit spelling used by inventory
+/// providers. A different live owner or an unreadable target vetoes removal.
+pub(crate) fn capability_targets(base: &str) -> Vec<RegistryKey> {
+    let mut keys = Vec::new();
+    for hive in [RegistryHive::Hkcu, RegistryHive::Hklm] {
+        for view in [RegistryView::Native64, RegistryView::Native32] {
+            keys.push(RegistryKey::new(hive, view, base));
+        }
+        if let Some((head, tail)) = base.split_once('\\') {
+            if head.eq_ignore_ascii_case("software")
+                && !tail.to_ascii_lowercase().starts_with("wow6432node\\")
+            {
+                keys.push(RegistryKey::new(
+                    hive,
+                    RegistryView::Native64,
+                    format!(r"Software\WOW6432Node\{tail}"),
+                ));
+            }
+        }
     }
-    if base == key {
-        return true;
+    keys
+}
+
+fn correlated_owner(app: &RegistryKey, target: &RegistryKey) -> bool {
+    let (view, key) = registry_identity(app);
+    let (other, base) = registry_identity(target);
+    app.hive == target.hive
+        && view == other
+        && unambiguous_base(&base)
+        && (base == key
+            || is_path_child(&key, &base)
+            || (unambiguous_base(&key) && is_path_child(&base, &key)))
+}
+
+pub(crate) fn capabilities_exclusive(
+    reader: &dyn RegistryReader,
+    app: Option<&RegistryKey>,
+    base: &str,
+) -> Result<bool, RegistryError> {
+    let Some(app) = app else { return Ok(false) };
+    let targets = capability_targets(base);
+    if !targets.iter().any(|target| correlated_owner(app, target)) {
+        return Ok(false);
     }
-    if is_path_child(&key, &base) {
-        return unambiguous_base(&base);
+    for target in targets {
+        if reader.key_exists(&target.child("Capabilities"))?
+            || (reader.key_exists(&target)? && !correlated_owner(app, &target))
+        {
+            return Ok(false);
+        }
     }
-    if is_path_child(&base, &key) {
-        return unambiguous_base(&key);
-    }
-    false
+    Ok(true)
+}
+
+pub(crate) fn capabilities_conflict(safety: &SafetyEngine<'_>, base: &str) -> bool {
+    capability_targets(base)
+        .iter()
+        .any(|key| safety.shared.registry_conflict(key).is_some())
 }
 
 pub(crate) fn curated_value_path(
     family: CuratedRegistryFamily,
     key: &RegistryKey,
     value: &RegistryValue,
-    install_key: &str,
+    install_key: &InstallKey<'_>,
 ) -> Result<(), String> {
     if !curated_value_root_ok(family, key) {
         return Err("registry value is not under its curated root".into());
@@ -550,7 +600,7 @@ pub(crate) fn validate_curated_key(
     family: CuratedRegistryFamily,
     key: &RegistryKey,
     values: &[RegistryValue],
-    install_key: &str,
+    install_key: &InstallKey<'_>,
 ) -> Result<(), String> {
     if !family.is_key() || curated_key_leaf(family, key).is_none() {
         return Err("registry key is not a curated leaf".into());
@@ -568,8 +618,16 @@ pub(crate) fn validate_curated_key(
                 let raw = value
                     .as_str()
                     .ok_or_else(|| "App Paths value is not a string".to_string())?;
-                parse_evidence_path(raw, false, install_key)
-                    .ok_or_else(|| "App Paths value is outside the install folder".to_string())?;
+                // Path is a directory list. An empty component has no provable owner.
+                let expanded = expand_env_vars(raw);
+                if value.name.is_empty() && expanded.contains(';') {
+                    return Err("App Paths default must be one executable".into());
+                }
+                for part in expanded.split(';') {
+                    parse_evidence_path(part, false, install_key).ok_or_else(|| {
+                        "App Paths value is outside the install folder".to_string()
+                    })?;
+                }
             }
             Ok(())
         }
@@ -668,7 +726,7 @@ pub(crate) fn value_sets_match(expected: &[RegistryValue], actual: &[RegistryVal
 pub(crate) fn verify_curated_key_live(
     reader: &dyn RegistryReader,
     evidence: &CuratedRegistryEvidence,
-    install_key: &str,
+    install_key: &InstallKey<'_>,
 ) -> Result<(), String> {
     if !evidence.family.is_key() {
         return Err("not a curated key family".into());
@@ -688,11 +746,10 @@ pub(crate) fn verify_curated_key_live(
     validate_curated_key(evidence.family, &evidence.key, &values, install_key)
 }
 
-pub(crate) fn validate_exclusive_install_dir(
+pub(crate) fn validate_exclusive_install_dir<'a>(
     install: &Path,
-    paths: &SystemPaths,
-    remaining: &RemainingIndex,
-) -> Result<String, String> {
+    safety: &SafetyEngine<'a>,
+) -> Result<InstallKey<'a>, String> {
     let raw = install.to_string_lossy();
     if raw.trim().is_empty() {
         return Err("install folder is empty".into());
@@ -700,7 +757,11 @@ pub(crate) fn validate_exclusive_install_dir(
     if extract_drive_letter(&raw).is_none() || is_non_disk_path(install) {
         return Err("install folder is not a local drive path".into());
     }
-    let key = normalize_path_key(install);
+    let paths = safety.paths;
+    if let Some(reason) = super::lexical_path_syntax_reason(install) {
+        return Err(reason);
+    }
+    let key = ownership_key(safety.fs, install).ok_or("cannot resolve install folder alias")?;
     if key.contains('%') {
         return Err("install folder contains an unresolved environment variable".into());
     }
@@ -718,7 +779,7 @@ pub(crate) fn validate_exclusive_install_dir(
     {
         return Err("install folder is a Windows system directory".into());
     }
-    let normalized = |path: &Path| normalize_path_key(path).to_ascii_lowercase();
+    let normalized = |path: &Path| normalize_path_key(&super::normalized_path(safety.fs, path));
     if let Some(windows) = &paths.windows_dir {
         if path_is_within(&lower, &normalized(windows)) {
             return Err("install folder is inside Windows".into());
@@ -747,36 +808,41 @@ pub(crate) fn validate_exclusive_install_dir(
             return Err(format!("install folder is a protected {label} root"));
         }
     }
-    if let Some(reason) = super::paths::install_dir_protection_reason(&key, paths) {
+    if let Some(reason) =
+        safety
+            .protection
+            .reason_with_key(&key, install, &PathRole::InstallDirectory)
+    {
         return Err(reason);
     }
-    if let Some(conflict) = remaining.path_conflict(&key, &PathRole::InstallDirectory) {
+    if let Some(conflict) = safety
+        .shared
+        .path_conflict(&key, &PathRole::InstallDirectory)
+    {
         return Err(conflict);
     }
-    Ok(key)
+    Ok(InstallKey { key, fs: safety.fs })
 }
 
-pub(crate) fn curated_install_key(
+pub(crate) fn curated_install_key<'a>(
     app: &AppEntry,
     evidence: &CuratedRegistryEvidence,
-    paths: &SystemPaths,
-    remaining: &RemainingIndex,
-) -> Result<String, String> {
+    safety: &SafetyEngine<'a>,
+) -> Result<InstallKey<'a>, String> {
     let Some(current) = &app.install_location else {
         return Err("removed application has no install folder".into());
     };
-    if normalize_path_key(current) != normalize_path_key(&evidence.install_dir) {
+    if ownership_key(safety.fs, current) != ownership_key(safety.fs, &evidence.install_dir) {
         return Err("removed application install folder changed".into());
     }
-    validate_exclusive_install_dir(&evidence.install_dir, paths, remaining)
+    validate_exclusive_install_dir(&evidence.install_dir, safety)
 }
 
 pub(crate) fn curated_key_assessment(
     app: &AppEntry,
     key: &RegistryKey,
     evidence: &CuratedRegistryEvidence,
-    paths: &SystemPaths,
-    remaining: &RemainingIndex,
+    safety: &SafetyEngine<'_>,
 ) -> SafetyAssessment {
     let blocked = |reason: String| SafetyAssessment {
         level: ConfidenceLevel::Bad,
@@ -787,11 +853,11 @@ pub(crate) fn curated_key_assessment(
     if !evidence.family.is_key() || evidence.key != *key {
         return blocked("curated registry evidence does not match the key".into());
     }
-    let install_key = match curated_install_key(app, evidence, paths, remaining) {
+    let install_key = match curated_install_key(app, evidence, safety) {
         Ok(key) => key,
         Err(reason) => return blocked(reason),
     };
-    if let Some(reason) = remaining.registry_conflict(key) {
+    if let Some(reason) = safety.shared.registry_conflict(key) {
         return blocked(reason);
     }
     if let Err(reason) = validate_curated_key(evidence.family, key, &evidence.values, &install_key)
@@ -809,13 +875,24 @@ pub(crate) fn curated_key_assessment(
 pub(crate) fn curated_value_assessment(
     app: &AppEntry,
     evidence: &CuratedRegistryEvidence,
-    paths: &SystemPaths,
-    remaining: &RemainingIndex,
+    safety: &SafetyEngine<'_>,
 ) -> Result<(), String> {
     if !evidence.family.is_value() || evidence.values.len() != 1 {
         return Err("curated registry evidence is not a single value".into());
     }
-    let install_key = curated_install_key(app, evidence, paths, remaining)?;
+    let install_key = curated_install_key(app, evidence, safety)?;
+    if evidence.family == CuratedRegistryFamily::RegisteredApplications {
+        let base = capabilities_base(&evidence.values[0]).ok_or("invalid capabilities path")?;
+        if capabilities_conflict(safety, &base)
+            || !app.registry_key.as_ref().is_some_and(|app_key| {
+                capability_targets(&base)
+                    .iter()
+                    .any(|key| correlated_owner(app_key, key))
+            })
+        {
+            return Err("registration has no exclusive owner".into());
+        }
+    }
     curated_value_path(
         evidence.family,
         &evidence.key,
@@ -827,6 +904,43 @@ pub(crate) fn curated_value_assessment(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn r12_short_paths_resolve_before_owner_checks() {
+        #[cfg(windows)]
+        {
+            let short = Path::new(r"C:\PROGRA~1");
+            if short.is_dir() {
+                let canonical = std::fs::canonicalize(short).unwrap();
+                if !canonical.to_string_lossy().contains('~') {
+                    assert_eq!(
+                        ownership_key(&crate::ports::RealFileSystem, short),
+                        Some(normalize_path_key(&canonical))
+                    );
+                }
+            }
+        }
+        use crate::test_support::InMemoryFileSystem;
+        let root = Path::new(r"C:\Fixture");
+        let paths = crate::paths::SystemPaths::for_test(root);
+        let long = root.join(r"Program Files\Demo Editor");
+        let short = root.join(r"PROGRA~1\DEMOED~1");
+        let fs = InMemoryFileSystem::new()
+            .with_canonical_alias(&short, &long)
+            .with_file(long.join("app.exe"), b"app");
+        let safety = SafetyEngine::new(&fs, &paths, &[]);
+        let key = validate_exclusive_install_dir(&short, &safety).unwrap();
+        assert_eq!(key.key, normalize_path_key(&long));
+        assert!(
+            parse_evidence_path(&short.join("gone.exe").to_string_lossy(), false, &key).is_some()
+        );
+        assert!(parse_evidence_path(r"C:\Fixture\UNKNOWN~1\gone.exe", false, &key).is_none());
+        let mut owner = AppEntry::new("other", "Remaining", crate::model::AppSource::Registry);
+        owner.install_location = Some(short);
+        let remaining = [owner];
+        let safety = SafetyEngine::new(&fs, &paths, &remaining);
+        assert!(validate_exclusive_install_dir(&long, &safety).is_err());
+    }
 
     #[test]
     fn curated_roots_exclude_shared_and_broad_sources() {

@@ -1256,6 +1256,101 @@ fn eventlog_and_msconfig_reject_mixed_path_lists_and_wrong_fields() {
 }
 
 #[test]
+fn r12_app_paths_require_every_directory_to_belong_to_app() {
+    for case in ["private", "foreign", "empty", "expanded"] {
+        let fixture = make_fixture();
+        let family = CuratedRegistryFamily::AppPaths;
+        let root = curated_root(family);
+        let leaf = root.child("editor.exe");
+        let dir = fixture.install.display();
+        let value = match case {
+            "private" => format!(r#""{dir}\bin";"{dir}\lib""#),
+            "foreign" => format!(r"{dir}\bin;C:\Other\lib"),
+            "expanded" => format!(r"{dir}\bin;%SystemRoot%\System32"),
+            _ => format!(r"{dir}\bin;"),
+        };
+        fixture.registry.insert_key(root);
+        fixture.registry.insert_key(leaf.clone());
+        fixture.registry.insert_value(
+            leaf.clone(),
+            string_value("", &format!(r"{dir}\editor.exe")),
+        );
+        fixture
+            .registry
+            .insert_value(leaf.clone(), string_value("Path", &value));
+        if case == "private" {
+            let report = scan(
+                &fixture,
+                std::slice::from_ref(&fixture.app),
+                &[],
+                JunkScanDepth::Moderate,
+            );
+            let candidates = family_candidates(&report, family);
+            assert_eq!(candidates.len(), 1);
+            let result = cleanup(&fixture, &candidates, &[], true);
+            assert!(
+                result
+                    .results
+                    .iter()
+                    .any(|r| r.status == CleanupStatus::Cleaned),
+                "{result:?}"
+            );
+            assert!(!fixture.registry.key_exists_ci(&leaf));
+        } else {
+            assert_no_candidates(&fixture, family, &[]);
+        }
+    }
+}
+
+#[test]
+fn r12_registered_application_checks_both_views_and_rechecks_ownership() {
+    let fixture = make_fixture();
+    let family = CuratedRegistryFamily::RegisteredApplications;
+    let root = RegistryKey::new(
+        RegistryHive::Hklm,
+        RegistryView::Native64,
+        r"SOFTWARE\WOW6432Node\RegisteredApplications",
+    );
+    fixture.registry.insert_key(root.clone());
+    fixture.registry.insert_value(
+        root.clone(),
+        string_value(
+            &fixture.app.display_name,
+            r"Software\Acme\Acme Editor\Capabilities",
+        ),
+    );
+    let report = scan(
+        &fixture,
+        std::slice::from_ref(&fixture.app),
+        &[],
+        JunkScanDepth::Moderate,
+    );
+    let initial = family_candidates(&report, family);
+    assert_eq!(initial.len(), 1);
+    let mut other = AppEntry::new("other", "Unrelated", AppSource::Registry);
+    let key = RegistryKey::new(
+        RegistryHive::Hklm,
+        RegistryView::Native32,
+        r"Software\Acme\Acme Editor",
+    );
+    other.registry_key = Some(key.clone());
+    assert_no_candidates(&fixture, family, std::slice::from_ref(&other));
+    let blocked = cleanup(&fixture, &initial, &[other], true);
+    assert!(blocked
+        .results
+        .iter()
+        .all(|r| r.status != CleanupStatus::Cleaned));
+    fixture.registry.insert_key(key);
+    assert_no_candidates(&fixture, family, &[]);
+    let blocked = cleanup(&fixture, &initial, &[], true);
+    assert!(blocked
+        .results
+        .iter()
+        .all(|r| r.status != CleanupStatus::Cleaned));
+    assert_eq!(fixture.registry.get_values(&root).len(), 1);
+}
+
+#[test]
 fn registered_applications_require_exact_name_and_correlation() {
     // Exact name with a missing, correlated key: auto-safe.
     let fixture = make_fixture();
@@ -1278,6 +1373,22 @@ fn registered_applications_require_exact_name_and_correlation() {
     assert_eq!(candidates.len(), 1);
     assert!(candidates[0].exact_auto_select);
     assert!(!candidates[0].requires_review);
+    // A live capabilities subkey vetoes deletion even when its parent matches.
+    fixture.registry.insert_key(
+        fixture
+            .app
+            .registry_key
+            .as_ref()
+            .unwrap()
+            .child("Capabilities"),
+    );
+    assert_no_candidates(&fixture, CuratedRegistryFamily::RegisteredApplications, &[]);
+    let result = cleanup(&fixture, &candidates, &[], true);
+    assert!(result
+        .results
+        .iter()
+        .all(|r| r.status != CleanupStatus::Cleaned));
+    assert_eq!(fixture.registry.get_values(&root).len(), 1);
     // Wrong value name with otherwise matching data: no candidate.
     let fixture = make_fixture();
     let root = curated_root(CuratedRegistryFamily::RegisteredApplications);
@@ -1302,7 +1413,7 @@ fn registered_applications_require_exact_name_and_correlation() {
         string_value(&fixture.app.display_name, unrelated),
     );
     assert_no_candidates(&fixture, CuratedRegistryFamily::RegisteredApplications, &[]);
-    // Exact name pointing at a deleted unrelated key: offered for review only.
+    // A name alone cannot authorize an unrelated registration, even on review.
     let fixture = make_fixture();
     let root = curated_root(CuratedRegistryFamily::RegisteredApplications);
     fixture.registry.insert_key(root.clone());
@@ -1313,23 +1424,7 @@ fn registered_applications_require_exact_name_and_correlation() {
             r"Software\Gone\Unrelated\Capabilities",
         ),
     );
-    let report = scan(
-        &fixture,
-        std::slice::from_ref(&fixture.app),
-        &[],
-        JunkScanDepth::Moderate,
-    );
-    let candidates = family_candidates(&report, CuratedRegistryFamily::RegisteredApplications);
-    assert_eq!(candidates.len(), 1);
-    assert!(candidates[0].requires_review);
-    assert!(!candidates[0].selected_by_default);
-    // Reinstall/review flag cannot be bypassed by default cleanup options.
-    let done = cleanup(&fixture, &candidates, &[], false);
-    assert!(done
-        .results
-        .iter()
-        .all(|result| result.status != CleanupStatus::Cleaned));
-    assert!(fixture.registry.get_values(&root).len() == 1);
+    assert_no_candidates(&fixture, CuratedRegistryFamily::RegisteredApplications, &[]);
 }
 
 #[test]

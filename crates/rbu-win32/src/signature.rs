@@ -129,8 +129,57 @@ impl Drop for Win32SignatureVerifier {
     }
 }
 
+/// Maximum number of per-process executable digests kept for pre-launch pinning.
+/// Uses bounded LRU eviction so recently verified executables are never wiped
+/// wholesale when the cap is reached.
+const MAX_OBSERVED_ENTRIES: usize = 8_192;
+
+#[derive(Default)]
+struct ObservedMap {
+    entries: HashMap<String, (String, u64)>,
+    order: std::collections::VecDeque<(String, u64)>,
+    seq: u64,
+}
+
+impl ObservedMap {
+    fn insert_with_cap(&mut self, key: String, digest: String, cap: usize) {
+        self.seq = self.seq.wrapping_add(1);
+        let stamp = self.seq;
+        self.entries.insert(key.clone(), (digest, stamp));
+        self.order.push_back((key, stamp));
+        while self.entries.len() > cap {
+            let Some((oldest_key, oldest_stamp)) = self.order.pop_front() else {
+                break;
+            };
+            if self
+                .entries
+                .get(&oldest_key)
+                .is_some_and(|(_, current_stamp)| *current_stamp == oldest_stamp)
+            {
+                self.entries.remove(&oldest_key);
+            }
+        }
+        // Compact stale queue entries if overwrites grew the deque past 4x cap.
+        if self.order.len() > cap.saturating_mul(4).max(64) {
+            self.order.retain(|(k, s)| {
+                self.entries
+                    .get(k)
+                    .is_some_and(|(_, current)| *current == *s)
+            });
+        }
+    }
+
+    fn insert(&mut self, key: String, digest: String) {
+        self.insert_with_cap(key, digest, MAX_OBSERVED_ENTRIES);
+    }
+
+    fn get(&self, key: &str) -> Option<&String> {
+        self.entries.get(key).map(|(digest, _)| digest)
+    }
+}
+
 /// Only observations made by this process participate in launch decisions.
-static OBSERVED: std::sync::LazyLock<Mutex<HashMap<String, String>>> =
+static OBSERVED: std::sync::LazyLock<Mutex<ObservedMap>> =
     std::sync::LazyLock::new(Default::default);
 
 fn pinned(path: &Path) -> std::io::Result<(File, String)> {
@@ -373,23 +422,60 @@ enum TrustTarget<'a> {
     Catalog(&'a mut WINTRUST_CATALOG_INFO),
 }
 
-/// Closes the WinVerifyTrust state opened by a VERIFY call. The `WINTRUST_DATA`
-/// it points at must be boxed so its address never changes between calls.
+/// Closes the WinVerifyTrust state opened by a VERIFY call. Owning the boxed
+/// `WINTRUST_DATA` directly guarantees a stable heap address with no raw
+/// pointer aliasing across VERIFY, signer extraction, and CLOSE.
 struct TrustClose {
-    data: *mut WINTRUST_DATA,
+    data: Box<WINTRUST_DATA>,
     action: GUID,
+    opened: bool,
+}
+
+impl TrustClose {
+    fn new(data: Box<WINTRUST_DATA>, action: GUID) -> Self {
+        Self {
+            data,
+            action,
+            opened: false,
+        }
+    }
+
+    fn verify(&mut self) -> i32 {
+        let mut verify_action = self.action;
+        self.opened = true;
+        // SAFETY: `self.data` is uniquely owned by `self` at a stable boxed
+        // address; no other references or raw pointers alias it. The caller's
+        // target buffers outlive `self`.
+        unsafe {
+            WinVerifyTrust(
+                HWND(std::ptr::null_mut()),
+                &mut verify_action,
+                std::ptr::from_mut(self.data.as_mut()).cast(),
+            )
+        }
+    }
+
+    fn state_handle(&self) -> HANDLE {
+        self.data.hWVTStateData
+    }
 }
 
 impl Drop for TrustClose {
     fn drop(&mut self) {
-        // SAFETY: `self.data` points at the boxed WINTRUST_DATA that received
-        // the VERIFY call and still owns its WVT state handle. The same action
-        // GUID and data structure are reused for the CLOSE transition, and all
-        // buffers the union points at outlive this guard.
+        if !self.opened {
+            return;
+        }
+        self.opened = false;
+        self.data.dwStateAction = WTD_STATEACTION_CLOSE;
+        let mut action = self.action;
+        // SAFETY: `self.data` is uniquely owned here, received the VERIFY call,
+        // and is closed exactly once before `self` drops.
         unsafe {
-            (*self.data).dwStateAction = WTD_STATEACTION_CLOSE;
-            let mut action = self.action;
-            let _ = WinVerifyTrust(HWND(std::ptr::null_mut()), &mut action, self.data.cast());
+            let _ = WinVerifyTrust(
+                HWND(std::ptr::null_mut()),
+                &mut action,
+                std::ptr::from_mut(self.data.as_mut()).cast(),
+            );
         }
     }
 }
@@ -411,7 +497,7 @@ fn run_trust(revocation: bool, action: GUID, target: TrustTarget<'_>) -> (i32, O
             },
         ),
     };
-    let mut data = Box::new(WINTRUST_DATA {
+    let data = Box::new(WINTRUST_DATA {
         cbStruct: size_of::<WINTRUST_DATA>() as u32,
         dwUIChoice: WTD_UI_NONE,
         fdwRevocationChecks: if revocation {
@@ -429,27 +515,12 @@ fn run_trust(revocation: bool, action: GUID, target: TrustTarget<'_>) -> (i32, O
         },
         ..Default::default()
     });
-    let close = TrustClose {
-        data: std::ptr::from_mut(data.as_mut()),
-        action,
-    };
-    let mut verify_action = action;
-    // SAFETY: `data` is boxed, so its address is stable for the VERIFY call and
-    // the subsequent CLOSE in `TrustClose::drop`. The union points at the
-    // caller-owned target (itself boxed), whose referenced buffers stay alive
-    // through this call and the CLOSE that runs before `run_trust` returns.
-    // `verify_action` is a valid GUID for the whole call.
-    let status = unsafe {
-        WinVerifyTrust(
-            HWND(std::ptr::null_mut()),
-            &mut verify_action,
-            std::ptr::from_mut(data.as_mut()).cast(),
-        )
-    };
+    let mut session = TrustClose::new(data, action);
+    let status = session.verify();
     // The provider and certificate pointers belong to the open WVT state; read
-    // the display name before the guard's CLOSE frees them.
-    let signer = signer_from_state(data.hWVTStateData);
-    drop(close);
+    // the display name before `session`'s Drop runs CLOSE.
+    let signer = signer_from_state(session.state_handle());
+    drop(session);
     (status, signer)
 }
 
@@ -1103,5 +1174,42 @@ mod tests {
             "{path:?}: unexpected signer {:?}",
             info.signer
         );
+    }
+
+    #[test]
+    fn observed_map_evicts_oldest_entries_without_dropping_recent_launch_digests() {
+        let mut map = ObservedMap::default();
+        map.insert_with_cap("a.exe".into(), "d1".into(), 3);
+        map.insert_with_cap("b.exe".into(), "d2".into(), 3);
+        map.insert_with_cap("c.exe".into(), "d3".into(), 3);
+        // Refresh a.exe so b.exe becomes the oldest.
+        map.insert_with_cap("a.exe".into(), "d1-new".into(), 3);
+        map.insert_with_cap("d.exe".into(), "d4".into(), 3);
+
+        assert_eq!(map.entries.len(), 3);
+        assert_eq!(map.get("b.exe"), None);
+        assert_eq!(map.get("a.exe").map(String::as_str), Some("d1-new"));
+        assert_eq!(map.get("c.exe").map(String::as_str), Some("d3"));
+        assert_eq!(map.get("d.exe").map(String::as_str), Some("d4"));
+    }
+
+    #[test]
+    fn r24_wintrust_handles_signed_and_unsigned_files_cleanly_across_repeated_calls() {
+        let temp = tempfile::tempdir().unwrap();
+        let unsigned = temp.path().join("unsigned.exe");
+        std::fs::write(&unsigned, b"MZnot-a-signed-pe").unwrap();
+        let verifier = Win32SignatureVerifier::with_cache_path(None);
+        for _ in 0..2 {
+            let info = verifier.verify_detailed(&unsigned);
+            assert!(
+                matches!(
+                    info.status,
+                    CertificateStatus::Unsigned
+                        | CertificateStatus::Invalid
+                        | CertificateStatus::Unchecked
+                ),
+                "{info:?}"
+            );
+        }
     }
 }

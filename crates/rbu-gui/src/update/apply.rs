@@ -45,7 +45,7 @@ fn launch_installer(prepared: &PreparedUpdate, elevated: bool) -> Result<(), Str
         .map(drop)
         .map_err(launch_error_message)?;
     if let Err(error) =
-        rbu_win32::spawn_installer_update_cleanup(&prepared.temp_dir, std::process::id())
+        rbu_win32::spawn_installer_update_cleanup(&prepared.temp_dir, &prepared.payload)
     {
         tracing::warn!(%error, "could not start the update staging cleanup helper");
     }
@@ -115,6 +115,7 @@ mod tests {
         let payload = temp_dir.join("rbu.zip");
         std::fs::write(&payload, b"not a zip").expect("payload");
         let prepared = PreparedUpdate {
+            attestation: rbu_win32::update::AttestationOutcome::Verified,
             session: rbu_win32::update::UpdateSession::begin(&temp_dir).unwrap(),
             expected: rbu_core::update::sha256_bytes(b"not a zip"),
             plan: rbu_core::update::UpdatePlan {

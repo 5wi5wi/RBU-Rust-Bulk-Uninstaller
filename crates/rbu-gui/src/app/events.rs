@@ -778,7 +778,11 @@ impl RbuApp {
                 }
                 GuiEvent::OperationFailed(message) => {
                     self.portable_folder_dialog_open = false;
+                    self.preset_dialog_open = false;
                     self.target_drag_active = false;
+                    if self.export.pending {
+                        self.export.on_finished(Err(message.clone()));
+                    }
                     if self.dead_registry.busy {
                         self.dead_registry.on_failed(message.clone());
                     }
@@ -792,7 +796,10 @@ impl RbuApp {
                     ) {
                         self.update_ui.on_failed(message.clone());
                     }
-                    if self.history_ui.restoring {
+                    if self.history_ui.restoring
+                        || self.history_ui.quarantine_restoring
+                        || self.history_ui.purging
+                    {
                         self.history_ui.on_operation_failed(message.clone());
                     }
                     self.model.verifying.clear();
@@ -830,9 +837,11 @@ impl RbuApp {
                 GuiEvent::UpdateReady { prepared } => {
                     // A cancelled download can still finish its last chunk; never
                     // apply an update the user backed out of.
-                    if self.update_ui.on_ready() {
-                        let _ = self.command_tx.send(GuiCommand::ApplyPreparedUpdate);
-                        tracing::info!(version = %prepared.plan.version, "update verified");
+                    if self.update_ui.on_ready(prepared.attestation) {
+                        if self.update_ui.verified {
+                            let _ = self.command_tx.send(GuiCommand::ApplyPreparedUpdate);
+                        }
+                        tracing::info!(version = %prepared.plan.version, attestation=prepared.attestation.code(), "update prepared");
                     } else {
                         // The user cancelled while the final chunks were verified.
                         // Ask the worker to discard the prepared staging directory.

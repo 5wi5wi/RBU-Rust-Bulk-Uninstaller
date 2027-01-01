@@ -84,15 +84,15 @@ fn main() -> ExitCode {
     match commands::run(cli.command, &context) {
         Ok(status) => ExitCode::from(status.code()),
         Err(error) => {
-            if error.usage {
-                eprintln!("error: {}", error.message);
-                ExitCode::from(ExitStatus::Usage.code())
-            } else if error.json {
+            if error.json {
                 let text = format!("{}\n", serde_json::json!({ "error": error.message }));
                 let _ = output::print_text(&text);
-                ExitCode::from(ExitStatus::Failure.code())
             } else {
                 eprintln!("error: {}", error.message);
+            }
+            if error.usage {
+                ExitCode::from(ExitStatus::Usage.code())
+            } else {
                 ExitCode::from(ExitStatus::Failure.code())
             }
         }

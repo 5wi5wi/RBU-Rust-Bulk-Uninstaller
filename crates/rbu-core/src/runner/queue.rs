@@ -56,8 +56,9 @@ fn uses_msi_lane(app: &AppEntry) -> bool {
 
 /// Stable launch orders for a queue, with interactive work first.
 ///
-/// The returned values are indices into `apps`. MSI and launcher-protocol apps
-/// keep their caller position because RBU cannot silently redirect them.
+/// The returned values are indices into `apps`. Interactive apps run before
+/// silent, MSI, and launcher-protocol apps while preserving relative caller
+/// order within each group.
 pub fn plan_queue_orders(
     apps: &[AppEntry],
     options: &UninstallOptions,
@@ -120,8 +121,7 @@ pub struct UninstallOptions {
     /// Optional pre/post hook commands; empty config disables both.
     pub hooks: HookConfig,
     /// Per-app extra silent arguments, keyed by stable app id. In quiet mode
-    /// they are tokenized and appended to the resolved uninstaller; an empty or
-    /// malformed entry is ignored so a stale override never fails a run.
+    /// Empty overrides are ignored. Invalid arguments block the command.
     pub quiet_overrides: BTreeMap<String, String>,
 }
 
@@ -218,6 +218,7 @@ impl UninstallQueue {
             active_processes: Mutex::new(HashSet::new()),
             active_tokens: Mutex::new(HashMap::new()),
             removed_uninstallers: Mutex::new(HashSet::new()),
+            pending_finished: Mutex::new(HashMap::new()),
             results: Mutex::new((0..apps.len()).map(|_| None).collect()),
             options: options.clone(),
             deps,
@@ -302,6 +303,18 @@ fn run_parallel(shared: &Arc<Shared>, apps: &[AppEntry], order: &[usize]) {
     let msi_queue = Arc::new(Mutex::new(msi));
     let stop = Arc::new(AtomicBool::new(false));
 
+    let take_next = |queue: &Mutex<VecDeque<usize>>, lane_msi: bool| -> Option<usize> {
+        let mut guard = lock(queue);
+        if let Some(index) = guard.pop_front() {
+            // Mark work active before dropping the queue lock so the coordinator
+            // can never observe both an empty queue and active_work == 0.
+            shared.begin_work();
+            return Some(index);
+        }
+        drop(guard);
+        shared.take_retry_for_lane_and_begin(apps, Some(lane_msi))
+    };
+
     thread::scope(|scope| {
         if !lock(&msi_queue).is_empty() {
             let shared = Arc::clone(shared);
@@ -313,10 +326,7 @@ fn run_parallel(shared: &Arc<Shared>, apps: &[AppEntry], order: &[usize]) {
                     if shared.aborted() {
                         break;
                     }
-                    let queued = lock(&msi_queue).pop_front();
-                    let index = queued.or_else(|| shared.take_retry_for_lane(apps, Some(true)));
-                    if let Some(index) = index {
-                        shared.begin_work();
+                    if let Some(index) = take_next(&msi_queue, true) {
                         run_one(&shared, index, &apps[index]);
                         shared.end_work();
                         continue;
@@ -336,10 +346,7 @@ fn run_parallel(shared: &Arc<Shared>, apps: &[AppEntry], order: &[usize]) {
                     if shared.aborted() {
                         break;
                     }
-                    let queued = lock(&queue).pop_front();
-                    let index = queued.or_else(|| shared.take_retry_for_lane(apps, Some(false)));
-                    if let Some(index) = index {
-                        shared.begin_work();
+                    if let Some(index) = take_next(&queue, false) {
                         run_one(&shared, index, &apps[index]);
                         shared.end_work();
                         continue;
@@ -433,9 +440,13 @@ fn run_one(shared: &Arc<Shared>, index: usize, app: &AppEntry) {
         run_post_hook(shared, app, &token);
     }
     shared.unregister_token(&app.id);
-    // Keep the app marked running through its post-hook so a manual Retry
-    // cannot overlap the hook for the same app.
+    // Clear running state before emitting AppFinished so a receiver reacting to
+    // AppFinished with a manual Retry never collides with this finished attempt,
+    // and post-uninstall hooks have already completed.
     shared.unmark_running(&app.id);
+    if let Some(result) = lock(&shared.pending_finished).remove(&app.id) {
+        shared.emit(QueueEvent::AppFinished { result });
+    }
 }
 
 fn run_pre_hook(shared: &Shared, app: &AppEntry, token: &CancellationToken) -> Result<(), String> {
@@ -1052,8 +1063,8 @@ fn resolve_for_queue(
         options
             .quiet_overrides
             .get(&app.id)
-            .and_then(|extra| quiet_override_tokens(extra).ok())
-            .filter(|tokens| !tokens.is_empty())
+            .map(|extra| quiet_override_tokens(extra))
+            .transpose()?
             .unwrap_or_default()
     } else {
         Vec::new()
@@ -1078,7 +1089,7 @@ fn resolve_for_queue(
 
     let parsed = validate_uninstall_command(raw, fs)
         .map_err(|error| format!("unsafe uninstall command: {error}"))?;
-    let parsed = if options.quiet {
+    let mut parsed = if options.quiet {
         let mut normalized = normalize_msiexec_uninstall_switch(&parsed);
         if normalized.program != parsed.program {
             normalized.program_exists =
@@ -1106,17 +1117,16 @@ fn resolve_for_queue(
         .as_ref()
         .and_then(|path| crate::safety::checked_local_path(fs, path).ok())
         .filter(|path| fs.is_dir(path));
+    let overridden = !override_tokens.is_empty();
+    parsed.arguments.extend(override_tokens);
+    let msi = parsed
+        .program
+        .file_stem()
+        .is_some_and(|stem| stem.eq_ignore_ascii_case("msiexec"));
+    crate::command::validate_final_arguments(msi, &parsed.arguments)
+        .map_err(|error| format!("unsafe uninstall command: {error}"))?;
     let mut spec = CommandSpec::from_parsed(&parsed);
     spec.working_directory = working_directory;
-    // Quiet overrides only make sense for a silent run: the user is supplying
-    // the silent switches the installer could not be classified for. They go
-    // straight into argv, never through a shell, and they turn the interactive
-    // fallback into a silent invocation.
-    let mut overridden = false;
-    if options.quiet && !override_tokens.is_empty() {
-        spec.push_arguments(override_tokens);
-        overridden = true;
-    }
     Ok((spec, interactive && !overridden))
 }
 
@@ -1156,7 +1166,7 @@ fn run_process(
             }
             CancelSignal::None => {}
         }
-        if shared.take_skip_current() {
+        if shared.take_skip_current() || shared.is_skipped(app_id) {
             let _ = process.terminate();
             shared.clear_active_process(app_id);
             return Ok(RunOutcome::Skipped);
@@ -1371,13 +1381,29 @@ fn result_for(
     }
 }
 
+fn apply_skip_current(
+    running: &HashSet<String>,
+    skipped: &mut HashSet<String>,
+    skip_current: &AtomicBool,
+) {
+    if running.len() == 1 {
+        if let Some(app_id) = running.iter().next().cloned() {
+            skipped.insert(app_id);
+        }
+    } else if running.is_empty() {
+        skip_current.store(true, Ordering::SeqCst);
+    }
+    // When multiple workers are running in parallel, SkipCurrent is ambiguous;
+    // callers must use QueueControl::SkipApp { app_id }.
+}
+
 fn finish_result(shared: &Shared, index: usize, result: QueueResult) {
-    // Commit before emitting: a receiver reacting to AppFinished with Retry
-    // must observe the stored failure and the cleared in-flight marker.
+    // Commit before emitting: run_one emits AppFinished once after any post-hook
+    // finishes and after unmark_running clears the active marker.
     shared.store_result(index, result.clone());
     lock(&shared.retry_queued).remove(&index);
     shared.clear_active_process(&result.app_id);
-    shared.emit(QueueEvent::AppFinished { result });
+    lock(&shared.pending_finished).insert(result.app_id.clone(), result);
 }
 
 trait WithExit {
@@ -1409,6 +1435,7 @@ struct Shared {
     active_processes: Mutex<HashSet<String>>,
     active_tokens: Mutex<HashMap<String, CancellationToken>>,
     removed_uninstallers: Mutex<HashSet<String>>,
+    pending_finished: Mutex<HashMap<String, QueueResult>>,
     results: Mutex<Vec<Option<QueueResult>>>,
     options: UninstallOptions,
     deps: RunnerDeps,
@@ -1440,7 +1467,8 @@ impl Shared {
                     self.cancellation.abort();
                 }
                 Ok(QueueControl::SkipCurrent) => {
-                    self.skip_current.store(true, Ordering::SeqCst);
+                    let running = lock(&self.running_apps).clone();
+                    apply_skip_current(&running, &mut lock(&self.skipped), &self.skip_current);
                 }
                 Ok(QueueControl::SkipApp { app_id }) => {
                     lock(&self.skipped).insert(app_id);
@@ -1482,8 +1510,30 @@ impl Shared {
         lock(&self.retry_requests).is_empty()
     }
 
+    fn take_retry_for_lane_and_begin(
+        &self,
+        apps: &[AppEntry],
+        lane_msi: Option<bool>,
+    ) -> Option<usize> {
+        let mut requests = lock(&self.retry_requests);
+        let picked = self.take_retry_locked(&mut requests, apps, lane_msi)?;
+        // Mark work active while still holding retry_requests so the coordinator
+        // never observes both an empty retry list and active_work == 0.
+        self.begin_work();
+        Some(picked)
+    }
+
     fn take_retry_for_lane(&self, apps: &[AppEntry], lane_msi: Option<bool>) -> Option<usize> {
         let mut requests = lock(&self.retry_requests);
+        self.take_retry_locked(&mut requests, apps, lane_msi)
+    }
+
+    fn take_retry_locked(
+        &self,
+        requests: &mut Vec<String>,
+        apps: &[AppEntry],
+        lane_msi: Option<bool>,
+    ) -> Option<usize> {
         if requests.is_empty() {
             return None;
         }
@@ -1898,5 +1948,60 @@ mod tests {
         assert!(!is_silent_argument(InstallShield, "/s"));
         assert!(is_silent_argument(Msi, "/qn"));
         assert!(!is_silent_argument(Msi, "/qb"));
+    }
+    #[test]
+    fn r06_preview_and_execution_validate_final_argv() {
+        use crate::test_support::InMemoryFileSystem;
+        let fs = InMemoryFileSystem::new().with_file(crate::command::pinned_msiexec(), vec![]);
+        let mut app =
+            crate::model::AppEntry::new("demo", "Demo", crate::model::AppSource::Registry);
+        app.uninstall_string = Some("msiexec.exe /i {11111111-2222-3333-4444-555555555555}".into());
+        let mut opts = super::UninstallOptions::default();
+        for extra in [
+            "/qn",
+            "/passive",
+            "/not-allowed",
+            "/x {11111111-2222-3333-4444-555555555555}",
+            "/c",
+        ] {
+            opts.quiet_overrides.insert(app.id.clone(), extra.into());
+            opts.dry_run = true;
+            let preview = super::effective_command(&app, &opts, &fs);
+            opts.dry_run = false;
+            let actual = super::resolve_for_queue(&app, &opts, &fs, None);
+            assert_eq!(preview, actual);
+            assert_eq!(
+                actual.is_ok(),
+                matches!(extra, "/qn" | "/passive"),
+                "{extra} {actual:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn r17_skip_current_scopes_to_single_running_app_and_ignores_parallel_ambiguity() {
+        use super::*;
+        let mut running = HashSet::new();
+        let mut skipped = HashSet::new();
+        let skip_current = AtomicBool::new(false);
+
+        // Two concurrent running apps: ambiguous SkipCurrent must not target either.
+        running.insert("app-a".into());
+        running.insert("app-b".into());
+        apply_skip_current(&running, &mut skipped, &skip_current);
+        assert!(skipped.is_empty());
+        assert!(!skip_current.load(Ordering::SeqCst));
+
+        // Single running app: SkipCurrent targets that specific app_id.
+        running.remove("app-b");
+        apply_skip_current(&running, &mut skipped, &skip_current);
+        assert!(skipped.contains("app-a"));
+        assert!(!skipped.contains("app-b"));
+        assert!(!skip_current.load(Ordering::SeqCst));
+
+        // Zero running apps (pre-start sequential): arms one-shot skip_current.
+        running.clear();
+        apply_skip_current(&running, &mut skipped, &skip_current);
+        assert!(skip_current.load(Ordering::SeqCst));
     }
 }

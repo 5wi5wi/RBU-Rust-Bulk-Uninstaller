@@ -9,7 +9,8 @@ use std::time::{Duration, Instant};
 use rbu_core::update::{
     expected_digest, parse_checksums, select_assets, sha256_file, InstallScope, UpdatePlan,
 };
-use rbu_win32::http::{http_download_with_progress, http_get, DownloadError};
+use rbu_win32::http::{http_download_with_progress, http_get_with_cancel, DownloadError};
+use rbu_win32::update::VerifyOriginError;
 use rbu_win32::StagingGuard;
 
 use super::{current_version, UpdateInfo, UpdateTarget};
@@ -40,6 +41,7 @@ impl fmt::Display for PrepareError {
 /// A verified download that is ready to be applied.
 #[derive(Clone, Debug)]
 pub struct PreparedUpdate {
+    pub attestation: rbu_win32::update::AttestationOutcome,
     pub(super) session: rbu_win32::update::UpdateSession,
     pub(super) expected: String,
     pub plan: UpdatePlan,
@@ -101,12 +103,20 @@ pub fn prepare(
 
     // Any unverified byte is deleted, including the manifest being unusable:
     // returning the error drops `staging_guard`, which removes `temp_dir`.
-    let expected = verify_download(&plan, &payload, &file_name)?;
-    let _locked = rbu_win32::update::verify_origin(&payload, &plan, &expected).map_err(failed)?;
+    let expected = verify_download(&plan, &payload, &file_name, cancel)?;
+    ensure_not_cancelled(cancel, &payload)?;
+    let (_locked, attestation) =
+        rbu_win32::update::verify_origin_cancellable(&payload, &plan, &expected, cancel).map_err(
+            |error| match error {
+                VerifyOriginError::Cancelled => PrepareError::Cancelled,
+                VerifyOriginError::Failed(message) => failed(message),
+            },
+        )?;
     ensure_not_cancelled(cancel, &payload)?;
 
     staging_guard.keep();
     Ok(PreparedUpdate {
+        attestation,
         session,
         expected,
         plan,
@@ -144,23 +154,35 @@ fn verify_download(
     plan: &UpdatePlan,
     payload: &Path,
     file_name: &str,
+    cancel: &AtomicBool,
 ) -> Result<String, PrepareError> {
-    let expected = expected_digest_from(plan, file_name)?;
+    let expected = expected_digest_from(plan, file_name, cancel)?;
+    ensure_not_cancelled(cancel, payload)?;
     let actual = sha256_file(payload)
         .map_err(|error| failed(format!("could not hash {}: {error}", payload.display())))?;
     verify_hashed(payload, file_name, &expected, &actual)?;
     Ok(expected)
 }
 
-fn expected_digest_from(plan: &UpdatePlan, file_name: &str) -> Result<String, PrepareError> {
+fn expected_digest_from(
+    plan: &UpdatePlan,
+    file_name: &str,
+    cancel: &AtomicBool,
+) -> Result<String, PrepareError> {
     let user_agent = format!("RBU/{}", current_version());
-    let manifest_bytes = http_get(
+    let manifest_bytes = http_get_with_cancel(
         &plan.checksums.browser_download_url,
         &user_agent,
         DOWNLOAD_TIMEOUT,
         MAX_MANIFEST_BYTES,
+        || cancel.load(Ordering::Relaxed),
     )
-    .map_err(|error| failed(format!("could not download SHA256SUMS.txt: {error}")))?;
+    .map_err(|error| match error {
+        DownloadError::Cancelled => PrepareError::Cancelled,
+        DownloadError::Win32(error) => {
+            failed(format!("could not download SHA256SUMS.txt: {error}"))
+        }
+    })?;
     let manifest = String::from_utf8(manifest_bytes)
         .map_err(|error| failed(format!("could not read SHA256SUMS.txt: {error}")))?;
     let entries = parse_checksums(&manifest);

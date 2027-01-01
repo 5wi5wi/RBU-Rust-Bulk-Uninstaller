@@ -553,6 +553,76 @@ pub fn save_state_with_elevation(
     tx.replace(&json).map_err(|e| e.to_string())
 }
 
+/// Explicit recovery path for a corrupt `gui-state.json`: preserves the
+/// unreadable/malformed bytes to a non-clobbering `.corrupt.<ts>.bak` file
+/// under `StateLock`, then writes `state`. Refuses to touch files that are
+/// temporarily inaccessible or written by a newer RBU schema version.
+pub fn recover_corrupt_state(
+    path: &Path,
+    state: &PersistedState,
+    lang: UiLanguage,
+) -> Result<PathBuf, String> {
+    let tx = rbu_win32::plain_file::StateLock::acquire(path).map_err(|e| e.to_string())?;
+    let raw = read_plain_user_file(path, 8 * 1024 * 1024).map_err(|error| {
+        format!("Cannot recover settings because the existing file is unavailable: {error}")
+    })?;
+    if let Ok(text) = std::str::from_utf8(&raw) {
+        if let Ok(existing) = serde_json::from_str::<PersistedState>(text) {
+            if existing.version > STATE_VERSION {
+                return Err(i18n::fill(
+                    lang,
+                    TextKey::SettingsStateGUIStateVersionIsNewerThanSupported,
+                    &[
+                        ("0", &existing.version.to_string()),
+                        ("1", &STATE_VERSION.to_string()),
+                    ],
+                ));
+            }
+            return Err("Settings file is valid; recovery is not needed.".into());
+        }
+    }
+    let backup = write_corrupt_backup(path, &raw)?;
+    let json = serde_json::to_vec_pretty(state).map_err(|e| e.to_string())?;
+    tx.replace(&json).map_err(|e| e.to_string())?;
+    Ok(backup)
+}
+
+pub(crate) fn write_corrupt_backup(path: &Path, raw: &[u8]) -> Result<PathBuf, String> {
+    use std::io::Write as _;
+    let parent = path
+        .parent()
+        .ok_or_else(|| "File has no parent directory for corrupt backup".to_owned())?;
+    let stem = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("state.json");
+    let ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    for attempt in 0u32..100 {
+        let suffix = if attempt == 0 {
+            format!("{stem}.corrupt.{ts}.bak")
+        } else {
+            format!("{stem}.corrupt.{ts}.{attempt}.bak")
+        };
+        let candidate = parent.join(suffix);
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&candidate)
+        {
+            Ok(mut file) => {
+                file.write_all(raw).map_err(|e| e.to_string())?;
+                file.sync_all().map_err(|e| e.to_string())?;
+                return Ok(candidate);
+            }
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(format!("Could not preserve corrupt backup: {error}")),
+        }
+    }
+    Err("Could not allocate a unique corrupt backup file name".into())
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
@@ -1671,5 +1741,27 @@ mod tests {
         assert!(loaded.warning.is_none());
         assert_eq!(loaded.state, state);
         assert!(loaded.state.run_as_admin_by_default);
+    }
+
+    #[test]
+    fn r18_recover_corrupt_state_preserves_original_and_refuses_newer_version() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("gui-state.json");
+
+        // Newer schema version must never be overwritten by recovery.
+        std::fs::write(&path, r#"{"version":999}"#).unwrap();
+        let err = super::recover_corrupt_state(&path, &PersistedState::default(), UiLanguage::En)
+            .expect_err("newer version must be refused");
+        assert!(err.contains("999"), "{err}");
+
+        // Corrupt JSON is backed up and replaced with a clean state.
+        std::fs::write(&path, b"{not valid json").unwrap();
+        assert!(save_for_test(&path, &PersistedState::default()).is_err());
+        let backup =
+            super::recover_corrupt_state(&path, &PersistedState::default(), UiLanguage::En)
+                .expect("corrupt settings should recover");
+        assert_eq!(std::fs::read(&backup).unwrap(), b"{not valid json");
+        let loaded = load_for_test(&path);
+        assert!(loaded.warning.is_none());
     }
 }

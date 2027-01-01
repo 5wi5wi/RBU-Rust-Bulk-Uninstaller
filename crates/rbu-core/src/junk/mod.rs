@@ -353,8 +353,7 @@ impl JunkScanner {
             for scanned in curated::collect(
                 self.registry.as_ref(),
                 scannable,
-                remaining,
-                &self.paths,
+                &safety,
                 &mut report.failures,
                 self.depth,
             ) {

@@ -115,23 +115,27 @@ fn status_for(failed: bool) -> ExitStatus {
 /// Reject combinations that would silently ignore an option.
 fn validate(args: &ProgramFilesArgs) -> Result<(), CommandError> {
     if args.all && !args.remove && !args.dry_run {
-        return Err(CommandError::usage(
+        return Err(CommandError::usage_json(
             "--all needs --remove (to delete) or --dry-run (to preview)",
+            args.json,
         ));
     }
     if !args.path.is_empty() && !args.remove && !args.dry_run {
-        return Err(CommandError::usage(
+        return Err(CommandError::usage_json(
             "--path needs --remove (to delete) or --dry-run (to preview)",
+            args.json,
         ));
     }
     if args.all && !args.path.is_empty() {
-        return Err(CommandError::usage(
+        return Err(CommandError::usage_json(
             "--all and --path cannot be combined; --all already covers every reported folder",
+            args.json,
         ));
     }
     if args.permanent && !args.remove {
-        return Err(CommandError::usage(
+        return Err(CommandError::usage_json(
             "--permanent only applies when --remove deletes something",
+            args.json,
         ));
     }
     Ok(())
@@ -168,6 +172,38 @@ fn select_targets(candidates: &[ProgramFilesCandidate], args: &ProgramFilesArgs)
             }
         })
         .map(|candidate| candidate.path.clone())
+        .collect()
+}
+
+/// Folders excluded from `--all` specifically because personal files were detected.
+fn skipped_personal_data_candidates<'a>(
+    candidates: &'a [ProgramFilesCandidate],
+    args: &ProgramFilesArgs,
+) -> Vec<&'a ProgramFilesCandidate> {
+    if !args.all || (!args.remove && !args.dry_run) {
+        return Vec::new();
+    }
+    candidates
+        .iter()
+        .filter(|candidate| candidate.confidence >= args.min_confidence)
+        .filter(|candidate| candidate.confidence != rbu_core::ConfidenceLevel::Bad)
+        .filter(|candidate| !candidate.selected_by_default && candidate.contains_personal_files())
+        .collect()
+}
+
+/// Selected targets that carry personal files (only possible via explicit `--path`).
+fn selected_personal_data_warnings(
+    candidates: &[ProgramFilesCandidate],
+    targets: &[PathBuf],
+) -> Vec<(PathBuf, String)> {
+    candidates
+        .iter()
+        .filter(|candidate| targets.iter().any(|target| same_path(target, &candidate.path)))
+        .filter_map(|candidate| {
+            candidate
+                .personal_data_warning()
+                .map(|warning| (candidate.path.clone(), warning))
+        })
         .collect()
 }
 
@@ -220,15 +256,40 @@ fn render(
     ));
 
     if output.remove || output.dry_run {
+        let skipped_personal = skipped_personal_data_candidates(&output.report.candidates, args);
+        for candidate in &skipped_personal {
+            if let Some(warning) = candidate.personal_data_warning() {
+                eprintln!(
+                    "warning: skipped {} under --all ({warning}); pass --path explicitly to remove it",
+                    candidate.path.display()
+                );
+            }
+        }
+        let selected_personal =
+            selected_personal_data_warnings(&output.report.candidates, &output.targets);
+        for (path, warning) in &selected_personal {
+            eprintln!("warning: {}: {warning}", path.display());
+        }
         text.push_str(&format!(
             "\n{} target(s), {} mode{} (empty folders use non-recursive removal only, without the Recycle Bin)\n",
             output.targets.len(),
             output.delete_mode,
             if output.dry_run { " (dry run)" } else { "" },
         ));
+        if !skipped_personal.is_empty() {
+            text.push_str(&format!(
+                "note: {} folder(s) containing personal files were excluded from --all (use --path after review)\n",
+                skipped_personal.len()
+            ));
+        }
         if output.dry_run {
             for path in &output.targets {
-                text.push_str(&format!("would remove\t{}\n", path.display()));
+                let marker = selected_personal
+                    .iter()
+                    .find(|(p, _)| same_path(p, path))
+                    .map(|(_, w)| format!("\t[personal data: {w}]"))
+                    .unwrap_or_default();
+                text.push_str(&format!("would remove\t{}{marker}\n", path.display()));
             }
         } else {
             for deletion in deletions {
@@ -412,5 +473,43 @@ mod tests {
         preview.dry_run = true;
         preview.path = vec![PathBuf::from(r"c:\Program Files\Chosen")];
         assert!(validate(&preview).is_ok());
+    }
+
+    #[test]
+    fn all_skips_personal_data_while_explicit_path_flags_warning() {
+        let mut personal = candidate("PersonalApp", ConfidenceLevel::Questionable, false);
+        personal.contents = Some(std::sync::Arc::new(rbu_core::safety::FolderPreview {
+            subfolders: 0,
+            entries: vec![rbu_core::safety::PreviewEntry {
+                depth: 0,
+                name: "notes.pdf".into(),
+                bytes: Some(512),
+                modified: None,
+            }],
+        }));
+        let candidates = vec![
+            candidate("Empty", ConfidenceLevel::VeryGood, true),
+            personal.clone(),
+        ];
+
+        let mut all_opts = args();
+        all_opts.dry_run = true;
+        all_opts.all = true;
+        all_opts.min_confidence = ConfidenceLevel::Questionable;
+        let all_targets = select_targets(&candidates, &all_opts);
+        assert_eq!(all_targets, vec![PathBuf::from(r"c:\Program Files\Empty")]);
+        let skipped = skipped_personal_data_candidates(&candidates, &all_opts);
+        assert_eq!(skipped.len(), 1);
+        assert_eq!(skipped[0].path, personal.path);
+
+        let mut path_opts = args();
+        path_opts.dry_run = true;
+        path_opts.min_confidence = ConfidenceLevel::Questionable;
+        path_opts.path = vec![personal.path.clone()];
+        let path_targets = select_targets(&candidates, &path_opts);
+        assert_eq!(path_targets, vec![personal.path.clone()]);
+        let warnings = selected_personal_data_warnings(&candidates, &path_targets);
+        assert_eq!(warnings.len(), 1);
+        assert!(warnings[0].1.contains("notes.pdf"), "{}", warnings[0].1);
     }
 }

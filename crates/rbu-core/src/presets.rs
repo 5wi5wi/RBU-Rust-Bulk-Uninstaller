@@ -274,10 +274,51 @@ pub fn resolve_preset(preset: &RbulPreset, apps: &[AppEntry]) -> PresetResolutio
     resolution
 }
 
+/// Maximum `.rbul` preset / target-list file size read into memory (5 MiB).
+pub const MAX_PRESET_BYTES: usize = 5 * 1024 * 1024;
+
+/// Read a file into memory without allocating past `max_bytes`. Checks file
+/// metadata first and still enforces the cap with `Read::take` in case the
+/// file grows or is backed by a stream/pipe.
+pub fn read_file_bounded(
+    path: &std::path::Path,
+    max_bytes: usize,
+    label: &str,
+) -> Result<Vec<u8>, String> {
+    use std::io::Read as _;
+    let file =
+        std::fs::File::open(path).map_err(|error| format!("Could not read {label}: {error}"))?;
+    let metadata = file
+        .metadata()
+        .map_err(|error| format!("Could not read {label}: {error}"))?;
+    if metadata.len() > max_bytes as u64 {
+        return Err(format!(
+            "{label} is too large ({} bytes); maximum is {max_bytes} bytes",
+            metadata.len()
+        ));
+    }
+    let mut bytes = Vec::with_capacity((metadata.len() as usize).min(max_bytes).min(64 * 1024));
+    file.take((max_bytes as u64).saturating_add(1))
+        .read_to_end(&mut bytes)
+        .map_err(|error| format!("Could not read {label}: {error}"))?;
+    if bytes.len() > max_bytes {
+        return Err(format!(
+            "{label} is too large (exceeded {max_bytes} bytes limit)"
+        ));
+    }
+    Ok(bytes)
+}
+
 /// Parse JSON v1 `.rbul` content. Newer, older, and malformed files are
 /// rejected with a clear error. Unknown fields are ignored by serde and never
 /// executed.
 pub fn parse_preset_json(input: &str) -> Result<RbulPreset, String> {
+    if input.len() > MAX_PRESET_BYTES {
+        return Err(format!(
+            ".rbul preset is too large ({} bytes); maximum is {MAX_PRESET_BYTES} bytes",
+            input.len()
+        ));
+    }
     let value: serde_json::Value =
         serde_json::from_str(input).map_err(|error| format!("Invalid .rbul JSON: {error}"))?;
     let version = value
@@ -452,5 +493,18 @@ mod tests {
             assert!(resolution.ambiguous.is_empty());
             assert!(resolution.missing.is_empty());
         }
+    }
+
+    #[test]
+    fn bounded_file_reader_enforces_exact_and_over_limit_boundaries() {
+        let temp = tempfile::tempdir().unwrap();
+        let ok_path = temp.path().join("exact.rbul");
+        let over_path = temp.path().join("over.rbul");
+        std::fs::write(&ok_path, b"1234").unwrap();
+        std::fs::write(&over_path, b"12345").unwrap();
+
+        assert_eq!(read_file_bounded(&ok_path, 4, "preset").unwrap(), b"1234");
+        assert!(read_file_bounded(&over_path, 4, "preset").is_err());
+        assert!(read_file_bounded(&temp.path().join("missing.rbul"), 4, "preset").is_err());
     }
 }

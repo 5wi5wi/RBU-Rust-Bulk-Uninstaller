@@ -1,4 +1,11 @@
 //! Process exit statuses and command errors.
+//!
+//! Stable exit-code contract:
+//! - `0` (`Success`): command completed with no failures or skipped targets.
+//! - `1` (`Failure`): fatal error or every requested operation failed.
+//! - `2` (`Usage`): invalid arguments or missing `--yes` confirmation.
+//! - `3` (`Partial`): partial success (some items succeeded, others failed or were skipped).
+//! - `4` (`Reboot`): completed with reboot required/scheduled.
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ExitStatus {
@@ -44,6 +51,14 @@ impl CommandError {
             json: false,
         }
     }
+
+    pub fn usage_json(message: impl Into<String>, json: bool) -> Self {
+        Self {
+            message: message.into(),
+            usage: true,
+            json,
+        }
+    }
 }
 
 #[cfg(test)]
@@ -57,5 +72,7 @@ mod tests {
         assert_eq!(ExitStatus::Usage.code(), 2);
         assert_eq!(ExitStatus::Partial.code(), 3);
         assert_eq!(ExitStatus::Reboot.code(), 4);
+        let usage = CommandError::usage_json("bad args", true);
+        assert!(usage.usage && usage.json);
     }
 }

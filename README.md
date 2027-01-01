@@ -55,7 +55,7 @@ https://github.com/user-attachments/assets/6d4133b4-62cc-4216-a092-bf14dd74c99d
 Read the [private reporting guidance](SECURITY.md) before sharing sensitive details. For ordinary fixes, see the [contribution guide](CONTRIBUTING.md).
 
 - **Starts unelevated** by design—elevate only when removing all-users apps, HKLM keys, or creating restore points. Opt-in **Settings → General → Always launch as administrator** requests UAC when the GUI opens; cancelling continues unelevated.
-- **Backups & Recycle Bin:** Registry keys are exported to `.reg` backups with SHA-256 authenticated manifests before deletion; tampered, reparse-point, or unverified legacy backups require explicit confirmation. Files go to the Recycle Bin by default.
+- **Backups, Quarantine & Recycle Bin:** Leftover cleanup moves same-volume files and folders into RBU's SHA-256 verified quarantine under `%LOCALAPPDATA%\rbu\quarantine` by default, while cross-volume leftover items fall back to the Windows Recycle Bin (restorable via Windows Explorer). Registry keys are exported to `.reg` backups with SHA-256 authenticated manifests before deletion; tampered, reparse-point, or unverified legacy backups require explicit confirmation. Program Files cleanup sends non-empty folders to the Recycle Bin by default.
 - **Hard guardrails:** System-path denylist, shared-leftover protection, generic-name guards, and strict Force Uninstall blocks for Protected, system, Store/AppX, game-launcher, MSI, and system-root entries.
 - **Memory safety:** `rbu-core`, `rbu-cli`, and `rbu-gui` enforce `#![forbid(unsafe_code)]`; all Win32/WinRT FFI is isolated in `rbu-win32`.
 
@@ -119,7 +119,7 @@ Open a file, folder, or shortcut directly with `rbu-gui.exe --target-path <path>
 
 **Windows commands.** RBU runs native EXE uninstallers. Bare names resolve only to an EXE in System32 or PATH. WinGet and Chocolatey require their native executables. Scoop installations with only a CMD or PowerShell shim are skipped. BAT, CMD, PS1 and MSI files cannot be launched directly. MSI removals use msiexec.exe. For a trusted custom hook, explicitly name an interpreter EXE and review the command before approving it in the wizard.
 
-**Script migration.** Preview with `--dry-run`, then replace it with `--yes` to authorize `uninstall`, `startup enable/disable/delete`, `dead-registry`, `program-files --remove` or `self-clean`. Missing confirmation exits with code 2 without a prompt. Keep the same mode for both runs. The CLI defaults to `--quiet` and skips apps without a silent command. Use `--interactive` to run the vendor's normal uninstaller. Pipes and `--json` affect only output. Skips return code 3 even during preview. Review the `plan` and cleanup report before running. Windows components need elevation and reboot cleanup also needs administrator rights. Vendor-specific requirements and live locks can still change the outcome.
+**Script migration.** Preview with `--dry-run`, then replace it with `--yes` to authorize `uninstall`, `startup enable/disable/delete`, `dead-registry`, `program-files --remove`, `quarantine restore/purge`, or `self-clean`. Missing confirmation exits with code 2 without a prompt (`0` = success, `1` = fatal error or all targets failed, `2` = usage/confirmation error, `3` = partial success or skipped targets, `4` = reboot required/scheduled). Keep the same mode for both runs. The CLI defaults to `--quiet` and skips apps without a silent command. Use `--interactive` to run the vendor's normal uninstaller. Pipes and `--json` affect only output. Skips return code 3 even during preview. Review the `plan` and cleanup report before running. Windows components need elevation and reboot cleanup also needs administrator rights. Vendor-specific requirements and live locks can still change the outcome.
 
 Plain `.bcul` lists accept at most 4,096 entries. Oversized imports fail as a whole. Supply an exact installed ID when a name is ambiguous. The GUI excludes protected apps from preset selections.
 
@@ -166,6 +166,18 @@ rbu update --check
 For portable updates, JSON reports `handed_off: true` when the helper starts. The CLI leaves `applied` false until installation can be confirmed. On a subsequent `rbu update --check --json`, `last_portable_result` shows the last recorded outcome for that installation, if available.
 
 **Exit codes:** `0` success · `1` failure/aborted · `2` usage error · `3` partial success · `4` reboot required.
+
+### Quarantine CLI migration
+
+Existing scripts must now pass `--yes` for `rbu quarantine restore` and `rbu quarantine purge`, including with `--json`. Without confirmation these commands exit with code 2 before opening the store. Listing and previews do not require confirmation. Replace `BATCH_ID` with the ID from the list and review the preview before replacing `--dry-run` with `--yes`.
+
+```powershell
+rbu quarantine list
+rbu quarantine restore BATCH_ID --dry-run --json
+rbu quarantine purge BATCH_ID --dry-run
+```
+
+The preview field `actions` counts individual payloads. Restore skips completed backups. Purge permanently deletes retained registry and startup copies, including those already restored, and removes the batch metadata. Use the Windows Recycle Bin to recover items moved there from another volume. Those items are excluded from both action counts.
 
 ### Reviewing leftovers and restoring startup entries
 

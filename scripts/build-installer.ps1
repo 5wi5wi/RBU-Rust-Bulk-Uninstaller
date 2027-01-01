@@ -42,7 +42,20 @@ try {
         $process = Start-Process $setup -Wait -PassThru -ArgumentList @('/PORTABLE=1','/CURRENTUSER','/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART','/NOICONS',('/DIR="' + $portable + '"'))
         $iscc = Join-Path $portable 'ISCC.exe'
         if ($process.ExitCode -or !(Test-Path -LiteralPath $iscc -PathType Leaf)) { throw 'Inno Setup extraction failed' }
-        & $iscc "/DAppVersion=$Version" "/DArch=$innoArch" "/DSourceDir=$sourcePath" "/DOutputDir=$out" "/DOutputBaseFilename=$baseName" (Join-Path $root 'installer\rbu.iss')
+        $isccArgs = @(
+            "/DAppVersion=$Version",
+            "/DArch=$innoArch",
+            "/DSourceDir=$sourcePath",
+            "/DOutputDir=$out",
+            "/DOutputBaseFilename=$baseName"
+        )
+        if ($env:RBU_SIGNING_PFX -and $env:RUNNER_ENVIRONMENT -eq 'github-hosted' -and $env:GITHUB_REF_TYPE -eq 'tag') {
+            $signScript = (Join-Path $PSScriptRoot 'sign-release.ps1')
+            $isccArgs += '/DSignTool=rbu'
+            $isccArgs += "/Srbu=pwsh -NoProfile -File `"$signScript`" -Files `$f"
+        }
+        $isccArgs += (Join-Path $root 'installer\rbu.iss')
+        & $iscc @isccArgs
         if ($LASTEXITCODE -ne 0) { throw "Inno Setup compiler failed with exit code $LASTEXITCODE." }
     } finally {
         if ($tools) { Remove-Item -LiteralPath $tools -Recurse -Force -ErrorAction SilentlyContinue }

@@ -12,12 +12,13 @@ use crate::junk::{
 use crate::ports::{DeleteMode, FileRemover, RemoveOutcome};
 use crate::util::{normalize_path_key, paths_overlap};
 
+use super::batch::BatchLock;
 use super::fsops::{directory_digest, file_digest, sha256_file};
 use super::manifest::{
-    load_manifest, seal_manifest, validate_manifest, write_manifest_atomic, BatchState,
-    QuarantineDisposition, QuarantineEntryKind, QuarantineFileEntry, QuarantineManifest,
-    RegistryBackupRef, StartupBackupKind, StartupBackupRef, QUARANTINE_FILES_DIR,
-    QUARANTINE_MANIFEST_FILE, QUARANTINE_REGISTRY_DIR, QUARANTINE_STARTUP_DIR,
+    load_manifest, seal_manifest, validate_manifest, write_manifest_atomic, QuarantineDisposition,
+    QuarantineEntryKind, QuarantineFileEntry, QuarantineManifest, RegistryBackupRef,
+    StartupBackupKind, StartupBackupRef, QUARANTINE_FILES_DIR, QUARANTINE_MANIFEST_FILE,
+    QUARANTINE_REGISTRY_DIR, QUARANTINE_STARTUP_DIR,
 };
 use super::path::{
     ensure_parent_chain_create, is_reparse, reject_reparse_ancestors, rel_under,
@@ -244,54 +245,60 @@ fn destination_matches_entry(destination: &Path, entry: &QuarantineFileEntry) ->
     }
 }
 
-fn recompute_state(manifest: &mut QuarantineManifest) {
-    let files_total = manifest
-        .files
-        .iter()
-        .filter(|entry| entry.disposition == QuarantineDisposition::Quarantined)
-        .count();
-    let files_done = manifest
-        .files
-        .iter()
-        .filter(|entry| entry.disposition == QuarantineDisposition::Quarantined && entry.restored)
-        .count();
-    let total = files_total + manifest.registry_backups.len() + manifest.startup_backups.len();
-    let done = files_done
-        + manifest
-            .registry_backups
-            .iter()
-            .filter(|entry| entry.restored)
-            .count()
-        + manifest
-            .startup_backups
-            .iter()
-            .filter(|entry| entry.restored)
-            .count();
-    manifest.state = if total == 0 {
-        BatchState::Active
-    } else if done == total {
-        BatchState::Restored
-    } else if done > 0 {
-        BatchState::PartiallyRestored
-    } else {
-        BatchState::Active
+/// Called only under the batch lease. Never guess which of two copies is
+/// authoritative. A failed check leaves the journal intact for manual review.
+pub(super) fn recover_move(dir: &Path) -> Result<QuarantineManifest, QuarantineError> {
+    let mut manifest = load_manifest(dir)?;
+    if !manifest.pending_move {
+        return Ok(manifest);
+    }
+    let entry = manifest.files.last().expect("validated pending entry");
+    let source = Path::new(&entry.original_path);
+    let payload = rel_under(dir, &entry.quarantine_rel_path, QUARANTINE_FILES_DIR)?;
+    let present = |path: &Path| -> Result<bool, QuarantineError> {
+        if let Some(parent) = path.parent() {
+            reject_reparse_ancestors(parent)?;
+        }
+        match fs::symlink_metadata(path) {
+            Ok(_) => Ok(true),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(error) => Err(error.into()),
+        }
     };
+    match (present(source)?, present(&payload)?) {
+        (true, false) if destination_matches_entry(source, entry) => {
+            manifest.files.pop();
+        }
+        (false, true) if destination_matches_entry(&payload, entry) => {}
+        _ => {
+            return Err(QuarantineError::Verify(format!(
+                "interrupted move needs review: {} and {}",
+                source.display(),
+                payload.display()
+            )))
+        }
+    }
+    manifest.pending_move = false;
+    manifest.state = manifest.computed_state();
+    seal_manifest(&mut manifest)?;
+    validate_manifest(&manifest, None)?;
+    write_manifest_atomic(dir, &manifest)?;
+    Ok(manifest)
 }
 
 /// Restore one batch. Every payload is verified before it moves; file moves
 /// use `move_no_replace` and a pre-existing destination is refused with
 /// `ConflictExists` while the quarantined copy stays intact. A destination
-/// that already matches the recorded digest is recognized as already restored
-/// (successful no-op). All state changes are written atomically once at the
-/// end; retries reconcile successful items from their digests.
+/// with the recorded digest counts as restored only if the payload is gone.
+/// Checkpoint each successful item before starting the next one.
 pub fn restore_quarantine_batch(
     batch_dir: &Path,
     mover: &dyn QuarantineMover,
     platform: &dyn QuarantinePlatform,
 ) -> Result<RestoreReport, QuarantineError> {
-    let mut manifest = load_manifest(batch_dir)?;
+    let _lease = BatchLock::acquire(batch_dir)?;
+    let mut manifest = recover_move(batch_dir)?;
     let mut report = RestoreReport::default();
-    let mut dirty = false;
     let batch_key = normalize_path_key(batch_dir);
     let root_key = batch_dir.parent().map(normalize_path_key);
 
@@ -324,7 +331,7 @@ pub fn restore_quarantine_batch(
             ));
             continue;
         }
-        if let Err(error) = ensure_parent_chain_create(&original) {
+        if let Err(error) = reject_reparse_ancestors(original.parent().unwrap_or(&original)) {
             report.errors.push(item_error(
                 RestoreCategory::File,
                 &entry.id,
@@ -336,13 +343,19 @@ pub fn restore_quarantine_batch(
         }
         match fs::symlink_metadata(&original) {
             Ok(_) => {
-                if destination_matches_entry(&original, &entry) {
+                let payload =
+                    rel_under(batch_dir, &entry.quarantine_rel_path, QUARANTINE_FILES_DIR)?;
+                reject_reparse_ancestors(payload.parent().unwrap_or(batch_dir))?;
+                let gone = matches!(fs::symlink_metadata(&payload), Err(e) if e.kind() == std::io::ErrorKind::NotFound);
+                if gone && destination_matches_entry(&original, &entry) {
                     // The move may have completed before a crash prevented the
                     // manifest update. Identical bytes are a successful no-op;
                     // different bytes are a conflict and are never replaced.
                     manifest.files[index].restored = true;
                     report.files_restored += 1;
-                    dirty = true;
+                    if !checkpoint(batch_dir, &mut manifest, &mut report) {
+                        return Ok(report);
+                    }
                 } else {
                     report.files_conflicted += 1;
                     report.errors.push(item_error(
@@ -380,6 +393,16 @@ pub fn restore_quarantine_batch(
                 continue;
             }
         };
+        if let Err(error) = ensure_parent_chain_create(&original) {
+            report.errors.push(item_error(
+                RestoreCategory::File,
+                &entry.id,
+                &entry.original_path,
+                error_reason(&error),
+                error.to_string(),
+            ));
+            continue;
+        }
         let moved = match mover.move_no_replace(&quarantined, &original) {
             Ok(MoveOutcome::Moved { .. }) => Ok(()),
             Ok(MoveOutcome::MovedUnverified { message }) => {
@@ -415,7 +438,9 @@ pub fn restore_quarantine_batch(
             Ok(()) => {
                 manifest.files[index].restored = true;
                 report.files_restored += 1;
-                dirty = true;
+                if !checkpoint(batch_dir, &mut manifest, &mut report) {
+                    return Ok(report);
+                }
             }
             Err(error) => report.errors.push(error),
         }
@@ -431,7 +456,9 @@ pub fn restore_quarantine_batch(
             Ok(()) => {
                 manifest.registry_backups[index].restored = true;
                 report.registry_restored += 1;
-                dirty = true;
+                if !checkpoint(batch_dir, &mut manifest, &mut report) {
+                    return Ok(report);
+                }
             }
             Err((reason, message)) => report.errors.push(item_error(
                 RestoreCategory::Registry,
@@ -453,7 +480,9 @@ pub fn restore_quarantine_batch(
             Ok(()) => {
                 manifest.startup_backups[index].restored = true;
                 report.startup_restored += 1;
-                dirty = true;
+                if !checkpoint(batch_dir, &mut manifest, &mut report) {
+                    return Ok(report);
+                }
             }
             Err((reason, message)) => report.errors.push(item_error(
                 RestoreCategory::Startup,
@@ -465,28 +494,25 @@ pub fn restore_quarantine_batch(
         }
     }
 
-    let before = manifest.state;
-    recompute_state(&mut manifest);
-    if manifest.state != before {
-        dirty = true;
-    }
-    if dirty {
-        let result = (|| -> Result<(), QuarantineError> {
-            seal_manifest(&mut manifest)?;
-            validate_manifest(&manifest, None)?;
-            write_manifest_atomic(batch_dir, &manifest)
-        })();
-        if let Err(error) = result {
-            report.errors.push(item_error(
-                RestoreCategory::Batch,
-                &manifest.batch_id,
-                &batch_dir.display().to_string(),
-                RestoreErrorReason::PersistFailed,
-                error.to_string(),
-            ));
-        }
-    }
     Ok(report)
+}
+
+fn checkpoint(dir: &Path, manifest: &mut QuarantineManifest, report: &mut RestoreReport) -> bool {
+    manifest.state = manifest.computed_state();
+    let saved = seal_manifest(manifest)
+        .and_then(|()| validate_manifest(manifest, None))
+        .and_then(|()| write_manifest_atomic(dir, manifest));
+    if let Err(error) = saved {
+        report.errors.push(item_error(
+            RestoreCategory::Batch,
+            &manifest.batch_id,
+            &dir.display().to_string(),
+            RestoreErrorReason::PersistFailed,
+            error.to_string(),
+        ));
+        return false;
+    }
+    true
 }
 
 fn restore_registry_backup(
@@ -632,7 +658,44 @@ pub fn purge_quarantine_batch(
     batch_dir: &Path,
     remover: &dyn FileRemover,
 ) -> Result<PurgeReport, QuarantineError> {
+    let _lease = BatchLock::acquire(batch_dir)?;
+    purge_locked(batch_dir, remover, None)
+}
+
+/// Production callers remove metadata under the same lease as payloads.
+/// Metadata errors are separate so a successful deletion is never hidden.
+pub fn purge_with_metadata(
+    batch_dir: &Path,
+    remover: &dyn FileRemover,
+    expected_integrity: &str,
+) -> Result<(PurgeReport, bool, Option<String>), QuarantineError> {
+    let _lease = BatchLock::acquire(batch_dir)?;
+    let report = purge_locked(batch_dir, remover, Some(expected_integrity))?;
+    if report.has_failures() {
+        return Ok((report, false, None));
+    }
+    match remove_purged_batch_metadata(batch_dir) {
+        Ok(()) => Ok((report, true, None)),
+        Err(error) => Ok((report, false, Some(error.to_string()))),
+    }
+}
+
+fn purge_locked(
+    batch_dir: &Path,
+    remover: &dyn FileRemover,
+    expected: Option<&str>,
+) -> Result<PurgeReport, QuarantineError> {
     let manifest = load_manifest(batch_dir)?;
+    if expected.is_some_and(|digest| digest != manifest.integrity) {
+        return Err(QuarantineError::Manifest(
+            "batch changed; review it again before purge".into(),
+        ));
+    }
+    if manifest.pending_move {
+        return Err(QuarantineError::Manifest(
+            "interrupted move; reopen and review before purge".into(),
+        ));
+    }
     let mut file_targets: Vec<(PathBuf, bool)> = Vec::new();
     let mut registry_targets: Vec<(PathBuf, bool)> = Vec::new();
     let mut startup_targets: Vec<(PathBuf, bool)> = Vec::new();
@@ -817,8 +880,17 @@ pub fn purge_quarantine_batch(
 /// [`purge_quarantine_batch`]. Payload directories are removed by the purge
 /// itself; a leftover non-empty directory stays in place. Removing the
 /// manifest is what makes the batch stop looking active to History/list.
-pub fn remove_purged_batch_metadata(batch_dir: &Path) -> Result<(), QuarantineError> {
+fn remove_purged_batch_metadata(batch_dir: &Path) -> Result<(), QuarantineError> {
     reject_reparse_ancestors(batch_dir)?;
+    for item in fs::read_dir(batch_dir)? {
+        let item = item?;
+        if item.file_name() != QUARANTINE_MANIFEST_FILE {
+            return Err(QuarantineError::Manifest(format!(
+                "unexpected remaining item: {}",
+                item.path().display()
+            )));
+        }
+    }
     let manifest = batch_dir.join(QUARANTINE_MANIFEST_FILE);
     match fs::remove_file(&manifest) {
         Ok(()) => {}

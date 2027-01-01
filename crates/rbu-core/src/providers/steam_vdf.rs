@@ -55,9 +55,20 @@ impl VdfError {
     }
 }
 
+/// Maximum VDF document size accepted by the parser (4 MiB).
+pub const MAX_VDF_BYTES: usize = 4 * 1024 * 1024;
+/// Maximum nested object depth accepted by the VDF parser.
+pub const MAX_VDF_DEPTH: usize = 32;
+
 /// Parse Valve KeyValues text. Both bare-root and brace-wrapped documents are
 /// accepted; duplicate keys keep the last value.
 pub fn parse(input: &str) -> Result<VdfValue, VdfError> {
+    if input.len() > MAX_VDF_BYTES {
+        return Err(VdfError::new(
+            0,
+            format!("VDF document exceeds {MAX_VDF_BYTES} byte limit"),
+        ));
+    }
     Parser {
         bytes: input.as_bytes(),
         pos: 0,
@@ -75,13 +86,23 @@ impl Parser<'_> {
         self.skip_trivia();
         if self.peek() == Some(b'{') {
             self.pos += 1;
-            Ok(VdfValue::Object(self.parse_object(true)?))
+            Ok(VdfValue::Object(self.parse_object(true, 1)?))
         } else {
-            Ok(VdfValue::Object(self.parse_object(false)?))
+            Ok(VdfValue::Object(self.parse_object(false, 0)?))
         }
     }
 
-    fn parse_object(&mut self, terminated: bool) -> Result<BTreeMap<String, VdfValue>, VdfError> {
+    fn parse_object(
+        &mut self,
+        terminated: bool,
+        depth: usize,
+    ) -> Result<BTreeMap<String, VdfValue>, VdfError> {
+        if depth > MAX_VDF_DEPTH {
+            return Err(VdfError::new(
+                self.pos,
+                format!("VDF nesting exceeds maximum depth ({MAX_VDF_DEPTH})"),
+            ));
+        }
         let mut object = BTreeMap::new();
         loop {
             self.skip_trivia();
@@ -103,7 +124,7 @@ impl Parser<'_> {
                     let value = match self.peek() {
                         Some(b'{') => {
                             self.pos += 1;
-                            VdfValue::Object(self.parse_object(true)?)
+                            VdfValue::Object(self.parse_object(true, depth + 1)?)
                         }
                         Some(b'"') => VdfValue::String(self.parse_string()?),
                         Some(_) => {
@@ -244,5 +265,18 @@ mod tests {
         assert!(parse(r#""libraryfolders" { "0" "C:\\Steam""#).is_err());
         assert!(parse(r#""key" "unterminated"#).is_err());
         assert!(parse(r#"}""#).is_err());
+    }
+
+    #[test]
+    fn rejects_deeply_nested_vdf_documents() {
+        let mut deep = String::new();
+        for _ in 0..=MAX_VDF_DEPTH + 1 {
+            deep.push_str("\"k\" { ");
+        }
+        for _ in 0..=MAX_VDF_DEPTH + 1 {
+            deep.push_str("} ");
+        }
+        let err = parse(&deep).expect_err("over-deep VDF must fail");
+        assert!(err.message.contains("depth"), "{}", err.message);
     }
 }

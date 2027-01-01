@@ -61,7 +61,7 @@ impl ProgramFilesState {
         self.selected = report
             .candidates
             .iter()
-            .filter(|candidate| candidate.selected_by_default)
+            .filter(|candidate| candidate.selected_by_default && !candidate.contains_personal_files())
             .map(|candidate| candidate.path.clone())
             .collect();
         self.report = Some(report);
@@ -109,6 +109,24 @@ impl ProgramFilesState {
             .fold(0, |total, candidate| {
                 total.saturating_add(candidate.size_bytes)
             })
+    }
+
+    /// Personal-data warnings for currently selected folders, surfaced before
+    /// the user confirms deletion in the Program Files cleanup modal.
+    pub fn selected_personal_data_warnings(&self) -> Vec<(PathBuf, String)> {
+        let Some(report) = &self.report else {
+            return Vec::new();
+        };
+        report
+            .candidates
+            .iter()
+            .filter(|candidate| self.selected.contains(&candidate.path))
+            .filter_map(|candidate| {
+                candidate
+                    .personal_data_warning()
+                    .map(|warning| (candidate.path.clone(), warning))
+            })
+            .collect()
     }
 }
 
@@ -266,5 +284,31 @@ mod tests {
             &ctx,
             tools.modal_open()
         ));
+    }
+
+    #[test]
+    fn personal_data_candidates_are_not_preselected_and_warn_before_confirmation() {
+        let mut personal = candidate("PersonalApp", ConfidenceLevel::Questionable, true);
+        personal.contents = Some(std::sync::Arc::new(rbu_core::safety::FolderPreview {
+            subfolders: 0,
+            entries: vec![rbu_core::safety::PreviewEntry {
+                depth: 0,
+                name: "tax_2026.pdf".into(),
+                bytes: Some(1024),
+                modified: None,
+            }],
+        }));
+        let empty = candidate("Empty", ConfidenceLevel::VeryGood, true);
+
+        let mut state = ProgramFilesState::default();
+        state.on_ready(report(vec![empty.clone(), personal.clone()]));
+        assert_eq!(state.selected_paths(), vec![empty.path.clone()]);
+        assert!(state.selected_personal_data_warnings().is_empty());
+
+        state.toggle(&personal.path);
+        let warnings = state.selected_personal_data_warnings();
+        assert_eq!(warnings.len(), 1);
+        assert_eq!(warnings[0].0, personal.path);
+        assert!(warnings[0].1.contains("tax_2026.pdf"), "{}", warnings[0].1);
     }
 }

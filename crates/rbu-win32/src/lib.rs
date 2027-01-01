@@ -24,6 +24,7 @@ mod local_time;
 pub mod monitor;
 pub mod msi;
 pub mod optional_features;
+mod permissions;
 pub mod plain_file;
 pub mod png;
 pub mod process;

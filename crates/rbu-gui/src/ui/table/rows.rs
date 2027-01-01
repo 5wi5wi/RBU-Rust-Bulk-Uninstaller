@@ -651,8 +651,8 @@ fn certificate_cell(ui: &mut Ui, app: &AppEntry, verifying: bool, lang: UiLangua
     match app.certificate_status {
         CertificateStatus::Valid => table_pill(
             ui,
-            i18n::t(lang, TextKey::CommonSigned),
-            Tone::Success,
+            i18n::t(lang, TextKey::GroupingSignedOffline),
+            Tone::Neutral,
             &tooltip,
         ),
         CertificateStatus::ValidWithRevocation => table_pill(

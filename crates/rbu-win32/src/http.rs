@@ -14,10 +14,10 @@
 //! [`DownloadError::Cancelled`] when the caller asks to stop.
 
 use std::ffi::c_void;
-use std::fs::File;
 use std::io::Write;
+use std::os::windows::fs::OpenOptionsExt;
 use std::path::Path;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use rbu_core::update::{is_redirect_status, resolve_redirect};
 use windows::core::{w, PCWSTR};
@@ -25,10 +25,12 @@ use windows::Win32::Networking::WinHttp::{
     WinHttpCloseHandle, WinHttpConnect, WinHttpOpen, WinHttpOpenRequest, WinHttpQueryHeaders,
     WinHttpReadData, WinHttpReceiveResponse, WinHttpSendRequest, WinHttpSetOption,
     WinHttpSetTimeouts, WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, WINHTTP_FLAG_SECURE,
+    WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_2, WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_3,
     WINHTTP_OPTION_REDIRECT_POLICY, WINHTTP_OPTION_REDIRECT_POLICY_NEVER,
-    WINHTTP_QUERY_CONTENT_LENGTH, WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_QUERY_LOCATION,
-    WINHTTP_QUERY_STATUS_CODE,
+    WINHTTP_OPTION_SECURE_PROTOCOLS, WINHTTP_QUERY_CONTENT_LENGTH, WINHTTP_QUERY_FLAG_NUMBER,
+    WINHTTP_QUERY_LOCATION, WINHTTP_QUERY_STATUS_CODE,
 };
+use windows::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
 
 use crate::error::Win32Error;
 
@@ -114,6 +116,27 @@ fn session(user_agent: &str, timeout: Duration) -> Result<Handle, Win32Error> {
     // to `i32::MAX` above, which is what the API expects.
     unsafe {
         WinHttpSetTimeouts(handle.0, millis, millis, millis, millis)?;
+    }
+    // Enforce TLS 1.2+ floor; fall back to TLS 1.2 only if TLS 1.3 flag is
+    // unrecognized by an older Windows build.
+    let tls_12_13 =
+        (WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_2 | WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_3).to_ne_bytes();
+    let tls_12 = WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_2.to_ne_bytes();
+    // SAFETY: `handle` is live and both buffers are valid 4-byte DWORDs.
+    unsafe {
+        if WinHttpSetOption(
+            Some(handle.0),
+            WINHTTP_OPTION_SECURE_PROTOCOLS,
+            Some(&tls_12_13),
+        )
+        .is_err()
+        {
+            let _ = WinHttpSetOption(
+                Some(handle.0),
+                WINHTTP_OPTION_SECURE_PROTOCOLS,
+                Some(&tls_12),
+            );
+        }
     }
     Ok(handle)
 }
@@ -292,30 +315,55 @@ fn parse_length(header: Result<String, Win32Error>) -> Result<u64, Win32Error> {
 }
 
 /// Follow redirects manually, validating every hop against the origin.
-fn fetch(session: &Handle, url: &str) -> Result<Exchange, Win32Error> {
-    fetch_with(
+fn fetch(
+    session: &Handle,
+    url: &str,
+    deadline: Option<Instant>,
+    cancel: &dyn Fn() -> bool,
+) -> Result<Exchange, DownloadError> {
+    fetch_with_control(
         url,
+        deadline,
+        cancel,
         |next| open_request(session, next),
         |exchange| location_header(&exchange.request),
     )
 }
 
+#[cfg(test)]
 fn fetch_with<T>(
     url: &str,
-    mut request: impl FnMut(&str) -> Result<(T, u16), Win32Error>,
+    request: impl FnMut(&str) -> Result<(T, u16), Win32Error>,
     location_header: impl Fn(&T) -> Result<String, Win32Error>,
 ) -> Result<T, Win32Error> {
+    fetch_with_control(url, None, &|| false, request, location_header).map_err(Win32Error::from)
+}
+
+fn fetch_with_control<T>(
+    url: &str,
+    deadline: Option<Instant>,
+    cancel: &dyn Fn() -> bool,
+    mut request: impl FnMut(&str) -> Result<(T, u16), Win32Error>,
+    location_header: impl Fn(&T) -> Result<String, Win32Error>,
+) -> Result<T, DownloadError> {
     let mut current = url.to_owned();
     let mut followed = 0usize;
     loop {
+        if cancel() {
+            return Err(DownloadError::Cancelled);
+        }
+        if deadline.is_some_and(|limit| Instant::now() >= limit) {
+            return Err(Win32Error::Message("the request timed out".into()).into());
+        }
         let (exchange, status) = request(&current)?;
         if (200..300).contains(&status) {
             return Ok(exchange);
         }
         if !is_redirect_status(status) {
-            return Err(Win32Error::Message(format!(
-                "the release server answered with HTTP {status}"
-            )));
+            return Err(
+                Win32Error::Message(format!("the release server answered with HTTP {status}"))
+                    .into(),
+            );
         }
         let location = location_header(&exchange)?;
         // `resolve_redirect` also enforces the hop cap, so a redirect chain that
@@ -352,6 +400,7 @@ fn stream_body(
     sink: &mut dyn FnMut(&[u8]) -> Result<(), Win32Error>,
     total: u64,
     max_bytes: u64,
+    deadline: Option<Instant>,
     cancel: &dyn Fn() -> bool,
     progress: &mut dyn FnMut(u64, u64),
 ) -> Result<u64, DownloadError> {
@@ -362,11 +411,20 @@ fn stream_body(
         if cancel() {
             return Err(DownloadError::Cancelled);
         }
+        if deadline.is_some_and(|limit| Instant::now() >= limit) {
+            return Err(Win32Error::Message("download timed out".into()).into());
+        }
         let read = read_chunk(&mut buffer).map_err(|error| {
             DownloadError::Win32(Win32Error::Message(format!(
                 "download interrupted: {error}"
             )))
         })?;
+        if cancel() {
+            return Err(DownloadError::Cancelled);
+        }
+        if deadline.is_some_and(|limit| Instant::now() >= limit) {
+            return Err(Win32Error::Message("download timed out".into()).into());
+        }
         if read == 0 {
             if total != 0 && downloaded != total {
                 return Err(Win32Error::Message(format!(
@@ -388,9 +446,11 @@ fn stream_body(
     }
 }
 
-/// [`stream_body`] into `destination`: creates the file, flushes on success,
-/// and on cancel/read/write/limit/flush failure drops the file first and
-/// removes the partial destination before returning the error.
+/// [`stream_body`] into `destination`: creates a fresh file (`create_new`,
+/// never overwriting or removing a pre-existing file), flushes on success,
+/// and on cancel/timeout/read/write/limit/flush failure drops the file first
+/// and removes only the newly created partial destination.
+#[cfg(test)]
 fn copy_to_file(
     read_chunk: &mut dyn FnMut(&mut [u8]) -> Result<usize, Win32Error>,
     destination: &Path,
@@ -399,12 +459,38 @@ fn copy_to_file(
     cancel: &dyn Fn() -> bool,
     progress: &mut dyn FnMut(u64, u64),
 ) -> Result<u64, DownloadError> {
-    let mut file = File::create(destination).map_err(Win32Error::from)?;
+    copy_to_file_with_deadline(
+        read_chunk,
+        destination,
+        total,
+        max_bytes,
+        None,
+        cancel,
+        progress,
+    )
+}
+
+fn copy_to_file_with_deadline(
+    read_chunk: &mut dyn FnMut(&mut [u8]) -> Result<usize, Win32Error>,
+    destination: &Path,
+    total: u64,
+    max_bytes: u64,
+    deadline: Option<Instant>,
+    cancel: &dyn Fn() -> bool,
+    progress: &mut dyn FnMut(u64, u64),
+) -> Result<u64, DownloadError> {
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0)
+        .open(destination)
+        .map_err(Win32Error::from)?;
     let result = stream_body(
         read_chunk,
         &mut |chunk| file.write_all(chunk).map_err(Win32Error::from),
         total,
         max_bytes,
+        deadline,
         cancel,
         progress,
     )
@@ -432,8 +518,27 @@ pub fn http_get(
     timeout: Duration,
     max_bytes: u64,
 ) -> Result<Vec<u8>, Win32Error> {
+    Ok(http_get_with_cancel(
+        url,
+        user_agent,
+        timeout,
+        max_bytes,
+        || false,
+    )?)
+}
+
+/// Fetch a small HTTPS resource into memory while honouring cancellation and
+/// an overall transfer deadline.
+pub fn http_get_with_cancel(
+    url: &str,
+    user_agent: &str,
+    timeout: Duration,
+    max_bytes: u64,
+    cancel: impl Fn() -> bool,
+) -> Result<Vec<u8>, DownloadError> {
+    let deadline = Instant::now() + timeout;
     let session = session(user_agent, timeout)?;
-    let exchange = fetch(&session, url)?;
+    let exchange = fetch(&session, url, Some(deadline), &cancel)?;
     let total = content_length(&exchange.request)?;
     let mut body = Vec::new();
     let mut read_chunk = |buffer: &mut [u8]| winhttp_read(&exchange.request, buffer);
@@ -445,7 +550,8 @@ pub fn http_get(
         },
         total,
         max_bytes,
-        &|| false,
+        Some(deadline),
+        &cancel,
         &mut |_, _| {},
     )?;
     Ok(body)
@@ -488,16 +594,18 @@ pub fn http_download_with_progress(
     cancel: impl Fn() -> bool,
     progress: impl FnMut(u64, u64),
 ) -> Result<u64, DownloadError> {
+    let deadline = Instant::now() + timeout;
     let session = session(user_agent, timeout)?;
-    let exchange = fetch(&session, url)?;
+    let exchange = fetch(&session, url, Some(deadline), &cancel)?;
     let total = content_length(&exchange.request)?;
     let mut progress = progress;
     let mut read_chunk = |buffer: &mut [u8]| winhttp_read(&exchange.request, buffer);
-    copy_to_file(
+    copy_to_file_with_deadline(
         &mut read_chunk,
         destination,
         total,
         max_bytes,
+        Some(deadline),
         &cancel,
         &mut progress,
     )
@@ -854,5 +962,47 @@ mod tests {
             Err(Win32Error::Windows { code: 5, .. })
         ));
         assert!(parse_length(Ok("unknown".into())).is_err());
+    }
+
+    #[test]
+    fn existing_destination_is_refused_without_overwriting_or_deleting_it() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("existing.zip");
+        std::fs::write(&path, b"keep-me").expect("seed existing");
+
+        let error = copy_bytes(vec![1u8; 4], &path, 4, 16, &|| false, &mut |_, _| {})
+            .expect_err("existing file must not be overwritten");
+        assert!(matches!(error, DownloadError::Win32(_)), "{error}");
+        assert_eq!(std::fs::read(&path).expect("still intact"), b"keep-me");
+    }
+
+    #[test]
+    fn slow_transfer_exceeding_overall_deadline_fails_and_cleans_up_partial() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("slow.zip");
+        let mut chunks = 0usize;
+        let deadline = Instant::now() + Duration::from_millis(60);
+        let mut read_chunk = |buffer: &mut [u8]| -> Result<usize, Win32Error> {
+            chunks += 1;
+            std::thread::sleep(Duration::from_millis(35));
+            buffer[0] = b'x';
+            Ok(1)
+        };
+        let error = copy_to_file_with_deadline(
+            &mut read_chunk,
+            &path,
+            100,
+            1024,
+            Some(deadline),
+            &|| false,
+            &mut |_, _| {},
+        )
+        .expect_err("slow drip must trip overall deadline");
+        assert!(
+            matches!(&error, DownloadError::Win32(message) if message.to_string().contains("timed out")),
+            "{error}"
+        );
+        assert!(chunks >= 1 && chunks <= 4, "chunks={chunks}");
+        assert!(!path.exists(), "partial file must be deleted on timeout");
     }
 }

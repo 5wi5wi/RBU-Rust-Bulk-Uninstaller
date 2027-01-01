@@ -3,6 +3,16 @@ name: Release
 on:
   push:
     tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to create on a CI-verified main SHA (e.g. v0.8.1)"
+        required: true
+        type: string
+      commit_sha:
+        description: "Exact 40-char main commit SHA that already passed CI"
+        required: true
+        type: string
 
 permissions:
   contents: read
@@ -15,7 +25,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
-      contents: read
+      contents: write
       actions: read
     steps:
       - name: Require successful main CI on this exact commit before the tag run
@@ -23,14 +33,32 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          [[ "$GITHUB_REF_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            tag="${{ inputs.tag }}"
+            target_sha="${{ inputs.commit_sha }}"
+            [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+            [[ "$target_sha" =~ ^[0-9a-f]{40}$ ]]
+          else
+            tag="$GITHUB_REF_NAME"
+            target_sha="$GITHUB_SHA"
+            [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          fi
           endpoint="repos/$GITHUB_REPOSITORY/actions"
           started=$(gh api "$endpoint/runs/$GITHUB_RUN_ID" --jq .created_at)
-          gh api "$endpoint/workflows/ci.yml/runs?event=push&branch=main&head_sha=$GITHUB_SHA&status=success" |
-            jq -e --arg sha "$GITHUB_SHA" --arg deadline "$started" 'any(.workflow_runs[];
+          gh api "$endpoint/workflows/ci.yml/runs?event=push&branch=main&head_sha=$target_sha&status=success" |
+            jq -e --arg sha "$target_sha" --arg deadline "$started" 'any(.workflow_runs[];
               .head_sha == $sha and .head_branch == "main" and .event == "push" and
               .conclusion == "success" and .updated_at <= $deadline)'
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            # Create the tag on the already-verified SHA so the tag-triggered
+            # release run builds and attests that exact immutable commit.
+            gh api --method POST "repos/$GITHUB_REPOSITORY/git/refs" \
+              -f "ref=refs/tags/$tag" \
+              -f "sha=$target_sha" >/dev/null
+            echo "Created tag $tag on CI-verified commit $target_sha."
+          fi
   verify:
+    if: github.event_name == 'push'
     needs: candidate
     uses: ./.github/workflows/ci.yml
     secrets:
@@ -114,6 +142,12 @@ jobs:
               --signer-workflow "$GITHUB_REPOSITORY/.github/workflows/release.yml" \
               --source-ref "$GITHUB_REF" --source-digest "$GITHUB_SHA"
           done
+          # If a previous failed run left a stale draft for this tag, clean it
+          # up before recreating; never touch an already-published release.
+          existing_draft=$(gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --json databaseId,isDraft --jq 'select(.isDraft) | .databaseId' 2>/dev/null || true)
+          if [[ "$existing_draft" =~ ^[0-9]+$ ]]; then
+            gh api --method DELETE "repos/$GITHUB_REPOSITORY/releases/$existing_draft" --silent
+          fi
           gh release create "$GITHUB_REF_NAME" --draft \
             --verify-tag \
             --repo "$GITHUB_REPOSITORY" \

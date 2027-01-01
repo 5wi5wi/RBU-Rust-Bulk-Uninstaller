@@ -24,6 +24,13 @@ foreach ($phase in 'install','update') {
     }
     Invoke-Checked $setup ($quiet + @('/CURRENTUSER','/NOICONS','/TASKS=""',('/DIR="' + $app + '"')))
     Assert-RbuBinaries $app $Target $version
+    if ($env:REQUIRE_SIGNATURE -eq 'true') {
+        & (Join-Path $PSScriptRoot 'sign-release.ps1') -VerifyOnly -Files @(
+            (Join-Path $app 'rbu.exe'),
+            (Join-Path $app 'rbu-gui.exe'),
+            (Join-Path $app 'unins000.exe')
+        )
+    }
     foreach ($name in 'rbu.exe','rbu-gui.exe','README.md','LICENSE-MIT','LICENSE-APACHE') {
         $base = if ($name.EndsWith('.exe')) { $SourceDir } else { (Split-Path $PSScriptRoot) }
         $digest = (Get-FileHash -LiteralPath (Join-Path $base $name)).Hash

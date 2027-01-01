@@ -383,26 +383,6 @@ pub(crate) fn system32_dir() -> Result<PathBuf, Win32Error> {
     }
 }
 
-/// Resolve the Windows directory through `GetWindowsDirectoryW`.
-pub(crate) fn windows_dir() -> Result<PathBuf, Win32Error> {
-    use windows::Win32::System::SystemInformation::GetWindowsDirectoryW;
-
-    let mut buffer = vec![0u16; 260];
-    loop {
-        // SAFETY: `buffer` is writable for `buffer.len()` UTF-16 code units.
-        let written = unsafe { GetWindowsDirectoryW(Some(&mut buffer)) } as usize;
-        if written == 0 {
-            return Err(Win32Error::Message(
-                "GetWindowsDirectoryW failed to resolve Windows directory".into(),
-            ));
-        }
-        if written < buffer.len() {
-            return Ok(PathBuf::from(OsString::from_wide(&buffer[..written])));
-        }
-        buffer.resize(written + 1, 0);
-    }
-}
-
 /// Resolve a bare executable name under Windows `System32`.
 pub fn system32_executable(name: &str) -> Result<PathBuf, Win32Error> {
     if name.is_empty() || name.contains('/') || name.contains('\\') || name.contains("..") {

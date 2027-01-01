@@ -1,5 +1,6 @@
 //! The in-app update modal: download, verify, then hand off.
 
+use rbu_win32::update::AttestationOutcome;
 use std::sync::mpsc::Sender;
 
 use egui::{Align, Id, Layout, RichText, Stroke};
@@ -24,6 +25,7 @@ pub enum UpdatePhase {
         total: u64,
     },
     Verifying,
+    Review(AttestationOutcome),
     Applying,
     Failed(String),
     Cancelled,
@@ -41,12 +43,16 @@ pub struct UpdateUiState {
     pub info: Option<UpdateInfo>,
     pub target: Option<UpdateTarget>,
     pub phase: UpdatePhase,
+    pub verified: bool,
 }
 
 impl UpdateUiState {
     /// Open the modal for a newer release and forget the previous attempt.
     pub fn begin(&mut self, info: UpdateInfo) {
-        if self.open && self.phase.busy() {
+        if self.open
+            && (self.phase.busy()
+                || matches!(self.phase, UpdatePhase::Review(_) | UpdatePhase::Applying))
+        {
             return;
         }
         self.target = update::detect_target().ok();
@@ -59,6 +65,7 @@ impl UpdateUiState {
         let Some(info) = self.info.clone() else {
             return;
         };
+        self.verified = false;
         self.phase = UpdatePhase::Downloading {
             downloaded: 0,
             total: 0,
@@ -78,15 +85,20 @@ impl UpdateUiState {
         };
     }
 
-    /// The bytes are verified; the worker is now replacing the copy.
+    /// A skipped check needs explicit approval before applying.
     ///
     /// Returns `false` when a cancelled download raced this event, so the caller
     /// must not apply a result the user gave up on.
-    pub fn on_ready(&mut self) -> bool {
+    pub fn on_ready(&mut self, outcome: AttestationOutcome) -> bool {
         if !self.phase.busy() {
             return false;
         }
-        self.phase = UpdatePhase::Applying;
+        self.verified = outcome == AttestationOutcome::Verified;
+        self.phase = if self.verified {
+            UpdatePhase::Applying
+        } else {
+            UpdatePhase::Review(outcome)
+        };
         true
     }
 
@@ -97,7 +109,7 @@ impl UpdateUiState {
     }
 
     pub fn cancel(&mut self, commands: &Sender<GuiCommand>) {
-        if self.phase.busy() {
+        if self.phase.busy() || matches!(self.phase, UpdatePhase::Review(_)) {
             self.phase = UpdatePhase::Cancelled;
             let _ = commands.send(GuiCommand::CancelUpdateDownload);
         }
@@ -141,9 +153,7 @@ pub fn show(
         });
 
     if dialog.should_close() && state.can_dismiss() {
-        if state.phase.busy() {
-            state.cancel(commands);
-        }
+        state.cancel(commands);
         state.open = false;
     }
 }
@@ -217,7 +227,27 @@ fn status(ui: &mut egui::Ui, state: &UpdateUiState, tokens: &theme::Tokens, lang
             progress(ui, *downloaded, *total, tokens, lang);
         }
         UpdatePhase::Verifying => stage(ui, i18n::t(lang, TextKey::UpdateVerifyingSHA256), tokens),
-        UpdatePhase::Applying => stage(ui, i18n::t(lang, TextKey::UpdateLaunchingUpdater), tokens),
+        UpdatePhase::Review(outcome) => {
+            let key = match outcome {
+                AttestationOutcome::MissingCli => TextKey::UpdateMissingCli,
+                AttestationOutcome::Unauthenticated => TextKey::UpdateUnauthenticated,
+                AttestationOutcome::AuthCheckFailed => TextKey::UpdateAuthCheckFailed,
+                AttestationOutcome::Verified => TextKey::UpdateVerified,
+            };
+            notice(ui, Tone::Warning, i18n::t(lang, key));
+        }
+        UpdatePhase::Applying => stage(
+            ui,
+            i18n::t(
+                lang,
+                if state.verified {
+                    TextKey::UpdateVerified
+                } else {
+                    TextKey::UpdateLaunchingUpdater
+                },
+            ),
+            tokens,
+        ),
         UpdatePhase::Failed(message) => {
             notice(ui, Tone::Danger, message);
         }
@@ -307,6 +337,15 @@ fn footer(
                         update::open_release(ui.ctx(), &info.html_url);
                     }
                 }
+                UpdatePhase::Review(_) => {
+                    if primary_button(ui, i18n::t(lang, TextKey::UpdateProceed)).clicked() {
+                        state.phase = UpdatePhase::Applying;
+                        let _ = commands.send(GuiCommand::ApplyPreparedUpdate);
+                    }
+                    if ghost_button(ui, i18n::t(lang, TextKey::CommonCancel)).clicked() {
+                        state.cancel(commands);
+                    }
+                }
                 UpdatePhase::Applying => {
                     ui.add_enabled_ui(false, |ui| {
                         let _ = primary_button(ui, i18n::t(lang, TextKey::UpdateLaunchingUpdater));
@@ -386,12 +425,32 @@ mod tests {
     }
 
     #[test]
+    fn r07_skipped_requires_confirmation_and_can_be_cancelled() {
+        let mut state = state();
+        let (tx, rx) = channel();
+        state.start_download(&tx);
+        let _ = rx.recv().unwrap();
+        assert!(state.on_ready(AttestationOutcome::MissingCli));
+        state.on_progress(99, 100);
+        assert!(matches!(
+            state.phase,
+            UpdatePhase::Review(AttestationOutcome::MissingCli)
+        ));
+        state.cancel(&tx);
+        assert!(matches!(
+            rx.recv().unwrap(),
+            GuiCommand::CancelUpdateDownload
+        ));
+        assert!(!state.on_ready(AttestationOutcome::Verified));
+    }
+
+    #[test]
     fn verified_download_moves_to_applying_and_blocks_dismissal() {
         let (commands, _rx) = channel();
         let mut state = state();
         state.start_download(&commands);
         state.on_progress(10, 10);
-        state.on_ready();
+        state.on_ready(AttestationOutcome::Verified);
         assert_eq!(state.phase, UpdatePhase::Applying);
         assert!(!state.can_dismiss());
     }
@@ -409,7 +468,7 @@ mod tests {
         let mut state = state();
         state.start_download(&commands);
         state.on_progress(10, 10);
-        state.on_ready();
+        state.on_ready(AttestationOutcome::Verified);
         state.on_failed("SHA-256 mismatch".to_owned());
         assert_eq!(
             state.phase,
@@ -432,7 +491,10 @@ mod tests {
         ));
 
         state.on_progress(10, 10);
-        assert!(!state.on_ready(), "cancelled update must not apply");
+        assert!(
+            !state.on_ready(AttestationOutcome::Verified),
+            "cancelled update must not apply"
+        );
         state.on_failed("late failure".to_owned());
         assert_eq!(state.phase, UpdatePhase::Cancelled);
     }
@@ -442,7 +504,7 @@ mod tests {
         let (commands, _rx) = channel();
         let mut state = state();
         state.start_download(&commands);
-        state.on_ready();
+        state.on_ready(AttestationOutcome::Verified);
         state.cancel(&commands);
         assert_eq!(state.phase, UpdatePhase::Applying);
     }

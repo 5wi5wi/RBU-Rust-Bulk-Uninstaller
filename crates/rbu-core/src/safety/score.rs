@@ -557,4 +557,45 @@ mod tests {
         .block_reason()
         .is_none());
     }
+
+    #[test]
+    fn single_app_with_one_exe_subfolder_is_allowed_while_two_exe_subfolders_block() {
+        let single_root = Path::new(r"C:\Program Files\SoloApp");
+        let single_fs = InMemoryFileSystem::new()
+            .with_file(single_root.join(r"bin\solo.exe"), b"exe")
+            .with_file(single_root.join(r"docs\readme.txt"), b"txt");
+        let single =
+            inspect_directory_tree(&single_fs, single_root, &PathRole::Other, None).unwrap();
+        assert!(!single.multiple_apps);
+        assert!(single.block_reason().is_none());
+
+        let two_subfolders_root = Path::new(r"C:\Program Files\SoloMulti");
+        let two_subfolders_fs = InMemoryFileSystem::new()
+            .with_file(two_subfolders_root.join(r"bin\app.exe"), b"exe")
+            .with_file(two_subfolders_root.join(r"tools\helper.exe"), b"exe");
+        let two_subfolders = inspect_directory_tree(
+            &two_subfolders_fs,
+            two_subfolders_root,
+            &PathRole::Other,
+            None,
+        )
+        .unwrap();
+        assert!(two_subfolders.multiple_apps);
+        assert!(two_subfolders
+            .block_reason()
+            .unwrap()
+            .contains("Several subfolders contain programs"));
+
+        let shared_vendor = Path::new(r"C:\Program Files\VendorSuite");
+        let shared_fs = InMemoryFileSystem::new()
+            .with_file(shared_vendor.join(r"AppOne\one.exe"), b"exe")
+            .with_file(shared_vendor.join(r"AppTwo\two.exe"), b"exe");
+        let shared =
+            inspect_directory_tree(&shared_fs, shared_vendor, &PathRole::Other, None).unwrap();
+        assert!(shared.multiple_apps);
+        assert!(shared
+            .block_reason()
+            .unwrap()
+            .contains("Several subfolders contain programs"));
+    }
 }

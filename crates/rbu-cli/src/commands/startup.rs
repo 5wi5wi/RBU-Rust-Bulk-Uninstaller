@@ -107,6 +107,13 @@ fn mutate(
                     ("failed", startup_error_message(error))
                 }
             },
+            None if context.quarantine_store.is_none() => {
+                failed = true;
+                (
+                    "failed",
+                    "quarantine storage is unavailable; startup entry was not removed".to_owned(),
+                )
+            }
             None if args.dry_run => match context.startup.delete(&entry, true) {
                 Ok(()) => ("dry-run", "no change made".to_string()),
                 Err(error) => {
@@ -115,21 +122,22 @@ fn mutate(
                 }
             },
             None => {
-                let batch = match ensure_batch(&mut batch, context, &entry) {
-                    Ok(batch) => batch,
-                    Err(message) => {
-                        failed = true;
-                        outcomes.push(StartupOutcome {
-                            id: entry.id,
-                            name: entry.name,
-                            action,
-                            status: "failed",
-                            message,
-                            quarantine_directory: None,
-                        });
-                        continue;
-                    }
-                };
+                let batch =
+                    match ensure_batch(&mut batch, context.quarantine_store.as_ref(), &entry) {
+                        Ok(batch) => batch,
+                        Err(message) => {
+                            failed = true;
+                            outcomes.push(StartupOutcome {
+                                id: entry.id,
+                                name: entry.name,
+                                action,
+                                status: "failed",
+                                message,
+                                quarantine_directory: None,
+                            });
+                            continue;
+                        }
+                    };
                 let backup =
                     match batch.capture_startup(context.quarantine_platform.as_ref(), &entry) {
                         Ok(backup) => backup,
@@ -235,18 +243,15 @@ fn startup_error_message(error: StartupError) -> String {
 
 fn ensure_batch<'a>(
     batch: &'a mut Option<QuarantineBatch>,
-    context: &Context,
+    store: Option<&rbu_core::quarantine::QuarantineStore>,
     entry: &StartupEntry,
 ) -> Result<&'a mut QuarantineBatch, String> {
     if batch.is_none() {
-        let store = context.quarantine_store.as_ref().ok_or_else(|| {
+        let store = store.ok_or_else(|| {
             "quarantine storage is unavailable; startup entry was not removed".to_string()
         })?;
         let created = store
-            .create_batch(vec![QuarantineApp {
-                id: entry.id.clone(),
-                name: entry.name.clone(),
-            }])
+            .create_active_batch(vec![QuarantineApp::from_source(&entry.id, &entry.name)])
             .map_err(|error| format!("could not create a quarantine batch: {error}"))?;
         *batch = Some(created);
     }
@@ -273,6 +278,28 @@ fn unknown_ids_message(unknown: &[String], failures: &[rbu_core::StartupFailure]
 mod tests {
     use super::*;
     use rbu_core::{StartupFailure, StartupSource};
+
+    #[test]
+    fn startup_delete_can_prepare_a_batch_for_a_real_startup_id() {
+        let root = std::env::temp_dir().join(format!("rbu-startup-{}", std::process::id()));
+        std::fs::create_dir(&root).unwrap();
+        let store = rbu_core::quarantine::QuarantineStore::new(&root);
+        let entry = StartupEntry::new(
+            "Example",
+            "example.exe",
+            StartupSource::Run,
+            rbu_core::StartupScope::User,
+            true,
+            r"HKCU64\Software\Microsoft\Windows\CurrentVersion\Run",
+        );
+        assert!(entry.id.starts_with("startup:"));
+        let mut slot = None;
+        assert!(ensure_batch(&mut slot, None, &entry).is_err());
+        let batch = ensure_batch(&mut slot, Some(&store), &entry).unwrap();
+        assert_eq!(batch.manifest().apps[0].name, entry.name);
+        assert!(slot.unwrap().discard_if_empty().unwrap());
+        std::fs::remove_dir(root).unwrap();
+    }
 
     #[test]
     fn unknown_id_message_mentions_sources_that_failed_to_load() {

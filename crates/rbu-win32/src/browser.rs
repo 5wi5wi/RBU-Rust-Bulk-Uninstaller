@@ -159,11 +159,18 @@ pub fn default_https_browser_exe() -> Option<PathBuf> {
     (!path.as_os_str().is_empty()).then_some(path)
 }
 
+fn require_browser_user_token(elevated: bool) -> Result<(), Win32Error> {
+    if elevated {
+        return Err(Win32Error::Message(
+            "Restart RBU without administrator privileges to open your browser.".into(),
+        ));
+    }
+    Ok(())
+}
+
 /// Open an `https` URL in the user's default browser.
 ///
-/// When RBU runs elevated, the URL is handed to `explorer.exe` so the existing
-/// unelevated shell opens the user's browser at medium integrity instead of
-/// launching a browser (or a user-controlled HKCU handler) as Administrator.
+/// Elevated callers must reopen RBU with the original user token.
 pub fn open_url_in_default_browser(url: &str) -> Result<(), Win32Error> {
     if !url.starts_with("https://")
         || url
@@ -174,14 +181,9 @@ pub fn open_url_in_default_browser(url: &str) -> Result<(), Win32Error> {
             "Refusing to open a non-https or malformed URL".into(),
         ));
     }
-    if rbu_core::ports::ElevationService::is_elevated(&crate::elevation::Win32Elevation::new()) {
-        let explorer = crate::process::windows_dir()?.join("explorer.exe");
-        if explorer.is_file() {
-            let arg = OsStr::new(url);
-            crate::process::spawn_detached(&explorer, &[arg])?;
-            return Ok(());
-        }
-    }
+    require_browser_user_token(rbu_core::ports::ElevationService::is_elevated(
+        &crate::elevation::Win32Elevation::new(),
+    ))?;
     let operation = wide("open");
     let target = wide(url);
     // SAFETY: `operation` and `target` are NUL-terminated UTF-16 buffers that
@@ -239,9 +241,7 @@ fn is_safe_local_browser_exe(exe: &Path) -> bool {
 /// Dispatch a default-browser search for `query`.
 ///
 /// Known Gecko/Chromium executables get their native search argv when unelevated;
-/// an elevated process (or an unknown/untrusted browser path) always delegates
-/// the encoded Google URL through the unelevated shell so an HKCU association
-/// cannot execute arbitrary binaries as Administrator.
+/// unknown browsers use the HTTPS handler only from an unelevated process.
 pub fn open_default_browser_search(query: &str) -> Result<(), Win32Error> {
     let query = sanitize_search_query(query);
     if query.is_empty() {
@@ -368,6 +368,12 @@ mod tests {
         assert!(url.starts_with("https://www.google.com/search?q="));
         assert!(!url.contains(' '));
         assert_eq!(url.matches('?').count(), 1);
+    }
+
+    #[test]
+    fn r08_browser_requires_original_user_token() {
+        assert!(super::require_browser_user_token(true).is_err());
+        assert!(super::require_browser_user_token(false).is_ok());
     }
 
     #[test]

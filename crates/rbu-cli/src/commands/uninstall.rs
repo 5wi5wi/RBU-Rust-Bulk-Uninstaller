@@ -484,7 +484,15 @@ fn preset_file_scope(path: &Path) -> (bool, bool) {
         .extension()
         .and_then(|extension| extension.to_str())
         .is_some_and(|extension| extension.eq_ignore_ascii_case("bcul"));
-    let Ok(text) = std::fs::read_to_string(path) else {
+    let limit = if is_bcul {
+        rbu_core::MAX_BCUL_BYTES
+    } else {
+        rbu_core::MAX_PRESET_BYTES
+    };
+    let Ok(bytes) = rbu_core::read_file_bounded(path, limit, "preset") else {
+        return (false, false);
+    };
+    let Ok(text) = String::from_utf8(bytes) else {
         return (false, false);
     };
     if is_bcul {
@@ -495,7 +503,13 @@ fn preset_file_scope(path: &Path) -> (bool, bool) {
 
 fn resolve_targets(targets: &[String], json: bool) -> Result<Vec<String>, CommandError> {
     if targets.len() == 1 && Path::new(&targets[0]).is_file() {
-        let text = std::fs::read_to_string(&targets[0]).map_err(|error| {
+        let bytes = rbu_core::read_file_bounded(
+            Path::new(&targets[0]),
+            rbu_core::MAX_PRESET_BYTES,
+            &format!("target list {}", targets[0]),
+        )
+        .map_err(|error| CommandError::fatal(error, json))?;
+        let text = String::from_utf8(bytes).map_err(|error| {
             CommandError::fatal(
                 format!("failed to read target list {}: {error}", targets[0]),
                 json,
@@ -572,28 +586,12 @@ fn load_preset_selection(
         .and_then(|extension| extension.to_str())
         .is_some_and(|extension| extension.eq_ignore_ascii_case("bcul"));
     if is_bcul {
-        let metadata = std::fs::metadata(path).map_err(|error| {
-            CommandError::fatal(
-                format!("failed to read .bcul list {}: {error}", path.display()),
-                json,
-            )
-        })?;
-        if metadata.len() > rbu_core::MAX_BCUL_BYTES as u64 {
-            return Err(CommandError::fatal(
-                format!(
-                    ".bcul file is too large ({} bytes); maximum is {} bytes",
-                    metadata.len(),
-                    rbu_core::MAX_BCUL_BYTES
-                ),
-                json,
-            ));
-        }
-        let bytes = std::fs::read(path).map_err(|error| {
-            CommandError::fatal(
-                format!("failed to read .bcul list {}: {error}", path.display()),
-                json,
-            )
-        })?;
+        let bytes = rbu_core::read_file_bounded(
+            path,
+            rbu_core::MAX_BCUL_BYTES,
+            &format!(".bcul list {}", path.display()),
+        )
+        .map_err(|error| CommandError::fatal(error, json))?;
         let result = rbu_core::import_bcul(&bytes, apps)
             .map_err(|error| CommandError::fatal(error, json))?;
         let selected: Vec<rbu_core::AppEntry> = result
@@ -621,7 +619,13 @@ fn load_preset_selection(
             ignored_rules: result.ignored_rules,
         });
     }
-    let text = std::fs::read_to_string(path).map_err(|error| {
+    let bytes = rbu_core::read_file_bounded(
+        path,
+        rbu_core::MAX_PRESET_BYTES,
+        &format!("preset {}", path.display()),
+    )
+    .map_err(|error| CommandError::fatal(error, json))?;
+    let text = String::from_utf8(bytes).map_err(|error| {
         CommandError::fatal(
             format!("failed to read preset {}: {error}", path.display()),
             json,

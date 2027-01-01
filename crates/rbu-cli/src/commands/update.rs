@@ -43,6 +43,7 @@ struct UpdateOutput {
     arch: Option<&'static str>,
     scope: Option<&'static str>,
     sha256: Option<String>,
+    attestation: Option<&'static str>,
     applied: bool,
     handed_off: bool,
     last_portable_result: Option<String>,
@@ -81,6 +82,7 @@ pub fn run(args: UpdateArgs, _context: &Context) -> Result<ExitStatus, CommandEr
 
     let applied = apply(&plan, &target, &user_agent, args.json)?;
     let mut output = plan_output(current, &info, &target, &plan);
+    output.attestation = Some(applied.attestation);
     output.sha256 = Some(applied.digest.clone());
     output.handed_off = true;
     render(&output, args.json)?;
@@ -172,6 +174,7 @@ fn plan_output(
         }),
         scope: Some(scope_label(target.scope)),
         sha256: None,
+        attestation: None,
         applied: false,
         handed_off: false,
         last_portable_result: rbu_win32::update::last_portable_result(),
@@ -179,6 +182,7 @@ fn plan_output(
 }
 
 struct Applied {
+    attestation: &'static str,
     digest: String,
     message: String,
 }
@@ -267,7 +271,7 @@ fn apply(
         ));
     }
 
-    let _locked = rbu_win32::update::verify_origin(&payload, plan, &expected)
+    let (_locked, attestation) = rbu_win32::update::verify_origin(&payload, plan, &expected)
         .map_err(|why| CommandError::fatal(why, json))?;
     session
         .handoff()
@@ -284,12 +288,11 @@ fn apply(
                 },
             )?;
             staging_guard.keep();
-            if let Err(error) =
-                rbu_win32::spawn_installer_update_cleanup(&staging, std::process::id())
-            {
+            if let Err(error) = rbu_win32::spawn_installer_update_cleanup(&staging, &payload) {
                 eprintln!("warning: could not start the update staging cleanup helper: {error}");
             }
             Ok(Applied {
+                attestation: attestation.code(),
                 digest,
                 message:
                     "update installer started; RBU will exit so Inno Setup can replace the binaries"
@@ -326,6 +329,7 @@ fn apply(
             })?;
             staging_guard.keep();
             Ok(Applied {
+                attestation: attestation.code(),
                 digest,
                 message: "file update queued; the swap runs after this process exits".into(),
             })
@@ -378,6 +382,7 @@ fn print_up_to_date(current: Version, json: bool) -> Result<(), CommandError> {
                 arch: None,
                 scope: None,
                 sha256: None,
+                attestation: None,
                 applied: false,
                 handed_off: false,
                 last_portable_result: rbu_win32::update::last_portable_result(),
@@ -414,6 +419,9 @@ fn render(out: &UpdateOutput, json: bool) -> Result<(), CommandError> {
     }
     if let Some(notes) = out.notes.as_deref().filter(|notes| !notes.is_empty()) {
         text.push_str(&format!("  notes:   {}\n", output::cell(notes)));
+    }
+    if let Some(result) = out.attestation {
+        text.push_str(&format!("  attestation: {result}\n"));
     }
     if let Some(digest) = &out.sha256 {
         text.push_str(&format!("  sha256:  {digest}\n"));
@@ -586,13 +594,16 @@ mod tests {
             &target(Arch::X86_64, InstallMode::Installed, InstallScope::PerUser),
         )
         .expect("plan");
-        let out = plan_output(
+        let mut out = plan_output(
             Version::parse("0.4.0").unwrap(),
             &info(),
             &target(Arch::X86_64, InstallMode::Installed, InstallScope::PerUser),
             &plan,
         );
+        assert!(serde_json::to_value(&out).unwrap()["attestation"].is_null());
+        out.attestation = Some(rbu_win32::update::AttestationOutcome::MissingCli.code());
         let value = serde_json::to_value(out).unwrap();
+        assert_eq!(value["attestation"], "skipped_missing_gh");
         assert_eq!(value["current"], "0.4.0");
         assert_eq!(value["latest"], "0.5.0");
         assert_eq!(value["up_to_date"], false);

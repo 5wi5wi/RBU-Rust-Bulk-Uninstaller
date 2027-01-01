@@ -29,6 +29,7 @@ pub use folder::startup_file;
 use folder::StartupFolders;
 use registry::RegistryStartup;
 pub use targets::package_family;
+pub(crate) use tasks::format_sid;
 use tasks::TaskStartup;
 pub use tasks::{current_user_sid, task_references, Win32TaskFolders};
 
@@ -264,13 +265,10 @@ pub fn restore_startup_folder_artifact(
     file: &VerifiedBackupFile,
     original_path: &Path,
 ) -> Result<(), PlatformRestoreError> {
-    let allowed: Vec<&Path> = [
-        paths.startup_user.as_deref(),
-        paths.startup_common.as_deref(),
-    ]
-    .into_iter()
-    .flatten()
-    .collect();
+    let allowed: Vec<&Path> = [paths.startup_user.as_deref()]
+        .into_iter()
+        .flatten()
+        .collect();
     restore_startup_folder_in(file, original_path, &allowed)
 }
 
@@ -306,32 +304,8 @@ pub(crate) fn restore_startup_folder_in(
     }
     reject_reparse_ancestors(parent)?;
 
-    if let Ok(metadata) = fs::symlink_metadata(original_path) {
-        if metadata.is_file() && !is_reparse(&metadata) {
-            let (bytes, sha256) = crate::quarantine::file_digest_for_adapter(original_path)
-                .map_err(|error| {
-                    PlatformRestoreError::new(RestoreErrorReason::Io, error.to_string())
-                })?;
-            if bytes == file.bytes && sha256 == file.sha256 {
-                return Ok(());
-            }
-        }
-        return Err(PlatformRestoreError::conflict(format!(
-            "startup item already exists: {}",
-            original_path.display()
-        )));
-    } else if !matches!(
-        fs::symlink_metadata(original_path),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound
-    ) {
-        return Err(PlatformRestoreError::new(
-            RestoreErrorReason::Io,
-            "could not inspect the startup target",
-        ));
-    }
-
-    // Pin the parent directory against rename/replacement while the new file
-    // is created. The leaf creation itself is CREATE_NEW.
+    // Pin the parent directory against rename/replacement BEFORE inspecting or
+    // creating the leaf. The leaf creation itself is CREATE_NEW.
     let _parent_pin = fs::File::options()
         .read(true)
         .share_mode(FILE_SHARE_READ.0)
@@ -346,6 +320,31 @@ pub(crate) fn restore_startup_folder_in(
             RestoreErrorReason::RefusedReparse,
             "startup parent is not a plain directory",
         ));
+    }
+
+    match fs::symlink_metadata(original_path) {
+        Ok(metadata) => {
+            if metadata.is_file() && !is_reparse(&metadata) {
+                let (bytes, sha256) = crate::quarantine::file_digest_for_adapter(original_path)
+                    .map_err(|error| {
+                        PlatformRestoreError::new(RestoreErrorReason::Io, error.to_string())
+                    })?;
+                if bytes == file.bytes && sha256 == file.sha256 {
+                    return Ok(());
+                }
+            }
+            return Err(PlatformRestoreError::conflict(format!(
+                "startup item already exists: {}",
+                original_path.display()
+            )));
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(_) => {
+            return Err(PlatformRestoreError::new(
+                RestoreErrorReason::Io,
+                "could not inspect the startup target",
+            ));
+        }
     }
 
     let mut source = fs::File::options()
@@ -363,8 +362,22 @@ pub(crate) fn restore_startup_folder_in(
             "startup artifact is not a plain file",
         ));
     }
-    let mut bytes = Vec::new();
-    source
+    const MAX_STARTUP_FILE_BYTES: u64 = 16 * 1024 * 1024;
+    if file.bytes > MAX_STARTUP_FILE_BYTES || source_meta.len() > MAX_STARTUP_FILE_BYTES {
+        return Err(PlatformRestoreError::new(
+            RestoreErrorReason::Corrupt,
+            format!("startup artifact exceeds maximum size ({MAX_STARTUP_FILE_BYTES} bytes)"),
+        ));
+    }
+    if source_meta.len() != file.bytes {
+        return Err(PlatformRestoreError::new(
+            RestoreErrorReason::IntegrityMismatch,
+            "startup artifact size changed after verification",
+        ));
+    }
+    let mut bytes = Vec::with_capacity((file.bytes as usize).min(64 * 1024));
+    (&mut source)
+        .take(file.bytes.saturating_add(1))
         .read_to_end(&mut bytes)
         .map_err(|error| PlatformRestoreError::new(RestoreErrorReason::Io, error.to_string()))?;
     if bytes.len() as u64 != file.bytes || rbu_core::update::sha256_bytes(&bytes) != file.sha256 {
@@ -450,8 +463,22 @@ pub fn restore_startup_task_artifact(
             "task artifact is not a plain file",
         ));
     }
-    let mut bytes = Vec::new();
-    source
+    const MAX_TASK_XML_BYTES: u64 = 4 * 1024 * 1024;
+    if file.bytes > MAX_TASK_XML_BYTES || metadata.len() > MAX_TASK_XML_BYTES {
+        return Err(PlatformRestoreError::new(
+            RestoreErrorReason::Corrupt,
+            format!("task artifact exceeds maximum size ({MAX_TASK_XML_BYTES} bytes)"),
+        ));
+    }
+    if metadata.len() != file.bytes {
+        return Err(PlatformRestoreError::new(
+            RestoreErrorReason::IntegrityMismatch,
+            "task artifact size changed after verification",
+        ));
+    }
+    let mut bytes = Vec::with_capacity((file.bytes as usize).min(64 * 1024));
+    (&mut source)
+        .take(file.bytes.saturating_add(1))
         .read_to_end(&mut bytes)
         .map_err(|error| PlatformRestoreError::new(RestoreErrorReason::Io, error.to_string()))?;
     if bytes.len() as u64 != file.bytes || rbu_core::update::sha256_bytes(&bytes) != file.sha256 {

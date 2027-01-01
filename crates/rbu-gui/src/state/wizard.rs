@@ -511,7 +511,7 @@ impl WizardState {
     }
 
     pub fn close(&mut self) {
-        if self.queue_running || (self.cleanup_pending && self.confirm_startup.is_some()) {
+        if self.queue_running || self.cleanup_pending {
             return;
         }
         self.open = false;
@@ -1310,12 +1310,11 @@ impl WizardState {
         self.error = Some(message);
     }
 
-    /// History entries for the run that just ended, exactly once.
-    ///
-    /// Empty while the wizard is open before the Done screen, and while a
-    /// leftover scan or cleanup it started is still reporting, so the recorded
-    /// byte totals include the leftovers that were actually deleted.
-    pub fn take_history(&mut self, lang: UiLanguage) -> Vec<UninstallHistoryEntry> {
+    /// Build the history entries for the run that just ended without marking
+    /// them committed. Call [`Self::mark_history_recorded`] only after the
+    /// write succeeds so a transient I/O error can be retried with the same
+    /// `operation_id` and no duplicates.
+    pub fn pending_history(&mut self, lang: UiLanguage) -> Vec<UninstallHistoryEntry> {
         let terminal = !self.open || self.step == WizardStep::Done;
         if !terminal || self.history_recorded || self.leftover_scanning || self.cleanup_pending {
             return Vec::new();
@@ -1447,6 +1446,7 @@ impl WizardState {
                         };
                         (outcome, estimated.saturating_add(leftovers))
                     }
+                    QueueItemStatus::Unconfirmed => (RemovalOutcome::Unconfirmed, 0),
                     QueueItemStatus::Failed | QueueItemStatus::TimedOut => {
                         (RemovalOutcome::Failed, 0)
                     }
@@ -1507,10 +1507,22 @@ impl WizardState {
                 });
             }
         }
-        if entries.is_empty() {
-            return entries;
-        }
+        entries
+    }
+
+    /// Record that [`Self::pending_history`] has been durably written.
+    pub fn mark_history_recorded(&mut self) {
         self.history_recorded = true;
+    }
+
+    /// History entries for the run that just ended, marking them committed
+    /// immediately (convenience helper for callers/tests without a separate
+    /// persistence step).
+    pub fn take_history(&mut self, lang: UiLanguage) -> Vec<UninstallHistoryEntry> {
+        let entries = self.pending_history(lang);
+        if !entries.is_empty() {
+            self.mark_history_recorded();
+        }
         entries
     }
 

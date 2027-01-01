@@ -2557,6 +2557,30 @@ mod quarantine_cleanup {
                 let batch_dir = report.quarantine_directory.clone().unwrap();
                 let manifest = load_manifest(&batch_dir).unwrap();
                 assert_eq!(manifest.files.len(), 3);
+                assert_eq!(manifest.state, BatchState::RecycleBinOnly);
+                let store =
+                    QuarantineStore::from_local_appdata(paths.local_appdata.as_ref().unwrap());
+                let reopened = store.open_batch(&manifest.batch_id).unwrap();
+                assert_eq!(reopened.manifest(), &manifest);
+                let entry = |p: &Path| {
+                    manifest
+                        .files
+                        .iter()
+                        .find(|f| Path::new(&f.original_path) == p)
+                        .unwrap()
+                };
+                let file = entry(&nested.join("remove.bin"));
+                let folder = entry(&logs);
+                use rbu_core::quarantine::QuarantineEntryKind;
+                assert_eq!((file.kind, file.size_bytes), (QuarantineEntryKind::File, 4));
+                assert_eq!(
+                    (folder.kind, folder.size_bytes),
+                    (QuarantineEntryKind::Directory, 3)
+                );
+                assert!(report
+                    .results
+                    .iter()
+                    .all(|r| r.message.contains("Restore from the Windows Recycle Bin")));
                 assert!(manifest
                     .files
                     .iter()

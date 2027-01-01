@@ -226,7 +226,7 @@ pub(crate) fn dividers(
             continue;
         }
         let x = table_rect.left() + prefix + gap * (index as f32 + 0.5);
-        let x = x.clamp(table_rect.left() + 4.0, table_rect.right() - 4.0);
+        let x = clamp_range(x, table_rect.left() + 4.0, table_rect.right() - 4.0);
         let grab = Rect::from_min_max(
             pos2(x - GRAB_ZONE * 0.5, table_rect.top()),
             pos2(x + GRAB_ZONE * 0.5, table_rect.bottom()),
@@ -276,8 +276,11 @@ pub(crate) fn dividers(
                     + initial_prefix
                     + gap * (index as f32 + 0.5)
                     + (width - initial_width);
-                active_guide =
-                    Some(boundary_x.clamp(table_rect.left() + 4.0, table_rect.right() - 4.0));
+                active_guide = Some(clamp_range(
+                    boundary_x,
+                    table_rect.left() + 4.0,
+                    table_rect.right() - 4.0,
+                ));
                 ui.ctx().set_cursor_icon(CursorIcon::ResizeHorizontal);
                 ui.ctx().request_repaint();
             }
@@ -380,9 +383,30 @@ pub(crate) fn pinned_vertical_scrollbar(
         .rect_filled(handle, CornerRadius::same(3), handle_color);
 }
 
+/// Clamp `value` within `[min, max]` without panicking when a narrow viewport
+/// makes `min > max`.
+pub(crate) fn clamp_range(value: f32, min: f32, max: f32) -> f32 {
+    if min >= max {
+        (min + max) * 0.5
+    } else {
+        value.clamp(min, max)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn r26_clamp_range_never_panics_for_narrow_widths_zero_to_eight_px() {
+        for width in 0..=8 {
+            let w = width as f32;
+            let clamped = clamp_range(w * 0.5, 4.0, w - 4.0);
+            assert!(clamped.is_finite(), "width={width} clamped={clamped}");
+        }
+        assert_eq!(clamp_range(100.0, 4.0, 50.0), 50.0);
+        assert_eq!(clamp_range(-5.0, 4.0, 50.0), 4.0);
+    }
 
     fn specs() -> Vec<ColumnSpec> {
         vec![

@@ -126,14 +126,27 @@ fn parse_library_folders(contents: &str) -> Vec<PathBuf> {
 
 fn looks_like_windows_path(value: &str) -> bool {
     let bytes = value.as_bytes();
-    (bytes.len() >= 3
+    bytes.len() >= 3
         && bytes[0].is_ascii_alphabetic()
         && bytes[1] == b':'
-        && matches!(bytes[2], b'\\' | b'/'))
-        || value.starts_with(r"\\")
+        && matches!(bytes[2], b'\\' | b'/')
+        && !value.chars().any(char::is_control)
+}
+
+fn is_safe_install_dir(value: &str) -> bool {
+    !value.is_empty()
+        && value != "."
+        && value != ".."
+        && !value.contains('\\')
+        && !value.contains('/')
+        && !value.contains(':')
+        && !value.chars().any(char::is_control)
 }
 
 fn manifest_entry(contents: &str, library: &Path) -> Option<AppEntry> {
+    if !looks_like_windows_path(&library.to_string_lossy()) {
+        return None;
+    }
     let document = parse(contents).ok()?;
     let state = document
         .get("AppState")
@@ -142,7 +155,7 @@ fn manifest_entry(contents: &str, library: &Path) -> Option<AppEntry> {
     let field = |name: &str| object_get(state, name).and_then(VdfValue::as_str);
 
     let app_id = field("appid")?.trim();
-    if app_id.is_empty() {
+    if app_id.is_empty() || !app_id.bytes().all(|b| b.is_ascii_digit()) {
         return None;
     }
     // Bit 2 (value 4) means "fully installed". Higher bits add update state
@@ -156,7 +169,7 @@ fn manifest_entry(contents: &str, library: &Path) -> Option<AppEntry> {
         return None;
     }
     let install_dir = field("installdir")?.trim();
-    if install_dir.is_empty() {
+    if !is_safe_install_dir(install_dir) {
         return None;
     }
     let estimated_size_bytes = field("SizeOnDisk").and_then(|size| size.trim().parse::<u64>().ok());
@@ -301,5 +314,20 @@ mod tests {
     fn missing_root_is_not_an_error() {
         let provider = SteamAppProvider::new(Arc::new(RealFileSystem), None);
         assert!(provider.discover().unwrap().is_empty());
+    }
+
+    #[test]
+    fn rejects_unc_libraries_traversal_installdirs_and_non_numeric_app_ids() {
+        let unc_vdf = r#""libraryfolders" { "0" { "path" "\\\\server\\share\\Steam" } }"#;
+        assert!(parse_library_folders(unc_vdf).is_empty());
+
+        let traversal = r#""AppState" { "appid" "730" "name" "Game" "StateFlags" "4" "installdir" "..\\..\\Windows" }"#;
+        assert!(manifest_entry(traversal, Path::new(r"C:\Steam")).is_none());
+
+        let absolute_installdir = r#""AppState" { "appid" "730" "name" "Game" "StateFlags" "4" "installdir" "C:\\Windows" }"#;
+        assert!(manifest_entry(absolute_installdir, Path::new(r"C:\Steam")).is_none());
+
+        let bad_id = r#""AppState" { "appid" "730?evil=1" "name" "Game" "StateFlags" "4" "installdir" "cs2" }"#;
+        assert!(manifest_entry(bad_id, Path::new(r"C:\Steam")).is_none());
     }
 }

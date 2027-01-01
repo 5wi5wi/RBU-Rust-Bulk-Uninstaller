@@ -135,12 +135,19 @@ fn entry_from_manifest(manifest: &Manifest) -> Option<AppEntry> {
     // uninstall URI. Fall back to the catalog item id for unusual manifests.
     let app_name = clean(manifest.app_name.as_deref())
         .or_else(|| clean(manifest.catalog_item_id.as_deref()))?;
+    if !is_safe_epic_id(&app_name) {
+        return None;
+    }
     let display_name = clean(manifest.display_name.as_deref()).unwrap_or_else(|| app_name.clone());
     let install_location = clean(manifest.install_location.as_deref())?;
+    let expanded_install = expand_env_vars(&install_location);
+    if !is_local_drive_path(&expanded_install) {
+        return None;
+    }
 
     let mut app = AppEntry::new(format!("epic:{app_name}"), display_name, AppSource::Epic);
     app.version = clean(manifest.app_version.as_deref());
-    app.install_location = Some(PathBuf::from(expand_env_vars(&install_location)));
+    app.install_location = Some(PathBuf::from(expanded_install));
     app.estimated_size_bytes = manifest.install_size.as_ref().and_then(json_u64);
     app.uninstall_string = Some(uninstall_command(manifest, &app_name));
     Some(app)
@@ -180,7 +187,25 @@ fn uninstall_action_path(manifest: &Manifest) -> Option<&str> {
 /// Manifest fields are occasionally placeholder paths rather than programs.
 fn real_uninstaller(path: &str) -> Option<&str> {
     let path = path.trim();
-    (!path.is_empty() && path.to_ascii_lowercase().ends_with(".exe")).then_some(path)
+    (is_local_drive_path(path) && path.to_ascii_lowercase().ends_with(".exe")).then_some(path)
+}
+
+fn is_local_drive_path(path: &str) -> bool {
+    let bytes = path.as_bytes();
+    bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && matches!(bytes[2], b'\\' | b'/')
+        && !path.chars().any(char::is_control)
+}
+
+fn is_safe_epic_id(value: &str) -> bool {
+    !value.is_empty()
+        && !value.chars().any(|ch| {
+            ch.is_control()
+                || ch.is_whitespace()
+                || matches!(ch, '/' | '\\' | '?' | '#' | '%' | '&' | '"')
+        })
 }
 
 fn json_u64(value: &serde_json::Value) -> Option<u64> {
@@ -340,6 +365,44 @@ mod tests {
         assert_eq!(
             app.uninstall_string.as_deref(),
             Some(r"C:\Games\Example\uninstall.exe")
+        );
+    }
+
+    #[test]
+    fn rejects_unsafe_ids_unc_installs_and_unc_uninstallers() {
+        let bad_id = parse_manifest(
+            r#"{
+                "AppName": "Game?action=launch&evil=1",
+                "DisplayName": "Bad",
+                "InstallLocation": "C:\\Games\\Bad"
+            }"#,
+        )
+        .unwrap();
+        assert!(entry_from_manifest(&bad_id).is_none());
+
+        let unc_install = parse_manifest(
+            r#"{
+                "AppName": "RemoteGame",
+                "DisplayName": "Remote",
+                "InstallLocation": "\\\\evil\\share\\Remote"
+            }"#,
+        )
+        .unwrap();
+        assert!(entry_from_manifest(&unc_install).is_none());
+
+        let unc_uninstaller = parse_manifest(
+            r#"{
+                "AppName": "LocalGame",
+                "DisplayName": "Local",
+                "InstallLocation": "C:\\Games\\Local",
+                "UninstallActionPath": "\\\\evil\\share\\uninstall.exe"
+            }"#,
+        )
+        .unwrap();
+        let app = entry_from_manifest(&unc_uninstaller).unwrap();
+        assert_eq!(
+            app.uninstall_string.as_deref(),
+            Some("com.epicgames.launcher://apps/LocalGame?action=uninstall")
         );
     }
 }

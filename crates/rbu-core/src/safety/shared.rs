@@ -4,11 +4,79 @@ use std::collections::HashMap;
 use std::path::Path;
 
 use crate::model::AppEntry;
-use crate::ports::{RegistryHive, RegistryKey, RegistryView};
+use crate::ports::{FileSystem, RegistryHive, RegistryKey, RegistryView};
 use crate::safety::PathRole;
 use crate::util::{
     exe_path_from_command, is_specific_install_root, normalize_name_key, normalize_path_key,
 };
+
+/// Ownership comparisons must match the view actually used to open the key.
+/// HKCU Software is shared. An explicit HKLM WOW node names the 32-bit view.
+pub(super) fn registry_identity(key: &RegistryKey) -> (RegistryView, String) {
+    let path = key
+        .path
+        .replace('/', "\\")
+        .trim_matches('\\')
+        .to_lowercase();
+    if key.hive == RegistryHive::Hklm {
+        if let Some(tail) = path.strip_prefix("software\\wow6432node\\") {
+            let view = if tail.starts_with("classes\\") {
+                RegistryView::Native64
+            } else {
+                RegistryView::Native32
+            };
+            return (view, format!("software\\{tail}"));
+        }
+        if path.starts_with("software\\") && !path.starts_with("software\\classes\\") {
+            return (key.view, path);
+        }
+    }
+    (RegistryView::Native64, path)
+}
+
+/// The legacy registration scanner also handles empty keys without a
+/// SafetyEngine. Compare those directly to the inventory using the same view rules.
+pub(crate) fn registration_claimed(targets: &[RegistryKey], remaining: &[AppEntry]) -> bool {
+    remaining
+        .iter()
+        .flat_map(AppEntry::owners)
+        .filter_map(|app| app.registry_key.as_ref())
+        .any(|owner| {
+            let (view, key) = registry_identity(owner);
+            targets
+                .iter()
+                .filter(|target| target.hive == owner.hive)
+                .any(|target| {
+                    let (other, path) = registry_identity(target);
+                    view == other
+                        && (crate::util::path_is_within(&path, &key)
+                            || crate::util::is_path_child(&key, &path))
+                })
+        })
+}
+
+/// Resolve DOS aliases before comparing a removed path to a surviving owner.
+/// The leaf can already be gone. Resolve through the last short component
+/// and append only the ordinary suffix. Never probe a network or device path.
+pub(super) fn ownership_key(fs: &dyn FileSystem, path: &Path) -> Option<String> {
+    let raw = path.to_str()?;
+    if !raw.contains('~') {
+        return Some(normalize_path_key(path));
+    }
+    if super::lexical_path_syntax_reason(path).is_some() {
+        return None;
+    }
+    let alias = path.ancestors().find(|p| {
+        p.file_name()
+            .is_some_and(|n| n.to_string_lossy().contains('~'))
+    })?;
+    if !fs.local_tree(alias) {
+        return None;
+    }
+    let expanded = fs.canonicalize(alias).ok()?;
+    let key = normalize_path_key(&expanded.join(path.strip_prefix(alias).ok()?));
+    (!key.contains('~')).then_some(key)
+}
 
 /// Pre-normalized view of the apps that stay installed. Built once per engine.
 pub struct RemainingIndex {
@@ -26,7 +94,12 @@ struct RegistryPrefixIndex {
 }
 
 impl RemainingIndex {
-    pub fn new(remaining: &[AppEntry]) -> Self {
+    #[cfg(test)]
+    fn new(remaining: &[AppEntry]) -> Self {
+        Self::with_fs(&crate::ports::RealFileSystem, remaining)
+    }
+
+    pub fn with_fs(fs: &dyn FileSystem, remaining: &[AppEntry]) -> Self {
         let mut install_exact = HashMap::new();
         let mut install_ancestors = HashMap::new();
         let mut names = HashMap::new();
@@ -36,7 +109,8 @@ impl RemainingIndex {
 
         for app in remaining.iter().flat_map(AppEntry::owners) {
             if let Some(location) = app.install_location.as_deref() {
-                let normalized = normalize_path_key(location);
+                let normalized =
+                    ownership_key(fs, location).unwrap_or_else(|| normalize_path_key(location));
                 if is_specific_install_root(&normalized) {
                     install_exact
                         .entry(normalized.clone())
@@ -62,7 +136,8 @@ impl RemainingIndex {
                 else {
                     continue;
                 };
-                let normalized = normalize_path_key(&parent);
+                let normalized =
+                    ownership_key(fs, &parent).unwrap_or_else(|| normalize_path_key(&parent));
                 if !is_specific_install_root(&normalized) {
                     continue;
                 }
@@ -93,9 +168,9 @@ impl RemainingIndex {
             }
 
             if let Some(key) = app.registry_key.as_ref() {
-                let normalized = normalize_path_key(Path::new(&key.path));
+                let (view, normalized) = registry_identity(key);
                 if !normalized.is_empty() {
-                    let bucket = registry_by_bucket.entry((key.hive, key.view)).or_default();
+                    let bucket = registry_by_bucket.entry((key.hive, view)).or_default();
                     bucket
                         .exact
                         .entry(normalized.clone())
@@ -162,10 +237,8 @@ impl RemainingIndex {
     }
 
     pub fn registry_conflict(&self, candidate: &RegistryKey) -> Option<String> {
-        let bucket = self
-            .registry_by_bucket
-            .get(&(candidate.hive, candidate.view))?;
-        let key = normalize_path_key(Path::new(&candidate.path));
+        let (view, key) = registry_identity(candidate);
+        let bucket = self.registry_by_bucket.get(&(candidate.hive, view))?;
         if let Some(display_name) = bucket.exact.get(&key) {
             return Some(format!(
                 "registry key overlaps still-installed application {display_name}"
@@ -269,7 +342,31 @@ mod tests {
                 RegistryView::Native32,
                 r"Software\Acme Corp\Widget Pro",
             ))
-            .is_none());
+            .is_some());
+    }
+
+    #[test]
+    fn r12_registry_view_aliases_protect_only_the_same_owner() {
+        let mut app = AppEntry::new("other", "Other", AppSource::Registry);
+        app.registry_key = Some(RegistryKey::new(
+            RegistryHive::Hklm,
+            RegistryView::Native32,
+            r"Software\Vendor\Other",
+        ));
+        let index = RemainingIndex::new(&[app]);
+        let conflict = |path: &str| {
+            index
+                .registry_conflict(&RegistryKey::new(
+                    RegistryHive::Hklm,
+                    RegistryView::Native64,
+                    path,
+                ))
+                .is_some()
+        };
+        assert!(conflict(r"SOFTWARE\Wow6432Node\Vendor\Other\Settings"));
+        assert!(conflict(r"Software\WOW6432Node\Vendor"));
+        assert!(!conflict(r"Software\WOW6432Node\Vendor\Private"));
+        assert!(!conflict(r"Software\Vendor\Other"));
     }
 
     #[test]

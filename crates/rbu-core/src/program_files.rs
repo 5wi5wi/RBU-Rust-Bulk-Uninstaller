@@ -35,9 +35,15 @@ pub struct ProgramFilesCandidate {
 impl ProgramFilesCandidate {
     /// Bulk selection must not implicitly approve personal files.
     pub fn contains_personal_files(&self) -> bool {
+        self.personal_data_warning().is_some()
+    }
+
+    /// Human-readable explanation when the inspected folder holds personal
+    /// files (documents, media, archives) that must be reviewed before removal.
+    pub fn personal_data_warning(&self) -> Option<String> {
         self.contents
             .as_deref()
-            .is_some_and(|tree| crate::junk::personal_data_finding(tree).is_some())
+            .and_then(crate::junk::personal_data_finding)
     }
 }
 
@@ -212,6 +218,12 @@ impl ProgramFilesScanner {
                     inspection.stats.unwrap_or((0, 0))
                 };
                 let mut reasons = assessment.reasons;
+                let personal_warning = crate::junk::personal_data_finding(&contents);
+                if let Some(warning) = &personal_warning {
+                    if !reasons.iter().any(|existing| existing == warning) {
+                        reasons.push(warning.clone());
+                    }
+                }
                 reasons.push("not claimed by any installed app".to_string());
 
                 let confidence = if empty {
@@ -227,7 +239,7 @@ impl ProgramFilesScanner {
                     file_count,
                     confidence,
                     reasons,
-                    selected_by_default: empty,
+                    selected_by_default: empty && personal_warning.is_none(),
                     empty,
                     contents: Some(Arc::new(contents)),
                 }))

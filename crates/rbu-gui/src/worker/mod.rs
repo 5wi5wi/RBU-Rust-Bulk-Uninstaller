@@ -169,6 +169,7 @@ pub enum GuiCommand {
     },
     /// Permanently delete one quarantine batch's payloads and metadata.
     PurgeQuarantine {
+        integrity: String,
         directory: PathBuf,
     },
     /// Write the selected apps to `path` in `format`.
@@ -1698,23 +1699,30 @@ fn run_worker(
                 emit(&ctx, &events, GuiEvent::RegistryBackupRestored(result));
             }
             GuiCommand::RestoreQuarantine { directory } => {
-                let result = restore_quarantine_batch(
-                    runtime.quarantine_store.as_ref(),
-                    runtime.quarantine_mover.as_ref(),
-                    runtime.quarantine_platform.as_ref(),
-                    &directory,
-                );
+                let result =
+                    rbu_win32::quarantine::authorize_user_restore(&directory).and_then(|_| {
+                        restore_quarantine_batch(
+                            runtime.quarantine_store.as_ref(),
+                            runtime.quarantine_mover.as_ref(),
+                            runtime.quarantine_platform.as_ref(),
+                            &directory,
+                        )
+                    });
                 emit(
                     &ctx,
                     &events,
                     GuiEvent::QuarantineRestored { directory, result },
                 );
             }
-            GuiCommand::PurgeQuarantine { directory } => {
+            GuiCommand::PurgeQuarantine {
+                directory,
+                integrity,
+            } => {
                 let result = purge_quarantine_batch(
                     runtime.quarantine_store.as_ref(),
                     runtime.remover.as_ref(),
                     &directory,
+                    &integrity,
                 );
                 emit(
                     &ctx,
@@ -1932,21 +1940,30 @@ fn run_worker(
                         );
                         match result {
                             Ok(prepared) => {
-                                if let Ok(mut slot) = thread_slot.lock() {
-                                    *slot = Some(prepared.clone());
+                                if publish_prepared_update(
+                                    &thread_slot,
+                                    &thread_cancel,
+                                    prepared.clone(),
+                                ) {
+                                    emit(
+                                        &thread_ctx,
+                                        &thread_events,
+                                        GuiEvent::UpdateReady {
+                                            prepared: Box::new(prepared),
+                                        },
+                                    );
                                 }
-                                emit(
-                                    &thread_ctx,
-                                    &thread_events,
-                                    GuiEvent::UpdateReady {
-                                        prepared: Box::new(prepared),
-                                    },
-                                );
                             }
                             // The GUI already shows the cancelled state.
                             Err(PrepareError::Cancelled) => {}
                             Err(PrepareError::Failed(message)) => {
-                                emit(&thread_ctx, &thread_events, GuiEvent::UpdateFailed(message));
+                                if !thread_cancel.load(Ordering::Acquire) {
+                                    emit(
+                                        &thread_ctx,
+                                        &thread_events,
+                                        GuiEvent::UpdateFailed(message),
+                                    );
+                                }
                             }
                         }
                     });
@@ -1961,7 +1978,7 @@ fn run_worker(
             }
             GuiCommand::CancelUpdateDownload => {
                 if let Some(job) = &update_job {
-                    job.cancel.store(true, Ordering::Relaxed);
+                    job.cancel.store(true, Ordering::Release);
                 }
                 discard_prepared_update(&prepared_slot);
             }
@@ -1981,11 +1998,35 @@ fn run_worker(
                 }
             }
             GuiCommand::Shutdown => {
+                if let Some(job) = update_job.take() {
+                    job.cancel.store(true, Ordering::Release);
+                    discard_prepared_update(&prepared_slot);
+                    let _ = job.handle.join();
+                }
                 discard_prepared_update(&prepared_slot);
                 return;
             }
         }
     }
+}
+
+fn publish_prepared_update(
+    slot: &Mutex<Option<PreparedUpdate>>,
+    cancel: &AtomicBool,
+    prepared: PreparedUpdate,
+) -> bool {
+    let Ok(mut guard) = slot.lock() else {
+        let _ = std::fs::remove_dir_all(&prepared.temp_dir);
+        return false;
+    };
+    if cancel.load(Ordering::Acquire) {
+        let _ = std::fs::remove_dir_all(&prepared.temp_dir);
+        return false;
+    }
+    if let Some(previous) = guard.replace(prepared) {
+        let _ = std::fs::remove_dir_all(&previous.temp_dir);
+    }
+    true
 }
 
 fn discard_prepared_update(slot: &Mutex<Option<PreparedUpdate>>) {
@@ -2356,7 +2397,7 @@ fn finish_startup_batch(
     let mut batch = None;
     if action == BulkAction::Delete {
         if let (Some(store), Some(_)) = (cleanup.store, cleanup.platform) {
-            match store.create_batch(vec![QuarantineApp {
+            match store.create_active_batch(vec![QuarantineApp {
                 id: "startup-cleanup".to_owned(),
                 name: "Startup cleanup".to_owned(),
             }]) {
@@ -2522,7 +2563,7 @@ fn busy_rejection(command: GuiCommand, message: &str) -> GuiEvent {
             directory,
             result: Err(message.to_owned()),
         },
-        GuiCommand::PurgeQuarantine { directory } => GuiEvent::QuarantinePurged {
+        GuiCommand::PurgeQuarantine { directory, .. } => GuiEvent::QuarantinePurged {
             directory,
             result: Err(message.to_owned()),
         },
@@ -2548,17 +2589,7 @@ fn load_import_file(
         .and_then(|extension| extension.to_str())
         .is_some_and(|extension| extension.eq_ignore_ascii_case("bcul"));
     if is_bcul {
-        let metadata = std::fs::metadata(path)
-            .map_err(|error| format!("Could not read .bcul list: {error}"))?;
-        if metadata.len() > rbu_core::MAX_BCUL_BYTES as u64 {
-            return Err(format!(
-                ".bcul file is too large ({} bytes); maximum is {} bytes",
-                metadata.len(),
-                rbu_core::MAX_BCUL_BYTES
-            ));
-        }
-        let bytes =
-            std::fs::read(path).map_err(|error| format!("Could not read .bcul list: {error}"))?;
+        let bytes = rbu_core::read_file_bounded(path, rbu_core::MAX_BCUL_BYTES, ".bcul list")?;
         let result = rbu_core::import_bcul(&bytes, apps)?;
         let name = path
             .file_name()
@@ -2568,12 +2599,13 @@ fn load_import_file(
             result, apps, name,
         ))
     } else {
-        let text = std::fs::read_to_string(path)
-            .map_err(|error| format!("Could not read preset: {error}"))?;
+        let bytes = rbu_core::read_file_bounded(path, rbu_core::MAX_PRESET_BYTES, "preset")?;
+        let text =
+            String::from_utf8(bytes).map_err(|error| format!("Could not read preset: {error}"))?;
         let preset = rbu_core::parse_preset_json(&text)?;
         let resolution = rbu_core::resolve_preset(&preset, apps);
-        Ok(crate::ui::presets_modal::LoadedPreset::from_rbul(
-            preset, resolution,
+        Ok(crate::ui::presets_modal::LoadedPreset::from_rbul_with_apps(
+            preset, resolution, apps,
         ))
     }
 }
@@ -3070,14 +3102,16 @@ fn purge_quarantine_batch(
     store: Option<&rbu_core::quarantine::QuarantineStore>,
     remover: &dyn rbu_core::ports::FileRemover,
     directory: &Path,
+    integrity: &str,
 ) -> Result<rbu_core::quarantine::PurgeReport, String> {
     let directory = quarantine_batch_dir(store, directory)?;
-    let report = rbu_core::quarantine::purge_quarantine_batch(&directory, remover)
-        .map_err(|error| error.to_string())?;
-    if !report.has_failures() {
-        rbu_core::quarantine::remove_purged_batch_metadata(&directory).map_err(|error| {
-            format!("payloads were purged but the batch metadata could not be removed: {error}")
-        })?;
+    let (report, _, metadata_error) =
+        rbu_core::quarantine::purge_with_metadata(&directory, remover, integrity)
+            .map_err(|error| error.to_string())?;
+    if let Some(error) = metadata_error {
+        return Err(format!(
+            "payloads were purged but the batch metadata could not be removed: {error}"
+        ));
     }
     Ok(report)
 }
@@ -3500,6 +3534,7 @@ mod tests {
         }
         match busy_rejection(
             GuiCommand::PurgeQuarantine {
+                integrity: String::new(),
                 directory: PathBuf::from("batch"),
             },
             "busy",
@@ -4629,8 +4664,13 @@ mod tests {
             .unwrap();
         batch2.quarantine_file(&RenameMover, &source2).unwrap();
         let batch2_dir = batch2.dir().to_path_buf();
-        let report =
-            super::purge_quarantine_batch(Some(&store), &DeleteRemover, &batch2_dir).unwrap();
+        let report = super::purge_quarantine_batch(
+            Some(&store),
+            &DeleteRemover,
+            &batch2_dir,
+            &batch2.manifest().integrity,
+        )
+        .unwrap();
         assert_eq!(report.files_purged, 1);
         assert!(report.errors.is_empty());
         assert!(!batch2_dir.join("manifest.json").exists());
@@ -4644,7 +4684,7 @@ mod tests {
             .join("elsewhere")
             .join(batch_dir.file_name().unwrap());
         std::fs::create_dir_all(&outside).unwrap();
-        assert!(super::purge_quarantine_batch(Some(&store), &DeleteRemover, &outside).is_err());
+        assert!(super::purge_quarantine_batch(Some(&store), &DeleteRemover, &outside, "").is_err());
         assert!(
             super::restore_quarantine_batch(None, &RenameMover, &TestPlatform, &batch_dir).is_err()
         );

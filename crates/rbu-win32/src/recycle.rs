@@ -204,8 +204,9 @@ fn open_pinned_chain(path: &Path) -> Result<Vec<std::fs::File>, RemoveError> {
             "refusing to delete a relative or non-drive path",
         ));
     };
-    let drive = match prefix.kind() {
-        std::path::Prefix::Disk(drive) if drive.is_ascii_alphabetic() => drive,
+    let (drive, verbatim) = match prefix.kind() {
+        std::path::Prefix::Disk(drive) if drive.is_ascii_alphabetic() => (drive, false),
+        std::path::Prefix::VerbatimDisk(drive) if drive.is_ascii_alphabetic() => (drive, true),
         _ => {
             return Err(RemoveError::new(
                 ERROR_ACCESS_DENIED.0 as i32,
@@ -237,7 +238,11 @@ fn open_pinned_chain(path: &Path) -> Result<Vec<std::fs::File>, RemoveError> {
         parts.push(name.to_os_string());
     }
 
-    let mut current = PathBuf::from(format!("{}:\\", drive as char));
+    let mut current = if verbatim {
+        PathBuf::from(format!(r"\\?\{}:\", drive as char))
+    } else {
+        PathBuf::from(format!(r"{}:\", drive as char))
+    };
     let mut pins = Vec::with_capacity(parts.len() + 1);
     pins.push(open_component(
         &current,
@@ -663,5 +668,16 @@ mod tests {
             !pins.is_empty(),
             "ancestor pins must remain held while the Shell recycles the leaf"
         );
+    }
+
+    #[test]
+    fn r21_open_pinned_chain_accepts_verbatim_disk_paths() {
+        let temp = tempfile::tempdir().unwrap();
+        let leaf = temp.path().join("verbatim.txt");
+        std::fs::write(&leaf, b"ok").unwrap();
+        let verbatim = std::fs::canonicalize(&leaf).unwrap();
+        assert!(verbatim.to_string_lossy().starts_with(r"\\?\"));
+        let pins = open_pinned_chain(&verbatim).expect("verbatim disk path must pin");
+        assert!(pins.len() >= 2);
     }
 }
