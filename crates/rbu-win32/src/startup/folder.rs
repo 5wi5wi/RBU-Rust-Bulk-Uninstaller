@@ -165,8 +165,7 @@ impl StartupFolders {
             .open(&root)
             .map_err(io_error)?;
         let root_meta = root_pin.metadata().map_err(io_error)?;
-        if !root_meta.is_dir()
-            || root_meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0
+        if !root_meta.is_dir() || root_meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0
         {
             return Err(StartupError::new(
                 5,

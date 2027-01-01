@@ -105,13 +105,13 @@ pub fn prepare(
     // returning the error drops `staging_guard`, which removes `temp_dir`.
     let expected = verify_download(&plan, &payload, &file_name, cancel)?;
     ensure_not_cancelled(cancel, &payload)?;
-    let (_locked, attestation) =
-        rbu_win32::update::verify_origin_cancellable(&payload, &plan, &expected, cancel).map_err(
-            |error| match error {
-                VerifyOriginError::Cancelled => PrepareError::Cancelled,
-                VerifyOriginError::Failed(message) => failed(message),
-            },
-        )?;
+    let (_locked, attestation) = rbu_win32::update::verify_origin_cancellable(
+        &payload, &plan, &expected, cancel,
+    )
+    .map_err(|error| match error {
+        VerifyOriginError::Cancelled => PrepareError::Cancelled,
+        VerifyOriginError::Failed(message) => failed(message),
+    })?;
     ensure_not_cancelled(cancel, &payload)?;
 
     staging_guard.keep();

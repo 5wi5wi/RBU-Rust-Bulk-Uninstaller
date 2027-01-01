@@ -68,16 +68,20 @@ pub fn sha256_file(path: &Path) -> Result<String, QuarantineError> {
     Ok(file_digest(path)?.1)
 }
 
+struct TreeDigest {
+    entries_seen: usize,
+    hasher: Sha256Digest,
+    total: u64,
+}
+
 fn walk_tree(
     root: &Path,
     directory: &Path,
     depth: usize,
     max_depth: usize,
     max_entries: usize,
-    entries_seen: &mut usize,
     cancel: &dyn Fn() -> bool,
-    hasher: &mut Sha256Digest,
-    total: &mut u64,
+    digest: &mut TreeDigest,
 ) -> Result<(), QuarantineError> {
     if cancel() {
         return Err(QuarantineError::Verify("directory digest cancelled".into()));
@@ -93,10 +97,11 @@ fn walk_tree(
             return Err(QuarantineError::Verify("directory digest cancelled".into()));
         }
         let entry = entry?;
-        *entries_seen = entries_seen
+        digest.entries_seen = digest
+            .entries_seen
             .checked_add(1)
             .ok_or_else(|| QuarantineError::Verify("tree entry count overflow".into()))?;
-        if *entries_seen > max_entries {
+        if digest.entries_seen > max_entries {
             return Err(QuarantineError::Verify(format!(
                 "directory tree exceeds maximum entry limit ({max_entries})"
             )));
@@ -118,28 +123,27 @@ fn walk_tree(
             .map_err(|_| QuarantineError::UnsafePath("tree escape".into()))?;
         let relative = relative.as_os_str().as_encoded_bytes();
         if metadata.is_dir() {
-            hasher.update(b"D\0");
-            hasher.update(&(relative.len() as u64).to_le_bytes());
-            hasher.update(relative);
+            digest.hasher.update(b"D\0");
+            digest.hasher.update(&(relative.len() as u64).to_le_bytes());
+            digest.hasher.update(relative);
             walk_tree(
                 root,
                 &path,
                 depth + 1,
                 max_depth,
                 max_entries,
-                entries_seen,
                 cancel,
-                hasher,
-                total,
+                digest,
             )?;
         } else if metadata.is_file() {
-            let (size, digest) = file_digest(&path)?;
-            hasher.update(b"F\0");
-            hasher.update(&(relative.len() as u64).to_le_bytes());
-            hasher.update(relative);
-            hasher.update(&size.to_le_bytes());
-            hasher.update(digest.as_bytes());
-            *total = total
+            let (size, file_hash) = file_digest(&path)?;
+            digest.hasher.update(b"F\0");
+            digest.hasher.update(&(relative.len() as u64).to_le_bytes());
+            digest.hasher.update(relative);
+            digest.hasher.update(&size.to_le_bytes());
+            digest.hasher.update(file_hash.as_bytes());
+            digest.total = digest
+                .total
                 .checked_add(size)
                 .ok_or_else(|| QuarantineError::Verify("tree size overflow".into()))?;
         } else {
@@ -174,21 +178,13 @@ fn directory_digest_with_limits(
             root.display()
         )));
     }
-    let mut hasher = Sha256Digest::new();
-    let mut total = 0u64;
-    let mut entries_seen = 0usize;
-    walk_tree(
-        root,
-        root,
-        0,
-        max_depth,
-        max_entries,
-        &mut entries_seen,
-        cancel,
-        &mut hasher,
-        &mut total,
-    )?;
-    Ok((total, hasher.finish_hex()))
+    let mut digest = TreeDigest {
+        entries_seen: 0,
+        hasher: Sha256Digest::new(),
+        total: 0,
+    };
+    walk_tree(root, root, 0, max_depth, max_entries, cancel, &mut digest)?;
+    Ok((digest.total, digest.hasher.finish_hex()))
 }
 
 #[cfg(test)]
@@ -205,7 +201,8 @@ mod tests {
         assert!(directory_digest_with_limits(temp.path(), 1, 100, &|| false).is_err());
         assert!(directory_digest_with_limits(temp.path(), 10, 2, &|| false).is_err());
         assert!(directory_digest_with_limits(temp.path(), 10, 100, &|| true).is_err());
-        let (bytes, digest) = directory_digest_with_limits(temp.path(), 10, 100, &|| false).unwrap();
+        let (bytes, digest) =
+            directory_digest_with_limits(temp.path(), 10, 100, &|| false).unwrap();
         assert_eq!(bytes, 2);
         assert_eq!(digest.len(), 64);
     }

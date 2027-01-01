@@ -233,7 +233,9 @@ enum BoundedCommandError {
     Io(std::io::Error),
 }
 
-fn read_bounded_pipe(reader: Option<impl std::io::Read + Send + 'static>) -> std::thread::JoinHandle<Vec<u8>> {
+fn read_bounded_pipe(
+    reader: Option<impl std::io::Read + Send + 'static>,
+) -> std::thread::JoinHandle<Vec<u8>> {
     std::thread::spawn(move || {
         let mut buf = Vec::new();
         if let Some(reader) = reader {
@@ -348,8 +350,7 @@ pub fn verify_origin_cancellable(
     if cancel.load(Ordering::Relaxed) {
         return Err(VerifyOriginError::Cancelled);
     }
-    if plan.arch
-        != Arch::detect().map_err(|e| VerifyOriginError::Failed(e.to_string()))?
+    if plan.arch != Arch::detect().map_err(|e| VerifyOriginError::Failed(e.to_string()))?
         || path.file_name() != Some(std::ffi::OsStr::new(&plan.download.name))
         || select_assets(
             &[plan.download.clone(), plan.checksums.clone()],
@@ -1657,14 +1658,8 @@ mod tests {
 
         let never = AtomicBool::new(false);
         let started = Instant::now();
-        let timed_out = run_command_bounded(
-            &cmd,
-            &args,
-            None,
-            &[],
-            Duration::from_millis(120),
-            &never,
-        );
+        let timed_out =
+            run_command_bounded(&cmd, &args, None, &[], Duration::from_millis(120), &never);
         assert!(
             matches!(timed_out, Err(BoundedCommandError::TimedOut)),
             "{timed_out:?}"
@@ -1678,14 +1673,8 @@ mod tests {
             trigger.store(true, Ordering::Relaxed);
         });
         let started = Instant::now();
-        let cancelled = run_command_bounded(
-            &cmd,
-            &args,
-            None,
-            &[],
-            Duration::from_secs(10),
-            &cancel,
-        );
+        let cancelled =
+            run_command_bounded(&cmd, &args, None, &[], Duration::from_secs(10), &cancel);
         flipper.join().unwrap();
         assert!(
             matches!(cancelled, Err(BoundedCommandError::Cancelled)),

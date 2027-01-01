@@ -1755,19 +1755,30 @@ mod tests {
     #[test]
     fn r10_old_recycled_batch_has_no_restore_action() {
         use super::{inspect_quarantine_batch, test_fixture};
-        use rbu_core::quarantine::{load_manifest, seal_manifest, BatchState, QuarantineDisposition, QUARANTINE_MANIFEST_FILE};
+        use rbu_core::quarantine::{
+            load_manifest, seal_manifest, BatchState, QuarantineDisposition,
+            QUARANTINE_MANIFEST_FILE,
+        };
         let temp = tempfile::tempdir().unwrap();
         let dir = test_fixture::write_batch(temp.path(), BatchState::Active);
         let mut old = load_manifest(&dir).unwrap();
         old.registry_backups.clear();
         old.startup_backups.clear();
-        old.files.retain(|f| f.disposition == QuarantineDisposition::RecycleBin);
+        old.files
+            .retain(|f| f.disposition == QuarantineDisposition::RecycleBin);
         seal_manifest(&mut old).unwrap();
-        std::fs::write(dir.join(QUARANTINE_MANIFEST_FILE), serde_json::to_vec(&old).unwrap()).unwrap();
+        std::fs::write(
+            dir.join(QUARANTINE_MANIFEST_FILE),
+            serde_json::to_vec(&old).unwrap(),
+        )
+        .unwrap();
         let summary = inspect_quarantine_batch(&dir, UiLanguage::En).unwrap();
         assert_eq!(summary.state, BatchState::RecycleBinOnly);
         assert!(!summary.can_restore());
-        assert_eq!(summary.state_label(UiLanguage::En), "Moved to the Recycle Bin");
+        assert_eq!(
+            summary.state_label(UiLanguage::En),
+            "Moved to the Recycle Bin"
+        );
         assert_eq!(load_manifest(&dir).unwrap(), old);
     }
 

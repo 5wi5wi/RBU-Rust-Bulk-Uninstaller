@@ -539,12 +539,7 @@ impl OrphanScanner {
         self.contains_executable_bounded(directory, depth, &mut budget)
     }
 
-    fn contains_executable_bounded(
-        &self,
-        directory: &Path,
-        depth: u8,
-        budget: &mut usize,
-    ) -> bool {
+    fn contains_executable_bounded(&self, directory: &Path, depth: u8, budget: &mut usize) -> bool {
         if depth == 0
             || *budget == 0
             || self.check_cancelled().is_err()
@@ -2222,7 +2217,10 @@ mod tests {
         assert!(names.contains(&"SoloTool"), "{names:?}");
         assert!(names.contains(&"Alpha"), "{names:?}");
         assert!(names.contains(&"Beta"), "{names:?}");
-        assert!(!names.contains(&"bin") && !names.contains(&"tools"), "{names:?}");
+        assert!(
+            !names.contains(&"bin") && !names.contains(&"tools"),
+            "{names:?}"
+        );
 
         let token = CancellationToken::new();
         token.abort();

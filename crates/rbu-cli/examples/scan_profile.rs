@@ -227,7 +227,9 @@ fn stages() {
 }
 
 fn print_usage() {
-    eprintln!("Usage: scan_profile [--one <provider> | --engine <old-default|after-gui> | --stages]");
+    eprintln!(
+        "Usage: scan_profile [--one <provider> | --engine <old-default|after-gui> | --stages]"
+    );
 }
 
 fn main() {

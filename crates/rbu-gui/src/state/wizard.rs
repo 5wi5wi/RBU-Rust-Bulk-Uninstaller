@@ -2780,6 +2780,9 @@ mod tests {
             "the pending cleanup must finish before the rescan"
         );
         wizard.on_cleanup_failure("cleanup failed".into());
+        assert!(wizard.is_active(), "keep the error visible");
+        assert!(!wizard.should_rescan());
+        wizard.close();
         assert!(wizard.should_rescan());
     }
 

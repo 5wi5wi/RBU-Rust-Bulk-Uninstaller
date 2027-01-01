@@ -61,7 +61,9 @@ impl ProgramFilesState {
         self.selected = report
             .candidates
             .iter()
-            .filter(|candidate| candidate.selected_by_default && !candidate.contains_personal_files())
+            .filter(|candidate| {
+                candidate.selected_by_default && !candidate.contains_personal_files()
+            })
             .map(|candidate| candidate.path.clone())
             .collect();
         self.report = Some(report);

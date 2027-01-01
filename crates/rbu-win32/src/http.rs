@@ -360,10 +360,10 @@ fn fetch_with_control<T>(
             return Ok(exchange);
         }
         if !is_redirect_status(status) {
-            return Err(
-                Win32Error::Message(format!("the release server answered with HTTP {status}"))
-                    .into(),
-            );
+            return Err(Win32Error::Message(format!(
+                "the release server answered with HTTP {status}"
+            ))
+            .into());
         }
         let location = location_header(&exchange)?;
         // `resolve_redirect` also enforces the hop cap, so a redirect chain that
@@ -1002,7 +1002,7 @@ mod tests {
             matches!(&error, DownloadError::Win32(message) if message.to_string().contains("timed out")),
             "{error}"
         );
-        assert!(chunks >= 1 && chunks <= 4, "chunks={chunks}");
+        assert!((1..=4).contains(&chunks), "chunks={chunks}");
         assert!(!path.exists(), "partial file must be deleted on timeout");
     }
 }

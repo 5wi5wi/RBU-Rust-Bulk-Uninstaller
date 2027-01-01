@@ -241,7 +241,13 @@ pub fn run_hook(
 fn sanitize_hook_env(value: &str) -> String {
     value
         .chars()
-        .map(|ch| if matches!(ch, '\r' | '\n' | '\0') { ' ' } else { ch })
+        .map(|ch| {
+            if matches!(ch, '\r' | '\n' | '\0') {
+                ' '
+            } else {
+                ch
+            }
+        })
         .collect()
 }
 

@@ -198,7 +198,11 @@ fn selected_personal_data_warnings(
 ) -> Vec<(PathBuf, String)> {
     candidates
         .iter()
-        .filter(|candidate| targets.iter().any(|target| same_path(target, &candidate.path)))
+        .filter(|candidate| {
+            targets
+                .iter()
+                .any(|target| same_path(target, &candidate.path))
+        })
         .filter_map(|candidate| {
             candidate
                 .personal_data_warning()
