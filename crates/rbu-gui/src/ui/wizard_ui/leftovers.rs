@@ -176,7 +176,7 @@ pub(super) fn toolbar(ui: &mut Ui, wizard: &mut WizardState, lang: UiLanguage) {
             ),
         );
     }
-    ui.separator();
+    crate::ui::hairline(ui, tokens.divider);
 }
 
 /// Returns true while no results list should be shown.
@@ -701,7 +701,7 @@ pub(super) fn show(
             ui.add_space(4.0);
             for (row, index) in indices.into_iter().enumerate() {
                 if row > 0 {
-                    ui.separator();
+                    crate::ui::hairline(ui, tokens.divider);
                 }
                 let candidate = &wizard.leftovers[index];
                 let selectable =

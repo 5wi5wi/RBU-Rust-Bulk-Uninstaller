@@ -128,7 +128,7 @@ const PILL_HEIGHT: f32 = 20.0;
 /// the outer width a 7px margin plus stroke produced before.
 const PILL_PADDING_X: f32 = 8.0;
 /// Shared corner radius for every status, source, and active filter pill.
-const PILL_RADIUS: u8 = 9;
+const PILL_RADIUS: u8 = theme::RADIUS_PILL;
 
 fn pill_colors(tokens: &theme::Tokens, tone: Tone) -> (Color32, Color32, Color32) {
     match tone {
@@ -260,7 +260,7 @@ fn painted_pill(
 ) -> Response {
     let galley = ui.painter().layout_no_wrap(
         text.to_owned(),
-        FontId::new(11.0, theme::semibold_family()),
+        FontId::new(theme::TYPE_CAPTION, theme::semibold_family()),
         colors.text,
     );
     let check_width = if show_check { 11.0 } else { 0.0 };
@@ -335,7 +335,7 @@ pub fn app_icon(
         let dark = ui.visuals().dark_mode;
         if icons.needs_backdrop(&app.id, edge, dark) {
             image = image
-                .bg_fill(egui::Color32::from_gray(if dark { 190 } else { 80 }))
+                .bg_fill(theme::tokens(ui).icon_backdrop)
                 .corner_radius(3.0);
         }
         let response = ui.add(image);
@@ -543,7 +543,7 @@ fn painted_chip(ui: &mut Ui, text: &str, tooltip: &str, visual: ChipVisual) -> R
     } else {
         visual.border
     };
-    let radius = CornerRadius::same(13);
+    let radius = CornerRadius::same(theme::RADIUS_CHIP);
     ui.painter().rect_filled(rect, radius, fill);
     ui.painter()
         .rect_stroke(rect, radius, Stroke::new(1.0, border), StrokeKind::Inside);
@@ -558,7 +558,7 @@ fn painted_chip(ui: &mut Ui, text: &str, tooltip: &str, visual: ChipVisual) -> R
         visual.text,
     );
     response.widget_info(|| WidgetInfo::selected(WidgetType::Checkbox, true, visual.active, text));
-    focus_ring(ui, &response, 13);
+    focus_ring(ui, &response, theme::RADIUS_CHIP);
     response.on_hover_text(tooltip)
 }
 
@@ -831,7 +831,7 @@ fn paint_checkbox(
             .rect_stroke(rect, radius, Stroke::new(1.25, border), StrokeKind::Inside);
     }
     let mark_color = if enabled {
-        Color32::WHITE
+        tokens.on_accent
     } else {
         tokens.surface
     };
@@ -967,7 +967,7 @@ pub fn primary_button(ui: &mut Ui, text: impl Into<String>) -> Response {
     let tokens = *theme::tokens(ui);
     let enabled = ui.is_enabled();
     let color = if enabled {
-        Color32::WHITE
+        tokens.on_accent
     } else {
         tokens.text_faint
     };
@@ -1144,7 +1144,7 @@ pub fn card_frame(ui: &Ui) -> Frame {
     Frame::new()
         .fill(tokens.surface)
         .stroke(Stroke::new(1.0, tokens.border))
-        .corner_radius(CornerRadius::same(6))
+        .corner_radius(CornerRadius::same(theme::RADIUS_CONTROL))
         .inner_margin(Margin::same(12))
 }
 
@@ -1157,7 +1157,7 @@ pub fn notice(ui: &mut Ui, tone: Tone, text: &str) {
     Frame::new()
         .fill(tone_soft(ui, tone))
         .stroke(Stroke::NONE)
-        .corner_radius(CornerRadius::same(6))
+        .corner_radius(CornerRadius::same(theme::RADIUS_CONTROL))
         .inner_margin(Margin::symmetric(10, 7))
         .show(ui, |ui| {
             let mut job = egui::text::LayoutJob::simple(

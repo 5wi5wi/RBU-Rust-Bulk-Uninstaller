@@ -655,7 +655,7 @@ pub fn show_panel(
             for (group_label, sources) in source_groups(lang) {
                         ui.label(
                             RichText::new(group_label)
-                                .size(10.5)
+                                .size(theme::TYPE_CAPTION)
                                 .color(tokens.text_faint),
                         );
                         for source in sources {

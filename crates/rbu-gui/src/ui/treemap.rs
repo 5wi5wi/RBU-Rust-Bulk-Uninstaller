@@ -901,7 +901,7 @@ fn draw_icon(
     };
     if let Some(texture) = icons.texture(id, LARGE_ICON_EDGE) {
         if icons.needs_backdrop(id, LARGE_ICON_EDGE, dark) {
-            painter.rect_filled(rect, 3.0, Color32::from_gray(if dark { 190 } else { 80 }));
+            painter.rect_filled(rect, 3.0, theme::tokens_for(dark).icon_backdrop);
         }
         painter.image(
             texture.id(),
@@ -930,7 +930,7 @@ fn draw_label(painter: &egui::Painter, rect: Rect, label: &str, bytes: u64, fore
         .then(|| {
             clipped.layout_no_wrap(
                 format_size(Some(bytes)),
-                FontId::new(10.5, egui::FontFamily::Monospace),
+                FontId::monospace(10.5),
                 foreground,
             )
         })

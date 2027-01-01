@@ -66,7 +66,7 @@ pub(super) fn show(
         pos2(row.right() - PAD, row.center().y),
         Align2::RIGHT_CENTER,
         &size,
-        FontId::monospace(12.),
+        FontId::monospace(theme::TYPE_MONO),
         tokens.text,
     );
     let count_text = p.layout_no_wrap(

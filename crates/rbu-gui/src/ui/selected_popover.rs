@@ -116,7 +116,7 @@ pub fn show(
             let frame = Frame::new()
                 .fill(tokens.raised)
                 .stroke(Stroke::new(1.0, tokens.hairline))
-                .corner_radius(CornerRadius::same(10))
+                .corner_radius(theme::RADIUS_CARD)
                 .inner_margin(Margin::same(INNER_PADDING as i8));
             frame
                 .show(ui, |ui| {
@@ -224,7 +224,7 @@ fn footer(
     };
     Frame::new()
         .fill(fill)
-        .corner_radius(CornerRadius::same(5))
+        .corner_radius(CornerRadius::same(theme::RADIUS_INLINE))
         .inner_margin(Margin::symmetric(4, 2))
         .show(ui, |ui| {
             ui.set_min_width((content_width - 8.0).max(0.0));
@@ -282,7 +282,7 @@ fn selected_row(
         let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
         if response.hovered() {
             ui.painter()
-                .rect_filled(rect, CornerRadius::same(5), tokens.hover);
+                .rect_filled(rect, CornerRadius::same(theme::RADIUS_INLINE), tokens.hover);
         }
 
         let filtered = model.is_filtered_out(&app.id);
@@ -427,8 +427,11 @@ fn remove_button(ui: &mut Ui, app_name: &str, lang: UiLanguage) -> egui::Respons
         ui.allocate_exact_size(Vec2::new(REMOVE_BUTTON_WIDTH, ROW_HEIGHT), Sense::click());
     let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
     if response.hovered() {
-        ui.painter()
-            .rect_filled(rect, CornerRadius::same(5), tokens.overlay_hover);
+        ui.painter().rect_filled(
+            rect,
+            CornerRadius::same(theme::RADIUS_INLINE),
+            tokens.overlay_hover,
+        );
     }
     let color = if response.hovered() {
         tokens.danger

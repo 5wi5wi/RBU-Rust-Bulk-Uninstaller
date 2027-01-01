@@ -185,9 +185,9 @@ fn helper_text(ui: &mut Ui, text: &str, tokens: &crate::theme::Tokens) {
 }
 
 fn section_divider(ui: &mut Ui, tokens: &crate::theme::Tokens) {
-    ui.add_space(14.0);
+    ui.add_space(12.0);
     hairline(ui, tokens.divider);
-    ui.add_space(14.0);
+    ui.add_space(12.0);
 }
 
 /// Painted Fluent navigation item shared by the rail and the compact top strip.
@@ -1024,11 +1024,11 @@ pub fn show(
     let frame = Frame::new()
         .fill(palette.surface)
         .stroke(Stroke::new(1.0, palette.border))
-        .corner_radius(CornerRadius::same(8))
+        .corner_radius(CornerRadius::same(theme::RADIUS_CARD))
         .inner_margin(Margin::ZERO);
     let modal = egui::Modal::new(Id::new(SETTINGS_MODAL_ID))
         .frame(frame)
-        .backdrop_color(Color32::from_black_alpha(128))
+        .backdrop_color(theme::SCRIM)
         .show(ctx, |ui| {
             let _fade_guard = AreaFadeGuard::new(ui.ctx().clone());
             let tokens = *theme::tokens(ui);
@@ -1043,7 +1043,7 @@ pub fn show(
                     ui.add_space(16.0);
                     ui.label(theme::semibold(
                         i18n::t(lang, TextKey::CommonSettings),
-                        16.0,
+                        theme::TYPE_TITLE,
                     ));
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         ui.add_space(16.0);

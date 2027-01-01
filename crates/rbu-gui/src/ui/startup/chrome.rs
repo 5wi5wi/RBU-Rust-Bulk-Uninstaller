@@ -291,13 +291,13 @@ pub(super) fn filtered_empty(
     egui::Frame::new()
         .fill(tokens.surface)
         .stroke(egui::Stroke::new(1.0, tokens.border))
-        .corner_radius(8)
+        .corner_radius(theme::RADIUS_CARD)
         .inner_margin(Margin::symmetric(16, 12))
         .show(ui, |ui| {
             ui.set_min_width(ui.available_width());
             ui.set_min_height(120.0);
             ui.vertical_centered(|ui| {
-                ui.add_space(18.0);
+                ui.add_space(16.0);
                 ui.label(theme::semibold(
                     i18n::t(lang, TextKey::StartupChromeNoStartupEntriesMatch),
                     13.0,
@@ -333,7 +333,7 @@ pub(super) fn empty_hint(ui: &mut Ui, lang: UiLanguage) {
     egui::Frame::new()
         .fill(tokens.surface)
         .stroke(egui::Stroke::new(1.0, tokens.border))
-        .corner_radius(6)
+        .corner_radius(theme::RADIUS_CARD)
         .inner_margin(Margin::symmetric(16, 12))
         .show(ui, |ui| {
             ui.set_min_width(ui.available_width());
@@ -342,7 +342,7 @@ pub(super) fn empty_hint(ui: &mut Ui, lang: UiLanguage) {
                 ui.add_space(24.0);
                 ui.label(theme::semibold(
                     i18n::t(lang, TextKey::StartupChromeNoStartupEntriesFound),
-                    14.0,
+                    theme::TYPE_SECTION,
                 ));
                 ui.add_space(2.0);
                 ui.label(

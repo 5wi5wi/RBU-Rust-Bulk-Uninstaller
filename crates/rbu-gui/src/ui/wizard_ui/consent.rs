@@ -1,6 +1,7 @@
 //! Consent modal: the processes that must end before an uninstall can continue.
 
 use crate::i18n::{self, TextKey, UiLanguage};
+use crate::ui::modal;
 
 use super::*;
 
@@ -30,16 +31,10 @@ pub(super) fn show_at(
     let tokens = theme::tokens_for(ctx.style_of(ctx.theme()).visuals.dark_mode);
     let mut action = None;
     egui::Modal::new(egui::Id::new(("rbu-consent-modal", prompt.request_id)))
-        .backdrop_color(egui::Color32::from_black_alpha(140))
-        .frame(
-            egui::Frame::new()
-                .fill(tokens.surface)
-                .stroke(egui::Stroke::new(1.0, tokens.border))
-                .corner_radius(8)
-                .inner_margin(Margin::same(16)),
-        )
+        .backdrop_color(theme::SCRIM)
+        .frame(modal::frame(tokens))
         .show(ctx, |ui| {
-            ui.set_max_width(460.0);
+            ui.set_width(modal::clamped_width(ctx, 460.0));
             ui.label(i18n::fill(
                 lang,
                 TextKey::WizardConsentRequestPending,
@@ -49,10 +44,11 @@ pub(super) fn show_at(
                     ("2", &(wizard.consent.len()).to_string()),
                 ],
             ));
-            ui.label(theme::semibold(
+            modal::title_row(
+                ui,
                 i18n::t(lang, TextKey::WizardConsentProcessesAreLockingFiles),
-                16.0,
-            ));
+                |_| {},
+            );
             ui.add_space(4.0);
             ui.label(
                 RichText::new(i18n::fill(
@@ -70,7 +66,7 @@ pub(super) fn show_at(
             egui::Frame::new()
                 .fill(tokens.sunken)
                 .stroke(egui::Stroke::new(1.0, tokens.border))
-                .corner_radius(6)
+                .corner_radius(theme::RADIUS_CONTROL)
                 .inner_margin(Margin::same(8))
                 .show(ui, |ui| {
                     ui.set_min_width(ui.available_width());
@@ -85,7 +81,7 @@ pub(super) fn show_at(
                                         ("1", &(process.pid).to_string()),
                                     ],
                                 ))
-                                .font(egui::FontId::monospace(11.5))
+                                .font(egui::FontId::monospace(theme::TYPE_MONO))
                                 .color(tokens.text),
                             );
                         }
@@ -106,27 +102,29 @@ pub(super) fn show_at(
                 .size(11.0)
                 .color(tokens.text_muted),
             );
-            ui.add_space(10.0);
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if danger_button(
-                    ui,
-                    i18n::t(lang, TextKey::WizardConsentEndProcessesAndContinue),
-                )
-                .clicked()
-                {
-                    action = Some(QueueControl::AllowKill {
-                        app_id: prompt.app_id.clone(),
-                        request_id: prompt.request_id,
-                    });
-                }
-                // `Skip current` lives on the Progress step; offering two near
-                // identical skips next to the danger action only adds doubt.
-                if secondary_button(ui, i18n::t(lang, TextKey::WizardConsentSkipApp)).clicked() {
-                    action = Some(QueueControl::DenyKill {
-                        app_id: prompt.app_id.clone(),
-                        request_id: prompt.request_id,
-                    });
-                }
+            modal::footer(ui, |ui| {
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if danger_button(
+                        ui,
+                        i18n::t(lang, TextKey::WizardConsentEndProcessesAndContinue),
+                    )
+                    .clicked()
+                    {
+                        action = Some(QueueControl::AllowKill {
+                            app_id: prompt.app_id.clone(),
+                            request_id: prompt.request_id,
+                        });
+                    }
+                    // `Skip current` lives on the Progress step; offering two near
+                    // identical skips next to the danger action only adds doubt.
+                    if secondary_button(ui, i18n::t(lang, TextKey::WizardConsentSkipApp)).clicked()
+                    {
+                        action = Some(QueueControl::DenyKill {
+                            app_id: prompt.app_id.clone(),
+                            request_id: prompt.request_id,
+                        });
+                    }
+                });
             });
         });
     if let Some(control) = action {

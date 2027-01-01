@@ -17,7 +17,7 @@ use crate::state::view_model::format_size;
 use crate::theme;
 use crate::ui::toolbar::filter_field;
 use crate::ui::{
-    badge, danger_button, danger_ghost_button, ghost_button, hairline, notice, primary_button,
+    badge, danger_button, danger_ghost_button, ghost_button, modal, notice, primary_button,
     secondary_button, Tone,
 };
 use crate::worker::GuiCommand;
@@ -26,7 +26,6 @@ use rbu_core::quarantine::{PurgeReport, RestoreErrorReason, RestoreReport};
 
 /// Wider than the other modals because the history table needs five columns.
 const MODAL_MAX_WIDTH: f32 = 680.0;
-const MODAL_MIN_WIDTH: f32 = 420.0;
 const TABLE_HEIGHT: f32 = 300.0;
 const HEADER_HEIGHT: f32 = 32.0;
 const ROW_HEIGHT: f32 = 34.0;
@@ -337,28 +336,20 @@ pub fn show(
         return;
     }
     let tokens = theme::tokens_for(ctx.style_of(ctx.theme()).visuals.dark_mode);
-    let frame = egui::Frame::new()
-        .fill(tokens.surface)
-        .stroke(Stroke::new(1.0, tokens.border))
-        .corner_radius(CornerRadius::same(10))
-        .inner_margin(16.0);
-    let viewport_width = ctx.content_rect().width();
-    let width = (viewport_width - 96.0).clamp(MODAL_MIN_WIDTH, MODAL_MAX_WIDTH);
+    let frame = modal::frame(tokens);
+    let width = modal::clamped_width(ctx, MODAL_MAX_WIDTH);
     let modal_id = Id::new("rbu-uninstall-history-modal");
     // The footer carries two-step destructive actions (Clear history, Restore
     // .reg). Consume plain Enter before the body so a focused danger button
     // can never fire accidentally; text-field focus is exempt by the helper.
     let _ = crate::ui::modal::primary_enter(ctx, modal_id, false, true);
 
-    let modal = egui::Modal::new(modal_id)
+    let dialog = egui::Modal::new(modal_id)
         .frame(frame)
-        .backdrop_color(egui::Color32::from_black_alpha(128))
+        .backdrop_color(theme::SCRIM)
         .show(ctx, |ui| {
             ui.set_width(width);
-            ui.label(theme::semibold(
-                i18n::t(lang, TextKey::HistoryUninstallHistory),
-                16.0,
-            ));
+            modal::title_row(ui, i18n::t(lang, TextKey::HistoryUninstallHistory), |_| {});
 
             ui.add_space(8.0);
             summary(ui, history, tokens, lang);
@@ -417,13 +408,10 @@ pub fn show(
             }
 
             // Pinned footer: neither action scrolls with the table.
-            ui.add_space(10.0);
-            hairline(ui, tokens.divider);
-            ui.add_space(8.0);
-            footer(ui, state, history, tokens, commands, lang);
+            modal::footer(ui, |ui| footer(ui, state, history, tokens, commands, lang));
         });
 
-    if modal.should_close() && state.can_dismiss() {
+    if dialog.should_close() && state.can_dismiss() {
         state.close();
     }
 }
@@ -461,7 +449,7 @@ fn summary(
                     i18n::t(lang, TextKey::HistoryRecordedRemovals),
                     tokens,
                 );
-                ui.add_space(32.0);
+                ui.add_space(24.0);
                 stat(
                     ui,
                     format_size(Some(history.total_reclaimed())),
@@ -1402,7 +1390,7 @@ fn empty_state(
     egui::Frame::new()
         .fill(tokens.well)
         .stroke(Stroke::new(1.0, tokens.border))
-        .corner_radius(CornerRadius::same(8))
+        .corner_radius(theme::RADIUS_CONTROL)
         .inner_margin(16.0)
         .show(ui, |ui| {
             ui.set_min_width(ui.available_width());
@@ -1415,7 +1403,7 @@ fn empty_state(
                     } else {
                         i18n::t(lang, TextKey::HistoryNoUninstallHistoryYet)
                     },
-                    14.0,
+                    theme::TYPE_SECTION,
                 ));
                 ui.add_space(2.0);
                 if filtered {
@@ -1514,7 +1502,7 @@ fn footer(
             ui.add_space(2.0);
             ui.label(
                 RichText::new(i18n::t(lang, TextKey::HistoryEsc))
-                    .font(egui::FontId::monospace(10.5))
+                    .font(egui::FontId::monospace(theme::TYPE_MONO))
                     .color(tokens.text_faint),
             );
         });
@@ -1675,7 +1663,7 @@ mod tests {
         state.install_cache(history, backups, quarantines);
     }
 
-    /// Painted audit of the populated modal in both themes: 680px radius-10 card,
+    /// Painted audit of the populated modal in both themes: 680px radius-8 card,
     /// opaque hairlines, summary totals, tabular reclaimed column, and only the
     /// failing row carrying a toned outcome badge.
     #[test]
@@ -1692,12 +1680,12 @@ mod tests {
             let painted = texts(&shapes);
             let has = |label: &str| painted.iter().any(|(text, _)| text == label);
 
-            let cards = rects_with_radius(&shapes, 10);
+            let cards = rects_with_radius(&shapes, 8);
             assert!(
                 cards
                     .iter()
                     .any(|rect| (rect.width() - (MODAL_MAX_WIDTH + 32.0)).abs() <= 2.0),
-                "{theme_setting:?}: no 680px radius-10 modal card, got {cards:?}"
+                "{theme_setting:?}: no 680px radius-8 modal card, got {cards:?}"
             );
 
             for label in [
@@ -1856,7 +1844,7 @@ mod tests {
                 UiLanguage::En,
             );
         });
-        let cards = rects_with_radius(&shapes, 10);
+        let cards = rects_with_radius(&shapes, 8);
         assert!(
             cards
                 .iter()

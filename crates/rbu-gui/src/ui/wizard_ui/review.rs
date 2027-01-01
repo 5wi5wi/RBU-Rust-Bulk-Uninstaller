@@ -168,7 +168,11 @@ pub(super) fn show(
                             ui.set_width(detail_width);
                             ui.spacing_mut().item_spacing.y = 3.0;
                             ui.add(
-                                egui::Label::new(theme::semibold(&app.display_name, 14.0)).wrap(),
+                                egui::Label::new(theme::semibold(
+                                    &app.display_name,
+                                    theme::TYPE_SECTION,
+                                ))
+                                .wrap(),
                             );
                             ui.add(
                                 egui::Label::new(

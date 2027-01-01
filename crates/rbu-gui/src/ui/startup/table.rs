@@ -464,7 +464,7 @@ pub(super) fn table(
                             // tile, which keeps the row scannable.
                             let text = if dim {
                                 RichText::new(&entry.name)
-                                    .size(12.5)
+                                    .size(theme::TYPE_SECONDARY)
                                     .color(tokens.text_muted)
                             } else {
                                 theme::semibold(&entry.name, 12.5)
@@ -860,7 +860,7 @@ fn status_cell(
             ui.painter().circle_filled(
                 egui::pos2(knob_x, track.center().y),
                 knob_radius,
-                egui::Color32::WHITE,
+                tokens.on_accent,
             );
             ui.painter().galley(
                 egui::pos2(

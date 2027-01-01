@@ -1,9 +1,7 @@
 //! Shared modal chrome: surface frame, black scrim, viewport-clamped width,
 //! 16px semibold title row, and a pinned footer above an opaque hairline.
 
-use egui::{
-    Align, Color32, Context, CornerRadius, Frame, Id, Key, Layout, Margin, Modifiers, Stroke, Ui,
-};
+use egui::{Align, Context, CornerRadius, Frame, Id, Key, Layout, Margin, Modifiers, Stroke, Ui};
 
 use crate::theme;
 use crate::ui::hairline;
@@ -16,10 +14,31 @@ const MIN_MODAL_WIDTH: f32 = 280.0;
 const VIEWPORT_MARGIN: f32 = 96.0;
 
 /// Clamp `desired_width` so the modal plus its scrim margins fit the viewport.
-fn clamped_width(ctx: &Context, desired_width: f32) -> f32 {
+pub fn clamped_width(ctx: &Context, desired_width: f32) -> f32 {
     let available = (ctx.content_rect().width() - VIEWPORT_MARGIN).max(0.0);
     let floor = MIN_MODAL_WIDTH.min(available);
     desired_width.clamp(floor, available)
+}
+
+/// Shared modal surface frame: opaque card, hairline outline, 8px corners and
+/// 16px inner padding. Callers building custom layouts use this instead of
+/// rebuilding the frame so modal chrome cannot drift.
+pub fn frame(tokens: &theme::Tokens) -> Frame {
+    Frame::new()
+        .fill(tokens.surface)
+        .stroke(Stroke::new(1.0, tokens.border))
+        .corner_radius(CornerRadius::same(theme::RADIUS_CARD))
+        .inner_margin(Margin::same(theme::MODAL_MARGIN))
+}
+
+/// Shared 16px semibold title row with an optional right-aligned extra.
+pub fn title_row(ui: &mut Ui, title: &str, header_extra: impl FnOnce(&mut Ui)) {
+    ui.horizontal(|ui| {
+        ui.label(theme::semibold(title, theme::TYPE_TITLE));
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            header_extra(ui);
+        });
+    });
 }
 
 /// Show a modal with the shared chrome. `header_extra` paints right-aligned in
@@ -94,24 +113,15 @@ fn show_response(
     body: impl FnOnce(&mut Ui),
 ) -> egui::ModalResponse<()> {
     let tokens = *theme::tokens_for(ctx.style_of(ctx.theme()).visuals.dark_mode);
-    let frame = Frame::new()
-        .fill(tokens.surface)
-        .stroke(Stroke::new(1.0, tokens.border))
-        .corner_radius(CornerRadius::same(8))
-        .inner_margin(Margin::same(16));
+    let frame = frame(&tokens);
     let width = clamped_width(ctx, desired_width);
 
     egui::Modal::new(id)
         .frame(frame)
-        .backdrop_color(Color32::from_black_alpha(128))
+        .backdrop_color(theme::SCRIM)
         .show(ctx, |ui| {
             ui.set_width(width);
-            ui.horizontal(|ui| {
-                ui.label(theme::semibold(title, 16.0));
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    header_extra(ui);
-                });
-            });
+            title_row(ui, title, header_extra);
             body(ui);
         })
 }
@@ -133,6 +143,7 @@ mod tests {
     use crate::test_support::{
         clipped_text, hairline_rects, is_opaque, paint, rects_with_radius, texts, THEMES,
     };
+    use egui::Color32;
 
     fn paint_modal(
         theme_setting: ThemeSetting,

@@ -10,8 +10,6 @@ use crate::theme;
 pub const BAR_HEIGHT: f32 = 42.0;
 pub const BUTTON_WIDTH: f32 = 46.0;
 const RESIZE_EDGE: f32 = 5.0;
-const CLOSE_HOVER: Color32 = Color32::from_rgb(196, 43, 28);
-const CLOSE_PRESSED: Color32 = Color32::from_rgb(172, 30, 18);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WindowAction {
@@ -76,9 +74,9 @@ fn window_button(ui: &mut Ui, glyph: Glyph, label: &str, close: bool) -> Respons
     let pressed = response.is_pointer_button_down_on();
     let background = if close && hovered {
         if pressed {
-            CLOSE_PRESSED
+            tokens.caption_close_pressed
         } else {
-            CLOSE_HOVER
+            tokens.caption_close_hover
         }
     } else if pressed {
         tokens.pressed
@@ -92,7 +90,7 @@ fn window_button(ui: &mut Ui, glyph: Glyph, label: &str, close: bool) -> Respons
     }
 
     let color = if close && hovered {
-        Color32::WHITE
+        tokens.on_caption_close
     } else {
         tokens.text
     };
