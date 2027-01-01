@@ -37,6 +37,7 @@ pub const UNTRANSLATED: &str = "__UNTRANSLATED__";
 pub enum UiLanguage {
     #[default]
     En,
+    Uk,
     ZhCn,
     Tr,
     Hi,
@@ -51,6 +52,7 @@ pub enum UiLanguage {
 /// Every supported language in picker order.
 pub const ALL: &[UiLanguage] = &[
     UiLanguage::En,
+    UiLanguage::Uk,
     UiLanguage::ZhCn,
     UiLanguage::Tr,
     UiLanguage::Hi,
@@ -67,6 +69,7 @@ impl UiLanguage {
     pub const fn code(self) -> &'static str {
         match self {
             Self::En => "en",
+            Self::Uk => "uk",
             Self::ZhCn => "zh-cn",
             Self::Tr => "tr",
             Self::Hi => "hi",
@@ -93,6 +96,7 @@ impl UiLanguage {
     pub const fn endonym(self) -> &'static str {
         match self {
             Self::En => "English",
+            Self::Uk => "Українська",
             Self::ZhCn => "简体中文",
             Self::Tr => "Türkçe",
             Self::Hi => "हिन्दी",
@@ -2612,6 +2616,7 @@ mod id;
 mod pt;
 mod ru;
 mod tr;
+mod uk;
 mod zh_cn;
 
 /// Raw catalog text without Arabic display compensation.
@@ -2620,6 +2625,7 @@ fn raw_catalog(lang: UiLanguage, key: TextKey) -> &'static str {
         UiLanguage::En => en::s(key),
         UiLanguage::ZhCn => zh_cn::s(key),
         UiLanguage::Tr => tr::s(key),
+        UiLanguage::Uk => uk::s(key),
         UiLanguage::Hi => hi::s(key),
         UiLanguage::Es => es::s(key),
         UiLanguage::Ar => ar::s(key),
@@ -2999,7 +3005,7 @@ mod tests {
 
     #[test]
     fn language_codes_round_trip_and_endonyms_are_exact() {
-        assert_eq!(ALL.len(), 10);
+        assert_eq!(ALL.len(), 11);
         assert_eq!(UiLanguage::default(), UiLanguage::En);
         for &lang in ALL {
             assert_eq!(UiLanguage::from_code(lang.code()), Some(lang));
@@ -3016,6 +3022,7 @@ mod tests {
             endonyms,
             [
                 "English",
+                "Українська",
                 "简体中文",
                 "Türkçe",
                 "हिन्दी",
