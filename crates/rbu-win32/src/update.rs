@@ -719,6 +719,7 @@ fn portable_update_script(
     } else {
         ""
     };
+    let shell_notify_block = "\n# Best-effort: refresh cached Explorer shortcut icons after portable binaries change.\nif ($swapped) {\n    try {\n        Add-Type -Namespace RbuShellNotify -Name Native -MemberDefinition '[DllImport(\"shell32.dll\")] public static extern void SHChangeNotify(uint eventId, uint flags, IntPtr item1, IntPtr item2);'\n        [RbuShellNotify.Native]::SHChangeNotify(0x08000000, 0x0000, [IntPtr]::Zero, [IntPtr]::Zero)\n    } catch { Write-Warning 'Shell icon refresh failed' }\n}\n";
     format!(
         r#"# RBU portable update helper.
 $ErrorActionPreference = 'Stop'
@@ -841,13 +842,14 @@ try {{
     }}
     $mutex.Dispose()
 }}
-{relaunch_block}"#,
+{shell_notify_block}{relaunch_block}"#,
         target_key =
             rbu_core::util::stable_path_id("swap", &[&rbu_core::util::normalize_path_key(target)]),
         archive = ps_literal(Path::new(archive)),
         staged = ps_literal(staged),
         target = ps_literal(target),
         gui_line = gui_line,
+        shell_notify_block = shell_notify_block,
         relaunch_block = relaunch_block,
         wait = PORTABLE_WAIT_SECONDS,
     )
@@ -1158,6 +1160,61 @@ mod tests {
             script.contains("if ($swapped) {\n    Start-Process"),
             "{script}"
         );
+    }
+
+    #[test]
+    fn portable_script_refreshes_shell_icon_cache_with_valid_ps51_syntax() {
+        for relaunch in [false, true] {
+            let script = portable_update_script(
+                "rbu.zip",
+                Path::new(r"C:\Temp\rbu-update-0.9.2\staged"),
+                Path::new(r"C:\Users\ana\AppData\Local\Programs\RBU"),
+                relaunch,
+                4242,
+                &Default::default(),
+            );
+            assert!(script.contains(
+                "public static extern void SHChangeNotify(uint eventId, uint flags, IntPtr item1, IntPtr item2);"
+            ));
+            assert!(script.contains(
+                "[RbuShellNotify.Native]::SHChangeNotify(0x08000000, 0x0000, [IntPtr]::Zero, [IntPtr]::Zero)"
+            ));
+            let swapped = script.find("$swapped = $true").expect("swap success");
+            let notify = script
+                .find("if ($swapped) {\n    try {\n        Add-Type")
+                .expect("shell notify step");
+            assert!(swapped < notify, "{script}");
+            let catch = script[notify..]
+                .find("catch { Write-Warning 'Shell icon refresh failed' }")
+                .expect("best-effort shell notify");
+            if relaunch {
+                let relaunch_at = script.find("Start-Process").expect("relaunch step");
+                assert!(notify + catch < relaunch_at, "{script}");
+            }
+
+            // Parse with the same Windows PowerShell 5.1 the helper ships on.
+            let temp = tempfile::tempdir().unwrap();
+            let path = temp.path().join("portable-update.ps1");
+            std::fs::write(&path, &script).unwrap();
+            let parse = format!(
+                "$tokens = $null; $errors = $null; [void][System.Management.Automation.Language.Parser]::ParseFile({path}, [ref]$tokens, [ref]$errors); if ($errors -and $errors.Count -gt 0) {{ $errors | ForEach-Object {{ Write-Output $_.Message }}; exit 1 }}",
+                path = ps_literal(&path)
+            );
+            let output = std::process::Command::new(powershell())
+                .args(["-NoProfile", "-NonInteractive", "-Command", &parse])
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert!(
+                output.stderr.is_empty(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
     }
 
     #[test]

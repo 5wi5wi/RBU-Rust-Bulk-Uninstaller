@@ -67,29 +67,49 @@ plural, verb conjugation) but do not switch to a different synonym.
   (not `السكة اليسرى`); Quiet is `صامت` / `الوضع الصامت`; Startup is
   `بدء التشغيل` (not `التمهيد`); use `داخل سجل نظام مشترك محمي` (not
   `داخل تسجيل مشترك محمي`); Filtered Footprint is `المساحة المصفّاة`.
+  Theme is `السمة` (Appearance stays `المظهر`); enabled is `مُفعّل` (never
+  `ممكّن`); computer/machine is `الجهاز` (never `الآلة`); keep `Run`
+  untranslated; avoid `عملية (عمليات)` placeholder plurals.
 - **French:** "dry run" is `exécution à blanc`, never `à sec`; "File" in the
   leftovers table is `Fichier`, not `Déposer`; do not translate the Windows
   folder name `Common Files` or `Explorer` / `Regedit`. Leftovers are
   `Résidus`/`résidus` (never `Restes`/`restes`); UI items are
   `élément`/`éléments` (never `article`/`articles`); scan is `analyser`
   (never `numériser`); Quirk is `Particularité :`; Package is `Paquet`;
-  Portable & Hooks is `Mode portable et hooks`; the Bloatware tag is
+  Portable & Hooks is `Portable et hooks`; the Bloatware tag is
   `Bloatware`; buttons use the infinitive (`Sélectionner probables`).
   Keep the BCU and Web Search helpers short enough that the
   `Intégration de l'explorateur` checkbox stays fully visible, and never
   leave English words such as `off` in a French catalog.
-- **Spanish:** Backup is `copia de seguridad` (not `respaldo`).
+- **Spanish:** Backup is `copia de seguridad` (not `respaldo`); removal is
+  `eliminación` (never `quitación`); Blocked is `Bloqueado`; Owning app is
+  `Aplicación asociada`; compact Force is `Forzar`; Web Search is `Búsqueda web`.
 - **Portuguese:** System Component is `Componente do sistema` (the English
   word `System` is a leftover); inspect the `Classificar`/`Ordenar` split.
+  Leftovers are `Sobras` (not `Resíduos` or `Restos`); Owning app is
+  `Aplicativo associado`; compact Force is `Forçar`; Done is `Concluir`.
 - **Russian:** buttons use the infinitive (`Найти остатки`, `Загрузить
   пресет`), not the imperative; Orphaned is `Осиротевший`, not `потерянный`.
+  Computer/machine-wide is `Компьютер` (never `Машина`); Live log is
+  `Журнал в реальном времени`; keep `Run` untranslated.
 - **Turkish:** Inspector is `Denetçi` (not `Denetleyici` or English
   `Inspector`); Hidden is `Gizli` (not `Gizlenmiş` for the filter label).
+  Do not pluralize nouns after numbers (`{count} uygulama`, `{count} dosya`,
+  `{count} başlangıç öğesi`); Architecture is `Mimari`; compact Force is
+  `Zorla`; Done is `Tamam`.
 - **Hindi:** Force Uninstall uses `बलपूर्वक अनइंस्टॉल`; avoid mixing the
-  Devanagari and transliterated forms for the same term.
+  Devanagari and transliterated forms for the same term. Exit code uses
+  `एग्ज़िट`; Owning app is `संबंधित ऐप`; left rail is `बाईं पट्टी`; keep
+  `Run` untranslated.
 - **Chinese (Simplified):** System Component is `系统组件` (not `系统组成`);
-  Inspector is `检查器` (not `Inspector`); Restore is `还原`.
-- **Indonesian:** Orphaned is `Yatim piatu` (not `Tanpa induk`).
+  Inspector is `检查器` (not `Inspector`); Restore is `还原`. Live log is
+  `实时日志`; Architecture is `架构`; Installer is `安装程序`; Package is
+  `软件包`; Appearance is `外观`; Entry is `条目`; Owning app is `所属应用`;
+  compact Force is `强制`.
+- **Indonesian:** Orphaned is `Yatim piatu` (not `Tanpa induk`); Folder is
+  `Folder` (not `Map`); Appearance is `Tampilan`; Explorer stays `Explorer`;
+  item is `item` (not `barang`); uninstaller is `Penghapus instalan`; keep
+  `Run` untranslated.
 - **Ukrainian:** use `Кошик` for Recycle Bin (not `корзина`), `Залишки`
   (not `залишки їжі`), `Менеджер автозапуску` (not `менеджер стартапу`), and
   `Підписано`/`Перевірено` for Signed/Verified. Keep `засіб видалення` for
@@ -107,7 +127,7 @@ Keep these tokens byte-for-byte in every locale: `RBU`,
 variables, executable/script names such as `powershell.exe` and `*.ps1`, the
 folder name `Common Files`, `Regedit`, and application/vendor names
 (`Bing`, `Google`, `DuckDuckGo`, `Brave`, `Microsoft Store`, `Store/AppX`,
-`Inno Setup`, `InstallShield`, `Squirrel`, `Burn`).
+`Inno Setup`, `InstallShield`, `Squirrel`, `Burn`, `Run`, `RunOnce`).
 
 ## Non-negotiable checks
 
