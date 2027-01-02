@@ -61,7 +61,7 @@ RBU, [Bulk Crap Uninstaller (BCU)](https://github.com/Klocman/Bulk-Crap-Uninstal
 
 ### RBU ile BCU karşılaştırması
 
-https://github.com/user-attachments/assets/6d4133b4-62cc-4216-a092-bf14dd74c99d
+https://github.com/user-attachments/assets/4cd813bf-65c1-43d3-8863-69e44eeb4fea
 
 ## Öne Çıkanlar
 
@@ -77,8 +77,8 @@ https://github.com/user-attachments/assets/6d4133b4-62cc-4216-a092-bf14dd74c99d
 Hassas ayrıntıları paylaşmadan önce [özel bildirim yönergelerini](../../SECURITY.md) okuyun. Olağan düzeltmeler için [katkı rehberine](../../CONTRIBUTING.md) bakın.
 
 - **Yükseltilmeden başlar:** Tasarım gereği bu şekilde çalışır; yalnızca tüm kullanıcılara yönelik uygulamaları kaldırırken, HKLM anahtarlarını silerken veya geri yükleme noktası oluştururken yükseltin. İsteğe bağlı **Ayarlar → Genel → Her zaman yönetici olarak başlat** seçeneği, GUI açıldığında UAC ister; iptal edilirse uygulama yükseltilmeden devam eder.
-- **Aynı birimde karantina:** Aynı birimdeki artık dosya ve klasörler `%LOCALAPPDATA%\rbu\quarantine` altındaki SHA-256 ile doğrulanmış karantinaya taşınır; farklı birimlerdeki artıklar Windows Geri Dönüşüm Kutusu'na yönlendirilir.
-- **Kayıt Defteri yedekleri:** Kayıt Defteri anahtarları silinmeden önce SHA-256 ile kimlik doğrulanmış manifestlerle birlikte `.reg` yedeklerine dışa aktarılır; kurcalanmış, yeniden ayrıştırma noktası içeren veya doğrulanmamış eski yedekler açık onay gerektirir.
+- **Karantina:** Aynı hesapla ve aynı yükseltme düzeyiyle geri yükleyin. Normal oturumlar kullanıcı verileri için `%LOCALAPPDATA%\rbu\quarantine` kullanır. Yükseltilmiş oturumlar `%ProgramData%\RBU-Recovery-v1\<SID>\quarantine` kullanır. Eski kullanıcı toplu işlemleri yükseltmeyle geri yüklenemez. Birimler arası temizlik, Geri Dönüşüm Kutusu'na onaylı bir aktarım gerektirir.
+- **Kayıt Defteri yedekleri:** HKCU'yu yükseltme olmadan geri yükleyin. HKLM için toplu işlemi yönetici olarak önizleyin ve `rbu quarantine restore BATCH_ID --machine --yes` ile onaylayın. Geri yükleme, Kayıt Defteri görünümünü korur ve aynı değerleri atlar. Çakışan değerler, etkilenen dosyayı geri alır.
 - **Sıkı güvenlik önlemleri:** Sistem yolu kara listesi, paylaşılan artık koruması, genel ad korumaları ve Korumalı, sistem, Store/AppX, oyun başlatıcı, MSI ve sistem kökü girdileri için sıkı Zorla Kaldır engelleri.
 - **Bellek güvenliği:** `rbu-core`, `rbu-cli` ve `rbu-gui`, `#![forbid(unsafe_code)]` kuralını zorunlu kılar; tüm Win32/WinRT FFI çağrıları `rbu-win32` içinde yalıtılmıştır.
 
@@ -111,8 +111,8 @@ En son sürümü [GitHub Sürümleri](https://github.com/5wi5wi/RBU-Rust-Bulk-Un
 İndirdiğiniz dosyanın SHA-256 değerini `SHA256SUMS.txt` içindeki tam olarak o dosya adına ait girişle karşılaştırın. Eşleşme, yerel kopyayı doğrular. Derlemenin kaynağını denetlemek için onay kaydını beklenen depo, iş akışı ve sürüm etiketine göre doğrulayın. İndirdiğiniz sürüm ve dosya adını yerine koyun.
 
 ```powershell
-$tag = 'v0.9.1'
-$asset = 'rbu-0.9.1-x86_64-pc-windows-msvc.zip'
+$tag = 'v0.9.2'
+$asset = 'rbu-0.9.2-x86_64-pc-windows-msvc.zip'
 Get-FileHash -Algorithm SHA256 -LiteralPath $asset
 gh attestation verify $asset -R 5wi5wi/RBU-Rust-Bulk-Uninstaller --signer-workflow 5wi5wi/RBU-Rust-Bulk-Uninstaller/.github/workflows/release.yml --source-ref "refs/tags/$tag"
 ```
@@ -197,7 +197,7 @@ Taşınabilir güncellemelerde, yardımcı başlatıldığında JSON `handed_off
 
 **Windows komutları.** RBU yerel EXE kaldırıcılarını çalıştırır. Yalın adlar yalnızca System32 veya PATH içindeki bir EXE'ye çözümlenir. WinGet ve Chocolatey kendi yerel yürütülebilir dosyalarını gerektirir. Yalnızca CMD veya PowerShell shim'i içeren Scoop kurulumları atlanır. BAT, CMD, PS1 ve MSI dosyaları doğrudan başlatılamaz. MSI kaldırmaları msiexec.exe kullanır. Güvenilir bir özel kanca için bir yorumlayıcı EXE'yi açıkça belirtin ve sihirbazda onaylamadan önce komutu gözden geçirin.
 
-**Komut dosyası geçişi.** `--dry-run` ile bir deneme çalışması yapın, ardından `uninstall`, `startup enable/disable/delete`, `dead-registry`, `program-files --remove` veya `self-clean` komutlarını yetkilendirmek için `--yes` kullanın. Onay eksikse komut, istem göstermeden 2 çıkış koduyla sonlanır. Her iki çalıştırmada da aynı modu koruyun. CLI varsayılan olarak `--quiet` kullanır ve sessiz komutu olmayan uygulamaları atlar. Satıcının normal kaldırıcısını çalıştırmak için `--interactive` kullanın. Kanallar ve `--json` yalnızca çıktıyı etkiler. Atlananlar önizleme sırasında bile 3 çıkış koduyla döner. Çalıştırmadan önce `plan` ve temizlik raporunu inceleyin. Windows bileşenleri yükseltme gerektirir; yeniden başlatmada silme de yönetici hakları gerektirir. Satıcıya özgü gereksinimler ve canlı kilitler sonucu yine de değiştirebilir.
+**Komut dosyası geçişi.** `--dry-run` ile bir deneme çalışması yapın, ardından `uninstall`, `startup enable/disable/delete`, `dead-registry`, `program-files --remove`, `quarantine restore/purge` veya `self-clean` komutlarını yetkilendirmek için `--yes` kullanın. Yükseltilmiş HKLM geri yüklemeleri için `rbu quarantine restore BATCH_ID --machine --yes` kullanın. Onay eksikse komut, istem göstermeden 2 çıkış koduyla sonlanır. Her iki çalıştırmada da aynı modu koruyun. CLI varsayılan olarak `--quiet` kullanır ve sessiz komutu olmayan uygulamaları atlar. Satıcının normal kaldırıcısını çalıştırmak için `--interactive` kullanın. Kanallar ve `--json` yalnızca çıktıyı etkiler. Atlananlar önizleme sırasında bile 3 çıkış koduyla döner. Çalıştırmadan önce `plan` ve temizlik raporunu inceleyin. Windows bileşenleri yükseltme gerektirir; yeniden başlatmada silme de yönetici hakları gerektirir. Satıcıya özgü gereksinimler ve canlı kilitler sonucu yine de değiştirebilir.
 
 </details>
 

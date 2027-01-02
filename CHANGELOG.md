@@ -1,5 +1,27 @@
 ## [Unreleased]
 
+## [0.9.2] - 2027-01-02
+
+### Security & Safety
+
+- **Quarantine recovery (#39, #46):** Crash-safe quarantine journaling (`pending_move` + `BatchLock`), per-SID elevated quarantine separation (`%ProgramData%\RBU-Recovery-v1\<SID>\quarantine`) versus user quarantine (`%LOCALAPPDATA%\rbu\quarantine`), and verified cross-volume Recycle Bin transfers without silent permanent-delete fallback.
+- **Registry restore (#46):** View-preserving 32/64-bit HKLM registry backup restoration with explicit `--machine --yes` / elevated confirmation and rollback on conflicting values; HKCU restore stays unelevated.
+- **Destructive-action guardrails (#39, #46):** Require `--yes` confirmation for `rbu quarantine restore` and `rbu quarantine purge` (exit code `2` when missing); block elevated execution of HKCU-sourced uninstall commands; revalidate locking processes and exclude protected processes from forced termination; protect default and redirected Downloads/Pictures/Videos/Music roots; safe elevated browser links via validated URL clipboard fallback; non-blocking informational handling when `gh.exe` is missing/unauthenticated during in-app updates unless `RBU_REQUIRE_ATTESTATION=1`.
+
+### Fixed
+
+- **Explorer shortcut icons:** Refresh Windows Explorer shortcut icon cache on Inno Setup install/upgrade (`ChangesAssociations=yes`) and portable self-updates (`SHChangeNotify` in generated Windows PowerShell 5.1 helper).
+- **Startup Manager:** Widen `Status` and `Scope` column minimums so localized pills no longer clip at `1280×800`.
+- **Arabic BiDi/RTL:** Fixed ordering for status-bar shortcuts (`F5` / `Ctrl+F`), Startup footer counters, LTR size units, and failure-banner exit codes.
+
+### Localization
+
+- Visual-QA terminology and phrasing polish across all 10 non-English locales (`uk`, `zh-CN`, `tr`, `hi`, `es`, `ar`, `fr`, `pt`, `id`, `ru`), standardized `Run`/`RunOnce` as untranslated, and aligned `docs/I18N_GLOSSARY.md`.
+
+### Documentation
+
+- Refreshed Fluent UI Dark/Light screenshots and feature gallery, updated RBU vs BCU launch benchmark video, overhauled `README.md`, and added full README translations for all 10 additional GUI languages under `docs/readme/`.
+
 ## [0.9.1] - 2027-01-01
 
 ### Performance
@@ -426,7 +448,8 @@
 - Exclude generated graph and tooling from github language stats
 - Ignore graphify-out and opencode.json
 
-[Unreleased]: https://github.com/5wi5wi/RBU-Rust-Bulk-Uninstaller/compare/v0.9.1...HEAD
+[Unreleased]: https://github.com/5wi5wi/RBU-Rust-Bulk-Uninstaller/compare/v0.9.2...HEAD
+[0.9.2]: https://github.com/5wi5wi/RBU-Rust-Bulk-Uninstaller/compare/v0.9.1...v0.9.2
 [0.9.1]: https://github.com/5wi5wi/RBU-Rust-Bulk-Uninstaller/compare/v0.9.0...v0.9.1
 [0.9.0]: https://github.com/5wi5wi/RBU-Rust-Bulk-Uninstaller/compare/v0.8.0...v0.9.0
 [0.8.0]: https://github.com/5wi5wi/RBU-Rust-Bulk-Uninstaller/compare/v0.7.2...v0.8.0
