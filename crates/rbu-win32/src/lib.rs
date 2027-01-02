@@ -31,6 +31,7 @@ pub mod process;
 pub mod process_probe;
 pub mod quarantine;
 pub mod reboot;
+pub mod recovery;
 pub mod recycle;
 pub mod regedit;
 pub mod registry;

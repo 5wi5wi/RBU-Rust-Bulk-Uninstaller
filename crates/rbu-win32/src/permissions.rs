@@ -125,3 +125,14 @@ fn r08_read_only_grants_and_inherited_write() {
     assert!(owner_sid(&temp).is_some());
     assert!(!protected_chain(&temp));
 }
+
+// ProgramData allows creation of siblings, but untrusted principals must
+// never have permission to delete or take over an existing child.
+pub(crate) fn safe_parent(path: &Path) -> bool {
+    path.ancestors()
+        .all(|p| descriptor(p, true).and_then(|d| protected(&d, true)) == Some(true))
+}
+
+pub(crate) fn protected_entry(path: &Path) -> bool {
+    descriptor(path, true).and_then(|d| protected(&d, false)) == Some(true)
+}

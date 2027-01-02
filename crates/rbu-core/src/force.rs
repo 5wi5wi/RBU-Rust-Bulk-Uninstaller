@@ -575,6 +575,11 @@ fn force_remove_stages(
             }
         };
         if !processes.is_empty() {
+            for process in &processes {
+                if let Err(error) = process.check_termination() {
+                    return ForceStageOutcome::Failed(error.to_string());
+                }
+            }
             shared.emit(QueueEvent::AppKillingProcesses {
                 app_id: app.id.clone(),
                 processes: processes.clone(),
@@ -583,7 +588,11 @@ fn force_remove_stages(
                 if let Some(stop) = stage_stop(check_force(shared, token, &app.id)) {
                     return stop;
                 }
-                if let Err(error) = shared.deps.process_control.terminate(&process) {
+                if let Err(error) = shared
+                    .deps
+                    .process_control
+                    .terminate_locking(location, &process)
+                {
                     return ForceStageOutcome::Failed(format!(
                         "could not terminate {} ({}): {error}",
                         process.name, process.pid

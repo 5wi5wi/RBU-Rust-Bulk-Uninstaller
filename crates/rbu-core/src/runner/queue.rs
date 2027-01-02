@@ -664,7 +664,7 @@ fn run_one_inner(shared: &Arc<Shared>, index: usize, app: &AppEntry, token: &Can
         });
 
         shared.mark_hook_ran(&app.id);
-        match run_process(shared, &app.id, &command, token) {
+        match run_process(shared, app, &command, token) {
             Ok(RunOutcome::Exited(code)) => {
                 let disposition = quirks::classify_exit(quirk, code);
                 let failure = match disposition {
@@ -1020,6 +1020,16 @@ enum PlannedAction {
 
 /// Resolve the same static blockers before either preview or execution.
 fn planned_action(app: &AppEntry, shared: &Shared) -> Result<PlannedAction, String> {
+    // The primary row owns both command strings and the registry key even
+    // when deduplication changes the displayed provider to a game launcher.
+    if shared.deps.elevated
+        && app
+            .registry_key
+            .as_ref()
+            .is_some_and(|key| key.hive == crate::RegistryHive::Hkcu)
+    {
+        return Err(super::HKCU_ELEVATED_REFUSAL.into());
+    }
     if let Some(reason) = unsupported_launcher_protocol(app) {
         return Err(reason.into());
     }
@@ -1143,11 +1153,15 @@ enum RunOutcome {
 
 fn run_process(
     shared: &Shared,
-    app_id: &str,
+    app: &AppEntry,
     command: &CommandSpec,
     token: &CancellationToken,
 ) -> Result<RunOutcome, RunnerError> {
-    let mut process = shared.deps.launcher.launch(command)?;
+    let app_id = app.id.as_str();
+    let mut process = shared
+        .deps
+        .launcher
+        .launch_uninstaller(command, app.registry_key.as_ref().map(|key| key.hive))?;
     shared.set_active_process(app_id);
     let started = Instant::now();
 
@@ -1689,6 +1703,12 @@ impl Shared {
             return Ok(true);
         }
 
+        // Reject the whole set before prompting or killing any member.
+        for process in &processes {
+            process
+                .check_termination()
+                .map_err(|error| error.to_string())?;
+        }
         let kill = if self.options.auto_kill_locking_processes {
             true
         } else {
@@ -1721,7 +1741,11 @@ impl Shared {
                 processes: processes.clone(),
             });
             for process in processes {
-                if let Err(error) = self.deps.process_control.terminate(&process) {
+                if let Err(error) = self
+                    .deps
+                    .process_control
+                    .terminate_locking(&location, &process)
+                {
                     return Err(format!(
                         "could not terminate {} ({}): {error}",
                         process.name, process.pid

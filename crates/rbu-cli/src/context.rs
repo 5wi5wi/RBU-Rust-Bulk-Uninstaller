@@ -4,9 +4,8 @@ use std::sync::{Arc, OnceLock};
 
 use rbu_core::junk::JunkScanner;
 use rbu_core::ports::{
-    FileRemover, FileSystem, FileWriter, KnownFolder, KnownFolderError, RealFileWriter,
-    RebootDeleter, RegistryReader, RegistryWriter, RestorePointService, ShortcutResolver,
-    SignatureVerifier,
+    FileRemover, FileSystem, FileWriter, KnownFolder, KnownFolderError, RebootDeleter,
+    RegistryReader, RegistryWriter, RestorePointService, ShortcutResolver, SignatureVerifier,
 };
 use rbu_core::runner::{ProcessControl, ProcessLauncher, Sleeper, SystemSleeper};
 use rbu_core::{
@@ -55,7 +54,7 @@ impl Context {
         let shortcuts: Arc<dyn ShortcutResolver> = Arc::new(Win32ShortcutResolver::new());
         let registry_writer: Arc<dyn RegistryWriter> = Arc::new(Win32RegistryWriter::new());
         let remover: Arc<dyn FileRemover> = Arc::new(rbu_win32::Win32FileRemover::new());
-        let writer: Arc<dyn FileWriter> = Arc::new(RealFileWriter);
+        let writer: Arc<dyn FileWriter> = Arc::new(rbu_win32::recovery::RecoveryWriter);
 
         let store: Arc<dyn StartupStore> = Arc::new(Win32StartupStore::new(&paths));
         let startup = StartupManager::new(store);
@@ -63,10 +62,7 @@ impl Context {
             Arc::new(Win32QuarantineMover::new());
         let quarantine_platform: Arc<dyn rbu_core::quarantine::QuarantinePlatform> =
             Arc::new(Win32QuarantinePlatform::new(&paths));
-        let quarantine_store = paths
-            .local_appdata
-            .as_deref()
-            .map(rbu_core::quarantine::QuarantineStore::from_local_appdata);
+        let quarantine_store = rbu_win32::recovery::session_store().ok();
 
         Self {
             paths,

@@ -30,6 +30,23 @@ use crate::job::Win32Job;
 pub struct Win32ProcessLauncher;
 
 impl ProcessLauncher for Win32ProcessLauncher {
+    fn launch_uninstaller(
+        &self,
+        command: &CommandSpec,
+        origin: Option<rbu_core::RegistryHive>,
+    ) -> Result<Box<dyn RunningProcess>, RunnerError> {
+        use rbu_core::ports::ElevationService;
+        // Check the actual process token even after an automatic UAC restart.
+        if origin == Some(rbu_core::RegistryHive::Hkcu)
+            && crate::Win32Elevation::new().is_elevated()
+        {
+            return Err(RunnerError::launch(
+                rbu_core::runner::HKCU_ELEVATED_REFUSAL.to_owned(),
+            ));
+        }
+        self.launch(command)
+    }
+
     fn launch(&self, command: &CommandSpec) -> Result<Box<dyn RunningProcess>, RunnerError> {
         launch(command).map_err(|error| RunnerError::launch(error.to_string()))
     }
@@ -545,7 +562,7 @@ fn open_process_query_limited(pid: u32) -> Result<ProcessHandle, WindowTargetErr
     Ok(ProcessHandle(handle))
 }
 
-fn query_process_image_path(handle: HANDLE) -> Result<PathBuf, WindowTargetError> {
+pub(crate) fn query_process_image_path(handle: HANDLE) -> Result<PathBuf, WindowTargetError> {
     let mut buffer = vec![0u16; 32_768];
     let mut len = buffer.len() as u32;
     // SAFETY: `handle` is a valid process handle owned by `ProcessHandle`;
@@ -838,6 +855,57 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires an elevated Windows test session"]
+    fn f06_elevated_launcher_refuses_real_hkcu_registration() {
+        use rbu_core::ports::{ElevationService, RegistryReader, RegistryWriter};
+        use rbu_core::{RegistryHive, RegistryKey, RegistryView};
+        let launcher = Win32ProcessLauncher;
+        assert!(crate::Win32Elevation::new().is_elevated());
+        let temp = tempfile::tempdir().unwrap();
+        let key = RegistryKey::new(
+            RegistryHive::Hkcu,
+            RegistryView::Native64,
+            format!(
+                r"Software\Microsoft\Windows\CurrentVersion\Uninstall\RBU-Test-{}",
+                temp.path().file_name().unwrap().to_string_lossy()
+            ),
+        );
+        let registry = crate::Win32Registry::new();
+        assert!(!registry.key_exists(&key).unwrap());
+        let program = system32_executable("whoami.exe").unwrap();
+        let raw = format!("\"{}\"", program.display());
+        let bytes: Vec<_> = raw
+            .encode_utf16()
+            .chain([0])
+            .flat_map(u16::to_le_bytes)
+            .collect();
+        crate::registry::write_raw_value(
+            key.hive,
+            key.view,
+            &key.path,
+            "UninstallString",
+            windows::Win32::System::Registry::REG_SZ,
+            &bytes,
+        )
+        .unwrap();
+        let value = registry.string_value(&key, "UninstallString");
+        crate::Win32RegistryWriter::new().delete_tree(&key).unwrap();
+        let parsed = rbu_core::command::validate_uninstall_command(
+            &value.unwrap(),
+            &rbu_core::RealFileSystem,
+        )
+        .unwrap();
+        let command = CommandSpec::from_parsed(&parsed);
+        for _ in 0..2 {
+            let error = launcher
+                .launch_uninstaller(&command, Some(key.hive))
+                .err()
+                .expect("HKCU command must not launch");
+            assert!(error.to_string().contains("HKCU"));
+        }
+    }
+
+    #[test]
     fn runs_process_and_reports_exit_code() {
         let launcher = Win32ProcessLauncher;
         let command = CommandSpec {
@@ -850,7 +918,9 @@ mod tests {
             env: Default::default(),
         };
 
-        let mut process = launcher.launch(&command).expect("process should launch");
+        let mut process = launcher
+            .launch_uninstaller(&command, Some(rbu_core::RegistryHive::Hklm))
+            .expect("process should launch");
         let outcome = process
             .wait(Duration::from_secs(10))
             .expect("process should be waitable");
@@ -947,7 +1017,9 @@ mod tests {
             env: BTreeMap::from([("RBU_ENV_TEST".to_string(), "7".to_string())]),
         };
 
-        let mut process = launcher.launch(&command).expect("process should launch");
+        let mut process = launcher
+            .launch_uninstaller(&command, Some(rbu_core::RegistryHive::Hklm))
+            .expect("process should launch");
         let outcome = process
             .wait(Duration::from_secs(10))
             .expect("process should be waitable");

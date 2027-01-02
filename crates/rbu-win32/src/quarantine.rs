@@ -237,7 +237,7 @@ fn pin_ancestors(
     Ok(pins)
 }
 
-fn identity_of(file: &File) -> Result<FileIdentity, QuarantineFsError> {
+pub(crate) fn identity_of(file: &File) -> Result<FileIdentity, QuarantineFsError> {
     let mut info = BY_HANDLE_FILE_INFORMATION::default();
     // SAFETY: `file` owns a live handle for the duration of the call, and
     // `info` is a valid, aligned out pointer for BY_HANDLE_FILE_INFORMATION.
@@ -500,7 +500,7 @@ fn r05_user_backup_authority() {
 }
 
 /// Win32 implementation of the core restore platform hooks. Registry startup
-/// files use the pinned `reg.exe` importer with a view flag, v2 registry
+/// files use a transaction with an explicit registry view, v2 registry
 /// backups use `import_verified_backup`, Startup folder items use `create_new`
 /// under a pinned no-follow parent, and tasks are registered only through Task
 /// Scheduler COM.
@@ -519,9 +519,7 @@ impl Win32QuarantinePlatform {
         Self::new(&SystemPaths::detect())
     }
 
-    /// Verify a v2 registry backup folder and import it through the pinned
-    /// `reg.exe` path used by `import_verified_backup`. The core restore engine
-    /// performs the same verify-then-import sequence itself.
+    /// Restore a verified v2 backup using the same transactions as batch recovery.
     pub fn verify_and_import_registry_backup(&self, directory: &Path) -> Result<(), String> {
         let verified = rbu_core::junk::verify_backup_directory(directory)?;
         QuarantinePlatform::import_registry_backup(self, &verified)
@@ -529,6 +527,10 @@ impl Win32QuarantinePlatform {
 }
 
 impl QuarantinePlatform for Win32QuarantinePlatform {
+    fn quarantine_store(&self, _: &Path) -> Result<rbu_core::quarantine::QuarantineStore, String> {
+        crate::recovery::session_store()
+    }
+
     fn import_startup_registry(
         &self,
         file: &VerifiedBackupFile,
@@ -590,6 +592,18 @@ impl QuarantinePlatform for Win32QuarantinePlatform {
         entry: &StartupEntry,
         dest_dir: &Path,
     ) -> Result<StartupCapture, String> {
+        if matches!(
+            entry.source,
+            rbu_core::StartupSource::Run | rbu_core::StartupSource::RunOnce
+        ) {
+            if crate::recovery::elevated()
+                != (entry.scope == rbu_core::startup::StartupScope::Machine)
+            {
+                return Err("Delete machine startup entries as administrator and user entries without elevation.".into());
+            }
+        } else if crate::recovery::elevated() {
+            return Err("Use a non-elevated session for user startup files and scheduled tasks. Nothing removed.".into());
+        }
         crate::startup::capture_startup_artifact(&self.paths, entry, dest_dir)
     }
 }

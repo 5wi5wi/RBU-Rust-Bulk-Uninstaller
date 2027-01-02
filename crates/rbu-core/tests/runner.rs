@@ -187,6 +187,7 @@ impl FakeControl {
             locks: Mutex::new(vec![(
                 None,
                 LockingProcess {
+                    kind: rbu_core::runner::LockingProcessKind::MainWindow,
                     started_at: 1,
                     pid,
                     name: "locker.exe".to_string(),
@@ -207,6 +208,7 @@ impl FakeControl {
                         (
                             Some(path),
                             LockingProcess {
+                                kind: rbu_core::runner::LockingProcessKind::MainWindow,
                                 started_at: 1,
                                 pid,
                                 name: "locker.exe".to_string(),
@@ -226,6 +228,7 @@ impl FakeControl {
             locks: Mutex::new(vec![(
                 None,
                 LockingProcess {
+                    kind: rbu_core::runner::LockingProcessKind::MainWindow,
                     started_at: 1,
                     pid,
                     name: "stubborn.exe".to_string(),
@@ -859,6 +862,7 @@ fn windows_update_exit_3010_is_success_with_reboot_required() {
         AppSource::WindowsUpdate,
         true,
     );
+    update.registry_key = None; // Windows Update is not an HKCU registration.
     update.id = "winupdate:KB5043076".into();
     update.display_name = "KB5043076 - Security Update".into();
     let mut deps = deps(
@@ -3158,4 +3162,152 @@ fn retry_launch_error_does_not_inherit_previous_exit_code() {
     assert_eq!(result.results[0].attempts, 2);
     assert_eq!(result.results[0].status, QueueItemStatus::Failed);
     assert_eq!(result.results[0].exit_code, None);
+}
+
+#[test]
+fn f06_hkcu_is_blocked_before_hooks_locks_and_launch() {
+    let dir = tempfile::tempdir().unwrap();
+    for quiet in [true, false] {
+        for dry_run in [true, false] {
+            let item = app(
+                dir.path(),
+                "user",
+                InstallerType::InnoSetup,
+                AppSource::Registry,
+                true,
+            );
+            let launcher = FakeLauncher::new([]);
+            let mut d = deps(
+                launcher.clone(),
+                FakeRestore::ok(),
+                FakeControl::uninspectable(),
+                FakeAppx::new(),
+            );
+            d.elevated = true;
+            let summary = run(
+                vec![item],
+                UninstallOptions {
+                    quiet,
+                    dry_run,
+                    max_retries: 3,
+                    ..base_options()
+                },
+                d,
+            );
+            assert!(summary.results[0]
+                .message
+                .as_deref()
+                .unwrap()
+                .contains("HKCU"));
+            assert!(launcher.commands().is_empty());
+        }
+    }
+}
+
+#[test]
+fn f06_machine_and_ordinary_user_keep_their_launch_modes() {
+    let dir = tempfile::tempdir().unwrap();
+    for (elevated, hive) in [(true, RegistryHive::Hklm), (false, RegistryHive::Hkcu)] {
+        let mut item = app(
+            dir.path(),
+            "demo",
+            InstallerType::InnoSetup,
+            AppSource::Registry,
+            true,
+        );
+        item.registry_key.as_mut().unwrap().hive = hive;
+        let launcher = FakeLauncher::new([Behavior::Exit(1), Behavior::Exit(0)]);
+        let mut d = deps(
+            launcher.clone(),
+            FakeRestore::ok(),
+            FakeControl::empty(),
+            FakeAppx::new(),
+        );
+        d.elevated = elevated;
+        let summary = run(
+            vec![item],
+            UninstallOptions {
+                quiet: true,
+                max_retries: 1,
+                ..base_options()
+            },
+            d,
+        );
+        assert_eq!(launcher.commands().len(), 2);
+        assert_eq!(summary.succeeded(), 1);
+    }
+}
+
+#[test]
+fn f11_rejects_protected_lockers_before_consent_and_auto_kill() {
+    use rbu_core::runner::LockingProcessKind::*;
+    let dir = tempfile::tempdir().unwrap();
+    for automatic in [false, true] {
+        for (kind, pid) in [
+            (Service, 55),
+            (Critical, 55),
+            (Explorer, 55),
+            (Unknown, 55),
+            (Console, std::process::id()),
+        ] {
+            let control = FakeControl::locking(42);
+            control.locks.lock().unwrap().push((
+                None,
+                LockingProcess {
+                    pid,
+                    kind,
+                    started_at: 1,
+                    name: "blocked".into(),
+                },
+            ));
+            let launcher = FakeLauncher::new([]);
+            let item = app(
+                dir.path(),
+                "test",
+                InstallerType::InnoSetup,
+                AppSource::Registry,
+                true,
+            );
+            let options = UninstallOptions {
+                auto_kill_locking_processes: automatic,
+                consent_timeout: Duration::ZERO,
+                ..base_options()
+            };
+            let summary = run(
+                vec![item],
+                options,
+                deps(
+                    launcher.clone(),
+                    FakeRestore::ok(),
+                    control.clone(),
+                    FakeAppx::new(),
+                ),
+            );
+            assert_eq!(summary.results[0].status, QueueItemStatus::Skipped);
+            assert!(summary.results[0]
+                .message
+                .as_deref()
+                .unwrap()
+                .contains("protected"));
+            assert!(control.killed.lock().unwrap().is_empty());
+            assert!(launcher.commands().is_empty());
+        }
+    }
+}
+
+#[test]
+fn f11_rechecks_pid_and_category_after_consent() {
+    use rbu_core::runner::LockingProcessKind::*;
+    let control = FakeControl::locking(42);
+    let path = Path::new(r"C:\Test");
+    let approved = control.find_locking(path).unwrap().remove(0);
+    for (kind, started_at) in [(Service, 1), (Console, 1), (MainWindow, 2)] {
+        {
+            let mut rows = control.locks.lock().unwrap();
+            rows[0].1.kind = kind;
+            rows[0].1.started_at = started_at;
+        }
+        assert!(control.terminate_locking(path, &approved).is_err());
+    }
+    assert!(control.killed.lock().unwrap().is_empty());
 }

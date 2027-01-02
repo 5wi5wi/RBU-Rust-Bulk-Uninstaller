@@ -356,6 +356,9 @@ pub struct QuarantineListArgs {
 
 #[derive(Debug, Args)]
 pub struct QuarantineMutationArgs {
+    /// Confirm machine recovery in an elevated session, including HKLM.
+    #[arg(long)]
+    pub machine: bool,
     /// Batch id shown by `rbu quarantine list`.
     #[arg(value_name = "BATCH_ID")]
     pub batch_id: String,
@@ -576,6 +579,7 @@ mod tests {
             Command::Quarantine(QuarantineArgs {
                 command: QuarantineCommand::Restore(QuarantineMutationArgs {
                     batch_id,
+                    machine: false,
                     yes: false,
                     dry_run: true,
                     json: false

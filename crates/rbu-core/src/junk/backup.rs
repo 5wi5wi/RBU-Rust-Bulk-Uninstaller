@@ -107,6 +107,16 @@ impl RegistryBackup {
         if keys.len().saturating_add(registrations.len()) > MAX_BACKUP_FILES {
             return Err(RegistryError::new(-5, "too many keys for one backup"));
         }
+        if keys
+            .iter()
+            .chain(registrations.iter().map(|(key, _)| *key))
+            .any(|k| !writer.supports_backup_hive(k.hive))
+        {
+            return Err(RegistryError::new(
+                -5,
+                "Run HKLM cleanup as administrator and HKCU cleanup without elevation.",
+            ));
+        }
         let created_unix = time::OffsetDateTime::now_utc().unix_timestamp();
         validate_write_root(backup_root).map_err(|error| RegistryError::new(-2, error))?;
         let mut files = Vec::new();
@@ -140,6 +150,9 @@ impl RegistryBackup {
         // Never export an entire shared key for one broken value. These
         // snapshots contain either the exact reviewed REG_SZ or an empty key.
         for &(key, value) in registrations {
+            if key.path.chars().any(char::is_control) {
+                return Err(RegistryError::new(-5, "Unsafe registry section name"));
+            }
             let mut lines = format!(
                 "Windows Registry Editor Version 5.00\r\n\r\n[{}]\r\n",
                 registry_path(key)
@@ -593,6 +606,9 @@ fn export_tree(
     count: &mut usize,
     depth: usize,
 ) -> Result<(), RegistryError> {
+    if key.path.chars().any(char::is_control) {
+        return Err(RegistryError::new(-5, "Unsafe registry section name"));
+    }
     if depth > 64 {
         return Err(RegistryError::new(
             -5,

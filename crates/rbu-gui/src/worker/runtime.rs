@@ -7,8 +7,8 @@ use std::sync::Arc;
 use rbu_core::junk::{JunkScanDepth, JunkScanner};
 use rbu_core::ports::{
     ElevationService, FileRemover, FileSystem, FileWriter, KnownFolder, KnownFolderError,
-    RealFileWriter, RebootDeleter, RegistryReader, RegistryWriter, RestorePointService,
-    ShortcutResolver, SignatureVerifier,
+    RebootDeleter, RegistryReader, RegistryWriter, RestorePointService, ShortcutResolver,
+    SignatureVerifier,
 };
 use rbu_core::providers::{
     AppxAppProvider, ChocolateyAppProvider, EaAppProvider, EpicAppProvider, GogAppProvider,
@@ -71,7 +71,7 @@ impl GuiRuntime {
         let shortcuts: Arc<dyn ShortcutResolver> = Arc::new(Win32ShortcutResolver::new());
         let registry_writer: Arc<dyn RegistryWriter> = Arc::new(Win32RegistryWriter::new());
         let remover: Arc<dyn FileRemover> = Arc::new(rbu_win32::Win32FileRemover::new());
-        let writer: Arc<dyn FileWriter> = Arc::new(RealFileWriter);
+        let writer: Arc<dyn FileWriter> = Arc::new(rbu_win32::recovery::RecoveryWriter);
 
         let verifier: Arc<dyn SignatureVerifier> = Arc::new(Win32SignatureVerifier::new());
         let scan_cancel = CancellationToken::new();
@@ -92,10 +92,7 @@ impl GuiRuntime {
             Arc::new(Win32QuarantineMover::new());
         let quarantine_platform: Arc<dyn rbu_core::quarantine::QuarantinePlatform> =
             Arc::new(Win32QuarantinePlatform::new(&paths));
-        let quarantine_store = paths
-            .local_appdata
-            .as_deref()
-            .map(rbu_core::quarantine::QuarantineStore::from_local_appdata);
+        let quarantine_store = rbu_win32::recovery::session_store().ok();
 
         let elevation: Arc<dyn ElevationService> = Arc::new(Win32Elevation::new());
         let elevated = elevation.is_elevated();

@@ -248,7 +248,6 @@ impl CleanupEngine {
         self.options.delete_mode == DeleteMode::RecycleBin
             && self.quarantine_mover.is_some()
             && self.quarantine_platform.is_some()
-            && self.paths.local_appdata.is_some()
     }
 
     /// Opt in to registering locked leftovers for deletion at the next reboot.
@@ -290,6 +289,20 @@ impl CleanupEngine {
             let Some(choice) = choices.get(&candidate.id) else {
                 continue;
             };
+            let key = candidate.registry_key.as_ref().or_else(|| {
+                candidate
+                    .registration
+                    .as_ref()?
+                    .backup()
+                    .map(|(key, _)| key)
+            });
+            if key.is_some_and(|key| !self.writer.supports_backup_hive(key.hive)) {
+                report.results.push(skip(
+                    candidate,
+                    "Use an administrator session for HKLM and a normal session for HKCU.",
+                ));
+                continue;
+            }
             if let Some(conflict) = selection_conflict(candidate, candidates, choices) {
                 report.results.push(skip(candidate, &conflict));
                 continue;
@@ -625,10 +638,30 @@ impl CleanupEngine {
             .filter_map(|c| c.registration.as_ref()?.backup())
             .collect();
         let quarantine_store = if self.quarantine_active() {
-            self.paths
+            let store = self
+                .paths
                 .local_appdata
                 .as_deref()
-                .map(QuarantineStore::from_local_appdata)
+                .ok_or_else(|| "No local storage available".to_string())
+                .and_then(|local| {
+                    self.quarantine_platform
+                        .as_ref()
+                        .expect("active platform")
+                        .quarantine_store(local)
+                });
+            match store {
+                Ok(store) => Some(store),
+                Err(message) => {
+                    report.aborted = true;
+                    for candidate in &selected {
+                        report.results.push(failed(
+                            candidate,
+                            format!("Quarantine unavailable, nothing deleted: {message}"),
+                        ));
+                    }
+                    return report;
+                }
+            }
         } else {
             None
         };
@@ -985,19 +1018,10 @@ impl CleanupEngine {
                             fallback = Some((batch, kind, size_bytes));
                             self.remover.remove(path, DeleteMode::RecycleBin)
                         }
-                        Err(QuarantineError::Move(QuarantineFsError::Locked(locked))) => {
-                            Err(RemoveError::new(
-                                32,
-                                format!("locked by another process: {}", locked.display()),
-                            ))
-                        }
-                        Err(QuarantineError::Move(QuarantineFsError::AccessDenied(denied))) => Err(
-                            RemoveError::new(5, format!("access denied: {}", denied.display())),
-                        ),
                         Err(error) => {
-                            report
-                                .results
-                                .push(failed(candidate, quarantine_failure(&error)));
+                            let result =
+                                self.quarantine_error(candidate, path, &error, &mut report);
+                            report.results.push(result);
                             continue;
                         }
                     }
@@ -1032,6 +1056,10 @@ impl CleanupEngine {
                 }
                 Err(error) => error,
             };
+            if outcome.code == RemoveError::RECYCLE_REFUSED {
+                report.results.push(failed(candidate, outcome.to_string()));
+                continue;
+            }
             if outcome.is_not_found() && self.safely_absent(path) {
                 report.results.push(cleaned(candidate, "already absent"));
                 continue;
@@ -1068,23 +1096,12 @@ impl CleanupEngine {
                 }
             }
 
-            // A locked path is recorded even when the caller did not opt in:
-            // the GUI counts them to offer the reboot action.
-            if final_error.is_sharing_violation() {
-                report.locked_paths.push(path.clone());
-            }
-            if let Some((result, scheduled_paths)) =
-                self.schedule_reboot(candidate, path, &final_error, &failure_message)
-            {
-                for scheduled in scheduled_paths {
-                    if !report.scheduled_on_reboot_paths.contains(&scheduled) {
-                        report.scheduled_on_reboot_paths.push(scheduled);
-                    }
-                }
-                report.results.push(result);
+            let result = if final_error.is_sharing_violation() {
+                self.locked_result(candidate, path, &failure_message, &mut report)
             } else {
-                report.results.push(failed(candidate, failure_message));
-            }
+                failed(candidate, failure_message)
+            };
+            report.results.push(result);
         }
 
         for result in &mut report.results {
@@ -1169,8 +1186,8 @@ impl CleanupEngine {
                             handled = true;
                         }
                         Err(error) => {
-                            result.status = CleanupStatus::Failed;
-                            result.message = quarantine_failure(&error);
+                            result = self.quarantine_error(candidate, &path, &error, report);
+                            result.display = path.display().to_string();
                             handled = true;
                         }
                     }
@@ -1205,18 +1222,53 @@ impl CleanupEngine {
         }
     }
 
-    /// Opt-in reboot fallback for one locked path.
-    ///
-    /// Returns `None` when the caller did not ask for it or the failure was not
-    /// a sharing/lock error, so the ordinary failure path keeps its message.
+    fn quarantine_error(
+        &self,
+        candidate: &JunkCandidate,
+        path: &std::path::Path,
+        error: &QuarantineError,
+        report: &mut CleanupReport,
+    ) -> CleanupResult {
+        if let QuarantineError::Move(QuarantineFsError::Locked(locked)) = error {
+            let message = format!("{error}. Close the application and retry cleanup.");
+            // Never escalate a failed hash to permanent removal. Only the
+            // selected target itself can enter the opt-in reboot path.
+            if locked == path {
+                return self.locked_result(candidate, path, &message, report);
+            }
+            return failed(candidate, message);
+        }
+        // Access denied is not evidence of a lock.
+        failed(candidate, quarantine_failure(error))
+    }
+
+    fn locked_result(
+        &self,
+        candidate: &JunkCandidate,
+        path: &std::path::Path,
+        message: &str,
+        report: &mut CleanupReport,
+    ) -> CleanupResult {
+        report.locked_paths.push(path.to_owned());
+        let Some((result, scheduled_paths)) = self.schedule_reboot(candidate, path, message) else {
+            return failed(candidate, message.to_owned());
+        };
+        for scheduled in scheduled_paths {
+            if !report.scheduled_on_reboot_paths.contains(&scheduled) {
+                report.scheduled_on_reboot_paths.push(scheduled);
+            }
+        }
+        result
+    }
+
+    /// Opt-in reboot fallback for a confirmed lock on this path.
     fn schedule_reboot(
         &self,
         candidate: &JunkCandidate,
         path: &std::path::Path,
-        error: &crate::ports::RemoveError,
         failure_message: &str,
     ) -> Option<(CleanupResult, Vec<PathBuf>)> {
-        if !self.options.delete_on_reboot || !error.is_sharing_violation() {
+        if !self.options.delete_on_reboot {
             return None;
         }
         let Some(deleter) = self.rebooter.as_ref() else {

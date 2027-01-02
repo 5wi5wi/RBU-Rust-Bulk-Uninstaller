@@ -1539,3 +1539,55 @@ fn failed_manifest_write_preserves_original_and_cleans_uncommitted_backups() {
         .discard_if_empty()
         .unwrap());
 }
+
+#[test]
+fn f05_restore_skips_only_disputed_move_and_keeps_journal() {
+    for changed_source in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store(dir.path());
+        let mut batch = store.create_batch(vec![]).unwrap();
+        let mover = FakeMover::new();
+        let first = dir.path().join("first");
+        let last = dir.path().join("last");
+        write(&first, "safe");
+        write(&last, "original");
+        batch.quarantine_file(&mover, &first).unwrap();
+        let item = batch.quarantine_file(&mover, &last).unwrap();
+        let held = batch.dir().join(&item.quarantine_rel_path);
+        let mut journal = load_manifest(batch.dir()).unwrap();
+        journal.pending_move = true;
+        write_manifest_atomic(batch.dir(), &journal).unwrap();
+        let disputed = if changed_source {
+            fs::rename(&held, &last).unwrap();
+            &last
+        } else {
+            &held
+        };
+        write(disputed, "changed");
+        for _ in 0..2 {
+            let report =
+                restore_quarantine_batch(batch.dir(), &mover, &FakePlatform::default()).unwrap();
+            assert_eq!(report.errors.len(), 1);
+            assert_eq!(report.errors[0].id, item.id);
+            assert!(report.errors[0].message.contains("manual review"));
+            assert_eq!(fs::read(&first).unwrap(), b"safe");
+            assert_eq!(fs::read(disputed).unwrap(), b"changed");
+            assert_eq!(last.exists(), changed_source);
+            assert_eq!(held.exists(), !changed_source);
+            let current = load_manifest(batch.dir()).unwrap();
+            assert_eq!(current.state, BatchState::PartiallyRestored);
+            assert!(current.pending_move && current.files[0].restored);
+            assert_eq!(current.files[1], item);
+            assert!(purge_quarantine_batch(batch.dir(), &FakeRemover).is_err());
+        }
+        assert_eq!(mover.calls.lock().unwrap().len(), 3);
+        write(disputed, "original");
+        let report =
+            restore_quarantine_batch(batch.dir(), &mover, &FakePlatform::default()).unwrap();
+        assert!(!report.has_failures());
+        assert_eq!(fs::read(&last).unwrap(), b"original");
+        let current = load_manifest(batch.dir()).unwrap();
+        assert!(!current.pending_move);
+        assert_eq!(current.state, BatchState::Restored);
+    }
+}

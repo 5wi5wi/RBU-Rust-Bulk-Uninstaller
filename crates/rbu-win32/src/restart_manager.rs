@@ -1,10 +1,10 @@
 //! Restart Manager based detection and termination of processes locking an
 //! application's install directory.
 
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
-use rbu_core::runner::{LockingProcess, ProcessControl, RunnerError};
+use rbu_core::runner::{LockingProcess, LockingProcessKind, ProcessControl, RunnerError};
 use windows::core::{PCWSTR, PWSTR};
 use windows::Win32::Foundation::{
     CloseHandle, ERROR_INVALID_PARAMETER, ERROR_MORE_DATA, ERROR_SUCCESS, HANDLE, WAIT_EVENT,
@@ -97,38 +97,106 @@ impl ProcessControl for Win32ProcessControl {
             },
         )?;
 
-        let mut seen = HashSet::new();
-        let mut processes = Vec::new();
+        let mut seen = HashMap::new();
+        let mut processes: Vec<LockingProcess> = Vec::new();
         for info in infos {
             let pid = info.Process.dwProcessId;
-            if !seen.insert(pid) {
+            let kind = classify_locker(&info);
+            let started_at = filetime(info.Process.ProcessStartTime);
+            let index = *seen.entry(pid).or_insert(processes.len());
+            if let Some(previous) = processes.get_mut(index) {
+                // Inconsistent rows (including a service sharing a PID) must
+                // never let the first, less restrictive record win.
+                if previous.kind != kind || previous.started_at != started_at {
+                    previous.kind = LockingProcessKind::Unknown;
+                }
                 continue;
             }
             let name = String::from_utf16_lossy(&info.strAppName)
                 .trim_end_matches('\0')
-                .to_string();
+                .to_owned();
             processes.push(LockingProcess {
                 pid,
+                kind,
                 name,
-                started_at: filetime(info.Process.ProcessStartTime),
+                started_at,
             });
         }
         Ok(processes)
     }
 
     fn terminate(&self, process: &LockingProcess) -> Result<(), RunnerError> {
+        process.check_termination()?;
         let pid = process.pid;
         let Some(handle) = OwnedProcessHandle::open(pid)? else {
             // The process exited between RmGetList and OpenProcess.
             return Ok(());
         };
-        if process.started_at == 0 || handle.started_at()? != process.started_at {
+        if handle.started_at()? != process.started_at {
             return Err(RunnerError::terminate(
                 "process identity changed".to_owned(),
             ));
         }
+        if handle.has_exited() {
+            return Ok(());
+        }
+        let image = crate::process::query_process_image_path(handle.0)
+            .map_err(|_| RunnerError::terminate(format!("cannot verify image of PID {pid}")))?;
+        let mut critical = windows::core::BOOL::default();
+        // SAFETY: the same open handle pins identity from GetProcessTimes
+        // through TerminateProcess. The output BOOL lives through this call.
+        unsafe { windows::Win32::System::Threading::IsProcessCritical(handle.0, &mut critical) }
+            .map_err(|e| {
+                RunnerError::terminate(format!("cannot verify critical status of PID {pid}: {e}"))
+            })?;
+        check_image(&image, critical.as_bool())?;
         terminate_handle(pid, &handle)
     }
+}
+
+fn classify_locker(info: &RM_PROCESS_INFO) -> LockingProcessKind {
+    use windows::Win32::System::RestartManager as rm;
+    let kind = info.ApplicationType;
+    if kind == rm::RmCritical {
+        LockingProcessKind::Critical
+    } else if kind == rm::RmService || info.strServiceShortName[0] != 0 {
+        LockingProcessKind::Service
+    } else if kind == rm::RmExplorer {
+        LockingProcessKind::Explorer
+    } else if kind == rm::RmMainWindow {
+        LockingProcessKind::MainWindow
+    } else if kind == rm::RmOtherWindow {
+        LockingProcessKind::OtherWindow
+    } else if kind == rm::RmConsole {
+        LockingProcessKind::Console
+    } else {
+        LockingProcessKind::Unknown
+    }
+}
+
+fn check_image(image: &Path, critical: bool) -> Result<(), RunnerError> {
+    if critical {
+        return Err(RunnerError::terminate("critical process"));
+    }
+    let name = image
+        .file_name()
+        .ok_or_else(|| RunnerError::terminate("unknown process image"))?;
+    if [
+        "explorer.exe",
+        "rbu.exe",
+        "rbu-gui.exe",
+        "services.exe",
+        "svchost.exe",
+    ]
+    .iter()
+    .any(|blocked| name.eq_ignore_ascii_case(blocked))
+    {
+        return Err(RunnerError::terminate(format!(
+            "protected process image {}",
+            image.display()
+        )));
+    }
+    Ok(())
 }
 
 /// Run `RmGetList` until the process list fits the buffer.
@@ -401,6 +469,7 @@ mod tests {
         let control = Win32ProcessControl::new();
         assert!(control
             .terminate(&LockingProcess {
+                kind: LockingProcessKind::Console,
                 pid: u32::MAX,
                 started_at: 1,
                 name: String::new()
@@ -485,6 +554,49 @@ mod tests {
     }
 
     #[test]
+    fn f11_restart_manager_categories_fail_closed() {
+        use windows::Win32::System::RestartManager as rm;
+        use LockingProcessKind::*;
+        for (ty, expected) in [
+            (rm::RmCritical, Critical),
+            (rm::RmExplorer, Explorer),
+            (rm::RmService, Service),
+            (rm::RmUnknownApp, Unknown),
+            (rm::RM_APP_TYPE(999), Unknown),
+            (rm::RmConsole, Console),
+            (rm::RmMainWindow, MainWindow),
+            (rm::RmOtherWindow, OtherWindow),
+        ] {
+            let info = RM_PROCESS_INFO {
+                ApplicationType: ty,
+                ..Default::default()
+            };
+            assert_eq!(classify_locker(&info), expected);
+        }
+        let mut info = RM_PROCESS_INFO {
+            ApplicationType: rm::RmMainWindow,
+            ..Default::default()
+        };
+        info.strServiceShortName[0] = 65;
+        assert_eq!(classify_locker(&info), Service);
+    }
+
+    #[test]
+    fn f11_pinned_image_and_critical_flag_override_app_category() {
+        for file in [
+            "Explorer.EXE",
+            "svchost.exe",
+            "services.exe",
+            "rbu.exe",
+            "rbu-gui.exe",
+        ] {
+            assert!(check_image(Path::new(file), false).is_err());
+        }
+        assert!(check_image(Path::new("demo.exe"), true).is_err());
+        assert!(check_image(Path::new("demo.exe"), false).is_ok());
+    }
+
+    #[test]
     fn terminates_a_dedicated_child_and_waits_for_exit() {
         let control = Win32ProcessControl::new();
         let mut child = ChildGuard::spawn();
@@ -493,6 +605,7 @@ mod tests {
         let handle = OwnedProcessHandle::open(pid).unwrap().unwrap();
         let started_at = handle.started_at().unwrap();
         let mut process = LockingProcess {
+            kind: LockingProcessKind::Console,
             pid,
             name: String::new(),
             started_at: started_at + 1,

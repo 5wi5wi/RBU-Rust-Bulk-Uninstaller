@@ -1700,15 +1700,14 @@ fn run_worker(
                 emit(&ctx, &events, GuiEvent::RegistryBackupRestored(result));
             }
             GuiCommand::RestoreQuarantine { directory } => {
-                let result =
-                    rbu_win32::quarantine::authorize_user_restore(&directory).and_then(|_| {
-                        restore_quarantine_batch(
-                            runtime.quarantine_store.as_ref(),
-                            runtime.quarantine_mover.as_ref(),
-                            runtime.quarantine_platform.as_ref(),
-                            &directory,
-                        )
-                    });
+                let result = rbu_win32::recovery::authorize_restore(&directory).and_then(|_| {
+                    restore_quarantine_batch(
+                        runtime.quarantine_store.as_ref(),
+                        runtime.quarantine_mover.as_ref(),
+                        runtime.quarantine_platform.as_ref(),
+                        &directory,
+                    )
+                });
                 emit(
                     &ctx,
                     &events,

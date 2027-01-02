@@ -900,6 +900,7 @@ mod tests {
                 app_id: "alpha".into(),
                 display_name: "Alpha Suite".into(),
                 processes: vec![rbu_core::runner::LockingProcess {
+                    kind: rbu_core::runner::LockingProcessKind::MainWindow,
                     started_at: 1,
                     name: "alpha.exe".into(),
                     pid: 4242,

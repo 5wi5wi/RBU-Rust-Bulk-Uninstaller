@@ -151,24 +151,85 @@ pub trait RunningProcess: Send {
     fn terminate(&mut self) -> Result<(), RunnerError>;
 }
 
+pub const HKCU_ELEVATED_REFUSAL: &str = "Skipped HKCU uninstall command. Restart RBU without administrator privileges. If automatic elevation is enabled, turn it off first.";
+
 /// Launches a command with its children tracked as one unit.
 pub trait ProcessLauncher: Send + Sync {
     fn launch(&self, command: &CommandSpec) -> Result<Box<dyn RunningProcess>, RunnerError>;
+
+    /// Preserve the registry origin across normalization, overrides and retries.
+    fn launch_uninstaller(
+        &self,
+        command: &CommandSpec,
+        _origin: Option<crate::RegistryHive>,
+    ) -> Result<Box<dyn RunningProcess>, RunnerError> {
+        self.launch(command)
+    }
+}
+
+/// Restart Manager classifications. Only ordinary applications are candidates.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LockingProcessKind {
+    MainWindow,
+    OtherWindow,
+    Console,
+    Explorer,
+    Service,
+    Critical,
+    Unknown,
 }
 
 /// A process holding files in an installation directory.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LockingProcess {
+    pub kind: LockingProcessKind,
     /// Restart Manager creation FILETIME in 100 ns units.
     pub started_at: u64,
     pub pid: u32,
     pub name: String,
 }
 
+impl LockingProcess {
+    pub fn check_termination(&self) -> Result<(), RunnerError> {
+        use LockingProcessKind::*;
+        let reason = match self.kind {
+            _ if self.pid == std::process::id() => "RBU itself",
+            _ if self.pid <= 4 => "system process",
+            _ if self.started_at == 0 => "unverified process identity",
+            Critical => "critical process",
+            Service => "Windows service",
+            Explorer => "Windows Explorer",
+            Unknown => "unknown process category",
+            MainWindow | OtherWindow | Console => return Ok(()),
+        };
+        Err(RunnerError::terminate(format!(
+            "protected {reason} (PID {}), close the application manually if appropriate",
+            self.pid
+        )))
+    }
+}
+
 /// Finds and terminates processes that lock an installation directory.
 pub trait ProcessControl: Send + Sync {
     fn find_locking(&self, path: &Path) -> Result<Vec<LockingProcess>, RunnerError>;
     fn terminate(&self, process: &LockingProcess) -> Result<(), RunnerError>;
+
+    /// A consent dialog can stay open long enough for a PID to be reused.
+    /// Never extend consent to a new process or a changed classification.
+    fn terminate_locking(&self, path: &Path, approved: &LockingProcess) -> Result<(), RunnerError> {
+        approved.check_termination()?;
+        let current = self.find_locking(path)?;
+        let Some(live) = current.iter().find(|p| p.pid == approved.pid) else {
+            return Ok(());
+        };
+        live.check_termination()?;
+        if live.started_at != approved.started_at || live.kind != approved.kind {
+            return Err(RunnerError::terminate(
+                "locking process identity or category changed".to_owned(),
+            ));
+        }
+        self.terminate(live)
+    }
 }
 
 /// Delay abstraction so retry timing is deterministic in tests.

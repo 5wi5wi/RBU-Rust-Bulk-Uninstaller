@@ -212,6 +212,10 @@ pub struct CapturedStartupFile {
 /// Platform actions needed by restore, purge-adjacent cleanup and capture.
 /// `Win32QuarantinePlatform` implements this on Windows.
 pub trait QuarantinePlatform: Send + Sync {
+    fn quarantine_store(&self, local: &Path) -> Result<QuarantineStore, String> {
+        Ok(QuarantineStore::from_local_appdata(local))
+    }
+
     /// Import one verified startup `.reg` artifact for a 32/64-bit registry view.
     fn import_startup_registry(
         &self,

@@ -440,6 +440,17 @@ mod tests {
     }
 
     #[test]
+    fn f07_refused_recycle_has_no_success_outcome() {
+        let failed = ProgramFilesDeletion::failed(
+            PathBuf::from(r"C:\Program Files\Example"),
+            "Recycle Bin transfer failed",
+        );
+        let value = serde_json::to_value(deletion_view(&failed)).unwrap();
+        assert!(value["outcome"].is_null());
+        assert_eq!(value["error"], "Recycle Bin transfer failed");
+    }
+
+    #[test]
     fn json_keeps_the_documented_shape() {
         let output = ProgramFilesOutput {
             dry_run: true,

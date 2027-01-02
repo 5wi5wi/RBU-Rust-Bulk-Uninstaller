@@ -595,6 +595,17 @@ pub struct RemoveError {
 }
 
 impl RemoveError {
+    // Application status, distinct from Win32 lock and missing-file codes.
+    pub(crate) const RECYCLE_REFUSED: i32 = -2;
+
+    /// A failed or unconfirmed recycle must never become a destructive retry.
+    pub fn recycle_refused(reason: impl std::fmt::Display) -> Self {
+        Self::new(
+            Self::RECYCLE_REFUSED,
+            format!("Recycle Bin transfer failed: {reason}"),
+        )
+    }
+
     pub fn new(code: i32, message: impl Into<String>) -> Self {
         Self {
             code,
@@ -604,7 +615,7 @@ impl RemoveError {
 
     /// A live process holds the path, so no delete can succeed until it exits.
     ///
-    /// `IFileOperation` reports `ERROR_ACCESS_DENIED` for an in-use item that
+    /// Windows can report `ERROR_ACCESS_DENIED` for an in-use item that
     /// denies delete sharing, and the Win32 file APIs report the two lock
     /// codes directly. COM and shell callers may instead surface the
     /// `FACILITY_WIN32` HRESULT forms of those codes, or the shell copy
@@ -761,6 +772,11 @@ impl ShortcutError {
 
 /// Small writable seam for backup and manifest files.
 pub trait FileWriter: Send + Sync {
+    /// Production backup stores may restrict which hive can be restored.
+    fn supports_backup_hive(&self, _hive: RegistryHive) -> bool {
+        true
+    }
+
     /// Production storage must reserve a fresh operation directory and
     /// validate its durable contents before any destructive registry work.
     fn reserve_backup(&self, root: &Path) -> io::Result<PathBuf> {
@@ -1060,6 +1076,10 @@ pub trait RestorePointService: Send + Sync {
 pub enum KnownFolder {
     Desktop,
     Documents,
+    Downloads,
+    Pictures,
+    Videos,
+    Music,
     StartupUser,
     StartupCommon,
 }

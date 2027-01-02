@@ -7,7 +7,7 @@ use std::path::Path;
 use crate::update::Sha256Digest;
 
 use super::path::is_reparse;
-use super::QuarantineError;
+use super::{QuarantineError, QuarantineFsError};
 
 const HASH_CHUNK: usize = 64 * 1024;
 /// Maximum directory nesting depth hashed when fingerprinting a quarantined tree.
@@ -57,10 +57,27 @@ fn hash_reader(mut reader: impl Read) -> Result<(u64, String), QuarantineError> 
     Ok((total, hasher.finish_hex()))
 }
 
+// Preserve the exact path that could not be read. In particular a lock on
+// one descendant must never authorize scheduling the entire parent tree.
+pub(super) fn read_error(path: &Path, error: std::io::Error) -> QuarantineError {
+    match error.raw_os_error() {
+        #[cfg(windows)]
+        Some(32 | 33) => QuarantineFsError::Locked(path.to_owned()).into(),
+        _ if error.kind() == std::io::ErrorKind::PermissionDenied => {
+            QuarantineFsError::AccessDenied(path.to_owned()).into()
+        }
+        _ => QuarantineError::Io(error),
+    }
+}
+
 /// Size and SHA-256 of a plain file, read through one no-follow handle.
 pub(crate) fn file_digest(path: &Path) -> Result<(u64, String), QuarantineError> {
-    let file = open_plain_file(path)?;
-    hash_reader(file)
+    open_plain_file(path)
+        .and_then(hash_reader)
+        .map_err(|error| match error {
+            QuarantineError::Io(error) => read_error(path, error),
+            other => other,
+        })
 }
 
 /// SHA-256 of a plain file.
@@ -114,7 +131,7 @@ fn walk_tree(
             return Err(QuarantineError::Verify("directory digest cancelled".into()));
         }
         let path = entry.path();
-        let metadata = fs::symlink_metadata(&path)?;
+        let metadata = fs::symlink_metadata(&path).map_err(|e| read_error(&path, e))?;
         if is_reparse(&metadata) {
             return Err(QuarantineError::RefusedReparse(path.display().to_string()));
         }
