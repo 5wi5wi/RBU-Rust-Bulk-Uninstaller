@@ -349,9 +349,9 @@ pub(super) fn show(
                         .unwrap_or_else(|| i18n::raw_t(lang, TextKey::CommonNoExitCode).to_owned());
                     let banner = format!(
                         "{} — {} — {}",
-                        result.display_name,
+                        i18n::isolate(lang, &result.display_name),
                         exit,
-                        result.message.as_deref().unwrap_or("failed")
+                        i18n::isolate(lang, result.message.as_deref().unwrap_or("failed"))
                     );
                     ui.label(
                         RichText::new(i18n::display_text(lang, &banner))

@@ -2708,9 +2708,60 @@ fn matching_bracket(chars: &[char], open: usize) -> Option<usize> {
     None
 }
 
-/// Pre-reverses embedded LTR units of one `·`-delimited segment. Bracketed
-/// units are reversed and their brackets swapped so the shaper's own RTL
-/// mirroring restores `(…)` / `[…]` instead of flipping them twice.
+/// Arabic letter mark (U+061C) used to force RTL shaping of a paragraph.
+const ARABIC_LETTER_MARK: char = '\u{061C}';
+/// Left-to-right isolate (U+2066): an atomic LTR token inside RTL text.
+const LEFT_TO_RIGHT_ISOLATE: char = '\u{2066}';
+/// First-strong isolate (U+2068): direction taken from the isolated content.
+const FIRST_STRONG_ISOLATE: char = '\u{2068}';
+/// Pop directional isolate (U+2069).
+const POP_DIRECTIONAL_ISOLATE: char = '\u{2069}';
+
+fn is_isolate_start(c: char) -> bool {
+    c == LEFT_TO_RIGHT_ISOLATE || c == FIRST_STRONG_ISOLATE
+}
+
+/// Returns the index of the PDI matching the isolate opened at `open`.
+fn isolate_end(chars: &[char], open: usize) -> Option<usize> {
+    let mut depth = 0usize;
+    for (index, &ch) in chars.iter().enumerate().skip(open) {
+        if is_isolate_start(ch) {
+            depth += 1;
+        } else if ch == POP_DIRECTIONAL_ISOLATE {
+            depth -= 1;
+            if depth == 0 {
+                return Some(index);
+            }
+        }
+    }
+    None
+}
+
+/// Whether an LTR unit (`(…)`, `[…]`, or an isolate) follows at `index`.
+/// Sentence punctuation before such a unit stays inside the LTR sentence.
+fn follows_ltr_unit(chars: &[char], index: usize) -> bool {
+    match chars.get(index) {
+        Some(&ch) if is_isolate_start(ch) => isolate_end(chars, index)
+            .is_some_and(|close| !chars[index + 1..close].iter().any(|&ch| is_arabic_char(ch))),
+        Some(&ch) if ch == '(' || ch == '[' => {
+            matching_bracket(chars, index).is_some_and(|close| {
+                let group = &chars[index..=close];
+                !group.iter().any(|&ch| is_arabic_char(ch))
+                    && group.iter().any(|&ch| is_ltr_strong(ch))
+            })
+        }
+        _ => false,
+    }
+}
+
+fn is_sentence_punctuation(c: char) -> bool {
+    matches!(c, '.' | ',' | ';' | ':' | '!' | '?')
+}
+
+/// Pre-reverses embedded LTR units of one line. Bracketed units are reversed
+/// and their brackets swapped so the shaper's own RTL mirroring restores
+/// `(…)` / `[…]` instead of flipping them twice. Explicit LRI/FSI isolates are
+/// atomic, so shortcuts and counts never merge across a neutral separator.
 fn arabic_segment(segment: &str) -> String {
     let chars: Vec<char> = segment.chars().collect();
     let mut out = String::with_capacity(segment.len());
@@ -2718,6 +2769,30 @@ fn arabic_segment(segment: &str) -> String {
     while index < chars.len() {
         let c = chars[index];
         if is_arabic_char(c) || c == '\n' {
+            out.push(c);
+            index += 1;
+            continue;
+        }
+        if is_isolate_start(c) {
+            if let Some(close) = isolate_end(&chars, index) {
+                let inner: String = chars[index + 1..close].iter().collect();
+                out.push(c);
+                if c == LEFT_TO_RIGHT_ISOLATE || !inner.chars().any(is_arabic_char) {
+                    for ch in inner.chars().rev() {
+                        out.push(mirror_bracket(ch));
+                    }
+                } else {
+                    out.push_str(&arabic_segment(&inner));
+                }
+                out.push(POP_DIRECTIONAL_ISOLATE);
+                index = close + 1;
+                continue;
+            }
+            out.push(c);
+            index += 1;
+            continue;
+        }
+        if c == POP_DIRECTIONAL_ISOLATE {
             out.push(c);
             index += 1;
             continue;
@@ -2746,6 +2821,7 @@ fn arabic_segment(segment: &str) -> String {
             && !is_arabic_char(chars[index])
             && !is_bracket(chars[index])
             && chars[index] != '\n'
+            && !is_isolate_start(chars[index])
         {
             index += 1;
         }
@@ -2766,11 +2842,19 @@ fn arabic_segment(segment: &str) -> String {
         while right + 1 < chunk.len() && !chunk[right + 1].is_whitespace() {
             right += 1;
         }
+        // Sentence-final punctuation belongs to the RTL sentence unless another
+        // LTR unit continues the same LTR sentence right after this chunk.
+        let mut unit_end = right;
+        if !follows_ltr_unit(&chars, index) {
+            while unit_end > last && is_sentence_punctuation(chunk[unit_end]) {
+                unit_end -= 1;
+            }
+        }
         out.extend(&chunk[..left]);
-        for &ch in chunk[left..=right].iter().rev() {
+        for &ch in chunk[left..=unit_end].iter().rev() {
             out.push(ch);
         }
-        out.extend(&chunk[right + 1..]);
+        out.extend(&chunk[unit_end + 1..]);
     }
     out
 }
@@ -2778,31 +2862,48 @@ fn arabic_segment(segment: &str) -> String {
 /// Pre-reverses embedded LTR units of one line and forces RTL shaping with an
 /// Arabic letter mark (U+061C) when the line does not open with an Arabic word.
 /// egui shapes each `\n`-delimited paragraph separately, so every RTL line needs
-/// its own ALM; a line without Arabic is left untouched.
+/// its own ALM; a line without Arabic is left untouched. `·` separates clauses
+/// outside explicit Unicode isolates (LRI/FSI … PDI), so isolated shortcuts
+/// and count pairs stay atomic while clauses keep their RTL order.
 fn arabic_line(line: &str) -> String {
     if !line.chars().any(is_arabic_char) {
         return line.to_owned();
     }
     let mut out = String::with_capacity(line.len() + 3);
     if !first_alphabetic_is_arabic(line) {
-        out.push('\u{061C}');
+        out.push(ARABIC_LETTER_MARK);
     }
-    for (position, segment) in line.split('·').enumerate() {
-        if position > 0 {
-            out.push('·');
+    let mut depth = 0usize;
+    let mut start = 0usize;
+    let mut first_segment = true;
+    for (index, ch) in line.char_indices() {
+        if is_isolate_start(ch) {
+            depth += 1;
+        } else if ch == POP_DIRECTIONAL_ISOLATE {
+            depth = depth.saturating_sub(1);
+        } else if ch == '·' && depth == 0 {
+            if !first_segment {
+                out.push('·');
+            }
+            out.push_str(&arabic_segment(&line[start..index]));
+            start = index + ch.len_utf8();
+            first_segment = false;
         }
-        out.push_str(&arabic_segment(segment));
     }
+    if !first_segment {
+        out.push('·');
+    }
+    out.push_str(&arabic_segment(&line[start..]));
     out
 }
 
 /// egui lays out a whole shaped run left-to-right; for RTL-base text HarfBuzz
 /// reverses every character and mirrors brackets. Pre-reverse each embedded
-/// LTR unit (and mirror its paired brackets) per `·`-delimited segment so
-/// shortcut hints keep the right clause, then force RTL with an Arabic letter
-/// mark (U+061C) on each line that opens with a size/number/Latin word instead
-/// of an Arabic word. Lines are compensated independently because epaint splits
-/// paragraphs on `\n` before shaping and guesses direction per paragraph.
+/// LTR unit (and mirror its paired brackets) so shortcut hints keep the right
+/// clause, then force RTL with an Arabic letter mark (U+061C) on each line that
+/// opens with a size/number/Latin word instead of an Arabic word. Lines are
+/// compensated independently because epaint splits paragraphs on `\n` before
+/// shaping and guesses direction per paragraph.
 fn arabic_display(text: &str) -> String {
     if !text.chars().any(is_arabic_char) {
         return text.to_owned();
@@ -2850,6 +2951,16 @@ pub fn t(lang: UiLanguage, key: TextKey) -> &'static str {
 pub fn display_text(lang: UiLanguage, text: &str) -> String {
     if lang == UiLanguage::Ar {
         arabic_display(text)
+    } else {
+        text.to_owned()
+    }
+}
+
+/// Wraps a mixed-direction piece in a first-strong isolate for Arabic display
+/// composition so separators around it stay in the RTL sentence.
+pub fn isolate(lang: UiLanguage, text: &str) -> String {
+    if lang == UiLanguage::Ar {
+        format!("\u{2068}{text}\u{2069}")
     } else {
         text.to_owned()
     }
@@ -3278,15 +3389,31 @@ mod tests {
     }
 
     #[test]
-    fn arabic_display_compensates_dot_segments_independently() {
-        assert_eq!(
-            arabic_display("إعادة المسح باستخدام F5 · Ctrl+F للبحث"),
-            "إعادة المسح باستخدام 5F · F+lrtC للبحث"
+    fn arabic_display_keeps_count_pairs_and_isolated_shortcuts_atomic() {
+        // The isolated count pair stays one LTR unit, so the footer reads
+        // "3 · 6" instead of the reversed "6 · 3" (which looked like 6.3).
+        let footer = fill(
+            UiLanguage::Ar,
+            TextKey::BottomBarEnabledStartupItems,
+            &[("enabled", "3"), ("total", "6")],
         );
+        assert_eq!(footer, "تم تمكين \u{2066}6 · 3\u{2069} عنصر بدء التشغيل");
+        // Explicit LRI isolates keep each shortcut paired with its own clause.
+        let hint = t(UiLanguage::Ar, TextKey::BottomBarF5RescanCtrlFSearch);
         assert_eq!(
-            arabic_display("إعادة الفحص F5 · Ctrl+F للبحث"),
-            "إعادة الفحص 5F · F+lrtC للبحث"
+            hint,
+            "إعادة الفحص باستخدام \u{2066}5F\u{2069} · \u{2066}F+lrtC\u{2069} للبحث"
         );
+        let rows = laid_out_rows(hint, 6_000.0);
+        assert_eq!(rows.len(), 1);
+        let visual: String = rows[0].iter().collect();
+        let ctrl = visual.find("Ctrl+F").expect("Ctrl+F");
+        let f5 = visual.find("F5").expect("F5");
+        assert!(
+            ctrl < f5,
+            "RTL reading must meet F5 (rescan) before Ctrl+F: {visual:?}"
+        );
+        assert!(visual.contains("Ctrl+F · F5"), "{visual:?}");
     }
 
     fn laid_out_rows(text: &str, wrap_width: f32) -> Vec<Vec<char>> {
@@ -3325,17 +3452,22 @@ mod tests {
         assert_eq!(exit, "خروج 1603");
         let banner = format!(
             "{} — {} — {}",
-            "Northwind Weather", exit, "A fatal error occurred during removal. (0x643)"
+            isolate(UiLanguage::Ar, "Northwind Weather"),
+            exit,
+            isolate(
+                UiLanguage::Ar,
+                "A fatal error occurred during removal. (0x643)"
+            )
         );
         let shown = display_text(UiLanguage::Ar, &banner);
         assert_eq!(
             shown,
-            "\u{061C}rehtaeW dniwhtroN — خروج .lavomer gnirud derrucco rorre lataf A — 3061 (346x0)"
+            "\u{061C}\u{2068}rehtaeW dniwhtroN\u{2069} — خروج 3061 — \u{2068}(346x0) .lavomer gnirud derrucco rorre lataf A\u{2069}"
         );
 
         // epaint glyph order is visual left-to-right: the name is rightmost
         // (RTL reading starts there), the message is leftmost, and the exit
-        // phrase reads خروج 1603 right-to-left instead of 3061 جورخ.
+        // phrase keeps its code next to the label and its parenthetical intact.
         let rows = laid_out_rows(&shown, 6_000.0);
         assert_eq!(rows.len(), 1);
         let visual: String = rows[0].iter().collect();
@@ -3344,9 +3476,9 @@ mod tests {
             visual.contains("A fatal error occurred during removal."),
             "{visual:?}"
         );
-        let digits = visual.find("1603").expect("exit code");
-        let word = visual.find("جورخ").expect("exit label");
-        assert!(digits < word, "{visual:?}");
+        assert!(visual.contains("1603 جورخ"), "{visual:?}");
+        assert!(visual.contains("removal. )0x643("), "{visual:?}");
+        assert!(!visual.contains(")0x643( 1603"), "{visual:?}");
         assert!(!visual.contains("3061"), "{visual:?}");
     }
 
@@ -3381,6 +3513,68 @@ mod tests {
             "عربي\n\u{061C}dniwhtroN — خروج"
         );
         assert_eq!(arabic_display("عربي\nEnglish\n"), "عربي\nEnglish\n");
+    }
+
+    #[test]
+    fn arabic_startup_footer_and_size_punctuation_render_in_rtl_order() {
+        let footer = fill(
+            UiLanguage::Ar,
+            TextKey::BottomBarEnabledStartupItems,
+            &[("enabled", "3"), ("total", "6")],
+        );
+        let rows = laid_out_rows(&footer, 6_000.0);
+        assert_eq!(rows.len(), 1);
+        let visual: String = rows[0].iter().collect();
+        assert!(visual.contains("3 · 6"), "{visual:?}");
+        assert!(!visual.contains("6 · 3"), "{visual:?}");
+
+        let selected = fill(
+            UiLanguage::Ar,
+            TextKey::WizardLeftoversLogicalSizeSelected,
+            &[("0", "175.8 MB")],
+        );
+        let rows = laid_out_rows(&selected, 6_000.0);
+        assert_eq!(rows.len(), 1);
+        let visual: String = rows[0].iter().collect();
+        assert!(visual.starts_with(".175.8 MB"), "{visual:?}");
+        assert!(!visual.contains("BM 8.571"), "{visual:?}");
+
+        // Clauses separated by `·` outside isolates keep their RTL order.
+        let summary = format!(
+            "{}{}{}",
+            fill_raw(
+                UiLanguage::Ar,
+                TextKey::WizardLeftoversOfSelected,
+                &[("count", "1"), ("total", "1")],
+            ),
+            " · 175.8 MB",
+            fill_raw(
+                UiLanguage::Ar,
+                TextKey::WizardLeftoversUnavailable,
+                &[("unavailable", "1")],
+            ),
+        );
+        assert_eq!(
+            display_text(UiLanguage::Ar, &summary),
+            "تم تحديد 1 من 1 · BM 8.571 · غير متاح: 1"
+        );
+    }
+
+    #[test]
+    fn arabic_wording_catches_stay_fixed() {
+        assert_eq!(raw_t(UiLanguage::Ar, TextKey::CommonTheme), "السمة");
+        assert_eq!(raw_t(UiLanguage::Ar, TextKey::SettingsAppearance), "المظهر");
+        assert_eq!(raw_t(UiLanguage::Ar, TextKey::StartupStateRun), "Run");
+        assert_eq!(
+            raw_t(UiLanguage::Ar, TextKey::StartupInspectorMachineEveryUser),
+            "الجهاز — لكل مستخدم"
+        );
+        for &key in ALL_KEYS {
+            let text = raw_t(UiLanguage::Ar, key);
+            assert!(!text.contains("(عمليات)"), "{key:?}: {text}");
+            assert!(!text.contains("الآلة"), "{key:?}: {text}");
+            assert!(!text.contains("ممكّن"), "{key:?}: {text}");
+        }
     }
 
     #[test]
