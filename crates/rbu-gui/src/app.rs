@@ -79,6 +79,14 @@ pub struct RbuApp {
     engine_ready: bool,
     elevated: bool,
     warnings: Vec<String>,
+    /// Corrupt settings recovery prompt state. Only malformed JSON is
+    /// marked recoverable; newer schemas and unreadable files stay refused.
+    settings_recoverable: bool,
+    settings_recovery_armed: bool,
+    settings_warning: Option<String>,
+    /// Corrupt history recovery prompt confirmation state.
+    history_recovery_armed: bool,
+    history_warning: Option<String>,
     provider_failures: Vec<ProviderFailure>,
     status: Option<StatusMessage>,
     startup: StartupUiState,
@@ -508,6 +516,11 @@ impl RbuApp {
             worker_lost: false,
             elevated: false,
             warnings: Vec::new(),
+            settings_recoverable: false,
+            settings_recovery_armed: false,
+            settings_warning: None,
+            history_recovery_armed: false,
+            history_warning: None,
             provider_failures: Vec::new(),
             status: launch_error.map(|text| StatusMessage {
                 text,

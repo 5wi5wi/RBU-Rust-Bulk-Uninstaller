@@ -161,6 +161,11 @@ pub const BACKUPS_DIR_NAME: &str = "backups";
 /// cleanup never touches it; `All` removes it with the rest of `rbu\` like
 /// backups and history.
 pub const QUARANTINE_DIR_NAME: &str = "quarantine";
+/// `%ProgramData%\RBU-Recovery-v1`: administrator-only recovery storage.
+/// It is outside both `self-clean --all` and the per-user `/PURGEDATA` scope;
+/// remove a selected machine batch explicitly with
+/// `rbu quarantine purge BATCH_ID --machine --yes`.
+pub const MACHINE_RECOVERY_DIR_NAME: &str = "RBU-Recovery-v1";
 pub const UPDATE_TEMP_PREFIX: &str = "rbu-update-";
 pub const UPDATE_APPLY_PREFIX: &str = "apply-";
 pub const RESTART_HANDOFF_PREFIX: &str = "restart-";
@@ -268,6 +273,16 @@ pub fn quarantine_root_in(local_appdata: &Path) -> PathBuf {
 /// `%LOCALAPPDATA%\rbu\quarantine`, home of unified quarantine batches.
 pub fn quarantine_root() -> Option<PathBuf> {
     rbu_local_dir().map(|root| root.join(QUARANTINE_DIR_NAME))
+}
+
+/// `%ProgramData%\RBU-Recovery-v1` for an explicit ProgramData base.
+pub fn machine_recovery_root_in(program_data: &Path) -> PathBuf {
+    program_data.join(MACHINE_RECOVERY_DIR_NAME)
+}
+
+/// `%ProgramData%\RBU-Recovery-v1\<SID>` for an explicit ProgramData base.
+pub fn machine_recovery_sid_root_in(program_data: &Path, sid: &str) -> PathBuf {
+    machine_recovery_root_in(program_data).join(sid)
 }
 
 /// `%LOCALAPPDATA%\rbu\sig-cache.v2` for an explicit `%LOCALAPPDATA%` base.
@@ -896,6 +911,28 @@ mod tests {
         assert!(is_legacy_update_temp_entry("rbu-update-old"));
         assert!(!is_legacy_update_temp_entry("apply-1234-abcd.ps1"));
         assert!(!is_legacy_update_temp_entry("rbu-update-"));
+    }
+
+    #[test]
+    fn machine_recovery_root_stays_outside_per_user_self_clean_scope() {
+        let program_data = Path::new(r"C:\ProgramData");
+        assert_eq!(
+            machine_recovery_root_in(program_data),
+            Path::new(r"C:\ProgramData\RBU-Recovery-v1")
+        );
+        assert_eq!(
+            machine_recovery_sid_root_in(program_data, "S-1-5-21-1"),
+            Path::new(r"C:\ProgramData\RBU-Recovery-v1\S-1-5-21-1")
+        );
+        let roots = roots();
+        let report = roots.roots.cleanup(CleanupMode::All, true);
+        assert!(
+            report
+                .entries
+                .iter()
+                .all(|entry| !entry.path.to_string_lossy().contains("RBU-Recovery")),
+            "per-user self-clean must never target the machine recovery store"
+        );
     }
 
     #[test]

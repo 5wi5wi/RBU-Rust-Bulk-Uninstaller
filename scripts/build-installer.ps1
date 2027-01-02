@@ -10,6 +10,16 @@ param(
 
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
+$signScript = (Join-Path $PSScriptRoot 'sign-release.ps1')
+$requireSignature = ($env:REQUIRE_SIGNATURE -eq 'true')
+$canSign = [bool]($env:RBU_SIGNING_PFX -and $env:RUNNER_ENVIRONMENT -eq 'github-hosted' -and $env:GITHUB_REF_TYPE -eq 'tag')
+if ($requireSignature -and -not $canSign) {
+    if (-not $env:RBU_SIGNING_PFX) {
+        throw 'Missing required code signing certificate (REQUIRE_SIGNATURE=true)'
+    }
+    throw 'REQUIRE_SIGNATURE=true requires a github-hosted tag build to sign the installer'
+}
+
 Push-Location $root
 try {
     . (Join-Path $PSScriptRoot 'package-common.ps1')
@@ -49,10 +59,9 @@ try {
             "/DOutputDir=$out",
             "/DOutputBaseFilename=$baseName"
         )
-        if ($env:RBU_SIGNING_PFX -and $env:RUNNER_ENVIRONMENT -eq 'github-hosted' -and $env:GITHUB_REF_TYPE -eq 'tag') {
-            $signScript = (Join-Path $PSScriptRoot 'sign-release.ps1')
+        if ($canSign) {
             $isccArgs += '/DSignTool=rbu'
-            $isccArgs += "/Srbu=pwsh -NoProfile -File `"$signScript`" -Files `$f"
+            $isccArgs += "/Srbu=pwsh -NoProfile -File `$q$signScript`$q -Files `$f"
         }
         $isccArgs += (Join-Path $root 'installer\rbu.iss')
         & $iscc @isccArgs
@@ -68,6 +77,9 @@ try {
     $info = [Diagnostics.FileVersionInfo]::GetVersionInfo($installer)
     if ((@($info.FileMajorPart,$info.FileMinorPart,$info.FileBuildPart,$info.FilePrivatePart) -join '.') -ne "$Version.0") {
         throw "Incorrect setup version for $installer"
+    }
+    if ($canSign) {
+        & $signScript -VerifyOnly -Files @($installer)
     }
     Write-Host "Wrote $installer"
 } finally {

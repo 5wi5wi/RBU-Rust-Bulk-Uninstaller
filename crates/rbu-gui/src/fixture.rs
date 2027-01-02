@@ -273,6 +273,7 @@ fn startup_entry(
         command: command.to_owned(),
         launch_path: Some(PathBuf::from(launch_path)),
         missing_target: missing.then(|| PathBuf::from(launch_path)),
+        task_xml_sha256: None,
         source,
         scope,
         enabled,

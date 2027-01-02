@@ -24,7 +24,7 @@ use windows::Win32::UI::Shell::{
     COPYENGINE_E_RECYCLE_SIZE_TOO_BIG, KF_FLAG_DEFAULT, SIGDN_FILESYSPATH, TSF_NORMAL,
 };
 
-use crate::com::with_sta;
+use crate::com::with_sta_mutation;
 use crate::error::Win32Error;
 
 #[derive(Debug, Default, Clone, Copy)]
@@ -54,12 +54,14 @@ impl FileRemover for Win32FileRemover {
     fn remove(&self, path: &Path, mode: DeleteMode) -> Result<RemoveOutcome, RemoveError> {
         match mode {
             DeleteMode::Permanent => remove_permanent(path),
-            DeleteMode::RecycleBin => {
-                let owned = path.to_path_buf();
-                with_sta(move || recycle(&owned)).map_err(recycle_failure)
-            }
+            DeleteMode::RecycleBin => recycle_removal(path),
         }
     }
+}
+
+fn recycle_removal(path: &Path) -> Result<RemoveOutcome, RemoveError> {
+    let owned = path.to_path_buf();
+    with_sta_mutation(move || recycle(&owned)).map_err(recycle_failure)
 }
 
 fn recycle_failure(error: Win32Error) -> RemoveError {

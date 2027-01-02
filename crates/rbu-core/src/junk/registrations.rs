@@ -32,6 +32,7 @@ struct CuratedValue {
     review: bool,
     reason: String,
     app_registry_key: Option<RegistryKey>,
+    install_key: String,
     evidence: CuratedRegistryEvidence,
 }
 
@@ -164,6 +165,7 @@ impl Registration {
         key: RegistryKey,
         value: RegistryValue,
         install_dir: PathBuf,
+        install_key: String,
         exact: bool,
         review: bool,
         reason: String,
@@ -183,6 +185,7 @@ impl Registration {
                 review,
                 reason,
                 app_registry_key: app.registry_key.clone(),
+                install_key,
                 evidence,
             }),
         )
@@ -376,6 +379,7 @@ impl Registration {
                             reader,
                             curated.app_registry_key.as_ref(),
                             &base,
+                            Some(&curated.install_key),
                         )
                         .map_err(|error| error.to_string());
                     }

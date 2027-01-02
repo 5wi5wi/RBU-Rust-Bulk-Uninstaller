@@ -4,6 +4,7 @@
 mod backup;
 mod folder;
 mod registry;
+pub(crate) use registry::expected_startup_key;
 mod targets;
 mod tasks;
 
@@ -41,6 +42,24 @@ fn local_file_exists(path: &Path) -> Option<bool> {
 /// Access errors and non-local paths do not prove a startup target is absent.
 pub fn confirmed_missing(path: &Path) -> bool {
     local_file_exists(path) == Some(false)
+}
+
+pub(crate) const STARTUP_SCOPE_PRIVILEGE_ERROR: &str =
+    "Delete machine startup entries as administrator and user entries without elevation.";
+
+fn scope_privilege_matches(scope: StartupScope, elevated: bool) -> bool {
+    elevated == (scope == StartupScope::Machine)
+}
+
+/// Machine startup entries (HKLM Run keys, common Startup folder and machine
+/// tasks) require elevation; user entries must be handled without elevation.
+/// Preview and execution both call this check.
+pub(crate) fn check_scope_privilege(scope: StartupScope) -> Result<(), String> {
+    if scope_privilege_matches(scope, crate::recovery::elevated()) {
+        Ok(())
+    } else {
+        Err(STARTUP_SCOPE_PRIVILEGE_ERROR.into())
+    }
 }
 
 /// Re-evaluate the target after its startup entry is gone. A new
@@ -120,6 +139,17 @@ impl StartupStore for Win32StartupStore {
         }
     }
 
+    fn validate_delete(&self, entry: &StartupEntry) -> Result<(), StartupError> {
+        check_scope_privilege(entry.scope).map_err(|message| StartupError::new(0, message))?;
+        match entry.source {
+            rbu_core::StartupSource::Run | rbu_core::StartupSource::RunOnce => {
+                self.registry.validate(entry)
+            }
+            rbu_core::StartupSource::StartupFolder => self.folders.validate(entry),
+            rbu_core::StartupSource::ScheduledTask => self.tasks.validate(entry),
+        }
+    }
+
     fn delete(&self, entry: &StartupEntry) -> Result<(), StartupError> {
         let root = self
             .backup_root
@@ -145,6 +175,7 @@ pub fn capture_startup_artifact(
     entry: &StartupEntry,
     dest_dir: &Path,
 ) -> Result<StartupCapture, String> {
+    check_scope_privilege(entry.scope)?;
     let metadata = fs::symlink_metadata(dest_dir)
         .map_err(|error| format!("startup capture directory is unavailable: {error}"))?;
     if !metadata.is_dir() || metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0 {
@@ -265,10 +296,26 @@ pub fn restore_startup_folder_artifact(
     file: &VerifiedBackupFile,
     original_path: &Path,
 ) -> Result<(), PlatformRestoreError> {
-    let allowed: Vec<&Path> = [paths.startup_user.as_deref()]
-        .into_iter()
-        .flatten()
-        .collect();
+    let allowed: Vec<&Path> = if crate::recovery::elevated() {
+        let common = paths.startup_common.as_deref().ok_or_else(|| {
+            PlatformRestoreError::new(
+                RestoreErrorReason::UnsafePath,
+                "machine Startup folder is unavailable",
+            )
+        })?;
+        if !crate::permissions::protected_chain(common) {
+            return Err(PlatformRestoreError::new(
+                RestoreErrorReason::UnsafePath,
+                "machine Startup folder is not protected against untrusted writers",
+            ));
+        }
+        vec![common]
+    } else {
+        [paths.startup_user.as_deref()]
+            .into_iter()
+            .flatten()
+            .collect()
+    };
     restore_startup_folder_in(file, original_path, &allowed)
 }
 
@@ -580,6 +627,15 @@ mod tests {
 <Task><Principals><Principal id="Author"><UserId>S-1-5-18</UserId></Principal></Principals></Task>"#;
     const USER_TASK: &str = r#"<?xml version="1.0"?>
 <Task><Principals><Principal id="Author"><UserId>DOMAIN\azizm</UserId></Principal></Principals></Task>"#;
+
+    #[test]
+    fn scope_privilege_requires_elevation_for_machine_and_none_for_user() {
+        use super::scope_privilege_matches;
+        assert!(scope_privilege_matches(StartupScope::User, false));
+        assert!(!scope_privilege_matches(StartupScope::User, true));
+        assert!(scope_privilege_matches(StartupScope::Machine, true));
+        assert!(!scope_privilege_matches(StartupScope::Machine, false));
+    }
 
     #[test]
     fn scope_reuses_the_startup_listing_principal_rules() {

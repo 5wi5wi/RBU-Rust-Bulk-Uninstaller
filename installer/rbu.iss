@@ -730,12 +730,12 @@ begin
   if IsAdminInstallMode then
   begin
     ReconcilePath(HKLM, EnvironmentKeyHKLM, False);
-    Log('Machine uninstall leaves per-user RBU data and shell settings intact');
+    Log('Machine uninstall leaves per-user RBU data and shell settings intact; machine recovery data under ProgramData is not removed automatically');
     Exit;
   end;
   if IsAdmin then
   begin
-    Log('Elevated uninstall skipped profile cleanup and user PATH changes');
+    Log('Elevated uninstall skipped profile cleanup and user PATH changes; machine recovery data under ProgramData requires explicit quarantine purge --machine');
     Exit;
   end;
   ReconcilePath(HKCU, EnvironmentKeyHKCU, False);
@@ -761,13 +761,18 @@ begin
     if MsgBox(
       'Also remove RBU saved user data?' + #13#10#13#10 +
       'This removes configuration, notes, tags, hidden and protected lists, ' +
-      'uninstall history, logs, quarantine batches, and .reg backups.' + #13#10#13#10 +
+      'uninstall history, logs, per-user quarantine batches, and .reg backups ' +
+      'in this Windows profile. Machine recovery data under ' +
+      '%ProgramData%\RBU-Recovery-v1 is not removed; delete selected batches ' +
+      'with "rbu quarantine purge BATCH_ID --machine --yes" from an elevated session.' + #13#10#13#10 +
       'Choose No to keep this data for a future reinstall.',
       mbConfirmation, MB_YESNO or MB_DEFBUTTON2) = IDYES then
       PurgeData := True;
   end;
 
   CleanupRuntimeLeftovers;
+  // /PURGEDATA removes only this user's profile data. Machine recovery
+  // batches stay until an elevated "rbu quarantine purge --machine --yes".
   if PurgeData then
   begin
     if not IsReparsePoint(RoamingRoot) then

@@ -112,6 +112,7 @@ pub(super) fn collect(
                                 reader,
                                 context.app.registry_key.as_ref(),
                                 &base,
+                                Some(context.install_key.key()),
                             ) {
                                 Ok(true) => (true, false),
                                 Ok(false) => continue,
@@ -130,6 +131,7 @@ pub(super) fn collect(
                         root_key.clone(),
                         value.clone(),
                         context.install_dir.clone(),
+                        context.install_key.key().to_owned(),
                         exact,
                         review,
                         reason,

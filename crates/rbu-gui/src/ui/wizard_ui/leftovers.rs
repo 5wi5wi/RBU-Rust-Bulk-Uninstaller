@@ -508,6 +508,18 @@ pub(super) fn show(
         return;
     }
 
+    if elevated && wizard.options.quarantine_leftovers {
+        notice(
+            ui,
+            Tone::Warning,
+            i18n::t(
+                lang,
+                TextKey::WizardLeftoversElevatedCleanupUsesAdministratorRecovery,
+            ),
+        );
+        ui.add_space(8.0);
+    }
+
     let registry_count = wizard
         .leftovers
         .iter()
@@ -2494,6 +2506,40 @@ mod tests {
             } => assert!(delete_on_reboot),
             _ => panic!("unexpected command"),
         }
+    }
+
+    #[test]
+    fn elevated_leftover_review_explains_administrator_recovery_store_before_cleaning() {
+        let ctx = context();
+        let (commands, _received) = mpsc::channel();
+        let mut wizard = leftover_wizard(vec![path_candidate(
+            "junk:good",
+            r"C:\Program Files\Good",
+            ConfidenceLevel::Good,
+            false,
+        )]);
+        let painted = |output: &FullOutput| {
+            texts(&output.shapes)
+                .into_iter()
+                .map(|(text, _)| text)
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+
+        let elevated = render_with_elevation(&ctx, &mut wizard, &commands, true);
+        let text = painted(&elevated);
+        assert!(
+            text.contains("Running as administrator")
+                && text.contains("%ProgramData%\\RBU-Recovery-v1\\<SID>")
+                && text.contains("same Windows account"),
+            "elevated leftover review must explain recovery mode: {text}"
+        );
+
+        let unelevated = render_with_elevation(&ctx, &mut wizard, &commands, false);
+        assert!(
+            !painted(&unelevated).contains("administrator-only recovery store"),
+            "the elevated notice must not appear in a normal session"
+        );
     }
 
     #[test]

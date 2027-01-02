@@ -219,6 +219,25 @@ impl PreparedSearchFields {
     }
 }
 
+/// Fold one character identically for both haystacks and queries.
+///
+/// Greek final sigma (`ς`, U+03C2) folds to standard sigma (`σ`, U+03C3) so
+/// `Σ`, `σ`, and `ς` match consistently regardless of word position or prefix
+/// truncation.
+fn fold_char(ch: char) -> std::char::ToLowercase {
+    let normalized = if ch == '\u{03C2}' { '\u{03C3}' } else { ch };
+    normalized.to_lowercase()
+}
+
+fn fold_string(text: &str) -> String {
+    if text.is_ascii() {
+        return text.to_ascii_lowercase();
+    }
+    let mut folded = String::with_capacity(text.len());
+    folded.extend(text.chars().flat_map(fold_char));
+    folded
+}
+
 fn push_lowercase(buffer: &mut String, text: &str) -> Range<usize> {
     let start = buffer.len();
     if text.is_ascii() {
@@ -226,7 +245,7 @@ fn push_lowercase(buffer: &mut String, text: &str) -> Range<usize> {
             buffer.push(byte.to_ascii_lowercase() as char);
         }
     } else {
-        buffer.extend(text.chars().flat_map(char::to_lowercase));
+        buffer.extend(text.chars().flat_map(fold_char));
     }
     let end = buffer.len();
     buffer.push('\n');
@@ -458,7 +477,7 @@ fn lowercase_with_byte_map(text: &str) -> (String, Vec<(usize, usize)>) {
     let mut map: Vec<(usize, usize)> = Vec::with_capacity(text.len());
     for (start, ch) in text.char_indices() {
         let end = start + ch.len_utf8();
-        for lowered in ch.to_lowercase() {
+        for lowered in fold_char(ch) {
             let lowered_start = lower.len();
             lower.push(lowered);
             for _ in lowered_start..lower.len() {
@@ -561,23 +580,20 @@ fn is_subsequence(text: &str, needle: &str) -> bool {
 fn compile_contains(trimmed: &str, field: SearchField) -> Matcher {
     match field {
         SearchField::Any => {
-            let terms = trimmed
-                .split_whitespace()
-                .map(|term| term.to_lowercase())
-                .collect();
+            let terms = trimmed.split_whitespace().map(fold_string).collect();
             Matcher::ContainsAny {
                 terms,
-                needle: trimmed.to_lowercase(),
+                needle: fold_string(trimmed),
             }
         }
         _ => Matcher::ContainsField {
-            needle: trimmed.to_lowercase(),
+            needle: fold_string(trimmed),
         },
     }
 }
 
 fn compile_exact(trimmed: &str, field: SearchField) -> Matcher {
-    let needle = trimmed.to_lowercase();
+    let needle = fold_string(trimmed);
     match field {
         SearchField::Any => Matcher::ExactAny { needle },
         _ => Matcher::ExactField { needle },
@@ -1195,6 +1211,47 @@ mod tests {
         assert_eq!(
             query.highlight_ranges(SearchField::Name, "Äpfel"),
             vec![0..3]
+        );
+    }
+
+    #[test]
+    fn v28_greek_final_sigma_matches_original_and_folded_queries() {
+        let upper_app = AppEntry::new("greek-upper", "ΟΔΥΣΣΕΥΣ", AppSource::Registry);
+        let lower_app = AppEntry::new("greek-lower", "Οδυσσευς", AppSource::Registry);
+
+        for needle in ["ΟΔΥΣΣΕΥΣ", "οδυσσευς", "οδυσσευσ"] {
+            for mode in [SearchMode::Contains, SearchMode::Exact] {
+                for field in [SearchField::Any, SearchField::Name] {
+                    let query = parse(needle, field, mode, false);
+                    assert!(
+                        query.matches(&upper_app, None, None, "Registry"),
+                        "{needle:?} ({mode:?}, {field:?}) must match ΟΔΥΣΣΕΥΣ"
+                    );
+                    assert!(
+                        query.matches(&lower_app, None, None, "Registry"),
+                        "{needle:?} ({mode:?}, {field:?}) must match Οδυσσευς"
+                    );
+                    assert_eq!(
+                        query.highlight_ranges(SearchField::Name, &upper_app.display_name),
+                        vec![0..upper_app.display_name.len()],
+                        "{needle:?} ({mode:?}) highlight on ΟΔΥΣΣΕΥΣ"
+                    );
+                    assert_eq!(
+                        query.highlight_ranges(SearchField::Name, &lower_app.display_name),
+                        vec![0..lower_app.display_name.len()],
+                        "{needle:?} ({mode:?}) highlight on Οδυσσευς"
+                    );
+                }
+            }
+        }
+
+        // Prefix ending in uppercase sigma must still match non-final sigma.
+        let prefix = parse("ΟΔΥΣΣ", SearchField::Name, SearchMode::Contains, false);
+        assert!(prefix.matches(&upper_app, None, None, "Registry"));
+        assert!(prefix.matches(&lower_app, None, None, "Registry"));
+        assert_eq!(
+            prefix.highlight_ranges(SearchField::Name, &upper_app.display_name),
+            vec![0.."ΟΔΥΣΣ".len()]
         );
     }
 }

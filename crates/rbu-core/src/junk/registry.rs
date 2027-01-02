@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use crate::junk::model::{JunkFailure, JunkKind, JunkScanDepth, ScanWarningReason};
 use crate::junk::paths::name_variants;
 use crate::model::AppEntry;
-use crate::ports::{RegistryHive, RegistryKey, RegistryReader, RegistryView};
+use crate::ports::{RegistryError, RegistryHive, RegistryKey, RegistryReader, RegistryView};
 use crate::safety::RegistryRole;
 use crate::util::{
     exe_path_from_command, expand_env_vars, is_publisher_name, normalize_name_key,
@@ -68,7 +68,39 @@ pub(super) fn collect(
             depth == JunkScanDepth::Safe,
         );
     }
+    found.retain(|scanned| {
+        if scanned.kind != JunkKind::AppRegistryKey
+            || !crate::safety::is_direct_software_child(&scanned.key.path)
+        {
+            return true;
+        }
+        match key_is_empty(reader, &scanned.key) {
+            Ok(true) => true,
+            Ok(false) => false,
+            Err(error) => {
+                failures.push(JunkFailure::warning(
+                    registry_scope(scanned.key.hive),
+                    scanned.key.path.clone(),
+                    registry_reason(&error),
+                    error.to_string(),
+                ));
+                false
+            }
+        }
+    });
     found
+}
+
+/// A direct `Software\<app>` child can only be removed by `delete_empty_key`,
+/// so discovery offers it only while it has no values and no subkeys.
+pub(super) fn key_is_empty(
+    reader: &dyn RegistryReader,
+    key: &RegistryKey,
+) -> Result<bool, RegistryError> {
+    if !reader.subkeys(key)?.is_empty() {
+        return Ok(false);
+    }
+    Ok(reader.values(key)?.is_empty())
 }
 
 struct AppKeyRoot {
@@ -316,6 +348,54 @@ mod tests {
         assert!(keys.contains(&uninstall));
         assert!(keys.contains(&app_key));
         assert!(failures.is_empty());
+    }
+
+    #[test]
+    fn direct_software_child_candidates_must_be_empty() {
+        let mut app = AppEntry::new("a", "Acme Editor", AppSource::Registry);
+        app.publisher = None;
+        let key = RegistryKey::new(
+            RegistryHive::Hkcu,
+            RegistryView::Native64,
+            r"Software\Acme Editor",
+        );
+        let empty = MockRegistry::new().with_key(key.clone(), vec![]);
+        let mut failures = Vec::new();
+        let found = collect(
+            &empty,
+            std::slice::from_ref(&app),
+            &mut failures,
+            JunkScanDepth::Moderate,
+        );
+        assert!(failures.is_empty());
+        assert!(found.iter().any(|candidate| candidate.key == key));
+
+        let with_value =
+            MockRegistry::new().with_key(key.clone(), vec![string_value("Setting", "1")]);
+        let found = collect(
+            &with_value,
+            std::slice::from_ref(&app),
+            &mut Vec::new(),
+            JunkScanDepth::Moderate,
+        );
+        assert!(
+            !found.iter().any(|candidate| candidate.key == key),
+            "a direct Software key with values must not be offered"
+        );
+
+        let with_child = MockRegistry::new()
+            .with_key(key.clone(), vec![])
+            .with_key(key.child("Child"), vec![]);
+        let found = collect(
+            &with_child,
+            std::slice::from_ref(&app),
+            &mut Vec::new(),
+            JunkScanDepth::Moderate,
+        );
+        assert!(
+            !found.iter().any(|candidate| candidate.key == key),
+            "a direct Software key with subkeys must not be offered"
+        );
     }
 
     #[test]

@@ -1454,7 +1454,7 @@ mod tests {
         fn import_startup_registry(
             &self,
             _file: &crate::junk::VerifiedBackupFile,
-            _view: u32,
+            _backup: &crate::quarantine::StartupBackupRef,
         ) -> Result<(), PlatformRestoreError> {
             Err(PlatformRestoreError::platform("unused"))
         }

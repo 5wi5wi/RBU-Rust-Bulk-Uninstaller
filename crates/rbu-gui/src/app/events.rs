@@ -103,6 +103,8 @@ impl RbuApp {
                     state_path,
                     warnings,
                     elevated,
+                    settings_recoverable,
+                    settings_warning,
                 } => {
                     // The persisted UI state was applied by the constructor, so
                     // edits made before this event arrived survive untouched;
@@ -114,6 +116,9 @@ impl RbuApp {
                         self.warn_once(warning);
                     }
                     self.elevated = elevated;
+                    self.settings_recoverable = settings_recoverable;
+                    self.settings_warning = settings_warning;
+                    self.settings_recovery_armed = false;
                     self.engine_ready = true;
                     if let Some(restore) = &self.pending_restore {
                         restart::apply_pre_scan(
@@ -261,17 +266,74 @@ impl RbuApp {
                     // its warning to the banner, later reloads stay silent.
                     let initial = self.history.is_none();
                     let warning = history.warning().map(str::to_owned);
+                    let recoverable = history.recoverable();
+                    let previous_warning = self.history_warning.take();
                     self.history = Some(history);
                     if initial {
-                        if let Some(warning) = warning {
-                            self.warn_once(warning);
+                        if let Some(warning) = &warning {
+                            self.warn_once(warning.clone());
                         }
                     }
+                    if recoverable {
+                        if let Some(warning) = warning {
+                            self.history_warning = Some(warning);
+                        }
+                    } else if let Some(old) = previous_warning {
+                        self.warnings.retain(|existing| existing != &old);
+                    }
+                    self.history_recovery_armed = false;
                     // A reloaded file starts at generation zero again, so the
                     // filter memo must not trust its old fingerprint.
                     self.history_ui.invalidate_view();
                     if let Some(history) = self.history.as_ref() {
                         self.history_ui.install_cache(history, backups, quarantines);
+                    }
+                }
+                GuiEvent::SettingsRecovered(result) => {
+                    self.settings_recovery_armed = false;
+                    match result {
+                        Ok(path) => {
+                            self.settings_recoverable = false;
+                            if let Some(warning) = self.settings_warning.take() {
+                                self.warnings.retain(|existing| existing != &warning);
+                            }
+                            self.settings_dirty = false;
+                            self.set_status(i18n::fill(
+                                self.language,
+                                TextKey::ViewsSettingsRecovered,
+                                &[("path", &path.display().to_string())],
+                            ));
+                        }
+                        Err(error) => {
+                            self.settings_recoverable = false;
+                            self.set_error(i18n::fill(
+                                self.language,
+                                TextKey::ViewsSettingsRecoveryFailed,
+                                &[("error", &error)],
+                            ));
+                        }
+                    }
+                }
+                GuiEvent::HistoryRecovered(result) => {
+                    self.history_recovery_armed = false;
+                    match result {
+                        Ok(path) => {
+                            if let Some(warning) = self.history_warning.take() {
+                                self.warnings.retain(|existing| existing != &warning);
+                            }
+                            self.set_status(i18n::fill(
+                                self.language,
+                                TextKey::ViewsHistoryRecovered,
+                                &[("path", &path.display().to_string())],
+                            ));
+                        }
+                        Err(error) => {
+                            self.set_error(i18n::fill(
+                                self.language,
+                                TextKey::ViewsHistoryRecoveryFailed,
+                                &[("error", &error)],
+                            ));
+                        }
                     }
                 }
                 GuiEvent::UninstallerPaths(paths) => {
@@ -979,6 +1041,11 @@ mod tests {
             worker_lost: false,
             elevated: false,
             warnings: Vec::new(),
+            settings_recoverable: false,
+            settings_recovery_armed: false,
+            settings_warning: None,
+            history_recovery_armed: false,
+            history_warning: None,
             provider_failures: Vec::new(),
             status: None,
             startup: Default::default(),
@@ -1175,6 +1242,8 @@ mod tests {
                 state_path: dir.path().join("gui-state.json"),
                 warnings: vec!["heads up".to_owned()],
                 elevated: true,
+                settings_recoverable: false,
+                settings_warning: None,
             })
             .unwrap();
         app.drain_events(&ctx);
@@ -1187,6 +1256,155 @@ mod tests {
         assert!(app.model.filters.unsigned_only);
         assert_eq!(app.model.sort.key, SortKey::Size);
         assert!(!app.show_treemap);
+    }
+
+    #[test]
+    fn settings_recovery_consent_cancel_and_backup_flow() {
+        use crate::app::views::RecoveryAction;
+        let ctx = egui::Context::default();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("gui-state.json");
+        std::fs::write(&path, b"{not valid json").unwrap();
+        let (mut app, event_tx, command_rx) = test_app_with_commands(&ctx);
+        let warning = "Could not parse GUI settings".to_owned();
+        event_tx
+            .send(GuiEvent::Ready {
+                state_path: path.clone(),
+                warnings: vec![warning.clone()],
+                elevated: false,
+                settings_recoverable: true,
+                settings_warning: Some(warning.clone()),
+            })
+            .unwrap();
+        app.drain_events(&ctx);
+        assert!(app.settings_recoverable);
+        assert_eq!(app.warnings, vec![warning.clone()]);
+
+        // Consent: arming alone sends nothing and Cancel keeps the original.
+        app.handle_recovery_action(RecoveryAction::ArmSettings);
+        assert!(app.settings_recovery_armed);
+        assert!(command_rx.try_recv().is_err());
+        app.handle_recovery_action(RecoveryAction::CancelSettings);
+        assert!(!app.settings_recovery_armed);
+        assert!(command_rx.try_recv().is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), b"{not valid json");
+
+        app.handle_recovery_action(RecoveryAction::ArmSettings);
+        app.handle_recovery_action(RecoveryAction::ConfirmSettings);
+        assert!(!app.settings_recovery_armed);
+        let (state, backup) = match command_rx.try_recv().expect("confirmed recovery command") {
+            GuiCommand::RecoverSettings { state } => {
+                let backup =
+                    crate::state::settings::recover_corrupt_state(&path, &state, UiLanguage::En)
+                        .expect("recover corrupt settings");
+                assert_eq!(std::fs::read(&backup).unwrap(), b"{not valid json");
+                (state, backup)
+            }
+            _ => panic!("expected RecoverSettings"),
+        };
+        app.settings_dirty = true;
+        event_tx
+            .send(GuiEvent::SettingsRecovered(Ok(backup.clone())))
+            .unwrap();
+        app.drain_events(&ctx);
+        assert!(!app.settings_dirty);
+        assert!(!app.settings_recoverable);
+        assert!(app.settings_warning.is_none());
+        assert!(app.warnings.is_empty());
+        assert!(app
+            .status
+            .as_ref()
+            .is_some_and(|status| !status.error && status.text.contains("backup")));
+
+        // Saving settings works again after recovery.
+        let mut next = state;
+        next.quiet = !next.quiet;
+        crate::state::settings::save_state(&path, &next, UiLanguage::En)
+            .expect("save after recovery");
+        assert_eq!(
+            crate::state::settings::load_state(&path, UiLanguage::En).state,
+            next
+        );
+    }
+
+    #[test]
+    fn history_recovery_consent_cancel_and_reload_flow() {
+        use crate::app::views::RecoveryAction;
+        let ctx = egui::Context::default();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("uninstall-history.json");
+        std::fs::write(&path, b"corrupt-history").unwrap();
+        let loaded = crate::state::history::load_history(&path, UiLanguage::En);
+        let warning = loaded.warning.clone().expect("parse warning");
+        let history = UninstallHistory::from_loaded(path.clone(), loaded);
+        assert!(history.recoverable());
+        let (mut app, event_tx, command_rx) = test_app_with_commands(&ctx);
+        event_tx
+            .send(GuiEvent::HistoryLoaded {
+                history,
+                backups: std::collections::BTreeMap::new(),
+                quarantines: crate::state::history::QuarantineCache::default(),
+            })
+            .unwrap();
+        app.drain_events(&ctx);
+        assert!(app
+            .history
+            .as_ref()
+            .is_some_and(UninstallHistory::recoverable));
+        assert!(app.warnings.contains(&warning));
+
+        app.handle_recovery_action(RecoveryAction::ArmHistory);
+        assert!(app.history_recovery_armed);
+        app.handle_recovery_action(RecoveryAction::CancelHistory);
+        assert!(!app.history_recovery_armed);
+        assert!(command_rx.try_recv().is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), b"corrupt-history");
+
+        app.handle_recovery_action(RecoveryAction::ArmHistory);
+        app.handle_recovery_action(RecoveryAction::ConfirmHistory);
+        assert!(matches!(
+            command_rx.try_recv().expect("confirmed recovery command"),
+            GuiCommand::RecoverHistory
+        ));
+        let backup = {
+            let mut loaded = UninstallHistory::from_loaded(
+                path.clone(),
+                crate::state::history::load_history(&path, UiLanguage::En),
+            );
+            loaded.recover_corrupt().expect("recover corrupt history")
+        };
+        assert_eq!(std::fs::read(&backup).unwrap(), b"corrupt-history");
+        let reloaded = UninstallHistory::from_loaded(
+            path.clone(),
+            crate::state::history::load_history(&path, UiLanguage::En),
+        );
+        event_tx
+            .send(GuiEvent::HistoryLoaded {
+                history: reloaded,
+                backups: std::collections::BTreeMap::new(),
+                quarantines: crate::state::history::QuarantineCache::default(),
+            })
+            .unwrap();
+        event_tx
+            .send(GuiEvent::HistoryRecovered(Ok(backup)))
+            .unwrap();
+        app.drain_events(&ctx);
+        assert!(!app
+            .history
+            .as_ref()
+            .is_some_and(UninstallHistory::recoverable));
+        assert!(!app.warnings.contains(&warning));
+        assert!(app.history_warning.is_none());
+        assert!(app
+            .status
+            .as_ref()
+            .is_some_and(|status| !status.error && status.text.contains("backup")));
+        assert!(app
+            .history
+            .as_mut()
+            .unwrap()
+            .record(vec![UninstallHistoryEntry::default()])
+            .is_ok());
     }
 
     #[test]
@@ -3112,6 +3330,7 @@ mod tests {
         app.history_ui.restoring = true;
         app.history_ui.quarantine_restoring = true;
         let report = RestoreReport {
+            already_restored: 0,
             files_restored: 1,
             registry_restored: 1,
             ..Default::default()
@@ -3166,7 +3385,10 @@ mod tests {
         app.history_ui.install_cache(
             &history,
             std::collections::BTreeMap::new(),
-            std::collections::BTreeMap::from([(0usize, summary)]),
+            crate::state::history::QuarantineCache {
+                batches: std::collections::BTreeMap::from([(0usize, summary)]),
+                unavailable: std::collections::BTreeMap::new(),
+            },
         );
         app.history_ui.select(&history, 0);
         app.history = Some(history);
@@ -3177,6 +3399,7 @@ mod tests {
             .send(GuiEvent::QuarantinePurged {
                 directory: batch.clone(),
                 result: Ok(PurgeReport {
+                    already_absent: 0,
                     files_purged: 3,
                     registry_purged: 1,
                     startup_purged: 1,

@@ -34,7 +34,10 @@ pub fn run(args: ProgramFilesArgs, context: &Context) -> Result<ExitStatus, Comm
 
     let discovered = context.discovery().discover();
     for failure in &discovered.failures {
-        eprintln!("warning: {}: {}", failure.provider, failure.message);
+        output::diagnostic(format_args!(
+            "warning: {}: {}",
+            failure.provider, failure.message
+        ));
     }
     if args.remove || args.dry_run {
         discovered
@@ -87,7 +90,7 @@ pub fn run(args: ProgramFilesArgs, context: &Context) -> Result<ExitStatus, Comm
         Vec::new()
     };
 
-    let failed = deletions.iter().any(|deletion| deletion.error.is_some());
+    let status = status_for(&deletions);
     render(
         &ProgramFilesOutput {
             dry_run: args.dry_run,
@@ -100,16 +103,17 @@ pub fn run(args: ProgramFilesArgs, context: &Context) -> Result<ExitStatus, Comm
         &args,
         &deletions,
     )?;
-    Ok(status_for(failed))
+    Ok(status)
 }
 
-/// A run where a folder could not be removed is a partial success.
-fn status_for(failed: bool) -> ExitStatus {
-    if failed {
-        ExitStatus::Partial
-    } else {
-        ExitStatus::Success
-    }
+/// A run where some folders could not be removed is partial; if every
+/// attempted removal failed, the command reports total failure.
+fn status_for(deletions: &[ProgramFilesDeletion]) -> ExitStatus {
+    let failed = deletions
+        .iter()
+        .filter(|deletion| deletion.error.is_some())
+        .count();
+    ExitStatus::for_actions(deletions.len().saturating_sub(failed), failed)
 }
 
 /// Reject combinations that would silently ignore an option.
@@ -263,16 +267,16 @@ fn render(
         let skipped_personal = skipped_personal_data_candidates(&output.report.candidates, args);
         for candidate in &skipped_personal {
             if let Some(warning) = candidate.personal_data_warning() {
-                eprintln!(
+                output::diagnostic(format_args!(
                     "warning: skipped {} under --all ({warning}); pass --path explicitly to remove it",
                     candidate.path.display()
-                );
+                ));
             }
         }
         let selected_personal =
             selected_personal_data_warnings(&output.report.candidates, &output.targets);
         for (path, warning) in &selected_personal {
-            eprintln!("warning: {}: {warning}", path.display());
+            output::diagnostic(format_args!("warning: {}: {warning}", path.display()));
         }
         text.push_str(&format!(
             "\n{} target(s), {} mode{} (empty folders use non-recursive removal only, without the Recycle Bin)\n",
@@ -311,7 +315,10 @@ fn render(
         }
     }
     for failure in &output.report.failures {
-        eprintln!("warning: {}: {}", failure.label, failure.message);
+        output::diagnostic(format_args!(
+            "warning: {}: {}",
+            failure.label, failure.message
+        ));
     }
     output::print_text(&text)
 }
@@ -434,9 +441,27 @@ mod tests {
     }
 
     #[test]
-    fn a_partial_removal_reports_partial_success() {
-        assert_eq!(status_for(true), ExitStatus::Partial);
-        assert_eq!(status_for(false), ExitStatus::Success);
+    fn deletion_exit_status_counts_successes_and_failures() {
+        let success = ProgramFilesDeletion {
+            path: PathBuf::from(r"C:\Program Files\Empty"),
+            outcome: Some(rbu_core::RemoveOutcome::PermanentlyDeleted),
+            error: None,
+        };
+        let failure = ProgramFilesDeletion::failed(
+            PathBuf::from(r"C:\Program Files\Locked"),
+            "directory is not empty",
+        );
+        assert_eq!(status_for(&[]), ExitStatus::Success);
+        assert_eq!(
+            status_for(std::slice::from_ref(&success)),
+            ExitStatus::Success
+        );
+        assert_eq!(
+            status_for(std::slice::from_ref(&failure)),
+            ExitStatus::Failure
+        );
+        assert_eq!(status_for(&[success, failure.clone()]), ExitStatus::Partial);
+        assert_eq!(status_for(&[failure.clone(), failure]), ExitStatus::Failure);
     }
 
     #[test]

@@ -17,8 +17,6 @@ use windows::Win32::UI::Shell::{FOLDERID_LocalAppData, FOLDERID_ProgramData};
 
 use crate::{known_folders::known_folder_path, permissions, Win32Elevation};
 
-const STORE: &str = "RBU-Recovery-v1";
-
 pub fn elevated() -> bool {
     Win32Elevation::new().is_elevated()
 }
@@ -53,16 +51,46 @@ fn private_directory(path: &Path) -> Result<(), String> {
     check_entry(path, true)
 }
 
+fn untrusted_recovery(path: &Path, owner: &str, reason: &str) -> String {
+    format!(
+        "Untrusted machine recovery path: {} (owner: {owner}; reason: {reason}). \
+         An administrator should move the existing directory to a backup location outside \
+         ProgramData, or remove it if it is empty, then retry; RBU recreates it with an \
+         administrators-only DACL. Do not grant write access on the existing directory.",
+        path.display()
+    )
+}
+
 fn check_entry(path: &Path, directory: bool) -> Result<(), String> {
-    let meta = std::fs::symlink_metadata(path).map_err(|e| e.to_string())?;
-    if meta.is_dir() != directory
-        || meta.file_attributes() & 0x400 != 0
-        || !permissions::protected_entry(path)
-    {
-        return Err(format!(
-            "Untrusted machine recovery path: {}",
+    let meta = std::fs::symlink_metadata(path).map_err(|error| {
+        format!(
+            "Cannot inspect machine recovery path {}: {error}",
             path.display()
+        )
+    })?;
+    if meta.file_attributes() & 0x400 != 0 {
+        return Err(untrusted_recovery(
+            path,
+            "not queried",
+            "reparse point (junction or symbolic link)",
         ));
+    }
+    let owner = permissions::owner_sid(path).unwrap_or_else(|| "unknown".to_string());
+    if meta.is_dir() != directory {
+        let expected = if directory { "a directory" } else { "a file" };
+        let actual = if meta.is_dir() {
+            "a directory"
+        } else {
+            "not a directory"
+        };
+        return Err(untrusted_recovery(
+            path,
+            &owner,
+            &format!("path is {actual}; expected {expected}"),
+        ));
+    }
+    if let Some(reason) = permissions::entry_problem(path) {
+        return Err(untrusted_recovery(path, &owner, &reason));
     }
     Ok(())
 }
@@ -80,9 +108,12 @@ fn machine_base(create: bool) -> Result<PathBuf, String> {
         return Err("Cannot verify the ProgramData directory.".into());
     }
     let sid = crate::startup::current_user_sid().ok_or("Cannot identify the recovery owner")?;
-    let mut path = program_data;
-    for part in [STORE, &sid] {
-        path.push(part);
+    let mut path = rbu_core::footprint::machine_recovery_root_in(&program_data);
+    for candidate in [
+        path.clone(),
+        rbu_core::footprint::machine_recovery_sid_root_in(&program_data, &sid),
+    ] {
+        path = candidate;
         if create {
             private_directory(&path)?;
         } else if path.try_exists().map_err(|e| e.to_string())? {
@@ -170,6 +201,33 @@ pub(crate) fn machine_artifact(file: &Path, startup: bool) -> Result<(), String>
     }
     for p in file.ancestors().take_while(|p| *p != base) {
         check_entry(p, p != file)?;
+    }
+    Ok(())
+}
+
+/// Machine startup captures must stay inside the protected machine quarantine
+/// batch that is authorized for restore.
+pub(crate) fn machine_startup_capture_dir(dir: &Path) -> Result<(), String> {
+    let base = machine_base(false)?;
+    let relative = dir
+        .strip_prefix(&base)
+        .map_err(|_| "Not a machine startup backup for this account")?;
+    let parts: Vec<_> = relative
+        .components()
+        .map(|c| match c {
+            std::path::Component::Normal(s) => s.to_str().ok_or("Invalid recovery path"),
+            _ => Err("Invalid recovery path"),
+        })
+        .collect::<Result<_, _>>()?;
+    match parts.as_slice() {
+        ["quarantine", id, "startup", capture] if !capture.is_empty() => {
+            rbu_core::quarantine::validate_batch_id(id).map_err(|error| error.to_string())?;
+            authorize_restore(&base.join("quarantine").join(id))?;
+        }
+        _ => return Err("Unexpected machine startup backup location".into()),
+    }
+    for p in dir.ancestors().take_while(|p| *p != base) {
+        check_entry(p, true)?;
     }
     Ok(())
 }
@@ -396,6 +454,101 @@ mod tests {
             assert_eq!(bin.bytes, [i as u8; 100]);
         }
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    fn set_file_sddl(path: &Path, sddl: &str) {
+        use std::os::windows::ffi::OsStrExt;
+        use windows::core::PCWSTR;
+        use windows::Win32::Security::Authorization::{
+            ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
+        };
+        use windows::Win32::Security::{
+            SetFileSecurityW, DACL_SECURITY_INFORMATION, OWNER_SECURITY_INFORMATION,
+            PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR,
+        };
+        let path_wide: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+        let sddl_wide: Vec<u16> = sddl.encode_utf16().chain([0]).collect();
+        let mut descriptor = PSECURITY_DESCRIPTOR::default();
+        // SAFETY: both UTF-16 buffers are NUL-terminated and live across the
+        // calls; the allocated descriptor is freed exactly once.
+        unsafe {
+            ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                PCWSTR(sddl_wide.as_ptr()),
+                SDDL_REVISION_1,
+                &mut descriptor,
+                None,
+            )
+            .unwrap();
+            let result = SetFileSecurityW(
+                PCWSTR(path_wide.as_ptr()),
+                OWNER_SECURITY_INFORMATION
+                    | DACL_SECURITY_INFORMATION
+                    | PROTECTED_DACL_SECURITY_INFORMATION,
+                descriptor,
+            );
+            let _ = LocalFree(Some(HLOCAL(descriptor.0)));
+            result.unwrap();
+        }
+    }
+
+    #[test]
+    fn f10_untrusted_machine_directory_diagnostic_and_retry() {
+        if !elevated() {
+            return;
+        }
+        let sid = crate::startup::current_user_sid().unwrap();
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp
+            .path()
+            .join(rbu_core::footprint::MACHINE_RECOVERY_DIR_NAME);
+        fs::create_dir(&dir).unwrap();
+        let sentinel = dir.join("keep.txt");
+        fs::write(&sentinel, b"foreign").unwrap();
+        let untrusted = format!("O:{sid}D:P(A;OICI;FA;;;{sid})(A;OICI;FA;;;BA)(A;OICI;FA;;;SY)");
+        set_file_sddl(&dir, &untrusted);
+
+        let error = private_directory(&dir).unwrap_err();
+        assert!(
+            error.contains("Untrusted machine recovery path")
+                && error.contains(&dir.display().to_string())
+                && error.contains(&sid)
+                && error.contains("owner")
+                && error.contains("retry"),
+            "{error}"
+        );
+        assert_eq!(fs::read(&sentinel).unwrap(), b"foreign");
+        assert_eq!(permissions::owner_sid(&dir).as_deref(), Some(sid.as_str()));
+        assert!(dir.is_dir());
+
+        set_file_sddl(&dir, "O:BAD:P(A;OICI;FA;;;BA)(A;OICI;FA;;;SY)");
+        private_directory(&dir).expect("retry succeeds after remediation");
+        assert_eq!(fs::read(&sentinel).unwrap(), b"foreign");
+        assert_eq!(
+            permissions::owner_sid(&dir).as_deref(),
+            Some("S-1-5-32-544")
+        );
+    }
+
+    #[test]
+    fn f13_machine_store_is_scoped_to_current_sid() {
+        if !elevated() {
+            return;
+        }
+        let program_data =
+            known_folder_path(&windows::Win32::UI::Shell::FOLDERID_ProgramData).unwrap();
+        let sid = crate::startup::current_user_sid().unwrap();
+        let expected_root = rbu_core::footprint::machine_recovery_sid_root_in(&program_data, &sid)
+            .join("quarantine");
+        assert_eq!(session_store().unwrap().root(), expected_root.as_path());
+        let other_sid = "S-1-5-21-0-0-0-500";
+        let foreign = rbu_core::footprint::machine_recovery_sid_root_in(&program_data, other_sid)
+            .join("quarantine")
+            .join("20260101T000000Z-0123456789abcdef");
+        let error = authorize_restore(&foreign).unwrap_err();
+        assert!(
+            error.contains("protected batch belonging to this account"),
+            "{error}"
+        );
     }
 
     #[test]

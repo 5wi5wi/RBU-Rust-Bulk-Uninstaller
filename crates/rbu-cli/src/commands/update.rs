@@ -289,7 +289,9 @@ fn apply(
             )?;
             staging_guard.keep();
             if let Err(error) = rbu_win32::spawn_installer_update_cleanup(&staging, &payload) {
-                eprintln!("warning: could not start the update staging cleanup helper: {error}");
+                output::diagnostic(format_args!(
+                    "warning: could not start the update staging cleanup helper: {error}"
+                ));
             }
             Ok(Applied {
                 attestation: attestation.code(),

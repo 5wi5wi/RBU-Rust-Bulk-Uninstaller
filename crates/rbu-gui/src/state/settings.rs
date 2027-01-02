@@ -465,6 +465,9 @@ impl Default for PersistedState {
 pub struct LoadOutcome {
     pub state: PersistedState,
     pub warning: Option<String>,
+    /// True only for malformed JSON that explicit recovery may preserve and
+    /// replace. Newer schemas and unreadable files must never be reset.
+    pub recoverable: bool,
 }
 
 /// `%APPDATA%\rbu\gui-state.json`, the same location the engine worker saves to.
@@ -491,6 +494,7 @@ pub fn load_state_with_elevation(
             return LoadOutcome {
                 state: PersistedState::default(),
                 warning: None,
+                recoverable: false,
             };
         }
         Err(error) => {
@@ -501,6 +505,7 @@ pub fn load_state_with_elevation(
                     TextKey::SettingsStateCouldNotReadGUISettings,
                     &[("error", &error.to_string())],
                 )),
+                recoverable: false,
             };
         }
     };
@@ -510,6 +515,7 @@ pub fn load_state_with_elevation(
             LoadOutcome {
                 state,
                 warning: None,
+                recoverable: false,
             }
         }
         Ok(state) => LoadOutcome {
@@ -522,6 +528,7 @@ pub fn load_state_with_elevation(
                     ("1", &(STATE_VERSION).to_string()),
                 ],
             )),
+            recoverable: false,
         },
         Err(error) => LoadOutcome {
             state: PersistedState::default(),
@@ -530,6 +537,7 @@ pub fn load_state_with_elevation(
                 TextKey::SettingsStateCouldNotParseGUISettings,
                 &[("error", &error.to_string())],
             )),
+            recoverable: true,
         },
     }
 }
@@ -1750,12 +1758,24 @@ mod tests {
 
         // Newer schema version must never be overwritten by recovery.
         std::fs::write(&path, r#"{"version":999}"#).unwrap();
+        let newer = load_for_test(&path);
+        assert!(newer.warning.is_some());
+        assert!(!newer.recoverable);
         let err = super::recover_corrupt_state(&path, &PersistedState::default(), UiLanguage::En)
             .expect_err("newer version must be refused");
         assert!(err.contains("999"), "{err}");
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            r#"{"version":999}"#,
+            "refusing a newer schema must not alter the file"
+        );
 
-        // Corrupt JSON is backed up and replaced with a clean state.
+        // Corrupt JSON is backed up and replaced with a clean state, then
+        // normal saves work again.
         std::fs::write(&path, b"{not valid json").unwrap();
+        let corrupt = load_for_test(&path);
+        assert!(corrupt.warning.is_some());
+        assert!(corrupt.recoverable);
         assert!(save_for_test(&path, &PersistedState::default()).is_err());
         let backup =
             super::recover_corrupt_state(&path, &PersistedState::default(), UiLanguage::En)
@@ -1763,5 +1783,12 @@ mod tests {
         assert_eq!(std::fs::read(&backup).unwrap(), b"{not valid json");
         let loaded = load_for_test(&path);
         assert!(loaded.warning.is_none());
+        assert!(!loaded.recoverable);
+        let saved = PersistedState {
+            quiet: false,
+            ..PersistedState::default()
+        };
+        save_for_test(&path, &saved).expect("saving works after recovery");
+        assert_eq!(load_for_test(&path).state, saved);
     }
 }

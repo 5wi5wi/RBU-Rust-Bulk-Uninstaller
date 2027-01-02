@@ -554,7 +554,6 @@ fn run_one_inner(shared: &Arc<Shared>, index: usize, app: &AppEntry, token: &Can
                 finish_result(shared, index, result);
                 return;
             }
-            shared.mark_hook_ran(&app.id);
             run_appx(shared, index, app, token);
             return;
         }
@@ -663,7 +662,6 @@ fn run_one_inner(shared: &Arc<Shared>, index: usize, app: &AppEntry, token: &Can
             command: command.command_line(),
         });
 
-        shared.mark_hook_ran(&app.id);
         match run_process(shared, app, &command, token) {
             Ok(RunOutcome::Exited(code)) => {
                 let disposition = quirks::classify_exit(quirk, code);
@@ -1128,7 +1126,17 @@ fn resolve_for_queue(
         .and_then(|path| crate::safety::checked_local_path(fs, path).ok())
         .filter(|path| fs.is_dir(path));
     let overridden = !override_tokens.is_empty();
-    parsed.arguments.extend(override_tokens);
+    if overridden {
+        let trailing_nsis = parsed
+            .arguments
+            .iter()
+            .rposition(|argument| argument.trim_start().starts_with("_?="))
+            .map(|index| parsed.arguments.remove(index));
+        parsed.arguments.extend(override_tokens);
+        if let Some(raw) = trailing_nsis {
+            parsed.arguments.push(raw);
+        }
+    }
     let msi = parsed
         .program
         .file_stem()
@@ -1279,12 +1287,10 @@ fn is_system_uninstaller(path: &Path) -> bool {
     path.file_name()
         .and_then(|name| name.to_str())
         .is_some_and(|name| {
-            let stem = name
-                .strip_suffix(".exe")
-                .or_else(|| name.strip_suffix(".EXE"))
-                .unwrap_or(name);
+            let lower = name.to_ascii_lowercase();
+            let stem = lower.strip_suffix(".exe").unwrap_or(&lower);
             matches!(
-                stem.to_ascii_lowercase().as_str(),
+                stem,
                 "msiexec" | "dism" | "wusa" | "winget" | "choco" | "scoop"
             )
         })
@@ -1411,12 +1417,22 @@ fn apply_skip_current(
     // callers must use QueueControl::SkipApp { app_id }.
 }
 
+fn post_hook_eligible(status: QueueItemStatus) -> bool {
+    status == QueueItemStatus::Succeeded
+}
+
 fn finish_result(shared: &Shared, index: usize, result: QueueResult) {
     // Commit before emitting: run_one emits AppFinished once after any post-hook
     // finishes and after unmark_running clears the active marker.
     shared.store_result(index, result.clone());
     lock(&shared.retry_queued).remove(&index);
     shared.clear_active_process(&result.app_id);
+    if post_hook_eligible(result.status) {
+        // Post-uninstall hooks run once, only after confirmed removal. Every
+        // other terminal outcome (skip, terminate, timeout, failure, cancel,
+        // unconfirmed, reboot-required) leaves this unset.
+        shared.mark_hook_ran(&result.app_id);
+    }
     lock(&shared.pending_finished).insert(result.app_id.clone(), result);
 }
 
@@ -2000,6 +2016,99 @@ mod tests {
                 "{extra} {actual:?}"
             );
         }
+    }
+
+    #[test]
+    fn v19_system_uninstallers_match_exe_case_and_do_not_prove_removal() {
+        use super::{has_removal_signal, is_system_uninstaller};
+        for name in [
+            "MsiExec.Exe",
+            "Wusa.Exe",
+            "msiexec.exe",
+            "DISM.EXE",
+            "Winget.Exe",
+            "choco.EXE",
+            "Scoop.exe",
+        ] {
+            assert!(
+                is_system_uninstaller(Path::new(name)),
+                "{name} must be recognized as a system uninstaller"
+            );
+        }
+        assert!(!is_system_uninstaller(Path::new(r"C:\Demo\unins000.exe")));
+        let app = crate::model::AppEntry::new("demo", "Demo", crate::model::AppSource::Registry);
+        for system in [
+            r"C:\Windows\System32\MsiExec.Exe",
+            r"C:\Windows\System32\Wusa.Exe",
+        ] {
+            assert!(
+                !has_removal_signal(&app, Some(Path::new(system))),
+                "{system} must not count as proof that the app was removed"
+            );
+        }
+        assert!(has_removal_signal(
+            &app,
+            Some(Path::new(r"C:\Demo\unins000.exe"))
+        ));
+    }
+
+    #[test]
+    fn v11_quiet_overrides_are_inserted_before_trailing_nsis_directory() {
+        use crate::test_support::InMemoryFileSystem;
+        let program = r"C:\Program Files\Demo\unins000.exe";
+        let fs = InMemoryFileSystem::new().with_file(program, vec![]);
+        let mut app =
+            crate::model::AppEntry::new("demo", "Demo", crate::model::AppSource::Registry);
+        app.uninstall_string = Some(format!(r#""{program}" /S _?=C:\Program Files\Demo"#));
+        let mut opts = super::UninstallOptions {
+            quiet: true,
+            ..Default::default()
+        };
+        opts.quiet_overrides
+            .insert(app.id.clone(), "/SUPPRESSMSGBOXES".into());
+        let (spec, _) = super::effective_command(&app, &opts, &fs).unwrap();
+        let expected =
+            r#""C:\Program Files\Demo\unins000.exe" /S /SUPPRESSMSGBOXES _?=C:\Program Files\Demo"#;
+        assert_eq!(spec.command_line(), expected);
+        opts.dry_run = true;
+        assert_eq!(super::effective_command(&app, &opts, &fs).unwrap().0, spec);
+        opts.dry_run = false;
+        assert_eq!(
+            super::resolve_for_queue(&app, &opts, &fs, None).unwrap().0,
+            spec
+        );
+
+        app.uninstall_string = Some(r#""C:\Demo\setup.exe" /VERYSILENT"#.to_owned());
+        let fs = InMemoryFileSystem::new().with_file(r"C:\Demo\setup.exe", vec![]);
+        opts.quiet_overrides
+            .insert(app.id.clone(), "/NORESTART".into());
+        let (other, _) = super::effective_command(&app, &opts, &fs).unwrap();
+        assert_eq!(
+            other.command_line(),
+            r#"C:\Demo\setup.exe /VERYSILENT /NORESTART"#
+        );
+    }
+
+    #[test]
+    fn post_hook_is_eligible_only_for_confirmed_success() {
+        use super::{post_hook_eligible, QueueItemStatus};
+        let statuses = [
+            QueueItemStatus::Pending,
+            QueueItemStatus::Running,
+            QueueItemStatus::Succeeded,
+            QueueItemStatus::Unconfirmed,
+            QueueItemStatus::RebootRequired,
+            QueueItemStatus::Failed,
+            QueueItemStatus::TimedOut,
+            QueueItemStatus::Skipped,
+            QueueItemStatus::DryRun,
+            QueueItemStatus::Cancelled,
+        ];
+        let eligible: Vec<_> = statuses
+            .into_iter()
+            .filter(|status| post_hook_eligible(*status))
+            .collect();
+        assert_eq!(eligible, vec![QueueItemStatus::Succeeded]);
     }
 
     #[test]

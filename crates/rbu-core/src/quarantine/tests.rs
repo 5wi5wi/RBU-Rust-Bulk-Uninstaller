@@ -89,12 +89,13 @@ impl QuarantinePlatform for FakePlatform {
     fn import_startup_registry(
         &self,
         file: &crate::junk::VerifiedBackupFile,
-        view: u32,
+        backup: &crate::quarantine::StartupBackupRef,
     ) -> Result<(), PlatformRestoreError> {
-        self.calls
-            .lock()
-            .unwrap()
-            .push(format!("import_registry:{}:{view}", file.file));
+        self.calls.lock().unwrap().push(format!(
+            "import_registry:{}:{}",
+            file.file,
+            backup.registry_view.unwrap()
+        ));
         match self.fail_registry_startup.lock().unwrap().take() {
             Some(error) => Err(error),
             None => Ok(()),
@@ -403,6 +404,8 @@ fn partial_restore_is_idempotent_and_conflicts_stay_put() {
     let first_entry = batch.quarantine_file(&mover, &first).unwrap();
     let second_entry = batch.quarantine_file(&mover, &second).unwrap();
 
+    let journal = batch.dir().join("manifest.json");
+    let before = fs::read(&journal).unwrap();
     write(&second, "someone else's two");
     let report = restore_quarantine_batch(batch.dir(), &mover, &platform).unwrap();
     assert_eq!(report.files_restored, 1);
@@ -421,9 +424,17 @@ fn partial_restore_is_idempotent_and_conflicts_stay_put() {
         retry.files_restored, 1,
         "already restored is a no-op success"
     );
+    assert_eq!(retry.already_restored, 1);
     assert_eq!(retry.files_conflicted, 1);
     assert_eq!(retry.errors.len(), 1);
     assert_eq!(retry.errors[0].reason, RestoreErrorReason::ConflictExists);
+
+    // Simulate a crash after the first move but before its checkpoint.
+    fs::write(&journal, before).unwrap();
+    let recovered = restore_quarantine_batch(batch.dir(), &mover, &platform).unwrap();
+    assert_eq!(recovered.already_restored, 1);
+    assert_eq!(recovered.files_restored, 1);
+    assert_eq!(recovered.errors.len(), 1);
     assert_eq!(
         load_manifest(batch.dir()).unwrap().state,
         BatchState::PartiallyRestored
@@ -1048,6 +1059,7 @@ fn purge_removes_payloads_but_keeps_manifest_for_ui() {
     assert!(load_manifest(&batch_dir).is_ok());
 
     let again = purge_quarantine_batch(&batch_dir, &remover).unwrap();
+    assert_eq!(again.already_absent, 4);
     assert_eq!(again.files_purged, 2);
     assert_eq!(again.registry_purged, 1);
     assert_eq!(again.startup_purged, 1);

@@ -18,6 +18,9 @@ use crate::util::expand_env_vars;
 /// Protocol prefix Epic registers for launcher actions.
 const UNINSTALL_SCHEME: &str = "com.epicgames.launcher://apps";
 
+/// Maximum Epic `.item` manifest size inspected during discovery.
+pub(crate) const MAX_EPIC_MANIFEST_BYTES: usize = 2 * 1024 * 1024;
+
 /// Discovers installed games from Epic Games Launcher `.item` manifests.
 pub struct EpicAppProvider {
     fs: Arc<dyn FileSystem>,
@@ -36,6 +39,16 @@ impl AppProvider for EpicAppProvider {
     }
 
     fn discover(&self) -> Result<Vec<AppEntry>, ProviderError> {
+        self.discover_cancellable(&crate::runner::CancellationToken::new())
+    }
+
+    fn discover_cancellable(
+        &self,
+        cancel: &crate::runner::CancellationToken,
+    ) -> Result<Vec<AppEntry>, ProviderError> {
+        if cancel.is_aborted() {
+            return Ok(Vec::new());
+        }
         let Some(root) = self.manifests.as_deref() else {
             return Ok(Vec::new());
         };
@@ -50,6 +63,9 @@ impl AppProvider for EpicAppProvider {
         let mut seen = HashSet::new();
         let mut apps = Vec::new();
         for entry in entries {
+            if cancel.is_aborted() {
+                return Ok(Vec::new());
+            }
             if !entry.is_file {
                 continue;
             }
@@ -61,7 +77,10 @@ impl AppProvider for EpicAppProvider {
             if !is_manifest {
                 continue;
             }
-            let contents = match self.fs.read_to_string(&entry.path) {
+            let contents = match self
+                .fs
+                .read_to_string_bounded(&entry.path, MAX_EPIC_MANIFEST_BYTES)
+            {
                 Ok(contents) => contents,
                 Err(error) => {
                     tracing::warn!(
@@ -306,6 +325,38 @@ mod tests {
         let apps = provider(fs).discover().unwrap();
         assert_eq!(apps.len(), 1);
         assert_eq!(apps[0].id, "epic:Fortnite");
+    }
+
+    #[test]
+    fn enforces_the_manifest_size_limit_at_the_boundary() {
+        fn padded(mut text: String, len: usize) -> String {
+            assert!(text.len() <= len);
+            text.push_str(&" ".repeat(len - text.len()));
+            text
+        }
+        let manifest = |name: &str| {
+            format!(
+                r#"{{"AppName":"{name}","DisplayName":"{name}","InstallLocation":"C:\\Games\\{name}"}}"#
+            )
+        };
+        let fs = InMemoryFileSystem::new()
+            .with_text(
+                item("Boundary.item"),
+                &padded(manifest("Boundary"), MAX_EPIC_MANIFEST_BYTES),
+            )
+            .with_text(
+                item("Oversized.item"),
+                &padded(manifest("Oversized"), MAX_EPIC_MANIFEST_BYTES + 1),
+            )
+            .with_text(item("Good.item"), &manifest("Good"));
+        let apps = provider(fs).discover().unwrap();
+        let ids: std::collections::HashSet<_> = apps.iter().map(|app| app.id.as_str()).collect();
+        assert!(ids.contains("epic:Boundary"), "exact limit must pass");
+        assert!(ids.contains("epic:Good"));
+        assert!(
+            !ids.contains("epic:Oversized"),
+            "oversized manifest must be skipped"
+        );
     }
 
     #[test]

@@ -1165,21 +1165,14 @@ fn storage_section(
             .color(tokens.warning),
         );
     }
-    for (label, bytes) in [
-        (i18n::t(lang, TextKey::InspectorProgramOther), usage.program),
-        (i18n::t(lang, TextKey::CommonLikelyCache), usage.cache),
-        (i18n::t(lang, TextKey::CommonLikelyAppData), usage.data),
+    for (key, bytes) in [
+        (TextKey::InspectorProgramOther, usage.program),
+        (TextKey::CommonLikelyCache, usage.cache),
+        (TextKey::CommonLikelyAppData, usage.data),
     ] {
-        if bytes == 0 && label == "Likely app data" {
-            field(
-                ui,
-                label,
-                i18n::t(lang, TextKey::InspectorNoneIdentified),
-                false,
-            );
-        } else {
-            field(ui, label, &format_size(Some(bytes)), true);
-        }
+        let label = i18n::t(lang, key);
+        let (value, mono) = storage_row_value(lang, key, bytes);
+        field(ui, label, &value, mono);
     }
     hairline(ui, tokens.divider);
     field(
@@ -1218,6 +1211,17 @@ fn storage_section(
         .color(tokens.text_muted),
     );
     ui.add_space(6.0);
+}
+
+fn storage_row_value(lang: UiLanguage, key: TextKey, bytes: u64) -> (String, bool) {
+    if bytes == 0 && key == TextKey::CommonLikelyAppData {
+        (
+            i18n::t(lang, TextKey::InspectorNoneIdentified).to_owned(),
+            false,
+        )
+    } else {
+        (format_size(Some(bytes)), true)
+    }
 }
 
 pub(crate) fn section(ui: &mut Ui, title: &str) {
@@ -2279,6 +2283,53 @@ mod tests {
                     .iter()
                     .any(|label| label.contains("unins000.exe + unins000.dat")));
             }
+        }
+    }
+
+    #[test]
+    fn v31_inspector_zero_app_data_uses_key_across_languages() {
+        use super::{format_size, storage_row_value};
+        use crate::i18n::{self, TextKey};
+
+        for lang in [UiLanguage::En, UiLanguage::Ru] {
+            let expected_none = i18n::t(lang, TextKey::InspectorNoneIdentified);
+            assert_eq!(
+                storage_row_value(lang, TextKey::CommonLikelyAppData, 0),
+                (expected_none.to_owned(), false),
+                "{lang:?}: zero app data must use InspectorNoneIdentified"
+            );
+            assert_eq!(
+                storage_row_value(lang, TextKey::CommonLikelyCache, 0),
+                (format_size(Some(0)), true),
+                "{lang:?}: zero cache must still format as size"
+            );
+            assert_eq!(
+                storage_row_value(lang, TextKey::CommonLikelyAppData, 1024),
+                (format_size(Some(1024)), true),
+                "{lang:?}: non-zero app data must format as size"
+            );
+        }
+
+        for lang in [UiLanguage::En, UiLanguage::Ru] {
+            let usage = rbu_core::model::DiskUsage {
+                program: 4096,
+                files: 1,
+                ..rbu_core::model::DiskUsage::default()
+            };
+            let shapes = paint(400.0, 500.0, ThemeSetting::Dark, |ui| {
+                super::storage_section(ui, usage, None, lang);
+            });
+            let labels: Vec<String> = texts(&shapes).into_iter().map(|(text, _)| text).collect();
+            let app_data_label = i18n::t(lang, TextKey::CommonLikelyAppData);
+            let none_label = i18n::t(lang, TextKey::InspectorNoneIdentified);
+            assert!(
+                labels.iter().any(|label| label == app_data_label),
+                "{lang:?}: expected {app_data_label:?} in storage labels: {labels:?}"
+            );
+            assert!(
+                labels.iter().any(|label| label == none_label),
+                "{lang:?}: expected {none_label:?} in storage labels: {labels:?}"
+            );
         }
     }
 }

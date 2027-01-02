@@ -7,7 +7,10 @@ use crate::model::{AppEntry, AppSource, Architecture, InstallerType};
 use crate::ports::{AppProvider, FileSystem};
 use crate::util::normalize_path_key;
 
-use super::steam_vdf::{object_get, parse, VdfValue};
+use super::steam_vdf::{object_get, parse, VdfValue, MAX_VDF_BYTES};
+
+/// Maximum Steam appmanifest size inspected during discovery.
+pub(crate) const MAX_STEAM_MANIFEST_BYTES: usize = 2 * 1024 * 1024;
 
 /// Discovers Steam applications from `libraryfolders.vdf` and app manifests.
 pub struct SteamAppProvider {
@@ -27,6 +30,16 @@ impl AppProvider for SteamAppProvider {
     }
 
     fn discover(&self) -> Result<Vec<AppEntry>, ProviderError> {
+        self.discover_cancellable(&crate::runner::CancellationToken::new())
+    }
+
+    fn discover_cancellable(
+        &self,
+        cancel: &crate::runner::CancellationToken,
+    ) -> Result<Vec<AppEntry>, ProviderError> {
+        if cancel.is_aborted() {
+            return Ok(Vec::new());
+        }
         let Some(root) = self.root.as_deref() else {
             return Ok(Vec::new());
         };
@@ -36,7 +49,7 @@ impl AppProvider for SteamAppProvider {
 
         let mut libraries = vec![root.to_path_buf()];
         let library_file = root.join(r"steamapps\libraryfolders.vdf");
-        match self.fs.read_to_string(&library_file) {
+        match self.fs.read_to_string_bounded(&library_file, MAX_VDF_BYTES) {
             Ok(contents) => libraries.extend(parse_library_folders(&contents)),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
             Err(error) => {
@@ -49,6 +62,9 @@ impl AppProvider for SteamAppProvider {
         let mut apps = Vec::new();
 
         for library in libraries {
+            if cancel.is_aborted() {
+                return Ok(Vec::new());
+            }
             let key = normalize_path_key(&library);
             if !seen_libraries.insert(key) {
                 continue;
@@ -65,6 +81,9 @@ impl AppProvider for SteamAppProvider {
                 }
             };
             for entry in entries {
+                if cancel.is_aborted() {
+                    return Ok(Vec::new());
+                }
                 if !entry.is_file {
                     continue;
                 }
@@ -75,7 +94,10 @@ impl AppProvider for SteamAppProvider {
                 if !(lower.starts_with("appmanifest_") && lower.ends_with(".acf")) {
                     continue;
                 }
-                let contents = match self.fs.read_to_string(&entry.path) {
+                let contents = match self
+                    .fs
+                    .read_to_string_bounded(&entry.path, MAX_STEAM_MANIFEST_BYTES)
+                {
                     Ok(contents) => contents,
                     Err(error) => {
                         tracing::warn!(path = %entry.path.display(), error = %error, "failed to read Steam app manifest");
@@ -224,6 +246,80 @@ mod tests {
             app.uninstall_string.as_deref(),
             Some("steam://uninstall/730")
         );
+    }
+
+    #[test]
+    fn enforces_manifest_and_library_size_limits_at_the_boundary() {
+        use crate::test_support::InMemoryFileSystem;
+
+        fn padded(mut text: String, len: usize) -> String {
+            assert!(text.len() <= len);
+            text.push_str(&" ".repeat(len - text.len()));
+            text
+        }
+        fn manifest(app_id: u32, name: &str) -> String {
+            format!(
+                r#""AppState" {{ "appid" "{app_id}" "name" "{name}" "StateFlags" "4" "installdir" "dir{app_id}" }}"#
+            )
+        }
+        let root = PathBuf::from(r"C:\Steam");
+        let steamapps = root.join("steamapps");
+        let second = PathBuf::from(r"C:\SteamLibrary");
+        let library = padded(
+            r#""libraryfolders" { "0" { "path" "C:\\SteamLibrary" } }"#.to_owned(),
+            MAX_VDF_BYTES,
+        );
+        let fs = InMemoryFileSystem::new()
+            .with_dir(&root)
+            .with_dir(&steamapps)
+            .with_dir(second.join("steamapps"))
+            .with_text(steamapps.join("libraryfolders.vdf"), &library)
+            .with_text(
+                steamapps.join("appmanifest_1.acf"),
+                &padded(manifest(1, "Boundary"), MAX_STEAM_MANIFEST_BYTES),
+            )
+            .with_text(
+                steamapps.join("appmanifest_2.acf"),
+                &padded(manifest(2, "Oversized"), MAX_STEAM_MANIFEST_BYTES + 1),
+            )
+            .with_text(steamapps.join("appmanifest_3.acf"), &manifest(3, "Good"))
+            .with_text(
+                second.join(r"steamapps\appmanifest_4.acf"),
+                &manifest(4, "Second"),
+            );
+        let apps = SteamAppProvider::new(Arc::new(fs), Some(root))
+            .discover()
+            .unwrap();
+        let ids: HashSet<_> = apps.iter().map(|app| app.id.as_str()).collect();
+        assert!(ids.contains("steam:1"), "exact manifest limit must pass");
+        assert!(
+            ids.contains("steam:4"),
+            "exact libraryfolders limit must be parsed"
+        );
+        assert!(ids.contains("steam:3"));
+        assert!(!ids.contains("steam:2"), "oversized manifest is skipped");
+
+        let root = PathBuf::from(r"C:\Steam");
+        let steamapps = root.join("steamapps");
+        let oversized_library = padded(
+            r#""libraryfolders" { "0" { "path" "C:\\SteamLibrary" } }"#.to_owned(),
+            MAX_VDF_BYTES + 1,
+        );
+        let fs = InMemoryFileSystem::new()
+            .with_dir(&root)
+            .with_dir(&steamapps)
+            .with_dir(second.join("steamapps"))
+            .with_text(steamapps.join("libraryfolders.vdf"), &oversized_library)
+            .with_text(steamapps.join("appmanifest_3.acf"), &manifest(3, "Good"))
+            .with_text(
+                second.join(r"steamapps\appmanifest_4.acf"),
+                &manifest(4, "Second"),
+            );
+        let apps = SteamAppProvider::new(Arc::new(fs), Some(root))
+            .discover()
+            .unwrap();
+        let ids: HashSet<_> = apps.iter().map(|app| app.id.as_str()).collect();
+        assert_eq!(ids, HashSet::from(["steam:3"]));
     }
 
     #[test]

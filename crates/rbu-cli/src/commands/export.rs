@@ -10,12 +10,18 @@ pub fn run(args: ExportArgs, context: &Context) -> Result<ExitStatus, CommandErr
         .and_then(|value| value.to_str())
         .map(|value| value.to_ascii_lowercase());
     if !matches!(extension.as_deref(), Some("json" | "csv")) {
-        return Err(CommandError::usage("export path must end in .json or .csv"));
+        return Err(CommandError::usage_json(
+            "export path must end in .json or .csv",
+            false,
+        ));
     }
 
     let report = context.discovery().discover();
     for failure in &report.failures {
-        eprintln!("warning: {}: {}", failure.provider, failure.message);
+        output::diagnostic(format_args!(
+            "warning: {}: {}",
+            failure.provider, failure.message
+        ));
     }
 
     // The byte-exact encoders live in `rbu_core::export`, shared with the GUI's

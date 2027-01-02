@@ -43,7 +43,10 @@ struct DeadRegistryOutput {
 pub fn run(args: DeadRegistryArgs, context: &Context) -> Result<ExitStatus, CommandError> {
     let report = context.discovery().discover();
     for failure in &report.failures {
-        eprintln!("warning: {}: {}", failure.provider, failure.message);
+        output::diagnostic(format_args!(
+            "warning: {}: {}",
+            failure.provider, failure.message
+        ));
     }
 
     report
@@ -89,22 +92,20 @@ pub fn run(args: DeadRegistryArgs, context: &Context) -> Result<ExitStatus, Comm
         context.writer.as_ref(),
         backup,
     );
-    let failed = removals.iter().any(|result| result.error.is_some());
-    render(
-        &build(removals.iter().map(removal_view).collect()),
-        args.json,
-    )?;
-    Ok(status_for(failed))
+    let removals: Vec<RemovalView> = removals.iter().map(removal_view).collect();
+    let status = status_for(&removals);
+    render(&build(removals), args.json)?;
+    Ok(status)
 }
 
-/// A run where some key could not be removed is a partial success, so scripts
-/// can tell it apart from a clean run and from a hard failure.
-fn status_for(failed: bool) -> ExitStatus {
-    if failed {
-        ExitStatus::Partial
-    } else {
-        ExitStatus::Success
-    }
+/// A run where some keys could not be removed is partial; if every attempted
+/// removal failed, the command reports total failure.
+fn status_for(removals: &[RemovalView]) -> ExitStatus {
+    let failed = removals
+        .iter()
+        .filter(|removal| removal.error.is_some())
+        .count();
+    ExitStatus::for_actions(removals.len().saturating_sub(failed), failed)
 }
 
 /// Both frontends derive the per-run backup folder from the same core rule.
@@ -252,9 +253,25 @@ mod tests {
     }
 
     #[test]
-    fn a_partial_removal_reports_partial_success() {
-        assert_eq!(status_for(true), ExitStatus::Partial);
-        assert_eq!(status_for(false), ExitStatus::Success);
+    fn removal_exit_status_counts_successes_and_failures() {
+        let removal = |error: Option<&str>| RemovalView {
+            app_id: "app".into(),
+            display_name: "App".into(),
+            key_path: "Software\\Uninstall\\App".into(),
+            backup_path: None,
+            error: error.map(str::to_owned),
+        };
+        assert_eq!(status_for(&[]), ExitStatus::Success);
+        assert_eq!(status_for(&[removal(None)]), ExitStatus::Success);
+        assert_eq!(status_for(&[removal(Some("denied"))]), ExitStatus::Failure);
+        assert_eq!(
+            status_for(&[removal(Some("denied")), removal(Some("locked"))]),
+            ExitStatus::Failure
+        );
+        assert_eq!(
+            status_for(&[removal(None), removal(Some("denied"))]),
+            ExitStatus::Partial
+        );
     }
 
     #[test]

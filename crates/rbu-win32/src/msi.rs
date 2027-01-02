@@ -31,11 +31,24 @@ impl Win32MsiProducts {
 
 impl MsiProductSource for Win32MsiProducts {
     fn products(&self) -> Result<Vec<MsiProduct>, ProviderError> {
+        self.products_cancellable(&rbu_core::runner::CancellationToken::new())
+    }
+
+    fn products_cancellable(
+        &self,
+        cancel: &rbu_core::runner::CancellationToken,
+    ) -> Result<Vec<MsiProduct>, ProviderError> {
+        if cancel.is_aborted() {
+            return Ok(Vec::new());
+        }
         let mut raw_products = Vec::new();
         let mut index = 0u32;
         let mut sid = vec![0u16; 256];
 
         loop {
+            if cancel.is_aborted() {
+                return Ok(Vec::new());
+            }
             let mut product_code = [0u16; 39];
             let mut context = MSIINSTALLCONTEXT::default();
             let mut sid_length = sid.len() as u32;
@@ -90,14 +103,20 @@ impl MsiProductSource for Win32MsiProducts {
         let registry = Win32Registry::new();
         // One pass over the four Uninstall roots replaces up to four per-product
         // key opens for every MSI product.
-        let system_components = SystemComponentProducts::capture(&registry);
+        let system_components = SystemComponentProducts::capture(&registry, cancel);
         let products = raw_products
             .par_iter()
             .filter_map(|(code, sid, context)| {
+                if cancel.is_aborted() {
+                    return None;
+                }
                 read_product(code, sid, *context, &system_components)
             })
             .collect();
 
+        if cancel.is_aborted() {
+            return Ok(Vec::new());
+        }
         Ok(products)
     }
 }
@@ -169,10 +188,13 @@ struct SystemComponentProducts {
 }
 
 impl SystemComponentProducts {
-    fn capture(registry: &Win32Registry) -> Self {
+    fn capture(registry: &Win32Registry, cancel: &rbu_core::runner::CancellationToken) -> Self {
         let mut codes = HashSet::new();
         for hive in [RegistryHive::Hklm, RegistryHive::Hkcu] {
             for view in [RegistryView::Native64, RegistryView::Native32] {
+                if cancel.is_aborted() {
+                    return Self { codes };
+                }
                 let root = RegistryKey::new(
                     hive,
                     view,
@@ -182,6 +204,9 @@ impl SystemComponentProducts {
                     continue;
                 };
                 for child in children {
+                    if cancel.is_aborted() {
+                        return Self { codes };
+                    }
                     let key = root.child(&child);
                     if registry.is_hidden_uninstall_key(&key) {
                         codes.insert(normalize_product_code(&child));
@@ -288,6 +313,16 @@ fn to_wide(value: &str) -> Vec<u16> {
 
 const MAX_SID_UNITS: usize = 1024;
 const MAX_PRODUCT_INFO_UNITS: u32 = 65_536;
+
+#[test]
+fn v22_cancel_before_native_msi_enumeration() {
+    let token = rbu_core::runner::CancellationToken::new();
+    token.abort();
+    assert!(Win32MsiProducts::new()
+        .products_cancellable(&token)
+        .unwrap()
+        .is_empty());
+}
 
 #[cfg(test)]
 mod tests {

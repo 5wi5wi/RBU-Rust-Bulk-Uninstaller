@@ -25,13 +25,17 @@ pub(crate) type GameKey = (RegistryKey, Vec<RegistryValue>);
 /// Missing launcher roots are normal (the launcher is not installed), so they
 /// must not fail discovery. Unexpected errors still surface as a provider
 /// failure so the report can name the source.
-pub(crate) fn scan(
+pub(crate) fn scan_cancellable(
     registry: &dyn RegistryReader,
     provider: &'static str,
     roots: &[GameRoot],
+    cancel: &crate::runner::CancellationToken,
 ) -> Result<Vec<GameKey>, ProviderError> {
     let mut found = Vec::new();
     for root in roots {
+        if cancel.is_aborted() {
+            return Ok(Vec::new());
+        }
         let key = RegistryKey::new(RegistryHive::Hklm, root.view, root.path);
         let subkeys = match registry.subkeys(&key) {
             Ok(subkeys) => subkeys,
@@ -39,6 +43,9 @@ pub(crate) fn scan(
             Err(error) => return Err(ProviderError::new(provider, error)),
         };
         for name in subkeys {
+            if cancel.is_aborted() {
+                return Ok(Vec::new());
+            }
             let child = key.child(&name);
             match registry.values(&child) {
                 Ok(values) => found.push((child, values)),

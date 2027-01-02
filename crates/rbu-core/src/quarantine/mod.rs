@@ -165,6 +165,29 @@ pub trait QuarantineMover: Send + Sync {
         source: &Path,
         destination: &Path,
     ) -> Result<MoveOutcome, QuarantineFsError>;
+
+    /// Recreate missing destination parents and move without replacement.
+    ///
+    /// Platform movers that can create the parent chain while holding pinned
+    /// no-follow handles override this so no ancestor can be swapped between
+    /// validation, creation and the rename.
+    fn move_no_replace_restore(
+        &self,
+        source: &Path,
+        destination: &Path,
+    ) -> Result<MoveOutcome, QuarantineFsError> {
+        match path::ensure_parent_chain_create(destination) {
+            Ok(()) => self.move_no_replace(source, destination),
+            Err(QuarantineError::RefusedReparse(path)) => {
+                Err(QuarantineFsError::RefusedReparse(PathBuf::from(path)))
+            }
+            Err(QuarantineError::UnsafePath(message)) => {
+                Err(QuarantineFsError::UnsafePath(message))
+            }
+            Err(QuarantineError::Io(error)) => Err(QuarantineFsError::Other(error.to_string())),
+            Err(other) => Err(QuarantineFsError::Other(other.to_string())),
+        }
+    }
 }
 
 /// Structured platform restore failure. `reason` lets the engine surface
@@ -220,7 +243,7 @@ pub trait QuarantinePlatform: Send + Sync {
     fn import_startup_registry(
         &self,
         file: &VerifiedBackupFile,
-        view: u32,
+        backup: &crate::quarantine::StartupBackupRef,
     ) -> Result<(), PlatformRestoreError>;
     /// Restore a Startup folder item at `original_path` with create-new/no
     /// overwrite and no-follow parents.

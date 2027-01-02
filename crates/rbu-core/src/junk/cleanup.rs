@@ -14,7 +14,7 @@ use crate::model::AppEntry;
 use crate::paths::SystemPaths;
 use crate::ports::{
     DeleteMode, FileRemover, FileSystem, FileWriter, RebootDeleteErrorKind, RebootDeleter,
-    RegistryKey, RegistryReader, RegistryWriter, RemoveError, RemoveOutcome,
+    RegistryHive, RegistryKey, RegistryReader, RegistryWriter, RemoveError, RemoveOutcome,
 };
 use crate::quarantine::{
     QuarantineApp, QuarantineAttempt, QuarantineBatch, QuarantineEntryKind, QuarantineError,
@@ -105,10 +105,18 @@ pub struct CleanupSummary {
     pub scheduled_on_reboot: ScheduledOnRebootSummary,
 }
 
+/// Explained before an elevated cleanup moves leftovers into the
+/// administrator-only machine recovery store.
+pub const ELEVATED_RECOVERY_NOTICE: &str = "Running as administrator: quarantined leftovers are stored in the administrator-only recovery store under %ProgramData%\\RBU-Recovery-v1\\<SID>. Restore them in an elevated session with the same Windows account, or delete the batch from History.";
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CleanupReport {
     pub results: Vec<CleanupResult>,
     pub backup_directory: Option<PathBuf>,
+    /// Explains the recovery mode when this run can quarantine into the
+    /// administrator-only machine store.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recovery_notice: Option<String>,
     pub aborted: bool,
     /// Paths whose delete failed because a running process holds them. A
     /// reboot-scheduled delete is the only way left for these, and the GUI
@@ -250,6 +258,17 @@ impl CleanupEngine {
             && self.quarantine_platform.is_some()
     }
 
+    fn elevated_writer(&self) -> bool {
+        self.writer.supports_backup_hive(RegistryHive::Hklm)
+            && !self.writer.supports_backup_hive(RegistryHive::Hkcu)
+    }
+
+    /// Recovery-mode explanation for an elevated quarantine run, when one
+    /// applies. Callers can show it before running the cleanup.
+    pub fn recovery_notice(&self) -> Option<&'static str> {
+        (self.quarantine_active() && self.elevated_writer()).then_some(ELEVATED_RECOVERY_NOTICE)
+    }
+
     /// Opt in to registering locked leftovers for deletion at the next reboot.
     /// Ignored unless [`CleanupOptions::delete_on_reboot`] is also set.
     pub fn with_reboot_deleter(mut self, deleter: Arc<dyn RebootDeleter>) -> Self {
@@ -282,7 +301,10 @@ impl CleanupEngine {
         choices: &BTreeMap<String, CleanupChoice>,
     ) -> CleanupReport {
         let safety = SafetyEngine::new(self.fs.as_ref(), &self.paths, remaining);
-        let mut report = CleanupReport::default();
+        let mut report = CleanupReport {
+            recovery_notice: self.recovery_notice().map(str::to_owned),
+            ..CleanupReport::default()
+        };
         let mut selected = Vec::new();
 
         for candidate in candidates {
@@ -828,6 +850,28 @@ impl CleanupEngine {
                         &format!("Curated registry key changed. Nothing deleted. {reason}"),
                     ));
                     continue;
+                }
+            }
+            if candidate.curated.is_none()
+                && candidate.kind == JunkKind::AppRegistryKey
+                && crate::safety::is_direct_software_child(&key.path)
+            {
+                match super::registry::key_is_empty(self.registry.as_ref(), key) {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        report.results.push(skip(
+                            candidate,
+                            "registry key is no longer empty; nothing deleted",
+                        ));
+                        continue;
+                    }
+                    Err(error) => {
+                        report.results.push(skip(
+                            candidate,
+                            &format!("could not verify empty registry key: {error}"),
+                        ));
+                        continue;
+                    }
                 }
             }
             report.results.push(

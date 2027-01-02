@@ -844,6 +844,25 @@ fn folder_row(
     });
 }
 
+fn deletion_summary_text(lang: UiLanguage, removed: usize, failed: usize) -> String {
+    if failed == 0 {
+        i18n::fill(
+            lang,
+            TextKey::ToolsRemovedFolderS,
+            &[("removed", &removed.to_string())],
+        )
+    } else {
+        i18n::fill(
+            lang,
+            TextKey::ToolsRemovedFolderSCouldNotBeRemoved,
+            &[
+                ("removed", &removed.to_string()),
+                ("0", &failed.to_string()),
+            ],
+        )
+    }
+}
+
 fn deletion_summary(
     ui: &mut egui::Ui,
     deletions: &[FolderDeletion],
@@ -852,25 +871,11 @@ fn deletion_summary(
 ) {
     let failed: Vec<&FolderDeletion> = deletions.iter().filter(|d| d.error.is_some()).collect();
     let removed = deletions.len().saturating_sub(failed.len());
+    let summary = deletion_summary_text(lang, removed, failed.len());
     if failed.is_empty() {
-        notice(
-            ui,
-            Tone::Success,
-            &i18n::fill(
-                lang,
-                TextKey::ToolsRemovedFolderS,
-                &[("removed", &removed.to_string())],
-            ),
-        );
+        notice(ui, Tone::Success, &summary);
     } else {
-        notice(
-            ui,
-            Tone::Warning,
-            &format!(
-                "Removed {removed} folder(s); {} could not be removed.",
-                failed.len()
-            ),
-        );
+        notice(ui, Tone::Warning, &summary);
         for deletion in failed {
             let reason = deletion
                 .error
@@ -1314,5 +1319,30 @@ mod tests {
             });
             assert!(chevron, "{theme:?}: Tools menu chevron missing");
         }
+    }
+
+    #[test]
+    fn v33_deletion_summary_uses_localized_partial_error_with_both_counts() {
+        for &lang in i18n::ALL {
+            let text = deletion_summary_text(lang, 3, 2);
+            assert!(
+                !text.contains("{removed}") && !text.contains("{0}"),
+                "{lang:?}: unreplaced placeholder in {text:?}"
+            );
+            assert!(
+                text.contains('3') && text.contains('2'),
+                "{lang:?}: missing removed/failed counts in {text:?}"
+            );
+        }
+        assert_eq!(
+            deletion_summary_text(UiLanguage::En, 3, 2),
+            "Removed 3 folder(s); 2 could not be removed."
+        );
+        let ru = deletion_summary_text(UiLanguage::Ru, 3, 2);
+        assert_ne!(
+            ru, "Removed 3 folder(s); 2 could not be removed.",
+            "Russian partial summary must use the localized catalog string"
+        );
+        assert!(ru.contains('3') && ru.contains('2'), "{ru:?}");
     }
 }

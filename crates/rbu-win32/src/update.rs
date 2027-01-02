@@ -578,10 +578,46 @@ impl UpdateSession {
     }
 }
 
+fn open_untransferred_session_marker(dir: &Path) -> Option<std::fs::File> {
+    use std::{io::Read, os::windows::fs::OpenOptionsExt};
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .share_mode(0)
+        .custom_flags(windows::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT.0)
+        .open(dir.join(SESSION_MARKER))
+        .ok()?;
+    let mut bytes = Vec::new();
+    if (&file)
+        .take(LEASE_BYTES.len() as u64 + 1)
+        .read_to_end(&mut bytes)
+        .is_err()
+        || bytes != LEASE_BYTES
+    {
+        return None;
+    }
+    Some(file)
+}
+
+fn remove_discard_child(path: &Path) -> std::io::Result<()> {
+    use std::os::windows::fs::MetadataExt;
+    use windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+    let meta = std::fs::symlink_metadata(path)?;
+    if meta.is_dir() {
+        if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0) != 0 {
+            std::fs::remove_dir(path)
+        } else {
+            std::fs::remove_dir_all(path)
+        }
+    } else {
+        std::fs::remove_file(path)
+    }
+}
+
 /// A name or PID alone cannot prove abandonment. Require an unlocked,
 /// untransferred session marker and claim its directory by renaming it.
+/// Keep the session marker until every other child is removed so a partial
+/// cleanup (for example, due to a temporary file lock) can safely retry later.
 pub fn cleanup_stale_update_temp_in(root: &Path, _current_pid: u32) -> usize {
-    use std::{io::Read, os::windows::fs::OpenOptionsExt};
     if !crate::storage::safe_local_dir(root) {
         return 0;
     }
@@ -591,33 +627,55 @@ pub fn cleanup_stale_update_temp_in(root: &Path, _current_pid: u32) -> usize {
     let mut count = 0;
     for item in items.flatten() {
         let path = item.path();
-        if !item.file_name().to_string_lossy().starts_with(TEMP_PREFIX)
-            || !crate::storage::safe_local_dir(&path)
-        {
+        let file_name = item.file_name();
+        let name = file_name.to_string_lossy();
+        if !name.starts_with(TEMP_PREFIX) || !crate::storage::safe_local_dir(&path) {
             continue;
         }
-        let Ok(file) = std::fs::OpenOptions::new()
-            .read(true)
-            .share_mode(0)
-            .custom_flags(windows::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT.0)
-            .open(path.join(SESSION_MARKER))
-        else {
+        let Some(marker) = open_untransferred_session_marker(&path) else {
             continue;
         };
-        let mut bytes = Vec::new();
-        if file
-            .take(LEASE_BYTES.len() as u64 + 1)
-            .read_to_end(&mut bytes)
-            .is_err()
-            || bytes != LEASE_BYTES
-        {
+        let (target, marker) = if name.ends_with(".discard") {
+            (path, marker)
+        } else {
+            // Release the exclusive marker handle before renaming the directory.
+            drop(marker);
+            let mut claimed = file_name;
+            claimed.push(".discard");
+            let claimed = root.join(claimed);
+            if std::fs::rename(&path, &claimed).is_err()
+                || !crate::storage::safe_local_dir(&claimed)
+            {
+                continue;
+            }
+            let Some(marker) = open_untransferred_session_marker(&claimed) else {
+                continue;
+            };
+            (claimed, marker)
+        };
+        let Ok(children) = std::fs::read_dir(&target) else {
             continue;
+        };
+        let mut all_removed = true;
+        for child in children {
+            let Ok(child) = child else {
+                all_removed = false;
+                continue;
+            };
+            if child.file_name() == SESSION_MARKER {
+                continue;
+            }
+            if remove_discard_child(&child.path()).is_err() {
+                all_removed = false;
+            }
         }
-        let mut claimed = item.file_name();
-        claimed.push(".discard");
-        let claimed = root.join(claimed);
-        if std::fs::rename(&path, &claimed).is_ok() && std::fs::remove_dir_all(&claimed).is_ok() {
-            count += 1;
+        if all_removed {
+            drop(marker);
+            if std::fs::remove_file(target.join(SESSION_MARKER)).is_ok()
+                && std::fs::remove_dir(&target).is_ok()
+            {
+                count += 1;
+            }
         }
     }
     count
@@ -1360,6 +1418,79 @@ mod tests {
         let temp = tempfile::tempdir().expect("temp dir");
         let missing = temp.path().join("no-such-directory");
         assert_eq!(cleanup_stale_update_temp_in(&missing, 1), 0);
+    }
+
+    #[test]
+    fn v25_discard_retry_succeeds_after_lock_release_and_preserves_foreign_dirs() {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let temp = tempfile::tempdir().expect("temp dir");
+        let root = temp.path();
+
+        let abandoned = root.join("rbu-update-0.9.2-retry");
+        std::fs::create_dir_all(abandoned.join("nested")).unwrap();
+        let locked_file = abandoned.join("nested").join("payload.bin");
+        std::fs::write(&locked_file, b"locked").unwrap();
+        std::fs::write(abandoned.join("removable.txt"), b"ok").unwrap();
+        drop(UpdateSession::begin(&abandoned).unwrap());
+
+        // Foreign directories, including ones ending in `.discard`, must stay untouched.
+        let foreign_plain = root.join("not-rbu.discard");
+        std::fs::create_dir(&foreign_plain).unwrap();
+        std::fs::write(foreign_plain.join("keep.txt"), b"keep").unwrap();
+
+        let foreign_prefixed = root.join("rbu-update-stranger.discard");
+        std::fs::create_dir(&foreign_prefixed).unwrap();
+        std::fs::write(foreign_prefixed.join("keep.txt"), b"keep").unwrap();
+
+        let handed_off = root.join("rbu-update-0.9.2-handedoff.discard");
+        std::fs::create_dir(&handed_off).unwrap();
+        let handed_lease = UpdateSession::begin(&handed_off).unwrap();
+        handed_lease.handoff().unwrap();
+        drop(handed_lease);
+
+        // Hold an exclusive lock on the nested payload file (without DELETE sharing).
+        let lock = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(1)
+            .open(&locked_file)
+            .unwrap();
+        // On Windows, renaming a directory fails while a file inside it is open,
+        // so simulate the post-rename partial-removal state by renaming before
+        // taking a lock or locking inside an already-claimed `.discard` dir.
+        drop(lock);
+
+        let discard = root.join("rbu-update-0.9.2-retry.discard");
+        std::fs::rename(&abandoned, &discard).unwrap();
+        let locked_in_discard = discard.join("nested").join("payload.bin");
+        let lock = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(1)
+            .open(&locked_in_discard)
+            .unwrap();
+
+        // First sweep removes unlocked siblings but keeps the marker so a retry works.
+        assert_eq!(cleanup_stale_update_temp_in(root, 4242), 0);
+        assert!(discard.exists());
+        assert!(discard.join(SESSION_MARKER).exists());
+        assert!(!discard.join("removable.txt").exists());
+        assert!(locked_in_discard.exists());
+
+        // Release the lock and retry: the leftover `.discard` directory is now cleaned up.
+        drop(lock);
+        assert_eq!(cleanup_stale_update_temp_in(root, 4242), 1);
+        assert!(!discard.exists());
+
+        // All foreign or handed-off directories remain completely intact.
+        assert_eq!(
+            std::fs::read(foreign_plain.join("keep.txt")).unwrap(),
+            b"keep"
+        );
+        assert_eq!(
+            std::fs::read(foreign_prefixed.join("keep.txt")).unwrap(),
+            b"keep"
+        );
+        assert!(handed_off.join(SESSION_MARKER).exists());
     }
 
     #[test]

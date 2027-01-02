@@ -19,7 +19,7 @@ use windows::Win32::System::TaskScheduler::{
 use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 use windows::Win32::System::Variant::{VARIANT, VT_I4};
 
-use crate::com::with_sta;
+use crate::com::{with_sta, with_sta_mutation};
 use crate::error::Win32Error;
 
 const TASK_SCHEDULER_CLSID: GUID = GUID::from_u128(0x0f87369f_a4e5_4cfc_bd3e_73e6154572dd);
@@ -54,14 +54,46 @@ impl TaskStartup {
                 format!("invalid scheduled task path: {}", entry.location),
             )
         })?;
-        with_sta(move || {
+        let reviewed = entry.clone();
+        with_sta_mutation(move || {
             let service = connect()?;
             let folder = service_get_folder(&service, &folder_path)?;
             let task = folder_get_task(&folder, &task_name)?;
+            let xml = task_xml(&task)?;
+            if !reviewed_task_matches(&xml, task_enabled(&task)?, &reviewed) {
+                return Err(Win32Error::Message(
+                    "Task changed. Rescan before enabling or disabling it.".into(),
+                ));
+            }
             let value = windows::Win32::Foundation::VARIANT_BOOL(if enabled { -1 } else { 0 });
             // SAFETY: task is a live Task Scheduler COM object, and SetEnabled only changes the
             // enabled flag. The COM apartment is initialized by with_sta on this thread.
             unsafe { task.SetEnabled(value) }?;
+            Ok(())
+        })
+        .map_err(startup_error)
+    }
+
+    pub(super) fn validate(&self, entry: &StartupEntry) -> Result<(), StartupError> {
+        let (folder_path, task_name) = split_task_path(&entry.location).ok_or_else(|| {
+            StartupError::new(
+                0,
+                format!("invalid scheduled task path: {}", entry.location),
+            )
+        })?;
+        let reviewed = entry.clone();
+        with_sta(move || {
+            let service = connect()?;
+            let folder = service_get_folder(&service, &folder_path)?;
+            let current = folder_get_task(&folder, &task_name)?;
+            let xml = task_xml(&current)?;
+            if !reviewed_task_matches(&xml, task_enabled(&current)?, &reviewed) {
+                return Err(Win32Error::Message(
+                    "Task changed. Rescan before removing it.".into(),
+                ));
+            }
+            let sid = current_user_sid();
+            task_restore_plan(&xml, reviewed.scope, sid.as_deref()).map_err(Win32Error::Message)?;
             Ok(())
         })
         .map_err(startup_error)
@@ -81,19 +113,18 @@ impl TaskStartup {
         })?;
         let reviewed = entry.clone();
         let dir = dir.to_path_buf();
-        with_sta(move || {
+        with_sta_mutation(move || {
             let service = connect()?;
             let folder = service_get_folder(&service, &folder_path)?;
             let current = folder_get_task(&folder, &task_name)?;
             let xml = task_xml(&current)?;
-            if parse_command(&xml) != reviewed.command
-                || task_enabled(&current)? != reviewed.enabled
-            {
+            if !reviewed_task_matches(&xml, task_enabled(&current)?, &reviewed) {
                 return Err(Win32Error::Message(
-                    "Task command changed. Rescan before removing it.".into(),
+                    "Task changed. Rescan before removing it.".into(),
                 ));
             }
-            user_task_plan(&xml, current_user_sid().as_deref()).map_err(Win32Error::Message)?;
+            let sid = current_user_sid();
+            task_restore_plan(&xml, reviewed.scope, sid.as_deref()).map_err(Win32Error::Message)?;
             super::backup::save_to(
                 &dir,
                 &reviewed,
@@ -118,20 +149,19 @@ impl TaskStartup {
         })?;
         let reviewed = entry.clone();
         let backup_root = backup_root.to_owned();
-        with_sta(move || {
+        with_sta_mutation(move || {
             let service = connect()?;
             let folder = service_get_folder(&service, &folder_path)?;
             // Refresh the exact registration, including its Scheduler subfolder.
             let current = folder_get_task(&folder, &task_name)?;
             let xml = task_xml(&current)?;
-            if parse_command(&xml) != reviewed.command
-                || task_enabled(&current)? != reviewed.enabled
-            {
+            if !reviewed_task_matches(&xml, task_enabled(&current)?, &reviewed) {
                 return Err(Win32Error::Message(
-                    "Task command changed. Rescan before removing it.".into(),
+                    "Task changed. Rescan before removing it.".into(),
                 ));
             }
-            user_task_plan(&xml, current_user_sid().as_deref()).map_err(Win32Error::Message)?;
+            let sid = current_user_sid();
+            task_restore_plan(&xml, reviewed.scope, sid.as_deref()).map_err(Win32Error::Message)?;
             super::backup::save(
                 &backup_root,
                 &reviewed,
@@ -178,10 +208,16 @@ pub(super) fn restore_task(location: &str, xml: &str) -> Result<(), StartupError
     {
         return Err(StartupError::new(0, "invalid scheduled task name"));
     }
-    let (logon_type, user_id) = user_task_plan(xml, current_user_sid().as_deref())
-        .map_err(|message| StartupError::new(0, message))?;
+    let sid = current_user_sid();
+    let (logon_type, user_id) = restore_task_plan_for(
+        xml,
+        task_scope(xml),
+        crate::recovery::elevated(),
+        sid.as_deref(),
+    )
+    .map_err(|message| StartupError::new(0, message))?;
     let xml = xml.to_owned();
-    with_sta(move || {
+    with_sta_mutation(move || {
         let service = connect()?;
         let folder = service_get_or_create_folder(&service, &folder_path)?;
         match folder_get_task(&folder, &task_name) {
@@ -302,7 +338,7 @@ impl rbu_core::junk::TaskFolders for Win32TaskFolders {
     }
     fn remove_empty(&self, name: &str) -> Result<(), String> {
         let name = name.to_owned();
-        with_sta(move || {
+        with_sta_mutation(move || {
             let service = connect()?;
             let root = service_get_folder(&service, r"\")?;
             if !empty_folder(&service, &name)? {
@@ -519,6 +555,7 @@ fn read_task(
         enabled,
         path,
     );
+    entry.task_xml_sha256 = Some(rbu_core::update::sha256_bytes(xml.as_bytes()));
     if xml.matches("<Command>").count() == 1 {
         super::targets::resolve_task(
             &mut entry,
@@ -909,6 +946,57 @@ fn user_task_plan(
     Ok(plan)
 }
 
+fn reviewed_task_matches(xml: &str, current_enabled: bool, reviewed: &StartupEntry) -> bool {
+    current_enabled == reviewed.enabled
+        && parse_command(xml) == reviewed.command
+        && reviewed
+            .task_xml_sha256
+            .as_ref()
+            .is_some_and(|digest| *digest == rbu_core::update::sha256_bytes(xml.as_bytes()))
+}
+
+fn task_restore_plan(
+    xml: &str,
+    scope: StartupScope,
+    sid: Option<&str>,
+) -> Result<(TASK_LOGON_TYPE, Option<String>), String> {
+    match scope {
+        StartupScope::User => user_task_plan(xml, sid),
+        StartupScope::Machine => machine_task_plan(xml, sid),
+    }
+}
+
+fn machine_task_plan(
+    xml: &str,
+    sid: Option<&str>,
+) -> Result<(TASK_LOGON_TYPE, Option<String>), String> {
+    let current_user = std::env::var("USERNAME").ok();
+    if task_scope_with(xml, current_user.as_deref(), sid) != StartupScope::Machine {
+        return Err("Scheduled task scope differs from the reviewed machine entry".into());
+    }
+    let plan = restore_plan(xml)?;
+    if task_principal(xml).user.is_none() {
+        return Err("Scheduled task has no captured principal; the task was not removed".into());
+    }
+    Ok(plan)
+}
+
+fn restore_task_plan_for(
+    xml: &str,
+    scope: StartupScope,
+    elevated: bool,
+    sid: Option<&str>,
+) -> Result<(TASK_LOGON_TYPE, Option<String>), String> {
+    if elevated != (scope == StartupScope::Machine) {
+        return Err(if elevated {
+            "User startup tasks can only be restored without elevation".into()
+        } else {
+            "Machine startup tasks can only be restored as administrator".into()
+        });
+    }
+    task_restore_plan(xml, scope, sid)
+}
+
 #[test]
 fn r05_registration_is_create_only_for_current_user() {
     let sid = "S-1-5-21-1-2-3-1000";
@@ -931,6 +1019,52 @@ fn r05_registration_is_create_only_for_current_user() {
     )
     .is_err());
     assert_eq!(registration_flags(), 2 | 32);
+}
+
+#[test]
+fn v01_machine_tasks_use_machine_restore_plan_and_scope_checks() {
+    let sid = "S-1-5-21-1-2-3-1000";
+    let machine = r#"<Task><Principals><Principal><UserId>S-1-5-18</UserId><LogonType>ServiceAccount</LogonType></Principal></Principals></Task>"#;
+    let user = format!("<Task><Principals><Principal><UserId>{sid}</UserId><LogonType>InteractiveToken</LogonType></Principal></Principals></Task>");
+    assert!(machine_task_plan(machine, Some(sid)).is_ok());
+    assert!(task_restore_plan(machine, StartupScope::Machine, Some(sid)).is_ok());
+    assert!(task_restore_plan(machine, StartupScope::User, Some(sid)).is_err());
+    assert!(task_restore_plan(&user, StartupScope::Machine, Some(sid)).is_err());
+    assert!(task_restore_plan(&user, StartupScope::User, Some(sid)).is_ok());
+
+    assert!(restore_task_plan_for(machine, StartupScope::Machine, true, Some(sid)).is_ok());
+    assert!(restore_task_plan_for(machine, StartupScope::Machine, false, Some(sid)).is_err());
+    assert!(restore_task_plan_for(&user, StartupScope::User, false, Some(sid)).is_ok());
+    assert!(restore_task_plan_for(&user, StartupScope::User, true, Some(sid)).is_err());
+
+    let password = machine.replace("ServiceAccount", "Password");
+    assert!(task_restore_plan(&password, StartupScope::Machine, Some(sid)).is_err());
+}
+
+#[test]
+fn v05_reviewed_task_requires_matching_command_and_enabled_state() {
+    let mut entry = StartupEntry::new(
+        "Task",
+        r"C:\Program Files\Demo\demo.exe --run",
+        StartupSource::ScheduledTask,
+        StartupScope::Machine,
+        true,
+        r"\Demo\Task",
+    );
+    let xml = r#"<Task><Actions><Exec><Command>C:\Program Files\Demo\demo.exe</Command><Arguments>--run</Arguments></Exec></Actions></Task>"#;
+    assert!(!reviewed_task_matches(xml, true, &entry));
+    entry.task_xml_sha256 = Some(rbu_core::update::sha256_bytes(xml.as_bytes()));
+    assert!(reviewed_task_matches(xml, true, &entry));
+    for extra in ["<Triggers/>", "<Principals/>", "<Settings/>"] {
+        let changed = xml.replace("</Task>", &format!("{extra}</Task>"));
+        assert!(!reviewed_task_matches(&changed, true, &entry));
+    }
+    assert!(!reviewed_task_matches(xml, false, &entry));
+    assert!(!reviewed_task_matches(
+        &xml.replace("--run", "--changed"),
+        true,
+        &entry
+    ));
 }
 
 /// Derive the COM registration arguments from the captured task XML. Password

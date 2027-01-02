@@ -505,6 +505,9 @@ fn app_path_drive(path: &std::path::Path) -> Option<char> {
         .flatten()
 }
 
+pub const DISCOVERY_CANCELLED_PROVIDER: &str = "discovery";
+pub const DISCOVERY_CANCELLED_MESSAGE: &str = "Discovery scan cancelled.";
+
 /// Result of a full discovery run.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DiscoveryReport {
@@ -513,7 +516,30 @@ pub struct DiscoveryReport {
 }
 
 impl DiscoveryReport {
+    pub fn cancelled() -> Self {
+        Self {
+            apps: Vec::new(),
+            failures: vec![ProviderFailure {
+                provider: DISCOVERY_CANCELLED_PROVIDER.into(),
+                message: DISCOVERY_CANCELLED_MESSAGE.into(),
+            }],
+        }
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.failures.iter().any(|failure| {
+            failure.provider == DISCOVERY_CANCELLED_PROVIDER
+                && failure.message == DISCOVERY_CANCELLED_MESSAGE
+        })
+    }
+
     pub fn check_registry(&self) -> Result<(), String> {
+        if self.is_cancelled() {
+            return Err(
+                "Application scan was cancelled. Rescan Applications before removing entries."
+                    .into(),
+            );
+        }
         if self
             .failures
             .iter()
@@ -529,6 +555,11 @@ impl DiscoveryReport {
     /// Optional OS components have no application-directory ownership. Treat
     /// unknown sources conservatively and keep the readable rows for display.
     pub fn check_owners(&self) -> Result<(), String> {
+        if self.is_cancelled() {
+            return Err(
+                "Application scan was cancelled. Rescan Applications before cleanup.".into(),
+            );
+        }
         let missing: Vec<_> = self
             .failures
             .iter()

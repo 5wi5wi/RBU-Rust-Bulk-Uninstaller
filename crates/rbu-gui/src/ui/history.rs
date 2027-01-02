@@ -10,8 +10,8 @@ use egui_extras::{Column, TableBuilder};
 
 use crate::i18n::{self, TextKey, UiLanguage};
 use crate::state::history::{
-    canonical_path_key, BackupFolder, HistoryView, QuarantineBatch, RemovalOutcome,
-    UninstallHistory, UninstallHistoryEntry,
+    canonical_path_key, BackupFolder, HistoryView, QuarantineBatch, QuarantineCache,
+    QuarantineUnavailable, RemovalOutcome, UninstallHistory, UninstallHistoryEntry,
 };
 use crate::state::view_model::format_size;
 use crate::theme;
@@ -69,6 +69,8 @@ pub struct HistoryUiState {
     backups: BTreeMap<usize, BackupFolder>,
     /// Validated quarantine batch summaries, inspected by the worker.
     quarantines: BTreeMap<usize, QuarantineBatch>,
+    /// Why a recorded quarantine pointer has no batch summary.
+    quarantine_unavailable: BTreeMap<usize, QuarantineUnavailable>,
     /// A worker snapshot has been installed since the last open/clear, so the
     /// modal may preselect from it. Painting never probes folders itself.
     backups_ready: bool,
@@ -109,6 +111,7 @@ impl HistoryUiState {
         // deleted them since the last look, so the stale cache cannot select.
         self.backups.clear();
         self.quarantines.clear();
+        self.quarantine_unavailable.clear();
         self.backups_ready = false;
     }
 
@@ -137,10 +140,11 @@ impl HistoryUiState {
         &mut self,
         history: &UninstallHistory,
         backups: BTreeMap<usize, BackupFolder>,
-        quarantines: BTreeMap<usize, QuarantineBatch>,
+        quarantines: QuarantineCache,
     ) {
         self.backups = backups;
-        self.quarantines = quarantines;
+        self.quarantines = quarantines.batches;
+        self.quarantine_unavailable = quarantines.unavailable;
         self.backups_ready = true;
         self.prune_selection(history);
     }
@@ -150,6 +154,7 @@ impl HistoryUiState {
     pub fn clear_backups(&mut self) {
         self.backups.clear();
         self.quarantines.clear();
+        self.quarantine_unavailable.clear();
         self.backups_ready = false;
         self.preselected = false;
         self.selected = None;
@@ -228,6 +233,7 @@ impl HistoryUiState {
         self.backups
             .keys()
             .chain(self.quarantines.keys())
+            .chain(self.quarantine_unavailable.keys())
             .min()
             .copied()
     }
@@ -297,6 +303,7 @@ impl HistoryUiState {
                 .collect();
             for index in purged {
                 self.quarantines.remove(&index);
+                self.quarantine_unavailable.remove(&index);
                 // A nested registry backup lived inside the batch and went
                 // with it; an external legacy backup keeps its cache.
                 let nested = self.backups.get(&index).is_some_and(|folder| {
@@ -691,13 +698,24 @@ fn details_strip(
         // usable, exactly as before quarantine existed.
         backup_strip(ui, state, tokens, commands, restore_blocked, lang);
     } else if entry.quarantine_dir.is_some() && state.backups_ready {
-        quarantine_unavailable(ui, tokens, lang);
+        let reason = state
+            .quarantine_unavailable
+            .get(&index)
+            .copied()
+            .unwrap_or(QuarantineUnavailable::Invalid);
+        quarantine_unavailable(ui, reason, tokens, lang);
     }
 }
 
-/// The selected run has a quarantine pointer but its manifest is missing,
-/// tampered with, or unreadable: say so and offer no restore action.
-fn quarantine_unavailable(ui: &mut egui::Ui, tokens: &theme::Tokens, lang: UiLanguage) {
+/// The selected run has a quarantine pointer without a usable batch: explain
+/// whether the folder is missing, inaccessible, or invalid and offer no
+/// restore action.
+fn quarantine_unavailable(
+    ui: &mut egui::Ui,
+    reason: QuarantineUnavailable,
+    tokens: &theme::Tokens,
+    lang: UiLanguage,
+) {
     egui::Frame::new()
         .fill(tokens.well)
         .stroke(Stroke::new(1.0, tokens.border))
@@ -710,14 +728,18 @@ fn quarantine_unavailable(ui: &mut egui::Ui, tokens: &theme::Tokens, lang: UiLan
                 12.0,
             ));
             ui.add_space(4.0);
-            notice(
-                ui,
-                Tone::Warning,
-                i18n::t(
-                    lang,
-                    TextKey::HistoryThisQuarantineBatchIsUnavailableItsManifest,
-                ),
-            );
+            let key = match reason {
+                QuarantineUnavailable::Missing => {
+                    TextKey::HistoryThisQuarantineBatchIsMissingItsDirectoryNo
+                }
+                QuarantineUnavailable::Inaccessible => {
+                    TextKey::HistoryThisQuarantineBatchIsNotAccessibleRunRbu
+                }
+                QuarantineUnavailable::Invalid => {
+                    TextKey::HistoryThisQuarantineBatchIsUnavailableItsManifest
+                }
+            };
+            notice(ui, Tone::Warning, i18n::t(lang, key));
         });
 }
 
@@ -2093,7 +2115,7 @@ mod tests {
 
         // The worker's fresh snapshot (folder gone) prunes the selection.
         state.restore_armed = true;
-        state.install_cache(&history, BTreeMap::new(), BTreeMap::new());
+        state.install_cache(&history, BTreeMap::new(), QuarantineCache::default());
         assert_eq!(state.selected, None);
         assert!(!state.restore_armed);
         assert!(state.selected_backup().is_none());
@@ -2319,6 +2341,7 @@ mod tests {
 
     fn partial_conflict_report() -> RestoreReport {
         RestoreReport {
+            already_restored: 0,
             files_restored: 1,
             files_conflicted: 2,
             files_in_recycle_bin: 1,
@@ -2766,6 +2789,7 @@ mod tests {
         state.on_quarantine_restored(
             batch.clone(),
             Ok(RestoreReport {
+                already_restored: 0,
                 files_restored: 2,
                 registry_restored: 1,
                 ..RestoreReport::default()
@@ -2794,6 +2818,7 @@ mod tests {
         state.on_quarantine_purged(
             batch.clone(),
             Ok(rbu_core::quarantine::PurgeReport {
+                already_absent: 0,
                 files_purged: 3,
                 registry_purged: 1,
                 startup_purged: 1,
@@ -2842,6 +2867,7 @@ mod tests {
         state.on_quarantine_purged(
             batch,
             Ok(rbu_core::quarantine::PurgeReport {
+                already_absent: 0,
                 files_purged: 1,
                 registry_purged: 1,
                 startup_purged: 0,
@@ -2969,7 +2995,7 @@ mod tests {
 
         // A fresh cache without the manifest keeps the row selected and shows
         // an explicit unavailable note instead of a restore button.
-        state.install_cache(&history, BTreeMap::new(), BTreeMap::new());
+        state.install_cache(&history, BTreeMap::new(), QuarantineCache::default());
         assert_eq!(state.selected, Some(1));
         let shapes = paint_modal(ThemeSetting::Light, &mut history, &mut state);
         assert!(has_text(
@@ -2979,6 +3005,37 @@ mod tests {
         assert!(!has_label(&shapes, "Restore all"));
         assert!(!has_label(&shapes, "Delete quarantine"));
         assert!(!has_label(&shapes, "Restore .reg"));
+
+        // Missing and inaccessible batches get distinct guidance.
+        let missing_message = "This quarantine batch is missing: its folder is no longer at the recorded path. Nothing can be restored from it.";
+        state.install_cache(
+            &history,
+            BTreeMap::new(),
+            QuarantineCache {
+                batches: BTreeMap::new(),
+                unavailable: BTreeMap::from([(1, QuarantineUnavailable::Missing)]),
+            },
+        );
+        let shapes = paint_modal(ThemeSetting::Light, &mut history, &mut state);
+        assert!(has_text(&shapes, missing_message));
+        assert!(!has_text(
+            &shapes,
+            "This quarantine batch is not accessible to this session. It may be stored in the administrator-only recovery store; run RBU as administrator with the same Windows account to inspect or restore it."
+        ));
+
+        let inaccessible_message = "This quarantine batch is not accessible to this session. It may be stored in the administrator-only recovery store; run RBU as administrator with the same Windows account to inspect or restore it.";
+        state.install_cache(
+            &history,
+            BTreeMap::new(),
+            QuarantineCache {
+                batches: BTreeMap::new(),
+                unavailable: BTreeMap::from([(1, QuarantineUnavailable::Inaccessible)]),
+            },
+        );
+        let shapes = paint_modal(ThemeSetting::Light, &mut history, &mut state);
+        assert!(has_text(&shapes, inaccessible_message));
+        assert!(!has_text(&shapes, missing_message));
+        assert!(!has_label(&shapes, "Restore all"));
     }
 
     /// An unreadable manifest falls back to a still-valid legacy `.reg` backup.
@@ -3040,6 +3097,7 @@ mod tests {
         assert!(has_label(&shapes, "Restore all"));
 
         let partial = rbu_core::quarantine::PurgeReport {
+            already_absent: 0,
             files_purged: 1,
             registry_purged: 0,
             startup_purged: 0,
@@ -3086,6 +3144,7 @@ mod tests {
         state.quarantines.insert(1, summary);
 
         let report = PurgeReport {
+            already_absent: 0,
             files_purged: 1,
             registry_purged: 0,
             startup_purged: 0,

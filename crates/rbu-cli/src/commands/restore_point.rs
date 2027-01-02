@@ -48,7 +48,7 @@ fn create_with(
 ) -> Result<String, CommandError> {
     let description = match requested {
         Some(text) => sanitize_restore_description(text)
-            .ok_or_else(|| CommandError::usage("--description cannot be blank"))?,
+            .ok_or_else(|| CommandError::usage_json("--description cannot be blank", json))?,
         None => DEFAULT_RESTORE_DESCRIPTION.to_owned(),
     };
     if !elevated {

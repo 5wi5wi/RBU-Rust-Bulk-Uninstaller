@@ -28,6 +28,16 @@ impl AppProvider for WingetAppProvider {
     }
 
     fn discover(&self) -> Result<Vec<AppEntry>, ProviderError> {
+        self.discover_cancellable(&crate::runner::CancellationToken::new())
+    }
+
+    fn discover_cancellable(
+        &self,
+        cancel: &crate::runner::CancellationToken,
+    ) -> Result<Vec<AppEntry>, ProviderError> {
+        if cancel.is_aborted() {
+            return Ok(Vec::new());
+        }
         let Some(root) = self.root.as_deref() else {
             return Ok(Vec::new());
         };
@@ -41,6 +51,9 @@ impl AppProvider for WingetAppProvider {
             .map_err(|error| ProviderError::new("winget", error))?;
         let mut apps = Vec::new();
         for entry in entries {
+            if cancel.is_aborted() {
+                return Ok(Vec::new());
+            }
             if !entry.is_dir {
                 continue;
             }

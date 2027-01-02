@@ -34,10 +34,10 @@ use rbu_core::{StartupEntry, SystemPaths};
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::HANDLE;
 use windows::Win32::Storage::FileSystem::{
-    GetDriveTypeW, GetFileInformationByHandle, MoveFileExW, BY_HANDLE_FILE_INFORMATION,
-    FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
-    FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
-    MOVEFILE_WRITE_THROUGH,
+    CreateDirectoryW, GetDriveTypeW, GetFileInformationByHandle, MoveFileExW,
+    BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS,
+    FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ,
+    FILE_SHARE_WRITE, MOVEFILE_WRITE_THROUGH,
 };
 use windows::Win32::System::WindowsProgramming::{
     DRIVE_CDROM, DRIVE_FIXED, DRIVE_RAMDISK, DRIVE_REMOVABLE,
@@ -54,6 +54,139 @@ pub struct Win32QuarantineMover;
 impl Win32QuarantineMover {
     pub fn new() -> Self {
         Self
+    }
+
+    fn move_with_parents(
+        &self,
+        source: &Path,
+        destination: &Path,
+        create_destination_parents: bool,
+    ) -> Result<MoveOutcome, QuarantineFsError> {
+        let source_str = source.to_str().ok_or_else(|| {
+            QuarantineFsError::UnsafePath("source path is not valid Unicode".into())
+        })?;
+        let destination_str = destination.to_str().ok_or_else(|| {
+            QuarantineFsError::UnsafePath("destination path is not valid Unicode".into())
+        })?;
+        validate_windows_absolute_path(source_str)
+            .map_err(|error| QuarantineFsError::UnsafePath(error.to_string()))?;
+        validate_windows_absolute_path(destination_str)
+            .map_err(|error| QuarantineFsError::UnsafePath(error.to_string()))?;
+        if source_str.eq_ignore_ascii_case(destination_str) {
+            return Err(QuarantineFsError::UnsafePath(
+                "source and destination are the same path".into(),
+            ));
+        }
+        let source_path = PathBuf::from(source_str);
+        let destination_path = PathBuf::from(destination_str);
+        let (source_drive, source_parts) = split_drive_parts(&source_path)?;
+        let (destination_drive, destination_parts) = split_drive_parts(&destination_path)?;
+        check_local_drive(source_drive)?;
+        check_local_drive(destination_drive)?;
+
+        let destination_ext = extended_path(destination_drive, &destination_parts);
+        match fs::symlink_metadata(&destination_ext) {
+            Ok(_) => {
+                return Err(QuarantineFsError::ConflictExists(destination_path));
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(io_error(&destination_path, error)),
+        }
+
+        let _destination_pins = pin_destination_ancestors(
+            destination_drive,
+            &destination_parts,
+            &destination_parts,
+            create_destination_parents,
+        )?;
+        let _source_pins = pin_ancestors(source_drive, &source_parts, &source_parts, true)?;
+        let source_ext = extended_path(source_drive, &source_parts);
+        let source_handle = open_no_follow(
+            &source_ext,
+            FILE_READ_ATTRIBUTES.0,
+            MUTABLE_SHARE | FILE_SHARE_DELETE.0,
+            &source_path,
+        )?;
+        let source_metadata = source_handle
+            .metadata()
+            .map_err(|error| io_error(&source_path, error))?;
+        if source_metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0 {
+            return Err(QuarantineFsError::RefusedReparse(source_path));
+        }
+        let is_directory = source_metadata.is_dir();
+        if !is_directory && !source_metadata.is_file() {
+            return Err(QuarantineFsError::UnsafePath(format!(
+                "unsupported source type: {}",
+                source_path.display()
+            )));
+        }
+        if is_directory {
+            ensure_tree_no_reparse(&source_ext, &source_path)?;
+        }
+        let before = identity_of(&source_handle)?;
+
+        let source_wide = wide(&source_ext);
+        let destination_wide = wide(&destination_ext);
+        // SAFETY: both pointers reference NUL-terminated UTF-16 buffers that
+        // outlive the call. The flags value is exactly MOVEFILE_WRITE_THROUGH:
+        // no copy-allowed, no replace-existing, no delay/hardlink flags.
+        // Source/destination paths were lexically validated as local drive
+        // paths; every existing ancestor and the source leaf are pinned with
+        // no-follow handles and reparse points were refused before this call.
+        let moved = unsafe {
+            MoveFileExW(
+                PCWSTR(source_wide.as_ptr()),
+                PCWSTR(destination_wide.as_ptr()),
+                MOVEFILE_WRITE_THROUGH,
+            )
+        };
+        if let Err(error) = moved {
+            let code = crate::error::Win32Error::from(error).code() as u32;
+            let mut mapped = classify_move_error(code, &source_path, &destination_path);
+            if fs::symlink_metadata(&destination_ext).is_ok()
+                && fs::symlink_metadata(&source_ext).is_ok()
+                && !matches!(mapped, QuarantineFsError::CrossVolume { .. })
+            {
+                mapped = QuarantineFsError::ConflictExists(destination_path.clone());
+            }
+            return Err(mapped);
+        }
+
+        // The rename already happened. Never turn a post-move inspection
+        // failure into a plain Err: callers would treat the payload as
+        // untracked. Report it as moved but unverified instead.
+        let verification = (|| -> Result<FileIdentity, QuarantineFsError> {
+            let destination_handle = open_no_follow(
+                &destination_ext,
+                FILE_READ_ATTRIBUTES.0,
+                MUTABLE_SHARE | FILE_SHARE_DELETE.0,
+                &destination_path,
+            )?;
+            let destination_metadata = destination_handle
+                .metadata()
+                .map_err(|error| io_error(&destination_path, error))?;
+            if destination_metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0 {
+                return Err(QuarantineFsError::RefusedReparse(destination_path));
+            }
+            if destination_metadata.is_dir() != is_directory {
+                return Err(QuarantineFsError::IdentityChanged(destination_path));
+            }
+            let after = identity_of(&destination_handle)?;
+            if after != before {
+                return Err(QuarantineFsError::IdentityChanged(destination_path));
+            }
+            Ok(after)
+        })();
+        match verification {
+            Ok(identity) => Ok(MoveOutcome::Moved {
+                identity: Some(identity),
+            }),
+            Err(error) => Ok(MoveOutcome::MovedUnverified {
+                message: format!(
+                    "the move completed but destination identity could not be verified: {error}"
+                ),
+            }),
+        }
     }
 }
 
@@ -237,6 +370,71 @@ fn pin_ancestors(
     Ok(pins)
 }
 
+fn pin_destination_ancestors(
+    drive: char,
+    parts: &[OsString],
+    original_parts: &[OsString],
+    create_missing: bool,
+) -> Result<Vec<File>, QuarantineFsError> {
+    if !create_missing {
+        return pin_ancestors(drive, parts, original_parts, false);
+    }
+    let root_path = PathBuf::from(format!(r"{drive}:\"));
+    let root_ext = extended_root(drive);
+    let mut pins = Vec::with_capacity(parts.len());
+    let root = open_no_follow(
+        &root_ext,
+        FILE_READ_ATTRIBUTES.0,
+        MUTABLE_SHARE | FILE_SHARE_DELETE.0,
+        &root_path,
+    )?;
+    require_plain_dir(&root, &root_path)?;
+    pins.push(root);
+    let mut current_ext = root_ext;
+    let mut current_original = root_path;
+    for index in 0..parts.len().saturating_sub(1) {
+        current_ext.push(&parts[index]);
+        current_original.push(&original_parts[index]);
+        let file = match open_no_follow(
+            &current_ext,
+            FILE_READ_ATTRIBUTES.0,
+            MUTABLE_SHARE,
+            &current_original,
+        ) {
+            Ok(file) => file,
+            Err(QuarantineFsError::SourceMissing(_)) => {
+                let wide = wide(&current_ext);
+                // SAFETY: the extended path is NUL-terminated and lives for
+                // the call; the parent handle is pinned without SHARE_DELETE
+                // so the name cannot be redirected through a swapped parent.
+                match unsafe { CreateDirectoryW(PCWSTR(wide.as_ptr()), None) } {
+                    Ok(()) => {}
+                    Err(error)
+                        if error.code()
+                            == windows::Win32::Foundation::ERROR_ALREADY_EXISTS.to_hresult() => {}
+                    Err(error) => {
+                        let code = crate::error::Win32Error::from(error).code();
+                        return Err(io_error(
+                            &current_original,
+                            std::io::Error::from_raw_os_error(code),
+                        ));
+                    }
+                }
+                open_no_follow(
+                    &current_ext,
+                    FILE_READ_ATTRIBUTES.0,
+                    MUTABLE_SHARE,
+                    &current_original,
+                )?
+            }
+            Err(error) => return Err(error),
+        };
+        require_plain_dir(&file, &current_original)?;
+        pins.push(file);
+    }
+    Ok(pins)
+}
+
 pub(crate) fn identity_of(file: &File) -> Result<FileIdentity, QuarantineFsError> {
     let mut info = BY_HANDLE_FILE_INFORMATION::default();
     // SAFETY: `file` owns a live handle for the duration of the call, and
@@ -293,131 +491,15 @@ impl QuarantineMover for Win32QuarantineMover {
         source: &Path,
         destination: &Path,
     ) -> Result<MoveOutcome, QuarantineFsError> {
-        let source_str = source.to_str().ok_or_else(|| {
-            QuarantineFsError::UnsafePath("source path is not valid Unicode".into())
-        })?;
-        let destination_str = destination.to_str().ok_or_else(|| {
-            QuarantineFsError::UnsafePath("destination path is not valid Unicode".into())
-        })?;
-        validate_windows_absolute_path(source_str)
-            .map_err(|error| QuarantineFsError::UnsafePath(error.to_string()))?;
-        validate_windows_absolute_path(destination_str)
-            .map_err(|error| QuarantineFsError::UnsafePath(error.to_string()))?;
-        if source_str.eq_ignore_ascii_case(destination_str) {
-            return Err(QuarantineFsError::UnsafePath(
-                "source and destination are the same path".into(),
-            ));
-        }
-        let source_path = PathBuf::from(source_str);
-        let destination_path = PathBuf::from(destination_str);
-        let (source_drive, source_parts) = split_drive_parts(&source_path)?;
-        let (destination_drive, destination_parts) = split_drive_parts(&destination_path)?;
-        check_local_drive(source_drive)?;
-        check_local_drive(destination_drive)?;
+        self.move_with_parents(source, destination, false)
+    }
 
-        let destination_ext = extended_path(destination_drive, &destination_parts);
-        match fs::symlink_metadata(&destination_ext) {
-            Ok(_) => {
-                return Err(QuarantineFsError::ConflictExists(destination_path));
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => return Err(io_error(&destination_path, error)),
-        }
-
-        let _destination_pins = pin_ancestors(
-            destination_drive,
-            &destination_parts,
-            &destination_parts,
-            false,
-        )?;
-        let _source_pins = pin_ancestors(source_drive, &source_parts, &source_parts, true)?;
-        let source_ext = extended_path(source_drive, &source_parts);
-        let source_handle = open_no_follow(
-            &source_ext,
-            FILE_READ_ATTRIBUTES.0,
-            MUTABLE_SHARE | FILE_SHARE_DELETE.0,
-            &source_path,
-        )?;
-        let source_metadata = source_handle
-            .metadata()
-            .map_err(|error| io_error(&source_path, error))?;
-        if source_metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0 {
-            return Err(QuarantineFsError::RefusedReparse(source_path));
-        }
-        let is_directory = source_metadata.is_dir();
-        if !is_directory && !source_metadata.is_file() {
-            return Err(QuarantineFsError::UnsafePath(format!(
-                "unsupported source type: {}",
-                source_path.display()
-            )));
-        }
-        if is_directory {
-            ensure_tree_no_reparse(&source_ext, &source_path)?;
-        }
-        let before = identity_of(&source_handle)?;
-
-        let source_wide = wide(&source_ext);
-        let destination_wide = wide(&destination_ext);
-        // SAFETY: both pointers reference NUL-terminated UTF-16 buffers that
-        // outlive the call. The flags value is exactly MOVEFILE_WRITE_THROUGH:
-        // no copy-allowed, no replace-existing, no delay/hardlink flags.
-        // Source/destination paths were lexically validated as local drive
-        // paths; every existing ancestor and the source leaf are pinned with
-        // no-follow handles and reparse points were refused before this call.
-        let moved = unsafe {
-            MoveFileExW(
-                PCWSTR(source_wide.as_ptr()),
-                PCWSTR(destination_wide.as_ptr()),
-                MOVEFILE_WRITE_THROUGH,
-            )
-        };
-        if let Err(error) = moved {
-            let code = crate::error::Win32Error::from(error).code() as u32;
-            let mut mapped = classify_move_error(code, &source_path, &destination_path);
-            if fs::symlink_metadata(&destination_ext).is_ok()
-                && fs::symlink_metadata(&source_ext).is_ok()
-                && !matches!(mapped, QuarantineFsError::CrossVolume { .. })
-            {
-                mapped = QuarantineFsError::ConflictExists(destination_path.clone());
-            }
-            return Err(mapped);
-        }
-
-        // The rename already happened. Never turn a post-move inspection
-        // failure into a plain Err: callers would treat the payload as
-        // untracked. Report it as moved but unverified instead.
-        let verification = (|| -> Result<FileIdentity, QuarantineFsError> {
-            let destination_handle = open_no_follow(
-                &destination_ext,
-                FILE_READ_ATTRIBUTES.0,
-                MUTABLE_SHARE | FILE_SHARE_DELETE.0,
-                &destination_path,
-            )?;
-            let destination_metadata = destination_handle
-                .metadata()
-                .map_err(|error| io_error(&destination_path, error))?;
-            if destination_metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0 {
-                return Err(QuarantineFsError::RefusedReparse(destination_path));
-            }
-            if destination_metadata.is_dir() != is_directory {
-                return Err(QuarantineFsError::IdentityChanged(destination_path));
-            }
-            let after = identity_of(&destination_handle)?;
-            if after != before {
-                return Err(QuarantineFsError::IdentityChanged(destination_path));
-            }
-            Ok(after)
-        })();
-        match verification {
-            Ok(identity) => Ok(MoveOutcome::Moved {
-                identity: Some(identity),
-            }),
-            Err(error) => Ok(MoveOutcome::MovedUnverified {
-                message: format!(
-                    "the move completed but destination identity could not be verified: {error}"
-                ),
-            }),
-        }
+    fn move_no_replace_restore(
+        &self,
+        source: &Path,
+        destination: &Path,
+    ) -> Result<MoveOutcome, QuarantineFsError> {
+        self.move_with_parents(source, destination, true)
     }
 }
 
@@ -534,7 +616,7 @@ impl QuarantinePlatform for Win32QuarantinePlatform {
     fn import_startup_registry(
         &self,
         file: &VerifiedBackupFile,
-        view: u32,
+        backup: &rbu_core::quarantine::StartupBackupRef,
     ) -> Result<(), PlatformRestoreError> {
         let root = file.path.parent().ok_or_else(|| {
             PlatformRestoreError::new(
@@ -542,7 +624,7 @@ impl QuarantinePlatform for Win32QuarantinePlatform {
                 "startup registry artifact has no parent",
             )
         })?;
-        crate::regedit::import_verified_registry_backup_with_view(root, file, Some(view))
+        crate::regedit::import_verified_registry_backup_with_view(root, file, backup)
             .map_err(PlatformRestoreError::platform)
     }
 
@@ -551,7 +633,12 @@ impl QuarantinePlatform for Win32QuarantinePlatform {
         file: &VerifiedBackupFile,
         original_path: &Path,
     ) -> Result<(), PlatformRestoreError> {
-        require_user_owner(&file.path).map_err(PlatformRestoreError::platform)?;
+        if crate::recovery::elevated() {
+            crate::recovery::machine_artifact(&file.path, true)
+                .map_err(PlatformRestoreError::platform)?;
+        } else {
+            require_user_owner(&file.path).map_err(PlatformRestoreError::platform)?;
+        }
         crate::startup::restore_startup_folder_artifact(&self.paths, file, original_path)
     }
 
@@ -560,7 +647,12 @@ impl QuarantinePlatform for Win32QuarantinePlatform {
         file: &VerifiedBackupFile,
         location: &str,
     ) -> Result<(), PlatformRestoreError> {
-        require_user_owner(&file.path).map_err(PlatformRestoreError::platform)?;
+        if crate::recovery::elevated() {
+            crate::recovery::machine_artifact(&file.path, true)
+                .map_err(PlatformRestoreError::platform)?;
+        } else {
+            require_user_owner(&file.path).map_err(PlatformRestoreError::platform)?;
+        }
         crate::startup::restore_startup_task_artifact(file, location)
     }
 
@@ -592,17 +684,9 @@ impl QuarantinePlatform for Win32QuarantinePlatform {
         entry: &StartupEntry,
         dest_dir: &Path,
     ) -> Result<StartupCapture, String> {
-        if matches!(
-            entry.source,
-            rbu_core::StartupSource::Run | rbu_core::StartupSource::RunOnce
-        ) {
-            if crate::recovery::elevated()
-                != (entry.scope == rbu_core::startup::StartupScope::Machine)
-            {
-                return Err("Delete machine startup entries as administrator and user entries without elevation.".into());
-            }
-        } else if crate::recovery::elevated() {
-            return Err("Use a non-elevated session for user startup files and scheduled tasks. Nothing removed.".into());
+        crate::startup::check_scope_privilege(entry.scope)?;
+        if entry.scope == rbu_core::startup::StartupScope::Machine {
+            crate::recovery::machine_startup_capture_dir(dest_dir)?;
         }
         crate::startup::capture_startup_artifact(&self.paths, entry, dest_dir)
     }
@@ -867,6 +951,43 @@ mod tests {
     }
 
     #[test]
+    fn restore_move_creates_missing_parent_chain_but_refuses_junction_ancestors() {
+        let (_dir, base) = temp_base();
+        let source = base.join("source.txt");
+        fs::write(&source, b"payload").unwrap();
+        let destination = base.join("missing").join("nested").join("dest.txt");
+        let mover = Win32QuarantineMover::new();
+        let error = mover.move_no_replace(&source, &destination).unwrap_err();
+        assert!(matches!(error, QuarantineFsError::Other(_)), "{error:?}");
+        assert!(!base.join("missing").exists());
+
+        let outcome = mover
+            .move_no_replace_restore(&source, &destination)
+            .unwrap();
+        assert!(outcome.identity().is_some());
+        assert!(!source.exists());
+        assert_eq!(fs::read(&destination).unwrap(), b"payload");
+
+        let target = base.join("target");
+        fs::create_dir_all(&target).unwrap();
+        let link = base.join("linked");
+        if !make_junction(&link, &target) {
+            return;
+        }
+        let second = base.join("second.txt");
+        fs::write(&second, b"keep").unwrap();
+        let error = mover
+            .move_no_replace_restore(&second, &link.join("child").join("dest.txt"))
+            .unwrap_err();
+        assert!(
+            matches!(error, QuarantineFsError::RefusedReparse(_)),
+            "unexpected error: {error:?}"
+        );
+        assert!(second.exists());
+        assert!(!target.join("child").exists());
+    }
+
+    #[test]
     fn directory_move_roundtrip_with_nested_files() {
         let (_dir, base) = temp_base();
         let source = base.join("tree");
@@ -976,6 +1097,95 @@ mod tests {
         assert!(tree.join("ok.txt").exists());
         assert!(!base.join("tree-moved").exists());
         assert!(!target.join("nested-link").exists());
+    }
+
+    #[test]
+    fn f12_elevated_restore_returns_appdata_file_without_weakening_acls() {
+        if !crate::recovery::elevated() {
+            return;
+        }
+        use rbu_core::quarantine::restore_quarantine_batch;
+
+        fn security_bytes(path: &Path) -> Vec<u8> {
+            use std::os::windows::ffi::OsStrExt;
+            use windows::core::PCWSTR;
+            use windows::Win32::Security::{
+                GetFileSecurityW, DACL_SECURITY_INFORMATION, OWNER_SECURITY_INFORMATION,
+                PSECURITY_DESCRIPTOR,
+            };
+            let wide: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+            let info = OWNER_SECURITY_INFORMATION.0 | DACL_SECURITY_INFORMATION.0;
+            let mut needed = 0u32;
+            // SAFETY: first call with a null buffer only asks for the size.
+            unsafe {
+                let _ = GetFileSecurityW(PCWSTR(wide.as_ptr()), info, None, 0, &mut needed);
+            }
+            assert!(needed > 0);
+            let mut buf = vec![0u32; (needed as usize).div_ceil(4)];
+            // SAFETY: buffer is DWORD-aligned and at least `needed` bytes;
+            // path is NUL-terminated and lives across the call.
+            let ok = unsafe {
+                GetFileSecurityW(
+                    PCWSTR(wide.as_ptr()),
+                    info,
+                    Some(PSECURITY_DESCRIPTOR(buf.as_mut_ptr().cast())),
+                    (buf.len() * 4) as u32,
+                    &mut needed,
+                )
+            };
+            assert!(ok.as_bool());
+            buf.into_iter()
+                .flat_map(u32::to_le_bytes)
+                .take(needed as usize)
+                .collect()
+        }
+
+        let local = crate::known_folders::known_folder_path(
+            &windows::Win32::UI::Shell::FOLDERID_LocalAppData,
+        )
+        .unwrap();
+        let temp = tempfile::Builder::new()
+            .prefix("RBU-AppData-Test-")
+            .tempdir_in(&local)
+            .unwrap();
+        let vendor = temp.path().join("Vendor");
+        let sub = vendor.join("Sub");
+        fs::create_dir_all(&sub).unwrap();
+        let original = sub.join("data.bin");
+        fs::write(&original, b"appdata-payload").unwrap();
+        let root_acl = security_bytes(temp.path());
+        let original_acl = security_bytes(&original);
+
+        let mut batch = crate::recovery::session_store()
+            .unwrap()
+            .create_active_batch(vec![])
+            .unwrap();
+        let batch_dir = batch.dir().to_path_buf();
+        batch
+            .quarantine_file(&Win32QuarantineMover::new(), &original)
+            .unwrap();
+        drop(batch);
+        assert!(!original.exists());
+        fs::remove_dir(&sub).unwrap();
+        crate::recovery::authorize_restore(&batch_dir).unwrap();
+
+        let platform = Win32QuarantinePlatform::from_environment();
+        let result = restore_quarantine_batch(&batch_dir, &Win32QuarantineMover::new(), &platform);
+        let _ = fs::remove_dir_all(&batch_dir);
+        let report = result.unwrap();
+        assert!(report.errors.is_empty(), "{report:?}");
+        assert_eq!(report.files_restored, 1);
+        assert_eq!(fs::read(&original).unwrap(), b"appdata-payload");
+        assert_eq!(
+            security_bytes(temp.path()),
+            root_acl,
+            "AppData parent ACL must stay unchanged"
+        );
+        assert_eq!(
+            security_bytes(&original),
+            original_acl,
+            "restored file security descriptor must be preserved"
+        );
     }
 
     #[test]

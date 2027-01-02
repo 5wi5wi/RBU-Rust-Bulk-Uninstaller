@@ -1836,6 +1836,60 @@ fn not_found_registry_delete_is_reconciled_only_after_key_is_absent() {
 }
 
 #[test]
+fn cleanup_rechecks_direct_software_key_is_still_empty_before_delete() {
+    let (temp, paths, app, fs, registry, shortcuts, _install) = fixture();
+    let key = RegistryKey::new(
+        RegistryHive::Hkcu,
+        RegistryView::Native64,
+        r"Software\Acme Editor",
+    );
+    registry.insert(key.clone());
+    let scanner = JunkScanner::new(fs.clone(), registry.clone(), shortcuts, paths.clone());
+    let scan = scanner.scan(std::slice::from_ref(&app), &[]);
+    let candidate = scan
+        .candidates
+        .iter()
+        .find(|candidate| {
+            candidate.kind == JunkKind::AppRegistryKey
+                && candidate.registry_key.as_ref() == Some(&key)
+        })
+        .cloned()
+        .expect("empty direct software key candidate");
+    registry
+        .entries
+        .lock()
+        .unwrap()
+        .insert(key.clone(), vec![reg_string("Setting", "1")]);
+
+    let engine = CleanupEngine::new(
+        fs,
+        registry.clone(),
+        registry.clone(),
+        Arc::new(TestRemover::default()),
+        Arc::new(MemoryWriter::default()),
+        paths,
+        CleanupOptions {
+            backup_root: Some(temp.path().join("backup")),
+            ..CleanupOptions::default()
+        },
+    );
+    let report = engine.run(
+        std::slice::from_ref(&candidate),
+        std::slice::from_ref(&app),
+        &[],
+    );
+    assert_eq!(report.results.len(), 1);
+    assert_eq!(report.results[0].status, CleanupStatus::Skipped);
+    assert!(
+        report.results[0].message.contains("no longer empty"),
+        "{:?}",
+        report.results[0]
+    );
+    assert!(registry.key_exists(&key).unwrap());
+    assert_eq!(registry.values(&key).unwrap().len(), 1);
+}
+
+#[test]
 fn scan_depths_grade_exact_and_advanced_matches() {
     let (_temp, paths, app, fs, registry, shortcuts, _install) = fixture();
     let exact_software = RegistryKey::new(
@@ -2223,7 +2277,7 @@ mod quarantine_cleanup {
         fn import_startup_registry(
             &self,
             _file: &VerifiedBackupFile,
-            _view: u32,
+            _backup: &rbu_core::quarantine::StartupBackupRef,
         ) -> Result<(), PlatformRestoreError> {
             Err(PlatformRestoreError::platform("unused"))
         }
@@ -2331,6 +2385,75 @@ mod quarantine_cleanup {
         QuarantineStore::from_local_appdata(paths.local_appdata.as_ref().unwrap())
             .list_batch_ids()
             .unwrap()
+    }
+
+    struct ElevatedWriter;
+    impl FileWriter for ElevatedWriter {
+        fn supports_backup_hive(&self, hive: RegistryHive) -> bool {
+            hive == RegistryHive::Hklm
+        }
+        fn create_dir_all(&self, path: &Path) -> std::io::Result<()> {
+            std::fs::create_dir_all(path)
+        }
+        fn write(&self, path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+            std::fs::write(path, bytes)
+        }
+    }
+
+    #[test]
+    fn elevated_quarantine_explains_recovery_mode_before_cleanup() {
+        let (_temp, paths, app, fs, registry, _shortcuts, _install) = fixture();
+        let mut options = CleanupOptions {
+            reviewed_user_data: true,
+            ..CleanupOptions::default()
+        };
+        options.delete_mode = DeleteMode::RecycleBin;
+        let engine = CleanupEngine::new(
+            fs.clone(),
+            registry.clone(),
+            Arc::new(TestRegistryWriter::default()),
+            Arc::new(TestRemover::default()),
+            Arc::new(ElevatedWriter),
+            paths.clone(),
+            options.clone(),
+        );
+        assert!(
+            engine.recovery_notice().is_none(),
+            "no notice without quarantine adapters"
+        );
+        let engine = engine.with_quarantine(
+            Arc::new(TestQuarantineMover {
+                behavior: MoverBehavior::Rename,
+            }),
+            Arc::new(TestQuarantinePlatform::default()),
+        );
+        let notice = engine.recovery_notice().expect("elevated notice");
+        assert!(notice.contains("%ProgramData%\\RBU-Recovery-v1"));
+        assert!(notice.contains("same Windows account"));
+        let report = engine.run_reviewed(
+            &[],
+            std::slice::from_ref(&app),
+            &[],
+            &std::collections::BTreeMap::new(),
+        );
+        assert_eq!(report.recovery_notice.as_deref(), Some(notice));
+
+        let unelevated = CleanupEngine::new(
+            fs,
+            registry,
+            Arc::new(TestRegistryWriter::default()),
+            Arc::new(TestRemover::default()),
+            Arc::new(rbu_core::ports::RealFileWriter),
+            paths,
+            options,
+        )
+        .with_quarantine(
+            Arc::new(TestQuarantineMover {
+                behavior: MoverBehavior::Rename,
+            }),
+            Arc::new(TestQuarantinePlatform::default()),
+        );
+        assert!(unelevated.recovery_notice().is_none());
     }
 
     #[test]

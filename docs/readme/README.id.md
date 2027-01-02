@@ -77,7 +77,7 @@ https://github.com/user-attachments/assets/4cd813bf-65c1-43d3-8863-69e44eeb4fea
 Baca [panduan pelaporan privat](../../SECURITY.md) sebelum membagikan detail sensitif. Untuk perbaikan biasa, lihat [panduan kontribusi](../../CONTRIBUTING.md).
 
 - **Dimulai tanpa elevasi** secara desain—tingkatkan hak hanya saat menghapus aplikasi semua pengguna, kunci HKLM, atau membuat titik pemulihan. Opsi **Pengaturan → Umum → Selalu luncurkan sebagai administrator** yang diaktifkan secara opsional meminta UAC saat GUI dibuka; membatalkannya akan tetap melanjutkan tanpa elevasi.
-- **Karantina:** Pulihkan dengan akun dan tingkat peningkatan hak yang sama. Sesi biasa menggunakan `%LOCALAPPDATA%\rbu\quarantine` untuk data pengguna. Sesi yang ditingkatkan menggunakan `%ProgramData%\RBU-Recovery-v1\<SID>\quarantine`. Batch pengguna lama tidak dapat dipulihkan dengan peningkatan hak. Pembersihan lintas volume memerlukan pemindahan terkonfirmasi ke Tempat Sampah.
+- **Karantina:** Pulihkan dengan akun dan tingkat peningkatan hak yang sama. Sesi biasa menggunakan `%LOCALAPPDATA%\rbu\quarantine` untuk data pengguna. Sesi yang ditingkatkan menggunakan `%ProgramData%\RBU-Recovery-v1\<SID>\quarantine`. Batch pengguna lama tidak dapat dipulihkan dengan peningkatan hak. Pembersihan lintas volume memerlukan pemindahan terkonfirmasi ke Tempat Sampah. Data pemulihan mesin di `%ProgramData%\RBU-Recovery-v1\<SID>` tidak pernah dihapus oleh `/PURGEDATA` atau `rbu self-clean --all`; hapus batch mesin tertentu secara eksplisit dengan `rbu quarantine purge BATCH_ID --machine --yes` dalam sesi yang ditingkatkan.
 - **Cadangan registri:** Pulihkan HKCU tanpa peningkatan hak. Untuk HKLM, pratinjau batch sebagai administrator dan konfirmasi dengan `rbu quarantine restore BATCH_ID --machine --yes`. Pemulihan mempertahankan tampilan registri dan melewati nilai yang identik. Nilai yang bertentangan akan mengembalikan file terpengaruh ke keadaan sebelumnya.
 - **Pagar pengaman yang ketat:** Daftar tolak jalur sistem, perlindungan sisa bersama, penjaga nama generik, dan pemblokiran ketat Hapus instalan paksa untuk entri Dilindungi, Komponen sistem, Store/AppX, peluncur game, MSI, dan akar sistem.
 - **Keamanan memori:** `rbu-core`, `rbu-cli`, dan `rbu-gui` menegakkan `#![forbid(unsafe_code)]`; semua FFI Win32/WinRT diisolasi di `rbu-win32`.
@@ -121,9 +121,9 @@ Jika verifikasi gagal, hentikan sebelum instalasi. Pembaruan otomatis hanya mene
 
 ### Hapus instalan & pembersihan
 
-- **Instalasi Inno Setup:** Hapus instalan RBU dari Pengaturan Windows, atau jalankan penghapus instalan dengan `/VERYSILENT /PURGEDATA` untuk hapus instalan senyap yang juga menghapus pengaturan tersimpan, riwayat, log, file yang dikarantina, dan cadangan `.reg`.
+- **Instalasi Inno Setup:** Hapus instalan RBU dari Pengaturan Windows, atau jalankan penghapus instalan dengan `/VERYSILENT /PURGEDATA` untuk hapus instalan senyap yang juga menghapus pengaturan tersimpan, riwayat, log, file yang dikarantina, dan cadangan `.reg`. Ini hanya berlaku untuk profil pengguna saat ini; data pemulihan mesin di `%ProgramData%\RBU-Recovery-v1` tidak dihapus—hapus batch tertentu dengan `rbu quarantine purge BATCH_ID --machine --yes` dari sesi yang ditingkatkan.
 - Saat instalasi RBU lain terdaftar atau memiliki perintah Penjelajah atau penanda PATH, pembersihan mempertahankan data pengguna bersama. Hanya pemutakhir yang mengambil kembali sesi pembaruan yang terbengkalai.
-- **Portabel / Scoop:** `rbu self-clean --dry-run` menampilkan pratinjau penghapusan. Jalankan `rbu self-clean --cache-only --yes` untuk membersihkan cache dan file sementara RBU, termasuk `storage-cache.json`, atau `rbu self-clean --all --yes` untuk menghapus semua data pengguna RBU yang tersimpan sekaligus.
+- **Portabel / Scoop:** `rbu self-clean --dry-run` menampilkan pratinjau penghapusan. Jalankan `rbu self-clean --cache-only --yes` untuk membersihkan cache runtime RBU (`sig-cache.v1`, `sig-cache.v2`, `storage-cache.json`) dan file `.tmp` penulisan atomik (`storage-cache.json.tmp`, `gui-state.json.tmp`, `uninstall-history.json.tmp`), atau `rbu self-clean --all --yes` untuk menghapus semua data pengguna RBU yang tersimpan sekaligus. `rbu self-clean --all` hanya menghapus data RBU pengguna saat ini; batch pemulihan mesin di `%ProgramData%\RBU-Recovery-v1` tidak dihapus—hapus batch tertentu secara eksplisit dengan `rbu quarantine purge BATCH_ID --machine --yes` dalam sesi yang ditingkatkan.
 
 ## Mulai Cepat
 
@@ -180,6 +180,7 @@ rbu program-files --remove --dry-run
 rbu startup list
 rbu quarantine list
 rbu quarantine restore <BATCH_ID> --dry-run
+rbu quarantine purge <BATCH_ID> --machine --dry-run
 rbu self-clean --dry-run
 rbu export apps.json
 rbu restore-point create --description "before cleanup"
@@ -212,17 +213,20 @@ Ambang keyakinan dan pemeriksaan jalur bersama tetap berlaku.
 
 Sisa dokumen pribadi dan file simpanan ditandai untuk ditinjau, tidak dipilih secara default, dan dilewati kecuali dipilih secara eksplisit. Tabel `scan-junk` CLI menandainya di kolom `REVIEW` dan menjelaskan alasannya di `REASON`.
 
-Sebelum menghapus entri Startup, RBU menyimpan salinan di bawah
-`%LOCALAPPDATA%\rbu\startup-backups`. Penghapusan berhenti jika salinan gagal.
-Jaga kerahasiaan file-file ini. File tersebut dapat berisi argumen perintah. Setiap cadangan
-memiliki `entry.txt` dengan lokasi asli dan status aktifnya.
+Sebelum menghapus entri Startup, RBU menyimpan salinannya dalam batch karantina
+di bawah `%LOCALAPPDATA%\rbu\quarantine` (atau `%ProgramData%\RBU-Recovery-v1\<SID>\quarantine`
+untuk entri seluruh mesin dalam sesi yang ditingkatkan). Penghapusan berhenti jika
+penyimpanan gagal. Jaga kerahasiaan batch ini karena dapat berisi argumen perintah dan
+definisi tugas.
 
-- Untuk Run atau RunOnce, periksa `entry.reg` dan gunakan perintah impor di
-  komentarnya untuk memulihkan tampilan registri asli.
-- Untuk tugas terjadwal, impor `task.xml` di folder Task Scheduler asli.
-  Anda mungkin perlu membuat ulang folder tersebut atau memberikan kredensial akun.
-- Untuk file Startup, salin `item.bin` kembali ke jalur persis di `entry.txt`,
-  termasuk akhiran nonaktif jika ada.
+- Pulihkan cadangan startup dari **Riwayat** di GUI, atau dari CLI dengan mencari ID batch
+  menggunakan `rbu quarantine list` lalu menjalankan `rbu quarantine restore <BATCH_ID> --yes`
+  (lihat pratinjau dulu dengan `--dry-run`).
+- Untuk entri startup seluruh mesin yang dicadangkan dalam sesi yang ditingkatkan, jalankan
+  `rbu quarantine restore <BATCH_ID> --machine --yes` sebagai administrator
+  (lihat pratinjau dulu dengan `--dry-run`).
+- Pemulihan mengembalikan nilai Run/RunOnce ke tampilan registri aslinya, tugas terjadwal,
+  atau file/pintasan folder Startup tanpa menimpa entri yang sudah ada.
 
 </details>
 

@@ -356,6 +356,12 @@ pub(crate) struct InstallKey<'a> {
     fs: &'a dyn FileSystem,
 }
 
+impl InstallKey<'_> {
+    pub(crate) fn key(&self) -> &str {
+        &self.key
+    }
+}
+
 fn parse_evidence_path(raw: &str, command: bool, install_key: &InstallKey<'_>) -> Option<String> {
     let text = if command {
         command_executable_text(raw)?
@@ -515,7 +521,41 @@ pub(crate) fn capability_targets(base: &str) -> Vec<RegistryKey> {
     keys
 }
 
-fn correlated_owner(app: &RegistryKey, target: &RegistryKey) -> bool {
+fn is_uninstall_key(key: &str) -> bool {
+    const PREFIXES: [&str; 2] = [
+        r"software\microsoft\windows\currentversion\uninstall\",
+        r"software\wow6432node\microsoft\windows\currentversion\uninstall\",
+    ];
+    PREFIXES.iter().any(|prefix| {
+        key.strip_prefix(prefix)
+            .is_some_and(|leaf| !leaf.is_empty() && !leaf.contains('\\'))
+    })
+}
+
+fn uninstall_base_matches_install(base: &str, install_key: &str) -> bool {
+    let lower = base.replace('/', "\\").to_ascii_lowercase();
+    let Some(relative) = lower.strip_prefix(r"software\") else {
+        return false;
+    };
+    let base_parts: Vec<String> = relative
+        .split('\\')
+        .filter(|part| !part.is_empty())
+        .map(crate::util::normalize_name_key)
+        .collect();
+    if base_parts.is_empty() {
+        return false;
+    }
+    let install_parts: Vec<String> = install_key
+        .split('\\')
+        .filter(|part| !part.is_empty())
+        .map(crate::util::normalize_name_key)
+        .collect();
+    // A vendor folder alone, or a subsequence of unrelated ancestors,
+    // is not evidence that the leaf product owns this registration.
+    base_parts.iter().all(|part| !part.is_empty()) && install_parts.ends_with(&base_parts)
+}
+
+fn correlated_owner(app: &RegistryKey, target: &RegistryKey, install_key: Option<&str>) -> bool {
     let (view, key) = registry_identity(app);
     let (other, base) = registry_identity(target);
     app.hive == target.hive
@@ -523,22 +563,29 @@ fn correlated_owner(app: &RegistryKey, target: &RegistryKey) -> bool {
         && unambiguous_base(&base)
         && (base == key
             || is_path_child(&key, &base)
-            || (unambiguous_base(&key) && is_path_child(&base, &key)))
+            || (unambiguous_base(&key) && is_path_child(&base, &key))
+            || (is_uninstall_key(&key)
+                && install_key
+                    .is_some_and(|install| uninstall_base_matches_install(&base, install))))
 }
 
 pub(crate) fn capabilities_exclusive(
     reader: &dyn RegistryReader,
     app: Option<&RegistryKey>,
     base: &str,
+    install_key: Option<&str>,
 ) -> Result<bool, RegistryError> {
     let Some(app) = app else { return Ok(false) };
     let targets = capability_targets(base);
-    if !targets.iter().any(|target| correlated_owner(app, target)) {
+    if !targets
+        .iter()
+        .any(|target| correlated_owner(app, target, install_key))
+    {
         return Ok(false);
     }
     for target in targets {
         if reader.key_exists(&target.child("Capabilities"))?
-            || (reader.key_exists(&target)? && !correlated_owner(app, &target))
+            || (reader.key_exists(&target)? && !correlated_owner(app, &target, install_key))
         {
             return Ok(false);
         }
@@ -887,7 +934,7 @@ pub(crate) fn curated_value_assessment(
             || !app.registry_key.as_ref().is_some_and(|app_key| {
                 capability_targets(&base)
                     .iter()
-                    .any(|key| correlated_owner(app_key, key))
+                    .any(|key| correlated_owner(app_key, key, Some(install_key.key())))
             })
         {
             return Err("registration has no exclusive owner".into());

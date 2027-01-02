@@ -425,10 +425,14 @@ fn send_startup_toggle(
     enabled: bool,
     lang: UiLanguage,
 ) {
+    let Some(entry) = state.entries().iter().find(|e| e.id == id) else {
+        return;
+    };
+    let reviewed = Box::new(entry.clone());
     state.busy = true;
     state.error = None;
     if commands
-        .send(GuiCommand::SetStartup { id, enabled })
+        .send(GuiCommand::SetStartup { reviewed, enabled })
         .is_err()
     {
         state.busy = false;
@@ -518,7 +522,12 @@ pub fn show(
                     if context
                         .commands
                         .send(GuiCommand::SetStartupBatch {
-                            ids: plan.ids.clone(),
+                            entries: state
+                                .entries()
+                                .iter()
+                                .filter(|e| plan.ids.contains(&e.id))
+                                .cloned()
+                                .collect(),
                             enabled: action == BulkAction::Enable,
                         })
                         .is_err()
@@ -1355,8 +1364,11 @@ mod tests {
         harness.click("Enable", 0);
         let commands = harness.commands();
         match commands.as_slice() {
-            [GuiCommand::SetStartupBatch { ids, enabled }] => {
-                assert_eq!(ids, &vec![entries[0].id.clone()]);
+            [GuiCommand::SetStartupBatch {
+                entries: reviewed,
+                enabled,
+            }] => {
+                assert_eq!(reviewed.as_slice(), std::slice::from_ref(&entries[0]));
                 assert!(*enabled, "Enable must ask for enabled = true");
             }
             _ => panic!("a bulk enable sends exactly one batch command for the permitted rows"),

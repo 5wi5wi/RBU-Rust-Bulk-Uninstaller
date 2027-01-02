@@ -68,6 +68,7 @@ pub struct DiscoveryEngine {
     signature_verification: Option<SignatureVerification>,
     heuristics: Option<InstallerHeuristics>,
     options: DiscoveryOptions,
+    cancel: CancellationToken,
 }
 
 impl DiscoveryEngine {
@@ -83,6 +84,7 @@ impl DiscoveryEngine {
             signature_verification,
             heuristics: None,
             options,
+            cancel: CancellationToken::new(),
         }
     }
 
@@ -158,8 +160,10 @@ impl DiscoveryEngine {
         self
     }
 
-    /// Wire cooperative cancellation into the orphan scan.
+    /// Wire cooperative cancellation across provider enumeration, orphan scan,
+    /// heuristics, and signature verification.
     pub fn with_cancel_token(mut self, token: CancellationToken) -> Self {
+        self.cancel = token.clone();
         if let Some(scanner) = self.orphan_scanner.take() {
             self.orphan_scanner = Some(scanner.with_cancel_token(token));
         }
@@ -180,24 +184,39 @@ impl DiscoveryEngine {
     }
 
     pub fn discover(&self) -> DiscoveryReport {
+        if self.cancel.is_aborted() {
+            return DiscoveryReport::cancelled();
+        }
         let results: Vec<DiscoveryReport> = self
             .providers
             .par_iter()
             .map(|provider| {
+                if self.cancel.is_aborted() {
+                    return DiscoveryReport::cancelled();
+                }
                 let _span = tracing::info_span!("provider", name = provider.name()).entered();
-                provider.discover_report()
+                provider.discover_report_cancellable(&self.cancel)
             })
             .collect();
+        if self.cancel.is_aborted() {
+            return DiscoveryReport::cancelled();
+        }
 
         let mut apps = Vec::new();
         let mut failures = Vec::new();
         for result in results {
+            if result.is_cancelled() {
+                return DiscoveryReport::cancelled();
+            }
             apps.extend(result.apps);
             failures.extend(result.failures);
         }
 
         if self.options.scan_orphans {
             if let Some(scanner) = &self.orphan_scanner {
+                if self.cancel.is_aborted() {
+                    return DiscoveryReport::cancelled();
+                }
                 let _span = tracing::info_span!("provider", name = "orphan").entered();
                 match scanner.discover(&apps) {
                     Ok(mut orphans) => apps.append(&mut orphans),
@@ -208,11 +227,17 @@ impl DiscoveryEngine {
                 }
             }
         }
+        if self.cancel.is_aborted() {
+            return DiscoveryReport::cancelled();
+        }
 
         let mut apps = {
             let _span = tracing::info_span!("dedupe").entered();
             dedupe(apps)
         };
+        if self.cancel.is_aborted() {
+            return DiscoveryReport::cancelled();
+        }
         // Preserve the raw registration for a later compare-before-delete even
         // when there was no grouping. Heuristics may synthesize a quiet command.
         for app in &mut apps {
@@ -221,14 +246,23 @@ impl DiscoveryEngine {
             }
         }
         if let Some(heuristics) = &self.heuristics {
+            if self.cancel.is_aborted() {
+                return DiscoveryReport::cancelled();
+            }
             let _span = tracing::info_span!("heuristics").entered();
-            heuristics.apply_all(&mut apps);
+            heuristics.apply_all_cancellable(&mut apps, &self.cancel);
+        }
+        if self.cancel.is_aborted() {
+            return DiscoveryReport::cancelled();
         }
         if self.options.verify_signatures {
             if let Some(verification) = &self.signature_verification {
                 let _span = tracing::info_span!("signature_verification").entered();
-                verification.apply(&mut apps);
+                verification.apply_cancellable(&mut apps, &self.cancel);
             }
+        }
+        if self.cancel.is_aborted() {
+            return DiscoveryReport::cancelled();
         }
 
         apps.sort_by(|left, right| {
@@ -805,5 +839,148 @@ mod tests {
         assert_eq!(report.failures.len(), 1);
         assert_eq!(report.failures[0].provider, "services");
         assert!(report.failures[0].message.contains("access denied"));
+    }
+
+    #[test]
+    fn v22_pre_cancelled_discovery_starts_no_providers_or_downstream_passes() {
+        struct CountingProvider(Arc<AtomicUsize>);
+        impl AppProvider for CountingProvider {
+            fn name(&self) -> &'static str {
+                "counting"
+            }
+            fn discover(&self) -> Result<Vec<AppEntry>, ProviderError> {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                Ok(vec![AppEntry::new(
+                    "counting:1",
+                    "Should Not Run",
+                    crate::model::AppSource::Registry,
+                )])
+            }
+        }
+        struct CountingVerifier(Arc<AtomicUsize>);
+        impl SignatureVerifier for CountingVerifier {
+            fn verify(&self, _path: &Path) -> CertificateStatus {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                CertificateStatus::Valid
+            }
+        }
+
+        let provider_calls = Arc::new(AtomicUsize::new(0));
+        let verifier_calls = Arc::new(AtomicUsize::new(0));
+        let token = CancellationToken::new();
+        token.abort();
+
+        let fs = Arc::new(InMemoryFileSystem::new());
+        let engine = DiscoveryEngine::new(
+            vec![Box::new(CountingProvider(provider_calls.clone()))],
+            Some(OrphanScanner::with_roots(
+                fs.clone(),
+                vec![PathBuf::from(r"C:\Program Files")],
+            )),
+            Some(SignatureVerification::new(
+                fs,
+                Arc::new(CountingVerifier(verifier_calls.clone())),
+            )),
+            DiscoveryOptions {
+                verify_signatures: true,
+                scan_orphans: true,
+                ..DiscoveryOptions::default()
+            },
+        )
+        .with_cancel_token(token);
+
+        let report = engine.discover();
+        assert!(report.is_cancelled());
+        assert!(
+            report.apps.is_empty(),
+            "cancelled discovery must not emit a partial app list"
+        );
+        assert!(report.check_owners().is_err());
+        assert!(report.check_registry().is_err());
+        assert_eq!(provider_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(verifier_calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn v22_mid_enumeration_cancellation_stops_remaining_items_and_returns_no_partial_list() {
+        struct CancellingProvider {
+            token: CancellationToken,
+            visited: Arc<AtomicUsize>,
+        }
+        impl AppProvider for CancellingProvider {
+            fn name(&self) -> &'static str {
+                "cancelling"
+            }
+            fn discover(&self) -> Result<Vec<AppEntry>, ProviderError> {
+                self.discover_cancellable(&CancellationToken::new())
+            }
+            fn discover_cancellable(
+                &self,
+                cancel: &CancellationToken,
+            ) -> Result<Vec<AppEntry>, ProviderError> {
+                let mut apps = Vec::new();
+                for idx in 0..10 {
+                    if cancel.is_aborted() {
+                        break;
+                    }
+                    self.visited.fetch_add(1, Ordering::SeqCst);
+                    apps.push(AppEntry::new(
+                        format!("c:{idx}"),
+                        format!("App {idx}"),
+                        crate::model::AppSource::Registry,
+                    ));
+                    if idx == 1 {
+                        self.token.abort();
+                    }
+                }
+                Ok(apps)
+            }
+        }
+        struct CountingVerifier(Arc<AtomicUsize>);
+        impl SignatureVerifier for CountingVerifier {
+            fn verify(&self, _path: &Path) -> CertificateStatus {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                CertificateStatus::Valid
+            }
+        }
+
+        let token = CancellationToken::new();
+        let visited = Arc::new(AtomicUsize::new(0));
+        let verifier_calls = Arc::new(AtomicUsize::new(0));
+        let fs = Arc::new(InMemoryFileSystem::new());
+        let engine = DiscoveryEngine::new(
+            vec![Box::new(CancellingProvider {
+                token: token.clone(),
+                visited: visited.clone(),
+            })],
+            None,
+            Some(SignatureVerification::new(
+                fs,
+                Arc::new(CountingVerifier(verifier_calls.clone())),
+            )),
+            DiscoveryOptions {
+                verify_signatures: true,
+                scan_orphans: false,
+                ..DiscoveryOptions::default()
+            },
+        )
+        .with_cancel_token(token);
+
+        let report = engine.discover();
+        assert!(report.is_cancelled());
+        assert!(
+            report.apps.is_empty(),
+            "partial cancelled results must not be presented as a complete list"
+        );
+        assert_eq!(
+            visited.load(Ordering::SeqCst),
+            2,
+            "enumeration must stop immediately after cancellation"
+        );
+        assert_eq!(
+            verifier_calls.load(Ordering::SeqCst),
+            0,
+            "downstream signature pass must not start after cancellation"
+        );
     }
 }

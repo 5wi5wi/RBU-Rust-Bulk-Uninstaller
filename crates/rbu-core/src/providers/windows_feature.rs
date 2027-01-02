@@ -30,7 +30,17 @@ impl AppProvider for WindowsFeatureProvider {
     }
 
     fn discover(&self) -> Result<Vec<AppEntry>, ProviderError> {
-        let features = self.source.features()?;
+        self.discover_cancellable(&crate::runner::CancellationToken::new())
+    }
+
+    fn discover_cancellable(
+        &self,
+        cancel: &crate::runner::CancellationToken,
+    ) -> Result<Vec<AppEntry>, ProviderError> {
+        if cancel.is_aborted() {
+            return Ok(Vec::new());
+        }
+        let features = self.source.features_cancellable(cancel)?;
         let Some(windows_dir) = self.windows_dir.as_deref() else {
             return Ok(Vec::new());
         };
@@ -38,6 +48,9 @@ impl AppProvider for WindowsFeatureProvider {
         let mut seen = HashSet::new();
         let mut apps = Vec::new();
         for feature in features {
+            if cancel.is_aborted() {
+                return Ok(Vec::new());
+            }
             if !feature.enabled {
                 continue;
             }

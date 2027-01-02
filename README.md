@@ -77,7 +77,7 @@ https://github.com/user-attachments/assets/4cd813bf-65c1-43d3-8863-69e44eeb4fea
 Read the [private reporting guidance](SECURITY.md) before sharing sensitive details. For ordinary fixes, see the [contribution guide](CONTRIBUTING.md).
 
 - **Starts unelevated** by design—elevate only when removing all-users apps, HKLM keys, or creating restore points. Opt-in **Settings → General → Always launch as administrator** requests UAC when the GUI opens; cancelling continues unelevated.
-- **Quarantine:** Restore with the same account and elevation level. Ordinary sessions use `%LOCALAPPDATA%\rbu\quarantine` for user data. Elevated sessions use `%ProgramData%\RBU-Recovery-v1\<SID>\quarantine`. Older user batches cannot be restored with elevation. Cross-volume cleanup requires a confirmed Recycle Bin transfer.
+- **Quarantine:** Restore with the same account and elevation level. Ordinary sessions use `%LOCALAPPDATA%\rbu\quarantine` for user data. Elevated sessions use `%ProgramData%\RBU-Recovery-v1\<SID>\quarantine`. Older user batches cannot be restored with elevation. Cross-volume cleanup requires a confirmed Recycle Bin transfer. Machine recovery data under `%ProgramData%\RBU-Recovery-v1\<SID>` is never removed by `/PURGEDATA` or `rbu self-clean --all`; purge a selected machine batch explicitly with `rbu quarantine purge BATCH_ID --machine --yes` in an elevated session.
 - **Registry backups:** Restore HKCU without elevation. For HKLM, preview the batch as administrator and confirm with `rbu quarantine restore BATCH_ID --machine --yes`. Restore preserves the registry view and skips identical values. Conflicting values roll back the affected file.
 - **Hard guardrails:** System-path denylist, shared-leftover protection, generic-name guards, and strict Force Uninstall blocks for Protected, system, Store/AppX, game-launcher, MSI, and system-root entries.
 - **Memory safety:** `rbu-core`, `rbu-cli`, and `rbu-gui` enforce `#![forbid(unsafe_code)]`; all Win32/WinRT FFI is isolated in `rbu-win32`.
@@ -120,9 +120,9 @@ If verification fails, stop before installation. The automatic updater only acce
 
 ### Uninstall & cleanup
 
-- **Inno Setup install:** Uninstall RBU from Windows Settings, or run the uninstaller with `/VERYSILENT /PURGEDATA` for a silent uninstall that also removes saved settings, history, logs, quarantined files, and `.reg` backups.
+- **Inno Setup install:** Uninstall RBU from Windows Settings, or run the uninstaller with `/VERYSILENT /PURGEDATA` for a silent uninstall that also removes saved settings, history, logs, quarantined files, and `.reg` backups. This applies only to the current user profile; machine recovery data under `%ProgramData%\RBU-Recovery-v1` is not removed—delete selected batches with `rbu quarantine purge BATCH_ID --machine --yes` from an elevated session.
 - When another RBU installation is registered or owns an Explorer command or PATH marker, cleanup preserves shared user data. Only the updater reclaims abandoned update sessions.
-- **Portable / Scoop:** `rbu self-clean --dry-run` previews removals. Run `rbu self-clean --cache-only --yes` to clear RBU caches and temp files, including `storage-cache.json`, or `rbu self-clean --all --yes` to remove all saved RBU user data too.
+- **Portable / Scoop:** `rbu self-clean --dry-run` previews removals. Run `rbu self-clean --cache-only --yes` to clear RBU's runtime caches (`sig-cache.v1`, `sig-cache.v2`, `storage-cache.json`) and atomic-write `.tmp` files (`storage-cache.json.tmp`, `gui-state.json.tmp`, `uninstall-history.json.tmp`), or `rbu self-clean --all --yes` to remove all saved RBU user data too. `rbu self-clean --all` removes only the current user's RBU data; machine recovery batches under `%ProgramData%\RBU-Recovery-v1` are not removed—purge selected batches explicitly with `rbu quarantine purge BATCH_ID --machine --yes` in an elevated session.
 
 ## Quick Start
 
@@ -179,6 +179,7 @@ rbu program-files --remove --dry-run
 rbu startup list
 rbu quarantine list
 rbu quarantine restore <BATCH_ID> --dry-run
+rbu quarantine purge <BATCH_ID> --machine --dry-run
 rbu self-clean --dry-run
 rbu export apps.json
 rbu restore-point create --description "before cleanup"
@@ -211,17 +212,21 @@ The confidence threshold and shared path checks still apply.
 
 Personal-document and save-file leftovers are flagged for review, unselected by default, and skipped unless explicitly selected. The CLI `scan-junk` table marks them in the `REVIEW` column and explains why in `REASON`.
 
-Before removing a startup entry, RBU saves a copy under
-`%LOCALAPPDATA%\rbu\startup-backups`. Removal stops if the copy fails.
-Keep these files private. They can contain command arguments. Each backup
-has an `entry.txt` with the original location and enabled state.
+Before removing a startup entry, RBU saves a copy in a quarantine batch
+under `%LOCALAPPDATA%\rbu\quarantine` (or `%ProgramData%\RBU-Recovery-v1\<SID>\quarantine`
+for machine-wide entries in an elevated session). Removal stops if the copy
+fails. Keep these batches private—they can contain command arguments and task
+definitions.
 
-- For Run or RunOnce, inspect `entry.reg` and use the import command in
-  its comment to restore the original registry view.
-- For a scheduled task, import `task.xml` in the original Task Scheduler
-  folder. You may need to recreate the folder or supply account credentials.
-- For a Startup file, copy `item.bin` back to the exact path in `entry.txt`,
-  including the disabled suffix if present.
+- Restore a startup backup from **History** in the GUI, or from the CLI by
+  finding its batch ID with `rbu quarantine list` and running
+  `rbu quarantine restore <BATCH_ID> --yes` (preview first with `--dry-run`).
+- For machine-wide startup entries captured in an elevated session, run
+  `rbu quarantine restore <BATCH_ID> --machine --yes` as administrator
+  (preview first with `--dry-run`).
+- Restoring recreates Run/RunOnce values in their original registry view,
+  scheduled tasks, or Startup folder files/shortcuts without overwriting
+  existing entries.
 
 </details>
 

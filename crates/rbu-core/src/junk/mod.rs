@@ -20,7 +20,7 @@ pub use backup::{
 };
 pub use cleanup::{
     CleanupEngine, CleanupOptions, CleanupReport, CleanupResult, CleanupStatus, CleanupSummary,
-    ScheduledOnRebootSummary,
+    ScheduledOnRebootSummary, ELEVATED_RECOVERY_NOTICE,
 };
 pub use model::{
     JunkCandidate, JunkFailure, JunkKind, JunkReport, JunkScanDepth, ScanWarningReason,

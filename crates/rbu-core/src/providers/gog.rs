@@ -13,7 +13,8 @@ use crate::ports::{AppProvider, RegistryKey, RegistryReader, RegistryValue, Regi
 use crate::util::stable_id;
 
 use super::game_registry::{
-    leaf_name, path_value, scan, size_bytes, string_value, u64_value, view_tag, GameRoot,
+    leaf_name, path_value, scan_cancellable, size_bytes, string_value, u64_value, view_tag,
+    GameRoot,
 };
 
 const GOG_ROOT: &str = r"Software\GOG.com\Games";
@@ -46,9 +47,19 @@ impl AppProvider for GogAppProvider {
     }
 
     fn discover(&self) -> Result<Vec<AppEntry>, ProviderError> {
+        self.discover_cancellable(&crate::runner::CancellationToken::new())
+    }
+
+    fn discover_cancellable(
+        &self,
+        cancel: &crate::runner::CancellationToken,
+    ) -> Result<Vec<AppEntry>, ProviderError> {
         let mut seen = HashSet::new();
         let mut apps = Vec::new();
-        for (key, values) in scan(self.registry.as_ref(), "gog", &ROOTS)? {
+        for (key, values) in scan_cancellable(self.registry.as_ref(), "gog", &ROOTS, cancel)? {
+            if cancel.is_aborted() {
+                return Ok(Vec::new());
+            }
             if let Some(app) = entry(&key, &values) {
                 if seen.insert(app.id.clone()) {
                     apps.push(app);
