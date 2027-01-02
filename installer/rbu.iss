@@ -46,6 +46,10 @@ ChangesEnvironment=yes
 ChangesAssociations=yes
 CloseApplications=yes
 UsePreviousTasks=yes
+#ifdef SignTool
+SignTool=rbu
+SignedUninstaller=yes
+#endif
 
 #if Arch == "arm64"
 ArchitecturesAllowed=arm64
@@ -639,6 +643,42 @@ begin
   end;
 end;
 
+// Purge only local, unredirected paths below this user's profile.
+function IsLocalProfileTree(Path: String): Boolean;
+var
+  Profile, Parent: String;
+begin
+  Result := False;
+  Profile := RemoveBackslashUnlessRoot(GetEnv('USERPROFILE'));
+  if (Length(Profile) < 3) or (Copy(Profile, 2, 2) <> ':\') then
+    Exit;
+  if CompareText(Copy(Path, 1, Length(Profile) + 1), AddBackslash(Profile)) <> 0 then
+    Exit;
+  while Length(Path) >= Length(Profile) do
+  begin
+    if IsReparsePoint(Path) then
+      Exit;
+    if CompareText(Path, Profile) = 0 then
+    begin
+      Result := True;
+      Exit;
+    end;
+    Parent := ExtractFileDir(Path);
+    if Parent = Path then
+      Exit;
+    Path := Parent;
+  end;
+end;
+
+procedure RemoveOwnedFile(const Path: String);
+begin
+  if FileExists(Path) then
+    if IsReparsePoint(Path) then
+      Log('Skipped reparse point: ' + Path)
+    else if not DeleteFile(Path) then
+      Log('Incomplete cleanup, retained file: ' + Path);
+end;
+
 procedure CleanupRuntimeLeftovers;
 var
   LocalRoot, RoamingRoot: String;
@@ -650,17 +690,17 @@ begin
   else
   begin
     // Only the updater can establish whether a staging lease is abandoned.
-    DeleteFile(LocalRoot + '\' + CurrentSignatureCacheFile);
-    DeleteFile(LocalRoot + '\' + SignatureCacheFile);
-    DeleteFile(LocalRoot + '\' + StorageCacheFile);
-    DeleteFile(LocalRoot + '\' + StorageCacheFile + '.tmp');
+    RemoveOwnedFile(LocalRoot + '\' + CurrentSignatureCacheFile);
+    RemoveOwnedFile(LocalRoot + '\' + SignatureCacheFile);
+    RemoveOwnedFile(LocalRoot + '\' + StorageCacheFile);
+    RemoveOwnedFile(LocalRoot + '\' + StorageCacheFile + '.tmp');
   end;
   if IsReparsePoint(RoamingRoot) then
     Log('Refusing to clean a reparse-point Roaming AppData root: ' + RoamingRoot)
   else
   begin
-    DeleteFile(RoamingRoot + '\gui-state.json.tmp');
-    DeleteFile(RoamingRoot + '\uninstall-history.json.tmp');
+    RemoveOwnedFile(RoamingRoot + '\gui-state.json.tmp');
+    RemoveOwnedFile(RoamingRoot + '\uninstall-history.json.tmp');
   end;
 end;
 
@@ -688,9 +728,17 @@ begin
     Exit;
 
   if IsAdminInstallMode then
-    ReconcilePath(HKLM, EnvironmentKeyHKLM, False)
-  else
-    ReconcilePath(HKCU, EnvironmentKeyHKCU, False);
+  begin
+    ReconcilePath(HKLM, EnvironmentKeyHKLM, False);
+    Log('Machine uninstall leaves per-user RBU data and shell settings intact');
+    Exit;
+  end;
+  if IsAdmin then
+  begin
+    Log('Elevated uninstall skipped profile cleanup and user PATH changes');
+    Exit;
+  end;
+  ReconcilePath(HKCU, EnvironmentKeyHKCU, False);
 
   SharedData := OtherInstall(HKCU) or OtherInstall(HKLM);
   CleanupExplorerContextMenu(SharedData);
@@ -702,6 +750,11 @@ begin
 
   LocalRoot := RbuLocalRoot;
   RoamingRoot := RbuRoamingRoot;
+  if (not IsLocalProfileTree(LocalRoot)) or (not IsLocalProfileTree(RoamingRoot)) then
+  begin
+    Log('Incomplete cleanup, retained redirected or unverified profile data');
+    Exit;
+  end;
   PurgeData := HasPurgeDataSwitch;
   if (not PurgeData) and (not UninstallSilent) then
   begin
@@ -719,8 +772,8 @@ begin
   begin
     if not IsReparsePoint(RoamingRoot) then
     begin
-      DeleteFile(RoamingRoot + '\gui-state.json');
-      DeleteFile(RoamingRoot + '\uninstall-history.json');
+      RemoveOwnedFile(RoamingRoot + '\gui-state.json');
+      RemoveOwnedFile(RoamingRoot + '\uninstall-history.json');
       RemoveOwnedTree(RoamingRoot + '\logs');
     end;
     if not IsReparsePoint(LocalRoot) then

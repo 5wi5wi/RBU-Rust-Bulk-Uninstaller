@@ -203,8 +203,9 @@ fn entry_from_values(
         crate::model::InstallerType::Unknown
     };
     app.architecture = match key.hive {
-        // Both HKCU views describe the one shared native-view registration.
-        RegistryHive::Hkcu => Architecture::X64,
+        // HKCU Uninstall is shared across WOW64 views, so without independent
+        // binary metadata the hive alone cannot determine X64 vs X86.
+        RegistryHive::Hkcu => Architecture::Neutral,
         RegistryHive::Hklm => match key.view {
             RegistryView::Native64 => Architecture::X64,
             RegistryView::Native32 => Architecture::X86,
@@ -577,7 +578,7 @@ mod tests {
         let apps = crate::dedupe::dedupe(provider(registry).discover().unwrap());
         assert_eq!(apps.len(), 1);
         assert_eq!(apps[0].registry_key.as_ref(), Some(&native64));
-        assert_eq!(apps[0].architecture, Architecture::X64);
+        assert_eq!(apps[0].architecture, Architecture::Neutral);
     }
 
     #[test]
@@ -608,8 +609,8 @@ mod tests {
         // v0.8.0 hashed the full key path with the Native64 view tag.
         assert_eq!(native64.id, stable_id("reg", &["hkcu", "64", &path]));
         assert_eq!(native64.id, "reg:4e8c36764f7150b8");
-        assert_eq!(native64.architecture, Architecture::X64);
-        assert_eq!(native32.architecture, Architecture::X64);
+        assert_eq!(native64.architecture, Architecture::Neutral);
+        assert_eq!(native32.architecture, Architecture::Neutral);
         let apps = crate::dedupe::dedupe(vec![native64, native32]);
         assert_eq!(apps.len(), 1);
         assert_eq!(apps[0].owners().len(), 2);

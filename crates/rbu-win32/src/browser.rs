@@ -159,12 +159,22 @@ pub fn default_https_browser_exe() -> Option<PathBuf> {
     (!path.as_os_str().is_empty()).then_some(path)
 }
 
-/// Open an `https` URL in the user's default browser.
-///
-/// When RBU runs elevated, the URL is handed to `explorer.exe` so the existing
-/// unelevated shell opens the user's browser at medium integrity instead of
-/// launching a browser (or a user-controlled HKCU handler) as Administrator.
-pub fn open_url_in_default_browser(url: &str) -> Result<(), Win32Error> {
+/// Elevated processes must never invoke user-configured browser handlers.
+/// The UI copies the validated link and notifies the user instead.
+#[derive(Debug, PartialEq, Eq)]
+#[must_use]
+pub enum BrowserAction {
+    Opened,
+    CopyUrl(String),
+}
+
+pub fn open_url_in_default_browser(url: &str) -> Result<BrowserAction, Win32Error> {
+    let elevated =
+        rbu_core::ports::ElevationService::is_elevated(&crate::elevation::Win32Elevation::new());
+    dispatch_url(url, elevated)
+}
+
+fn dispatch_url(url: &str, elevated: bool) -> Result<BrowserAction, Win32Error> {
     if !url.starts_with("https://")
         || url
             .chars()
@@ -174,13 +184,8 @@ pub fn open_url_in_default_browser(url: &str) -> Result<(), Win32Error> {
             "Refusing to open a non-https or malformed URL".into(),
         ));
     }
-    if rbu_core::ports::ElevationService::is_elevated(&crate::elevation::Win32Elevation::new()) {
-        let explorer = crate::process::windows_dir()?.join("explorer.exe");
-        if explorer.is_file() {
-            let arg = OsStr::new(url);
-            crate::process::spawn_detached(&explorer, &[arg])?;
-            return Ok(());
-        }
+    if elevated {
+        return Ok(BrowserAction::CopyUrl(url.to_owned()));
     }
     let operation = wide("open");
     let target = wide(url);
@@ -198,7 +203,7 @@ pub fn open_url_in_default_browser(url: &str) -> Result<(), Win32Error> {
     };
     let code = result.0 as isize;
     if code > 32 {
-        Ok(())
+        Ok(BrowserAction::Opened)
     } else {
         Err(Win32Error::Message(format!(
             "Could not open the default browser (ShellExecuteW code {code})"
@@ -239,10 +244,8 @@ fn is_safe_local_browser_exe(exe: &Path) -> bool {
 /// Dispatch a default-browser search for `query`.
 ///
 /// Known Gecko/Chromium executables get their native search argv when unelevated;
-/// an elevated process (or an unknown/untrusted browser path) always delegates
-/// the encoded Google URL through the unelevated shell so an HKCU association
-/// cannot execute arbitrary binaries as Administrator.
-pub fn open_default_browser_search(query: &str) -> Result<(), Win32Error> {
+/// unknown browsers use the HTTPS handler only from an unelevated process.
+pub fn open_default_browser_search(query: &str) -> Result<BrowserAction, Win32Error> {
     let query = sanitize_search_query(query);
     if query.is_empty() {
         return Err(Win32Error::Message("Search query is empty".into()));
@@ -256,7 +259,7 @@ pub fn open_default_browser_search(query: &str) -> Result<(), Win32Error> {
                 if let Some(arguments) = browser_search_arguments(family, &query) {
                     let borrowed: Vec<&OsStr> = arguments.iter().map(OsString::as_os_str).collect();
                     if crate::process::spawn_detached(&exe, &borrowed).is_ok() {
-                        return Ok(());
+                        return Ok(BrowserAction::Opened);
                     }
                 }
             }
@@ -368,6 +371,22 @@ mod tests {
         assert!(url.starts_with("https://www.google.com/search?q="));
         assert!(!url.contains(' '));
         assert_eq!(url.matches('?').count(), 1);
+    }
+
+    #[test]
+    fn elevated_browser_returns_only_validated_links_for_copy() {
+        let url = fallback_search_url("a & b");
+        assert_eq!(
+            dispatch_url(&url, true).unwrap(),
+            BrowserAction::CopyUrl(url)
+        );
+        for unsafe_url in [
+            "file:///C:/test",
+            "https://example.com/\narg",
+            "http://example.com",
+        ] {
+            assert!(dispatch_url(unsafe_url, true).is_err());
+        }
     }
 
     #[test]

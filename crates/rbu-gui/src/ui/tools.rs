@@ -523,6 +523,27 @@ pub fn show(
                         ui.add_space(6.0);
                         notice(ui, Tone::Danger, error);
                     }
+                    let personal_warnings = state.selected_personal_data_warnings();
+                    if !personal_warnings.is_empty() {
+                        ui.add_space(6.0);
+                        let summary = if personal_warnings.len() == 1 {
+                            i18n::fill(
+                                lang,
+                                TextKey::ProgramFilesPersonalFolder,
+                                &[
+                                    ("path", &personal_warnings[0].0.display().to_string()),
+                                    ("warning", &personal_warnings[0].1),
+                                ],
+                            )
+                        } else {
+                            i18n::count(
+                                lang,
+                                TextKey::ProgramFilesPersonalFolders,
+                                personal_warnings.len(),
+                            )
+                        };
+                        notice(ui, Tone::Warning, &summary);
+                    }
 
                     modal::footer(ui, |ui| {
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -772,6 +793,14 @@ fn folder_row(
                     i18n::t(lang, TextKey::ToolsNoInstalledApplicationClaimsThisFolder)
                 },
             );
+            if let Some(warning) = candidate.personal_data_warning() {
+                badge(
+                    ui,
+                    i18n::t(lang, TextKey::ProgramFilesPersonalFiles),
+                    Tone::Warning,
+                    &warning,
+                );
+            }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.label(
                     RichText::new(format_size(Some(candidate.size_bytes)))
@@ -793,6 +822,12 @@ fn folder_row(
             };
             ui.label(RichText::new(reason).size(11.0).color(tokens.text_faint));
         });
+        if let Some(warning) = candidate.personal_data_warning() {
+            ui.horizontal(|ui| {
+                ui.add_space(22.0);
+                ui.label(RichText::new(warning).size(11.0).color(tokens.warning));
+            });
+        }
         if candidate.confidence == ConfidenceLevel::Bad {
             ui.horizontal(|ui| {
                 ui.add_space(24.0);

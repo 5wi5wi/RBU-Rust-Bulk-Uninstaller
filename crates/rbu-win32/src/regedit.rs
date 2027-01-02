@@ -31,11 +31,16 @@ const MAX_BACKUP_FILES: usize = 512;
 /// there would run instead of the system editor. `regedit.exe` sits at the
 /// root of the Windows directory, not in `System32`.
 fn regedit_program() -> Result<PathBuf, Win32Error> {
-    let root = std::env::var_os("SystemRoot")
-        .map(PathBuf::from)
-        .ok_or_else(|| Win32Error::Message("SystemRoot is not set".to_owned()))?;
-    regedit_in(&root).ok_or_else(|| {
-        Win32Error::Message(format!("{} is missing", root.join("regedit.exe").display()))
+    let system32 = system32_executable("reg.exe")?;
+    let windows_dir = system32
+        .parent()
+        .and_then(Path::parent)
+        .ok_or_else(|| Win32Error::Message("Could not resolve Windows directory".to_owned()))?;
+    regedit_in(windows_dir).ok_or_else(|| {
+        Win32Error::Message(format!(
+            "{} is missing",
+            windows_dir.join("regedit.exe").display()
+        ))
     })
 }
 
@@ -220,6 +225,13 @@ fn open_verified_backup_file(
     if is_reparse(&handle_meta) || !handle_meta.is_file() {
         return Err(format!("{} is not a plain file", verified.file));
     }
+    const MAX_REG_BACKUP_BYTES: u64 = 64 * 1024 * 1024;
+    if verified.bytes > MAX_REG_BACKUP_BYTES || handle_meta.len() > MAX_REG_BACKUP_BYTES {
+        return Err(format!(
+            "backup file {} exceeds maximum size ({MAX_REG_BACKUP_BYTES} bytes)",
+            verified.file
+        ));
+    }
     if handle_meta.len() != verified.bytes {
         return Err(format!(
             "byte length mismatch for {}: expected {}, got {}",
@@ -228,20 +240,35 @@ fn open_verified_backup_file(
             handle_meta.len()
         ));
     }
-    let mut bytes = Vec::with_capacity(verified.bytes as usize);
-    (&mut handle)
-        .take(verified.bytes.saturating_add(1))
-        .read_to_end(&mut bytes)
-        .map_err(|error| format!("could not read {}: {error}", verified.file))?;
-    if bytes.len() as u64 != verified.bytes {
+    // Stream-hash with a fixed 64 KiB buffer so a large backup never triggers
+    // a proportional heap allocation before verification.
+    let mut hasher = rbu_core::update::Sha256Digest::new();
+    let mut total_read = 0u64;
+    let mut buf = [0u8; 64 * 1024];
+    let mut limited = (&mut handle).take(verified.bytes.saturating_add(1));
+    loop {
+        let n = limited
+            .read(&mut buf)
+            .map_err(|error| format!("could not read {}: {error}", verified.file))?;
+        if n == 0 {
+            break;
+        }
+        total_read = total_read.saturating_add(n as u64);
+        if total_read > verified.bytes {
+            return Err(format!(
+                "byte length mismatch for {}: expected {}, got more than {}",
+                verified.file, verified.bytes, verified.bytes
+            ));
+        }
+        hasher.update(&buf[..n]);
+    }
+    if total_read != verified.bytes {
         return Err(format!(
-            "byte length mismatch for {}: expected {}, got {}",
-            verified.file,
-            verified.bytes,
-            bytes.len()
+            "byte length mismatch for {}: expected {}, got {total_read}",
+            verified.file, verified.bytes
         ));
     }
-    let digest = rbu_core::update::sha256_bytes(&bytes);
+    let digest = hasher.finish_hex();
     if digest != verified.sha256 {
         return Err(format!(
             "SHA-256 mismatch for {}: expected {}, got {digest}",
@@ -277,6 +304,84 @@ pub fn verify_backup_file_for_import(
     open_verified_backup_file(root, verified).map(|guard| guard.path)
 }
 
+// reg.exe exports UTF-16LE. Reject other encodings and every section
+// outside HKCU before invoking it, including in legacy backups.
+fn authorize_import(path: &Path) -> Result<(), String> {
+    crate::quarantine::require_user_owner(path)?;
+    let file = fs::File::open(path).map_err(|e| e.to_string())?;
+    check_user_export(std::io::BufReader::new(file))
+}
+
+fn check_user_export(mut input: impl std::io::BufRead) -> Result<(), String> {
+    let mut bom = [0; 2];
+    input.read_exact(&mut bom).map_err(|e| e.to_string())?;
+    if bom != [255, 254] {
+        return Err("Expected a UTF-16LE registry export".into());
+    }
+    let mut line = String::new();
+    let mut section = false;
+    let mut bytes = input.bytes();
+    while let Some(low) = bytes.next() {
+        let high = bytes.next().ok_or("Truncated registry export")?;
+        let unit = u16::from_le_bytes([
+            low.map_err(|e| e.to_string())?,
+            high.map_err(|e| e.to_string())?,
+        ]);
+        if unit == 0 {
+            return Err("Embedded NUL in registry export".into());
+        }
+        if matches!(unit, 10 | 13) {
+            section |= user_section(&line)?;
+            line.clear();
+        } else if line.is_empty() && matches!(unit, 9 | 32) {
+            continue;
+        } else if line.len() < 256 {
+            line.push(char::from_u32(unit as u32).unwrap_or(char::REPLACEMENT_CHARACTER));
+        }
+    }
+    if user_section(&line)? || section {
+        Ok(())
+    } else {
+        Err("Missing user registry section".into())
+    }
+}
+
+fn user_section(line: &str) -> Result<bool, String> {
+    let line = line.trim_start();
+    if !line.starts_with('[') {
+        return Ok(false);
+    }
+    if !line.starts_with("[HKEY_CURRENT_USER\\") {
+        return Err("Only HKEY_CURRENT_USER backups can be restored".into());
+    }
+    Ok(true)
+}
+
+#[test]
+fn r05_registry_scope() {
+    let user = r"[HKEY_CURRENT_USER\Software\App]";
+    for (text, ok) in [
+        (user.to_owned(), true),
+        (
+            format!(
+                "{user}\r\n{}[HKEY_LOCAL_MACHINE\\Software\\App]",
+                " ".repeat(512)
+            ),
+            false,
+        ),
+    ] {
+        let encoded: Vec<u8> = std::iter::once(0xfeff)
+            .chain(text.encode_utf16())
+            .flat_map(u16::to_le_bytes)
+            .collect();
+        assert_eq!(check_user_export(&encoded[..]).is_ok(), ok);
+    }
+
+    assert_eq!(user_section(r"[HKEY_CURRENT_USER\Software\App]"), Ok(true));
+    assert!(user_section(r" [HKEY_LOCAL_MACHINE\Software\App]").is_err());
+    assert!(user_section(r"[-HKEY_CURRENT_USER\Software\App]").is_err());
+}
+
 /// Import one manifest-verified `.reg` file with a single `reg.exe import`
 /// invocation. Refuses tampered/missing/reparse files before spawning.
 pub fn import_verified_registry_backup(
@@ -300,16 +405,48 @@ pub fn import_verified_registry_backup_with_view(
         }
     }
     let guard = open_verified_backup_file(root, verified)?;
+    authorize_import(&guard.path)?;
     let program = system32_executable("reg.exe").map_err(|error| error.to_string())?;
     let mut command = Command::new(&program);
     command.arg("import").arg(&guard.path);
     if let Some(view) = view {
         command.arg(format!("/reg:{view}"));
     }
-    let status = command
+    let job = crate::job::Win32Job::create().map_err(|error| error.to_string())?;
+    let mut child = command
+        .stdin(std::process::Stdio::null())
         .creation_flags(CREATE_NO_WINDOW)
-        .status()
+        .spawn()
         .map_err(|error| error.to_string())?;
+    use std::os::windows::io::AsRawHandle as _;
+    let raw_handle = windows::Win32::Foundation::HANDLE(child.as_raw_handle());
+    if let Err(error) = job.assign(raw_handle) {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(error.to_string());
+    }
+    const REG_IMPORT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
+    let deadline = std::time::Instant::now() + REG_IMPORT_TIMEOUT;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) => {
+                if std::time::Instant::now() >= deadline {
+                    let _ = job.terminate(1);
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err("reg.exe import timed out after 60 seconds".to_owned());
+                }
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            Err(error) => {
+                let _ = job.terminate(1);
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(error.to_string());
+            }
+        }
+    };
     if status.success() {
         Ok(())
     } else {
@@ -423,6 +560,13 @@ pub fn import_registry_backups(files: &[PathBuf]) -> RegistryImport {
                 continue;
             }
         };
+        if let Err(message) = authorize_import(&canonical) {
+            report.failures.push(RegistryImportFailure {
+                path: path.clone(),
+                message,
+            });
+            continue;
+        }
         let reg_path = reg_exe_compatible_path(&canonical);
         let status = Command::new(&program)
             .arg("import")

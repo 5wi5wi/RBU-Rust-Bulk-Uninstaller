@@ -122,12 +122,15 @@ impl RebootDeleter for Win32RebootDeleter {
         if !self.elevated {
             return Err(RebootDeleteError::requires_elevation());
         }
-        if is_user_writable_boot_path(path) {
+        if is_user_writable_boot_path(path)
+            || !in_program_files(path)
+            || !crate::permissions::protected_chain(path)
+        {
             return Err(RebootDeleteError::new(
                 RebootDeleteErrorKind::InvalidPath,
                 0,
                 format!(
-                    "refusing to schedule SYSTEM reboot delete inside a user-profile or temp path: {}",
+                    "refusing to schedule SYSTEM reboot delete outside protected Program Files or with unsafe permissions: {}",
                     path.display()
                 ),
             ));
@@ -163,6 +166,24 @@ fn is_reparse_point(meta: &std::fs::Metadata) -> bool {
     use std::os::windows::fs::MetadataExt;
     const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
     meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+}
+
+fn in_program_files(path: &Path) -> bool {
+    use windows::Win32::UI::Shell::{FOLDERID_ProgramFiles, FOLDERID_ProgramFilesX86};
+    [FOLDERID_ProgramFiles, FOLDERID_ProgramFilesX86]
+        .iter()
+        .filter_map(|id| crate::known_folders::known_folder_path(id).ok())
+        .any(|base| path != base && path.starts_with(base))
+}
+
+#[test]
+fn r08_boot_scope_excludes_root_and_profiles() {
+    let base =
+        crate::known_folders::known_folder_path(&windows::Win32::UI::Shell::FOLDERID_ProgramFiles)
+            .unwrap();
+    assert!(in_program_files(&base.join("App")));
+    assert!(!in_program_files(&base));
+    assert!(!in_program_files(&std::env::temp_dir()));
 }
 
 fn is_user_writable_boot_path(path: &Path) -> bool {

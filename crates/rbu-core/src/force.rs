@@ -669,10 +669,9 @@ fn force_remove_stages(
                     .push("startup cleanup skipped: quarantine capture is not configured".into());
                 return ForceStageOutcome::Removed { messages };
             };
-            let mut batch = match store.create_batch(vec![crate::quarantine::QuarantineApp {
-                id: app.id.clone(),
-                name: app.display_name.clone(),
-            }]) {
+            let mut batch = match store.create_active_batch(vec![
+                crate::quarantine::QuarantineApp::from_source(&app.id, &app.display_name),
+            ]) {
                 Ok(batch) => batch,
                 Err(error) => {
                     messages.push(format!(
@@ -1607,7 +1606,7 @@ mod tests {
                 "Run",
             ),
         ]);
-        let entry = target_app("acme", "Acme", r"X:\Apps\Acme");
+        let entry = target_app("registry:0123456789abcdef", "Acme", r"X:\Apps\Acme");
         let remover = Arc::new(RecordingRemover::default());
         let registry_writer = Arc::new(RecordingWriter::default());
         let temp = tempfile::tempdir().unwrap();

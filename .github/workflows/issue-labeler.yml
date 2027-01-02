@@ -86,14 +86,21 @@ jobs:
 
             const normalize = (value) => value.replace(/\s+/g, ' ').trim().toLowerCase();
             const desired = new Set();
+            const managedLabels = new Set();
 
             for (const [heading, mapping] of Object.entries(sectionMaps)) {
+              for (const labels of Object.values(mapping)) {
+                if (Array.isArray(labels)) {
+                  for (const label of labels) managedLabels.add(label);
+                }
+              }
               const raw = sections.has(heading) ? sections.get(heading).join('\n') : '';
               const answer = normalize(raw);
-              for (const label of mapping[answer] ?? []) desired.add(label);
+              if (Object.hasOwn(mapping, answer) && Array.isArray(mapping[answer])) {
+                for (const label of mapping[answer]) desired.add(label);
+              }
             }
 
-            const managedPrefixes = ['arch:', 'install:', 'area:', 'source:', 'quirk:'];
             const { owner, repo } = context.repo;
             const issue_number = context.issue.number;
             const currentLabels = await github.paginate(github.rest.issues.listLabelsOnIssue, {
@@ -102,10 +109,12 @@ jobs:
               issue_number,
               per_page: 100,
             });
+            // Only manage labels declared in sectionMaps so editing an issue body
+            // never removes manually added maintainer labels sharing a prefix.
             const currentManaged = new Set(
               currentLabels
                 .map((label) => label.name)
-                .filter((name) => managedPrefixes.some((prefix) => name.startsWith(prefix))),
+                .filter((name) => managedLabels.has(name)),
             );
             const toAdd = [...desired].filter((label) => !currentManaged.has(label)).sort();
             const toRemove = [...currentManaged].filter((label) => !desired.has(label)).sort();

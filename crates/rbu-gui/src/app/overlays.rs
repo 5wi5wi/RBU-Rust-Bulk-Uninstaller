@@ -185,7 +185,16 @@ impl RbuApp {
                 ctx.request_repaint();
             }
         }
-        if settings.restart_as_admin && !self.elevated && !self.wizard.open {
+        let busy_operation = self.wizard.open
+            || self.history_ui.restoring
+            || self.history_ui.quarantine_restoring
+            || self.history_ui.purging
+            || self.tools.program_files.deleting
+            || self.tools.restore.busy
+            || self.dead_registry.busy
+            || self.startup.busy
+            || self.startup.batch_pending;
+        if settings.restart_as_admin && !self.elevated && !busy_operation {
             self.settings_modal_open = false;
             self.restart_elevated();
         }

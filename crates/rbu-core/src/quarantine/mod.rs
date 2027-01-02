@@ -14,13 +14,13 @@
 //! destination.
 //!
 //! Integration notes for cleanup / CLI / GUI:
-//! * Use [`QuarantineStore::create_batch`] once per cleanup run, then
+//! * Use [`QuarantineStore::create_active_batch`] once per cleanup run, then
 //!   [`QuarantineBatch::quarantine_file`], [`QuarantineBatch::record_recycled`],
 //!   [`QuarantineBatch::build_registry_backup`] and
 //!   [`QuarantineBatch::capture_startup`] as items are processed. Every helper
 //!   persists the manifest atomically before returning.
 //! * Restore with [`restore_quarantine_batch`] using the platform adapter
-//!   ([`QuarantinePlatform`]); purge payloads with [`purge_quarantine_batch`].
+//!   ([`QuarantinePlatform`]); purge the reviewed snapshot with [`purge_with_metadata`].
 //! * `Win32QuarantineMover` and `Win32QuarantinePlatform` live in `rbu-win32`.
 
 mod batch;
@@ -32,6 +32,7 @@ mod restore;
 #[cfg(test)]
 mod tests;
 
+pub(crate) use batch::QuarantineAttempt;
 pub use batch::{QuarantineBatch, QuarantineStore};
 pub use fsops::sha256_file;
 pub use manifest::{
@@ -47,7 +48,7 @@ pub use path::{
     validate_windows_absolute_path, PathValidationError,
 };
 pub use restore::{
-    purge_quarantine_batch, remove_purged_batch_metadata, restore_quarantine_batch, PurgeReport,
+    purge_quarantine_batch, purge_with_metadata, restore_quarantine_batch, PurgeReport,
     RestoreCategory, RestoreErrorReason, RestoreItemError, RestoreReport,
 };
 

@@ -43,6 +43,9 @@ pub enum RemovalOutcome {
     /// Locked leftovers are queued for deletion at the next reboot, so no
     /// reboot happened yet and their bytes are not reclaimed.
     RebootScheduled,
+    /// The uninstaller exited without error, but RBU could not confirm the
+    /// application disappeared from the installed list.
+    Unconfirmed,
     Failed,
 }
 
@@ -54,6 +57,7 @@ impl RemovalOutcome {
             Self::DeadEntryRemoved => i18n::t(lang, TextKey::HistoryStateDeadEntryRemoved),
             Self::PartialCleanup => i18n::t(lang, TextKey::HistoryStatePartialCleanup),
             Self::RebootScheduled => i18n::t(lang, TextKey::HistoryStateRebootScheduled),
+            Self::Unconfirmed => i18n::t(lang, TextKey::CommonRemovalUnconfirmed),
             Self::Failed => i18n::t(lang, TextKey::CommonFailed),
         }
     }
@@ -62,7 +66,7 @@ impl RemovalOutcome {
     pub fn is_exception(self) -> bool {
         matches!(
             self,
-            Self::PartialCleanup | Self::RebootScheduled | Self::Failed
+            Self::PartialCleanup | Self::RebootScheduled | Self::Unconfirmed | Self::Failed
         )
     }
 }
@@ -223,6 +227,7 @@ pub fn inspect_backup_folder(directory: &Path, lang: UiLanguage) -> Option<Backu
 /// touches the batch directory or parses its JSON.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct QuarantineBatch {
+    pub integrity: String,
     pub directory: PathBuf,
     pub state: rbu_core::quarantine::BatchState,
     /// Quarantined files/folders still owned by the batch.
@@ -248,6 +253,9 @@ impl QuarantineBatch {
 
     pub fn state_label(&self, lang: UiLanguage) -> &'static str {
         match self.state {
+            rbu_core::quarantine::BatchState::RecycleBinOnly => {
+                i18n::t(lang, TextKey::ToolsMovedToTheRecycleBin)
+            }
             rbu_core::quarantine::BatchState::Active => i18n::t(lang, TextKey::HistoryStateActive),
             rbu_core::quarantine::BatchState::PartiallyRestored => {
                 i18n::t(lang, TextKey::HistoryStatePartiallyRestored)
@@ -330,8 +338,9 @@ pub fn inspect_quarantine_batch(directory: &Path, lang: UiLanguage) -> Option<Qu
         parts.push(crate::state::view_model::format_size(Some(bytes)));
     }
     Some(QuarantineBatch {
+        state: manifest.computed_state(),
+        integrity: manifest.integrity,
         directory: directory.to_path_buf(),
-        state: manifest.state,
         files,
         folders,
         recycle_bin,
@@ -590,6 +599,39 @@ impl UninstallHistory {
         &self.entries
     }
 
+    /// Explicit recovery path for a corrupt history JSON file: preserves the
+    /// original bytes into a `.corrupt.<ts>.bak` file, resets the history file
+    /// to an empty v1 log, and clears the load warning. Refuses to overwrite
+    /// newer schema versions or temporarily inaccessible files.
+    pub fn recover_corrupt(&mut self) -> Result<PathBuf, String> {
+        let lock =
+            rbu_win32::plain_file::StateLock::acquire(&self.path).map_err(|e| e.to_string())?;
+        let raw = read_plain_user_file(&self.path, 8 * 1024 * 1024).map_err(|error| {
+            format!("Cannot recover history because the existing file is unavailable: {error}")
+        })?;
+        if let Ok(text) = std::str::from_utf8(&raw) {
+            if let Ok(existing) = serde_json::from_str::<HistoryFile>(text) {
+                if existing.version > HISTORY_VERSION {
+                    return Err(i18n::fill(
+                        UiLanguage::En,
+                        TextKey::HistoryStateUninstallHistoryVersionIsNewerThanSupported,
+                        &[
+                            ("0", &existing.version.to_string()),
+                            ("1", &HISTORY_VERSION.to_string()),
+                        ],
+                    ));
+                }
+                return Err("Uninstall history file is valid; recovery is not needed.".into());
+            }
+        }
+        let backup = crate::state::settings::write_corrupt_backup(&self.path, &raw)?;
+        write_history(&lock, &[])?;
+        self.entries.clear();
+        self.warning = None;
+        self.generation = self.generation.wrapping_add(1);
+        Ok(backup)
+    }
+
     /// Read under the writer lock so a stale window cannot drop another run.
     fn latest(&self) -> Result<Vec<UninstallHistoryEntry>, String> {
         let latest = load_history(&self.path, UiLanguage::En);
@@ -842,7 +884,8 @@ pub(crate) mod test_fixture {
         let directory = root.join(BATCH_ID);
         std::fs::create_dir_all(&directory).unwrap();
         let manifest = QuarantineManifest {
-            version: 1,
+            pending_move: false,
+version: 1,
             batch_id: BATCH_ID.to_owned(),
             created_unix: 1_700_000_000,
             apps: vec![QuarantineApp {
@@ -1710,6 +1753,36 @@ mod tests {
     }
 
     #[test]
+    fn r10_old_recycled_batch_has_no_restore_action() {
+        use super::{inspect_quarantine_batch, test_fixture};
+        use rbu_core::quarantine::{
+            load_manifest, seal_manifest, BatchState, QuarantineDisposition,
+            QUARANTINE_MANIFEST_FILE,
+        };
+        let temp = tempfile::tempdir().unwrap();
+        let dir = test_fixture::write_batch(temp.path(), BatchState::Active);
+        let mut old = load_manifest(&dir).unwrap();
+        old.registry_backups.clear();
+        old.startup_backups.clear();
+        old.files
+            .retain(|f| f.disposition == QuarantineDisposition::RecycleBin);
+        seal_manifest(&mut old).unwrap();
+        std::fs::write(
+            dir.join(QUARANTINE_MANIFEST_FILE),
+            serde_json::to_vec(&old).unwrap(),
+        )
+        .unwrap();
+        let summary = inspect_quarantine_batch(&dir, UiLanguage::En).unwrap();
+        assert_eq!(summary.state, BatchState::RecycleBinOnly);
+        assert!(!summary.can_restore());
+        assert_eq!(
+            summary.state_label(UiLanguage::En),
+            "Moved to the Recycle Bin"
+        );
+        assert_eq!(load_manifest(&dir).unwrap(), old);
+    }
+
+    #[test]
     fn quarantine_summary_counts_categories_sizes_and_recycle_bin() {
         use super::{inspect_quarantine_batch, test_fixture};
         use rbu_core::quarantine::BatchState;
@@ -1795,5 +1868,34 @@ mod tests {
             vec![0],
             "only valid batch manifests are cached"
         );
+    }
+
+    #[test]
+    fn r18_history_recovers_corrupt_file_preserves_original_and_tracks_unconfirmed() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("uninstall-history.json");
+
+        std::fs::write(&path, r#"{"version":999,"entries":[]}"#).unwrap();
+        let mut newer = UninstallHistory::load_for_test(path.clone());
+        assert!(newer.warning().is_some());
+        assert!(newer.recover_corrupt().is_err());
+
+        std::fs::write(&path, b"corrupt-history").unwrap();
+        let mut corrupt = UninstallHistory::load_for_test(path.clone());
+        assert!(corrupt.warning().is_some());
+        let backup = corrupt.recover_corrupt().expect("recover corrupt history");
+        assert_eq!(std::fs::read(&backup).unwrap(), b"corrupt-history");
+        assert!(corrupt.warning().is_none());
+
+        let mut unconfirmed = entry("Maybe Gone", 1_700_000_000, 0);
+        unconfirmed.operation_id = 42;
+        unconfirmed.app_id = "app:42".into();
+        unconfirmed.outcome = RemovalOutcome::Unconfirmed;
+        corrupt.record(vec![unconfirmed.clone()]).unwrap();
+        // Re-recording the same (operation_id, app_id) deduplicates cleanly.
+        corrupt.record(vec![unconfirmed]).unwrap();
+        assert_eq!(corrupt.entries().len(), 1);
+        assert_eq!(corrupt.entries()[0].outcome, RemovalOutcome::Unconfirmed);
+        assert!(RemovalOutcome::Unconfirmed.is_exception());
     }
 }

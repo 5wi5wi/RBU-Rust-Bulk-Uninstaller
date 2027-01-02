@@ -5,15 +5,13 @@ use std::path::PathBuf;
 
 use super::{JunkFailure, JunkKind, JunkScanDepth, Registration, ScanWarningReason};
 use crate::model::AppEntry;
-use crate::paths::SystemPaths;
-use crate::ports::{
-    RegistryError, RegistryHive, RegistryKey, RegistryReader, RegistryValue, RegistryView,
-};
+use crate::ports::{RegistryError, RegistryHive, RegistryKey, RegistryReader, RegistryValue};
 use crate::safety::{
-    capabilities_base, capabilities_correlates, curated_value_path, validate_curated_key,
-    validate_exclusive_install_dir, CuratedRegistryEvidence, CuratedRegistryFamily, RemainingIndex,
-    CURATED_REGISTRY_ROOTS,
+    capabilities_base, capabilities_conflict, capabilities_exclusive, curated_value_path,
+    validate_curated_key, validate_exclusive_install_dir, CuratedRegistryEvidence,
+    CuratedRegistryFamily, CURATED_REGISTRY_ROOTS,
 };
+use crate::safety::{InstallKey, SafetyEngine};
 use crate::util::normalize_name_key;
 
 pub(super) enum ScannedCurated {
@@ -35,29 +33,26 @@ pub(super) enum ScannedCurated {
 struct AppContext<'a> {
     index: usize,
     app: &'a AppEntry,
-    install_key: String,
+    install_key: InstallKey<'a>,
     install_dir: PathBuf,
 }
 
 pub(super) fn collect(
     reader: &dyn RegistryReader,
     apps: &[AppEntry],
-    remaining: &[AppEntry],
-    paths: &SystemPaths,
+    safety: &SafetyEngine<'_>,
     failures: &mut Vec<JunkFailure>,
     depth: JunkScanDepth,
 ) -> Vec<ScannedCurated> {
     if depth == JunkScanDepth::Safe {
         return Vec::new();
     }
-    let remaining_index = RemainingIndex::new(remaining);
     let mut contexts = Vec::new();
     for (index, app) in apps.iter().enumerate() {
         let Some(install) = &app.install_location else {
             continue;
         };
-        let Ok(install_key) = validate_exclusive_install_dir(install, paths, &remaining_index)
-        else {
+        let Ok(install_key) = validate_exclusive_install_dir(install, safety) else {
             continue;
         };
         contexts.push(AppContext {
@@ -107,29 +102,27 @@ pub(super) fn collect(
                             let Some(base) = capabilities_base(value) else {
                                 continue;
                             };
-                            let target_exists =
-                                match capabilities_target_exists(reader, root.view, &base) {
-                                    Ok(exists) => exists,
-                                    Err(error) => {
-                                        failures.push(failure(root.hive, root.path, &error));
-                                        continue;
-                                    }
-                                };
-                            let correlated =
-                                capabilities_correlates(context.app.registry_key.as_ref(), &base);
-                            if target_exists && !correlated {
+                            if normalize_name_key(&value.name)
+                                != normalize_name_key(&context.app.display_name)
+                                || capabilities_conflict(safety, &base)
+                            {
                                 continue;
                             }
-                            (correlated, !correlated)
+                            match capabilities_exclusive(
+                                reader,
+                                context.app.registry_key.as_ref(),
+                                &base,
+                            ) {
+                                Ok(true) => (true, false),
+                                Ok(false) => continue,
+                                Err(error) => {
+                                    failures.push(failure(root.hive, root.path, &error));
+                                    continue;
+                                }
+                            }
                         }
                         _ => (true, false),
                     };
-                    if root.family == CuratedRegistryFamily::RegisteredApplications
-                        && normalize_name_key(&value.name)
-                            != normalize_name_key(&context.app.display_name)
-                    {
-                        continue;
-                    }
                     let reason = value_reason(root.family, &value.name, &context.app.display_name);
                     let registration = Registration::curated_value(
                         root.family,
@@ -251,20 +244,6 @@ fn failure(hive: RegistryHive, location: &str, error: &RegistryError) -> JunkFai
         },
         error.to_string(),
     )
-}
-
-fn capabilities_target_exists(
-    reader: &dyn RegistryReader,
-    view: RegistryView,
-    base: &str,
-) -> Result<bool, RegistryError> {
-    for hive in [RegistryHive::Hkcu, RegistryHive::Hklm] {
-        let key = RegistryKey::new(hive, view, base);
-        if reader.key_exists(&key)? {
-            return Ok(true);
-        }
-    }
-    Ok(false)
 }
 
 fn value_reason(family: CuratedRegistryFamily, value_name: &str, app: &str) -> String {

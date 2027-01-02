@@ -20,12 +20,18 @@ use crate::exit::{CommandError, ExitStatus};
 
 /// Check before initializing Windows services or touching updater staging.
 pub fn confirm(command: &Command) -> Result<(), CommandError> {
-    use crate::cli::StartupCommand;
+    use crate::cli::{QuarantineCommand, StartupCommand};
     let (yes, preview, json) = match command {
         Command::Uninstall(a) => (a.yes, a.dry_run, a.json),
         Command::DeadRegistry(a) => (a.yes, a.dry_run, a.json),
         Command::ProgramFiles(a) if a.remove => (a.yes, a.dry_run, a.json),
         Command::SelfClean(a) => (a.yes, a.dry_run, a.json),
+        Command::Quarantine(a) => match &a.command {
+            QuarantineCommand::List(_) => return Ok(()),
+            QuarantineCommand::Restore(op) | QuarantineCommand::Purge(op) => {
+                (op.yes, op.dry_run, op.json)
+            }
+        },
         Command::Startup(a) => match &a.command {
             StartupCommand::List(_) => return Ok(()),
             StartupCommand::Enable(a) | StartupCommand::Disable(a) | StartupCommand::Delete(a) => {

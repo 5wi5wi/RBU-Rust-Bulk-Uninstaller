@@ -465,7 +465,16 @@ fn read_raw_value_from(hkey: HKEY, name: &str) -> Result<Option<RawRegistryValue
         return Err(registry_error(result));
     }
 
+    const MAX_REGISTRY_VALUE_BYTES: usize = 16 * 1024 * 1024;
+    const MAX_QUERY_ATTEMPTS: usize = 8;
+    if size as usize > MAX_REGISTRY_VALUE_BYTES {
+        return Err(RegistryError::new(
+            13,
+            format!("registry value exceeds {MAX_REGISTRY_VALUE_BYTES} byte limit"),
+        ));
+    }
     let mut data = vec![0u8; size as usize];
+    let mut attempts = 0usize;
     loop {
         let mut read = data.len() as u32;
         let buffer = if data.is_empty() {
@@ -490,6 +499,19 @@ fn read_raw_value_from(hkey: HKEY, name: &str) -> Result<Option<RawRegistryValue
 
         match result {
             ERROR_SUCCESS if read as usize > data.len() => {
+                if read as usize > MAX_REGISTRY_VALUE_BYTES {
+                    return Err(RegistryError::new(
+                        13,
+                        format!("registry value exceeds {MAX_REGISTRY_VALUE_BYTES} byte limit"),
+                    ));
+                }
+                attempts += 1;
+                if attempts >= MAX_QUERY_ATTEMPTS {
+                    return Err(RegistryError::new(
+                        234,
+                        "registry value kept growing across retries",
+                    ));
+                }
                 data.resize(read as usize, 0);
             }
             ERROR_SUCCESS => {
@@ -497,6 +519,19 @@ fn read_raw_value_from(hkey: HKEY, name: &str) -> Result<Option<RawRegistryValue
                 break;
             }
             ERROR_MORE_DATA if read as usize > data.len() => {
+                if read as usize > MAX_REGISTRY_VALUE_BYTES {
+                    return Err(RegistryError::new(
+                        13,
+                        format!("registry value exceeds {MAX_REGISTRY_VALUE_BYTES} byte limit"),
+                    ));
+                }
+                attempts += 1;
+                if attempts >= MAX_QUERY_ATTEMPTS {
+                    return Err(RegistryError::new(
+                        234,
+                        "registry value kept growing across retries",
+                    ));
+                }
                 data.resize(read as usize, 0);
             }
             ERROR_FILE_NOT_FOUND => return Ok(None),

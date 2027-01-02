@@ -649,12 +649,16 @@ fn certificate_cell(ui: &mut Ui, app: &AppEntry, verifying: bool, lang: UiLangua
     let tooltip = crate::ui::certificate_tooltip(app, lang);
     // Unchecked is a neutral/empty state rendered as muted text, no pill.
     match app.certificate_status {
-        CertificateStatus::Valid => table_pill(
-            ui,
-            i18n::t(lang, TextKey::CommonSigned),
-            Tone::Success,
-            &tooltip,
-        ),
+        CertificateStatus::Valid => {
+            // Keep the offline explanation in the tooltip even in compact columns.
+            let offline = i18n::t(lang, TextKey::GroupingSignedOffline);
+            let label = if ui.available_width() >= 108.0 {
+                offline
+            } else {
+                i18n::t(lang, TextKey::CommonSigned)
+            };
+            table_pill(ui, label, Tone::Neutral, &tooltip)
+        }
         CertificateStatus::ValidWithRevocation => table_pill(
             ui,
             i18n::t(lang, TextKey::TableRowsVerified),

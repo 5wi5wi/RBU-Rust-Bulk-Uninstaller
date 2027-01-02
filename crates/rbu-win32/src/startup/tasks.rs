@@ -93,7 +93,7 @@ impl TaskStartup {
                     "Task command changed. Rescan before removing it.".into(),
                 ));
             }
-            restore_plan(&xml).map_err(Win32Error::Message)?;
+            user_task_plan(&xml, current_user_sid().as_deref()).map_err(Win32Error::Message)?;
             super::backup::save_to(
                 &dir,
                 &reviewed,
@@ -131,7 +131,7 @@ impl TaskStartup {
                     "Task command changed. Rescan before removing it.".into(),
                 ));
             }
-            restore_plan(&xml).map_err(Win32Error::Message)?;
+            user_task_plan(&xml, current_user_sid().as_deref()).map_err(Win32Error::Message)?;
             super::backup::save(
                 &backup_root,
                 &reviewed,
@@ -178,8 +178,8 @@ pub(super) fn restore_task(location: &str, xml: &str) -> Result<(), StartupError
     {
         return Err(StartupError::new(0, "invalid scheduled task name"));
     }
-    let (logon_type, user_id) =
-        restore_plan(xml).map_err(|message| StartupError::new(0, message))?;
+    let (logon_type, user_id) = user_task_plan(xml, current_user_sid().as_deref())
+        .map_err(|message| StartupError::new(0, message))?;
     let xml = xml.to_owned();
     with_sta(move || {
         let service = connect()?;
@@ -210,13 +210,13 @@ pub(super) fn restore_task(location: &str, xml: &str) -> Result<(), StartupError
         // task name is one validated component, `xml` is a hash-verified data
         // string, `user` and `password` are owned VARIANTs that outlive the
         // call, `logon_type` was derived from the captured XML principal, and
-        // flags is 0 (fail if the task already exists). The returned task is
+        // create-only flags suppress registration triggers. The returned task is
         // dropped.
         unsafe {
             folder.RegisterTask(
                 &BSTR::from(task_name.as_str()),
                 &BSTR::from(xml.as_str()),
-                0,
+                registration_flags(),
                 &user,
                 &password,
                 logon_type,
@@ -691,7 +691,7 @@ fn sid_bytes(buffer: &[u8], offset: usize) -> Option<&[u8]> {
 /// identifier authority is 6 big-endian bytes and each subauthority a
 /// little-endian `u32`. Hand-rolled because `Win32_Security_Authorization`
 /// (with `ConvertSidToStringSidW`) is not an enabled feature.
-fn format_sid(bytes: &[u8]) -> Option<String> {
+pub(crate) fn format_sid(bytes: &[u8]) -> Option<String> {
     if bytes.len() < 8 {
         return None;
     }
@@ -879,6 +879,58 @@ fn task_principal(xml: &str) -> TaskPrincipal {
         .map(|user| user.trim().to_owned())
         .filter(|user| !user.is_empty());
     TaskPrincipal { user, logon }
+}
+
+fn registration_flags() -> i32 {
+    use windows::Win32::System::TaskScheduler::{TASK_CREATE, TASK_IGNORE_REGISTRATION_TRIGGERS};
+    TASK_CREATE.0 | TASK_IGNORE_REGISTRATION_TRIGGERS.0
+}
+
+fn user_task_plan(
+    xml: &str,
+    sid: Option<&str>,
+) -> Result<(TASK_LOGON_TYPE, Option<String>), String> {
+    let plan = restore_plan(xml)?;
+    if plan.0 != TASK_LOGON_INTERACTIVE_TOKEN
+        || sid.is_none()
+        || plan.1.as_deref() != sid
+        || xml.matches("<UserId>").count() != 1
+        || xml.contains("<GroupId>")
+        || xml.matches("<LogonType>").count() != 1
+        || xml.matches("<RunLevel>").count() > 1
+        || (xml.contains("<RunLevel")
+            && xml_tag(xml, "RunLevel").as_deref() != Some("LeastPrivilege"))
+    {
+        return Err(
+            "Only least-privilege interactive tasks for the current user SID can be restored"
+                .into(),
+        );
+    }
+    Ok(plan)
+}
+
+#[test]
+fn r05_registration_is_create_only_for_current_user() {
+    let sid = "S-1-5-21-1-2-3-1000";
+    let xml = format!("<Task><Principals><Principal><UserId>{sid}</UserId><LogonType>InteractiveToken</LogonType></Principal></Principals></Task>");
+    assert!(user_task_plan(&xml, Some(sid)).is_ok());
+    assert!(user_task_plan(&xml, None).is_err());
+    assert!(user_task_plan(&xml, Some("S-1-5-21-99")).is_err());
+    assert!(user_task_plan(&xml.replace("InteractiveToken", "S4U"), Some(sid)).is_err());
+    assert!(user_task_plan(
+        &xml.replace(
+            "</Principal>",
+            "<RunLevel>HighestAvailable</RunLevel></Principal>"
+        ),
+        Some(sid)
+    )
+    .is_err());
+    assert!(user_task_plan(
+        &xml.replace("</Principal>", "<UserId>S-1-5-18</UserId></Principal>"),
+        Some(sid)
+    )
+    .is_err());
+    assert_eq!(registration_flags(), 2 | 32);
 }
 
 /// Derive the COM registration arguments from the captured task XML. Password

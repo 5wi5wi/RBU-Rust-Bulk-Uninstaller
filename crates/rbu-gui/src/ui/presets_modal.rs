@@ -22,6 +22,9 @@ pub struct PresetModalState {
 pub struct LoadedPreset {
     pub preset: RbulPreset,
     pub resolution: PresetResolution,
+    /// Stable app IDs matched when the preset was loaded so applying after a
+    /// rescan never selects the wrong row by stale index.
+    pub selected_ids: Vec<String>,
     /// True when the review data came from a read-only `.bcul` import.
     pub is_bcul: bool,
     /// Command/unsupported `.bcul` rules that were safely skipped.
@@ -33,6 +36,27 @@ impl LoadedPreset {
         Self {
             preset,
             resolution,
+            selected_ids: Vec::new(),
+            is_bcul: false,
+            ignored_rules: Vec::new(),
+        }
+    }
+
+    pub fn from_rbul_with_apps(
+        preset: RbulPreset,
+        resolution: PresetResolution,
+        apps: &[AppEntry],
+    ) -> Self {
+        let selected_ids = resolution
+            .selected
+            .iter()
+            .filter_map(|index| apps.get(*index))
+            .map(|app| app.id.clone())
+            .collect();
+        Self {
+            preset,
+            resolution,
+            selected_ids,
             is_bcul: false,
             ignored_rules: Vec::new(),
         }
@@ -44,6 +68,11 @@ impl LoadedPreset {
             .enumerate()
             .filter(|(_, app)| result.matched_ids.iter().any(|id| id == &app.id))
             .map(|(index, _)| index)
+            .collect();
+        let selected_ids: Vec<String> = selected
+            .iter()
+            .filter_map(|index| apps.get(*index))
+            .map(|app| app.id.clone())
             .collect();
         let resolution = PresetResolution {
             explicit: selected.clone(),
@@ -61,6 +90,7 @@ impl LoadedPreset {
         Self {
             preset,
             resolution,
+            selected_ids,
             is_bcul: true,
             ignored_rules: result.ignored_rules,
         }
@@ -360,6 +390,7 @@ mod tests {
                 ambiguous: Vec::new(),
                 selected: vec![0],
             },
+            selected_ids: vec!["Alpha".into()],
             is_bcul: false,
             ignored_rules: Vec::new(),
         }
@@ -453,6 +484,7 @@ mod tests {
                             }],
                             selected: Vec::new(),
                         },
+                        selected_ids: Vec::new(),
                         is_bcul: false,
                         ignored_rules: Vec::new(),
                     }),

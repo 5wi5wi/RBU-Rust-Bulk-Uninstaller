@@ -1,13 +1,18 @@
 //! Handing a verified update to Inno Setup, or swapping a portable copy.
 
 use std::ffi::{OsStr, OsString};
+use std::io::Read as _;
+use std::os::windows::io::AsRawHandle as _;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
 use rbu_core::ports::{ElevationError, ElevationService};
 use rbu_core::update::InstallScope;
 
 use crate::elevation::Win32Elevation;
 use crate::error::Win32Error;
+use crate::job::Win32Job;
 use crate::process::spawn_detached;
 
 pub use rbu_core::footprint::{
@@ -101,12 +106,28 @@ fn attestation_required() -> bool {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum AttestationOutcome {
+pub enum AttestationOutcome {
     Verified,
-    Skipped,
+    MissingCli,
+    Unauthenticated,
+    AuthCheckFailed,
+}
+impl AttestationOutcome {
+    pub fn code(self) -> &'static str {
+        match self {
+            Self::Verified => "verified",
+            Self::MissingCli => "skipped_missing_gh",
+            Self::Unauthenticated => "skipped_unauthenticated",
+            Self::AuthCheckFailed => "skipped_auth_check_failed",
+        }
+    }
 }
 
-fn attestation_unavailable(reason: &str, strict: bool) -> Result<AttestationOutcome, String> {
+fn attestation_unavailable(
+    outcome: AttestationOutcome,
+    reason: &str,
+    strict: bool,
+) -> Result<AttestationOutcome, String> {
     if strict {
         return Err(format!(
             "GitHub build attestation could not be verified ({reason}) and RBU_REQUIRE_ATTESTATION is enabled. Update refused."
@@ -118,7 +139,7 @@ fn attestation_unavailable(reason: &str, strict: bool) -> Result<AttestationOutc
     );
     eprintln!("warning: {message}");
     tracing::warn!("{message}");
-    Ok(AttestationOutcome::Skipped)
+    Ok(outcome)
 }
 
 fn verify_attestation_with(
@@ -130,6 +151,7 @@ fn verify_attestation_with(
 ) -> Result<AttestationOutcome, String> {
     if !verifier.is_file() {
         return attestation_unavailable(
+            AttestationOutcome::MissingCli,
             &format!("GitHub CLI not found at {}", verifier.display()),
             strict,
         );
@@ -150,10 +172,11 @@ fn verify_attestation_with(
             } else {
                 format!("GitHub CLI is not authenticated: {detail}")
             };
-            return attestation_unavailable(&reason, strict);
+            return attestation_unavailable(AttestationOutcome::Unauthenticated, &reason, strict);
         }
         Err(error) => {
             return attestation_unavailable(
+                AttestationOutcome::AuthCheckFailed,
                 &format!("could not check GitHub CLI authentication: {error}"),
                 strict,
             );
@@ -184,15 +207,150 @@ fn verify_attestation_with(
     }
 }
 
+/// Maximum time one GitHub CLI provenance step may run before RBU kills it.
+pub const ATTESTATION_TIMEOUT: Duration = Duration::from_secs(30);
+const MAX_VERIFIER_OUTPUT_BYTES: u64 = 64 * 1024;
+
+#[derive(Debug)]
+pub enum VerifyOriginError {
+    Cancelled,
+    Failed(String),
+}
+
+impl std::fmt::Display for VerifyOriginError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Cancelled => write!(f, "Update verification was cancelled."),
+            Self::Failed(message) => write!(f, "{message}"),
+        }
+    }
+}
+
+#[derive(Debug)]
+enum BoundedCommandError {
+    Cancelled,
+    TimedOut,
+    Io(std::io::Error),
+}
+
+fn read_bounded_pipe(
+    reader: Option<impl std::io::Read + Send + 'static>,
+) -> std::thread::JoinHandle<Vec<u8>> {
+    std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(reader) = reader {
+            let _ = reader.take(MAX_VERIFIER_OUTPUT_BYTES).read_to_end(&mut buf);
+        }
+        buf
+    })
+}
+
+fn run_command_bounded(
+    program: &Path,
+    args: &[OsString],
+    current_dir: Option<&Path>,
+    envs: &[(&str, &str)],
+    timeout: Duration,
+    cancel: &AtomicBool,
+) -> Result<std::process::Output, BoundedCommandError> {
+    if cancel.load(Ordering::Relaxed) {
+        return Err(BoundedCommandError::Cancelled);
+    }
+    let job = Win32Job::create()
+        .map_err(|error| BoundedCommandError::Io(std::io::Error::other(error.to_string())))?;
+    let mut command = std::process::Command::new(program);
+    command
+        .args(args)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    if let Some(dir) = current_dir {
+        command.current_dir(dir);
+    }
+    for (key, value) in envs {
+        command.env(key, value);
+    }
+    let mut child = command.spawn().map_err(BoundedCommandError::Io)?;
+    let raw_handle = windows::Win32::Foundation::HANDLE(child.as_raw_handle());
+    if let Err(error) = job.assign(raw_handle) {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(BoundedCommandError::Io(std::io::Error::other(
+            error.to_string(),
+        )));
+    }
+    let stdout_thread = read_bounded_pipe(child.stdout.take());
+    let stderr_thread = read_bounded_pipe(child.stderr.take());
+    let deadline = Instant::now() + timeout;
+    loop {
+        if cancel.load(Ordering::Relaxed) {
+            let _ = job.terminate(1);
+            let _ = child.kill();
+            let _ = child.wait();
+            drop(job);
+            let _ = stdout_thread.join();
+            let _ = stderr_thread.join();
+            return Err(BoundedCommandError::Cancelled);
+        }
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                let stdout = stdout_thread.join().unwrap_or_default();
+                let stderr = stderr_thread.join().unwrap_or_default();
+                return Ok(std::process::Output {
+                    status,
+                    stdout,
+                    stderr,
+                });
+            }
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = job.terminate(1);
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    drop(job);
+                    let _ = stdout_thread.join();
+                    let _ = stderr_thread.join();
+                    return Err(BoundedCommandError::TimedOut);
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            Err(error) => {
+                let _ = job.terminate(1);
+                let _ = child.kill();
+                let _ = child.wait();
+                drop(job);
+                let _ = stdout_thread.join();
+                let _ = stderr_thread.join();
+                return Err(BoundedCommandError::Io(error));
+            }
+        }
+    }
+}
+
 /// Verify provenance independently of the checksum file. Never resolve a
 /// verifier via PATH or the download folder.
 pub fn verify_origin(
     path: &Path,
     plan: &rbu_core::update::UpdatePlan,
     expected: &str,
-) -> Result<LockedPayload, String> {
+) -> Result<(LockedPayload, AttestationOutcome), String> {
+    let never = AtomicBool::new(false);
+    verify_origin_cancellable(path, plan, expected, &never).map_err(|error| error.to_string())
+}
+
+/// Same as [`verify_origin`], while polling `cancel` and enforcing a bounded
+/// per-step deadline with Job Object termination for `gh.exe`.
+pub fn verify_origin_cancellable(
+    path: &Path,
+    plan: &rbu_core::update::UpdatePlan,
+    expected: &str,
+    cancel: &AtomicBool,
+) -> Result<(LockedPayload, AttestationOutcome), VerifyOriginError> {
     use rbu_core::update::{select_assets, Arch};
-    if plan.arch != Arch::detect().map_err(|e| e.to_string())?
+    if cancel.load(Ordering::Relaxed) {
+        return Err(VerifyOriginError::Cancelled);
+    }
+    if plan.arch != Arch::detect().map_err(|e| VerifyOriginError::Failed(e.to_string()))?
         || path.file_name() != Some(std::ffi::OsStr::new(&plan.download.name))
         || select_assets(
             &[plan.download.clone(), plan.checksums.clone()],
@@ -204,31 +362,58 @@ pub fn verify_origin(
         .ok()
             != Some(plan)
     {
-        return Err("Update does not match this repository, version, architecture or asset".into());
+        return Err(VerifyOriginError::Failed(
+            "Update does not match this repository, version, architecture or asset".into(),
+        ));
     }
-    let locked = lock_payload(path, expected)?;
+    let locked = lock_payload(path, expected).map_err(VerifyOriginError::Failed)?;
     let folder =
         crate::known_folders::known_folder_path(&windows::Win32::UI::Shell::FOLDERID_ProgramFiles)
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| VerifyOriginError::Failed(e.to_string()))?;
     let verifier_dir = folder.join("GitHub CLI");
     let verifier = verifier_dir.join("gh.exe");
-    verify_attestation_with(
+    let cancelled = AtomicBool::new(false);
+    let envs = [
+        ("GH_HOST", "github.com"),
+        ("GH_PROMPT_DISABLED", "1"),
+        ("GH_NO_UPDATE_NOTIFIER", "1"),
+    ];
+    let result = verify_attestation_with(
         &verifier,
         path,
         &plan.version,
         attestation_required(),
-        |verifier, args| {
-            std::process::Command::new(verifier)
-                .args(args)
-                .current_dir(&verifier_dir)
-                .env("GH_HOST", "github.com")
-                .env("GH_PROMPT_DISABLED", "1")
-                .env("GH_NO_UPDATE_NOTIFIER", "1")
-                .stdin(std::process::Stdio::null())
-                .output()
+        |verifier, args| match run_command_bounded(
+            verifier,
+            args,
+            Some(&verifier_dir),
+            &envs,
+            ATTESTATION_TIMEOUT,
+            cancel,
+        ) {
+            Ok(output) => Ok(output),
+            Err(BoundedCommandError::Cancelled) => {
+                cancelled.store(true, Ordering::Relaxed);
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::Interrupted,
+                    "cancelled",
+                ))
+            }
+            Err(BoundedCommandError::TimedOut) => Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                format!(
+                    "GitHub CLI attestation check timed out after {} seconds",
+                    ATTESTATION_TIMEOUT.as_secs()
+                ),
+            )),
+            Err(BoundedCommandError::Io(error)) => Err(error),
         },
-    )?;
-    Ok(locked)
+    );
+    if cancelled.load(Ordering::Relaxed) || cancel.load(Ordering::Relaxed) {
+        return Err(VerifyOriginError::Cancelled);
+    }
+    let outcome = result.map_err(VerifyOriginError::Failed)?;
+    Ok((locked, outcome))
 }
 
 /// How long the file swap waits for the old GUI to exit.
@@ -237,6 +422,7 @@ pub const PORTABLE_WAIT_SECONDS: u32 = 60;
 /// How an installer must be started for the detected install scope.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum InstallerLaunch {
+    RequiresUnelevated,
     /// Launch directly: RBU already has the rights it needs.
     Direct,
     /// All-users install from an unelevated process: `ShellExecuteExW` with the
@@ -246,10 +432,10 @@ pub enum InstallerLaunch {
 
 /// Decide the launch path for an installer update.
 ///
-/// A per-user install is always launched unelevated, even when RBU happens to be
-/// running as administrator, so the update keeps writing to the same hive.
+/// Per-user installs require the original, unelevated token.
 pub fn installer_launch(scope: InstallScope, elevated: bool) -> InstallerLaunch {
     match scope {
+        InstallScope::PerUser if elevated => InstallerLaunch::RequiresUnelevated,
         InstallScope::PerUser => InstallerLaunch::Direct,
         InstallScope::Machine if elevated => InstallerLaunch::Direct,
         InstallScope::Machine => InstallerLaunch::Elevated,
@@ -308,6 +494,9 @@ pub fn installer_arguments(scope: InstallScope, relaunch: bool) -> Vec<&'static 
     arguments
 }
 
+const USER_TOKEN_REQUIRED: &str =
+    "Restart RBU without administrator privileges to update a per-user installation.";
+
 /// Start the verified installer and return its process id.
 ///
 /// The caller exits afterwards so Inno Setup can replace the binaries it owns.
@@ -316,6 +505,9 @@ pub fn launch_installer(
     scope: InstallScope,
     relaunch: bool,
 ) -> Result<u32, Win32Error> {
+    if scope == InstallScope::PerUser && Win32Elevation::new().is_elevated() {
+        return Err(Win32Error::Message(USER_TOKEN_REQUIRED.into()));
+    }
     let arguments = installer_arguments(scope, relaunch);
     let arguments: Vec<&OsStr> = arguments.iter().map(OsStr::new).collect();
     spawn_detached(setup, &arguments)
@@ -335,6 +527,9 @@ pub fn launch_installer_checked(
     relaunch: bool,
 ) -> Result<Option<u32>, UpdateLaunchError> {
     match installer_launch(scope, elevated) {
+        InstallerLaunch::RequiresUnelevated => {
+            Err(UpdateLaunchError::Failed(USER_TOKEN_REQUIRED.into()))
+        }
         InstallerLaunch::Direct => Ok(Some(launch_installer(setup, scope, relaunch)?)),
         InstallerLaunch::Elevated => {
             let arguments: Vec<String> = installer_arguments(scope, relaunch)
@@ -502,6 +697,7 @@ fn ps_literal(path: &Path) -> String {
 
 /// Only names from the release packaging script are accepted.
 fn portable_update_script(
+    archive: &str,
     staged: &Path,
     target: &Path,
     relaunch: bool,
@@ -611,6 +807,29 @@ try {{
     if ($owned) {{
         $outcome = if ($swapped) {{'applied'}} elseif ($preserve) {{'rollback_failed'}} else {{'not_applied'}}
         try {{
+            if (-not $preserve -and [IO.Directory]::Exists($work)) {{
+                if ([IO.File]::GetAttributes($work) -band [IO.FileAttributes]::ReparsePoint) {{ throw 'Unsafe work directory' }}
+                foreach ($name in $expected.Keys) {{
+                    foreach ($suffix in @('','.old','.old.failed')) {{ [IO.File]::Delete((Join-Path $work ($name+$suffix))) }}
+                }}
+                [IO.Directory]::Delete($work)
+            }}
+            if ($stagingSafe) {{
+                $root = Split-Path -Parent $staged
+                foreach ($dir in @($root,$staged)) {{
+                    if ([IO.File]::GetAttributes($dir) -band [IO.FileAttributes]::ReparsePoint) {{ throw 'Unsafe staging directory' }}
+                }}
+                foreach ($name in $expected.Keys) {{ [IO.File]::Delete((Join-Path $staged $name)) }}
+                [IO.Directory]::Delete($staged)
+                [IO.File]::Delete((Join-Path $root {archive}))
+                [IO.File]::Delete((Join-Path $root '.rbu-session'))
+                [IO.Directory]::Delete($root)
+            }}
+        }} catch {{
+            if (-not $preserve) {{ $outcome += '_cleanup_incomplete' }}
+            Write-Warning 'Incomplete portable update cleanup'
+        }}
+        try {{
             $status = Join-Path $target '.rbu-portable.status'
             $pending = $status + '.' + $token
             $output = [IO.File]::Open($pending,'CreateNew','Write','None')
@@ -618,8 +837,6 @@ try {{
             if ([IO.File]::Exists($status)) {{ [IO.File]::Replace($pending,$status,($pending+'.previous')); [IO.File]::Delete($pending+'.previous') }}
             else {{ [IO.File]::Move($pending,$status) }}
         }} catch {{ Write-Warning 'Cannot save portable update result' }}
-        if (-not $preserve) {{ Remove-Item -LiteralPath $work -Recurse -Force -ErrorAction SilentlyContinue }}
-        if ($stagingSafe) {{ Remove-Item -LiteralPath (Split-Path -Parent $staged) -Recurse -Force -ErrorAction SilentlyContinue }}
         $mutex.ReleaseMutex()
     }}
     $mutex.Dispose()
@@ -627,6 +844,7 @@ try {{
 {relaunch_block}"#,
         target_key =
             rbu_core::util::stable_path_id("swap", &[&rbu_core::util::normalize_path_key(target)]),
+        archive = ps_literal(Path::new(archive)),
         staged = ps_literal(staged),
         target = ps_literal(target),
         gui_line = gui_line,
@@ -652,7 +870,11 @@ pub fn last_portable_result() -> Option<String> {
     let status = crate::plain_file::read_state(&file).ok()?;
     matches!(
         status.as_str(),
-        "applied" | "not_applied" | "rollback_failed"
+        "applied"
+            | "not_applied"
+            | "rollback_failed"
+            | "applied_cleanup_incomplete"
+            | "not_applied_cleanup_incomplete"
     )
     .then_some(status)
 }
@@ -734,6 +956,14 @@ pub fn spawn_portable_update(
     pid: u32,
     summary: &rbu_core::update::ExtractSummary,
 ) -> Result<(), Win32Error> {
+    if Path::new(&plan.download.name).file_name() != Some(OsStr::new(&plan.download.name))
+        || !plan.download.name.ends_with(".zip")
+    {
+        return Err(Win32Error::Message("Unsafe portable archive name".into()));
+    }
+    if Win32Elevation::new().is_elevated() && !crate::permissions::protected_chain(target) {
+        return Err(Win32Error::Message(USER_TOKEN_REQUIRED.into()));
+    }
     let files = &summary.digests;
     if !files.contains_key("rbu.exe")
         || !files.contains_key("rbu-gui.exe")
@@ -764,11 +994,11 @@ pub fn spawn_portable_update(
         let _locked = lock_payload(&path, &files[name]).map_err(Win32Error::Message)?;
         portable_identity(&path, plan.arch, &plan.version).map_err(Win32Error::Message)?;
     }
-    let script = portable_update_script(staged, target, relaunch, pid, files);
+    let script = portable_update_script(&plan.download.name, staged, target, relaunch, pid, files);
     spawn_powershell_helper(&script)
 }
 
-pub fn installer_update_cleanup_script(staging: &Path) -> String {
+pub fn installer_update_cleanup_script(staging: &Path, payload: &Path) -> String {
     format!(
         r#"# RBU installer update cleanup helper.
 $ErrorActionPreference = 'SilentlyContinue'
@@ -777,17 +1007,28 @@ $deadline = [DateTime]::UtcNow.AddMinutes(30)
 Start-Sleep -Milliseconds 750
 while ([DateTime]::UtcNow -lt $deadline) {{
     if (-not (Test-Path -LiteralPath $staging)) {{ break }}
-    Remove-Item -LiteralPath $staging -Recurse -Force -ErrorAction SilentlyContinue
+    try {{
+        if ([IO.File]::GetAttributes($staging) -band [IO.FileAttributes]::ReparsePoint) {{ break }}
+        [IO.File]::Delete({payload})
+        [IO.File]::Delete((Join-Path $staging '.rbu-session'))
+        [IO.Directory]::Delete($staging)
+    }} catch {{ if (-not [IO.File]::Exists({payload})) {{ Write-Warning 'Incomplete installer cleanup'; break }} }}
     if (-not (Test-Path -LiteralPath $staging)) {{ break }}
     Start-Sleep -Milliseconds 500
 }}
 "#,
         staging = ps_literal(staging),
+        payload = ps_literal(payload),
     )
 }
 
-pub fn spawn_installer_update_cleanup(staging: &Path, _pid: u32) -> Result<(), Win32Error> {
-    spawn_powershell_helper(&installer_update_cleanup_script(staging))
+pub fn spawn_installer_update_cleanup(staging: &Path, payload: &Path) -> Result<(), Win32Error> {
+    if payload.parent() != Some(staging) || !crate::storage::safe_local_dir(staging) {
+        return Err(Win32Error::Message(
+            "Unsafe installer cleanup location".into(),
+        ));
+    }
+    spawn_powershell_helper(&installer_update_cleanup_script(staging, payload))
 }
 
 fn spawn_powershell_helper(script: &str) -> Result<(), Win32Error> {
@@ -846,6 +1087,7 @@ mod tests {
     #[test]
     fn script_uses_quoted_literals_and_the_running_pid() {
         let script = portable_update_script(
+            "rbu.zip",
             Path::new(r"C:\Temp\rbu-update-0.4.0\staged"),
             Path::new(r"C:\Users\ana\AppData\Local\Programs\RBU"),
             true,
@@ -863,6 +1105,7 @@ mod tests {
     #[test]
     fn script_without_relaunch_skips_gui_and_start_process() {
         let script = portable_update_script(
+            "rbu.zip",
             Path::new(r"C:\Temp\rbu-update-0.4.0\staged"),
             Path::new(r"C:\Users\ana\AppData\Local\Programs\RBU"),
             false,
@@ -875,12 +1118,14 @@ mod tests {
         assert!(script.contains("$targetPid = 4242"));
         assert!(script.contains("AddSeconds(60)"));
         assert!(script.contains(".CopyTo("));
-        assert!(script.contains("Remove-Item"));
+        assert!(!script.contains("-Recurse"));
+        assert!(script.contains("[IO.Directory]::Delete($work)"));
     }
 
     #[test]
     fn script_escapes_quotes_in_paths() {
         let script = portable_update_script(
+            "rbu.zip",
             Path::new(r"C:\Temp\o'brien\staged"),
             Path::new(r"C:\Temp\o'brien\rbu"),
             true,
@@ -895,6 +1140,7 @@ mod tests {
     #[test]
     fn script_relaunches_only_after_a_successful_copy() {
         let script = portable_update_script(
+            "rbu.zip",
             Path::new(r"C:\Temp\rbu-update-0.4.0\staged"),
             Path::new(r"C:\Users\ana\AppData\Local\Programs\RBU"),
             true,
@@ -916,28 +1162,48 @@ mod tests {
 
     #[test]
     fn installer_cleanup_script_removes_only_the_staging_literal() {
-        let script = installer_update_cleanup_script(Path::new(
-            r"C:\Users\o'brien\AppData\Local\rbu\staging\rbu-update-0.7.2-deadbeef",
-        ));
+        let script = installer_update_cleanup_script(
+            Path::new(r"C:\Users\o'brien\AppData\Local\rbu\staging\rbu-update-0.7.2-deadbeef"),
+            Path::new("setup.exe"),
+        );
         assert!(script.contains(
             r"$staging = 'C:\Users\o''brien\AppData\Local\rbu\staging\rbu-update-0.7.2-deadbeef'"
         ));
-        assert!(script.contains("Remove-Item -LiteralPath $staging -Recurse -Force"));
+        assert!(!script.contains("-Recurse"));
+        assert!(script.contains("[IO.File]::Delete(\'setup.exe\')"));
         assert!(!script.contains("$MyInvocation.MyCommand.Path"));
         assert!(!script.contains("rbu\\staging'"));
     }
 
     #[test]
+    fn r08_installer_cleanup_preserves_foreign_files() {
+        let sandbox = tempfile::tempdir().unwrap();
+        let staging = sandbox.path().join("stage");
+        std::fs::create_dir(&staging).unwrap();
+        let setup = staging.join("setup.exe");
+        let other = staging.join("unrelated.txt");
+        std::fs::write(&setup, b"fixture").unwrap();
+        std::fs::write(&other, b"keep").unwrap();
+        std::fs::write(staging.join(SESSION_MARKER), LEASE_BYTES).unwrap();
+        let script = installer_update_cleanup_script(&staging, &setup);
+        let output = std::process::Command::new(powershell())
+            .args(["-NoProfile", "-NonInteractive", "-Command", &script])
+            .output()
+            .unwrap();
+        assert!(!setup.exists());
+        assert_eq!(std::fs::read(other).unwrap(), b"keep");
+        assert!(String::from_utf8_lossy(&output.stdout).contains("Incomplete installer cleanup"));
+    }
+
+    #[test]
     fn elevation_decision_matrix_covers_scope_and_token() {
-        // Per-user stays unelevated in both token states so the update keeps
-        // writing to the same hive.
         assert_eq!(
             installer_launch(InstallScope::PerUser, false),
             InstallerLaunch::Direct
         );
         assert_eq!(
             installer_launch(InstallScope::PerUser, true),
-            InstallerLaunch::Direct
+            InstallerLaunch::RequiresUnelevated
         );
         // All-users uses the direct path only when RBU already holds the rights.
         assert_eq!(
@@ -1095,7 +1361,7 @@ mod tests {
             Ok(output(0, ""))
         })
         .unwrap();
-        assert_eq!(outcome, AttestationOutcome::Skipped);
+        assert_eq!(outcome, AttestationOutcome::MissingCli);
         assert_eq!(calls, 0);
 
         let error = verify_attestation_with(&verifier, &payload, "0.8.1", true, |_, _| {
@@ -1133,7 +1399,22 @@ mod tests {
                 let error = outcome.unwrap_err();
                 assert!(error.contains("RBU_REQUIRE_ATTESTATION"), "{error}");
             } else {
-                assert_eq!(outcome.unwrap(), AttestationOutcome::Skipped);
+                assert_eq!(outcome.unwrap(), AttestationOutcome::Unauthenticated);
+            }
+        }
+    }
+
+    #[test]
+    fn r07_auth_probe_failure_is_distinct() {
+        let exe = std::env::current_exe().unwrap();
+        for strict in [false, true] {
+            let result = verify_attestation_with(&exe, &exe, "0.9.0", strict, |_, _| {
+                Err(std::io::Error::other("auth unavailable"))
+            });
+            if strict {
+                assert!(result.is_err());
+            } else {
+                assert_eq!(result.unwrap(), AttestationOutcome::AuthCheckFailed);
             }
         }
     }
@@ -1231,10 +1512,13 @@ mod tests {
                 fs::write(staged.join(name), b"new").unwrap();
                 hashes.insert(name.to_string(), rbu_core::update::sha256_bytes(b"new"));
             }
+            let foreign = staged.parent().unwrap().join("foreign.txt");
+            fs::write(&foreign, b"leave alone").unwrap();
             if changed {
                 fs::write(staged.join("rbu.exe"), b"bad").unwrap();
             }
-            let script = portable_update_script(&staged, &target, false, 2_000_000_000, &hashes);
+            let script =
+                portable_update_script("rbu.zip", &staged, &target, false, 2_000_000_000, &hashes);
             let output = std::process::Command::new(powershell())
                 .args(["-NoProfile", "-NonInteractive", "-Command", &script])
                 .env("PSModulePath", "")
@@ -1246,6 +1530,9 @@ mod tests {
                 "{}",
                 String::from_utf8_lossy(&output.stderr)
             );
+            assert_eq!(fs::read(foreign).unwrap(), b"leave alone");
+            let status = fs::read_to_string(target.join(".rbu-portable.status")).unwrap();
+            assert!(status.ends_with("_cleanup_incomplete"), "{status}");
             for name in ["rbu.exe", "rbu-gui.exe"] {
                 assert_eq!(
                     fs::read(target.join(name)).unwrap(),
@@ -1263,6 +1550,7 @@ mod tests {
             rbu_core::update::sha256_bytes(b"new"),
         );
         let script = portable_update_script(
+            "rbu.zip",
             Path::new(r"C:\operation\staged"),
             Path::new(r"C:\Program Files\rbu"),
             false,
@@ -1300,7 +1588,7 @@ mod tests {
                     .unwrap()
             });
             let mut script =
-                portable_update_script(&staged, &target, false, 2_000_000_000, &hashes);
+                portable_update_script("rbu.zip", &staged, &target, false, 2_000_000_000, &hashes);
             if scenario == "timeout" {
                 script = script
                     .replace("AddSeconds(60)", "AddSeconds(0)")
@@ -1357,5 +1645,41 @@ mod tests {
         let literal = ps_literal(path);
         assert!(!literal.contains('\u{2019}'), "{literal}");
         assert!(literal.contains("[char]0x2019"), "{literal}");
+    }
+
+    #[test]
+    fn bounded_verifier_kills_hung_process_on_timeout_and_cancel() {
+        let windows = std::env::var_os("SystemRoot").unwrap_or_else(|| "C:\\Windows".into());
+        let cmd = PathBuf::from(windows).join("System32").join("cmd.exe");
+        let args = [
+            OsString::from("/C"),
+            OsString::from("ping -n 10 127.0.0.1 >nul"),
+        ];
+
+        let never = AtomicBool::new(false);
+        let started = Instant::now();
+        let timed_out =
+            run_command_bounded(&cmd, &args, None, &[], Duration::from_millis(120), &never);
+        assert!(
+            matches!(timed_out, Err(BoundedCommandError::TimedOut)),
+            "{timed_out:?}"
+        );
+        assert!(started.elapsed() < Duration::from_secs(4));
+
+        let cancel = std::sync::Arc::new(AtomicBool::new(false));
+        let trigger = std::sync::Arc::clone(&cancel);
+        let flipper = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(100));
+            trigger.store(true, Ordering::Relaxed);
+        });
+        let started = Instant::now();
+        let cancelled =
+            run_command_bounded(&cmd, &args, None, &[], Duration::from_secs(10), &cancel);
+        flipper.join().unwrap();
+        assert!(
+            matches!(cancelled, Err(BoundedCommandError::Cancelled)),
+            "{cancelled:?}"
+        );
+        assert!(started.elapsed() < Duration::from_secs(4));
     }
 }

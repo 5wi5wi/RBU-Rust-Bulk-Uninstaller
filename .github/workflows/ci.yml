@@ -107,20 +107,32 @@ jobs:
           ./scripts/sign-release.ps1 -Files @("$source/rbu.exe","$source/rbu-gui.exe")
       - name: Package verified binaries
         shell: pwsh
+        env:
+          RBU_SIGNING_PFX: ${{ secrets.RBU_SIGNING_PFX }}
+          RBU_SIGNING_PASSWORD: ${{ secrets.RBU_SIGNING_PASSWORD }}
+          REQUIRE_SIGNATURE: ${{ vars.RBU_REQUIRE_SIGNATURE }}
         run: |
           $source = "target/$env:TARGET/release"
           ./scripts/package.ps1 -Target $env:TARGET -SourceDir $source
           ./scripts/build-installer.ps1 -Target $env:TARGET -SourceDir $source
-      - name: Sign the final installer
+      - name: Verify final installer signature
         if: github.ref_type == 'tag'
         shell: pwsh
         env:
           RBU_SIGNING_PFX: ${{ secrets.RBU_SIGNING_PFX }}
           RBU_SIGNING_PASSWORD: ${{ secrets.RBU_SIGNING_PASSWORD }}
           REQUIRE_SIGNATURE: ${{ vars.RBU_REQUIRE_SIGNATURE }}
-        run: ./scripts/sign-release.ps1 -Files @("dist/rbu-${{ steps.meta.outputs.version }}-${{ steps.meta.outputs.arch }}-setup.exe")
+        run: |
+          $setup = "dist/rbu-${{ steps.meta.outputs.version }}-${{ steps.meta.outputs.arch }}-setup.exe"
+          if ($env:RBU_SIGNING_PFX) {
+            ./scripts/sign-release.ps1 -VerifyOnly -Files @($setup)
+          } elseif ($env:RBU_SIGNING_PASSWORD -or $env:REQUIRE_SIGNATURE -eq 'true') {
+            throw 'Missing required code signing certificate'
+          }
       - name: Exercise the packaged installer
         shell: pwsh
+        env:
+          REQUIRE_SIGNATURE: ${{ vars.RBU_REQUIRE_SIGNATURE }}
         run: ./scripts/test-installer.ps1 -Target $env:TARGET -SourceDir "target/$env:TARGET/release"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: github.ref_type == 'tag'

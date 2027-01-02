@@ -40,7 +40,7 @@ pub(super) const INSTALL_DATE_MAX: f32 = 480.0;
 pub(super) const SOURCE_MIN: f32 = 120.0;
 pub(super) const SOURCE_MAX: f32 = 480.0;
 pub(super) const CERTIFICATE_MIN: f32 = 82.0;
-pub(super) const CERTIFICATE_INITIAL: f32 = 86.0;
+pub(super) const CERTIFICATE_INITIAL: f32 = 112.0;
 pub(super) const CERTIFICATE_MAX: f32 = 480.0;
 pub(super) const QUIET_MIN: f32 = 80.0;
 pub(super) const QUIET_INITIAL: f32 = 84.0;
@@ -272,7 +272,7 @@ pub(super) fn column_widths_for(table_width: f32, lang: UiLanguage) -> ColumnWid
         size: (SIZE_MIN + slack * 0.03).min(SIZE_INITIAL),
         install_date: (INSTALL_DATE_MIN + slack * 0.02).min(INSTALL_DATE_INITIAL),
         source: (source_min + slack * 0.06).min(SOURCE_MAX),
-        certificate: (certificate_min + slack * 0.02).min(certificate_initial),
+        certificate: (certificate_min + slack * 0.14).min(certificate_initial),
         quiet: (quiet_min + slack * 0.02).min(quiet_initial),
         boot: (BOOT_MIN + slack * 0.04).min(BOOT_INITIAL),
     }

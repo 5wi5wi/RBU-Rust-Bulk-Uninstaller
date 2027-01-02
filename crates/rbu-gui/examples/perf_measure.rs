@@ -91,6 +91,12 @@ fn parse_args(args: &[String]) -> Result<Option<Config>, String> {
 }
 
 fn run(config: &Config) -> Result<(), String> {
+    if !config.exe.is_file() {
+        return Err(format!(
+            "GUI executable not found at {} (build it first or pass --exe <path>)",
+            config.exe.display()
+        ));
+    }
     let probe = measure_gui_startup(&ProbeConfig {
         exe: config.exe.clone(),
         args: config.args.clone(),

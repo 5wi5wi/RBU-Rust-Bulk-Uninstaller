@@ -140,13 +140,14 @@ impl RbuApp {
         if self.history.is_none() {
             return;
         }
-        let entries = self.wizard.take_history(self.language);
+        let entries = self.wizard.pending_history(self.language);
         if entries.is_empty() {
             return;
         }
         if let Some(history) = self.history.as_mut() {
             match history.record(entries) {
                 Ok(()) => {
+                    self.wizard.mark_history_recorded();
                     let _ = self.command_tx.send(GuiCommand::LoadHistory);
                 }
                 Err(error) => {

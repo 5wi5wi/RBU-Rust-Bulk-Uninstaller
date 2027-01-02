@@ -24,6 +24,13 @@ foreach ($phase in 'install','update') {
     }
     Invoke-Checked $setup ($quiet + @('/CURRENTUSER','/NOICONS','/TASKS=""',('/DIR="' + $app + '"')))
     Assert-RbuBinaries $app $Target $version
+    if ($env:REQUIRE_SIGNATURE -eq 'true') {
+        & (Join-Path $PSScriptRoot 'sign-release.ps1') -VerifyOnly -Files @(
+            (Join-Path $app 'rbu.exe'),
+            (Join-Path $app 'rbu-gui.exe'),
+            (Join-Path $app 'unins000.exe')
+        )
+    }
     foreach ($name in 'rbu.exe','rbu-gui.exe','README.md','LICENSE-MIT','LICENSE-APACHE') {
         $base = if ($name.EndsWith('.exe')) { $SourceDir } else { (Split-Path $PSScriptRoot) }
         $digest = (Get-FileHash -LiteralPath (Join-Path $base $name)).Hash
@@ -32,6 +39,11 @@ foreach ($phase in 'install','update') {
     & (Join-Path $app 'rbu.exe') --version
     if ($LASTEXITCODE) { throw "CLI failed after $phase" }
 }
+# /CURRENTUSER selects the installation scope, but a hosted runner can still
+# have an elevated token. Such an uninstaller must leave the profile untouched.
+$principal = [Security.Principal.WindowsPrincipal]::new([Security.Principal.WindowsIdentity]::GetCurrent())
+$elevated = $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+Write-Host "Testing current-user uninstall (elevated token: $elevated)"
 $hkcu = [Microsoft.Win32.Registry]::CurrentUser
 $owned = 'Software\Classes\Directory\shell\RBUUninstall'
 $foreign = 'Software\Classes\lnkfile\shell\RBUUninstall'
@@ -49,12 +61,20 @@ function Set-FixtureValue([string]$Path, [string]$Name, [string]$Value) {
     $key = $hkcu.CreateSubKey($Path)
     try { $key.SetValue($Name, $Value) } finally { $key.Dispose() }
 }
-Set-FixtureValue "$owned\command" '' ('"' + $app + '\rbu-gui.exe" --target-path "%1"')
+$ownedCommand = ('"' + $app + '\rbu-gui.exe" --target-path "%1"')
+Set-FixtureValue "$owned\command" '' $ownedCommand
 Set-FixtureValue "$foreign\command" '' $otherCommand
 Set-FixtureValue 'Software\RBU' 'OwnedPathEntry' $other
 $pathBefore = [Environment]::GetEnvironmentVariable('Path', 'User')
 Invoke-Checked (Join-Path $app 'unins000.exe') ($quiet + '/PURGEDATA')
-if ($hkcu.OpenSubKey($owned)) { throw 'Owned Explorer command survived uninstall' }
+if ($elevated) {
+    if ($hkcu.OpenSubKey("$owned\command").GetValue('') -ne $ownedCommand) {
+        throw 'Elevated uninstall changed the user Explorer command'
+    }
+    $hkcu.DeleteSubKeyTree($owned)
+} elseif ($hkcu.OpenSubKey($owned)) {
+    throw 'Owned Explorer command survived unelevated uninstall'
+}
 if ($hkcu.OpenSubKey("$foreign\command").GetValue('') -ne $otherCommand) { throw 'Foreign command changed' }
 if ($hkcu.OpenSubKey('Software\RBU').GetValue('OwnedPathEntry') -ne $other -or
     [Environment]::GetEnvironmentVariable('Path', 'User') -ne $pathBefore) { throw 'Foreign PATH ownership changed' }
@@ -62,7 +82,7 @@ foreach ($file in $settings,$backup,$quarantine,$cache) {
     if ([IO.File]::ReadAllText($file) -ne 'sentinel') { throw "Shared data changed at $file" }
 }
 
-# With no other installation, ordinary uninstall keeps data and purge removes it.
+# Only an unelevated uninstall can clean the profile, even with /PURGEDATA.
 $hkcu.DeleteSubKeyTree($foreign)
 $hkcu.OpenSubKey('Software\RBU', $true).DeleteValue('OwnedPathEntry')
 foreach ($purge in $false,$true) {
@@ -70,9 +90,13 @@ foreach ($purge in $false,$true) {
     $flags = $quiet
     if ($purge) { $flags += '/PURGEDATA' }
     Invoke-Checked (Join-Path $app 'unins000.exe') $flags
-    if (Test-Path -LiteralPath $cache) { throw 'Temporary storage cache survived uninstall' }
-    foreach ($file in $settings,$backup,$quarantine) {
-        if ((Test-Path -LiteralPath $file) -eq $purge) { throw "Unexpected data retention for $file" }
+    foreach ($file in $settings,$backup,$quarantine,$cache) {
+        $shouldRemove = -not $elevated -and ($purge -or $file -eq $cache)
+        if ($shouldRemove) {
+            if (Test-Path -LiteralPath $file) { throw "Unexpected retained file at $file" }
+        } elseif ([IO.File]::ReadAllText($file) -ne 'sentinel') {
+            throw "Unexpected profile change at $file"
+        }
     }
 }
 foreach ($name in 'rbu.exe','rbu-gui.exe','README.md','LICENSE-MIT','LICENSE-APACHE') {

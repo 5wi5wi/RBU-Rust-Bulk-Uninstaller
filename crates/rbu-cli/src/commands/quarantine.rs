@@ -4,11 +4,12 @@ use std::path::Path;
 
 use serde::Serialize;
 
+#[cfg(test)]
 use rbu_core::ports::FileRemover;
 use rbu_core::quarantine::{
-    load_manifest, purge_quarantine_batch, remove_purged_batch_metadata, restore_quarantine_batch,
-    BatchState, PurgeReport, QuarantineBatch, QuarantineDisposition, QuarantineError,
-    QuarantineMover, QuarantinePlatform, QuarantineStore, RestoreReport,
+    load_manifest, purge_with_metadata, restore_quarantine_batch, BatchState, PurgeReport,
+    QuarantineBatch, QuarantineDisposition, QuarantineError, QuarantineManifest, QuarantineMover,
+    QuarantinePlatform, QuarantineStore, RestoreReport,
 };
 
 use crate::cli::{QuarantineArgs, QuarantineCommand};
@@ -38,7 +39,7 @@ impl QuarantineBatchSummary {
             batch_id: batch.batch_id().to_string(),
             directory: batch.dir().to_path_buf(),
             created_unix: manifest.created_unix,
-            state: manifest.state,
+            state: manifest.computed_state(),
             apps: manifest.apps.len(),
             files_quarantined: manifest
                 .files
@@ -57,6 +58,118 @@ impl QuarantineBatchSummary {
             startup_backups: manifest.startup_backups.len(),
         }
     }
+}
+
+#[derive(Clone, Copy, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum Operation {
+    Restore,
+    Purge,
+}
+
+#[derive(Serialize)]
+struct Preview<'a> {
+    batch_id: &'a str,
+    operation: Operation,
+    actions: usize,
+    files_quarantined: usize,
+    registry_backups: usize,
+    startup_backups: usize,
+    files_recycled: usize,
+    unverified_skipped: usize,
+}
+
+impl<'a> Preview<'a> {
+    fn new(manifest: &'a QuarantineManifest, operation: Operation) -> Self {
+        // Restoring a registry or startup entry keeps its backup on disk.
+        // Purge still removes those backups, but never touches a restored file.
+        let purge = matches!(operation, Operation::Purge);
+        let mut files_quarantined = 0;
+        let mut files_recycled = 0;
+        let mut unverified_skipped = 0;
+        for file in &manifest.files {
+            if file.disposition == QuarantineDisposition::RecycleBin {
+                files_recycled += 1;
+            } else if !file.restored {
+                if file.unverified && !purge {
+                    unverified_skipped += 1;
+                } else {
+                    files_quarantined += 1;
+                }
+            }
+        }
+        let registry_backups = manifest
+            .registry_backups
+            .iter()
+            .filter(|b| purge || !b.restored)
+            .count();
+        let startup_backups = manifest
+            .startup_backups
+            .iter()
+            .filter(|b| purge || !b.restored)
+            .count();
+        Self {
+            batch_id: &manifest.batch_id,
+            operation,
+            actions: files_quarantined + registry_backups + startup_backups,
+            files_quarantined,
+            registry_backups,
+            startup_backups,
+            files_recycled,
+            unverified_skipped,
+        }
+    }
+
+    fn text(&self) -> String {
+        let verb = match self.operation {
+            Operation::Restore => "restore",
+            Operation::Purge => "permanently delete",
+        };
+        let mut text = format!(
+            "Batch {} would {verb} {} item(s) ({} file/folder, {} registry, {} startup).\n",
+            self.batch_id,
+            self.actions,
+            self.files_quarantined,
+            self.registry_backups,
+            self.startup_backups
+        );
+        if matches!(self.operation, Operation::Purge) {
+            text.push_str("Purge also removes the batch metadata.\n");
+        }
+        if self.files_recycled > 0 {
+            text.push_str(&format!(
+                "Restore {} item(s) separately from the Windows Recycle Bin.\n",
+                self.files_recycled
+            ));
+        }
+        if self.unverified_skipped > 0 {
+            text.push_str(&format!(
+                "Skipped {} unverified item(s).\n",
+                self.unverified_skipped
+            ));
+        }
+        text
+    }
+}
+
+fn preview(
+    batch: &QuarantineBatch,
+    operation: Operation,
+    json: bool,
+) -> Result<ExitStatus, CommandError> {
+    if batch.manifest().pending_move {
+        return Err(CommandError::fatal(
+            "A move is pending recovery. Cannot preview this batch safely.",
+            json,
+        ));
+    }
+    let prediction = Preview::new(batch.manifest(), operation);
+    if json {
+        output::print_json(&prediction, true)?;
+    } else {
+        output::print_text(&prediction.text())?;
+    }
+    Ok(ExitStatus::Success)
 }
 
 #[derive(Debug, Serialize)]
@@ -105,7 +218,7 @@ pub(crate) fn list_batches_report(
     let mut batches = Vec::new();
     let mut skipped = Vec::new();
     for id in ids {
-        match store.open_batch(&id) {
+        match store.inspect_batch(&id) {
             Ok(batch) => batches.push(QuarantineBatchSummary::from_batch(&batch)),
             Err(error) => skipped.push(QuarantineListError {
                 batch_id: id,
@@ -137,18 +250,12 @@ pub(crate) fn purge_batch(
 
 /// Purge payloads and keep a metadata-removal failure as data instead of
 /// failing the whole command after payloads were already deleted.
+#[cfg(test)]
 pub(crate) fn purge_batch_report(
     directory: &Path,
     remover: &dyn FileRemover,
 ) -> Result<(PurgeReport, bool, Option<String>), QuarantineError> {
-    let report = purge_quarantine_batch(directory, remover)?;
-    if report.has_failures() {
-        return Ok((report, false, None));
-    }
-    match remove_purged_batch_metadata(directory) {
-        Ok(()) => Ok((report, true, None)),
-        Err(error) => Ok((report, false, Some(error.to_string()))),
-    }
+    purge_with_metadata(directory, remover, &load_manifest(directory)?.integrity)
 }
 
 pub fn run(args: QuarantineArgs, context: &Context) -> Result<ExitStatus, CommandError> {
@@ -180,27 +287,17 @@ pub fn run(args: QuarantineArgs, context: &Context) -> Result<ExitStatus, Comman
             Ok(ExitStatus::Success)
         }
         QuarantineCommand::Restore(op) => {
-            let batch = store.open_batch(&op.batch_id).map_err(|error| {
+            let batch = store.inspect_batch(&op.batch_id).map_err(|error| {
                 CommandError::fatal(
                     format!("quarantine batch {}: {error}", op.batch_id),
                     op.json,
                 )
             })?;
             if op.dry_run {
-                let summary = QuarantineBatchSummary::from_batch(&batch);
-                if op.json {
-                    output::print_json(&summary, true)?;
-                } else {
-                    output::print_text(&format!(
-                        "would restore {} batch(es) from {}\n",
-                        summary.files_quarantined
-                            + summary.registry_backups
-                            + summary.startup_backups,
-                        batch.dir().display()
-                    ))?;
-                }
-                return Ok(ExitStatus::Success);
+                return preview(&batch, Operation::Restore, op.json);
             }
+            rbu_win32::quarantine::authorize_user_restore(batch.dir())
+                .map_err(|error| CommandError::fatal(error, op.json))?;
             let report = restore_batch(
                 batch.dir(),
                 context.quarantine_mover.as_ref(),
@@ -213,8 +310,8 @@ pub fn run(args: QuarantineArgs, context: &Context) -> Result<ExitStatus, Comman
                 )
             })?;
             let state = load_manifest(batch.dir())
-                .map(|manifest| manifest.state)
-                .unwrap_or(batch.manifest().state);
+                .map(|manifest| manifest.computed_state())
+                .unwrap_or_else(|_| batch.manifest().computed_state());
             if op.json {
                 output::print_json(
                     &QuarantineRestoreOutcome {
@@ -234,34 +331,26 @@ pub fn run(args: QuarantineArgs, context: &Context) -> Result<ExitStatus, Comman
             })
         }
         QuarantineCommand::Purge(op) => {
-            let batch = store.open_batch(&op.batch_id).map_err(|error| {
+            let batch = store.inspect_batch(&op.batch_id).map_err(|error| {
                 CommandError::fatal(
                     format!("quarantine batch {}: {error}", op.batch_id),
                     op.json,
                 )
             })?;
             if op.dry_run {
-                let summary = QuarantineBatchSummary::from_batch(&batch);
-                if op.json {
-                    output::print_json(&summary, true)?;
-                } else {
-                    output::print_text(&format!(
-                        "would permanently delete {} file(s), {} registry backup(s), {} startup backup(s) in {}\n",
-                        summary.files_quarantined,
-                        summary.registry_backups,
-                        summary.startup_backups,
-                        batch.dir().display()
-                    ))?;
-                }
-                return Ok(ExitStatus::Success);
+                return preview(&batch, Operation::Purge, op.json);
             }
-            let (report, metadata_removed, metadata_error) =
-                purge_batch_report(batch.dir(), context.remover.as_ref()).map_err(|error| {
-                    CommandError::fatal(
-                        format!("purge failed for {}: {error}", op.batch_id),
-                        op.json,
-                    )
-                })?;
+            let (report, metadata_removed, metadata_error) = purge_with_metadata(
+                batch.dir(),
+                context.remover.as_ref(),
+                &batch.manifest().integrity,
+            )
+            .map_err(|error| {
+                CommandError::fatal(
+                    format!("purge failed for {}: {error}", op.batch_id),
+                    op.json,
+                )
+            })?;
             if op.json {
                 output::print_json(
                     &QuarantinePurgeOutcome {
@@ -335,6 +424,9 @@ fn render_restore(batch_id: &str, report: &RestoreReport, state: BatchState) -> 
             output::cell(&reason_text(error.reason)),
             output::cell(&error.message)
         ));
+    }
+    if report.files_in_recycle_bin > 0 {
+        text.push_str("Restore recycled items separately from the Windows Recycle Bin.\n");
     }
     text.push_str(&format!("batch state: {}\n", state_text(state)));
     text
@@ -517,6 +609,45 @@ mod tests {
         batch.quarantine_file(&RenameMover, &source).unwrap();
         let directory = batch.dir().to_path_buf();
         (store, directory, source)
+    }
+
+    #[test]
+    fn r09_preview_counts_actions_in_text_and_json() {
+        use rbu_core::quarantine::{RegistryBackupRef, StartupBackupKind, StartupBackupRef};
+        let temp = TempRoot::new();
+        let (_, dir, _) = batch_with_file(&temp.0);
+        let mut manifest = load_manifest(&dir).unwrap();
+        manifest.files.clear();
+        manifest.registry_backups.push(RegistryBackupRef {
+            id: "reg-1".into(),
+            rel_path: "registry/reg-1".into(),
+            manifest_sha256: "a".repeat(64),
+            restored: true,
+        });
+        manifest.startup_backups.push(StartupBackupRef {
+            id: "startup-1".into(),
+            rel_path: "startup/startup-1".into(),
+            source: StartupBackupKind::ScheduledTask,
+            location: "Task".into(),
+            name: "Task".into(),
+            original_path: None,
+            registry_view: None,
+            files: vec![],
+            restored: false,
+        });
+        for registry_done in [true, false] {
+            manifest.registry_backups[0].restored = registry_done;
+            manifest.startup_backups[0].restored = !registry_done;
+            let restore = Preview::new(&manifest, Operation::Restore);
+            let json = serde_json::to_value(&restore).unwrap();
+            assert_eq!(json["actions"], 1);
+            assert_eq!(json["registry_backups"], usize::from(!registry_done));
+            assert_eq!(json["startup_backups"], usize::from(registry_done));
+            assert!(restore.text().contains("would restore 1 item"));
+            let purge = Preview::new(&manifest, Operation::Purge);
+            assert_eq!(serde_json::to_value(&purge).unwrap()["actions"], 2);
+            assert!(purge.text().contains("permanently delete 2 item"));
+        }
     }
 
     #[test]

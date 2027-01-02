@@ -238,6 +238,25 @@ pub fn run_hook(
     run_hook_cancellable(launcher, spec, app, phase, timeout, &cancel, &|| {})
 }
 
+fn sanitize_hook_env(value: &str) -> String {
+    value
+        .chars()
+        .map(|ch| {
+            if matches!(ch, '\r' | '\n' | '\0') {
+                ' '
+            } else {
+                ch
+            }
+        })
+        .collect()
+}
+
+#[cfg(test)]
+#[test]
+fn r27_sanitize_hook_env_strips_newlines_and_nuls() {
+    assert_eq!(sanitize_hook_env("App\r\nLine2\0End"), "App  Line2 End");
+}
+
 /// Like [`run_hook`], while polling `cancel` and `poll` between short waits.
 /// Abort and Terminate Hung both terminate the hook's job object immediately,
 /// so the queue never waits for the hook timeout.
@@ -252,8 +271,8 @@ pub fn run_hook_cancellable(
 ) -> Result<HookOutcome, String> {
     let mut command = resolve_placeholders(spec, app, phase);
     let mut env: BTreeMap<String, String> = command.env.clone();
-    env.insert("RBU_APP_ID".into(), app.id.clone());
-    env.insert("RBU_APP_NAME".into(), app.display_name.clone());
+    env.insert("RBU_APP_ID".into(), sanitize_hook_env(&app.id));
+    env.insert("RBU_APP_NAME".into(), sanitize_hook_env(&app.display_name));
     env.insert("RBU_PHASE".into(), phase.as_str().into());
     command.env = env;
 

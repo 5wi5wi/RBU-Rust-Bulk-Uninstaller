@@ -39,6 +39,17 @@ pub struct QuarantineApp {
     pub name: String,
 }
 
+impl QuarantineApp {
+    /// IDs from providers contain a colon. Use a deterministic, path-safe
+    /// mapping without conflating punctuation or truncating a Unicode name.
+    pub fn from_source(id: &str, name: &str) -> Self {
+        Self {
+            id: crate::util::stable_path_id("app", &[id]),
+            name: name.replace(char::is_control, " "),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum QuarantineDisposition {
@@ -138,6 +149,8 @@ pub enum BatchState {
     Active,
     PartiallyRestored,
     Restored,
+    /// Nothing in RBU to restore. The shell owns all items.
+    RecycleBinOnly,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -150,8 +163,37 @@ pub struct QuarantineManifest {
     pub files: Vec<QuarantineFileEntry>,
     pub registry_backups: Vec<RegistryBackupRef>,
     pub startup_backups: Vec<StartupBackupRef>,
+    /// The last file was journaled before its rename. Absent in completed v1 batches.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub pending_move: bool,
     pub state: BatchState,
     pub integrity: String,
+}
+
+impl QuarantineManifest {
+    /// Derive the state for display as well as writes. Older recycle-only
+    /// manifests were sealed as Active and must stay byte-for-byte intact on preview.
+    pub fn computed_state(&self) -> BatchState {
+        let mut pending = false;
+        let mut restored = false;
+        for done in self
+            .files
+            .iter()
+            .filter(|f| f.disposition == QuarantineDisposition::Quarantined)
+            .map(|f| f.restored)
+            .chain(self.registry_backups.iter().map(|b| b.restored))
+            .chain(self.startup_backups.iter().map(|b| b.restored))
+        {
+            pending |= !done;
+            restored |= done;
+        }
+        match (pending, restored) {
+            (true, true) => BatchState::PartiallyRestored,
+            (false, true) => BatchState::Restored,
+            (false, false) if !self.files.is_empty() => BatchState::RecycleBinOnly,
+            _ => BatchState::Active,
+        }
+    }
 }
 
 fn manifest_error(message: impl Into<String>) -> QuarantineError {
@@ -283,6 +325,15 @@ fn validate_manifest_fields(manifest: &QuarantineManifest) -> Result<(), Quarant
     }
     validate_batch_id(&manifest.batch_id)?;
 
+    if manifest.pending_move
+        && !manifest.files.last().is_some_and(|entry| {
+            entry.disposition == QuarantineDisposition::Quarantined
+                && !entry.restored
+                && !entry.unverified
+        })
+    {
+        return Err(manifest_error("invalid pending file move"));
+    }
     let mut ids = HashSet::new();
     let mut original_paths = HashSet::new();
     let mut rel_paths = HashSet::new();
@@ -553,6 +604,9 @@ pub(crate) fn write_manifest_atomic(
     seal_manifest(&mut sealed)?;
     let bytes =
         serde_json::to_vec_pretty(&sealed).map_err(|error| manifest_error(error.to_string()))?;
+    if bytes.len() as u64 > MAX_MANIFEST_BYTES {
+        return Err(manifest_error("manifest.json is too large"));
+    }
     let path = batch_dir.join(QUARANTINE_MANIFEST_FILE);
     if let Ok(metadata) = fs::symlink_metadata(&path) {
         if is_reparse(&metadata) {
@@ -568,10 +622,11 @@ pub(crate) fn write_manifest_atomic(
         std::process::id(),
         sequence
     ));
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&temp)?;
     let result = (|| -> Result<(), QuarantineError> {
-        let mut options = OpenOptions::new();
-        options.write(true).create_new(true);
-        let mut file = options.open(&temp)?;
         file.write_all(&bytes)?;
         file.sync_all()?;
         drop(file);

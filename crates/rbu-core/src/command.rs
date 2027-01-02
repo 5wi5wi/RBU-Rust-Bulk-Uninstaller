@@ -208,16 +208,29 @@ pub fn validate_uninstall_command(raw: &str, fs: &dyn FileSystem) -> Result<Pars
         ));
     }
     let is_msiexec = stems.contains(&"msiexec");
-    if is_msiexec && !is_system32_msiexec(&parsed.program) && !is_system32_msiexec(&resolved) {
+    if is_msiexec && (!is_system32_msiexec(&parsed.program) || !is_system32_msiexec(&resolved)) {
         return Err(format!(
             "msiexec must be pinned to System32: {}",
             parsed.program.display()
         ));
     }
-    if is_msiexec {
-        validate_msiexec_arguments(&parsed.arguments)?;
+    validate_final_arguments(is_msiexec, &parsed.arguments)?;
+    if resolved != parsed.program {
+        parsed.program_exists = fs.exists(&resolved) && !fs.is_dir(&resolved);
+        parsed.program = resolved;
     }
-    for argument in &parsed.arguments {
+    Ok(parsed)
+}
+
+/// Validate tokenized arguments again after quiet-mode transformations.
+pub(crate) fn validate_final_arguments(
+    is_msiexec: bool,
+    arguments: &[String],
+) -> Result<(), String> {
+    if is_msiexec {
+        validate_msiexec_arguments(arguments)?;
+    }
+    for argument in arguments {
         let lower = argument.trim_matches('"').trim().to_ascii_lowercase();
         if matches!(
             lower.as_str(),
@@ -246,11 +259,7 @@ pub fn validate_uninstall_command(raw: &str, fs: &dyn FileSystem) -> Result<Pars
             ));
         }
     }
-    if resolved != parsed.program {
-        parsed.program_exists = fs.exists(&resolved) && !fs.is_dir(&resolved);
-        parsed.program = resolved;
-    }
-    Ok(parsed)
+    Ok(())
 }
 
 /// Strict allowlist for `msiexec.exe` uninstall commands.
@@ -287,6 +296,9 @@ fn validate_msiexec_arguments(arguments: &[String]) -> Result<(), String> {
                     return Err(format!(
                         "msiexec uninstall action only accepts a {{ProductCode}} GUID: {argument}"
                     ));
+                }
+                if has_product_action {
+                    return Err("only one MSI product action is allowed".into());
                 }
                 has_product_action = true;
                 index += 1;
@@ -357,7 +369,7 @@ fn is_system32_msiexec(program: &Path) -> bool {
         return true;
     }
     let key = normalize_path_key(program);
-    key.ends_with(r"\windows\system32\msiexec.exe") || key == normalize_path_key(&pinned_msiexec())
+    key == normalize_path_key(&pinned_msiexec())
 }
 
 /// Absolute System32 msiexec path used in synthesized silent commands. The
@@ -1018,6 +1030,9 @@ mod tests {
 
     #[test]
     fn msiexec_must_resolve_inside_system32() {
+        assert!(!is_system32_msiexec(Path::new(
+            r"D:\archive\windows\system32\msiexec.exe"
+        )));
         let fs = InMemoryFileSystem::new();
         assert!(validate_uninstall_command(
             "msiexec.exe /x {11111111-2222-3333-4444-555555555555}",

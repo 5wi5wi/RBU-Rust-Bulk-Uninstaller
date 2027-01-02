@@ -280,6 +280,8 @@ fn destructive_commands_refuse_unconfirmed_pipes_and_json() {
         vec!["dead-registry"],
         vec!["program-files", "--remove"],
         vec!["self-clean"],
+        vec!["quarantine", "restore", "batch-1"],
+        vec!["quarantine", "purge", "batch-1"],
     ] {
         let text = run(&args);
         assert_eq!(code(&text), 2, "{args:?}");

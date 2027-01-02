@@ -1,5 +1,5 @@
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 
 use egui::{
@@ -1153,13 +1153,32 @@ pub fn install_fonts(ctx: &Context) {
     ctx.set_fonts(build_font_definitions(loaded_fonts()));
 }
 
+/// Hard cap for a single system/user font file loaded into egui (64 MiB).
+const MAX_FONT_BYTES: u64 = 64 * 1024 * 1024;
+
+fn read_bounded_font(path: &Path) -> Option<Vec<u8>> {
+    use std::io::Read as _;
+    let file = fs::File::open(path).ok()?;
+    let metadata = file.metadata().ok()?;
+    if !metadata.is_file() || metadata.len() == 0 || metadata.len() > MAX_FONT_BYTES {
+        return None;
+    }
+    let mut data = Vec::with_capacity((metadata.len() as usize).min(1024 * 1024));
+    file.take(MAX_FONT_BYTES.saturating_add(1))
+        .read_to_end(&mut data)
+        .ok()?;
+    if data.is_empty() || data.len() as u64 > MAX_FONT_BYTES {
+        return None;
+    }
+    Some(data)
+}
+
 fn load_first(names: &[&str]) -> Option<Vec<u8>> {
     for directory in font_directories() {
         for name in names {
             let path = directory.join(name);
-            match fs::read(&path) {
-                Ok(data) if !data.is_empty() => return Some(data),
-                _ => {}
+            if let Some(data) = read_bounded_font(&path) {
+                return Some(data);
             }
         }
     }

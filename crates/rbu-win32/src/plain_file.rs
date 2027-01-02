@@ -192,6 +192,7 @@ fn read_bounded_plain(path: &Path, max_bytes: u64) -> io::Result<Vec<u8>> {
         ));
     }
     validate_existing_ancestors(path)?;
+    let _pins = state_parents(path, false)?;
     validate_leaf(path)?;
     let file = OpenOptions::new()
         .read(true)
@@ -291,6 +292,7 @@ fn write_atomic_plain(
         return Err(refused("temp must be a sibling of the target file"));
     }
     ensure_plain_parent(path)?;
+    let _pins = state_parents(path, false)?;
     validate_leaf(path)?;
     remove_plain_file(temp_path)?;
     let mut file = OpenOptions::new()

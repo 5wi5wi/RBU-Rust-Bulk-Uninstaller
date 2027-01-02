@@ -132,10 +132,10 @@ pub struct ListArgs {
     /// Show only registry entries whose uninstall command no longer exists.
     #[arg(long)]
     pub dead_only: bool,
-    /// Show only apps whose uninstaller signature is missing or invalid.
+    /// Show only apps whose uninstaller has no Authenticode signature (unsigned).
     ///
-    /// Requires `--verify-signatures`, because without it the status stays
-    /// unchecked and could not be filtered honestly.
+    /// Invalid or tampered signatures are not matched; requires `--verify-signatures`,
+    /// because without it the status stays unchecked and could not be filtered honestly.
     #[arg(long)]
     pub unsigned_only: bool,
     /// Order results by name, size, date, or publisher.
@@ -359,6 +359,9 @@ pub struct QuarantineMutationArgs {
     /// Batch id shown by `rbu quarantine list`.
     #[arg(value_name = "BATCH_ID")]
     pub batch_id: String,
+    /// Confirm changes to this batch. Required unless using --dry-run.
+    #[arg(long)]
+    pub yes: bool,
     /// Show what would be restored or purged without changing anything.
     #[arg(long)]
     pub dry_run: bool,
@@ -509,6 +512,28 @@ mod tests {
     }
 
     #[test]
+    fn r09_only_explicit_yes_authorizes_quarantine_changes() {
+        for verb in ["restore", "purge"] {
+            for (extra, allowed) in [
+                ("", false),
+                ("--json", false),
+                ("--dry-run", true),
+                ("--yes", true),
+            ] {
+                let cli = Cli::try_parse_from(
+                    ["rbu", "quarantine", verb, "batch-1", extra]
+                        .into_iter()
+                        .filter(|s| !s.is_empty()),
+                )
+                .unwrap();
+                assert_eq!(crate::commands::confirm(&cli.command).is_ok(), allowed);
+            }
+        }
+        let list = Cli::try_parse_from(["rbu", "quarantine", "list"]).unwrap();
+        assert!(crate::commands::confirm(&list.command).is_ok());
+    }
+
+    #[test]
     fn parses_quarantine_and_disposal_flags() {
         for flag in ["--no-quarantine", "--permanent"] {
             assert!(
@@ -551,6 +576,7 @@ mod tests {
             Command::Quarantine(QuarantineArgs {
                 command: QuarantineCommand::Restore(QuarantineMutationArgs {
                     batch_id,
+                    yes: false,
                     dry_run: true,
                     json: false
                 })

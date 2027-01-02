@@ -10,6 +10,10 @@ use super::path::is_reparse;
 use super::QuarantineError;
 
 const HASH_CHUNK: usize = 64 * 1024;
+/// Maximum directory nesting depth hashed when fingerprinting a quarantined tree.
+pub(crate) const MAX_TREE_DEPTH: usize = 64;
+/// Maximum total entries visited when fingerprinting a quarantined tree.
+pub(crate) const MAX_TREE_ENTRIES: usize = 100_000;
 
 /// Open a regular file without following a reparse point and verify the
 /// handle itself refers to a plain file.
@@ -64,19 +68,51 @@ pub fn sha256_file(path: &Path) -> Result<String, QuarantineError> {
     Ok(file_digest(path)?.1)
 }
 
+struct TreeDigest {
+    entries_seen: usize,
+    hasher: Sha256Digest,
+    total: u64,
+}
+
 fn walk_tree(
     root: &Path,
     directory: &Path,
-    hasher: &mut Sha256Digest,
-    total: &mut u64,
+    depth: usize,
+    max_depth: usize,
+    max_entries: usize,
+    cancel: &dyn Fn() -> bool,
+    digest: &mut TreeDigest,
 ) -> Result<(), QuarantineError> {
+    if cancel() {
+        return Err(QuarantineError::Verify("directory digest cancelled".into()));
+    }
+    if depth > max_depth {
+        return Err(QuarantineError::UnsafePath(format!(
+            "directory tree exceeds maximum nesting depth ({max_depth})"
+        )));
+    }
     let mut entries: Vec<(Vec<u8>, fs::DirEntry)> = Vec::new();
     for entry in fs::read_dir(directory)? {
+        if cancel() {
+            return Err(QuarantineError::Verify("directory digest cancelled".into()));
+        }
         let entry = entry?;
+        digest.entries_seen = digest
+            .entries_seen
+            .checked_add(1)
+            .ok_or_else(|| QuarantineError::Verify("tree entry count overflow".into()))?;
+        if digest.entries_seen > max_entries {
+            return Err(QuarantineError::Verify(format!(
+                "directory tree exceeds maximum entry limit ({max_entries})"
+            )));
+        }
         entries.push((entry.file_name().as_encoded_bytes().to_vec(), entry));
     }
     entries.sort_by(|left, right| left.0.cmp(&right.0));
     for (_, entry) in entries {
+        if cancel() {
+            return Err(QuarantineError::Verify("directory digest cancelled".into()));
+        }
         let path = entry.path();
         let metadata = fs::symlink_metadata(&path)?;
         if is_reparse(&metadata) {
@@ -87,18 +123,27 @@ fn walk_tree(
             .map_err(|_| QuarantineError::UnsafePath("tree escape".into()))?;
         let relative = relative.as_os_str().as_encoded_bytes();
         if metadata.is_dir() {
-            hasher.update(b"D\0");
-            hasher.update(&(relative.len() as u64).to_le_bytes());
-            hasher.update(relative);
-            walk_tree(root, &path, hasher, total)?;
+            digest.hasher.update(b"D\0");
+            digest.hasher.update(&(relative.len() as u64).to_le_bytes());
+            digest.hasher.update(relative);
+            walk_tree(
+                root,
+                &path,
+                depth + 1,
+                max_depth,
+                max_entries,
+                cancel,
+                digest,
+            )?;
         } else if metadata.is_file() {
-            let (size, digest) = file_digest(&path)?;
-            hasher.update(b"F\0");
-            hasher.update(&(relative.len() as u64).to_le_bytes());
-            hasher.update(relative);
-            hasher.update(&size.to_le_bytes());
-            hasher.update(digest.as_bytes());
-            *total = total
+            let (size, file_hash) = file_digest(&path)?;
+            digest.hasher.update(b"F\0");
+            digest.hasher.update(&(relative.len() as u64).to_le_bytes());
+            digest.hasher.update(relative);
+            digest.hasher.update(&size.to_le_bytes());
+            digest.hasher.update(file_hash.as_bytes());
+            digest.total = digest
+                .total
                 .checked_add(size)
                 .ok_or_else(|| QuarantineError::Verify("tree size overflow".into()))?;
         } else {
@@ -114,6 +159,15 @@ fn walk_tree(
 /// Deterministic digest of a plain directory tree: relative names, kinds,
 /// sizes and per-file SHA-256. Any reparse point anywhere in the tree refuses.
 pub(crate) fn directory_digest(root: &Path) -> Result<(u64, String), QuarantineError> {
+    directory_digest_with_limits(root, MAX_TREE_DEPTH, MAX_TREE_ENTRIES, &|| false)
+}
+
+fn directory_digest_with_limits(
+    root: &Path,
+    max_depth: usize,
+    max_entries: usize,
+    cancel: &dyn Fn() -> bool,
+) -> Result<(u64, String), QuarantineError> {
     let metadata = fs::symlink_metadata(root)?;
     if is_reparse(&metadata) {
         return Err(QuarantineError::RefusedReparse(root.display().to_string()));
@@ -124,8 +178,32 @@ pub(crate) fn directory_digest(root: &Path) -> Result<(u64, String), QuarantineE
             root.display()
         )));
     }
-    let mut hasher = Sha256Digest::new();
-    let mut total = 0u64;
-    walk_tree(root, root, &mut hasher, &mut total)?;
-    Ok((total, hasher.finish_hex()))
+    let mut digest = TreeDigest {
+        entries_seen: 0,
+        hasher: Sha256Digest::new(),
+        total: 0,
+    };
+    walk_tree(root, root, 0, max_depth, max_entries, cancel, &mut digest)?;
+    Ok((digest.total, digest.hasher.finish_hex()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn directory_digest_enforces_depth_entry_cap_and_cancellation() {
+        let temp = tempfile::tempdir().unwrap();
+        let nested = temp.path().join("a").join("b").join("c");
+        fs::create_dir_all(&nested).unwrap();
+        fs::write(nested.join("f.txt"), b"ok").unwrap();
+
+        assert!(directory_digest_with_limits(temp.path(), 1, 100, &|| false).is_err());
+        assert!(directory_digest_with_limits(temp.path(), 10, 2, &|| false).is_err());
+        assert!(directory_digest_with_limits(temp.path(), 10, 100, &|| true).is_err());
+        let (bytes, digest) =
+            directory_digest_with_limits(temp.path(), 10, 100, &|| false).unwrap();
+        assert_eq!(bytes, 2);
+        assert_eq!(digest.len(), 64);
+    }
 }

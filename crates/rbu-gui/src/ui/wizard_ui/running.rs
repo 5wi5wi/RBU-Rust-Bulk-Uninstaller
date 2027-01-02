@@ -187,7 +187,8 @@ pub(super) fn show(
             {
                 wizard.confirm_abort = true;
             }
-            // SkipCurrent is consumed by whichever worker polls first.
+            // Send a targeted SkipApp when one app is running so parallel
+            // queues can never skip an unrelated worker.
             if !wizard.is_force()
                 && wizard.total > 1
                 && wizard.options.parallel_non_msi <= 1
@@ -199,7 +200,11 @@ pub(super) fn show(
                     ))
                     .clicked()
             {
-                let _ = commands.send(GuiCommand::QueueControl(QueueControl::SkipCurrent));
+                if let Some((app_id, _)) = wizard.active_running_apps.iter().next() {
+                    let _ = commands.send(GuiCommand::QueueControl(QueueControl::SkipApp {
+                        app_id: app_id.clone(),
+                    }));
+                }
             }
         });
     }

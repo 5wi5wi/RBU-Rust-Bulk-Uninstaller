@@ -8,8 +8,9 @@ mod score;
 pub(crate) use score::inspect_directory_tree;
 mod shared;
 pub(crate) use curated::{
-    capabilities_base, capabilities_correlates, curated_value_path, validate_curated_key,
-    validate_exclusive_install_dir, verify_curated_key_live,
+    capabilities_base, capabilities_conflict, capabilities_exclusive, capability_targets,
+    curated_value_path, validate_curated_key, validate_exclusive_install_dir,
+    verify_curated_key_live, InstallKey,
 };
 pub use curated::{
     CuratedRegistryEvidence, CuratedRegistryFamily, CuratedRegistryRoot, CURATED_REGISTRY_ROOTS,
@@ -20,7 +21,7 @@ pub(crate) use paths::shared_data_name;
 pub use registry::empty_key_removal_allowed;
 pub use registry::is_direct_software_child;
 pub use registry::registry_tree_removal_allowed;
-pub(crate) use shared::RemainingIndex;
+pub(crate) use shared::registration_claimed;
 
 use std::path::{Path, PathBuf};
 
@@ -245,7 +246,7 @@ impl<'a> SafetyEngine<'a> {
             fs,
             paths,
             protection: paths::PathProtection::new(fs, paths),
-            shared: shared::RemainingIndex::new(remaining),
+            shared: shared::RemainingIndex::with_fs(fs, remaining),
         }
     }
 
@@ -436,8 +437,8 @@ impl<'a> SafetyEngine<'a> {
         &self,
         app: &AppEntry,
         evidence: &CuratedRegistryEvidence,
-    ) -> Result<String, String> {
-        curated::curated_install_key(app, evidence, self.paths, &self.shared)
+    ) -> Result<InstallKey<'a>, String> {
+        curated::curated_install_key(app, evidence, self)
     }
 
     pub(crate) fn assess_curated_registry(
@@ -446,7 +447,7 @@ impl<'a> SafetyEngine<'a> {
         key: &RegistryKey,
         evidence: &CuratedRegistryEvidence,
     ) -> SafetyAssessment {
-        curated::curated_key_assessment(app, key, evidence, self.paths, &self.shared)
+        curated::curated_key_assessment(app, key, evidence, self)
     }
 
     pub(crate) fn assess_curated_value(
@@ -454,7 +455,7 @@ impl<'a> SafetyEngine<'a> {
         app: &AppEntry,
         evidence: &CuratedRegistryEvidence,
     ) -> Result<(), String> {
-        curated::curated_value_assessment(app, evidence, self.paths, &self.shared)
+        curated::curated_value_assessment(app, evidence, self)
     }
 }
 

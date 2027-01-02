@@ -104,7 +104,7 @@ impl RegistryBackup {
         registrations: &[(&RegistryKey, Option<&RegistryValue>)],
         reserve: impl FnOnce(&Path) -> std::io::Result<PathBuf>,
     ) -> Result<Self, RegistryError> {
-        if keys.len() > MAX_BACKUP_FILES {
+        if keys.len().saturating_add(registrations.len()) > MAX_BACKUP_FILES {
             return Err(RegistryError::new(-5, "too many keys for one backup"));
         }
         let created_unix = time::OffsetDateTime::now_utc().unix_timestamp();
@@ -151,7 +151,10 @@ impl RegistryBackup {
             lines.push_str("\r\n");
             let name = format!(
                 "{}.reg",
-                stable_path_id("registration", &[hive_tag(key.hive), &key.path, leaf])
+                stable_path_id(
+                    "registration",
+                    &[hive_tag(key.hive), view_tag(key.view), &key.path, leaf]
+                )
             );
             let bytes = encode_reg(&lines);
             files.push((name.clone(), bytes.clone()));
@@ -769,6 +772,76 @@ mod tests {
                 .insert(path.to_path_buf(), bytes.to_vec());
             Ok(())
         }
+    }
+
+    #[test]
+    fn r11_combined_limit_precedes_reservation() {
+        let root = tempfile::tempdir().unwrap();
+        let key = RegistryKey::new(RegistryHive::Hkcu, RegistryView::Native64, r"Software\Demo");
+        let registry = MockRegistry::new().with_key(key.clone(), vec![]);
+        let values: Vec<_> = (0..512)
+            .map(|i| string_value(&format!("value-{i}"), "example"))
+            .collect();
+        for count in [511, 512, 513] {
+            let writer = MemoryWriter::default();
+            let registrations: Vec<_> = values
+                .iter()
+                .take(count - 1)
+                .map(|v| (&key, Some(v)))
+                .collect();
+            let result = RegistryBackup::build_with_reservation(
+                &registry,
+                &writer,
+                root.path(),
+                std::slice::from_ref(&key),
+                &registrations,
+                |path| {
+                    assert!(
+                        count <= 512,
+                        "over-limit backup must not reserve a directory"
+                    );
+                    Ok(path.to_owned())
+                },
+            );
+            if count == 513 {
+                assert!(result.is_err());
+                assert!(writer.files.lock().unwrap().is_empty());
+            } else {
+                assert_eq!(result.unwrap().entries.len(), count);
+                assert_eq!(writer.files.lock().unwrap().len(), count + 1);
+            }
+        }
+    }
+
+    #[test]
+    fn r11_registration_views_and_previous_names_verify() {
+        let dir = tempfile::tempdir().unwrap();
+        let k32 = RegistryKey::new(RegistryHive::Hklm, RegistryView::Native32, r"Software\Demo");
+        let k64 = RegistryKey::new(k32.hive, RegistryView::Native64, &k32.path);
+        let v = string_value("Name", "Demo");
+        let backup = RegistryBackup::build_reviewed(
+            &MockRegistry::new(),
+            &crate::ports::RealFileWriter,
+            &dir.path().join("test"),
+            &[],
+            &[(&k32, Some(&v)), (&k64, Some(&v))],
+        )
+        .unwrap();
+        let root = &backup.directory;
+        assert_ne!(backup.entries[0].file, backup.entries[1].file);
+        assert_eq!(verify_backup_directory(root).unwrap().files.len(), 2);
+        // Earlier v2 manifests used a hash without the view.
+        let path = root.join(BACKUP_MANIFEST_FILE);
+        let mut manifest: BackupManifest =
+            serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        let old = format!(
+            "{}.reg",
+            stable_path_id("registration", &[hive_tag(k32.hive), &k32.path, &v.name])
+        );
+        fs::rename(root.join(&manifest.entries[0].file), root.join(&old)).unwrap();
+        manifest.entries[0].file = old;
+        fs::write(&path, serde_json::to_vec_pretty(&manifest).unwrap()).unwrap();
+        assert_eq!(verify_backup_directory(root).unwrap().files.len(), 2);
     }
 
     #[test]

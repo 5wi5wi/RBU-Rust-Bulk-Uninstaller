@@ -8,8 +8,8 @@ use crate::ports::{
     RegistryWriter,
 };
 use crate::safety::{
-    capabilities_base, capabilities_correlates, shared_data_name, ConfidenceLevel,
-    CuratedRegistryEvidence, CuratedRegistryFamily,
+    capabilities_base, capabilities_exclusive, capability_targets, shared_data_name,
+    ConfidenceLevel, CuratedRegistryEvidence, CuratedRegistryFamily,
 };
 use crate::util::{app_name_variants, normalize_name_key, stable_id};
 
@@ -209,6 +209,20 @@ impl Registration {
         }
     }
 
+    fn claimed_by_other(&self, remaining: &[AppEntry]) -> bool {
+        match &self.0 {
+            Target::Empty(key) => {
+                crate::safety::registration_claimed(std::slice::from_ref(key), remaining)
+            }
+            Target::Stale(_, value) if self.2.is_none() => {
+                capabilities_base(value).is_some_and(|base| {
+                    crate::safety::registration_claimed(&capability_targets(&base), remaining)
+                })
+            }
+            _ => false,
+        }
+    }
+
     pub(super) fn matches(
         &self,
         app: &AppEntry,
@@ -218,6 +232,7 @@ impl Registration {
         let expected = self.candidate(app);
         self.1 == app.display_name
             && !still_installed(&self.1, remaining)
+            && !self.claimed_by_other(remaining)
             && candidate.kind == expected.kind
             && candidate.id == expected.id
             && candidate.display == expected.display
@@ -357,27 +372,18 @@ impl Registration {
                     }
                     if curated.family == CuratedRegistryFamily::RegisteredApplications {
                         let base = capabilities_base(v).ok_or("Invalid registration")?;
-                        for hive in [RegistryHive::Hkcu, RegistryHive::Hklm] {
-                            let target = RegistryKey::new(hive, k.view, base.clone());
-                            match reader.key_exists(&target) {
-                                Ok(true) => {
-                                    if !capabilities_correlates(
-                                        curated.app_registry_key.as_ref(),
-                                        &base,
-                                    ) {
-                                        return Ok(false);
-                                    }
-                                }
-                                Ok(false) => {}
-                                Err(error) => return Err(error.to_string()),
-                            }
-                        }
+                        return capabilities_exclusive(
+                            reader,
+                            curated.app_registry_key.as_ref(),
+                            &base,
+                        )
+                        .map_err(|error| error.to_string());
                     }
                     return Ok(true);
                 }
                 let path = v.as_str().ok_or("Invalid registration")?;
-                for hive in [RegistryHive::Hkcu, RegistryHive::Hklm] {
-                    if exists(&key(hive, path))? {
+                for target in capability_targets(path) {
+                    if exists(&target)? {
                         return Ok(false);
                     }
                 }
@@ -397,7 +403,7 @@ impl Registration {
         tasks: Option<&dyn TaskFolders>,
         remaining: &[AppEntry],
     ) -> Result<(), String> {
-        if still_installed(&self.1, remaining) {
+        if still_installed(&self.1, remaining) || self.claimed_by_other(remaining) {
             return Err("Application is installed again. Scan again.".into());
         }
         match self.current(reader, tasks) {
@@ -558,6 +564,9 @@ impl JunkScanner {
         }
         for target in targets {
             let registration = Registration(target, name.to_owned(), None);
+            if registration.claimed_by_other(remaining) {
+                continue;
+            }
             self.offer_registration(registration, tasks, app, report);
         }
     }
@@ -604,6 +613,22 @@ mod tests {
             .remove(&EmptyRegistry, &NoWriter, Some(&NoTasks), &[app])
             .unwrap_err();
         assert!(error.contains("installed again"), "{error}");
+    }
+
+    #[test]
+    fn r12_legacy_registration_is_kept_for_a_differently_named_owner() {
+        let mut owner = AppEntry::new("other", "Reader", AppSource::Registry);
+        owner.registry_key = Some(RegistryKey::new(
+            RegistryHive::Hklm,
+            RegistryView::Native32,
+            r"Software\Demo\Plugin",
+        ));
+        let target = Target::Stale(
+            key(RegistryHive::Hkcu, REGISTERED),
+            crate::test_support::string_value("Demo", r"Software\Demo\Capabilities"),
+        );
+        let registration = Registration(target, "Demo".into(), None);
+        assert!(registration.claimed_by_other(&[owner]));
     }
 
     #[test]

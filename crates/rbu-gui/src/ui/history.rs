@@ -288,10 +288,14 @@ impl HistoryUiState {
         self.purge_armed = false;
         if result.as_ref().is_ok_and(|report| !report.has_failures()) {
             let directory_key = canonical_path_key(&directory);
-            let purged = self.quarantines.iter().find_map(|(index, batch)| {
-                (canonical_path_key(&batch.directory) == directory_key).then_some(*index)
-            });
-            if let Some(index) = purged {
+            let purged: Vec<usize> = self
+                .quarantines
+                .iter()
+                .filter_map(|(index, batch)| {
+                    (canonical_path_key(&batch.directory) == directory_key).then_some(*index)
+                })
+                .collect();
+            for index in purged {
                 self.quarantines.remove(&index);
                 // A nested registry backup lived inside the batch and went
                 // with it; an external legacy backup keeps its cache.
@@ -913,7 +917,10 @@ fn quarantine_strip(
         state.restore_armed = false;
         state.purge_armed = false;
         if commands
-            .send(GuiCommand::PurgeQuarantine { directory })
+            .send(GuiCommand::PurgeQuarantine {
+                directory,
+                integrity: batch.integrity.clone(),
+            })
             .is_err()
         {
             state.restoring = false;
@@ -1348,6 +1355,14 @@ fn outcome_cell(
                 outcome.label(lang),
                 Tone::Warning,
                 i18n::t(lang, TextKey::HistoryLockedLeftoversAreQueuedForDeletionAt),
+            );
+        }
+        RemovalOutcome::Unconfirmed => {
+            badge(
+                ui,
+                outcome.label(lang),
+                Tone::Warning,
+                i18n::t(lang, TextKey::CommonRemovalUnconfirmed),
             );
         }
         RemovalOutcome::Failed => {
@@ -2461,7 +2476,7 @@ mod tests {
                     "Restore all",
                     "Open folder",
                     "Delete quarantine",
-                    "1 item went to the Recycle Bin and cannot be restored from this batch.",
+                    "Restore 1 item from the Windows Recycle Bin.",
                 ] {
                     assert!(
                         has(label),
@@ -2729,7 +2744,7 @@ mod tests {
         let commands = harness.take_commands();
         assert_eq!(commands.len(), 1, "confirm dispatches exactly one purge");
         match &commands[0] {
-            GuiCommand::PurgeQuarantine { directory } => assert_eq!(directory, &batch),
+            GuiCommand::PurgeQuarantine { directory, .. } => assert_eq!(directory, &batch),
             _ => panic!("expected PurgeQuarantine"),
         }
         assert!(state.restoring && state.purging);
@@ -3016,5 +3031,29 @@ mod tests {
             "Could not delete this quarantine batch: directory is gone"
         ));
         assert!(state.selected_quarantine().is_some());
+    }
+
+    #[test]
+    fn r19_on_quarantine_purged_evicts_all_rows_sharing_the_batch() {
+        use rbu_core::quarantine::{BatchState, PurgeReport};
+        let dir = tempfile::tempdir().unwrap();
+        let batch_dir = test_fixture::write_batch(dir.path(), BatchState::Active);
+        let summary =
+            crate::state::history::inspect_quarantine_batch(&batch_dir, UiLanguage::En).unwrap();
+        let mut state = HistoryUiState::default();
+        state.quarantines.insert(0, summary.clone());
+        state.quarantines.insert(1, summary);
+
+        let report = PurgeReport {
+            files_purged: 1,
+            registry_purged: 0,
+            startup_purged: 0,
+            errors: Vec::new(),
+        };
+        state.on_quarantine_purged(batch_dir, Ok(report));
+        assert!(
+            state.quarantines.is_empty(),
+            "all rows pointing to the purged batch must be evicted"
+        );
     }
 }

@@ -252,7 +252,7 @@ impl PathProtection {
             ]
             .into_iter()
             .flatten()
-            .map(|p| normalize_path_key(p))
+            .map(|p| root_key(p))
             .collect(),
             program_roots,
             program_children,
@@ -329,8 +329,8 @@ impl PathProtection {
         }
         let common_files_app = matches!(role, PathRole::CommonFilesApp);
         for protected in &self.program_children {
-            if common_files_app {
-                break;
+            if common_files_app && self.common_files.contains(protected) {
+                continue;
             }
             if path_is_within(key, protected) {
                 return Some("candidate is inside a protected Program Files system folder".into());
@@ -342,11 +342,24 @@ impl PathProtection {
                 return Some("candidate is inside the Windows directory".into());
             }
         }
-        if !common_files_app {
-            for shared in &self.common_files {
-                if path_is_within(key, shared) {
-                    return Some("candidate is inside shared Common Files".into());
-                }
+        for shared in &self.common_files {
+            if !path_is_within(key, shared) {
+                continue;
+            }
+            if !common_files_app {
+                return Some("candidate is inside shared Common Files".into());
+            }
+            let branch = key[shared.len()..]
+                .trim_start_matches('\\')
+                .split('\\')
+                .next()
+                .unwrap_or_default();
+            if matches!(
+                branch,
+                "" | "system" | "services" | "speechengines" | "microsoft shared"
+            ) || PROTECTED_PROGRAM_CHILDREN.contains(&branch)
+            {
+                return Some("candidate is inside a protected Common Files branch".into());
             }
         }
         let user_data_exception = matches!(role, PathRole::DesktopFolder | PathRole::UserGamesData);
@@ -398,41 +411,6 @@ fn shared_runtime_segment(key: &str) -> Option<String> {
             .map(str::to_string);
     }
     None
-}
-
-struct LexicalOnlyFileSystem;
-
-impl FileSystem for LexicalOnlyFileSystem {
-    fn read_dir(&self, _path: &Path) -> std::io::Result<Vec<crate::ports::DirEntryInfo>> {
-        Ok(Vec::new())
-    }
-
-    fn read_to_string(&self, _path: &Path) -> std::io::Result<String> {
-        Err(std::io::Error::other("not available"))
-    }
-
-    fn read_prefix(&self, _path: &Path, _limit: usize) -> std::io::Result<Vec<u8>> {
-        Ok(Vec::new())
-    }
-
-    fn exists(&self, _path: &Path) -> bool {
-        false
-    }
-
-    fn is_dir(&self, _path: &Path) -> bool {
-        false
-    }
-
-    fn file_size(&self, _path: &Path) -> Option<u64> {
-        None
-    }
-}
-
-/// Install directories are checked with the same lexical protections as any
-/// other candidate, but without probing the host filesystem.
-pub(crate) fn install_dir_protection_reason(key: &str, paths: &SystemPaths) -> Option<String> {
-    let protection = PathProtection::new(&LexicalOnlyFileSystem, paths);
-    protection.reason_with_key(key, Path::new(key), &PathRole::InstallDirectory)
 }
 
 fn is_drive_root(key: &str) -> bool {
@@ -754,6 +732,37 @@ mod tests {
     use crate::model::{AppEntry, AppSource};
     use crate::safety::SafetyEngine;
     use crate::test_support::InMemoryFileSystem;
+
+    #[test]
+    fn r12_short_appdata_and_common_files_branches() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut paths = SystemPaths::for_test(dir.path());
+        let real = dir.path().join("Application Data");
+        let alias = dir.path().join("APPLIC~1");
+        paths.appdata = Some(alias.clone());
+        let fs = InMemoryFileSystem::new()
+            .with_canonical_alias(&alias, &real)
+            .with_file(real.join(r"Microsoft\file"), b"fixture");
+        let protection = PathProtection::new(&fs, &paths);
+        let blocked = |p: PathBuf, role: PathRole| {
+            protection
+                .reason_with_key(&normalize_path_key(&p), &p, &role)
+                .is_some()
+        };
+        assert!(blocked(real.join("Microsoft"), PathRole::AppDataDirectory));
+        for root in [&paths.common_program_files, &paths.common_program_files_x86]
+            .into_iter()
+            .flatten()
+        {
+            for name in ["Microsoft Shared", "System", "Services", "SpeechEngines"] {
+                assert!(blocked(
+                    root.join(name).join("Demo"),
+                    PathRole::CommonFilesApp
+                ));
+            }
+            assert!(!blocked(root.join("Demo Editor"), PathRole::CommonFilesApp));
+        }
+    }
 
     #[test]
     fn blocks_system_roots_and_allows_app_subfolder() {

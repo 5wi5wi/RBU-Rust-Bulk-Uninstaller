@@ -478,27 +478,35 @@ impl OrphanScanner {
                 let Ok(entries) = self.fs.read_dir_meta(&parent.0) else {
                     return Vec::new();
                 };
-                let mut children = Vec::new();
+                let parent_has_exe = entries.iter().any(is_executable);
+                let mut product_children = Vec::new();
+                let mut any_child_has_exe = false;
                 for entry in entries.iter().filter(|e| e.is_dir && !e.is_reparse_point) {
                     let Ok(files) = self.fs.read_dir_meta(&entry.path) else {
-                        return Vec::new();
+                        tracing::debug!(path = %entry.path.display(), "skipping unreadable subfolder during orphan scan");
+                        continue;
                     };
                     if files.iter().any(is_executable) {
+                        any_child_has_exe = true;
                         let Some(name) = entry.path.file_name().and_then(|n| n.to_str()) else {
-                            return Vec::new();
+                            continue;
                         };
-                        children.push((
-                            entry.path.clone(),
-                            name.to_owned(),
-                            normalize_path_key(&entry.path),
-                        ));
+                        if !is_app_helper_subfolder(name) {
+                            product_children.push((
+                                entry.path.clone(),
+                                name.to_owned(),
+                                normalize_path_key(&entry.path),
+                            ));
+                        }
                     }
                 }
-                // Never promote a multi-product container, even if a child is filtered out.
-                if children.len() > 1 {
-                    children.retain(eligible);
-                    children
-                } else if !children.is_empty() || entries.iter().any(is_executable) {
+                // A folder with its own root executable or only helper subfolders
+                // (e.g. bin/ and tools/) is a single portable app, not a vendor
+                // container. Only split when 2+ distinct product subfolders exist.
+                if !parent_has_exe && product_children.len() > 1 {
+                    product_children.retain(eligible);
+                    product_children
+                } else if parent_has_exe || any_child_has_exe {
                     vec![parent]
                 } else {
                     Vec::new()
@@ -527,27 +535,37 @@ impl OrphanScanner {
     }
 
     fn contains_executable(&self, directory: &Path, depth: u8) -> bool {
-        if depth == 0 || self.fs.is_reparse_point(directory) {
+        let mut budget = MAX_EXE_PROBE_ENTRIES;
+        self.contains_executable_bounded(directory, depth, &mut budget)
+    }
+
+    fn contains_executable_bounded(&self, directory: &Path, depth: u8, budget: &mut usize) -> bool {
+        if depth == 0
+            || *budget == 0
+            || self.check_cancelled().is_err()
+            || self.fs.is_reparse_point(directory)
+        {
             return false;
         }
         let Ok(entries) = self.fs.read_dir_meta(directory) else {
             return false;
         };
-        if entries.iter().any(|entry| {
-            entry.is_file
-                && !entry.is_reparse_point
-                && entry
-                    .path
-                    .extension()
-                    .and_then(|extension| extension.to_str())
-                    .is_some_and(|extension| extension.eq_ignore_ascii_case("exe"))
-        }) {
-            return true;
+        let mut subdirs = Vec::new();
+        for entry in entries {
+            if *budget == 0 || self.check_cancelled().is_err() {
+                return false;
+            }
+            *budget -= 1;
+            if is_executable(&entry) {
+                return true;
+            }
+            if entry.is_dir && !entry.is_reparse_point {
+                subdirs.push(entry.path);
+            }
         }
-        entries
-            .iter()
-            .filter(|entry| entry.is_dir && !entry.is_reparse_point)
-            .any(|entry| self.contains_executable(&entry.path, depth - 1))
+        subdirs
+            .into_iter()
+            .any(|subdir| self.contains_executable_bounded(&subdir, depth - 1, budget))
     }
 
     fn scan_custom_folders(
@@ -764,6 +782,38 @@ impl OrphanScanner {
         }
         candidates
     }
+}
+
+const MAX_EXE_PROBE_ENTRIES: usize = 512;
+
+fn is_app_helper_subfolder(name: &str) -> bool {
+    is_generic_directory(name)
+        || matches!(
+            name.trim().to_ascii_lowercase().as_str(),
+            "bin"
+                | "tools"
+                | "tool"
+                | "utils"
+                | "util"
+                | "plugins"
+                | "plugin"
+                | "scripts"
+                | "helpers"
+                | "helper"
+                | "resources"
+                | "runtime"
+                | "x64"
+                | "x86"
+                | "win64"
+                | "win32"
+                | "amd64"
+                | "arm64"
+                | "lib"
+                | "libexec"
+                | "support"
+                | "redist"
+                | "updater"
+        )
 }
 
 fn is_executable(entry: &crate::ports::DirEntryMeta) -> bool {
@@ -2148,5 +2198,37 @@ mod tests {
         assert!(app.local_uninstaller.is_none());
         assert!(app.local_uninstaller_candidates.is_empty());
         assert_eq!(app.uninstall_string, None);
+    }
+
+    #[test]
+    fn r16_orphan_keeps_bin_tools_as_one_app_and_respects_cancel_and_width() {
+        let root = PathBuf::from(r"C:\PortableApps");
+        let solo = root.join("SoloTool");
+        let vendor = root.join("VendorPack");
+        let fs = InMemoryFileSystem::new()
+            .with_dir(&root)
+            .with_file(solo.join("bin").join("solo.exe"), b"exe")
+            .with_file(solo.join("tools").join("cli.exe"), b"exe")
+            .with_file(vendor.join("Alpha").join("alpha.exe"), b"exe")
+            .with_file(vendor.join("Beta").join("beta.exe"), b"exe");
+        let provider = OrphanScanner::with_roots(Arc::new(fs), vec![root.clone()]);
+        let orphans = provider.discover(&[]).unwrap();
+        let names: Vec<_> = orphans.iter().map(|a| a.display_name.as_str()).collect();
+        assert!(names.contains(&"SoloTool"), "{names:?}");
+        assert!(names.contains(&"Alpha"), "{names:?}");
+        assert!(names.contains(&"Beta"), "{names:?}");
+        assert!(
+            !names.contains(&"bin") && !names.contains(&"tools"),
+            "{names:?}"
+        );
+
+        let token = CancellationToken::new();
+        token.abort();
+        let cancelled_provider = OrphanScanner::with_roots(
+            Arc::new(InMemoryFileSystem::new().with_file(solo.join("solo.exe"), b"exe")),
+            vec![root],
+        )
+        .with_cancel_token(token);
+        assert!(!cancelled_provider.contains_executable(&solo, 2));
     }
 }

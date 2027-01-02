@@ -511,6 +511,7 @@ fn recycled_entry(original_path: &str) -> super::QuarantineFileEntry {
 
 fn manifest_with_recycled(original_path: &str) -> QuarantineManifest {
     QuarantineManifest {
+        pending_move: false,
         version: 1,
         batch_id: "20261230T155021Z-0123456789abcdef".into(),
         created_unix: 0,
@@ -765,7 +766,7 @@ fn recycle_disposition_is_recorded_and_never_restored() {
     assert!(source.exists(), "restore never touches a recycled entry");
     assert_eq!(
         load_manifest(batch.dir()).unwrap().state,
-        BatchState::Active
+        BatchState::RecycleBinOnly
     );
 }
 
@@ -1371,4 +1372,170 @@ fn junction_above_an_existing_plain_quarantine_leaf_is_refused() {
         .unwrap()
         .next()
         .is_none());
+}
+
+#[test]
+fn quarantine_app_ids_preserve_distinctions_and_clean_display_names() {
+    let dir = tempfile::tempdir().unwrap();
+    let apps = vec![
+        QuarantineApp::from_source("startup:0123456789abcdef", "Acme\nTools"),
+        QuarantineApp::from_source("startup_0123456789abcdef", "Tools"),
+        QuarantineApp::from_source("registry:x/y", "日本語"),
+    ];
+    assert_eq!(apps[0].name, "Acme Tools");
+    assert_ne!(apps[0].id, apps[1].id);
+    let batch = store(dir.path()).create_batch(apps.clone()).unwrap();
+    assert_eq!(load_manifest(batch.dir()).unwrap().apps, apps);
+}
+
+#[test]
+fn active_batch_excludes_other_operations_and_stale_snapshots() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = store(dir.path());
+    let active = store.create_active_batch(vec![]).unwrap();
+    let mover = FakeMover::new();
+    assert!(store.open_batch(active.batch_id()).is_err());
+    assert!(
+        super::purge_with_metadata(active.dir(), &FakeRemover, &active.manifest().integrity)
+            .is_err()
+    );
+    assert!(restore_quarantine_batch(active.dir(), &mover, &FakePlatform::default()).is_err());
+    let mut second = store.create_batch(vec![]).unwrap();
+    let stale = store.open_batch(second.batch_id()).unwrap();
+    let source = dir.path().join("example.txt");
+    write(&source, "bytes");
+    second.quarantine_file(&mover, &source).unwrap();
+    assert!(
+        super::purge_with_metadata(second.dir(), &FakeRemover, &stale.manifest().integrity)
+            .is_err()
+    );
+    assert!(stale.discard_if_empty().is_err());
+    assert_eq!(load_manifest(second.dir()).unwrap().files.len(), 1);
+    assert!(active.discard_if_empty().unwrap());
+}
+
+#[test]
+fn changed_bytes_during_move_are_never_restored_or_given_a_new_trusted_digest() {
+    struct Changed;
+    impl QuarantineMover for Changed {
+        fn move_no_replace(
+            &self,
+            src: &Path,
+            dst: &Path,
+        ) -> Result<super::MoveOutcome, QuarantineFsError> {
+            fs::rename(src, dst).unwrap();
+            let changed = if dst.is_dir() {
+                dst.join("leaf")
+            } else {
+                dst.to_owned()
+            };
+            fs::write(changed, "after").unwrap();
+            Ok(super::MoveOutcome::Moved { identity: None })
+        }
+    }
+    for tree in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut batch = store(dir.path()).create_batch(vec![]).unwrap();
+        let src = dir.path().join("work").join("item");
+        write(&if tree { src.join("leaf") } else { src.clone() }, "first");
+        let err = batch.quarantine_file(&Changed, &src).unwrap_err();
+        assert!(err.to_string().contains("contents changed"));
+        let entry = &load_manifest(batch.dir()).unwrap().files[0];
+        assert!(entry.unverified && entry.sha256.is_none() && entry.tree_digest.is_none());
+        let parent = src.parent().unwrap();
+        fs::remove_dir(parent).unwrap();
+        let report =
+            restore_quarantine_batch(batch.dir(), &FakeMover::new(), &FakePlatform::default())
+                .unwrap();
+        assert!(report.has_failures());
+        assert!(!parent.exists());
+        assert!(batch.dir().join(&entry.quarantine_rel_path).exists());
+    }
+}
+
+#[test]
+fn identical_existing_file_does_not_orphan_the_payload() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut batch = store(dir.path()).create_batch(vec![]).unwrap();
+    let source = dir.path().join("item");
+    write(&source, "identical");
+    let mover = FakeMover::new();
+    let entry = batch.quarantine_file(&mover, &source).unwrap();
+    write(&source, "identical");
+    let report = restore_quarantine_batch(batch.dir(), &mover, &FakePlatform::default()).unwrap();
+    assert_eq!(report.files_conflicted, 1);
+    assert!(batch.dir().join(entry.quarantine_rel_path).exists());
+    assert!(!load_manifest(batch.dir()).unwrap().files[0].restored);
+}
+
+#[test]
+fn interrupted_journal_with_two_copies_is_not_silently_committed() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = store(dir.path());
+    let mut batch = store.create_batch(Vec::new()).unwrap();
+    let source = dir.path().join("item");
+    write(&source, "bytes");
+    let entry = batch.quarantine_file(&FakeMover::new(), &source).unwrap();
+    let mut pending = load_manifest(batch.dir()).unwrap();
+    pending.pending_move = true;
+    write_manifest_atomic(batch.dir(), &pending).unwrap();
+    write(&source, "bytes");
+    for _ in 0..2 {
+        assert!(store.open_batch(batch.batch_id()).is_err());
+        assert!(purge_quarantine_batch(batch.dir(), &FakeRemover).is_err());
+        assert!(batch.dir().join(&entry.quarantine_rel_path).exists());
+        assert!(source.exists());
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn failed_manifest_write_preserves_original_and_cleans_uncommitted_backups() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let store = store(dir.path());
+    let mut batch = store.create_batch(vec![]).unwrap();
+    let source = dir.path().join("item");
+    write(&source, "bytes");
+    let held = fs::OpenOptions::new()
+        .read(true)
+        .share_mode(1)
+        .open(batch.dir().join("manifest.json"))
+        .unwrap();
+    assert!(batch.quarantine_file(&FakeMover::new(), &source).is_err());
+    assert_eq!(fs::read(&source).unwrap(), b"bytes");
+    let key = RegistryKey::new(
+        RegistryHive::Hkcu,
+        RegistryView::Native64,
+        r"Software\RbuQuarantineTest",
+    );
+    assert!(batch
+        .build_registry_backup(&EmptyRegistry, &RealFileWriter, &[key])
+        .is_err());
+    assert_eq!(batch.dir().join("registry").read_dir().unwrap().count(), 0);
+    drop(held);
+    let mut reopened = store.open_batch(batch.batch_id()).unwrap();
+    let held = fs::OpenOptions::new()
+        .read(true)
+        .share_mode(1)
+        .open(batch.dir().join("manifest.json"))
+        .unwrap();
+    let entry = StartupEntry::new(
+        "FakeRun",
+        "fake.exe",
+        StartupSource::Run,
+        StartupScope::User,
+        true,
+        r"HKCU64\Software\Microsoft\Windows\CurrentVersion\Run",
+    );
+    assert!(reopened
+        .capture_startup(&FakePlatform::default(), &entry)
+        .is_err());
+    assert_eq!(batch.dir().join("startup").read_dir().unwrap().count(), 0);
+    drop(held);
+    assert!(store
+        .open_batch(batch.batch_id())
+        .unwrap()
+        .discard_if_empty()
+        .unwrap());
 }

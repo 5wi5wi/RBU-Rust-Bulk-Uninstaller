@@ -450,6 +450,55 @@ pub(crate) fn file_digest_for_adapter(path: &Path) -> std::io::Result<(u64, Stri
     Ok((total, hasher.finish_hex()))
 }
 
+// A v1 manifest has no independent machine-trusted provenance. Never use
+// elevated authority to replay its paths, even after a successful hash check.
+pub(crate) fn require_user_owner(path: &Path) -> Result<(), String> {
+    let elevated =
+        rbu_core::ports::ElevationService::is_elevated(&crate::elevation::Win32Elevation::new());
+    let sid = crate::startup::current_user_sid();
+    let owner = crate::permissions::owner_sid(path);
+    check_restore_owner(elevated, sid.as_deref(), owner.as_deref())
+}
+
+fn check_restore_owner(
+    elevated: bool,
+    sid: Option<&str>,
+    owner: Option<&str>,
+) -> Result<(), String> {
+    if elevated {
+        return Err(
+            "User backups cannot be restored as administrator. Restart RBU without elevation."
+                .into(),
+        );
+    }
+    if sid.is_none() || sid != owner {
+        return Err("The backup owner could not be verified as the current user.".into());
+    }
+    Ok(())
+}
+
+pub fn authorize_user_restore(batch: &Path) -> Result<(), String> {
+    let local =
+        crate::known_folders::known_folder_path(&windows::Win32::UI::Shell::FOLDERID_LocalAppData)
+            .map_err(|e| e.to_string())?;
+    let root = rbu_core::footprint::quarantine_root_in(&local);
+    if batch.parent() != Some(root.as_path()) {
+        return Err("Restore is restricted to the current user's quarantine.".into());
+    }
+    require_user_owner(batch)?;
+    require_user_owner(&batch.join(rbu_core::quarantine::QUARANTINE_MANIFEST_FILE))
+}
+
+#[test]
+fn r05_user_backup_authority() {
+    let me = Some("S-1-5-21-1");
+    assert!(check_restore_owner(false, me, me).is_ok());
+    assert!(check_restore_owner(true, me, me).is_err());
+    assert!(check_restore_owner(false, None, None).is_err());
+    assert!(check_restore_owner(false, me, Some("S-1-5-21-2")).is_err());
+    assert!(authorize_user_restore(&std::env::temp_dir()).is_err());
+}
+
 /// Win32 implementation of the core restore platform hooks. Registry startup
 /// files use the pinned `reg.exe` importer with a view flag, v2 registry
 /// backups use `import_verified_backup`, Startup folder items use `create_new`
@@ -500,6 +549,7 @@ impl QuarantinePlatform for Win32QuarantinePlatform {
         file: &VerifiedBackupFile,
         original_path: &Path,
     ) -> Result<(), PlatformRestoreError> {
+        require_user_owner(&file.path).map_err(PlatformRestoreError::platform)?;
         crate::startup::restore_startup_folder_artifact(&self.paths, file, original_path)
     }
 
@@ -508,6 +558,7 @@ impl QuarantinePlatform for Win32QuarantinePlatform {
         file: &VerifiedBackupFile,
         location: &str,
     ) -> Result<(), PlatformRestoreError> {
+        require_user_owner(&file.path).map_err(PlatformRestoreError::platform)?;
         crate::startup::restore_startup_task_artifact(file, location)
     }
 
@@ -556,6 +607,158 @@ mod tests {
         // same drive-absolute path a user sees, so strip the \\?\ prefix here.
         let stripped = text.strip_prefix(r"\\?\").unwrap_or(&text);
         (dir, PathBuf::from(stripped.to_string()))
+    }
+
+    /// Stop a separate process at a known boundary around the real Win32 rename.
+    struct PausedMove {
+        base: PathBuf,
+        before: bool,
+    }
+
+    impl PausedMove {
+        fn pause(&self) {
+            fs::write(self.base.join("ready"), b"").unwrap();
+            for _ in 0..600 {
+                if self.base.join("go").exists() {
+                    return;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            panic!("parent did not resume quarantine test");
+        }
+    }
+
+    impl QuarantineMover for PausedMove {
+        fn move_no_replace(
+            &self,
+            from: &Path,
+            to: &Path,
+        ) -> Result<MoveOutcome, QuarantineFsError> {
+            if self.before {
+                self.pause();
+            }
+            let outcome = Win32QuarantineMover.move_no_replace(from, to)?;
+            if !self.before {
+                self.pause();
+            }
+            Ok(outcome)
+        }
+    }
+
+    #[test]
+    fn batch_survives_interruption_and_rejects_concurrent_changes() {
+        use rbu_core::quarantine::{
+            load_manifest, purge_with_metadata, restore_quarantine_batch, QuarantineError,
+            QuarantineStore,
+        };
+        const MODE: &str = "RBU_QUARANTINE_TEST_CHILD";
+        let platform = Win32QuarantinePlatform::from_environment();
+        if let Ok(mode) = std::env::var(MODE) {
+            let base = std::env::current_dir().unwrap();
+            let store = QuarantineStore::new(base.join("q"));
+            let mut batch = store
+                .open_batch(&std::env::var("RBU_TEST_BATCH").unwrap())
+                .unwrap();
+            let mover = PausedMove {
+                base: base.clone(),
+                before: mode == "before",
+            };
+            if mode == "restore" || mode == "mid-restore" {
+                let report = restore_quarantine_batch(batch.dir(), &mover, &platform).unwrap();
+                assert!(!report.has_failures());
+            } else {
+                batch.quarantine_file(&mover, &base.join("a")).unwrap();
+            }
+            return;
+        }
+        for mode in ["before", "after", "restore", "mid-restore"] {
+            let (_temp, base) = temp_base();
+            let store = QuarantineStore::new(base.join("q"));
+            let mut batch = store.create_batch(Vec::new()).unwrap();
+            let a = base.join("a");
+            let b = base.join("b");
+            let c = base.join("c");
+            fs::write(&a, b"alpha").unwrap();
+            fs::write(&b, b"beta").unwrap();
+            fs::write(&c, b"gamma").unwrap();
+            if mode.ends_with("restore") {
+                batch.quarantine_file(&Win32QuarantineMover, &a).unwrap();
+                batch.quarantine_file(&Win32QuarantineMover, &b).unwrap();
+            }
+            let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "quarantine::tests::batch_survives_interruption_and_rejects_concurrent_changes",
+                ])
+                .current_dir(&base)
+                .env(MODE, mode)
+                .env("RBU_TEST_BATCH", batch.batch_id())
+                .spawn()
+                .unwrap();
+            for _ in 0..400 {
+                if base.join("ready").exists() {
+                    break;
+                }
+                assert!(
+                    child.try_wait().unwrap().is_none(),
+                    "child stopped before {mode}"
+                );
+                std::thread::sleep(std::time::Duration::from_millis(25));
+            }
+            assert!(base.join("ready").exists(), "did not reach {mode}");
+            let busy = |error| {
+                assert!(
+                    matches!(error, QuarantineError::Move(QuarantineFsError::Locked(_))),
+                    "{mode}: {error}"
+                )
+            };
+            busy(
+                batch
+                    .quarantine_file(&Win32QuarantineMover, &c)
+                    .unwrap_err(),
+            );
+            busy(
+                restore_quarantine_batch(batch.dir(), &Win32QuarantineMover, &platform)
+                    .unwrap_err(),
+            );
+            busy(
+                purge_with_metadata(
+                    batch.dir(),
+                    &crate::Win32FileRemover,
+                    &batch.manifest().integrity,
+                )
+                .unwrap_err(),
+            );
+            assert!(store
+                .create_batch(Vec::new())
+                .unwrap()
+                .discard_if_empty()
+                .unwrap());
+            if mode == "restore" {
+                fs::write(base.join("go"), b"").unwrap();
+                assert!(child.wait().unwrap().success());
+                assert!(batch.quarantine_file(&Win32QuarantineMover, &c).is_err());
+            } else {
+                child.kill().unwrap();
+                child.wait().unwrap();
+            }
+            for _ in 0..2 {
+                let reopened = store.open_batch(batch.batch_id()).unwrap();
+                assert!(!reopened.manifest().pending_move);
+                let report =
+                    restore_quarantine_batch(batch.dir(), &Win32QuarantineMover, &platform)
+                        .unwrap();
+                assert!(report.errors.is_empty(), "{mode}: {:?}", report.errors);
+                assert_eq!(fs::read(&a).unwrap(), b"alpha");
+                assert_eq!(fs::read(&b).unwrap(), b"beta");
+                assert_eq!(fs::read(&c).unwrap(), b"gamma");
+                assert!(load_manifest(batch.dir())
+                    .unwrap()
+                    .files
+                    .iter()
+                    .all(|e| e.restored));
+            }
+        }
     }
 
     #[test]

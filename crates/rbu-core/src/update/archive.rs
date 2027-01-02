@@ -115,10 +115,18 @@ fn is_reserved_device_name(component: &str) -> bool {
     ) {
         return true;
     }
-    let bytes = stem.as_bytes();
-    bytes.len() == 4
-        && (stem.starts_with("COM") || stem.starts_with("LPT"))
-        && matches!(bytes[3], b'1'..=b'9')
+    // Windows also treats COM¹/²/³ and LPT¹/²/³ (Unicode superscripts) as
+    // reserved DOS device names alongside ASCII digits 1..=9.
+    let suffix = stem
+        .strip_prefix("COM")
+        .or_else(|| stem.strip_prefix("LPT"));
+    suffix.is_some_and(|rest| {
+        let mut chars = rest.chars();
+        matches!(
+            (chars.next(), chars.next()),
+            (Some('1'..='9' | '\u{00B9}' | '\u{00B2}' | '\u{00B3}'), None)
+        )
+    })
 }
 
 /// Map an archive entry onto its destination, or `None` when it is unsafe.
@@ -531,7 +539,13 @@ mod tests {
             "COM1",
             "com9",
             "COM1.log",
+            "COM\u{00B9}",
+            "COM\u{00B2}.txt",
+            "COM\u{00B3}",
             "LPT1",
+            "LPT\u{00B9}.log",
+            "LPT\u{00B2}",
+            "LPT\u{00B3}",
             "lpt9.txt",
             "docs/CON.txt",
             "NUL/evil.exe",

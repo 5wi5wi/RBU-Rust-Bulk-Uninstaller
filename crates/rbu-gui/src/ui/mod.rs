@@ -1175,7 +1175,7 @@ pub fn notice(ui: &mut Ui, tone: Tone, text: &str) {
 pub fn certificate_tone(status: rbu_core::CertificateStatus) -> Tone {
     use rbu_core::CertificateStatus;
     match status {
-        CertificateStatus::Valid => Tone::Success,
+        CertificateStatus::Valid => Tone::Neutral,
         CertificateStatus::ValidWithRevocation => Tone::Success,
         CertificateStatus::Invalid => Tone::Danger,
         CertificateStatus::Tampered => Tone::Danger,
@@ -1663,13 +1663,17 @@ mod tests {
         );
         assert_eq!(
             super::certificate_tone(row.certificate_status),
-            Tone::Success
+            Tone::Neutral
         );
         assert_eq!(
             crate::state::view_model::certificate_label(row.certificate_status, UiLanguage::En),
             "Signed (offline — revocation not checked)"
         );
         row.certificate_status = CertificateStatus::ValidWithRevocation;
+        assert_eq!(
+            super::certificate_tone(row.certificate_status),
+            Tone::Success
+        );
         assert_eq!(
             super::certificate_tooltip(&row, UiLanguage::En),
             "Signed — revocation checked"

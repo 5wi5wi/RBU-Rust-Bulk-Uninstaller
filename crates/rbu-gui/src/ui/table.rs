@@ -1538,19 +1538,22 @@ mod tests {
         use crate::test_support::THEMES;
         use std::collections::BTreeMap;
 
-        let expected_counts = [
-            ("Orphaned", 1),
-            ("Signed", 2),
-            ("Verified", 1),
-            ("Unsigned", 1),
-            ("Checking…", 1),
-            ("Invalid", 1),
-            ("Quiet", 3),
-            ("Maybe", 1),
-            ("Interactive", 1),
-        ];
         for theme_setting in THEMES {
-            for (width, height) in [(960.0, 600.0), (1280.0, 800.0)] {
+            for (width, height, signed) in [
+                (960.0, 600.0, "Signed"),
+                (1280.0, 800.0, "Signed (offline)"),
+            ] {
+                let expected_counts = [
+                    ("Orphaned", 1),
+                    (signed, 2),
+                    ("Verified", 1),
+                    ("Unsigned", 1),
+                    ("Checking…", 1),
+                    ("Invalid", 1),
+                    ("Quiet", 3),
+                    ("Maybe", 1),
+                    ("Interactive", 1),
+                ];
                 let model = status_pill_model();
                 let shapes = paint_apps_table_sized(theme_setting, &model, width, height);
                 let mut counts = BTreeMap::new();

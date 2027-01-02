@@ -151,6 +151,12 @@ where
         if needed == 0 {
             return Ok((Vec::new(), reboot_reasons));
         }
+        const MAX_RM_PROCESSES: u32 = 4_096;
+        if needed > MAX_RM_PROCESSES {
+            return Err(RunnerError::locks(format!(
+                "RmGetList reported {needed} processes, exceeding the {MAX_RM_PROCESSES} cap"
+            )));
+        }
 
         let mut infos = vec![RM_PROCESS_INFO::default(); needed as usize];
         let mut count = needed;
