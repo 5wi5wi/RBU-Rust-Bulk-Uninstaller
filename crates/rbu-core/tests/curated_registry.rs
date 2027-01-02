@@ -1351,6 +1351,142 @@ fn r12_registered_application_checks_both_views_and_rechecks_ownership() {
 }
 
 #[test]
+fn registered_applications_correlate_uninstall_entries_with_scope_checks() {
+    let mut fixture = make_fixture();
+    let uninstall = RegistryKey::new(
+        RegistryHive::Hkcu,
+        RegistryView::Native64,
+        r"Software\Microsoft\Windows\CurrentVersion\Uninstall\AcmeEditor",
+    );
+    fixture.app.registry_key = Some(uninstall.clone());
+    fixture.registry.insert_key(uninstall);
+    let root = curated_root(CuratedRegistryFamily::RegisteredApplications);
+    fixture.registry.insert_key(root.clone());
+    fixture.registry.insert_value(
+        root.clone(),
+        string_value(
+            &fixture.app.display_name,
+            r"Software\Acme\Acme Editor\Capabilities",
+        ),
+    );
+    let report = scan(
+        &fixture,
+        std::slice::from_ref(&fixture.app),
+        &[],
+        JunkScanDepth::Moderate,
+    );
+    let candidates = family_candidates(&report, CuratedRegistryFamily::RegisteredApplications);
+    assert_eq!(candidates.len(), 1, "{report:#?}");
+    assert!(candidates[0].exact_auto_select);
+    assert!(candidates[0].selected_by_default);
+    let done = cleanup(&fixture, &candidates, &[], false);
+    assert_eq!(
+        done.results
+            .iter()
+            .filter(|result| result.status == CleanupStatus::Cleaned)
+            .count(),
+        1,
+        "{:?}",
+        done.results
+    );
+    assert!(fixture.registry.get_values(&root).is_empty());
+    assert!(fixture.registry.key_exists_ci(&root));
+
+    // A live capabilities subkey still vetoes removal.
+    fixture.registry.insert_key(RegistryKey::new(
+        RegistryHive::Hkcu,
+        RegistryView::Native64,
+        r"Software\Acme\Acme Editor\Capabilities",
+    ));
+    assert_no_candidates(&fixture, CuratedRegistryFamily::RegisteredApplications, &[]);
+
+    // A different vendor/product path does not correlate even when the leaf name matches.
+    let mut fixture = make_fixture();
+    let uninstall = RegistryKey::new(
+        RegistryHive::Hkcu,
+        RegistryView::Native64,
+        r"Software\Microsoft\Windows\CurrentVersion\Uninstall\AcmeEditor",
+    );
+    fixture.app.registry_key = Some(uninstall);
+    let root = curated_root(CuratedRegistryFamily::RegisteredApplications);
+    fixture.registry.insert_key(root.clone());
+    fixture.registry.insert_value(
+        root.clone(),
+        string_value(
+            &fixture.app.display_name,
+            r"Software\Other\Acme Editor\Capabilities",
+        ),
+    );
+    assert_no_candidates(&fixture, CuratedRegistryFamily::RegisteredApplications, &[]);
+
+    // The parent vendor alone is not the installed product.
+    let root = curated_root(CuratedRegistryFamily::RegisteredApplications);
+    fixture.registry.insert_value(
+        root,
+        string_value(&fixture.app.display_name, r"Software\Acme\Capabilities"),
+    );
+    assert_no_candidates(&fixture, CuratedRegistryFamily::RegisteredApplications, &[]);
+
+    // Another remaining app owning the capabilities base makes ownership ambiguous.
+    let mut fixture = make_fixture();
+    let uninstall = RegistryKey::new(
+        RegistryHive::Hkcu,
+        RegistryView::Native64,
+        r"Software\Microsoft\Windows\CurrentVersion\Uninstall\AcmeEditor",
+    );
+    fixture.app.registry_key = Some(uninstall);
+    let root = curated_root(CuratedRegistryFamily::RegisteredApplications);
+    fixture.registry.insert_key(root.clone());
+    fixture.registry.insert_value(
+        root,
+        string_value(
+            &fixture.app.display_name,
+            r"Software\Acme\Acme Editor\Capabilities",
+        ),
+    );
+    let mut other = AppEntry::new("other", "Other", AppSource::Registry);
+    other.registry_key = Some(RegistryKey::new(
+        RegistryHive::Hkcu,
+        RegistryView::Native64,
+        r"Software\Acme\Acme Editor",
+    ));
+    assert_no_candidates(
+        &fixture,
+        CuratedRegistryFamily::RegisteredApplications,
+        &[other],
+    );
+
+    // A live target in the other registry view vetoes removal (view mismatch).
+    let mut fixture = make_fixture();
+    let uninstall = RegistryKey::new(
+        RegistryHive::Hklm,
+        RegistryView::Native64,
+        r"Software\Microsoft\Windows\CurrentVersion\Uninstall\AcmeEditor",
+    );
+    fixture.app.registry_key = Some(uninstall.clone());
+    fixture.registry.insert_key(uninstall);
+    let root = RegistryKey::new(
+        RegistryHive::Hklm,
+        RegistryView::Native64,
+        r"SOFTWARE\RegisteredApplications",
+    );
+    fixture.registry.insert_key(root.clone());
+    fixture.registry.insert_value(
+        root,
+        string_value(
+            &fixture.app.display_name,
+            r"Software\Acme\Acme Editor\Capabilities",
+        ),
+    );
+    fixture.registry.insert_key(RegistryKey::new(
+        RegistryHive::Hklm,
+        RegistryView::Native32,
+        r"Software\Acme\Acme Editor",
+    ));
+    assert_no_candidates(&fixture, CuratedRegistryFamily::RegisteredApplications, &[]);
+}
+
+#[test]
 fn registered_applications_require_exact_name_and_correlation() {
     // Exact name with a missing, correlated key: auto-safe.
     let fixture = make_fixture();

@@ -34,6 +34,16 @@ impl Win32WindowsUpdates {
 
 impl WindowsUpdateSource for Win32WindowsUpdates {
     fn updates(&self) -> Result<Vec<WindowsUpdateInfo>, ProviderError> {
+        self.updates_cancellable(&rbu_core::runner::CancellationToken::new())
+    }
+
+    fn updates_cancellable(
+        &self,
+        cancel: &rbu_core::runner::CancellationToken,
+    ) -> Result<Vec<WindowsUpdateInfo>, ProviderError> {
+        if cancel.is_aborted() {
+            return Ok(Vec::new());
+        }
         let mut candidates: HashMap<String, WindowsUpdateInfo> = HashMap::new();
         for view in [RegistryView::Native64, RegistryView::Native32] {
             scan_uninstall_root(
@@ -41,11 +51,15 @@ impl WindowsUpdateSource for Win32WindowsUpdates {
                 RegistryHive::Hklm,
                 view,
                 &mut candidates,
+                cancel,
             )
             .map_err(|error| ProviderError::new("windows-update", error))?;
         }
-        scan_cbs_packages(self.registry.as_ref(), &mut candidates)
+        scan_cbs_packages(self.registry.as_ref(), &mut candidates, cancel)
             .map_err(|error| ProviderError::new("windows-update", error))?;
+        if cancel.is_aborted() {
+            return Ok(Vec::new());
+        }
         Ok(candidates.into_values().collect())
     }
 }
@@ -55,7 +69,11 @@ fn scan_uninstall_root(
     hive: RegistryHive,
     view: RegistryView,
     candidates: &mut HashMap<String, WindowsUpdateInfo>,
+    cancel: &rbu_core::runner::CancellationToken,
 ) -> Result<(), RegistryError> {
+    if cancel.is_aborted() {
+        return Ok(());
+    }
     let root = RegistryKey::new(hive, view, UNINSTALL_ROOT);
     let subkeys = match registry.subkeys(&root) {
         Ok(subkeys) => subkeys,
@@ -63,6 +81,9 @@ fn scan_uninstall_root(
         Err(error) => return Err(error),
     };
     for subkey in subkeys {
+        if cancel.is_aborted() {
+            return Ok(());
+        }
         let key = root.child(&subkey);
         let values = match registry.values(&key) {
             Ok(values) => values,
@@ -133,7 +154,11 @@ fn uninstall_update(subkey: &str, values: &[RegistryValue]) -> Option<WindowsUpd
 fn scan_cbs_packages(
     registry: &dyn RegistryReader,
     candidates: &mut HashMap<String, WindowsUpdateInfo>,
+    cancel: &rbu_core::runner::CancellationToken,
 ) -> Result<(), RegistryError> {
+    if cancel.is_aborted() {
+        return Ok(());
+    }
     let root = RegistryKey::new(
         RegistryHive::Hklm,
         RegistryView::Native64,
@@ -145,6 +170,9 @@ fn scan_cbs_packages(
         Err(error) => return Err(error),
     };
     for subkey in subkeys {
+        if cancel.is_aborted() {
+            return Ok(());
+        }
         let Some(kb) = cbs_package_kb(&subkey) else {
             continue;
         };
@@ -312,6 +340,18 @@ fn contains_non_removable_marker(text: &str) -> bool {
     ]
     .iter()
     .any(|marker| lower.contains(marker))
+}
+
+#[test]
+fn v22_cancel_before_native_windows_update_enumeration() {
+    let token = rbu_core::runner::CancellationToken::new();
+    token.abort();
+    assert!(
+        Win32WindowsUpdates::new(Arc::new(crate::registry::Win32Registry::new()))
+            .updates_cancellable(&token)
+            .unwrap()
+            .is_empty()
+    );
 }
 
 #[cfg(test)]

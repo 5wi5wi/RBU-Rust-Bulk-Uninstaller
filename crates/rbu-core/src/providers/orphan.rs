@@ -1138,18 +1138,12 @@ fn is_claimed_path(candidate: &str, claimed: &HashSet<String>, claimed_sorted: &
         }
         current = &current[..separator];
     }
-    let mut position = claimed_sorted.partition_point(|path| path.as_str() < candidate);
-    if claimed_sorted
+    let descendant_prefix = format!("{candidate}\\");
+    let position =
+        claimed_sorted.partition_point(|path| path.as_str() < descendant_prefix.as_str());
+    claimed_sorted
         .get(position)
-        .is_some_and(|path| path == candidate)
-    {
-        position += 1;
-    }
-    claimed_sorted.get(position).is_some_and(|path| {
-        path.len() > candidate.len()
-            && path.starts_with(candidate)
-            && path.as_bytes()[candidate.len()] == b'\\'
-    })
+        .is_some_and(|path| path.starts_with(&descendant_prefix))
 }
 
 #[cfg(test)]
@@ -1762,6 +1756,64 @@ mod tests {
             &claimed,
             &sorted
         ));
+    }
+
+    #[test]
+    fn claimed_child_is_not_shadowed_by_similar_sibling_and_sibling_does_not_block() {
+        let claimed: HashSet<String> = [r"c:\program files\app-old", r"c:\program files\app\child"]
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+        let mut sorted: Vec<String> = claimed.iter().cloned().collect();
+        sorted.sort_unstable();
+        assert!(
+            is_claimed_path(r"c:\program files\app", &claimed, &sorted),
+            "a claimed App\\Child must keep App occupied even with App-Old present"
+        );
+
+        let claimed_only_old: HashSet<String> = [r"c:\program files\app-old".to_owned()]
+            .into_iter()
+            .collect();
+        let mut sorted_only_old: Vec<String> = claimed_only_old.iter().cloned().collect();
+        sorted_only_old.sort_unstable();
+        assert!(
+            !is_claimed_path(r"c:\program files\app", &claimed_only_old, &sorted_only_old),
+            "App-Old alone must not block App"
+        );
+    }
+
+    #[test]
+    fn claimed_child_keeps_parent_occupied_while_similar_sibling_remains_orphan() {
+        let temp = TempDir::new().unwrap();
+        let root = temp.path();
+        touch_exe(&root.join("Program Files"), r"App\tool.exe");
+        touch_exe(&root.join("Program Files"), r"App\Child\child.exe");
+        touch_exe(&root.join("Program Files"), r"App-Old\old.exe");
+
+        let mut known = AppEntry::new("reg:child", "Studio Core", AppSource::Registry);
+        known.install_location = Some(root.join(r"Program Files\App\Child"));
+        let orphans = scanner(root).discover(&[known]).unwrap();
+        let names: HashSet<&str> = orphans
+            .iter()
+            .map(|app| app.display_name.as_str())
+            .collect();
+        assert_eq!(
+            names,
+            HashSet::from(["App-Old"]),
+            "App stays claimed through App\\Child while App-Old is independent"
+        );
+
+        let mut old_known = AppEntry::new("reg:old", "Legacy Suite", AppSource::Registry);
+        old_known.install_location = Some(root.join(r"Program Files\App-Old"));
+        let orphans = scanner(temp.path()).discover(&[old_known]).unwrap();
+        let names: HashSet<&str> = orphans
+            .iter()
+            .map(|app| app.display_name.as_str())
+            .collect();
+        assert!(
+            names.contains("App"),
+            "claiming App-Old must not hide the unrelated App folder: {names:?}"
+        );
     }
 
     #[test]

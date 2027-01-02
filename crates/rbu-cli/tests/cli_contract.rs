@@ -183,12 +183,48 @@ fn list_refuses_an_unknown_sort_field() {
 fn list_unsigned_only_requires_signature_verification() {
     let output = run(&["list", "--unsigned-only", "--json"]);
     assert_eq!(code(&output), 2);
-    assert!(output.stdout.is_empty(), "usage errors never emit JSON");
+    let value: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
     assert!(
-        String::from_utf8_lossy(&output.stderr).contains("--verify-signatures"),
-        "stderr: {}",
+        value["error"]
+            .as_str()
+            .unwrap()
+            .contains("--verify-signatures"),
+        "{value}"
+    );
+    assert!(
+        output.stderr.is_empty(),
+        "JSON usage errors stay off stderr: {}",
         String::from_utf8_lossy(&output.stderr)
     );
+}
+
+#[test]
+fn in_command_usage_errors_emit_one_json_object_with_json_flag() {
+    for args in [
+        vec!["list", "--unsigned-only", "--json"],
+        vec!["program-files", "--all", "--json"],
+        vec!["restore-point", "create", "--description", "   ", "--json"],
+    ] {
+        let output = run(&args);
+        assert_eq!(code(&output), 2, "{args:?}");
+        let value: serde_json::Value =
+            serde_json::from_slice(&output.stdout).unwrap_or_else(|error| {
+                panic!(
+                    "{args:?} did not emit one JSON object: {error}; stdout={:?} stderr={:?}",
+                    String::from_utf8_lossy(&output.stdout),
+                    String::from_utf8_lossy(&output.stderr)
+                )
+            });
+        assert!(
+            value["error"].as_str().is_some_and(|text| !text.is_empty()),
+            "{args:?}: {value}"
+        );
+        assert!(
+            output.stderr.is_empty(),
+            "{args:?} polluted stderr: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
 }
 
 #[test]

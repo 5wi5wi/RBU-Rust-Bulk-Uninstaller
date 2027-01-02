@@ -67,15 +67,32 @@ impl CommandSpec {
 
     /// Append already-tokenized arguments, applying the same `_?=` rule as
     /// [`Self::from_parsed`]: NSIS treats everything after it as a raw target
-    /// directory and breaks if the token is quoted.
+    /// directory and breaks if the token is quoted. Any new flag is inserted
+    /// before an existing `_?=` suffix so the suffix stays last.
     pub fn push_arguments(&mut self, tokens: impl IntoIterator<Item = String>) {
-        self.arguments.extend(tokens.into_iter().map(|token| {
-            if token.trim_start().starts_with("_?=") {
+        for token in tokens {
+            let argument = if token.trim_start().starts_with("_?=") {
                 CommandArgument::Raw(token)
             } else {
                 CommandArgument::Quoted(token)
-            }
-        }));
+            };
+            self.push_argument(argument);
+        }
+    }
+
+    /// Append one argument while keeping a raw NSIS `_?=` suffix last.
+    pub fn push_argument(&mut self, argument: CommandArgument) {
+        let is_nsis_suffix = |candidate: &CommandArgument| matches!(candidate, CommandArgument::Raw(value) if value.trim_start().starts_with("_?="));
+        if is_nsis_suffix(&argument) {
+            self.arguments.retain(|existing| !is_nsis_suffix(existing));
+            self.arguments.push(argument);
+            return;
+        }
+        if let Some(index) = self.arguments.iter().position(is_nsis_suffix) {
+            self.arguments.insert(index, argument);
+        } else {
+            self.arguments.push(argument);
+        }
     }
 
     /// Rebuild a Windows command line. The program is always quoted when needed.
@@ -1299,6 +1316,40 @@ mod tests {
             spec.command_line(),
             r#"C:\Demo\unins000.exe /S _?=C:\Program Files\Demo"#
         );
+    }
+
+    #[test]
+    fn push_arguments_keeps_extra_flags_before_the_nsis_raw_suffix() {
+        let mut spec = CommandSpec {
+            program: PathBuf::from(r"C:\Demo\unins000.exe"),
+            arguments: Vec::new(),
+            working_directory: None,
+            env: BTreeMap::new(),
+        };
+        spec.push_arguments(vec!["/S".into(), "_?=C:\\Program Files\\Demo".into()]);
+        spec.push_arguments(vec!["/SUPPRESSMSGBOXES".into(), "/NORESTART".into()]);
+        assert_eq!(
+            spec.command_line(),
+            r#"C:\Demo\unins000.exe /S /SUPPRESSMSGBOXES /NORESTART _?=C:\Program Files\Demo"#
+        );
+
+        let preview = preview_with_override(
+            Path::new(r"C:\Demo\unins000.exe"),
+            Some(r#""C:\Demo\unins000.exe" /S _?=C:\Program Files\Demo"#),
+            &["/SUPPRESSMSGBOXES".to_owned()],
+        );
+        assert_eq!(
+            preview,
+            r#"C:\Demo\unins000.exe /S /SUPPRESSMSGBOXES _?=C:\Program Files\Demo"#
+        );
+
+        // Other installers keep their existing flag order.
+        let other = preview_with_override(
+            Path::new(r"C:\Demo\setup.exe"),
+            Some(r#""C:\Demo\setup.exe" /VERYSILENT"#),
+            &["/NORESTART".to_owned()],
+        );
+        assert_eq!(other, r"C:\Demo\setup.exe /VERYSILENT /NORESTART");
     }
 
     #[test]

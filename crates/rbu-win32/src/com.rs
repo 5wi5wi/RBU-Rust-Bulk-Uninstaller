@@ -7,8 +7,10 @@
 
 use std::cell::RefCell;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, OnceLock};
+use std::time::Duration;
 use windows::Win32::Foundation::{HANDLE, WAIT_FAILED};
 use windows::Win32::System::Threading::{CreateEventW, SetEvent, INFINITE};
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -61,9 +63,18 @@ fn init_with(mode: windows::Win32::System::Com::COINIT) -> Result<ApartmentGuard
     })
 }
 
+const JOB_QUEUED: u8 = 0;
+const JOB_STARTED: u8 = 1;
+const JOB_CANCELLED: u8 = 2;
+const JOB_FINISHED: u8 = 3;
+
 /// One unit of work executed on the STA thread. The closure captures its own
 /// reply channel, so dropping it (panic or shutdown) unblocks the caller.
-type Job = Box<dyn FnOnce() + Send + 'static>;
+/// State lets a timed-out caller cancel a still-queued job before it starts.
+struct Job {
+    state: Arc<AtomicU8>,
+    run: Box<dyn FnOnce() + Send + 'static>,
+}
 
 struct Worker {
     jobs: Sender<Job>,
@@ -111,7 +122,20 @@ fn worker() -> Result<&'static Worker, Win32Error> {
                     while pump_messages() {
                         match receiver.try_recv() {
                             Ok(job) => {
-                                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(job));
+                                let Job { state, run } = job;
+                                if state
+                                    .compare_exchange(
+                                        JOB_QUEUED,
+                                        JOB_STARTED,
+                                        Ordering::AcqRel,
+                                        Ordering::Acquire,
+                                    )
+                                    .is_ok()
+                                {
+                                    let _ =
+                                        std::panic::catch_unwind(std::panic::AssertUnwindSafe(run));
+                                    state.store(JOB_FINISHED, Ordering::Release);
+                                }
                             }
                             Err(mpsc::TryRecvError::Disconnected) => break,
                             Err(mpsc::TryRecvError::Empty) => {
@@ -142,36 +166,116 @@ fn worker() -> Result<&'static Worker, Win32Error> {
         .map_err(|message| Win32Error::Message(message.clone()))
 }
 
+/// Why a COM STA call did not return a value.
+pub(crate) enum StaCallError {
+    /// The timeout expired before the queued job started; the job was
+    /// cancelled and will never execute.
+    TimedOutBeforeStart,
+    /// The timeout expired after the job had already started. The operation
+    /// may still complete; callers must not blindly retry a side effect.
+    TimedOutRunning,
+    Failed(Win32Error),
+}
+
+const STA_CALL_TIMEOUT: Duration = Duration::from_secs(30);
+
 /// Run `work` on the shared STA thread and return its result.
 pub(crate) fn with_sta<T, F>(work: F) -> Result<T, Win32Error>
 where
     T: Send + 'static,
     F: FnOnce() -> Result<T, Win32Error> + Send + 'static,
 {
+    sta_result(with_sta_timeout(work, STA_CALL_TIMEOUT))
+}
+
+/// Mutations have a queue deadline, but once started only the actual result
+/// can tell the caller whether it is safe to retry.
+pub(crate) fn with_sta_mutation<T, F>(work: F) -> Result<T, Win32Error>
+where
+    T: Send + 'static,
+    F: FnOnce() -> Result<T, Win32Error> + Send + 'static,
+{
+    sta_result(run_sta(work, STA_CALL_TIMEOUT, true))
+}
+
+fn sta_result<T>(result: Result<Result<T, Win32Error>, StaCallError>) -> Result<T, Win32Error> {
+    match result {
+        Ok(result) => result,
+        Err(StaCallError::TimedOutBeforeStart) => Err(Win32Error::Message(
+            "COM STA operation timed out after 30 seconds before it started".into(),
+        )),
+        Err(StaCallError::TimedOutRunning) => Err(Win32Error::Message(
+            "COM STA operation is still running after 30 seconds".into(),
+        )),
+        Err(StaCallError::Failed(error)) => Err(error),
+    }
+}
+
+/// Read-only calls can return early even after work has started.
+fn with_sta_timeout<T, F>(work: F, timeout: Duration) -> Result<Result<T, Win32Error>, StaCallError>
+where
+    T: Send + 'static,
+    F: FnOnce() -> Result<T, Win32Error> + Send + 'static,
+{
+    run_sta(work, timeout, false)
+}
+
+fn run_sta<T, F>(
+    work: F,
+    timeout: Duration,
+    await_started: bool,
+) -> Result<Result<T, Win32Error>, StaCallError>
+where
+    T: Send + 'static,
+    F: FnOnce() -> Result<T, Win32Error> + Send + 'static,
+{
     let (reply, response) = mpsc::sync_channel(1);
-    let job: Job = Box::new(move || {
-        let _ = reply.send(work());
-    });
-    let worker = worker()?;
-    worker
-        .jobs
-        .send(job)
-        .map_err(|_| Win32Error::Message("COM STA thread is not running".into()))?;
+    let state = Arc::new(AtomicU8::new(JOB_QUEUED));
+    let job = Job {
+        state: state.clone(),
+        run: Box::new(move || {
+            let _ = reply.send(work());
+        }),
+    };
+    let worker = worker().map_err(StaCallError::Failed)?;
+    worker.jobs.send(job).map_err(|_| {
+        StaCallError::Failed(Win32Error::Message("COM STA thread is not running".into()))
+    })?;
     // SAFETY: the worker owns the event for its entire lifetime.
     unsafe {
-        SetEvent(HANDLE(worker.ready.as_raw_handle()))?;
+        SetEvent(HANDLE(worker.ready.as_raw_handle()))
+            .map_err(Win32Error::from)
+            .map_err(StaCallError::Failed)?;
     }
-    const STA_CALL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
-    response
-        .recv_timeout(STA_CALL_TIMEOUT)
-        .map_err(|error| match error {
-            mpsc::RecvTimeoutError::Timeout => {
-                Win32Error::Message("COM STA operation timed out after 30 seconds".into())
+    match response.recv_timeout(timeout) {
+        Ok(result) => Ok(result),
+        Err(mpsc::RecvTimeoutError::Timeout) => {
+            if state
+                .compare_exchange(
+                    JOB_QUEUED,
+                    JOB_CANCELLED,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                )
+                .is_ok()
+            {
+                Err(StaCallError::TimedOutBeforeStart)
+            } else if await_started {
+                response.recv().map_err(|_| {
+                    StaCallError::Failed(Win32Error::Message(
+                        "COM STA worker lost the mutation result".into(),
+                    ))
+                })
+            } else if let Ok(result) = response.try_recv() {
+                Ok(result)
+            } else {
+                Err(StaCallError::TimedOutRunning)
             }
-            mpsc::RecvTimeoutError::Disconnected => {
-                Win32Error::Message("COM STA work did not complete".into())
-            }
-        })?
+        }
+        Err(mpsc::RecvTimeoutError::Disconnected) => Err(StaCallError::Failed(
+            Win32Error::Message("COM STA work did not complete".into()),
+        )),
+    }
 }
 
 /// Reused Shell Link instance and path buffer, owned by the STA worker thread.
@@ -218,6 +322,7 @@ pub(crate) fn with_shell_link<R>(
 mod tests {
     use super::*;
     use std::collections::HashSet;
+    use std::sync::atomic::{AtomicBool, AtomicUsize};
     use std::sync::{Arc, Mutex};
 
     #[test]
@@ -272,6 +377,82 @@ mod tests {
         })
         .unwrap();
         assert_eq!(first, second, "the same buffer allocation is reused");
+    }
+
+    // These tests deliberately occupy the same process-wide STA.
+    static TIMING: Mutex<()> = Mutex::new(());
+
+    #[test]
+    fn timeout_cancels_a_queued_job_before_it_starts() {
+        let _timing = TIMING.lock().unwrap();
+        let (started_tx, started_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let blocker = std::thread::spawn(move || {
+            with_sta(move || {
+                let _ = started_tx.send(());
+                let _ = release_rx.recv();
+                Ok(())
+            })
+        });
+        started_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("blocker started");
+        let ran = Arc::new(AtomicBool::new(false));
+        let ran_in_job = ran.clone();
+        let result = with_sta_timeout(
+            move || {
+                ran_in_job.store(true, Ordering::SeqCst);
+                Ok(())
+            },
+            Duration::from_millis(50),
+        );
+        assert!(matches!(result, Err(StaCallError::TimedOutBeforeStart)));
+        let _ = release_tx.send(());
+        blocker.join().unwrap().unwrap();
+        // Queue a sentinel so the canceled job is dequeued before asserting.
+        with_sta(|| Ok(())).unwrap();
+        assert!(!ran.load(Ordering::SeqCst), "canceled job must not execute");
+    }
+
+    #[test]
+    fn timeout_reports_a_started_job_and_does_not_run_it_twice() {
+        let _timing = TIMING.lock().unwrap();
+        let (started_tx, started_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let runs = Arc::new(AtomicUsize::new(0));
+        let runs_in_job = runs.clone();
+        let result = with_sta_timeout(
+            move || {
+                runs_in_job.fetch_add(1, Ordering::SeqCst);
+                let _ = started_tx.send(());
+                let _ = release_rx.recv();
+                Ok(7)
+            },
+            Duration::from_millis(500),
+        );
+        assert!(matches!(result, Err(StaCallError::TimedOutRunning)));
+        assert!(started_rx.try_recv().is_ok(), "job started before timeout");
+        let _ = release_tx.send(());
+        with_sta(|| Ok(())).unwrap();
+        assert_eq!(runs.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn mutation_waits_for_the_original_result_after_deadline() {
+        let _timing = TIMING.lock().unwrap();
+        let runs = Arc::new(AtomicUsize::new(0));
+        let counter = runs.clone();
+        let result = run_sta(
+            move || {
+                counter.fetch_add(1, Ordering::SeqCst);
+                std::thread::sleep(Duration::from_millis(650));
+                Ok(42)
+            },
+            Duration::from_millis(500),
+            true,
+        );
+        assert!(matches!(result, Ok(Ok(42))));
+        assert_eq!(runs.load(Ordering::SeqCst), 1);
     }
 
     #[test]

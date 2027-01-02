@@ -1917,6 +1917,7 @@ mod tests {
         let batch = PathBuf::from(r"C:\Users\demo\AppData\Local\rbu\quarantine\batch-1");
         wizard.on_cleanup(
             CleanupReport {
+                recovery_notice: None,
                 results: vec![CleanupResult {
                     candidate_id: "junk:q".into(),
                     kind: JunkKind::InstallDirectory,
@@ -1975,6 +1976,7 @@ mod tests {
         let batch = PathBuf::from(r"C:\Users\demo\AppData\Local\rbu\quarantine\batch-finder");
         wizard.on_cleanup(
             CleanupReport {
+                recovery_notice: None,
                 results: vec![
                     CleanupResult {
                         candidate_id: "junk:cleaned".into(),
@@ -2026,6 +2028,7 @@ mod tests {
         let batch = PathBuf::from(r"C:\Users\demo\AppData\Local\rbu\quarantine\batch-startup");
         wizard.on_cleanup(
             CleanupReport {
+                recovery_notice: None,
                 results: vec![CleanupResult {
                     candidate_id: "startup:1".into(),
                     kind: JunkKind::AppRegistryKey,
@@ -2055,6 +2058,7 @@ mod tests {
         let first = PathBuf::from(r"C:\Users\demo\AppData\Local\rbu\quarantine\first");
         let second = PathBuf::from(r"C:\Users\demo\AppData\Local\rbu\quarantine\second");
         let report = |batch: &PathBuf| CleanupReport {
+            recovery_notice: None,
             results: Vec::new(),
             backup_directory: None,
             aborted: false,
@@ -2109,6 +2113,7 @@ mod tests {
         wizard.on_leftovers(vec![locked, other], Vec::new());
         wizard.on_cleanup(
             CleanupReport {
+                recovery_notice: None,
                 results: vec![
                     CleanupResult {
                         candidate_id: "junk:locked".into(),
@@ -2178,6 +2183,7 @@ mod tests {
 
         wizard.on_cleanup(
             CleanupReport {
+                recovery_notice: None,
                 results: vec![CleanupResult {
                     candidate_id: "junk:locked".into(),
                     kind: JunkKind::InstallDirectory,
@@ -2208,6 +2214,7 @@ mod tests {
         let mut wizard = locked_run(path);
         wizard.on_cleanup(
             CleanupReport {
+                recovery_notice: None,
                 results: vec![CleanupResult {
                     candidate_id: "junk:locked".into(),
                     kind: JunkKind::InstallDirectory,
@@ -2235,6 +2242,7 @@ mod tests {
         wizard.cleanup_pending = true;
         wizard.on_cleanup(
             CleanupReport {
+                recovery_notice: None,
                 results: vec![CleanupResult {
                     candidate_id: "junk:locked".into(),
                     kind: JunkKind::InstallDirectory,
@@ -2281,6 +2289,7 @@ mod tests {
         let mut wizard = locked_run(path);
         wizard.on_cleanup(
             CleanupReport {
+                recovery_notice: None,
                 results: vec![CleanupResult {
                     candidate_id: "junk:locked".into(),
                     kind: JunkKind::InstallDirectory,
@@ -2306,6 +2315,7 @@ mod tests {
         // The re-run reports the same candidates as scheduled.
         wizard.on_cleanup(
             CleanupReport {
+                recovery_notice: None,
                 results: vec![CleanupResult {
                     candidate_id: "junk:locked".into(),
                     kind: JunkKind::InstallDirectory,
@@ -2332,6 +2342,7 @@ mod tests {
         let mut wizard = locked_run(path);
         // The re-run failed to schedule anything: the reason must survive.
         wizard.on_cleanup(CleanupReport {
+            recovery_notice: None,
             results: vec![CleanupResult {
                 candidate_id: "junk:locked".into(),
                 kind: JunkKind::InstallDirectory,
@@ -2813,6 +2824,7 @@ mod tests {
         assert!(!cleanup.should_rescan());
         cleanup.on_cleanup(
             CleanupReport {
+                recovery_notice: None,
                 results: vec![CleanupResult {
                     candidate_id: "c".into(),
                     kind: JunkKind::InstallDirectory,
@@ -2946,6 +2958,7 @@ mod tests {
         w.toggle_entry("junk:locked", 3);
         w.on_cleanup(
             CleanupReport {
+                recovery_notice: None,
                 results: (1..=3)
                     .map(|i| CleanupResult {
                         candidate_id: "junk:locked".into(),
@@ -2996,6 +3009,7 @@ mod tests {
         wizard.on_leftovers(vec![candidate], Vec::new());
         wizard.on_cleanup(
             CleanupReport {
+                recovery_notice: None,
                 results: vec![CleanupResult {
                     candidate_id: "file".into(),
                     kind: JunkKind::InstallDirectory,
@@ -3074,6 +3088,7 @@ mod tests {
         wizard.on_leftovers(vec![candidate], Vec::new());
         wizard.on_cleanup(
             CleanupReport {
+                recovery_notice: None,
                 results: vec![CleanupResult {
                     candidate_id: "file".into(),
                     kind: JunkKind::InstallDirectory,
@@ -3345,6 +3360,7 @@ mod tests {
         wizard.on_leftovers(vec![registry, file], Vec::new());
         wizard.on_cleanup(
             CleanupReport {
+                recovery_notice: None,
                 results: vec![
                     CleanupResult {
                         candidate_id: "key".into(),
@@ -3403,6 +3419,7 @@ mod tests {
         wizard.on_leftovers(Vec::new(), Vec::new());
         wizard.on_cleanup(
             CleanupReport {
+                recovery_notice: None,
                 backup_directory: Some(PathBuf::from("C:\\backups\\empty")),
                 ..CleanupReport::default()
             },
@@ -3490,6 +3507,7 @@ mod tests {
         wizard.results = vec![result("app", QueueItemStatus::Succeeded)];
         wizard.on_cleanup(
             CleanupReport {
+                recovery_notice: None,
                 results: vec![CleanupResult {
                     candidate_id: "junk:locked".into(),
                     kind: JunkKind::InstallDirectory,
@@ -3508,6 +3526,7 @@ mod tests {
         assert!(wizard.begin_reboot_schedule());
         wizard.on_cleanup(
             CleanupReport {
+                recovery_notice: None,
                 results: vec![CleanupResult {
                     candidate_id: "junk:locked".into(),
                     kind: JunkKind::InstallDirectory,
@@ -3542,6 +3561,7 @@ mod tests {
 
         wizard.on_cleanup(
             CleanupReport {
+                recovery_notice: None,
                 results: vec![CleanupResult {
                     candidate_id: "junk:locked".into(),
                     kind: JunkKind::UninstallRegistryKey,
@@ -3645,6 +3665,7 @@ mod tests {
 
         wizard.on_cleanup(
             CleanupReport {
+                recovery_notice: None,
                 results: vec![CleanupResult {
                     candidate_id: "junk:locked".into(),
                     kind: JunkKind::UninstallRegistryKey,

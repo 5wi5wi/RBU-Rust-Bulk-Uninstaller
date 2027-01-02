@@ -77,7 +77,7 @@ https://github.com/user-attachments/assets/4cd813bf-65c1-43d3-8863-69e44eeb4fea
 Lisez les [instructions de signalement privé](../../SECURITY.md) avant de partager des informations sensibles. Pour les correctifs ordinaires, consultez le [guide de contribution](../../CONTRIBUTING.md).
 
 - **Démarre sans élévation** par conception — élevez les privilèges uniquement pour supprimer des applications installées pour tous les utilisateurs, les clés HKLM ou créer des points de restauration. L'option **Paramètres → Général → Toujours lancer en tant qu'administrateur** demande l'UAC à l'ouverture de l'interface graphique ; l'annulation continue sans élévation.
-- **Quarantaine :** restaurez avec le même compte et le même niveau d'élévation. Les sessions ordinaires utilisent `%LOCALAPPDATA%\rbu\quarantine` pour les données utilisateur. Les sessions élevées utilisent `%ProgramData%\RBU-Recovery-v1\<SID>\quarantine`. Les anciens lots utilisateur ne peuvent pas être restaurés avec élévation. Le nettoyage inter-volumes exige un transfert confirmé vers la Corbeille.
+- **Quarantaine :** restaurez avec le même compte et le même niveau d'élévation. Les sessions ordinaires utilisent `%LOCALAPPDATA%\rbu\quarantine` pour les données utilisateur. Les sessions élevées utilisent `%ProgramData%\RBU-Recovery-v1\<SID>\quarantine`. Les anciens lots utilisateur ne peuvent pas être restaurés avec élévation. Le nettoyage inter-volumes exige un transfert confirmé vers la Corbeille. Les données de récupération machine sous `%ProgramData%\RBU-Recovery-v1\<SID>` ne sont jamais supprimées par `/PURGEDATA` ni par `rbu self-clean --all` ; supprimez explicitement un lot machine sélectionné avec `rbu quarantine purge BATCH_ID --machine --yes` dans une session élevée.
 - **Sauvegardes du registre :** restaurez HKCU sans élévation. Pour HKLM, prévisualisez le lot en tant qu'administrateur et confirmez avec `rbu quarantine restore BATCH_ID --machine --yes`. La restauration préserve la vue du registre et ignore les valeurs identiques. En cas de valeurs conflictuelles, le fichier concerné est restauré dans son état précédent.
 - **Garde-fous stricts :** liste de blocage des chemins système, protection des résidus partagés, garde-fous pour les noms génériques et blocages stricts de la Désinstallation forcée pour les entrées Protégées, système, Store/AppX, de lanceurs de jeux, MSI et de racine du système.
 - **Sécurité mémoire :** `rbu-core`, `rbu-cli` et `rbu-gui` imposent `#![forbid(unsafe_code)]` ; toute la FFI Win32/WinRT est isolée dans `rbu-win32`.
@@ -121,9 +121,9 @@ Si la vérification échoue, arrêtez-vous avant l'installation. Le programme de
 
 ## Désinstallation et nettoyage
 
-- **Installation Inno Setup :** désinstallez RBU depuis les Paramètres Windows, ou exécutez le désinstalleur avec `/VERYSILENT /PURGEDATA` pour une désinstallation silencieuse qui supprime aussi les paramètres enregistrés, l'historique, les journaux, les fichiers en quarantaine et les sauvegardes `.reg`.
+- **Installation Inno Setup :** désinstallez RBU depuis les Paramètres Windows, ou exécutez le désinstalleur avec `/VERYSILENT /PURGEDATA` pour une désinstallation silencieuse qui supprime aussi les paramètres enregistrés, l'historique, les journaux, les fichiers en quarantaine et les sauvegardes `.reg`. Cela s'applique uniquement au profil de l'utilisateur actuel ; les données de récupération machine sous `%ProgramData%\RBU-Recovery-v1` ne sont pas supprimées — supprimez les lots sélectionnés avec `rbu quarantine purge BATCH_ID --machine --yes` depuis une session élevée.
 - Lorsqu'une autre installation de RBU est enregistrée ou détient une commande de l'Explorateur ou un marqueur PATH, le nettoyage préserve les données utilisateur partagées. Seul le programme de mise à jour récupère les sessions de mise à jour abandonnées.
-- **Portable / Scoop :** `rbu self-clean --dry-run` prévisualise les suppressions. Exécutez `rbu self-clean --cache-only --yes` pour effacer les caches et fichiers temporaires de RBU, y compris `storage-cache.json`, ou `rbu self-clean --all --yes` pour supprimer aussi toutes les données utilisateur enregistrées par RBU.
+- **Portable / Scoop :** `rbu self-clean --dry-run` prévisualise les suppressions. Exécutez `rbu self-clean --cache-only --yes` pour effacer les caches d'exécution de RBU (`sig-cache.v1`, `sig-cache.v2`, `storage-cache.json`) et les fichiers `.tmp` d'écriture atomique (`storage-cache.json.tmp`, `gui-state.json.tmp`, `uninstall-history.json.tmp`), ou `rbu self-clean --all --yes` pour supprimer aussi toutes les données utilisateur enregistrées par RBU. `rbu self-clean --all` supprime uniquement les données RBU de l'utilisateur actuel ; les lots de récupération machine sous `%ProgramData%\RBU-Recovery-v1` ne sont pas supprimés — supprimez explicitement les lots sélectionnés avec `rbu quarantine purge BATCH_ID --machine --yes` dans une session élevée.
 
 ## Démarrage rapide
 
@@ -180,6 +180,7 @@ rbu program-files --remove --dry-run
 rbu startup list
 rbu quarantine list
 rbu quarantine restore <BATCH_ID> --dry-run
+rbu quarantine purge <BATCH_ID> --machine --dry-run
 rbu self-clean --dry-run
 rbu export apps.json
 rbu restore-point create --description "before cleanup"
@@ -212,17 +213,20 @@ Le seuil de confiance et les contrôles des chemins partagés s'appliquent toujo
 
 Les résidus de documents personnels et de fichiers de sauvegarde sont signalés pour examen, désélectionnés par défaut et ignorés sauf s'ils sont sélectionnés explicitement. Le tableau `scan-junk` de la CLI les marque dans la colonne `REVIEW` et en explique la raison dans `REASON`.
 
-Avant de supprimer une entrée de démarrage, RBU enregistre une copie sous
-`%LOCALAPPDATA%\rbu\startup-backups`. La suppression s'arrête si la copie échoue.
-Gardez ces fichiers privés. Ils peuvent contenir des arguments de commande. Chaque sauvegarde
-contient un `entry.txt` avec l'emplacement d'origine et l'état activé.
+Avant de supprimer une entrée de démarrage, RBU enregistre une copie dans un lot de quarantaine
+sous `%LOCALAPPDATA%\rbu\quarantine` (ou `%ProgramData%\RBU-Recovery-v1\<SID>\quarantine`
+pour les entrées machine dans une session élevée). La suppression s'arrête si la copie
+échoue. Gardez ces lots privés : ils peuvent contenir des arguments de commande et des définitions de tâches.
 
-- Pour Run ou RunOnce, inspectez `entry.reg` et utilisez la commande d'importation indiquée
-  dans son commentaire pour restaurer la vue d'origine du registre.
-- Pour une tâche planifiée, importez `task.xml` dans le dossier d'origine du Planificateur de tâches.
-  Vous devrez peut-être recréer le dossier ou fournir les identifiants du compte.
-- Pour un fichier Startup, copiez `item.bin` vers le chemin exact indiqué dans `entry.txt`,
-  y compris le suffixe désactivé s'il est présent.
+- Restaurez une sauvegarde de démarrage depuis **Historique** dans l'interface graphique, ou en CLI
+  en recherchant son identifiant de lot avec `rbu quarantine list` puis en exécutant
+  `rbu quarantine restore <BATCH_ID> --yes` (prévisualisez d'abord avec `--dry-run`).
+- Pour les entrées de démarrage machine capturées dans une session élevée, exécutez
+  `rbu quarantine restore <BATCH_ID> --machine --yes` en tant qu'administrateur
+  (prévisualisez d'abord avec `--dry-run`).
+- La restauration recrée les valeurs Run/RunOnce dans leur vue d'origine du registre,
+  les tâches planifiées ou les fichiers/raccourcis du dossier Démarrage sans écraser
+  les entrées existantes.
 
 </details>
 

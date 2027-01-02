@@ -20,10 +20,7 @@ use super::manifest::{
     StartupBackupKind, StartupBackupRef, QUARANTINE_FILES_DIR, QUARANTINE_MANIFEST_FILE,
     QUARANTINE_REGISTRY_DIR, QUARANTINE_STARTUP_DIR,
 };
-use super::path::{
-    ensure_parent_chain_create, is_reparse, reject_reparse_ancestors, rel_under,
-    validate_simple_name,
-};
+use super::path::{is_reparse, reject_reparse_ancestors, rel_under, validate_simple_name};
 use super::{
     MoveOutcome, PlatformRestoreError, QuarantineError, QuarantineFsError, QuarantineMover,
     QuarantinePlatform,
@@ -88,6 +85,9 @@ pub struct RestoreItemError {
 /// were already marked restored (a retry is a successful no-op).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 pub struct RestoreReport {
+    /// No-ops included in the cumulative totals, excluded from current CLI successes.
+    #[serde(skip)]
+    pub already_restored: usize,
     pub files_restored: usize,
     pub files_conflicted: usize,
     pub files_in_recycle_bin: usize,
@@ -106,6 +106,9 @@ impl RestoreReport {
 /// already absent from an earlier partial purge.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 pub struct PurgeReport {
+    /// No-ops included in the cumulative totals, excluded from current CLI successes.
+    #[serde(skip)]
+    pub already_absent: usize,
     pub files_purged: usize,
     pub registry_purged: usize,
     pub startup_purged: usize,
@@ -345,6 +348,7 @@ pub fn restore_quarantine_batch(
             QuarantineDisposition::Quarantined => {}
         }
         if entry.restored {
+            report.already_restored += 1;
             report.files_restored += 1;
             continue;
         }
@@ -400,6 +404,7 @@ pub fn restore_quarantine_batch(
                     // manifest update. Identical bytes are a successful no-op;
                     // different bytes are a conflict and are never replaced.
                     manifest.files[index].restored = true;
+                    report.already_restored += 1;
                     report.files_restored += 1;
                     if !checkpoint(batch_dir, &mut manifest, &mut report) {
                         return Ok(report);
@@ -441,17 +446,7 @@ pub fn restore_quarantine_batch(
                 continue;
             }
         };
-        if let Err(error) = ensure_parent_chain_create(&original) {
-            report.errors.push(item_error(
-                RestoreCategory::File,
-                &entry.id,
-                &entry.original_path,
-                error_reason(&error),
-                error.to_string(),
-            ));
-            continue;
-        }
-        let moved = match mover.move_no_replace(&quarantined, &original) {
+        let moved = match mover.move_no_replace_restore(&quarantined, &original) {
             Ok(MoveOutcome::Moved { .. }) => Ok(()),
             Ok(MoveOutcome::MovedUnverified { message }) => {
                 if destination_matches_entry(&original, &entry) {
@@ -497,6 +492,7 @@ pub fn restore_quarantine_batch(
     for index in 0..manifest.registry_backups.len() {
         let backup = manifest.registry_backups[index].clone();
         if backup.restored {
+            report.already_restored += 1;
             report.registry_restored += 1;
             continue;
         }
@@ -521,6 +517,7 @@ pub fn restore_quarantine_batch(
     for index in 0..manifest.startup_backups.len() {
         let backup = manifest.startup_backups[index].clone();
         if backup.restored {
+            report.already_restored += 1;
             report.startup_restored += 1;
             continue;
         }
@@ -680,13 +677,13 @@ fn restore_startup_backup(
     let result: Result<(), PlatformRestoreError> = match backup.source {
         StartupBackupKind::RegistryRun => {
             let file = find("entry.reg")?;
-            let view = backup.registry_view.ok_or_else(|| {
+            backup.registry_view.ok_or_else(|| {
                 (
                     RestoreErrorReason::Corrupt,
                     "startup registry backup has no view".to_string(),
                 )
             })?;
-            platform.import_startup_registry(&file, view)
+            platform.import_startup_registry(&file, backup)
         }
         StartupBackupKind::StartupFolder => {
             let file = find("item.bin")?;
@@ -841,6 +838,7 @@ fn purge_locked(
     let mut report = PurgeReport::default();
     for (path, absent) in file_targets {
         if absent {
+            report.already_absent += 1;
             report.files_purged += 1;
             continue;
         }
@@ -868,6 +866,7 @@ fn purge_locked(
     }
     for (path, absent) in registry_targets {
         if absent {
+            report.already_absent += 1;
             report.registry_purged += 1;
             continue;
         }
@@ -895,6 +894,7 @@ fn purge_locked(
     }
     for (path, absent) in startup_targets {
         if absent {
+            report.already_absent += 1;
             report.startup_purged += 1;
             continue;
         }

@@ -476,6 +476,8 @@ pub enum TextKey {
     HistoryStoredBesideGuiStateJson,
     HistoryTheAppUninstalledButAtLeastOne,
     HistoryTheUninstallerFailedNothingWasReclaimed,
+    HistoryThisQuarantineBatchIsMissingItsDirectoryNo,
+    HistoryThisQuarantineBatchIsNotAccessibleRunRbu,
     HistoryThisQuarantineBatchIsUnavailableItsManifest,
     HistoryTryADifferentApplicationPublisherSourceOr,
     HistoryUninstallHistory,
@@ -1041,6 +1043,10 @@ pub enum TextKey {
     ViewsBackToApplications,
     ViewsCheckingSignaturesAndFolderSizesInThe,
     ViewsHiddenApps,
+    ViewsHistoryRecovered,
+    ViewsHistoryRecoveryExplanation,
+    ViewsHistoryRecoveryFailed,
+    ViewsHistoryRecoveryTitle,
     ViewsLoadingWindowsFeatures,
     ViewsLoadingWindowsFeaturesAndUpdates,
     ViewsLoadingWindowsUpdates,
@@ -1054,6 +1060,12 @@ pub enum TextKey {
     ViewsRightClickAnyApplicationOrUseThe,
     ViewsRightClickAnyAppOrOpenThe,
     ViewsScanningInstalledApplications,
+    ViewsRestoreHistory,
+    ViewsRestoreSettings,
+    ViewsSettingsRecovered,
+    ViewsSettingsRecoveryExplanation,
+    ViewsSettingsRecoveryFailed,
+    ViewsSettingsRecoveryTitle,
     ViewsStartingEngine,
     ViewsTargetWindowArmedMoveOverAWindow,
     ViewsTheScanDidNotReturnAnyInstalled,
@@ -1118,6 +1130,7 @@ pub enum TextKey {
     WizardLeftoversDisableTask,
     WizardLeftoversDisableThisTaskWithoutDeletingIt,
     WizardLeftoversDisabling,
+    WizardLeftoversElevatedCleanupUsesAdministratorRecovery,
     WizardLeftoversEnterTheNameOfAnAppYou,
     WizardLeftoversExpandAll,
     WizardLeftoversExtraReviewLocked,
@@ -1721,6 +1734,8 @@ pub const ALL_KEYS: &[TextKey] = &[
     TextKey::HistoryStoredBesideGuiStateJson,
     TextKey::HistoryTheAppUninstalledButAtLeastOne,
     TextKey::HistoryTheUninstallerFailedNothingWasReclaimed,
+    TextKey::HistoryThisQuarantineBatchIsMissingItsDirectoryNo,
+    TextKey::HistoryThisQuarantineBatchIsNotAccessibleRunRbu,
     TextKey::HistoryThisQuarantineBatchIsUnavailableItsManifest,
     TextKey::HistoryTryADifferentApplicationPublisherSourceOr,
     TextKey::HistoryUninstallHistory,
@@ -2286,6 +2301,10 @@ pub const ALL_KEYS: &[TextKey] = &[
     TextKey::ViewsBackToApplications,
     TextKey::ViewsCheckingSignaturesAndFolderSizesInThe,
     TextKey::ViewsHiddenApps,
+    TextKey::ViewsHistoryRecovered,
+    TextKey::ViewsHistoryRecoveryExplanation,
+    TextKey::ViewsHistoryRecoveryFailed,
+    TextKey::ViewsHistoryRecoveryTitle,
     TextKey::ViewsLoadingWindowsFeatures,
     TextKey::ViewsLoadingWindowsFeaturesAndUpdates,
     TextKey::ViewsLoadingWindowsUpdates,
@@ -2299,6 +2318,12 @@ pub const ALL_KEYS: &[TextKey] = &[
     TextKey::ViewsRightClickAnyApplicationOrUseThe,
     TextKey::ViewsRightClickAnyAppOrOpenThe,
     TextKey::ViewsScanningInstalledApplications,
+    TextKey::ViewsRestoreHistory,
+    TextKey::ViewsRestoreSettings,
+    TextKey::ViewsSettingsRecovered,
+    TextKey::ViewsSettingsRecoveryExplanation,
+    TextKey::ViewsSettingsRecoveryFailed,
+    TextKey::ViewsSettingsRecoveryTitle,
     TextKey::ViewsStartingEngine,
     TextKey::ViewsTargetWindowArmedMoveOverAWindow,
     TextKey::ViewsTheScanDidNotReturnAnyInstalled,
@@ -2363,6 +2388,7 @@ pub const ALL_KEYS: &[TextKey] = &[
     TextKey::WizardLeftoversDisableTask,
     TextKey::WizardLeftoversDisableThisTaskWithoutDeletingIt,
     TextKey::WizardLeftoversDisabling,
+    TextKey::WizardLeftoversElevatedCleanupUsesAdministratorRecovery,
     TextKey::WizardLeftoversEnterTheNameOfAnAppYou,
     TextKey::WizardLeftoversExpandAll,
     TextKey::WizardLeftoversExtraReviewLocked,
@@ -3081,16 +3107,48 @@ impl NounKind {
     }
 }
 
+/// Slavic (Russian and Ukrainian) CLDR cardinal plural category.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SlavicPlural {
+    One,
+    Few,
+    Many,
+}
+
+const fn slavic_plural(count: usize) -> SlavicPlural {
+    let mod100 = count % 100;
+    let mod10 = count % 10;
+    if mod10 == 1 && mod100 != 11 {
+        SlavicPlural::One
+    } else if matches!(mod10, 2..=4) && !matches!(mod100, 12..=14) {
+        SlavicPlural::Few
+    } else {
+        SlavicPlural::Many
+    }
+}
+
 /// Returns the catalog singular or plural bare noun for `count`.
 pub fn noun(lang: UiLanguage, count: usize, kind: NounKind) -> &'static str {
-    t(
-        lang,
-        if count == 1 {
-            kind.singular()
-        } else {
-            kind.plural()
+    match lang {
+        UiLanguage::Ru => match slavic_plural(count) {
+            SlavicPlural::One => t(lang, kind.singular()),
+            SlavicPlural::Few => t(lang, kind.plural()),
+            SlavicPlural::Many => ru::noun_many(kind),
         },
-    )
+        UiLanguage::Uk => match slavic_plural(count) {
+            SlavicPlural::One => t(lang, kind.singular()),
+            SlavicPlural::Few => t(lang, kind.plural()),
+            SlavicPlural::Many => uk::noun_many(kind),
+        },
+        _ => t(
+            lang,
+            if count == 1 {
+                kind.singular()
+            } else {
+                kind.plural()
+            },
+        ),
+    }
 }
 
 #[cfg(test)]
@@ -3344,7 +3402,23 @@ mod tests {
                 TextKey::StartupConfirmThisRemovesTheSelectedEntriesIncludingStartup,
                 TextKey::WizardLeftoversRBUSavesACopyInLOCALAPPDATABu,
             ] {
-                assert!(raw_catalog(lang, key).contains(r"%LOCALAPPDATA%\rbu\startup-backups"));
+                let text = raw_catalog(lang, key);
+                assert!(
+                    !text.contains("startup-backups"),
+                    "{lang:?} {key:?} still references obsolete startup-backups: {text:?}"
+                );
+                assert!(
+                    text.contains(r"%LOCALAPPDATA%\rbu\quarantine"),
+                    "{lang:?} {key:?} missing user quarantine path: {text:?}"
+                );
+                assert!(
+                    text.contains(r"%ProgramData%\RBU-Recovery-v1\<SID>\quarantine"),
+                    "{lang:?} {key:?} missing machine quarantine path: {text:?}"
+                );
+                assert!(
+                    text.contains("rbu quarantine restore"),
+                    "{lang:?} {key:?} missing restore command: {text:?}"
+                );
             }
             for (key, expected) in [
                 (TextKey::TreemapEaGames, r"\ea games\"),
@@ -3655,5 +3729,145 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn v30_startup_backup_hints_match_real_quarantine_paths() {
+        use std::path::Path;
+
+        let user_quarantine = rbu_core::footprint::quarantine_root_in(Path::new("%LOCALAPPDATA%"));
+        let machine_quarantine =
+            rbu_core::footprint::machine_recovery_sid_root_in(Path::new("%ProgramData%"), "<SID>")
+                .join(rbu_core::footprint::QUARANTINE_DIR_NAME);
+        let user_path = user_quarantine.to_string_lossy();
+        let machine_path = machine_quarantine.to_string_lossy();
+        assert_eq!(user_path, r"%LOCALAPPDATA%\rbu\quarantine");
+        assert_eq!(
+            machine_path,
+            r"%ProgramData%\RBU-Recovery-v1\<SID>\quarantine"
+        );
+
+        for &lang in ALL {
+            for key in [
+                TextKey::StartupConfirmRBUSavesACopyInLOCALAPPDATABu,
+                TextKey::StartupConfirmThisRemovesTheSelectedEntriesIncludingStartup,
+                TextKey::WizardLeftoversRBUSavesACopyInLOCALAPPDATABu,
+            ] {
+                let text = raw_catalog(lang, key);
+                assert!(
+                    !text.contains("startup-backups"),
+                    "{lang:?} {key:?}: {text}"
+                );
+                assert!(
+                    text.contains(user_path.as_ref()),
+                    "{lang:?} {key:?}: {text}"
+                );
+                assert!(
+                    text.contains(machine_path.as_ref()),
+                    "{lang:?} {key:?}: {text}"
+                );
+                assert!(
+                    text.contains("rbu quarantine restore"),
+                    "{lang:?} {key:?}: {text}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn v32_russian_and_ukrainian_plural_forms_cover_all_categories() {
+        let ru_cases = [
+            (0, "приложений", "файлов", "папок", "элементов"),
+            (1, "приложение", "файл", "папка", "элемент"),
+            (2, "приложения", "файла", "папки", "элемента"),
+            (5, "приложений", "файлов", "папок", "элементов"),
+            (11, "приложений", "файлов", "папок", "элементов"),
+            (21, "приложение", "файл", "папка", "элемент"),
+            (22, "приложения", "файла", "папки", "элемента"),
+            (25, "приложений", "файлов", "папок", "элементов"),
+            (111, "приложений", "файлов", "папок", "элементов"),
+        ];
+        for (count, app, file, folder, item) in ru_cases {
+            assert_eq!(
+                noun(UiLanguage::Ru, count, NounKind::App),
+                app,
+                "ru {count}"
+            );
+            assert_eq!(
+                noun(UiLanguage::Ru, count, NounKind::File),
+                file,
+                "ru {count}"
+            );
+            assert_eq!(
+                noun(UiLanguage::Ru, count, NounKind::Folder),
+                folder,
+                "ru {count}"
+            );
+            assert_eq!(
+                noun(UiLanguage::Ru, count, NounKind::Item),
+                item,
+                "ru {count}"
+            );
+        }
+
+        let uk_cases = [
+            (0, "програм", "файлів", "папок", "елементів"),
+            (1, "програма", "файл", "папка", "елемент"),
+            (2, "програми", "файли", "папки", "елементи"),
+            (5, "програм", "файлів", "папок", "елементів"),
+            (11, "програм", "файлів", "папок", "елементів"),
+            (21, "програма", "файл", "папка", "елемент"),
+            (22, "програми", "файли", "папки", "елементи"),
+            (25, "програм", "файлів", "папок", "елементів"),
+            (111, "програм", "файлів", "папок", "елементів"),
+        ];
+        for (count, app, file, folder, item) in uk_cases {
+            assert_eq!(
+                noun(UiLanguage::Uk, count, NounKind::App),
+                app,
+                "uk {count}"
+            );
+            assert_eq!(
+                noun(UiLanguage::Uk, count, NounKind::File),
+                file,
+                "uk {count}"
+            );
+            assert_eq!(
+                noun(UiLanguage::Uk, count, NounKind::Folder),
+                folder,
+                "uk {count}"
+            );
+            assert_eq!(
+                noun(UiLanguage::Uk, count, NounKind::Item),
+                item,
+                "uk {count}"
+            );
+        }
+    }
+
+    #[test]
+    fn v34_indonesian_startup_manager_hints_use_di_and_format_placeholders() {
+        let click = t(
+            UiLanguage::Id,
+            TextKey::StartupStateClickToOpenInStartupManager,
+        );
+        assert_eq!(click, "\nKlik untuk membuka di Startup Manager");
+        assert!(!click.contains("pada tahun"));
+
+        let open = fill(
+            UiLanguage::Id,
+            TextKey::StartupStateOpenInStartupManager,
+            &[
+                ("0", "App"),
+                ("1", "Aktif"),
+                ("2", "Run"),
+                ("3", "Pengguna"),
+            ],
+        );
+        assert_eq!(
+            open,
+            "App — Aktif · Run · Pengguna · buka di Startup Manager"
+        );
+        assert!(!open.contains("pada tahun"));
     }
 }

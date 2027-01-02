@@ -220,12 +220,11 @@ impl StartupFolders {
         Ok(())
     }
 
-    /// Capture a plain Startup item into `dir/item.bin` without deleting it.
-    pub(super) fn capture(
-        &self,
-        entry: &StartupEntry,
-        dir: &std::path::Path,
-    ) -> Result<(), StartupError> {
+    pub(super) fn validate(&self, entry: &StartupEntry) -> Result<(), StartupError> {
+        self.open_capture_source(entry).map(|_| ())
+    }
+
+    fn open_capture_source(&self, entry: &StartupEntry) -> Result<fs::File, StartupError> {
         let root = self.root_for(entry)?;
         let name = validate_name(&entry.name)?;
         let path = if entry.enabled {
@@ -251,6 +250,16 @@ impl StartupFolders {
                 "Cannot back up a redirected Startup item.",
             ));
         }
+        Ok(file)
+    }
+
+    /// Capture a plain Startup item into `dir/item.bin` without deleting it.
+    pub(super) fn capture(
+        &self,
+        entry: &StartupEntry,
+        dir: &std::path::Path,
+    ) -> Result<(), StartupError> {
+        let file = self.open_capture_source(entry)?;
         super::backup::save_to(dir, entry, "item.bin", &file).map_err(io_error)
     }
 
@@ -524,6 +533,25 @@ mod tests {
             .path();
         assert_eq!(fs::read(saved.join("item.bin")).unwrap(), bytes);
         assert!(!path.exists());
+    }
+
+    #[test]
+    fn validate_accepts_the_capture_source_and_rejects_missing_items() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = folders(temp.path());
+        let path = temp.path().join("alpha.exe");
+        fs::write(&path, b"bytes").unwrap();
+        let entry = StartupEntry::new(
+            "alpha.exe",
+            path.to_string_lossy(),
+            StartupSource::StartupFolder,
+            StartupScope::User,
+            true,
+            temp.path().to_string_lossy(),
+        );
+        store.validate(&entry).unwrap();
+        fs::remove_file(&path).unwrap();
+        assert!(store.validate(&entry).is_err());
     }
 
     #[test]

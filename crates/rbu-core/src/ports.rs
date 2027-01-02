@@ -370,6 +370,27 @@ pub trait FileSystem: Send + Sync {
     /// Read at most `limit` bytes from the start of a file. Used for bounded
     /// PE string scans without loading multi-gigabyte installers.
     fn read_prefix(&self, path: &Path, limit: usize) -> io::Result<Vec<u8>>;
+    /// Read a UTF-8 text file with a strict byte cap. Oversized files are
+    /// rejected before allocating memory proportional to the whole file.
+    fn read_to_string_bounded(&self, path: &Path, max_bytes: usize) -> io::Result<String> {
+        if self
+            .file_size(path)
+            .is_some_and(|size| size > max_bytes as u64)
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("file exceeds maximum size of {max_bytes} bytes"),
+            ));
+        }
+        let bytes = self.read_prefix(path, max_bytes.saturating_add(1))?;
+        if bytes.len() > max_bytes {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("file exceeds maximum size of {max_bytes} bytes"),
+            ));
+        }
+        String::from_utf8(bytes).map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
+    }
     fn exists(&self, path: &Path) -> bool;
     /// A service folder is safe to release only if the image is known to be absent.
     fn may_exist(&self, path: &Path) -> bool {
@@ -975,6 +996,15 @@ impl MsiProduct {
 
 pub trait MsiProductSource: Send + Sync {
     fn products(&self) -> Result<Vec<MsiProduct>, ProviderError>;
+    fn products_cancellable(
+        &self,
+        cancel: &crate::runner::CancellationToken,
+    ) -> Result<Vec<MsiProduct>, ProviderError> {
+        if cancel.is_aborted() {
+            return Ok(Vec::new());
+        }
+        self.products()
+    }
 }
 
 /// Normalized data returned by the WinRT package manager.
@@ -1005,6 +1035,16 @@ pub trait AppxPackageSource: Send + Sync {
     ) -> Result<Vec<AppxPackageInfo>, ProviderError> {
         self.packages()
     }
+    fn packages_filtered_cancellable(
+        &self,
+        include_frameworks: bool,
+        cancel: &crate::runner::CancellationToken,
+    ) -> Result<Vec<AppxPackageInfo>, ProviderError> {
+        if cancel.is_aborted() {
+            return Ok(Vec::new());
+        }
+        self.packages_filtered(include_frameworks)
+    }
 }
 
 /// One Windows Optional Feature reported by `Win32_OptionalFeature` or a
@@ -1019,6 +1059,15 @@ pub struct OptionalFeatureInfo {
 /// Read-only source of Windows Optional Features.
 pub trait OptionalFeatureSource: Send + Sync {
     fn features(&self) -> Result<Vec<OptionalFeatureInfo>, ProviderError>;
+    fn features_cancellable(
+        &self,
+        cancel: &crate::runner::CancellationToken,
+    ) -> Result<Vec<OptionalFeatureInfo>, ProviderError> {
+        if cancel.is_aborted() {
+            return Ok(Vec::new());
+        }
+        self.features()
+    }
 }
 
 /// One installed Windows update candidate. `removable` is the platform's
@@ -1037,6 +1086,15 @@ pub struct WindowsUpdateInfo {
 /// Read-only source of installed Windows updates.
 pub trait WindowsUpdateSource: Send + Sync {
     fn updates(&self) -> Result<Vec<WindowsUpdateInfo>, ProviderError>;
+    fn updates_cancellable(
+        &self,
+        cancel: &crate::runner::CancellationToken,
+    ) -> Result<Vec<WindowsUpdateInfo>, ProviderError> {
+        if cancel.is_aborted() {
+            return Ok(Vec::new());
+        }
+        self.updates()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
@@ -1110,13 +1168,42 @@ pub trait AppProvider: Send + Sync {
     fn name(&self) -> &'static str;
     fn discover(&self) -> Result<Vec<AppEntry>, ProviderError>;
 
+    /// Enumerate applications while observing cooperative cancellation between
+    /// items. Implementations without custom cancellation stop immediately if
+    /// `cancel` is already aborted before discovery starts.
+    fn discover_cancellable(
+        &self,
+        cancel: &crate::runner::CancellationToken,
+    ) -> Result<Vec<AppEntry>, ProviderError> {
+        if cancel.is_aborted() {
+            return Ok(Vec::new());
+        }
+        self.discover()
+    }
+
     /// A partial provider can keep readable rows while marking coverage incomplete.
     fn discover_report(&self) -> crate::model::DiscoveryReport {
-        match self.discover() {
-            Ok(apps) => crate::model::DiscoveryReport {
-                apps,
-                failures: vec![],
-            },
+        self.discover_report_cancellable(&crate::runner::CancellationToken::new())
+    }
+
+    /// Report-returning discovery that observes cooperative cancellation.
+    fn discover_report_cancellable(
+        &self,
+        cancel: &crate::runner::CancellationToken,
+    ) -> crate::model::DiscoveryReport {
+        if cancel.is_aborted() {
+            return crate::model::DiscoveryReport::cancelled();
+        }
+        match self.discover_cancellable(cancel) {
+            Ok(apps) => {
+                if cancel.is_aborted() {
+                    return crate::model::DiscoveryReport::cancelled();
+                }
+                crate::model::DiscoveryReport {
+                    apps,
+                    failures: vec![],
+                }
+            }
             Err(error) => crate::model::DiscoveryReport {
                 apps: vec![],
                 failures: vec![crate::model::ProviderFailure {

@@ -34,7 +34,13 @@ impl AppProvider for RegistryAppProvider {
         Ok(self.discover_report().apps)
     }
 
-    fn discover_report(&self) -> crate::model::DiscoveryReport {
+    fn discover_report_cancellable(
+        &self,
+        cancel: &crate::runner::CancellationToken,
+    ) -> crate::model::DiscoveryReport {
+        if cancel.is_aborted() {
+            return crate::model::DiscoveryReport::cancelled();
+        }
         let unreadable = AtomicUsize::new(0);
         const ROOTS: [(&str, RegistryHive, &str, RegistryView); 3] = [
             ("hklm", RegistryHive::Hklm, "64", RegistryView::Native64),
@@ -45,6 +51,9 @@ impl AppProvider for RegistryAppProvider {
         let root_results: Vec<Vec<AppEntry>> = ROOTS
             .par_iter()
             .map(|&(hive_tag, hive, view_tag, view)| {
+                if cancel.is_aborted() {
+                    return Vec::new();
+                }
                 let root = RegistryKey::new(hive, view, UNINSTALL_ROOT);
                 let subkeys = match self.registry.subkeys(&root) {
                     Ok(subkeys) => subkeys,
@@ -59,11 +68,14 @@ impl AppProvider for RegistryAppProvider {
                 let apps: Vec<AppEntry> = subkeys
                     .par_iter()
                     .filter_map(|subkey| {
+                        if cancel.is_aborted() {
+                            return None;
+                        }
                         let key = root.child(subkey);
                         match self.registry.values(&key) {
                             Ok(values) => {
                                 let mut app = entry_from_values(&key, &values, hive_tag, view_tag)?;
-                                if app.install_date.is_none() {
+                                if app.install_date.is_none() && !cancel.is_aborted() {
                                     app.install_date = self.registry.last_write_date(&key);
                                     app.install_date_estimated = app.install_date.is_some();
                                 }
@@ -80,6 +92,10 @@ impl AppProvider for RegistryAppProvider {
                 apps
             })
             .collect();
+
+        if cancel.is_aborted() {
+            return crate::model::DiscoveryReport::cancelled();
+        }
 
         let count = unreadable.into_inner();
         let mut report = crate::model::DiscoveryReport {

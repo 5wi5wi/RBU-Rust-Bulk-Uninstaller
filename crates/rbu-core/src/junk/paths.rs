@@ -190,6 +190,7 @@ fn walk_advanced_dirs(
     root: &Path,
     max_depth: usize,
     budget: &mut usize,
+    truncated: &mut bool,
     dirs: &mut Vec<AdvancedDir>,
 ) {
     if !is_local_drive_path(root) || fs.is_reparse_point(root) || !fs.is_dir(root) {
@@ -197,14 +198,19 @@ fn walk_advanced_dirs(
     }
     let mut stack = vec![(root.to_path_buf(), 0_usize)];
     while let Some((parent, depth)) = stack.pop() {
-        if depth >= max_depth || *budget == 0 {
+        if depth >= max_depth {
             continue;
+        }
+        if *budget == 0 {
+            *truncated = true;
+            return;
         }
         let Ok(entries) = fs.read_dir(&parent) else {
             continue;
         };
         for entry in entries {
             if *budget == 0 {
+                *truncated = true;
                 return;
             }
             *budget -= 1;
@@ -232,6 +238,7 @@ fn walk_advanced_links(
     root: &Path,
     max_depth: usize,
     budget: &mut usize,
+    truncated: &mut bool,
     links: &mut Vec<AdvancedLink>,
 ) {
     if !is_local_drive_path(root) || fs.is_reparse_point(root) || !fs.is_dir(root) {
@@ -239,14 +246,19 @@ fn walk_advanced_links(
     }
     let mut stack = vec![(root.to_path_buf(), 0_usize)];
     while let Some((parent, depth)) = stack.pop() {
-        if depth >= max_depth || *budget == 0 {
+        if depth >= max_depth {
             continue;
+        }
+        if *budget == 0 {
+            *truncated = true;
+            return;
         }
         let Ok(entries) = fs.read_dir(&parent) else {
             continue;
         };
         for entry in entries {
             if *budget == 0 {
+                *truncated = true;
                 return;
             }
             *budget -= 1;
@@ -335,102 +347,224 @@ fn shell_folder_is_app_owned(
     true
 }
 
+#[derive(Clone, Copy)]
+enum AdvancedBucket {
+    Common,
+    LocalLow,
+    StartMenu,
+    Desktop,
+    QuickLaunchDir,
+    SendToDir,
+    QuickLaunchLink,
+    SendToLink,
+    MyGames,
+    SavedGames,
+}
+
 fn collect_advanced(
     fs: &dyn FileSystem,
     shortcuts: &dyn ShortcutResolver,
     paths: &SystemPaths,
     apps: &[AppEntry],
     names: &[AppNames],
-    _failures: &mut Vec<JunkFailure>,
+    failures: &mut Vec<JunkFailure>,
     found: &mut Vec<ScannedPath>,
 ) {
-    let mut budget = ADVANCED_ENTRY_BUDGET;
-    let mut common = Vec::new();
+    let mut walks: Vec<(AdvancedBucket, PathBuf, usize)> = Vec::new();
+    let mut push_walk = |bucket: AdvancedBucket, root: PathBuf, max_depth: usize| {
+        if is_local_drive_path(&root) && !fs.is_reparse_point(&root) && fs.is_dir(&root) {
+            walks.push((bucket, root, max_depth));
+        }
+    };
     for root in [&paths.common_program_files, &paths.common_program_files_x86]
         .into_iter()
         .flatten()
     {
-        walk_advanced_dirs(fs, root, ADVANCED_COMMON_DEPTH, &mut budget, &mut common);
+        push_walk(AdvancedBucket::Common, root.clone(), ADVANCED_COMMON_DEPTH);
     }
-    let mut local_low = Vec::new();
     if let Some(root) = paths.local_low() {
-        walk_advanced_dirs(
-            fs,
-            &root,
-            ADVANCED_LOCAL_LOW_DEPTH,
-            &mut budget,
-            &mut local_low,
-        );
+        push_walk(AdvancedBucket::LocalLow, root, ADVANCED_LOCAL_LOW_DEPTH);
     }
-    let mut start_menu = Vec::new();
     for root in [&paths.start_menu_user, &paths.start_menu_common]
         .into_iter()
         .flatten()
     {
-        walk_advanced_dirs(
-            fs,
-            root,
+        push_walk(
+            AdvancedBucket::StartMenu,
+            root.clone(),
             ADVANCED_START_MENU_DEPTH,
-            &mut budget,
-            &mut start_menu,
         );
     }
-    let mut desktop = Vec::new();
     for root in [&paths.desktop_user, &paths.desktop_public]
         .into_iter()
         .flatten()
     {
-        walk_advanced_dirs(fs, root, ADVANCED_DESKTOP_DEPTH, &mut budget, &mut desktop);
+        push_walk(
+            AdvancedBucket::Desktop,
+            root.clone(),
+            ADVANCED_DESKTOP_DEPTH,
+        );
     }
-    let mut quick_launch = Vec::new();
     if let Some(root) = paths.quick_launch() {
-        walk_advanced_dirs(
-            fs,
-            &root,
+        push_walk(
+            AdvancedBucket::QuickLaunchDir,
+            root.clone(),
             ADVANCED_SHELL_DEPTH,
-            &mut budget,
-            &mut quick_launch,
         );
+        push_walk(AdvancedBucket::QuickLaunchLink, root, ADVANCED_SHELL_DEPTH);
     }
-    let mut send_to = Vec::new();
     if let Some(root) = paths.send_to() {
-        walk_advanced_dirs(fs, &root, ADVANCED_SHELL_DEPTH, &mut budget, &mut send_to);
-    }
-    let mut quick_launch_links = Vec::new();
-    if let Some(root) = paths.quick_launch() {
-        walk_advanced_links(
-            fs,
-            shortcuts,
-            &root,
+        push_walk(
+            AdvancedBucket::SendToDir,
+            root.clone(),
             ADVANCED_SHELL_DEPTH,
-            &mut budget,
-            &mut quick_launch_links,
         );
+        push_walk(AdvancedBucket::SendToLink, root, ADVANCED_SHELL_DEPTH);
     }
-    let mut send_to_links = Vec::new();
-    if let Some(root) = paths.send_to() {
-        walk_advanced_links(
-            fs,
-            shortcuts,
-            &root,
-            ADVANCED_SHELL_DEPTH,
-            &mut budget,
-            &mut send_to_links,
-        );
-    }
-    let mut my_games = Vec::new();
     if let Some(root) = paths.my_games() {
-        walk_advanced_dirs(fs, &root, ADVANCED_GAMES_DEPTH, &mut budget, &mut my_games);
+        push_walk(AdvancedBucket::MyGames, root, ADVANCED_GAMES_DEPTH);
     }
-    let mut saved_games = Vec::new();
     if let Some(root) = paths.saved_games() {
-        walk_advanced_dirs(
-            fs,
-            &root,
-            ADVANCED_GAMES_DEPTH,
-            &mut budget,
-            &mut saved_games,
-        );
+        push_walk(AdvancedBucket::SavedGames, root, ADVANCED_GAMES_DEPTH);
+    }
+
+    let mut common = Vec::new();
+    let mut local_low = Vec::new();
+    let mut start_menu = Vec::new();
+    let mut desktop = Vec::new();
+    let mut quick_launch = Vec::new();
+    let mut send_to = Vec::new();
+    let mut quick_launch_links = Vec::new();
+    let mut send_to_links = Vec::new();
+    let mut my_games = Vec::new();
+    let mut saved_games = Vec::new();
+
+    // Allocate the shared total budget fairly across active roots so one huge
+    // location (such as Start Menu) cannot silently starve later roots like
+    // My Games or Saved Games. Unused budget rolls forward to remaining roots.
+    let mut remaining_budget = ADVANCED_ENTRY_BUDGET;
+    let total_walks = walks.len();
+    for (index, (bucket, root, max_depth)) in walks.into_iter().enumerate() {
+        let remaining_walks = total_walks - index;
+        let share = remaining_budget / remaining_walks;
+        let mut root_budget = share;
+        let mut truncated = false;
+        match bucket {
+            AdvancedBucket::Common => {
+                walk_advanced_dirs(
+                    fs,
+                    &root,
+                    max_depth,
+                    &mut root_budget,
+                    &mut truncated,
+                    &mut common,
+                );
+            }
+            AdvancedBucket::LocalLow => {
+                walk_advanced_dirs(
+                    fs,
+                    &root,
+                    max_depth,
+                    &mut root_budget,
+                    &mut truncated,
+                    &mut local_low,
+                );
+            }
+            AdvancedBucket::StartMenu => {
+                walk_advanced_dirs(
+                    fs,
+                    &root,
+                    max_depth,
+                    &mut root_budget,
+                    &mut truncated,
+                    &mut start_menu,
+                );
+            }
+            AdvancedBucket::Desktop => {
+                walk_advanced_dirs(
+                    fs,
+                    &root,
+                    max_depth,
+                    &mut root_budget,
+                    &mut truncated,
+                    &mut desktop,
+                );
+            }
+            AdvancedBucket::QuickLaunchDir => {
+                walk_advanced_dirs(
+                    fs,
+                    &root,
+                    max_depth,
+                    &mut root_budget,
+                    &mut truncated,
+                    &mut quick_launch,
+                );
+            }
+            AdvancedBucket::SendToDir => {
+                walk_advanced_dirs(
+                    fs,
+                    &root,
+                    max_depth,
+                    &mut root_budget,
+                    &mut truncated,
+                    &mut send_to,
+                );
+            }
+            AdvancedBucket::QuickLaunchLink => {
+                walk_advanced_links(
+                    fs,
+                    shortcuts,
+                    &root,
+                    max_depth,
+                    &mut root_budget,
+                    &mut truncated,
+                    &mut quick_launch_links,
+                );
+            }
+            AdvancedBucket::SendToLink => {
+                walk_advanced_links(
+                    fs,
+                    shortcuts,
+                    &root,
+                    max_depth,
+                    &mut root_budget,
+                    &mut truncated,
+                    &mut send_to_links,
+                );
+            }
+            AdvancedBucket::MyGames => {
+                walk_advanced_dirs(
+                    fs,
+                    &root,
+                    max_depth,
+                    &mut root_budget,
+                    &mut truncated,
+                    &mut my_games,
+                );
+            }
+            AdvancedBucket::SavedGames => {
+                walk_advanced_dirs(
+                    fs,
+                    &root,
+                    max_depth,
+                    &mut root_budget,
+                    &mut truncated,
+                    &mut saved_games,
+                );
+            }
+        }
+        let consumed = share.saturating_sub(root_budget);
+        remaining_budget = remaining_budget.saturating_sub(consumed);
+        if truncated {
+            failures.push(JunkFailure::warning(
+                "Advanced files",
+                root.display().to_string(),
+                ScanWarningReason::Other,
+                format!(
+                    "Advanced scan entry limit ({ADVANCED_ENTRY_BUDGET} total) reached; results for this location may be incomplete."
+                ),
+            ));
+        }
     }
 
     for (app_index, app) in apps.iter().enumerate() {
@@ -1576,5 +1710,64 @@ mod tests {
         assert!(found.iter().any(
             |candidate| candidate.kind == JunkKind::DesktopFolder && candidate.path == shallow
         ));
+    }
+
+    #[test]
+    fn v23_large_start_menu_keeps_budget_bound_scans_game_roots_and_reports_incomplete() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let paths = SystemPaths::for_test(temp.path());
+        let start_menu = paths.start_menu_user.as_ref().unwrap();
+        let my_games = paths.my_games().unwrap();
+        let saved_games = paths.saved_games().unwrap();
+
+        let mut fs = InMemoryFileSystem::new()
+            .with_dir(start_menu)
+            .with_dir(&my_games)
+            .with_dir(&saved_games);
+        for index in 0..(ADVANCED_ENTRY_BUDGET + 250) {
+            fs = fs.with_dir(start_menu.join(format!("Filler-{index:05}")));
+        }
+        let my_games_target = my_games.join("Acme Editor");
+        let saved_games_target = saved_games.join("Acme Editor");
+        fs = fs.with_dir(&my_games_target).with_dir(&saved_games_target);
+
+        let apps = vec![app()];
+        let mut failures = Vec::new();
+        let found = collect(
+            &fs,
+            &NoShortcuts,
+            &paths,
+            &apps,
+            &mut failures,
+            JunkScanDepth::Advanced,
+        );
+
+        assert!(
+            found.iter().any(|candidate| {
+                candidate.kind == JunkKind::GameDataDirectory && candidate.path == my_games_target
+            }),
+            "My Games must still be scanned when Start Menu exceeds its share"
+        );
+        assert!(
+            found.iter().any(|candidate| {
+                candidate.kind == JunkKind::GameDataDirectory
+                    && candidate.path == saved_games_target
+            }),
+            "Saved Games must still be scanned when Start Menu exceeds its share"
+        );
+        assert!(
+            failures.iter().any(|failure| {
+                failure.label == start_menu.display().to_string()
+                    && failure.message.contains("incomplete")
+            }),
+            "truncated Start Menu must record an incomplete-scan warning: {failures:?}"
+        );
+        assert!(
+            !failures.iter().any(|failure| {
+                failure.label == my_games.display().to_string()
+                    || failure.label == saved_games.display().to_string()
+            }),
+            "fully scanned game roots must not be marked incomplete: {failures:?}"
+        );
     }
 }

@@ -945,6 +945,7 @@ mod tests {
         use std::collections::BTreeSet;
 
         let report = CleanupReport {
+            recovery_notice: None,
             results: vec![CleanupResult {
                 candidate_id: "junk:1".into(),
                 kind: JunkKind::InstallDirectory,
@@ -992,6 +993,7 @@ mod tests {
         use std::collections::BTreeSet;
 
         let report = |quarantine: Option<&str>| CleanupReport {
+            recovery_notice: None,
             results: vec![CleanupResult {
                 candidate_id: "junk:1".into(),
                 kind: JunkKind::InstallDirectory,
@@ -1090,6 +1092,7 @@ mod tests {
             message: "done".into(),
         };
         let report = CleanupReport {
+            recovery_notice: None,
             results: vec![
                 result("a", CleanupStatus::Cleaned),
                 result("b", CleanupStatus::Recycled),
@@ -1166,6 +1169,7 @@ mod tests {
             wizard.on_leftovers(vec![candidate.clone()], Vec::new());
             wizard.on_cleanup(
                 CleanupReport {
+                    recovery_notice: None,
                     results: vec![CleanupResult {
                         candidate_id: "junk:locked".into(),
                         kind: JunkKind::InstallDirectory,
@@ -1428,6 +1432,7 @@ mod tests {
         for backup in [Some(dir.path().to_path_buf()), None] {
             let mut wizard = WizardState::default();
             wizard.cleanup = Some(CleanupReport {
+                recovery_notice: None,
                 results: Vec::new(),
                 backup_directory: backup.clone(),
                 aborted: false,
@@ -1459,6 +1464,7 @@ mod tests {
 
         let mut wizard = WizardState::default();
         wizard.cleanup = Some(CleanupReport {
+            recovery_notice: None,
             results: vec![CleanupResult {
                 candidate_id: "junk:locked".into(),
                 kind: JunkKind::InstallDirectory,

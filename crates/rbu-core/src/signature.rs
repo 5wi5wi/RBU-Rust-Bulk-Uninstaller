@@ -20,13 +20,28 @@ impl SignatureVerification {
     /// Verify every entry in parallel. Entries without a resolvable, existing
     /// executable stay `Unchecked`.
     pub fn apply(&self, apps: &mut [AppEntry]) {
+        self.apply_cancellable(apps, &crate::runner::CancellationToken::new());
+    }
+
+    /// Verify entries in parallel while observing cooperative cancellation.
+    pub fn apply_cancellable(
+        &self,
+        apps: &mut [AppEntry],
+        cancel: &crate::runner::CancellationToken,
+    ) {
         apps.par_iter_mut().for_each(|app| {
+            if cancel.is_aborted() {
+                return;
+            }
             let Some(command) = app.uninstaller_command() else {
                 return;
             };
             let Some(path) = resolve_executable(command, self.fs.as_ref()) else {
                 return;
             };
+            if cancel.is_aborted() {
+                return;
+            }
             app.apply_signature_info(self.verifier.verify_detailed(&path));
         });
     }

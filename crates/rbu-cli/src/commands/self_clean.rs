@@ -26,22 +26,24 @@ pub fn run(args: SelfCleanArgs, context: &Context) -> Result<ExitStatus, Command
         Some(context.registry_writer.as_ref()),
     );
     render(&report, args.json)?;
-    Ok(if report.has_failures() {
-        ExitStatus::Partial
-    } else {
-        ExitStatus::Success
-    })
+    Ok(status_for(&report))
+}
+
+fn status_for(report: &SelfCleanReport) -> ExitStatus {
+    ExitStatus::for_actions(report.removed, report.failed)
 }
 
 fn validate(args: &SelfCleanArgs) -> Result<CleanupMode, CommandError> {
     if args.all && args.cache_only {
-        return Err(CommandError::usage(
+        return Err(CommandError::usage_json(
             "--all and --cache-only cannot be combined",
+            args.json,
         ));
     }
     if args.all && !args.yes && !args.dry_run {
-        return Err(CommandError::usage(
+        return Err(CommandError::usage_json(
             "--all deletes RBU user data; pass --yes or preview with --dry-run",
+            args.json,
         ));
     }
     if args.all {
@@ -107,9 +109,11 @@ fn category_label(category: rbu_core::FootprintCategory) -> &'static str {
 
 #[cfg(test)]
 mod tests {
-    use super::validate;
+    use super::{status_for, validate};
     use crate::cli::SelfCleanArgs;
-    use rbu_core::CleanupMode;
+    use crate::exit::ExitStatus;
+    use rbu_core::footprint::CleanupEntry;
+    use rbu_core::{CleanupMode, FootprintCategory, SelfCleanReport};
 
     fn args(cache_only: bool, all: bool, dry_run: bool, yes: bool) -> SelfCleanArgs {
         SelfCleanArgs {
@@ -126,6 +130,62 @@ mod tests {
         assert!(validate(&args(false, true, false, false)).is_err());
         assert!(validate(&args(false, true, false, true)).is_ok());
         assert!(validate(&args(false, true, true, false)).is_ok());
+    }
+
+    #[test]
+    fn exit_status_distinguishes_total_failure_mixed_and_success() {
+        let entry = |removed: bool, error: Option<&str>| CleanupEntry {
+            path: std::path::PathBuf::from(r"C:\rbu\state.json"),
+            category: FootprintCategory::UserData,
+            existed: true,
+            removed,
+            error: error.map(str::to_owned),
+        };
+        let report = |entries: Vec<CleanupEntry>| {
+            let removed = entries.iter().filter(|entry| entry.removed).count();
+            let failed = entries.iter().filter(|entry| entry.error.is_some()).count();
+            SelfCleanReport {
+                mode: CleanupMode::All,
+                dry_run: false,
+                entries,
+                removed,
+                failed,
+            }
+        };
+        assert_eq!(status_for(&report(vec![])), ExitStatus::Success);
+        assert_eq!(
+            status_for(&report(vec![entry(true, None)])),
+            ExitStatus::Success
+        );
+        assert_eq!(
+            status_for(&report(vec![entry(false, None)])),
+            ExitStatus::Success,
+            "a preserved entry without an error is not a failure"
+        );
+        assert_eq!(
+            status_for(&report(vec![entry(false, Some("denied"))])),
+            ExitStatus::Failure
+        );
+        assert_eq!(
+            status_for(&report(vec![
+                entry(true, None),
+                entry(false, Some("denied"))
+            ])),
+            ExitStatus::Partial
+        );
+    }
+
+    #[test]
+    fn validation_errors_keep_json_mode() {
+        let mut conflicting = args(false, true, false, true);
+        conflicting.cache_only = true;
+        conflicting.json = true;
+        let error = validate(&conflicting).unwrap_err();
+        assert!(error.usage && error.json, "{error:?}");
+        let mut unconfirmed = args(false, true, false, false);
+        unconfirmed.json = true;
+        let error = validate(&unconfirmed).unwrap_err();
+        assert!(error.usage && error.json, "{error:?}");
     }
 
     #[test]

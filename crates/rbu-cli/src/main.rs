@@ -61,20 +61,22 @@ fn main() -> ExitCode {
             let _ =
                 output::print_text(&format!("{}\n", serde_json::json!({"error":error.message})));
         } else {
-            eprintln!("error: {}", error.message);
+            output::diagnostic(format_args!("error: {}", error.message));
         }
         return ExitCode::from(ExitStatus::Usage.code());
     }
     let context = Context::new(cli.verify_signatures).with_revocation(cli.verify_revocation);
     for (folder, error) in &context.known_folder_failures {
-        eprintln!(
+        output::diagnostic(format_args!(
             "warning: could not resolve {:?} known folder: {}",
             folder, error.message
-        );
+        ));
     }
 
     if std::io::stdin().is_terminal() && scans_recursive_portable(&cli.command) {
-        eprintln!("Scanning portable folders… press Enter or type q to cancel.");
+        output::diagnostic(format_args!(
+            "Scanning portable folders… press Enter or type q to cancel."
+        ));
         let token = context.scan_cancel();
         std::thread::spawn(move || {
             crate::context::watch_lines_for_cancel(std::io::stdin().lock(), token);
@@ -88,7 +90,7 @@ fn main() -> ExitCode {
                 let text = format!("{}\n", serde_json::json!({ "error": error.message }));
                 let _ = output::print_text(&text);
             } else {
-                eprintln!("error: {}", error.message);
+                output::diagnostic(format_args!("error: {}", error.message));
             }
             if error.usage {
                 ExitCode::from(ExitStatus::Usage.code())

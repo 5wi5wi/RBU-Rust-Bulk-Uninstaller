@@ -14,8 +14,9 @@ pub fn run(args: ListArgs, context: &Context) -> Result<ExitStatus, CommandError
     // Filtering by signature status is only honest when verification ran, and
     // failing before discovery keeps the usage error cheap and deterministic.
     if args.unsigned_only && !context.verifies_signatures() {
-        return Err(CommandError::usage(
+        return Err(CommandError::usage_json(
             "--unsigned-only requires --verify-signatures (without it every signature stays unchecked)",
+            args.json,
         ));
     }
 
@@ -32,7 +33,10 @@ pub fn run(args: ListArgs, context: &Context) -> Result<ExitStatus, CommandError
         return Err(CommandError::fatal("Scan cancelled.", args.json));
     }
     for failure in &report.failures {
-        eprintln!("warning: {}: {}", failure.provider, failure.message);
+        output::diagnostic(format_args!(
+            "warning: {}: {}",
+            failure.provider, failure.message
+        ));
     }
 
     let query = args

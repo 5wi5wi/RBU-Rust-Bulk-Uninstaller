@@ -13,7 +13,7 @@ use crate::ports::{AppProvider, RegistryKey, RegistryReader, RegistryValue, Regi
 use crate::util::{normalize_name_key, normalize_path_key, stable_id};
 
 use super::game_registry::{
-    leaf_name, path_value, scan, size_bytes, string_value, view_tag, GameRoot,
+    leaf_name, path_value, scan_cancellable, size_bytes, string_value, view_tag, GameRoot,
 };
 
 const EA_GAMES: &str = r"Software\EA Games";
@@ -64,10 +64,20 @@ impl AppProvider for EaAppProvider {
     }
 
     fn discover(&self) -> Result<Vec<AppEntry>, ProviderError> {
+        self.discover_cancellable(&crate::runner::CancellationToken::new())
+    }
+
+    fn discover_cancellable(
+        &self,
+        cancel: &crate::runner::CancellationToken,
+    ) -> Result<Vec<AppEntry>, ProviderError> {
         let mut seen_ids = HashSet::new();
         let mut seen_titles = HashSet::new();
         let mut apps = Vec::new();
-        for (key, values) in scan(self.registry.as_ref(), "ea", &ROOTS)? {
+        for (key, values) in scan_cancellable(self.registry.as_ref(), "ea", &ROOTS, cancel)? {
+            if cancel.is_aborted() {
+                return Ok(Vec::new());
+            }
             let Some(app) = entry(&key, &values) else {
                 continue;
             };

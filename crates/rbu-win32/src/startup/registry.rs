@@ -108,35 +108,22 @@ impl RegistryStartup {
         )
     }
 
+    pub(super) fn validate(&self, entry: &StartupEntry) -> Result<(), StartupError> {
+        matching_raw(entry).map(|_| ())
+    }
+
     /// Capture the current value into `dir/entry.reg` without deleting it.
     pub(super) fn capture(
         &self,
         entry: &StartupEntry,
         dir: &std::path::Path,
     ) -> Result<(), StartupError> {
-        let location = location_for(entry).ok_or_else(|| {
-            StartupError::new(
-                -1,
-                format!("unknown registry startup location: {}", entry.location),
-            )
-        })?;
+        let (location, raw) = matching_raw(entry)?;
         let path = if entry.enabled {
             location.key_path
         } else {
             quarantine_path(entry.source)
         };
-        let raw = read_raw_value(location.hive, location.view, path, &entry.name)
-            .map_err(startup_error)?
-            .ok_or_else(|| StartupError::new(0, "Startup value no longer exists."))?;
-        let value = RegistryValue::from_raw("", raw.kind.0, &raw.bytes);
-        if value.as_str() != Some(entry.command.as_str())
-            || entry.name.chars().any(char::is_control)
-        {
-            return Err(StartupError::new(
-                0,
-                "Startup value changed or cannot be backed up. Rescan before removing it.",
-            ));
-        }
         let hive = match location.hive {
             RegistryHive::Hklm => "HKEY_LOCAL_MACHINE",
             RegistryHive::Hkcu => "HKEY_CURRENT_USER",
@@ -176,32 +163,12 @@ impl RegistryStartup {
         entry: &StartupEntry,
         backup_root: &std::path::Path,
     ) -> Result<(), StartupError> {
-        let location = location_for(entry).ok_or_else(|| {
-            StartupError::new(
-                -1,
-                format!("unknown registry startup location: {}", entry.location),
-            )
-        })?;
+        let (location, raw) = matching_raw(entry)?;
         let path = if entry.enabled {
             location.key_path
         } else {
             quarantine_path(entry.source)
         };
-        let read = || {
-            read_raw_value(location.hive, location.view, path, &entry.name)
-                .map_err(startup_error)?
-                .ok_or_else(|| StartupError::new(0, "Startup value no longer exists."))
-        };
-        let raw = read()?;
-        let value = RegistryValue::from_raw("", raw.kind.0, &raw.bytes);
-        if value.as_str() != Some(entry.command.as_str())
-            || entry.name.chars().any(char::is_control)
-        {
-            return Err(StartupError::new(
-                0,
-                "Startup value changed or cannot be backed up. Rescan before removing it.",
-            ));
-        }
         let hive = match location.hive {
             RegistryHive::Hklm => "HKEY_LOCAL_MACHINE",
             RegistryHive::Hkcu => "HKEY_CURRENT_USER",
@@ -249,6 +216,31 @@ impl RegistryStartup {
         }
         Ok(())
     }
+}
+
+fn matching_raw(entry: &StartupEntry) -> Result<(Location, RawRegistryValue), StartupError> {
+    let location = location_for(entry).ok_or_else(|| {
+        StartupError::new(
+            -1,
+            format!("unknown registry startup location: {}", entry.location),
+        )
+    })?;
+    let path = if entry.enabled {
+        location.key_path
+    } else {
+        quarantine_path(entry.source)
+    };
+    let raw = read_raw_value(location.hive, location.view, path, &entry.name)
+        .map_err(startup_error)?
+        .ok_or_else(|| StartupError::new(0, "Startup value no longer exists."))?;
+    let value = RegistryValue::from_raw("", raw.kind.0, &raw.bytes);
+    if value.as_str() != Some(entry.command.as_str()) || entry.name.chars().any(char::is_control) {
+        return Err(StartupError::new(
+            0,
+            "Startup value changed or cannot be backed up. Rescan before removing it.",
+        ));
+    }
+    Ok((location, raw))
 }
 
 fn registry_failure_reason(error: &RegistryError) -> ScanWarningReason {
@@ -323,6 +315,35 @@ fn locations() -> [Location; 6] {
             label: r"HKCU64\Software\Microsoft\Windows\CurrentVersion\RunOnce",
         },
     ]
+}
+
+/// The manifest label identifies the original Run/RunOnce registration even
+/// when disabled. Its verified entry.txt digest also binds the enabled bit.
+pub(crate) fn expected_startup_key(
+    backup: &rbu_core::quarantine::StartupBackupRef,
+) -> Result<RegistryKey, String> {
+    let loc = locations()
+        .into_iter()
+        .find(|l| l.label == backup.location)
+        .ok_or("Unknown registry startup location")?;
+    let info = backup
+        .files
+        .iter()
+        .find(|f| f.file == "entry.txt")
+        .ok_or("Missing startup metadata")?;
+    let enabled = [true, false]
+        .into_iter()
+        .find(|enabled| {
+            let header = super::backup::entry_header(&backup.name, loc.label, loc.source, *enabled);
+            rbu_core::update::sha256_bytes(header.as_bytes()) == info.sha256
+        })
+        .ok_or("Startup metadata differs from manifest")?;
+    let path = if enabled {
+        loc.key_path
+    } else {
+        quarantine_path(loc.source)
+    };
+    Ok(RegistryKey::new(loc.hive, loc.view, path))
 }
 
 fn location_for(entry: &StartupEntry) -> Option<Location> {

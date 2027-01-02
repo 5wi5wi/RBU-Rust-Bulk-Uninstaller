@@ -135,14 +135,28 @@ impl Win32OptionalFeatures {
 
 impl OptionalFeatureSource for Win32OptionalFeatures {
     fn features(&self) -> Result<Vec<OptionalFeatureInfo>, ProviderError> {
+        self.features_cancellable(&rbu_core::runner::CancellationToken::new())
+    }
+
+    fn features_cancellable(
+        &self,
+        cancel: &rbu_core::runner::CancellationToken,
+    ) -> Result<Vec<OptionalFeatureInfo>, ProviderError> {
+        if cancel.is_aborted() {
+            return Ok(Vec::new());
+        }
         if let Some(features) = cached_features() {
             return Ok(features);
         }
         static BUSY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-        let features = bounded_query(&BUSY, QUERY_TIMEOUT, |deadline| {
+        let token = cancel.clone();
+        let features = bounded_query(&BUSY, QUERY_TIMEOUT, move |deadline| {
             let _guard = com::init_mta().map_err(|e| ProviderError::new("windows-feature", e))?;
-            query_optional_features(deadline)
+            query_optional_features(deadline, &token)
         })?;
+        if cancel.is_aborted() {
+            return Ok(Vec::new());
+        }
         cache_features(features.clone());
         Ok(features)
     }
@@ -221,13 +235,19 @@ fn cache_features(features: Vec<OptionalFeatureInfo>) {
     });
 }
 
-fn query_optional_features(deadline: Instant) -> Result<Vec<OptionalFeatureInfo>, ProviderError> {
+fn query_optional_features(
+    deadline: Instant,
+    cancel: &rbu_core::runner::CancellationToken,
+) -> Result<Vec<OptionalFeatureInfo>, ProviderError> {
     // SAFETY: standard in-proc COM activation of the documented WMI locator
     // class; no outer interface is supplied and the returned IUnknown is owned.
     let locator_unknown: IUnknown =
         unsafe { CoCreateInstance(&WBEM_LOCATOR_CLSID, None::<&IUnknown>, CLSCTX_INPROC_SERVER) }
             .map_err(|error| ProviderError::new("windows-feature", error.message()))?;
     let locator_unknown_raw = OwnedCom(locator_unknown.into_raw());
+    if cancel.is_aborted() {
+        return Ok(Vec::new());
+    }
     remaining(deadline)?;
     let mut locator_raw = std::ptr::null_mut();
     // SAFETY: `locator_unknown_raw` is a live COM IUnknown pointer; we must
@@ -243,6 +263,9 @@ fn query_optional_features(deadline: Instant) -> Result<Vec<OptionalFeatureInfo>
     let locator = OwnedCom(locator_raw);
 
     let namespace = BSTR::from(r"ROOT\CIMV2");
+    if cancel.is_aborted() {
+        return Ok(Vec::new());
+    }
     remaining(deadline)?;
     let mut services = std::ptr::null_mut();
     // SAFETY: `locator` is a live IWbemLocator obtained via QueryInterface; all
@@ -265,6 +288,9 @@ fn query_optional_features(deadline: Instant) -> Result<Vec<OptionalFeatureInfo>
         return Err(wmi_error("ConnectServer", hr));
     }
     let services = OwnedCom(services);
+    if cancel.is_aborted() {
+        return Ok(Vec::new());
+    }
     remaining(deadline)?;
     // SAFETY: `services` is a live interface pointer; ManuallyDrop borrows it
     // only for CoSetProxyBlanket, and OwnedCom retains the single ownership.
@@ -286,6 +312,9 @@ fn query_optional_features(deadline: Instant) -> Result<Vec<OptionalFeatureInfo>
     .map_err(|error| ProviderError::new("windows-feature", error.message()))?;
 
     let language = BSTR::from("WQL");
+    if cancel.is_aborted() {
+        return Ok(Vec::new());
+    }
     remaining(deadline)?;
     let query = BSTR::from("SELECT Name, Caption, InstallState FROM Win32_OptionalFeature");
     let mut enumerator = std::ptr::null_mut();
@@ -310,6 +339,9 @@ fn query_optional_features(deadline: Instant) -> Result<Vec<OptionalFeatureInfo>
 
     let mut features = Vec::new();
     loop {
+        if cancel.is_aborted() {
+            return Ok(Vec::new());
+        }
         let wait_ms = remaining(deadline)?
             .as_millis()
             .clamp(1, NEXT_TIMEOUT_MS as u128) as i32;
@@ -322,6 +354,9 @@ fn query_optional_features(deadline: Instant) -> Result<Vec<OptionalFeatureInfo>
             ((*vtable).next)(enumerator.0, wait_ms, 1, &mut object, &mut returned)
         };
         let object = OwnedCom(object);
+        if cancel.is_aborted() {
+            return Ok(Vec::new());
+        }
         remaining(deadline)?;
         if failed(hr) {
             return Err(wmi_error("Next", hr));
@@ -341,9 +376,15 @@ fn query_optional_features(deadline: Instant) -> Result<Vec<OptionalFeatureInfo>
         let Some(name) = read_property(object.0, "Name")? else {
             continue;
         };
+        if cancel.is_aborted() {
+            return Ok(Vec::new());
+        }
         remaining(deadline)?;
         let state = read_property(object.0, "InstallState")?
             .and_then(|value| value.trim().parse::<i32>().ok());
+        if cancel.is_aborted() {
+            return Ok(Vec::new());
+        }
         remaining(deadline)?;
         features.push(OptionalFeatureInfo {
             name,
@@ -398,6 +439,16 @@ fn wmi_error(operation: &str, hr: i32) -> ProviderError {
         "windows-feature",
         format!("WMI {operation} failed with HRESULT 0x{:08X}", hr as u32),
     )
+}
+
+#[test]
+fn v22_cancel_before_native_optional_features_enumeration() {
+    let token = rbu_core::runner::CancellationToken::new();
+    token.abort();
+    assert!(Win32OptionalFeatures::new()
+        .features_cancellable(&token)
+        .unwrap()
+        .is_empty());
 }
 
 #[cfg(test)]

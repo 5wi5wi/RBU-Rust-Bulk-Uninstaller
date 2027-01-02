@@ -65,10 +65,21 @@ impl InstallerHeuristics {
     }
 
     pub fn apply_all(&self, apps: &mut [AppEntry]) {
+        self.apply_all_cancellable(apps, &crate::runner::CancellationToken::new());
+    }
+
+    pub fn apply_all_cancellable(
+        &self,
+        apps: &mut [AppEntry],
+        cancel: &crate::runner::CancellationToken,
+    ) {
+        if cancel.is_aborted() {
+            return;
+        }
         let pending: Vec<Pending> = apps
             .par_iter()
             .map(|app| {
-                if app.installer_type != InstallerType::Unknown {
+                if cancel.is_aborted() || app.installer_type != InstallerType::Unknown {
                     return Pending::Resolved(app.installer_type);
                 }
                 if let Some(installer_type) = quirks::source_installer_type(app.source) {
@@ -89,10 +100,16 @@ impl InstallerHeuristics {
                 Pending::Inspect { commands, keys }
             })
             .collect();
+        if cancel.is_aborted() {
+            return;
+        }
 
         let mut scan_paths: Vec<(String, PathBuf)> = Vec::new();
         let mut seen: HashSet<&str> = HashSet::new();
         for pending in &pending {
+            if cancel.is_aborted() {
+                return;
+            }
             let Pending::Inspect { commands, keys } = pending else {
                 continue;
             };
@@ -105,10 +122,21 @@ impl InstallerHeuristics {
 
         let markers: HashMap<String, Vec<&'static str>> = scan_paths
             .par_iter()
-            .map(|(key, program)| (key.clone(), self.scan_markers(program)))
+            .filter_map(|(key, program)| {
+                if cancel.is_aborted() {
+                    return None;
+                }
+                Some((key.clone(), self.scan_markers(program)))
+            })
             .collect();
+        if cancel.is_aborted() {
+            return;
+        }
 
         apps.par_iter_mut().zip(pending).for_each(|(app, pending)| {
+            if cancel.is_aborted() {
+                return;
+            }
             let mut pre_parsed = None;
             if app.installer_type == InstallerType::Unknown {
                 app.installer_type = match pending {

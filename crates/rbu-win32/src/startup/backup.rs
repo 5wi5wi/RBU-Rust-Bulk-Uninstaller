@@ -46,6 +46,18 @@ pub(super) fn utf16(text: &str) -> Vec<u8> {
         .collect()
 }
 
+pub(super) fn entry_header(
+    name: &str,
+    location: &str,
+    source: rbu_core::StartupSource,
+    enabled: bool,
+) -> String {
+    format!(
+        "Name: {name}\nLocation: {location}\nSource: {}\nEnabled: {enabled}\n",
+        source.label()
+    )
+}
+
 pub(super) fn save(
     root: &Path,
     entry: &StartupEntry,
@@ -96,13 +108,8 @@ pub(super) fn save_to(
         .create_new(true)
         .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
         .open(dir.join("entry.txt"))?;
-    writeln!(
-        info,
-        "Name: {}\nLocation: {}\nSource: {}\nEnabled: {}",
-        entry.name,
-        entry.location,
-        entry.source.label(),
-        entry.enabled
+    info.write_all(
+        entry_header(&entry.name, &entry.location, entry.source, entry.enabled).as_bytes(),
     )?;
     if entry.source == rbu_core::StartupSource::StartupFolder {
         writeln!(

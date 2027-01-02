@@ -169,6 +169,9 @@ struct HistoryFile {
 pub struct HistoryLoad {
     pub entries: Vec<UninstallHistoryEntry>,
     pub warning: Option<String>,
+    /// True only for malformed history JSON that explicit recovery may
+    /// preserve and replace. Newer schemas and unreadable files must not reset.
+    pub recoverable: bool,
 }
 
 /// `%APPDATA%\rbu\uninstall-history.json`, beside `gui-state.json`.
@@ -271,12 +274,53 @@ fn counted(count: usize, singular: &str, plural: &str) -> String {
     format!("{count} {}", if count == 1 { singular } else { plural })
 }
 
-/// Validate and summarize one batch. Returns `None` when the manifest is
-/// missing, tampered with, or not a valid version-1 batch, so the caller offers
-/// no restore action for it.
-pub fn inspect_quarantine_batch(directory: &Path, lang: UiLanguage) -> Option<QuarantineBatch> {
+/// Why a quarantine pointer recorded in History has no usable batch summary.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum QuarantineUnavailable {
+    /// The recorded batch folder no longer exists.
+    Missing,
+    /// The folder or manifest cannot be read by this session, for example an
+    /// administrator-only machine recovery batch viewed unelevated.
+    Inaccessible,
+    /// The folder exists and is readable, but its manifest is absent, edited,
+    /// or otherwise invalid.
+    Invalid,
+}
+
+/// Worker-validated quarantine states for the History modal, keyed by row.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct QuarantineCache {
+    pub batches: BTreeMap<usize, QuarantineBatch>,
+    pub unavailable: BTreeMap<usize, QuarantineUnavailable>,
+}
+
+fn unavailable_reason(error: &rbu_core::quarantine::QuarantineError) -> QuarantineUnavailable {
+    match error {
+        rbu_core::quarantine::QuarantineError::Io(error)
+            if error.kind() == io::ErrorKind::PermissionDenied =>
+        {
+            QuarantineUnavailable::Inaccessible
+        }
+        _ => QuarantineUnavailable::Invalid,
+    }
+}
+
+/// Validate and summarize one batch, distinguishing a missing folder from an
+/// inaccessible or invalid one.
+pub fn inspect_quarantine_batch_status(
+    directory: &Path,
+    lang: UiLanguage,
+) -> Result<QuarantineBatch, QuarantineUnavailable> {
     use rbu_core::quarantine::{load_manifest, QuarantineDisposition, QuarantineEntryKind};
-    let manifest = load_manifest(directory).ok()?;
+    match fs::metadata(directory) {
+        Ok(metadata) if metadata.is_dir() => {}
+        Ok(_) => return Err(QuarantineUnavailable::Invalid),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            return Err(QuarantineUnavailable::Missing)
+        }
+        Err(_) => return Err(QuarantineUnavailable::Inaccessible),
+    }
+    let manifest = load_manifest(directory).map_err(|error| unavailable_reason(&error))?;
     let mut files = 0usize;
     let mut folders = 0usize;
     let mut recycle_bin = 0usize;
@@ -337,7 +381,7 @@ pub fn inspect_quarantine_batch(directory: &Path, lang: UiLanguage) -> Option<Qu
     } else {
         parts.push(crate::state::view_model::format_size(Some(bytes)));
     }
-    Some(QuarantineBatch {
+    Ok(QuarantineBatch {
         state: manifest.computed_state(),
         integrity: manifest.integrity,
         directory: directory.to_path_buf(),
@@ -352,25 +396,36 @@ pub fn inspect_quarantine_batch(directory: &Path, lang: UiLanguage) -> Option<Qu
     })
 }
 
-/// Quarantine summaries for the History modal, keyed by history index. Runs on
-/// the worker thread beside [`inspect_backup_folder`].
-pub fn quarantine_cache(
-    entries: &[UninstallHistoryEntry],
-    lang: UiLanguage,
-) -> BTreeMap<usize, QuarantineBatch> {
-    let mut snapshot = BTreeMap::new();
-    entries
-        .iter()
-        .enumerate()
-        .filter_map(|(index, entry)| {
-            let directory = entry.quarantine_dir.as_deref()?;
-            snapshot
-                .entry(directory)
-                .or_insert_with(|| inspect_quarantine_batch(directory, lang))
-                .clone()
-                .map(|batch| (index, batch))
-        })
-        .collect()
+/// Validate and summarize one batch. Returns `None` when the manifest is
+/// missing, tampered with, or not a valid version-1 batch, so the caller offers
+/// no restore action for it.
+pub fn inspect_quarantine_batch(directory: &Path, lang: UiLanguage) -> Option<QuarantineBatch> {
+    inspect_quarantine_batch_status(directory, lang).ok()
+}
+
+/// Quarantine summaries and unavailable reasons for the History modal, keyed
+/// by history index. Runs on the worker thread beside
+/// [`inspect_backup_folder`].
+pub fn quarantine_cache(entries: &[UninstallHistoryEntry], lang: UiLanguage) -> QuarantineCache {
+    let mut cache = QuarantineCache::default();
+    let mut seen: BTreeMap<&Path, Result<QuarantineBatch, QuarantineUnavailable>> = BTreeMap::new();
+    for (index, entry) in entries.iter().enumerate() {
+        let Some(directory) = entry.quarantine_dir.as_deref() else {
+            continue;
+        };
+        let status = seen
+            .entry(directory)
+            .or_insert_with(|| inspect_quarantine_batch_status(directory, lang));
+        match status {
+            Ok(batch) => {
+                cache.batches.insert(index, batch.clone());
+            }
+            Err(reason) => {
+                cache.unavailable.insert(index, *reason);
+            }
+        }
+    }
+    cache
 }
 
 /// `.reg` files under `directory`, sorted by file name and capped at
@@ -443,6 +498,7 @@ pub fn load_history_with_elevation(
             return HistoryLoad {
                 entries: Vec::new(),
                 warning: None,
+                recoverable: false,
             };
         }
         Err(error) => {
@@ -453,12 +509,14 @@ pub fn load_history_with_elevation(
                     TextKey::HistoryStateCouldNotReadUninstallHistory,
                     &error.to_string(),
                 )),
+                recoverable: false,
             };
         }
     };
     match serde_json::from_str::<HistoryFile>(&text) {
         Ok(mut file) => {
-            let warning = (file.version > HISTORY_VERSION).then(|| {
+            let newer = file.version > HISTORY_VERSION;
+            let warning = newer.then(|| {
                 i18n::fill(
                     lang,
                     TextKey::HistoryStateUninstallHistoryVersionIsNewerThanSupported,
@@ -468,13 +526,14 @@ pub fn load_history_with_elevation(
                     ],
                 )
             });
-            if file.version > HISTORY_VERSION {
+            if newer {
                 file.entries.clear();
             }
             file.entries.truncate(HISTORY_LIMIT);
             HistoryLoad {
                 entries: file.entries,
                 warning,
+                recoverable: false,
             }
         }
         Err(error) => HistoryLoad {
@@ -484,6 +543,7 @@ pub fn load_history_with_elevation(
                 TextKey::HistoryStateCouldNotParseUninstallHistory,
                 &error.to_string(),
             )),
+            recoverable: true,
         },
     }
 }
@@ -520,6 +580,7 @@ pub struct UninstallHistory {
     path: PathBuf,
     entries: Vec<UninstallHistoryEntry>,
     warning: Option<String>,
+    recoverable: bool,
     elevation: Arc<dyn ElevationService>,
     /// Bumped whenever `entries` changes, so derived views can cache.
     generation: u64,
@@ -575,6 +636,7 @@ impl UninstallHistory {
             path,
             entries: loaded.entries,
             warning: loaded.warning,
+            recoverable: loaded.recoverable,
             elevation,
             generation: 0,
         }
@@ -593,6 +655,11 @@ impl UninstallHistory {
     /// Setup warning (unreadable, malformed, or newer-than-supported file).
     pub fn warning(&self) -> Option<&str> {
         self.warning.as_deref()
+    }
+
+    /// Whether explicit recovery may preserve and replace the malformed file.
+    pub fn recoverable(&self) -> bool {
+        self.recoverable
     }
 
     pub fn entries(&self) -> &[UninstallHistoryEntry] {
@@ -628,6 +695,7 @@ impl UninstallHistory {
         write_history(&lock, &[])?;
         self.entries.clear();
         self.warning = None;
+        self.recoverable = false;
         self.generation = self.generation.wrapping_add(1);
         Ok(backup)
     }
@@ -1837,8 +1905,11 @@ mod tests {
 
     #[test]
     fn tampered_or_missing_manifests_are_not_cached() {
-        use super::{inspect_quarantine_batch, quarantine_cache, test_fixture};
-        use rbu_core::quarantine::BatchState;
+        use super::{
+            inspect_quarantine_batch, inspect_quarantine_batch_status, quarantine_cache,
+            test_fixture, unavailable_reason, QuarantineUnavailable,
+        };
+        use rbu_core::quarantine::{BatchState, QuarantineError};
         let dir = tempfile::tempdir().unwrap();
         let bad = tempfile::tempdir().unwrap();
         let broken = test_fixture::write_batch(bad.path(), BatchState::Active);
@@ -1851,23 +1922,50 @@ mod tests {
             inspect_quarantine_batch(&broken, UiLanguage::En).is_none(),
             "an edited field breaks the integrity digest"
         );
+        assert_eq!(
+            inspect_quarantine_batch_status(&broken, UiLanguage::En),
+            Err(QuarantineUnavailable::Invalid)
+        );
 
         std::fs::remove_file(&manifest).unwrap();
         assert!(inspect_quarantine_batch(&broken, UiLanguage::En).is_none());
         assert!(inspect_quarantine_batch(&bad.path().join("missing"), UiLanguage::En).is_none());
+        let missing = bad.path().join("missing");
+        assert_eq!(
+            inspect_quarantine_batch_status(&missing, UiLanguage::En),
+            Err(QuarantineUnavailable::Missing)
+        );
+        assert_eq!(
+            unavailable_reason(&QuarantineError::Io(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "denied"
+            ))),
+            QuarantineUnavailable::Inaccessible
+        );
 
         let valid = test_fixture::write_batch(dir.path(), BatchState::Active);
         let mut first = entry("Ghost App", 1_700_000_000, 0);
         first.quarantine_dir = Some(valid);
         let mut second = entry("Broken Batch", 1_700_000_100, 0);
         second.quarantine_dir = Some(broken);
+        let mut third = entry("Missing Batch", 1_700_000_150, 0);
+        third.quarantine_dir = Some(missing);
         let legacy = entry("Legacy", 1_700_000_200, 0);
-        let cache = quarantine_cache(&[first, second, legacy], UiLanguage::En);
+        let cache = quarantine_cache(&[first, second, third, legacy], UiLanguage::En);
         assert_eq!(
-            cache.keys().copied().collect::<Vec<_>>(),
+            cache.batches.keys().copied().collect::<Vec<_>>(),
             vec![0],
             "only valid batch manifests are cached"
         );
+        assert_eq!(
+            cache.unavailable.get(&1),
+            Some(&QuarantineUnavailable::Invalid)
+        );
+        assert_eq!(
+            cache.unavailable.get(&2),
+            Some(&QuarantineUnavailable::Missing)
+        );
+        assert!(!cache.unavailable.contains_key(&3));
     }
 
     #[test]
@@ -1878,14 +1976,22 @@ mod tests {
         std::fs::write(&path, r#"{"version":999,"entries":[]}"#).unwrap();
         let mut newer = UninstallHistory::load_for_test(path.clone());
         assert!(newer.warning().is_some());
+        assert!(!newer.recoverable());
         assert!(newer.recover_corrupt().is_err());
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            r#"{"version":999,"entries":[]}"#,
+            "refusing a newer schema must not alter the file"
+        );
 
         std::fs::write(&path, b"corrupt-history").unwrap();
         let mut corrupt = UninstallHistory::load_for_test(path.clone());
         assert!(corrupt.warning().is_some());
+        assert!(corrupt.recoverable());
         let backup = corrupt.recover_corrupt().expect("recover corrupt history");
         assert_eq!(std::fs::read(&backup).unwrap(), b"corrupt-history");
         assert!(corrupt.warning().is_none());
+        assert!(!corrupt.recoverable());
 
         let mut unconfirmed = entry("Maybe Gone", 1_700_000_000, 0);
         unconfirmed.operation_id = 42;

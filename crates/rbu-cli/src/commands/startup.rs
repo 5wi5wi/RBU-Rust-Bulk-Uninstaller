@@ -50,7 +50,11 @@ fn list(args: StartupListArgs, context: &Context) -> Result<ExitStatus, CommandE
         ));
     }
     for failure in &listing.failures {
-        eprintln!("warning: {}: {}", failure.source.label(), failure.message);
+        output::diagnostic(format_args!(
+            "warning: {}: {}",
+            failure.source.label(),
+            failure.message
+        ));
     }
     text.push_str(&format!(
         "\n{} startup entr{}\n",
@@ -96,37 +100,26 @@ fn mutate(
 
     let mut batch: Option<QuarantineBatch> = None;
     let mut outcomes = Vec::new();
-    let mut failed = false;
     for entry in entries {
         let (status, message) = match enabled {
             Some(value) => match context.startup.set_enabled(&entry, value, args.dry_run) {
                 Ok(()) if args.dry_run => ("dry-run", "no change made".to_string()),
                 Ok(()) => ("ok", String::new()),
-                Err(error) => {
-                    failed = true;
-                    ("failed", startup_error_message(error))
-                }
+                Err(error) => ("failed", startup_error_message(error)),
             },
-            None if context.quarantine_store.is_none() => {
-                failed = true;
-                (
-                    "failed",
-                    "quarantine storage is unavailable; startup entry was not removed".to_owned(),
-                )
-            }
+            None if context.quarantine_store.is_none() => (
+                "failed",
+                "quarantine storage is unavailable; startup entry was not removed".to_owned(),
+            ),
             None if args.dry_run => match context.startup.delete(&entry, true) {
                 Ok(()) => ("dry-run", "no change made".to_string()),
-                Err(error) => {
-                    failed = true;
-                    ("failed", startup_error_message(error))
-                }
+                Err(error) => ("failed", startup_error_message(error)),
             },
             None => {
                 let batch =
                     match ensure_batch(&mut batch, context.quarantine_store.as_ref(), &entry) {
                         Ok(batch) => batch,
                         Err(message) => {
-                            failed = true;
                             outcomes.push(StartupOutcome {
                                 id: entry.id,
                                 name: entry.name,
@@ -142,7 +135,6 @@ fn mutate(
                     match batch.capture_startup(context.quarantine_platform.as_ref(), &entry) {
                         Ok(backup) => backup,
                         Err(error) => {
-                            failed = true;
                             outcomes.push(StartupOutcome {
                                 id: entry.id,
                                 name: entry.name,
@@ -157,7 +149,6 @@ fn mutate(
                 match context.startup.delete(&entry, false) {
                     Ok(()) => ("ok", String::new()),
                     Err(error) => {
-                        failed = true;
                         let mut message = startup_error_message(error);
                         if let Err(discard) = batch.discard_startup_capture(&backup) {
                             message.push_str(&format!(
@@ -200,7 +191,7 @@ fn mutate(
         }
     }
     if let Some(warning) = batch_warning {
-        eprintln!("{warning}");
+        output::diagnostic(format_args!("{warning}"));
     }
 
     if args.json {
@@ -226,11 +217,15 @@ fn mutate(
         output::print_text(&text)?;
     }
 
-    Ok(if failed {
-        ExitStatus::Partial
-    } else {
-        ExitStatus::Success
-    })
+    Ok(outcome_status(&outcomes))
+}
+
+fn outcome_status(outcomes: &[StartupOutcome]) -> ExitStatus {
+    let failed = outcomes
+        .iter()
+        .filter(|outcome| outcome.status == "failed")
+        .count();
+    ExitStatus::for_actions(outcomes.len().saturating_sub(failed), failed)
 }
 
 fn startup_error_message(error: StartupError) -> String {
@@ -317,6 +312,34 @@ mod tests {
         assert_eq!(
             unknown_ids_message(&unknown, &[]),
             "unknown startup entry id(s): run:abc"
+        );
+    }
+
+    #[test]
+    fn outcome_status_distinguishes_total_failure_mixed_and_success() {
+        let outcome = |status: &'static str| StartupOutcome {
+            id: "id".into(),
+            name: "Name".into(),
+            action: "delete",
+            status,
+            message: String::new(),
+            quarantine_directory: None,
+        };
+        assert_eq!(outcome_status(&[]), ExitStatus::Success);
+        assert_eq!(outcome_status(&[outcome("ok")]), ExitStatus::Success);
+        assert_eq!(outcome_status(&[outcome("dry-run")]), ExitStatus::Success);
+        assert_eq!(outcome_status(&[outcome("failed")]), ExitStatus::Failure);
+        assert_eq!(
+            outcome_status(&[outcome("failed"), outcome("failed")]),
+            ExitStatus::Failure
+        );
+        assert_eq!(
+            outcome_status(&[outcome("failed"), outcome("ok")]),
+            ExitStatus::Partial
+        );
+        assert_eq!(
+            outcome_status(&[outcome("failed"), outcome("dry-run")]),
+            ExitStatus::Partial
         );
     }
 }

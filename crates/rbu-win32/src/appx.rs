@@ -33,6 +33,20 @@ impl AppxPackageSource for Win32AppxPackages {
         &self,
         include_frameworks: bool,
     ) -> Result<Vec<AppxPackageInfo>, ProviderError> {
+        self.packages_filtered_cancellable(
+            include_frameworks,
+            &rbu_core::runner::CancellationToken::new(),
+        )
+    }
+
+    fn packages_filtered_cancellable(
+        &self,
+        include_frameworks: bool,
+        cancel: &rbu_core::runner::CancellationToken,
+    ) -> Result<Vec<AppxPackageInfo>, ProviderError> {
+        if cancel.is_aborted() {
+            return Ok(Vec::new());
+        }
         winrt::initialize_mta();
         let started = std::time::Instant::now();
 
@@ -46,7 +60,7 @@ impl AppxPackageSource for Win32AppxPackages {
         };
         let iterator = iterable.First().map_err(appx_error)?;
         let mut packages = Vec::new();
-        while iterator.HasCurrent().map_err(appx_error)? {
+        while !cancel.is_aborted() && iterator.HasCurrent().map_err(appx_error)? {
             packages.push(iterator.Current().map_err(appx_error)?);
             iterator.MoveNext().map_err(appx_error)?;
         }
@@ -61,6 +75,9 @@ impl AppxPackageSource for Win32AppxPackages {
         let infos: Vec<AppxPackageInfo> = packages
             .par_iter()
             .filter_map(|package| {
+                if cancel.is_aborted() {
+                    return None;
+                }
                 winrt::initialize_mta();
                 package_info(package, include_frameworks)
             })
@@ -70,6 +87,9 @@ impl AppxPackageSource for Win32AppxPackages {
             elapsed_ms = resolve_started.elapsed().as_millis() as u64,
             "appx package field resolution"
         );
+        if cancel.is_aborted() {
+            return Ok(Vec::new());
+        }
         Ok(infos)
     }
 }
@@ -220,6 +240,16 @@ fn map_architecture(architecture: ProcessorArchitecture) -> Architecture {
         ProcessorArchitecture::Arm64 => Architecture::Arm64,
         _ => Architecture::Neutral,
     }
+}
+
+#[test]
+fn v22_cancel_before_native_appx_enumeration() {
+    let token = rbu_core::runner::CancellationToken::new();
+    token.abort();
+    assert!(Win32AppxPackages::new()
+        .packages_filtered_cancellable(true, &token)
+        .unwrap()
+        .is_empty());
 }
 
 #[cfg(test)]

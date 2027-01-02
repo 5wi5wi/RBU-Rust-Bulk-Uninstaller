@@ -74,6 +74,9 @@ pub struct StartupEntry {
     pub launch_path: Option<std::path::PathBuf>,
     #[serde(skip)]
     pub missing_target: Option<std::path::PathBuf>,
+    /// Exact scheduled-task XML fingerprint from this scan, never trusted from JSON.
+    #[serde(skip)]
+    pub task_xml_sha256: Option<String>,
     pub source: StartupSource,
     pub scope: StartupScope,
     pub enabled: bool,
@@ -160,6 +163,7 @@ impl StartupEntry {
             command,
             launch_path: None,
             missing_target: None,
+            task_xml_sha256: None,
             source,
             scope,
             enabled,
@@ -250,6 +254,11 @@ pub trait StartupStore: Send + Sync {
     fn entries(&self) -> StartupListing;
     fn set_enabled(&self, entry: &StartupEntry, enabled: bool) -> Result<(), StartupError>;
     fn delete(&self, entry: &StartupEntry) -> Result<(), StartupError>;
+    /// Check whether `delete` would be allowed for `entry`, without changing
+    /// anything. Preview (`dry_run`) and execution share this validation.
+    fn validate_delete(&self, _entry: &StartupEntry) -> Result<(), StartupError> {
+        Ok(())
+    }
 }
 
 /// Lists, deduplicates and mutates startup entries.
@@ -319,6 +328,7 @@ impl StartupManager {
     }
 
     pub fn delete(&self, entry: &StartupEntry, dry_run: bool) -> Result<(), StartupError> {
+        self.store.validate_delete(entry)?;
         if dry_run {
             return Ok(());
         }
@@ -338,6 +348,8 @@ mod tests {
         toggles: Mutex<Vec<(String, bool)>>,
         deletes: Mutex<Vec<String>>,
         error: Mutex<Option<StartupError>>,
+        validations: Mutex<Vec<String>>,
+        validation_error: Mutex<Option<StartupError>>,
     }
 
     impl StartupStore for MemoryStore {
@@ -365,6 +377,14 @@ mod tests {
             }
             self.deletes.lock().unwrap().push(entry.id.clone());
             Ok(())
+        }
+
+        fn validate_delete(&self, entry: &StartupEntry) -> Result<(), StartupError> {
+            self.validations.lock().unwrap().push(entry.id.clone());
+            match self.validation_error.lock().unwrap().clone() {
+                Some(error) => Err(error),
+                None => Ok(()),
+            }
         }
     }
 
@@ -440,6 +460,30 @@ mod tests {
 
         assert!(store.toggles.lock().unwrap().is_empty());
         assert!(store.deletes.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn delete_validates_preview_and_execution_before_mutating() {
+        let store = Arc::new(MemoryStore::default());
+        let manager = StartupManager::new(store.clone());
+        let item = entry("Demo", StartupSource::Run, true);
+
+        manager.delete(&item, true).unwrap();
+        manager.delete(&item, false).unwrap();
+        assert_eq!(
+            store.validations.lock().unwrap().as_slice(),
+            &[item.id.clone(), item.id.clone()]
+        );
+        assert_eq!(
+            store.deletes.lock().unwrap().as_slice(),
+            std::slice::from_ref(&item.id)
+        );
+
+        *store.validation_error.lock().unwrap() = Some(StartupError::new(0, "blocked"));
+        assert_eq!(manager.delete(&item, true).unwrap_err().message, "blocked");
+        assert_eq!(manager.delete(&item, false).unwrap_err().message, "blocked");
+        assert_eq!(store.validations.lock().unwrap().len(), 4);
+        assert_eq!(store.deletes.lock().unwrap().len(), 1);
     }
 
     #[test]

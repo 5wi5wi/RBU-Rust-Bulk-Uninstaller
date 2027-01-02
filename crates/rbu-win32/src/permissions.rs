@@ -133,6 +133,20 @@ pub(crate) fn safe_parent(path: &Path) -> bool {
         .all(|p| descriptor(p, true).and_then(|d| protected(&d, true)) == Some(true))
 }
 
-pub(crate) fn protected_entry(path: &Path) -> bool {
-    descriptor(path, true).and_then(|d| protected(&d, false)) == Some(true)
+/// Human-readable reason an entry is not protected. `None` means the
+/// descriptor is protected with a trusted owner and DACL.
+pub(crate) fn entry_problem(path: &Path) -> Option<String> {
+    let Some(data) = descriptor(path, true) else {
+        return Some("security descriptor could not be read".into());
+    };
+    if !owner(&data).as_deref().is_some_and(trusted) {
+        return Some("owner is not SYSTEM, Administrators, or TrustedInstaller".into());
+    }
+    // Use the same fail-closed ACL parser as protected_chain. In particular,
+    // a truncated ACL must never be treated as a shorter valid ACL.
+    match protected(&data, false) {
+        Some(true) => None,
+        Some(false) => Some("missing DACL or unsafe access grant".into()),
+        None => Some("malformed security descriptor".into()),
+    }
 }

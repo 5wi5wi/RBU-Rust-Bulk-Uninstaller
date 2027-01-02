@@ -29,6 +29,12 @@ pub enum AutoElevateOutcome {
     Failed(String),
 }
 
+fn strict_path_arg(path: &Path, label: &str) -> Result<String, String> {
+    path.to_str().map(str::to_owned).ok_or_else(|| {
+        format!("{label} contains ill-formed UTF-16 and cannot be forwarded without loss")
+    })
+}
+
 /// Relaunch `program` with administrator rights before the GUI window opens
 /// when the user opted into automatic elevation.
 ///
@@ -51,8 +57,12 @@ pub fn try_auto_elevate(
     }
     let mut forward = vec![NO_AUTO_ELEVATE_FLAG.to_owned()];
     if let Some(target) = &args.target_path {
+        let target_arg = match strict_path_arg(target, "target path") {
+            Ok(arg) => arg,
+            Err(message) => return AutoElevateOutcome::Failed(message),
+        };
         forward.push(TARGET_FLAG.to_owned());
-        forward.push(target.to_string_lossy().into_owned());
+        forward.push(target_arg);
     }
     match elevation.spawn_elevated(program, &forward) {
         Ok(()) => AutoElevateOutcome::Elevated,
@@ -193,8 +203,16 @@ fn spawn_restart_in(
     elevation: &dyn ElevationService,
     lang: UiLanguage,
 ) -> Result<(), ElevationError> {
+    let _ = strict_path_arg(root, "restart handoff root").map_err(ElevationError::Failed)?;
     let path = write_handoff(root, state, lang).map_err(ElevationError::Failed)?;
-    let args = vec![RESTORE_FLAG.to_owned(), path.to_string_lossy().into_owned()];
+    let path_arg = match strict_path_arg(&path, "restart handoff path") {
+        Ok(arg) => arg,
+        Err(message) => {
+            let _ = load_in(root, &path);
+            return Err(ElevationError::Failed(message));
+        }
+    };
+    let args = vec![RESTORE_FLAG.to_owned(), path_arg];
     match elevation.spawn_elevated(program, &args) {
         Ok(()) => Ok(()),
         Err(error) => {
@@ -768,6 +786,69 @@ mod tests {
         assert_eq!(
             try_auto_elevate(true, &plain, &program, &mock),
             AutoElevateOutcome::Failed("elevation failed: denied".into())
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn v21_strict_path_forwarding_preserves_unicode_and_refuses_unpaired_surrogates() {
+        use std::os::windows::ffi::{OsStrExt, OsStringExt};
+
+        let program = PathBuf::from(r"C:\RBU\rbu-gui.exe");
+
+        // Valid Unicode including Cyrillic and a supplementary-plane emoji (UTF-16 surrogate pair)
+        // must preserve exact UTF-16 code units without loss.
+        let unicode_target = PathBuf::from(r"C:\Приложения\Тест 🚀\demo.exe");
+        let with_unicode = CliArgs {
+            target_path: Some(unicode_target.clone()),
+            ..CliArgs::default()
+        };
+        let elevation = MockElevation::new(Ok(()));
+        assert_eq!(
+            try_auto_elevate(true, &with_unicode, &program, &elevation),
+            AutoElevateOutcome::Elevated
+        );
+        let calls = elevation.calls.lock().unwrap();
+        let forwarded_utf16: Vec<u16> = OsStr::new(&calls[0].1[2]).encode_wide().collect();
+        let expected_utf16: Vec<u16> = unicode_target.as_os_str().encode_wide().collect();
+        assert_eq!(forwarded_utf16, expected_utf16);
+        drop(calls);
+
+        // Ill-formed UTF-16 (unpaired surrogate) in --target-path must fail before spawning.
+        let mut bad_wide: Vec<u16> = r"C:\Apps\".encode_utf16().collect();
+        bad_wide.push(0xD800);
+        let bad_target = PathBuf::from(OsString::from_wide(&bad_wide));
+        let with_bad_target = CliArgs {
+            target_path: Some(bad_target),
+            ..CliArgs::default()
+        };
+        let elevation = MockElevation::new(Ok(()));
+        assert!(matches!(
+            try_auto_elevate(true, &with_bad_target, &program, &elevation),
+            AutoElevateOutcome::Failed(_)
+        ));
+        assert!(
+            elevation.calls.lock().unwrap().is_empty(),
+            "ill-formed --target-path must not invoke spawn_elevated"
+        );
+
+        // Ill-formed UTF-16 in the restart handoff root must fail before writing or spawning.
+        let temp = tempfile::tempdir().unwrap();
+        let bad_root = temp.path().join(OsString::from_wide(&[0xD800]));
+        let elevation = MockElevation::new(Ok(()));
+        assert!(matches!(
+            spawn_restart_in(
+                &bad_root,
+                &program,
+                &sample_state(),
+                &elevation,
+                UiLanguage::En
+            ),
+            Err(ElevationError::Failed(_))
+        ));
+        assert!(
+            elevation.calls.lock().unwrap().is_empty(),
+            "ill-formed handoff path must not invoke spawn_elevated"
         );
     }
 }

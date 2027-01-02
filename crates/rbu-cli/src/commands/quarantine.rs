@@ -12,7 +12,7 @@ use rbu_core::quarantine::{
     QuarantinePlatform, QuarantineStore, RestoreReport,
 };
 
-use crate::cli::{QuarantineArgs, QuarantineCommand};
+use crate::cli::{QuarantineArgs, QuarantineCommand, QuarantineMutationArgs};
 use crate::context::Context;
 use crate::exit::{CommandError, ExitStatus};
 use crate::output;
@@ -150,6 +150,33 @@ impl<'a> Preview<'a> {
         }
         text
     }
+}
+
+/// Scope and trust checks shared by restore and purge, including previews.
+/// A machine recovery batch needs an explicit `--machine` choice in an
+/// elevated session and a protected path belonging to this account; user
+/// batches are authorized against the current user's quarantine root.
+fn preflight(op: &QuarantineMutationArgs, batch: &QuarantineBatch) -> Result<(), CommandError> {
+    preflight_with(op, batch, rbu_win32::recovery::elevated(), |directory| {
+        rbu_win32::recovery::authorize_restore(directory)
+    })
+}
+
+fn preflight_with(
+    op: &QuarantineMutationArgs,
+    batch: &QuarantineBatch,
+    elevated: bool,
+    authorize: impl FnOnce(&Path) -> Result<(), String>,
+) -> Result<(), CommandError> {
+    if op.machine != elevated {
+        let message = if elevated {
+            "Machine recovery batches require --machine --yes in an elevated session. Add --machine to confirm the selected batch."
+        } else {
+            "Machine restore or purge requires an elevated session and --machine --yes. For a user batch run without elevation or --machine."
+        };
+        return Err(CommandError::fatal(message, op.json));
+    }
+    authorize(batch.dir()).map_err(|error| CommandError::fatal(error, op.json))
 }
 
 fn preview(
@@ -293,14 +320,10 @@ pub fn run(args: QuarantineArgs, context: &Context) -> Result<ExitStatus, Comman
                     op.json,
                 )
             })?;
+            preflight(&op, &batch)?;
             if op.dry_run {
                 return preview(&batch, Operation::Restore, op.json);
             }
-            if op.machine != rbu_win32::recovery::elevated() {
-                return Err(CommandError::fatal("Machine restore (including HKLM) requires an elevated session and --machine --yes. For user restore run without elevation or --machine.", op.json));
-            }
-            rbu_win32::recovery::authorize_restore(batch.dir())
-                .map_err(|error| CommandError::fatal(error, op.json))?;
             let report = restore_batch(
                 batch.dir(),
                 context.quarantine_mover.as_ref(),
@@ -327,11 +350,7 @@ pub fn run(args: QuarantineArgs, context: &Context) -> Result<ExitStatus, Comman
             } else {
                 output::print_text(&render_restore(&op.batch_id, &report, state))?;
             }
-            Ok(if report.has_failures() {
-                ExitStatus::Partial
-            } else {
-                ExitStatus::Success
-            })
+            Ok(restore_status(&report))
         }
         QuarantineCommand::Purge(op) => {
             let batch = store.inspect_batch(&op.batch_id).map_err(|error| {
@@ -340,6 +359,7 @@ pub fn run(args: QuarantineArgs, context: &Context) -> Result<ExitStatus, Comman
                     op.json,
                 )
             })?;
+            preflight(&op, &batch)?;
             if op.dry_run {
                 return preview(&batch, Operation::Purge, op.json);
             }
@@ -372,13 +392,33 @@ pub fn run(args: QuarantineArgs, context: &Context) -> Result<ExitStatus, Comman
                     metadata_error.as_deref(),
                 ))?;
             }
-            Ok(if report.has_failures() || metadata_error.is_some() {
-                ExitStatus::Partial
-            } else {
-                ExitStatus::Success
-            })
+            Ok(purge_status(
+                &report,
+                metadata_removed,
+                metadata_error.as_deref(),
+            ))
         }
     }
+}
+
+fn restore_status(report: &RestoreReport) -> ExitStatus {
+    let succeeded = report.files_restored + report.registry_restored + report.startup_restored;
+    ExitStatus::for_actions(
+        succeeded.saturating_sub(report.already_restored),
+        report.errors.len(),
+    )
+}
+
+fn purge_status(
+    report: &PurgeReport,
+    metadata_removed: bool,
+    metadata_error: Option<&str>,
+) -> ExitStatus {
+    let succeeded = report.files_purged + report.registry_purged + report.startup_purged;
+    let metadata_failed =
+        metadata_error.is_some() || (report.errors.is_empty() && !metadata_removed);
+    let failed = report.errors.len() + usize::from(metadata_failed);
+    ExitStatus::for_actions(succeeded.saturating_sub(report.already_absent), failed)
 }
 
 fn render_list(batches: &[QuarantineBatchSummary]) -> String {
@@ -546,7 +586,7 @@ mod tests {
         fn import_startup_registry(
             &self,
             _file: &VerifiedBackupFile,
-            _view: u32,
+            _backup: &rbu_core::quarantine::StartupBackupRef,
         ) -> Result<(), PlatformRestoreError> {
             Err(PlatformRestoreError::platform("unused"))
         }
@@ -745,5 +785,101 @@ mod tests {
         assert!(!metadata_removed);
         assert!(metadata_error.is_some());
         assert!(manifest.is_file());
+    }
+
+    #[test]
+    fn quarantine_outcomes_report_total_failure_partial_and_success() {
+        let item_error = || rbu_core::quarantine::RestoreItemError {
+            category: rbu_core::quarantine::RestoreCategory::File,
+            id: "item-1".into(),
+            path: r"c:\demo\file.txt".into(),
+            reason: rbu_core::quarantine::RestoreErrorReason::ConflictExists,
+            message: "conflict".into(),
+        };
+        let mut restore = RestoreReport::default();
+        assert_eq!(restore_status(&restore), ExitStatus::Success);
+        restore.errors.push(item_error());
+        assert_eq!(restore_status(&restore), ExitStatus::Failure);
+        restore.files_restored = 1;
+        assert_eq!(restore_status(&restore), ExitStatus::Partial);
+        restore.already_restored = 1;
+        assert_eq!(restore_status(&restore), ExitStatus::Failure);
+        restore.errors.clear();
+        assert_eq!(restore_status(&restore), ExitStatus::Success);
+        assert_eq!(
+            restore_status(&RestoreReport {
+                files_in_recycle_bin: 2,
+                ..RestoreReport::default()
+            }),
+            ExitStatus::Success,
+            "Recycle Bin items are skipped, not failures"
+        );
+
+        let mut purge = PurgeReport::default();
+        assert_eq!(purge_status(&purge, true, None), ExitStatus::Success);
+        purge.errors.push(item_error());
+        assert_eq!(purge_status(&purge, false, None), ExitStatus::Failure);
+        purge.files_purged = 1;
+        assert_eq!(purge_status(&purge, false, None), ExitStatus::Partial);
+        purge.already_absent = 1;
+        assert_eq!(purge_status(&purge, false, None), ExitStatus::Failure);
+        purge.already_absent = 0;
+        purge.errors.clear();
+        assert_eq!(
+            purge_status(&purge, false, Some("metadata locked")),
+            ExitStatus::Partial
+        );
+        let empty = PurgeReport::default();
+        assert_eq!(
+            purge_status(&empty, false, Some("metadata locked")),
+            ExitStatus::Failure
+        );
+    }
+
+    #[test]
+    fn purge_preflight_requires_machine_choice_trust_and_leaves_batches_intact() {
+        let temp = TempRoot::new();
+        let (store, selected_dir, selected_source) = batch_with_file(&temp.0);
+        let other_temp = TempRoot::new();
+        let (other_store, other_dir, other_source) = batch_with_file(&other_temp.0);
+        let id = selected_dir.file_name().unwrap().to_str().unwrap();
+        let batch = store.inspect_batch(id).unwrap();
+        let op = |machine: bool| QuarantineMutationArgs {
+            machine,
+            batch_id: id.to_string(),
+            yes: true,
+            dry_run: false,
+            json: true,
+        };
+
+        for (machine, elevated, authorize_ok) in [
+            (false, true, true),
+            (true, false, true),
+            (true, true, false),
+        ] {
+            let error = preflight_with(&op(machine), &batch, elevated, |_| {
+                if authorize_ok {
+                    Ok(())
+                } else {
+                    Err("untrusted machine recovery path".to_string())
+                }
+            })
+            .unwrap_err();
+            assert!(error.json, "error keeps JSON mode");
+            assert!(selected_dir.join("manifest.json").is_file());
+            assert!(!selected_source.exists() && !other_source.exists());
+            assert!(store.inspect_batch(id).is_ok());
+            assert!(load_manifest(&other_dir).is_ok());
+        }
+
+        // With the explicit mode and trusted path, only the selected batch is
+        // purged; a sibling batch remains intact and restorable.
+        preflight_with(&op(true), &batch, true, |_| Ok(())).unwrap();
+        let (report, metadata_removed) = purge_batch(&selected_dir, &DeleteRemover).unwrap();
+        assert!(report.errors.is_empty());
+        assert!(metadata_removed);
+        assert!(!selected_dir.exists());
+        assert!(load_manifest(&other_dir).is_ok());
+        assert_eq!(other_store.list_batch_ids().unwrap().len(), 1);
     }
 }

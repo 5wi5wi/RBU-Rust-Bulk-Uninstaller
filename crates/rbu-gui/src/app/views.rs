@@ -5,6 +5,16 @@ use crate::i18n::{self, TextKey, UiLanguage};
 
 use super::*;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RecoveryAction {
+    ArmSettings,
+    CancelSettings,
+    ConfirmSettings,
+    ArmHistory,
+    CancelHistory,
+    ConfirmHistory,
+}
+
 fn tag_empty_state(tag: crate::state::filters::AppTag, lang: UiLanguage) -> (String, &'static str) {
     (
         i18n::name(lang, TextKey::ViewsNoAppsTaggedAsYet, tag.label(lang)),
@@ -496,12 +506,27 @@ impl RbuApp {
         ui.add_space(6.0);
     }
 
-    pub(super) fn show_warnings(&self, ui: &mut egui::Ui) {
-        let count = self.warnings.len() + self.provider_failures.len();
+    pub(super) fn show_warnings(&mut self, ui: &mut egui::Ui) {
+        let history_recoverable = self
+            .history
+            .as_ref()
+            .is_some_and(|history| history.recoverable());
+        let count = self.warnings.len()
+            + self.provider_failures.len()
+            + usize::from(self.settings_recoverable)
+            + usize::from(history_recoverable);
         if count == 0 {
             return;
         }
         let tokens = *theme::tokens(ui);
+        let lang = self.language;
+        let warnings = self.warnings.clone();
+        let provider_failures = self.provider_failures.clone();
+        let settings_recoverable = self.settings_recoverable;
+        let settings_armed = self.settings_recovery_armed;
+        let history_armed = self.history_recovery_armed;
+        let open_by_default = settings_recoverable || history_recoverable;
+        let mut recovery = None;
         egui::Frame::new()
             .fill(tokens.warning_soft)
             .stroke(egui::Stroke::new(1.0, tokens.warning_border))
@@ -510,21 +535,21 @@ impl RbuApp {
             .show(ui, |ui| {
                 egui::CollapsingHeader::new(
                     egui::RichText::new(i18n::fill(
-                        self.language,
+                        lang,
                         TextKey::ViewsWarnings,
                         &[("count", &count.to_string())],
                     ))
                     .size(12.0)
                     .color(tokens.warning),
                 )
-                .default_open(false)
+                .default_open(open_by_default)
                 .show(ui, |ui| {
-                    for warning in &self.warnings {
+                    for warning in &warnings {
                         ui.label(egui::RichText::new(warning).size(12.0).color(tokens.text));
                     }
-                    for failure in &self.provider_failures {
+                    for failure in &provider_failures {
                         let warning = i18n::fill(
-                            self.language,
+                            lang,
                             TextKey::EventsText,
                             &[
                                 ("name", &(failure.provider).to_string()),
@@ -533,9 +558,130 @@ impl RbuApp {
                         );
                         ui.label(egui::RichText::new(warning).size(12.0).color(tokens.text));
                     }
+                    if settings_recoverable {
+                        ui.add_space(6.0);
+                        ui.label(
+                            theme::semibold(
+                                i18n::t(lang, TextKey::ViewsSettingsRecoveryTitle),
+                                12.0,
+                            )
+                            .color(tokens.text),
+                        );
+                        ui.label(
+                            egui::RichText::new(i18n::t(
+                                lang,
+                                TextKey::ViewsSettingsRecoveryExplanation,
+                            ))
+                            .size(12.0)
+                            .color(tokens.text_muted),
+                        );
+                        ui.horizontal(|ui| {
+                            if settings_armed {
+                                if ui::primary_button(
+                                    ui,
+                                    i18n::t(lang, TextKey::HistoryConfirmRestore),
+                                )
+                                .clicked()
+                                {
+                                    recovery = Some(RecoveryAction::ConfirmSettings);
+                                }
+                                if ui::ghost_button(ui, i18n::t(lang, TextKey::CommonKeep))
+                                    .clicked()
+                                {
+                                    recovery = Some(RecoveryAction::CancelSettings);
+                                }
+                            } else if ui::secondary_button(
+                                ui,
+                                i18n::t(lang, TextKey::ViewsRestoreSettings),
+                            )
+                            .clicked()
+                            {
+                                recovery = Some(RecoveryAction::ArmSettings);
+                            }
+                        });
+                    }
+                    if history_recoverable {
+                        ui.add_space(6.0);
+                        ui.label(
+                            theme::semibold(
+                                i18n::t(lang, TextKey::ViewsHistoryRecoveryTitle),
+                                12.0,
+                            )
+                            .color(tokens.text),
+                        );
+                        ui.label(
+                            egui::RichText::new(i18n::t(
+                                lang,
+                                TextKey::ViewsHistoryRecoveryExplanation,
+                            ))
+                            .size(12.0)
+                            .color(tokens.text_muted),
+                        );
+                        ui.horizontal(|ui| {
+                            if history_armed {
+                                if ui::primary_button(
+                                    ui,
+                                    i18n::t(lang, TextKey::HistoryConfirmRestore),
+                                )
+                                .clicked()
+                                {
+                                    recovery = Some(RecoveryAction::ConfirmHistory);
+                                }
+                                if ui::ghost_button(ui, i18n::t(lang, TextKey::CommonKeep))
+                                    .clicked()
+                                {
+                                    recovery = Some(RecoveryAction::CancelHistory);
+                                }
+                            } else if ui::secondary_button(
+                                ui,
+                                i18n::t(lang, TextKey::ViewsRestoreHistory),
+                            )
+                            .clicked()
+                            {
+                                recovery = Some(RecoveryAction::ArmHistory);
+                            }
+                        });
+                    }
                 });
             });
         ui.add_space(8.0);
+        if let Some(action) = recovery {
+            self.handle_recovery_action(action);
+        }
+    }
+
+    /// Applies the inline recovery confirmation. Cancel only disarms the
+    /// prompt; nothing is sent to the worker until the user confirms.
+    pub(crate) fn handle_recovery_action(&mut self, action: RecoveryAction) {
+        match action {
+            RecoveryAction::ArmSettings => self.settings_recovery_armed = true,
+            RecoveryAction::CancelSettings => self.settings_recovery_armed = false,
+            RecoveryAction::ConfirmSettings => {
+                self.settings_recovery_armed = false;
+                let state = self.snapshot();
+                if self
+                    .command_tx
+                    .send(GuiCommand::RecoverSettings { state })
+                    .is_err()
+                {
+                    self.set_error(i18n::t(
+                        self.language,
+                        TextKey::ActionsTheEngineWorkerIsNotRunning,
+                    ));
+                }
+            }
+            RecoveryAction::ArmHistory => self.history_recovery_armed = true,
+            RecoveryAction::CancelHistory => self.history_recovery_armed = false,
+            RecoveryAction::ConfirmHistory => {
+                self.history_recovery_armed = false;
+                if self.command_tx.send(GuiCommand::RecoverHistory).is_err() {
+                    self.set_error(i18n::t(
+                        self.language,
+                        TextKey::ActionsTheEngineWorkerIsNotRunning,
+                    ));
+                }
+            }
+        }
     }
 
     /// Collapsible left sidebar for the Applications and non-empty Hidden views.

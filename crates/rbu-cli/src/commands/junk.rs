@@ -8,7 +8,10 @@ use crate::output;
 pub fn run(args: ScanJunkArgs, context: &Context) -> Result<ExitStatus, CommandError> {
     let discovered = context.discovery().discover();
     for failure in &discovered.failures {
-        eprintln!("warning: {}: {}", failure.provider, failure.message);
+        output::diagnostic(format_args!(
+            "warning: {}: {}",
+            failure.provider, failure.message
+        ));
     }
 
     let Some(app) = discovered
@@ -47,7 +50,10 @@ pub fn run(args: ScanJunkArgs, context: &Context) -> Result<ExitStatus, CommandE
     }
 
     for failure in &report.failures {
-        eprintln!("warning: {}: {}", failure.label, failure.message);
+        output::diagnostic(format_args!(
+            "warning: {}: {}",
+            failure.label, failure.message
+        ));
     }
     output::print_text(&render_text(&report, args.junk_depth)).map(|()| ExitStatus::Success)
 }

@@ -103,7 +103,10 @@ pub fn run(args: UninstallArgs, context: &Context) -> Result<ExitStatus, Command
         return Err(CommandError::fatal("Scan cancelled.", args.json));
     }
     for failure in &discovered.failures {
-        eprintln!("warning: {}: {}", failure.provider, failure.message);
+        output::diagnostic(format_args!(
+            "warning: {}: {}",
+            failure.provider, failure.message
+        ));
     }
 
     if args.remove_junk.is_some() {
@@ -117,31 +120,31 @@ pub fn run(args: UninstallArgs, context: &Context) -> Result<ExitStatus, Command
         let loaded = load_preset_selection(path, &discovered.apps, args.json)?;
         if loaded.format == "bcul" {
             if !args.json {
-                eprintln!(
+                output::diagnostic(format_args!(
                     ".bcul import: {} installed app(s) matched",
                     loaded.selected.len()
-                );
+                ));
                 if !loaded.unmatched_rules.is_empty() {
-                    eprintln!(
+                    output::diagnostic(format_args!(
                         "warning: .bcul rule(s) matched no installed app: {}",
                         loaded.unmatched_rules.join(", ")
-                    );
+                    ));
                 }
                 if !loaded.ignored_rules.is_empty() {
-                    eprintln!(
+                    output::diagnostic(format_args!(
                         "info: {} command/unsupported .bcul rule(s) safely ignored; RBU only uses its own freshly discovered uninstall commands",
                         loaded.ignored_rules.len()
-                    );
+                    ));
                     for rule in &loaded.ignored_rules {
-                        eprintln!("  - {}: {}", rule.rule, rule.reason);
+                        output::diagnostic(format_args!("  - {}: {}", rule.rule, rule.reason));
                     }
                 }
             }
         } else if !loaded.missing.is_empty() && !args.json {
-            eprintln!(
+            output::diagnostic(format_args!(
                 "warning: preset app(s) not installed: {}",
                 loaded.missing.join(", ")
-            );
+            ));
         }
         let ambiguous = !loaded.ambiguous.is_empty();
         if ambiguous && !args.json {
@@ -319,18 +322,18 @@ pub fn run(args: UninstallArgs, context: &Context) -> Result<ExitStatus, Command
         )?;
     } else {
         for item in &plan {
-            eprintln!(
+            output::diagnostic(format_args!(
                 "{}  admin={}  cleanup={}  app-data={}  reboot-cleanup-admin={}",
                 output::cell(&item.app_id),
                 item.requires_admin,
                 item.cleanup.map_or("none", |level| level.label()),
                 item.include_app_data,
                 item.reboot_cleanup_requires_admin
-            );
+            ));
         }
         print_text_summary(&summary, cleanup_report.as_ref(), dry_run_quirks.as_deref())?;
         if let Some(message) = cleanup_error {
-            eprintln!("error: {message}");
+            output::diagnostic(format_args!("error: {message}"));
         }
     }
     Ok(status)
@@ -356,11 +359,13 @@ fn ambiguous_preset_lines(ambiguous: &[rbu_core::AmbiguousPresetMatch]) -> Vec<S
 }
 
 fn print_ambiguous_preset(ambiguous: &[rbu_core::AmbiguousPresetMatch]) {
-    eprintln!("error: {AMBIGUOUS_PRESET_ERROR}:");
+    output::diagnostic(format_args!("error: {AMBIGUOUS_PRESET_ERROR}:"));
     for line in ambiguous_preset_lines(ambiguous) {
-        eprintln!("  - {line}");
+        output::diagnostic(format_args!("  - {line}"));
     }
-    eprintln!("Resolve each ambiguous entry with an exact installed app id and try again.");
+    output::diagnostic(format_args!(
+        "Resolve each ambiguous entry with an exact installed app id and try again."
+    ));
 }
 
 fn blocked_preset_output(loaded: &LoadedPresetSelection) -> UninstallOutput {
@@ -690,7 +695,9 @@ fn run_queue(
             } => {
                 let _ = control.send(QueueControl::DenyKill { app_id, request_id });
                 if !json {
-                    eprintln!("  locking processes detected; skipping (non-interactive)");
+                    output::diagnostic(format_args!(
+                        "  locking processes detected; skipping (non-interactive)"
+                    ));
                 }
             }
             QueueEvent::Finished { summary } => {
@@ -709,27 +716,42 @@ fn run_queue(
 fn print_progress(event: &QueueEvent) {
     match event {
         QueueEvent::Started { total, dry_run } => {
-            eprintln!(
+            output::diagnostic(format_args!(
                 "{} application(s){}",
                 total,
                 if *dry_run { " (dry run)" } else { "" }
-            );
+            ));
         }
-        QueueEvent::RestorePointCreating => eprintln!("creating restore point"),
-        QueueEvent::RestorePointCreated => eprintln!("restore point created"),
-        QueueEvent::RestorePointFailed { message } => eprintln!("restore point failed: {message}"),
-        QueueEvent::AppStarted { display_name, .. } => eprintln!("uninstalling {display_name}"),
+        QueueEvent::RestorePointCreating => {
+            output::diagnostic(format_args!("creating restore point"))
+        }
+        QueueEvent::RestorePointCreated => {
+            output::diagnostic(format_args!("restore point created"))
+        }
+        QueueEvent::RestorePointFailed { message } => {
+            output::diagnostic(format_args!("restore point failed: {message}"))
+        }
+        QueueEvent::AppStarted { display_name, .. } => {
+            output::diagnostic(format_args!("uninstalling {display_name}"))
+        }
         QueueEvent::AppRetrying {
             attempt,
             reason,
             delay_ms,
             ..
-        } => eprintln!("  retry {attempt} after {delay_ms} ms: {reason}"),
+        } => output::diagnostic(format_args!(
+            "  retry {attempt} after {delay_ms} ms: {reason}"
+        )),
         QueueEvent::AppAwaitingKillConsent { .. } => {}
         QueueEvent::AppKillingProcesses { processes, .. } => {
-            eprintln!("  terminating {} locking process(es)", processes.len());
+            output::diagnostic(format_args!(
+                "  terminating {} locking process(es)",
+                processes.len()
+            ));
         }
-        QueueEvent::AppFinished { result } => eprintln!("{}", finished_line(result)),
+        QueueEvent::AppFinished { result } => {
+            output::diagnostic(format_args!("{}", finished_line(result)))
+        }
         QueueEvent::Finished { .. } => {}
     }
 }
@@ -870,6 +892,9 @@ fn run_cleanup(
             context.quarantine_platform.clone(),
         )
     };
+    if let Some(notice) = engine.recovery_notice() {
+        output::diagnostic(format_args!("{notice}"));
+    }
     let cleanup = engine.run(&junk.candidates, uninstalled, remaining);
     (cleanup, junk)
 }
@@ -982,6 +1007,9 @@ fn render_text_summary(
         }
         if let Some(directory) = &cleanup.quarantine_directory {
             text.push_str(&format!("quarantine batch: {}\n", directory.display()));
+        }
+        if let Some(notice) = &cleanup.recovery_notice {
+            text.push_str(&format!("\n{notice}\n"));
         }
     }
     text

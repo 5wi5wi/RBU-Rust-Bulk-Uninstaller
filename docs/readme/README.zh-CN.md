@@ -77,7 +77,7 @@ https://github.com/user-attachments/assets/4cd813bf-65c1-43d3-8863-69e44eeb4fea
 在分享敏感细节之前，请阅读 [私下报告指南](../../SECURITY.md)。对于常规修复，请参阅 [贡献指南](../../CONTRIBUTING.md)。
 
 - **默认以非提升权限启动：** 仅当要移除所有用户的应用、HKLM 注册表项或创建还原点时，才会提升权限并以管理员身份运行。可选启用的 **设置 → 常规 → 始终以管理员身份启动** 会在 GUI 打开时请求 UAC；取消后仍以非提升权限继续运行。
-- **隔离区：** 请使用同一账户和相同的权限级别进行还原。普通会话将用户数据存放在 `%LOCALAPPDATA%\rbu\quarantine`。提权会话使用 `%ProgramData%\RBU-Recovery-v1\<SID>\quarantine`。较早的用户批次无法在提权状态下还原。跨卷清理需要经确认的回收站转移。
+- **隔离区：** 请使用同一账户和相同的权限级别进行还原。普通会话将用户数据存放在 `%LOCALAPPDATA%\rbu\quarantine`。提权会话使用 `%ProgramData%\RBU-Recovery-v1\<SID>\quarantine`。较早的用户批次无法在提权状态下还原。跨卷清理需要经确认的回收站转移。 `%ProgramData%\RBU-Recovery-v1\<SID>` 下的机器恢复数据不会由 `/PURGEDATA` 或 `rbu self-clean --all` 删除；请在提权会话中使用 `rbu quarantine purge BATCH_ID --machine --yes` 明确清除选定的机器批次。
 - **注册表备份：** 还原 HKCU 无需提权。对于 HKLM，请以管理员身份预览批次，并使用 `rbu quarantine restore BATCH_ID --machine --yes` 确认。还原会保留注册表视图并跳过相同的值。出现冲突值时，受影响文件会回滚。
 - **严格防护：** 包括系统路径拒绝列表、共享残留项保护及通用名称防护，并严格禁止对已保护、系统、Store/AppX、游戏启动器、MSI 和系统根目录条目执行强制卸载。
 - **内存安全：** `rbu-core`、`rbu-cli` 和 `rbu-gui` 强制启用 `#![forbid(unsafe_code)]`；所有 Win32/WinRT FFI 均隔离在 `rbu-win32` 中。
@@ -121,9 +121,9 @@ gh attestation verify $asset -R 5wi5wi/RBU-Rust-Bulk-Uninstaller --signer-workfl
 
 ### 卸载与清理
 
-- **Inno Setup 安装：** 可在 Windows 设置中卸载 RBU，或使用 `/VERYSILENT /PURGEDATA` 运行卸载程序以执行静默卸载，该操作还会移除已保存的设置、卸载历史、日志、隔离区中的文件和 `.reg` 备份。
+- **Inno Setup 安装：** 可在 Windows 设置中卸载 RBU，或使用 `/VERYSILENT /PURGEDATA` 运行卸载程序以执行静默卸载，该操作还会移除已保存的设置、卸载历史、日志、隔离区中的文件和 `.reg` 备份。 此操作仅适用于当前用户配置文件；`%ProgramData%\RBU-Recovery-v1` 下的机器恢复数据不会被删除——请在提权会话中使用 `rbu quarantine purge BATCH_ID --machine --yes` 删除选定的批次。
 - 当另一个 RBU 安装已注册，或拥有资源管理器命令或 PATH 标记时，清理会保留共享用户数据。只有更新程序会回收已放弃的更新会话。
-- **便携版 / Scoop：** `rbu self-clean --dry-run` 可预览将要移除的内容。运行 `rbu self-clean --cache-only --yes` 可清除 RBU 缓存和临时文件（包括 `storage-cache.json`），或运行 `rbu self-clean --all --yes` 同时移除所有已保存的 RBU 用户数据。
+- **便携版 / Scoop：** `rbu self-clean --dry-run` 可预览将要移除的内容。运行 `rbu self-clean --cache-only --yes` 可清除 RBU 运行时缓存（`sig-cache.v1`、`sig-cache.v2`、`storage-cache.json`）及原子写入 `.tmp` 文件（`storage-cache.json.tmp`、`gui-state.json.tmp`、`uninstall-history.json.tmp`），或运行 `rbu self-clean --all --yes` 同时移除所有已保存的 RBU 用户数据。 `rbu self-clean --all` 仅删除当前用户的 RBU 数据；`%ProgramData%\RBU-Recovery-v1` 下的机器恢复批次不会被删除——请在提权会话中使用 `rbu quarantine purge BATCH_ID --machine --yes` 明确清除选定的批次。
 
 ## 快速开始
 
@@ -180,6 +180,7 @@ rbu program-files --remove --dry-run
 rbu startup list
 rbu quarantine list
 rbu quarantine restore <BATCH_ID> --dry-run
+rbu quarantine purge <BATCH_ID> --machine --dry-run
 rbu self-clean --dry-run
 rbu export apps.json
 rbu restore-point create --description "before cleanup"
@@ -212,17 +213,17 @@ rbu update --check
 
 个人文档和存档文件残留项会被标记为需要审查，默认不选中，且除非明确选中否则会被跳过。CLI 的 `scan-junk` 表格会在 `REVIEW` 列中标记它们，并在 `REASON` 列中说明原因。
 
-在移除启动项之前，RBU 会在
-`%LOCALAPPDATA%\rbu\startup-backups` 下保存一份副本。如果副本保存失败，移除操作会停止。
-请对这些文件保密。它们可能包含命令参数。每个备份
-都有一个 `entry.txt`，其中记录了原始位置和启用状态。
+在移除启动项之前，RBU 会将副本保存到隔离批次中，位置为
+`%LOCALAPPDATA%\rbu\quarantine`（在提权会话中移除全机启动项时为
+`%ProgramData%\RBU-Recovery-v1\<SID>\quarantine`）。如果保存失败，移除操作会停止。
+请妥善保管这些隔离批次，它们可能包含命令行参数和任务定义。
 
-- 对于 Run 或 RunOnce，请检查 `entry.reg`，并使用其注释中的导入命令
-  还原原始注册表视图。
-- 对于计划任务，请在原始任务计划程序文件夹中导入 `task.xml`。
-  可能需要重新创建该文件夹或提供账户凭据。
-- 对于 Startup 文件，请将 `item.bin` 复制回 `entry.txt` 中记录的确切路径，
-  并在存在禁用后缀时一并保留。
+- 可在 GUI 的 **历史记录** 中还原启动备份，或在 CLI 中先运行 `rbu quarantine list`
+  查找批次 ID，再运行 `rbu quarantine restore <BATCH_ID> --yes`（建议先加 `--dry-run` 预览）。
+- 对于在提权会话中捕获的全机启动项，请以管理员身份运行
+  `rbu quarantine restore <BATCH_ID> --machine --yes`（先加 `--dry-run` 预览）。
+- 还原操作会将 Run/RunOnce 注册表项恢复到原始视图，并还原计划任务或启动文件夹中的文件/快捷方式，
+  不会覆盖现有条目。
 
 </details>
 

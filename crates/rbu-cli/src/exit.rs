@@ -26,6 +26,19 @@ impl ExitStatus {
             Self::Reboot => 4,
         }
     }
+
+    /// Map successful and failed mutation counts to the documented contract:
+    /// no failures is success, every attempted action failing is failure, and
+    /// a mix is partial. A run with no attempted actions is success.
+    pub fn for_actions(succeeded: usize, failed: usize) -> Self {
+        if failed == 0 {
+            Self::Success
+        } else if succeeded == 0 {
+            Self::Failure
+        } else {
+            Self::Partial
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -41,14 +54,6 @@ impl CommandError {
             message: message.into(),
             usage: false,
             json,
-        }
-    }
-
-    pub fn usage(message: impl Into<String>) -> Self {
-        Self {
-            message: message.into(),
-            usage: true,
-            json: false,
         }
     }
 
@@ -74,5 +79,14 @@ mod tests {
         assert_eq!(ExitStatus::Reboot.code(), 4);
         let usage = CommandError::usage_json("bad args", true);
         assert!(usage.usage && usage.json);
+    }
+
+    #[test]
+    fn action_counts_map_to_failure_partial_and_success() {
+        assert_eq!(ExitStatus::for_actions(0, 0), ExitStatus::Success);
+        assert_eq!(ExitStatus::for_actions(3, 0), ExitStatus::Success);
+        assert_eq!(ExitStatus::for_actions(0, 3), ExitStatus::Failure);
+        assert_eq!(ExitStatus::for_actions(2, 3), ExitStatus::Partial);
+        assert_eq!(ExitStatus::for_actions(3, 1), ExitStatus::Partial);
     }
 }

@@ -31,11 +31,26 @@ impl AppProvider for AppxAppProvider {
     }
 
     fn discover(&self) -> Result<Vec<AppEntry>, ProviderError> {
-        let packages = self.source.packages_filtered(self.include_frameworks)?;
+        self.discover_cancellable(&crate::runner::CancellationToken::new())
+    }
+
+    fn discover_cancellable(
+        &self,
+        cancel: &crate::runner::CancellationToken,
+    ) -> Result<Vec<AppEntry>, ProviderError> {
+        if cancel.is_aborted() {
+            return Ok(Vec::new());
+        }
+        let packages = self
+            .source
+            .packages_filtered_cancellable(self.include_frameworks, cancel)?;
         let mut seen_families = HashSet::new();
         let mut apps = Vec::new();
 
         for package in packages {
+            if cancel.is_aborted() {
+                return Ok(Vec::new());
+            }
             if package.is_bundle || package.is_resource_package {
                 continue;
             }

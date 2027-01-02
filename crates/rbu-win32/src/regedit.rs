@@ -305,24 +305,24 @@ fn import_checked(
     root: &Path,
     file: &VerifiedBackupFile,
     entry: Option<&rbu_core::junk::BackupEntry>,
-    startup_view: Option<u32>,
+    startup: Option<&rbu_core::quarantine::StartupBackupRef>,
 ) -> Result<(), String> {
     let mut guard = open_verified_backup_file(root, file)?;
-    let view = match startup_view {
+    let view = match startup.map(|b| b.registry_view.unwrap_or_default()) {
         Some(32) => RegistryView::Native32,
         Some(64) | None => RegistryView::Native64,
         _ => return Err("Invalid registry view".into()),
     };
     let machine = crate::recovery::elevated();
     if machine {
-        if entry.is_none() && startup_view.is_none() {
+        if entry.is_none() && startup.is_none() {
             return Err("Machine restore requires a verified manifest".into());
         }
-        crate::recovery::machine_artifact(&guard.path, startup_view.is_some())?;
+        crate::recovery::machine_artifact(&guard.path, startup.is_some())?;
     } else {
         crate::quarantine::require_user_owner(&guard.path)?;
     }
-    restore::restore(&mut guard.handle, entry, view, machine)
+    restore::restore(&mut guard.handle, entry, view, machine, startup)
 }
 
 /// Restore a verified user export without overwriting existing values.
@@ -337,9 +337,9 @@ pub fn import_verified_registry_backup(
 pub fn import_verified_registry_backup_with_view(
     root: &Path,
     verified: &VerifiedBackupFile,
-    view: Option<u32>,
+    backup: &rbu_core::quarantine::StartupBackupRef,
 ) -> Result<(), String> {
-    import_checked(root, verified, None, view)
+    import_checked(root, verified, None, Some(backup))
 }
 
 /// Restore each verified export in its own transaction.
@@ -431,7 +431,7 @@ pub fn import_registry_backups(files: &[PathBuf]) -> RegistryImport {
             }
         };
         let result = crate::quarantine::require_user_owner(&canonical)
-            .and_then(|_| restore::restore(&mut pinned, None, RegistryView::Native64, false));
+            .and_then(|_| restore::restore(&mut pinned, None, RegistryView::Native64, false, None));
         match result {
             Ok(()) => report.imported += 1,
             Err(message) => report.failures.push(RegistryImportFailure {

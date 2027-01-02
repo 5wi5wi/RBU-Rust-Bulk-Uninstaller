@@ -21,8 +21,27 @@ impl AppProvider for MsiAppProvider {
     }
 
     fn discover(&self) -> Result<Vec<AppEntry>, ProviderError> {
-        let products = self.source.products()?;
-        Ok(products.into_iter().filter_map(product_to_entry).collect())
+        self.discover_cancellable(&crate::runner::CancellationToken::new())
+    }
+
+    fn discover_cancellable(
+        &self,
+        cancel: &crate::runner::CancellationToken,
+    ) -> Result<Vec<AppEntry>, ProviderError> {
+        if cancel.is_aborted() {
+            return Ok(Vec::new());
+        }
+        let products = self.source.products_cancellable(cancel)?;
+        let mut apps = Vec::new();
+        for product in products {
+            if cancel.is_aborted() {
+                return Ok(Vec::new());
+            }
+            if let Some(app) = product_to_entry(product) {
+                apps.push(app);
+            }
+        }
+        Ok(apps)
     }
 }
 

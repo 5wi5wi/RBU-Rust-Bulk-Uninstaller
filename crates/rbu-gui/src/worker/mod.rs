@@ -115,13 +115,19 @@ pub enum GuiCommand {
     QueueControl(QueueControl),
     /// Reload the history log and its backup folders off the UI thread.
     LoadHistory,
+    /// Preserve and replace a malformed `gui-state.json` after user consent.
+    RecoverSettings {
+        state: crate::state::settings::PersistedState,
+    },
+    /// Preserve and replace a malformed history file after user consent.
+    RecoverHistory,
     LoadStartup,
     SetStartup {
-        id: String,
+        reviewed: Box<StartupEntry>,
         enabled: bool,
     },
     SetStartupBatch {
-        ids: Vec<String>,
+        entries: Vec<StartupEntry>,
         enabled: bool,
     },
     DeleteStartupBatch {
@@ -227,6 +233,8 @@ pub enum GuiEvent {
         state_path: std::path::PathBuf,
         warnings: Vec<String>,
         elevated: bool,
+        settings_recoverable: bool,
+        settings_warning: Option<String>,
     },
     ScanStarted,
     ScanCancelled,
@@ -244,8 +252,10 @@ pub enum GuiEvent {
     HistoryLoaded {
         history: UninstallHistory,
         backups: BTreeMap<usize, crate::state::history::BackupFolder>,
-        quarantines: BTreeMap<usize, crate::state::history::QuarantineBatch>,
+        quarantines: crate::state::history::QuarantineCache,
     },
+    SettingsRecovered(Result<PathBuf, String>),
+    HistoryRecovered(Result<PathBuf, String>),
     DeadRegistryEntriesRemoved(Vec<DeadRegistryRemovalResult>),
     StartupLoading,
     StartupLoaded(StartupListing),
@@ -518,6 +528,8 @@ fn run_worker(
     let mut warnings = runtime.warnings();
     warnings.extend(enrichment.warnings.iter().cloned());
     let loaded_state = load_state(&state_path, crate::i18n::UiLanguage::En);
+    let settings_recoverable = loaded_state.recoverable;
+    let settings_warning = loaded_state.warning;
     let mut protected_ids = loaded_state.state.protected_ids.clone();
     let portable_folders = loaded_state.state.custom_portable_folders.clone();
     runtime.set_junk_scan_depth(loaded_state.state.junk_scan_depth);
@@ -525,8 +537,8 @@ fn run_worker(
         loaded_state.state.filters.show_windows_features,
         loaded_state.state.filters.show_windows_updates,
     );
-    if let Some(warning) = loaded_state.warning {
-        warnings.push(warning);
+    if let Some(warning) = &settings_warning {
+        warnings.push(warning.clone());
     }
     // Worker-side defense in depth for Force Uninstall: protected ids known at
     // startup are refused here even if a caller bypasses the GUI selection
@@ -539,9 +551,11 @@ fn run_worker(
         &ctx,
         &events,
         GuiEvent::Ready {
-            state_path,
+            state_path: state_path.clone(),
             warnings,
             elevated: runtime.elevated,
+            settings_recoverable,
+            settings_warning,
         },
     );
 
@@ -1360,6 +1374,34 @@ fn run_worker(
             GuiCommand::LoadHistory => {
                 load_history_snapshot(&ctx, &events, &history_path);
             }
+            GuiCommand::RecoverSettings { state } => {
+                let result = crate::state::settings::recover_corrupt_state(
+                    &state_path,
+                    &state,
+                    crate::i18n::UiLanguage::En,
+                );
+                if result.is_ok() {
+                    protected_ids = state.protected_ids.iter().cloned().collect();
+                    runtime.set_junk_scan_depth(state.junk_scan_depth);
+                    runtime.set_windows_component_filters(
+                        state.filters.show_windows_features,
+                        state.filters.show_windows_updates,
+                    );
+                    runtime.set_portable_folders(&state.custom_portable_folders);
+                }
+                emit(&ctx, &events, GuiEvent::SettingsRecovered(result));
+            }
+            GuiCommand::RecoverHistory => {
+                let mut history = UninstallHistory::from_loaded(
+                    history_path.clone(),
+                    load_history(&history_path, crate::i18n::UiLanguage::En),
+                );
+                let result = history.recover_corrupt();
+                if result.is_ok() {
+                    load_history_snapshot(&ctx, &events, &history_path);
+                }
+                emit(&ctx, &events, GuiEvent::HistoryRecovered(result));
+            }
             GuiCommand::LoadStartup => {
                 emit(&ctx, &events, GuiEvent::StartupLoading);
                 emit(
@@ -1368,15 +1410,19 @@ fn run_worker(
                     GuiEvent::StartupLoaded(runtime.startup.list()),
                 );
             }
-            GuiCommand::SetStartup { id, enabled } => {
+            GuiCommand::SetStartup { reviewed, enabled } => {
                 let result = runtime
                     .startup
-                    .find(&id)
-                    .ok_or_else(|| StartupError::new(0, "startup entry no longer exists"))
+                    .find(&reviewed.id)
+                    .filter(|entry| entry == reviewed.as_ref())
+                    .ok_or_else(|| {
+                        StartupError::new(0, "Startup entry changed. Rescan before toggling it.")
+                    })
                     .and_then(|entry| runtime.startup.set_enabled(&entry, enabled, false));
                 finish_startup_mutation(&runtime, &ctx, &events, result);
             }
-            GuiCommand::SetStartupBatch { ids, enabled } => {
+            GuiCommand::SetStartupBatch { entries, enabled } => {
+                let ids: Vec<_> = entries.iter().map(|entry| entry.id.clone()).collect();
                 let action = if enabled {
                     BulkAction::Enable
                 } else {
@@ -1388,7 +1434,7 @@ fn run_worker(
                     &events,
                     &ids,
                     action,
-                    &[],
+                    &entries,
                     StartupCleanupContext::default(),
                 );
             }
@@ -2076,7 +2122,7 @@ fn scan(
     enrichment.cancel();
     emit(ctx, events, GuiEvent::ScanStarted);
     let report = runtime.discovery.discover();
-    if cancel.is_aborted() {
+    if cancel.is_aborted() || report.is_cancelled() {
         emit(ctx, events, GuiEvent::ScanCancelled);
         return;
     }
@@ -2275,6 +2321,15 @@ fn run_startup_batch(
         };
         let mut captured = None;
         let result = match action {
+            BulkAction::Enable | BulkAction::Disable
+                if entry.source == rbu_core::StartupSource::ScheduledTask
+                    && !reviewed.contains(entry) =>
+            {
+                Err(StartupError::new(
+                    0,
+                    "Task changed. Rescan before enabling or disabling it.",
+                ))
+            }
             BulkAction::Enable => manager.set_enabled(entry, true, false),
             BulkAction::Disable => manager.set_enabled(entry, false, false),
             BulkAction::Delete if !reviewed.contains(entry) => {
@@ -2567,6 +2622,8 @@ fn busy_rejection(command: GuiCommand, message: &str) -> GuiEvent {
             directory,
             result: Err(message.to_owned()),
         },
+        GuiCommand::RecoverSettings { .. } => GuiEvent::SettingsRecovered(Err(message.to_owned())),
+        GuiCommand::RecoverHistory => GuiEvent::HistoryRecovered(Err(message.to_owned())),
         GuiCommand::DownloadAndPrepareUpdate(_)
         | GuiCommand::CancelUpdateDownload
         | GuiCommand::ApplyPreparedUpdate => GuiEvent::UpdateFailed(message.to_owned()),
@@ -3240,7 +3297,7 @@ mod tests {
         fn import_startup_registry(
             &self,
             _file: &rbu_core::junk::VerifiedBackupFile,
-            _view: u32,
+            _backup: &rbu_core::quarantine::StartupBackupRef,
         ) -> Result<(), rbu_core::quarantine::PlatformRestoreError> {
             Err(rbu_core::quarantine::PlatformRestoreError::platform(
                 "unused",
@@ -3310,7 +3367,7 @@ mod tests {
         fn import_startup_registry(
             &self,
             _file: &rbu_core::junk::VerifiedBackupFile,
-            _view: u32,
+            _backup: &rbu_core::quarantine::StartupBackupRef,
         ) -> Result<(), rbu_core::quarantine::PlatformRestoreError> {
             Err(rbu_core::quarantine::PlatformRestoreError::platform(
                 "unused",
@@ -3578,7 +3635,7 @@ mod tests {
         }
         for command in [
             GuiCommand::SetStartupBatch {
-                ids: vec!["a".to_owned()],
+                entries: vec![fake_entry("a", false)],
                 enabled: true,
             },
             GuiCommand::DeleteStartupBatch {
@@ -3796,6 +3853,30 @@ mod tests {
 
     fn list_calls(store: &FakeStartupStore) -> usize {
         store.list_calls.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    #[test]
+    fn v05_batch_rejects_task_changed_since_ui_review() {
+        let mut reviewed = StartupEntry::new(
+            "Task",
+            "app.exe",
+            StartupSource::ScheduledTask,
+            StartupScope::User,
+            true,
+            r"\Task",
+        );
+        reviewed.task_xml_sha256 = Some("old".into());
+        let mut current = reviewed.clone();
+        current.task_xml_sha256 = Some("changed".into());
+        let (store, manager) = fake_manager(vec![current.clone()]);
+        let ids = [current.id.clone()];
+        let (_, count, errors) =
+            run_startup_batch(&manager, &ids, BulkAction::Disable, &[reviewed], None, None);
+        assert_eq!((count, errors.len()), (0, 1));
+        assert!(store.toggles.lock().unwrap().is_empty());
+        let (_, count, errors) =
+            run_startup_batch(&manager, &ids, BulkAction::Disable, &[current], None, None);
+        assert_eq!((count, errors.len()), (1, 0));
     }
 
     #[test]
@@ -4586,7 +4667,7 @@ mod tests {
             fn import_startup_registry(
                 &self,
                 _file: &VerifiedBackupFile,
-                _view: u32,
+                _backup: &rbu_core::quarantine::StartupBackupRef,
             ) -> Result<(), PlatformRestoreError> {
                 Err(PlatformRestoreError::platform("unused"))
             }

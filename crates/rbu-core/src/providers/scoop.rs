@@ -8,6 +8,9 @@ use crate::model::{AppEntry, AppSource, Architecture, InstallerType};
 use crate::package_id::{is_safe_package_id, scoop_uninstall_command};
 use crate::ports::{AppProvider, FileSystem};
 
+/// Maximum Scoop `manifest.json` size inspected during discovery.
+pub(crate) const MAX_SCOOP_MANIFEST_BYTES: usize = 1024 * 1024;
+
 /// Discovers Scoop applications from `<root>\apps\<name>\current\manifest.json`.
 pub struct ScoopAppProvider {
     fs: Arc<dyn FileSystem>,
@@ -26,6 +29,16 @@ impl AppProvider for ScoopAppProvider {
     }
 
     fn discover(&self) -> Result<Vec<AppEntry>, ProviderError> {
+        self.discover_cancellable(&crate::runner::CancellationToken::new())
+    }
+
+    fn discover_cancellable(
+        &self,
+        cancel: &crate::runner::CancellationToken,
+    ) -> Result<Vec<AppEntry>, ProviderError> {
+        if cancel.is_aborted() {
+            return Ok(Vec::new());
+        }
         let Some(root) = self.root.as_deref() else {
             return Ok(Vec::new());
         };
@@ -41,6 +54,9 @@ impl AppProvider for ScoopAppProvider {
         let mut apps = Vec::new();
 
         for entry in entries {
+            if cancel.is_aborted() {
+                return Ok(Vec::new());
+            }
             if !entry.is_dir {
                 continue;
             }
@@ -51,11 +67,19 @@ impl AppProvider for ScoopAppProvider {
             if !self.fs.is_dir(&current) {
                 continue;
             }
-            let manifest = self
+            let manifest_path = current.join("manifest.json");
+            let manifest = match self
                 .fs
-                .read_to_string(&current.join("manifest.json"))
-                .ok()
-                .and_then(|contents| serde_json::from_str::<Value>(&contents).ok());
+                .read_to_string_bounded(&manifest_path, MAX_SCOOP_MANIFEST_BYTES)
+            {
+                Ok(contents) => serde_json::from_str::<Value>(&contents).ok(),
+                Err(error) => {
+                    if error.kind() != std::io::ErrorKind::NotFound {
+                        tracing::warn!(path = %manifest_path.display(), error = %error, "failed to read Scoop manifest");
+                    }
+                    None
+                }
+            };
 
             if !is_safe_package_id(name) {
                 tracing::warn!(name, "skipping scoop package with an unsafe id");
@@ -145,6 +169,57 @@ mod tests {
             .as_deref()
             .unwrap_or_default()
             .contains("calc"));
+    }
+
+    #[test]
+    fn enforces_the_manifest_size_limit_at_the_boundary() {
+        use crate::test_support::InMemoryFileSystem;
+
+        fn padded(mut text: String, len: usize) -> String {
+            assert!(text.len() <= len);
+            text.push_str(&" ".repeat(len - text.len()));
+            text
+        }
+        let root = PathBuf::from(r"C:\scoop");
+        let apps_root = root.join("apps");
+        let fs = InMemoryFileSystem::new()
+            .with_dir(apps_root.join("boundary").join("current"))
+            .with_dir(apps_root.join("oversized").join("current"))
+            .with_dir(apps_root.join("good").join("current"))
+            .with_text(
+                apps_root.join(r"boundary\current\manifest.json"),
+                &padded(
+                    r#"{"version":"1.0.0"}"#.to_owned(),
+                    MAX_SCOOP_MANIFEST_BYTES,
+                ),
+            )
+            .with_text(
+                apps_root.join(r"oversized\current\manifest.json"),
+                &padded(
+                    r#"{"version":"9.9.9"}"#.to_owned(),
+                    MAX_SCOOP_MANIFEST_BYTES + 1,
+                ),
+            )
+            .with_text(
+                apps_root.join(r"good\current\manifest.json"),
+                r#"{"version":"2.0.0"}"#,
+            );
+        let apps = ScoopAppProvider::new(Arc::new(fs), Some(root))
+            .discover()
+            .unwrap();
+        let version = |name: &str| {
+            apps.iter()
+                .find(|app| app.id == format!("scoop:{name}"))
+                .and_then(|app| app.version.clone())
+        };
+        assert_eq!(version("boundary").as_deref(), Some("1.0.0"));
+        assert_eq!(version("good").as_deref(), Some("2.0.0"));
+        assert_eq!(
+            version("oversized"),
+            None,
+            "oversized manifest is not parsed, while its app stays discoverable"
+        );
+        assert_eq!(apps.len(), 3);
     }
 
     #[test]

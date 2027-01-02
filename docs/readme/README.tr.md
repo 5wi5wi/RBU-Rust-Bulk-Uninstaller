@@ -77,7 +77,7 @@ https://github.com/user-attachments/assets/4cd813bf-65c1-43d3-8863-69e44eeb4fea
 Hassas ayrıntıları paylaşmadan önce [özel bildirim yönergelerini](../../SECURITY.md) okuyun. Olağan düzeltmeler için [katkı rehberine](../../CONTRIBUTING.md) bakın.
 
 - **Yükseltilmeden başlar:** Tasarım gereği bu şekilde çalışır; yalnızca tüm kullanıcılara yönelik uygulamaları kaldırırken, HKLM anahtarlarını silerken veya geri yükleme noktası oluştururken yükseltin. İsteğe bağlı **Ayarlar → Genel → Her zaman yönetici olarak başlat** seçeneği, GUI açıldığında UAC ister; iptal edilirse uygulama yükseltilmeden devam eder.
-- **Karantina:** Aynı hesapla ve aynı yükseltme düzeyiyle geri yükleyin. Normal oturumlar kullanıcı verileri için `%LOCALAPPDATA%\rbu\quarantine` kullanır. Yükseltilmiş oturumlar `%ProgramData%\RBU-Recovery-v1\<SID>\quarantine` kullanır. Eski kullanıcı toplu işlemleri yükseltmeyle geri yüklenemez. Birimler arası temizlik, Geri Dönüşüm Kutusu'na onaylı bir aktarım gerektirir.
+- **Karantina:** Aynı hesapla ve aynı yükseltme düzeyiyle geri yükleyin. Normal oturumlar kullanıcı verileri için `%LOCALAPPDATA%\rbu\quarantine` kullanır. Yükseltilmiş oturumlar `%ProgramData%\RBU-Recovery-v1\<SID>\quarantine` kullanır. Eski kullanıcı toplu işlemleri yükseltmeyle geri yüklenemez. Birimler arası temizlik, Geri Dönüşüm Kutusu'na onaylı bir aktarım gerektirir. `%ProgramData%\RBU-Recovery-v1\<SID>` altındaki makine kurtarma verileri `/PURGEDATA` veya `rbu self-clean --all` tarafından hiçbir zaman kaldırılmaz; seçili makine grubunu yükseltilmiş bir oturumda açıkça `rbu quarantine purge BATCH_ID --machine --yes` ile temizleyin.
 - **Kayıt Defteri yedekleri:** HKCU'yu yükseltme olmadan geri yükleyin. HKLM için toplu işlemi yönetici olarak önizleyin ve `rbu quarantine restore BATCH_ID --machine --yes` ile onaylayın. Geri yükleme, Kayıt Defteri görünümünü korur ve aynı değerleri atlar. Çakışan değerler, etkilenen dosyayı geri alır.
 - **Sıkı güvenlik önlemleri:** Sistem yolu kara listesi, paylaşılan artık koruması, genel ad korumaları ve Korumalı, sistem, Store/AppX, oyun başlatıcı, MSI ve sistem kökü girdileri için sıkı Zorla Kaldır engelleri.
 - **Bellek güvenliği:** `rbu-core`, `rbu-cli` ve `rbu-gui`, `#![forbid(unsafe_code)]` kuralını zorunlu kılar; tüm Win32/WinRT FFI çağrıları `rbu-win32` içinde yalıtılmıştır.
@@ -121,9 +121,9 @@ Doğrulama başarısız olursa kurulumdan önce durun. Otomatik güncelleyici ya
 
 ### Kaldırma ve temizlik
 
-- **Inno Setup kurulumu:** RBU'yu Windows Ayarları'ndan kaldırın veya kayıtlı ayarları, geçmişi, günlükleri, karantinadaki dosyaları ve `.reg` yedeklerini de kaldıran sessiz bir kaldırma için kaldırıcıyı `/VERYSILENT /PURGEDATA` ile çalıştırın.
+- **Inno Setup kurulumu:** RBU'yu Windows Ayarları'ndan kaldırın veya kayıtlı ayarları, geçmişi, günlükleri, karantinadaki dosyaları ve `.reg` yedeklerini de kaldıran sessiz bir kaldırma için kaldırıcıyı `/VERYSILENT /PURGEDATA` ile çalıştırın. Bu yalnızca geçerli kullanıcı profilini kapsar; `%ProgramData%\RBU-Recovery-v1` altındaki makine kurtarma verileri kaldırılmaz—seçili grupları yükseltilmiş bir oturumdan `rbu quarantine purge BATCH_ID --machine --yes` ile silin.
 - Başka bir RBU kurulumu kayıtlıysa veya bir Explorer komutunun ya da PATH işaretçisinin sahibiyse, temizlik paylaşılan kullanıcı verilerini korur. Yalnızca güncelleyici terk edilmiş güncelleme oturumlarını geri kazanır.
-- **Taşınabilir / Scoop:** `rbu self-clean --dry-run` bir deneme çalışmasıyla kaldırılacakları önizler. RBU önbelleklerini ve `storage-cache.json` dahil geçici dosyaları temizlemek için `rbu self-clean --cache-only --yes`, kayıtlı tüm RBU kullanıcı verilerini de silmek için `rbu self-clean --all --yes` komutunu çalıştırın.
+- **Taşınabilir / Scoop:** `rbu self-clean --dry-run` bir deneme çalışmasıyla kaldırılacakları önizler. RBU çalışma zamanı önbelleklerini (`sig-cache.v1`, `sig-cache.v2`, `storage-cache.json`) ve atomik yazma `.tmp` dosyalarını (`storage-cache.json.tmp`, `gui-state.json.tmp`, `uninstall-history.json.tmp`) temizlemek için `rbu self-clean --cache-only --yes`, kayıtlı tüm RBU kullanıcı verilerini de silmek için `rbu self-clean --all --yes` komutunu çalıştırın. `rbu self-clean --all` yalnızca geçerli kullanıcının RBU verilerini kaldırır; `%ProgramData%\RBU-Recovery-v1` altındaki makine kurtarma grupları kaldırılmaz—seçili grupları yükseltilmiş bir oturumda açıkça `rbu quarantine purge BATCH_ID --machine --yes` ile temizleyin.
 
 ## Hızlı Başlangıç
 
@@ -180,6 +180,7 @@ rbu program-files --remove --dry-run
 rbu startup list
 rbu quarantine list
 rbu quarantine restore <BATCH_ID> --dry-run
+rbu quarantine purge <BATCH_ID> --machine --dry-run
 rbu self-clean --dry-run
 rbu export apps.json
 rbu restore-point create --description "before cleanup"
@@ -213,16 +214,19 @@ Güven eşiği ve paylaşılan yol denetimleri yine de geçerlidir.
 Kişisel belge ve kayıt dosyası artıkları inceleme için işaretlenir, varsayılan olarak seçilmez ve açıkça seçilmedikçe atlanır. CLI `scan-junk` tablosu bunları `REVIEW` sütununda işaretler ve nedenini `REASON` sütununda açıklar.
 
 Bir başlangıç girdisini kaldırmadan önce RBU bir kopyayı
-`%LOCALAPPDATA%\rbu\startup-backups` altına kaydeder. Kopyalama başarısız olursa kaldırma durur.
-Bu dosyaları özel tutun. Komut bağımsız değişkenleri içerebilirler. Her yedekte
-özgün konumu ve etkinlik durumunu içeren bir `entry.txt` bulunur.
+`%LOCALAPPDATA%\rbu\quarantine` altındaki bir karantina grubuna (yükseltilmiş oturumda
+makine genelindeki girdiler için `%ProgramData%\RBU-Recovery-v1\<SID>\quarantine` altına)
+kaydeder. Kopyalama başarısız olursa kaldırma durur. Komut bağımsız değişkenleri ve görev
+tanımları içerebilecekleri için bu grupları gizli tutun.
 
-- Run veya RunOnce için `entry.reg` dosyasını inceleyin ve özgün Kayıt Defteri görünümünü geri yüklemek için
-  yorumundaki içe aktarma komutunu kullanın.
-- Zamanlanmış bir görev için `task.xml` dosyasını özgün Görev Zamanlayıcısı
-  klasörüne içe aktarın. Klasörü yeniden oluşturmanız veya hesap kimlik bilgilerini sağlamanız gerekebilir.
-- Bir Startup dosyası için `item.bin` dosyasını `entry.txt` içindeki tam yola geri kopyalayın,
-  varsa devre dışı bırakma ekini de dahil edin.
+- Başlangıç yedeğini GUI'de **Geçmiş** üzerinden veya CLI'de `rbu quarantine list` ile
+  grup kimliğini bulup `rbu quarantine restore <BATCH_ID> --yes` çalıştırarak geri yükleyin
+  (önce `--dry-run` ile önizleyin).
+- Yükseltilmiş oturumda alınan makine genelindeki başlangıç girdileri için yönetici olarak
+  `rbu quarantine restore <BATCH_ID> --machine --yes` komutunu çalıştırın
+  (önce `--dry-run` ile önizleyin).
+- Geri yükleme, mevcut girdilerin üzerine yazmadan Run/RunOnce değerlerini özgün Kayıt Defteri
+  görünümüne, zamanlanmış görevleri veya Başlangıç klasörü dosya/kısayollarını geri getirir.
 
 </details>
 

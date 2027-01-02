@@ -49,7 +49,7 @@ pub enum Command {
     RestorePoint(RestorePointArgs),
     /// Check for a newer RBU release, or apply it.
     Update(UpdateArgs),
-    /// Remove RBU's own caches, temp files, or all saved user data.
+    /// Remove RBU's own runtime caches and atomic-write .tmp files, or all saved user data.
     #[command(name = "self-clean")]
     SelfClean(SelfCleanArgs),
     /// List, restore, or purge quarantine batches.
@@ -356,7 +356,8 @@ pub struct QuarantineListArgs {
 
 #[derive(Debug, Args)]
 pub struct QuarantineMutationArgs {
-    /// Confirm machine recovery in an elevated session, including HKLM.
+    /// Explicitly select a machine recovery batch for restore or purge in an elevated session,
+    /// including HKLM.
     #[arg(long)]
     pub machine: bool,
     /// Batch id shown by `rbu quarantine list`.
@@ -377,10 +378,16 @@ pub struct SelfCleanArgs {
     /// Preview what would be removed without deleting anything.
     #[arg(long)]
     pub dry_run: bool,
-    /// Remove only runtime caches and stale updater temp files; keep saved user data.
+    /// Remove only runtime caches (sig-cache.v1, sig-cache.v2, storage-cache.json) and
+    /// atomic-write .tmp files (storage-cache.json.tmp, gui-state.json.tmp,
+    /// uninstall-history.json.tmp); keep saved user data and updater staging.
     #[arg(long, conflicts_with = "all")]
     pub cache_only: bool,
-    /// Remove all RBU user data, logs/history, registry backups, caches, and temp files.
+    /// Remove all RBU user data in this profile (settings, history, logs, per-user backups,
+    /// quarantine, and staging), caches, and .tmp files under %APPDATA%\rbu and
+    /// %LOCALAPPDATA%\rbu. Machine recovery batches under %ProgramData%\RBU-Recovery-v1 are not
+    /// removed; purge them explicitly with "rbu quarantine purge BATCH_ID --machine --yes" in an
+    /// elevated session.
     #[arg(long, conflicts_with = "cache_only")]
     pub all: bool,
     /// Authorize cache cleanup or the full wipe requested by --all.
@@ -810,6 +817,92 @@ mod tests {
         }
 
         assert!(Cli::try_parse_from(["rbu", "self-clean", "--cache-only", "--all"]).is_err());
+    }
+
+    #[test]
+    fn v29_self_clean_help_matches_actual_cache_only_scope() {
+        use clap::CommandFactory;
+        use rbu_core::{CleanupMode, CleanupRoots};
+
+        struct TempDirGuard(PathBuf);
+        impl Drop for TempDirGuard {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+
+        let mut root_cmd = Cli::command();
+        let sub = root_cmd
+            .find_subcommand_mut("self-clean")
+            .expect("self-clean subcommand");
+        let help = sub.render_long_help().to_string();
+        assert!(
+            !help.to_ascii_lowercase().contains("stale updater temp"),
+            "help must not claim --cache-only deletes stale updater temp files: {help}"
+        );
+
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|duration| duration.as_nanos())
+            .unwrap_or(0);
+        let temp_root =
+            std::env::temp_dir().join(format!("rbu-v29-self-clean-{}-{nonce}", std::process::id()));
+        std::fs::create_dir_all(&temp_root).unwrap();
+        let _guard = TempDirGuard(temp_root.clone());
+
+        let appdata = temp_root.join("roaming");
+        let local = temp_root.join("local");
+        let tmp = temp_root.join("temp");
+        let local_rbu = local.join("rbu");
+        let roaming_rbu = appdata.join("rbu");
+        std::fs::create_dir_all(&local_rbu).unwrap();
+        std::fs::create_dir_all(&roaming_rbu).unwrap();
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        for name in [
+            "sig-cache.v1",
+            "sig-cache.v2",
+            "storage-cache.json",
+            "storage-cache.json.tmp",
+        ] {
+            std::fs::write(local_rbu.join(name), b"x").unwrap();
+        }
+        for name in ["gui-state.json.tmp", "uninstall-history.json.tmp"] {
+            std::fs::write(roaming_rbu.join(name), b"x").unwrap();
+        }
+        // Updater staging and %TEMP% entries must stay outside --cache-only.
+        let staging = local_rbu.join("staging").join("rbu-update-0.9.2");
+        std::fs::create_dir_all(&staging).unwrap();
+        std::fs::write(staging.join("payload.zip"), b"keep").unwrap();
+        let temp_file = tmp.join("rbu-update-0.9.2.tmp");
+        std::fs::write(&temp_file, b"keep").unwrap();
+
+        let roots = CleanupRoots {
+            appdata,
+            local_appdata: local,
+            temp: tmp,
+        };
+        let dry = roots.cleanup(CleanupMode::CacheOnly, true);
+        let dry_names: Vec<String> = dry
+            .entries
+            .iter()
+            .filter(|entry| entry.existed)
+            .filter_map(|entry| entry.path.file_name())
+            .map(|name| name.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(dry_names.len(), 6);
+        for name in &dry_names {
+            assert!(
+                help.contains(name),
+                "self-clean --help must mention actually removed cache file {name}: {help}"
+            );
+        }
+
+        let live = roots.cleanup(CleanupMode::CacheOnly, false);
+        assert_eq!(live.removed, dry_names.len());
+        assert_eq!(live.failed, 0);
+        assert!(staging.join("payload.zip").exists());
+        assert!(temp_file.exists());
     }
 
     #[test]
