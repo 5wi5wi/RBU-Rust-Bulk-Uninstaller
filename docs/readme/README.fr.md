@@ -61,7 +61,7 @@ RBU est une réécriture indépendante en Rust de [Bulk Crap Uninstaller (BCU)](
 
 ### Comparaison entre RBU et BCU
 
-https://github.com/user-attachments/assets/6d4133b4-62cc-4216-a092-bf14dd74c99d
+https://github.com/user-attachments/assets/4cd813bf-65c1-43d3-8863-69e44eeb4fea
 
 ## Points forts
 
@@ -77,8 +77,8 @@ https://github.com/user-attachments/assets/6d4133b4-62cc-4216-a092-bf14dd74c99d
 Lisez les [instructions de signalement privé](../../SECURITY.md) avant de partager des informations sensibles. Pour les correctifs ordinaires, consultez le [guide de contribution](../../CONTRIBUTING.md).
 
 - **Démarre sans élévation** par conception — élevez les privilèges uniquement pour supprimer des applications installées pour tous les utilisateurs, les clés HKLM ou créer des points de restauration. L'option **Paramètres → Général → Toujours lancer en tant qu'administrateur** demande l'UAC à l'ouverture de l'interface graphique ; l'annulation continue sans élévation.
-- **Quarantaine sur le même volume :** les fichiers et dossiers résiduels situés sur le même volume sont déplacés vers la quarantaine vérifiée par SHA-256 sous `%LOCALAPPDATA%\rbu\quarantine` ; les résidus situés sur un autre volume basculent vers la Corbeille de Windows.
-- **Sauvegardes du registre :** les clés de registre sont exportées vers des sauvegardes `.reg` avec manifestes authentifiés par SHA-256 avant suppression ; une confirmation explicite est requise si une sauvegarde héritée est falsifiée, correspond à un point d'analyse ou n'est pas vérifiée.
+- **Quarantaine :** restaurez avec le même compte et le même niveau d'élévation. Les sessions ordinaires utilisent `%LOCALAPPDATA%\rbu\quarantine` pour les données utilisateur. Les sessions élevées utilisent `%ProgramData%\RBU-Recovery-v1\<SID>\quarantine`. Les anciens lots utilisateur ne peuvent pas être restaurés avec élévation. Le nettoyage inter-volumes exige un transfert confirmé vers la Corbeille.
+- **Sauvegardes du registre :** restaurez HKCU sans élévation. Pour HKLM, prévisualisez le lot en tant qu'administrateur et confirmez avec `rbu quarantine restore BATCH_ID --machine --yes`. La restauration préserve la vue du registre et ignore les valeurs identiques. En cas de valeurs conflictuelles, le fichier concerné est restauré dans son état précédent.
 - **Garde-fous stricts :** liste de blocage des chemins système, protection des résidus partagés, garde-fous pour les noms génériques et blocages stricts de la Désinstallation forcée pour les entrées Protégées, système, Store/AppX, de lanceurs de jeux, MSI et de racine du système.
 - **Sécurité mémoire :** `rbu-core`, `rbu-cli` et `rbu-gui` imposent `#![forbid(unsafe_code)]` ; toute la FFI Win32/WinRT est isolée dans `rbu-win32`.
 <a id="installation"></a>
@@ -111,8 +111,8 @@ Téléchargez la dernière version depuis [GitHub Releases](https://github.com/5
 Comparez le SHA-256 du téléchargement avec l'entrée correspondant à ce nom de fichier exact dans `SHA256SUMS.txt`. Une correspondance vérifie la copie locale. Pour vérifier l'origine de la compilation, validez l'attestation par rapport au dépôt, au flux de travail et à l'étiquette de version attendus. Remplacez la version et le nom de fichier par ceux que vous avez téléchargés.
 
 ```powershell
-$tag = 'v0.9.1'
-$asset = 'rbu-0.9.1-x86_64-pc-windows-msvc.zip'
+$tag = 'v0.9.2'
+$asset = 'rbu-0.9.2-x86_64-pc-windows-msvc.zip'
 Get-FileHash -Algorithm SHA256 -LiteralPath $asset
 gh attestation verify $asset -R 5wi5wi/RBU-Rust-Bulk-Uninstaller --signer-workflow 5wi5wi/RBU-Rust-Bulk-Uninstaller/.github/workflows/release.yml --source-ref "refs/tags/$tag"
 ```
@@ -197,7 +197,7 @@ Pour les mises à jour portables, le JSON indique `handed_off: true` lorsque l'u
 
 **Commandes Windows.** RBU exécute des désinstalleurs EXE natifs. Les noms nus sont résolus uniquement s'ils correspondent à un EXE situé dans System32 ou PATH. WinGet et Chocolatey exigent leurs exécutables natifs. Les installations Scoop ne disposant que d'un lanceur CMD ou PowerShell sont ignorées. Les fichiers BAT, CMD, PS1 et MSI ne peuvent pas être lancés directement. Les désinstallations MSI utilisent msiexec.exe. Pour un hook personnalisé de confiance, indiquez explicitement un EXE d'interpréteur et examinez la commande avant de l'approuver dans l'assistant.
 
-**Migration de scripts.** Prévisualisez avec `--dry-run`, puis remplacez cette option par `--yes` pour autoriser `uninstall`, `startup enable/disable/delete`, `dead-registry`, `program-files --remove` ou `self-clean`. Une confirmation manquante quitte avec le code 2 sans invite. Conservez le même mode pour les deux exécutions. La CLI utilise `--quiet` par défaut et ignore les applications sans commande silencieuse. Utilisez `--interactive` pour exécuter le désinstalleur normal du fournisseur. Les tubes et `--json` n'affectent que la sortie. Les applications ignorées renvoient le code 3, même pendant la prévisualisation. Consultez le `plan` et le rapport de nettoyage avant l'exécution. Les composants Windows nécessitent une élévation et le nettoyage au redémarrage nécessite aussi des droits d'administrateur. Les exigences propres aux fournisseurs et les verrous actifs peuvent encore modifier le résultat.
+**Migration de scripts.** Prévisualisez avec `--dry-run`, puis remplacez cette option par `--yes` pour autoriser `uninstall`, `startup enable/disable/delete`, `dead-registry`, `program-files --remove`, `quarantine restore/purge` ou `self-clean`. Pour les restaurations HKLM élevées, utilisez `rbu quarantine restore BATCH_ID --machine --yes`. Une confirmation manquante quitte avec le code 2 sans invite. Conservez le même mode pour les deux exécutions. La CLI utilise `--quiet` par défaut et ignore les applications sans commande silencieuse. Utilisez `--interactive` pour exécuter le désinstalleur normal du fournisseur. Les tubes et `--json` n'affectent que la sortie. Les applications ignorées renvoient le code 3, même pendant la prévisualisation. Consultez le `plan` et le rapport de nettoyage avant l'exécution. Les composants Windows nécessitent une élévation et le nettoyage au redémarrage nécessite aussi des droits d'administrateur. Les exigences propres aux fournisseurs et les verrous actifs peuvent encore modifier le résultat.
 
 </details>
 

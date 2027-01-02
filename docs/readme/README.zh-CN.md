@@ -61,7 +61,7 @@ RBU 是 [Bulk Crap Uninstaller (BCU)](https://github.com/Klocman/Bulk-Crap-Unins
 
 ### RBU 与 BCU 对比
 
-https://github.com/user-attachments/assets/6d4133b4-62cc-4216-a092-bf14dd74c99d
+https://github.com/user-attachments/assets/4cd813bf-65c1-43d3-8863-69e44eeb4fea
 
 ## 亮点
 
@@ -77,8 +77,8 @@ https://github.com/user-attachments/assets/6d4133b4-62cc-4216-a092-bf14dd74c99d
 在分享敏感细节之前，请阅读 [私下报告指南](../../SECURITY.md)。对于常规修复，请参阅 [贡献指南](../../CONTRIBUTING.md)。
 
 - **默认以非提升权限启动：** 仅当要移除所有用户的应用、HKLM 注册表项或创建还原点时，才会提升权限并以管理员身份运行。可选启用的 **设置 → 常规 → 始终以管理员身份启动** 会在 GUI 打开时请求 UAC；取消后仍以非提升权限继续运行。
-- **同卷隔离区：** 同一卷上的残留文件及文件夹会移入 `%LOCALAPPDATA%\rbu\quarantine` 下经 SHA-256 验证的隔离区；跨卷残留项则回退到 Windows 回收站。
-- **注册表备份：** 删除前，注册表项会导出为 `.reg` 备份，并附带经 SHA-256 认证的清单；若备份被篡改、属于重解析点或为未经验证的旧版备份，则需要明确确认。
+- **隔离区：** 请使用同一账户和相同的权限级别进行还原。普通会话将用户数据存放在 `%LOCALAPPDATA%\rbu\quarantine`。提权会话使用 `%ProgramData%\RBU-Recovery-v1\<SID>\quarantine`。较早的用户批次无法在提权状态下还原。跨卷清理需要经确认的回收站转移。
+- **注册表备份：** 还原 HKCU 无需提权。对于 HKLM，请以管理员身份预览批次，并使用 `rbu quarantine restore BATCH_ID --machine --yes` 确认。还原会保留注册表视图并跳过相同的值。出现冲突值时，受影响文件会回滚。
 - **严格防护：** 包括系统路径拒绝列表、共享残留项保护及通用名称防护，并严格禁止对已保护、系统、Store/AppX、游戏启动器、MSI 和系统根目录条目执行强制卸载。
 - **内存安全：** `rbu-core`、`rbu-cli` 和 `rbu-gui` 强制启用 `#![forbid(unsafe_code)]`；所有 Win32/WinRT FFI 均隔离在 `rbu-win32` 中。
 <a id="installation"></a>
@@ -111,8 +111,8 @@ https://github.com/user-attachments/assets/6d4133b4-62cc-4216-a092-bf14dd74c99d
 将下载文件的 SHA-256 与 `SHA256SUMS.txt` 中该确切文件名对应的条目进行比较。两者一致即可校验本地副本。若要检查构建来源，请针对预期的仓库、工作流和版本标签验证证明信息。请替换为你所下载的版本和文件名。
 
 ```powershell
-$tag = 'v0.9.1'
-$asset = 'rbu-0.9.1-x86_64-pc-windows-msvc.zip'
+$tag = 'v0.9.2'
+$asset = 'rbu-0.9.2-x86_64-pc-windows-msvc.zip'
 Get-FileHash -Algorithm SHA256 -LiteralPath $asset
 gh attestation verify $asset -R 5wi5wi/RBU-Rust-Bulk-Uninstaller --signer-workflow 5wi5wi/RBU-Rust-Bulk-Uninstaller/.github/workflows/release.yml --source-ref "refs/tags/$tag"
 ```
@@ -197,7 +197,7 @@ rbu update --check
 
 **Windows 命令。** RBU 会运行原生 EXE 卸载程序。裸名称仅解析为 System32 或 PATH 中的 EXE。WinGet 和 Chocolatey 需要各自的原生可执行文件。仅有 CMD 或 PowerShell 转发器的 Scoop 安装会被跳过。BAT、CMD、PS1 和 MSI 文件不能直接启动。MSI 移除使用 msiexec.exe。对于受信任的自定义钩子，请明确指定解释器 EXE，并在向导中批准前审查该命令。
 
-**脚本迁移。** 先用 `--dry-run` 试运行，再将其替换为 `--yes`，以授权 `uninstall`、`startup enable/disable/delete`、`dead-registry`、`program-files --remove` 或 `self-clean`。缺少确认时，程序会以退出码 2 结束且不弹出提示。两次运行应保持相同模式。CLI 默认使用 `--quiet`，并跳过没有静默命令的应用。使用 `--interactive` 可运行厂商的常规卸载程序。管道和 `--json` 只影响输出。即使在预览期间，跳过也会返回退出码 3。运行前请审查 `plan` 和清理报告。Windows 系统组件需要提升权限，重启时删除残留项同样需要管理员权限。厂商特定要求和实时锁定仍可能改变结果。
+**脚本迁移。** 先用 `--dry-run` 试运行，再将其替换为 `--yes`，以授权 `uninstall`、`startup enable/disable/delete`、`dead-registry`、`program-files --remove`、`quarantine restore/purge` 或 `self-clean`。提权还原 HKLM 时，请使用 `rbu quarantine restore BATCH_ID --machine --yes`。缺少确认时，程序会以退出码 2 结束且不弹出提示。两次运行应保持相同模式。CLI 默认使用 `--quiet`，并跳过没有静默命令的应用。使用 `--interactive` 可运行厂商的常规卸载程序。管道和 `--json` 只影响输出。即使在预览期间，跳过也会返回退出码 3。运行前请审查 `plan` 和清理报告。Windows 系统组件需要提升权限，重启时删除残留项同样需要管理员权限。厂商特定要求和实时锁定仍可能改变结果。
 
 </details>
 

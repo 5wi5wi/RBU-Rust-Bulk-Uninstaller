@@ -61,7 +61,7 @@ RBU is an independent, clean-room Rust rewrite of [Bulk Crap Uninstaller (BCU)](
 
 ### RBU vs BCU comparison
 
-https://github.com/user-attachments/assets/6d4133b4-62cc-4216-a092-bf14dd74c99d
+https://github.com/user-attachments/assets/4cd813bf-65c1-43d3-8863-69e44eeb4fea
 
 ## Highlights
 
@@ -110,8 +110,8 @@ Download the latest release from [GitHub Releases](https://github.com/5wi5wi/RBU
 Compare the download's SHA-256 with the entry for that exact filename in `SHA256SUMS.txt`. A match checks the local copy. To check the build's origin, verify the attestation against the expected repository, workflow and version tag. Substitute the version and filename you downloaded.
 
 ```powershell
-$tag = 'v0.9.1'
-$asset = 'rbu-0.9.1-x86_64-pc-windows-msvc.zip'
+$tag = 'v0.9.2'
+$asset = 'rbu-0.9.2-x86_64-pc-windows-msvc.zip'
 Get-FileHash -Algorithm SHA256 -LiteralPath $asset
 gh attestation verify $asset -R 5wi5wi/RBU-Rust-Bulk-Uninstaller --signer-workflow 5wi5wi/RBU-Rust-Bulk-Uninstaller/.github/workflows/release.yml --source-ref "refs/tags/$tag"
 ```
@@ -196,7 +196,7 @@ For portable updates, JSON reports `handed_off: true` when the helper starts. Th
 
 **Windows commands.** RBU runs native EXE uninstallers. Bare names resolve only to an EXE in System32 or PATH. WinGet and Chocolatey require their native executables. Scoop installations with only a CMD or PowerShell shim are skipped. BAT, CMD, PS1 and MSI files cannot be launched directly. MSI removals use msiexec.exe. For a trusted custom hook, explicitly name an interpreter EXE and review the command before approving it in the wizard.
 
-**Script migration.** Preview with `--dry-run`, then replace it with `--yes` to authorize `uninstall`, `startup enable/disable/delete`, `dead-registry`, `program-files --remove` or `self-clean`. Missing confirmation exits with code 2 without a prompt. Keep the same mode for both runs. The CLI defaults to `--quiet` and skips apps without a silent command. Use `--interactive` to run the vendor's normal uninstaller. Pipes and `--json` affect only output. Skips return code 3 even during preview. Review the `plan` and cleanup report before running. Windows components need elevation and reboot cleanup also needs administrator rights. Vendor-specific requirements and live locks can still change the outcome.
+**Script migration.** Preview with `--dry-run`, then replace it with `--yes` to authorize `uninstall`, `startup enable/disable/delete`, `dead-registry`, `program-files --remove`, `quarantine restore/purge`, or `self-clean`. Elevated HKLM restores use `rbu quarantine restore BATCH_ID --machine --yes`. Missing confirmation exits with code 2 without a prompt. Keep the same mode for both runs. The CLI defaults to `--quiet` and skips apps without a silent command. Use `--interactive` to run the vendor's normal uninstaller. Pipes and `--json` affect only output. Skips return code 3 even during preview. Review the `plan` and cleanup report before running. Windows components need elevation and reboot cleanup also needs administrator rights. Vendor-specific requirements and live locks can still change the outcome.
 
 </details>
 

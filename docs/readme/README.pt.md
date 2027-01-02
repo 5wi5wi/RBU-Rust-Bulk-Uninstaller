@@ -61,7 +61,7 @@ O RBU é uma reescrita independente e clean-room em Rust do [Bulk Crap Uninstall
 
 ### Comparação entre RBU e BCU
 
-https://github.com/user-attachments/assets/6d4133b4-62cc-4216-a092-bf14dd74c99d
+https://github.com/user-attachments/assets/4cd813bf-65c1-43d3-8863-69e44eeb4fea
 
 ## Destaques
 
@@ -77,8 +77,8 @@ https://github.com/user-attachments/assets/6d4133b4-62cc-4216-a092-bf14dd74c99d
 Leia as [orientações de relato privado](../../SECURITY.md) antes de compartilhar detalhes sensíveis. Para correções comuns, consulte o [guia de contribuição](../../CONTRIBUTING.md).
 
 - **Inicia sem elevação** por padrão — eleve apenas ao remover aplicativos para todos os usuários, chaves HKLM ou ao usar **Criar ponto de restauração**. A opção **Configurações → Geral → Sempre inicie como administrador** solicita UAC quando a GUI abre; cancelar continua sem elevação.
-- **Quarentena no mesmo volume:** Arquivos e pastas de resíduos no mesmo volume são movidos para a quarentena verificada por SHA-256 em `%LOCALAPPDATA%\rbu\quarantine`; resíduos em volumes diferentes usam a Lixeira do Windows como alternativa.
-- **Backups do Registro:** Chaves do Registro são exportadas para backups `.reg` com manifestos autenticados por SHA-256 antes da exclusão; backups legados adulterados, com ponto de reparse ou não verificados exigem confirmação explícita.
+- **Quarentena:** Restaure com a mesma conta e o mesmo nível de elevação. Sessões comuns usam `%LOCALAPPDATA%\rbu\quarantine` para dados de usuário. Sessões elevadas usam `%ProgramData%\RBU-Recovery-v1\<SID>\quarantine`. Lotes de usuário antigos não podem ser restaurados com elevação. A limpeza entre volumes exige uma transferência confirmada para a Lixeira.
+- **Backups do Registro:** Restaure HKCU sem elevação. Para HKLM, visualize o lote como administrador e confirme com `rbu quarantine restore BATCH_ID --machine --yes`. A restauração preserva a visualização do Registro e ignora valores idênticos. Valores em conflito revertem o arquivo afetado.
 - **Barreiras rígidas:** Lista de bloqueio de caminhos do sistema, proteção de resíduos compartilhados, guardas contra nomes genéricos e bloqueios estritos de Desinstalação forçada para entradas Protegidas, Componentes do sistema, Store/AppX, iniciadores de jogos, MSI e raízes do sistema.
 - **Segurança de memória:** `rbu-core`, `rbu-cli` e `rbu-gui` impõem `#![forbid(unsafe_code)]`; toda a FFI Win32/WinRT fica isolada em `rbu-win32`.
 <a id="installation"></a>
@@ -111,8 +111,8 @@ Baixe a versão mais recente em [GitHub Releases](https://github.com/5wi5wi/RBU-
 Compare o SHA-256 do download com a entrada para esse nome de arquivo exato em `SHA256SUMS.txt`. Uma correspondência verifica a cópia local. Para verificar a origem da build, valide a atestação em relação ao repositório, ao fluxo de trabalho e à tag de versão esperados. Substitua a versão e o nome do arquivo baixados.
 
 ```powershell
-$tag = 'v0.9.1'
-$asset = 'rbu-0.9.1-x86_64-pc-windows-msvc.zip'
+$tag = 'v0.9.2'
+$asset = 'rbu-0.9.2-x86_64-pc-windows-msvc.zip'
 Get-FileHash -Algorithm SHA256 -LiteralPath $asset
 gh attestation verify $asset -R 5wi5wi/RBU-Rust-Bulk-Uninstaller --signer-workflow 5wi5wi/RBU-Rust-Bulk-Uninstaller/.github/workflows/release.yml --source-ref "refs/tags/$tag"
 ```
@@ -197,7 +197,7 @@ Para atualizações portáteis, o JSON informa `handed_off: true` quando o auxil
 
 **Comandos do Windows.** O RBU executa desinstaladores EXE nativos. Nomes simples são resolvidos apenas para um EXE em System32 ou PATH. WinGet e Chocolatey exigem seus executáveis nativos. Instalações do Scoop que têm apenas um shim CMD ou PowerShell são ignoradas. Arquivos BAT, CMD, PS1 e MSI não podem ser iniciados diretamente. Remoções de MSI usam msiexec.exe. Para um hook personalizado confiável, nomeie explicitamente um EXE de interpretador e revise o comando antes de aprová-lo no assistente.
 
-**Migração de scripts.** Faça uma simulação com `--dry-run` e depois substitua por `--yes` para autorizar `uninstall`, `startup enable/disable/delete`, `dead-registry`, `program-files --remove` ou `self-clean`. A confirmação ausente sai com código 2 sem solicitar entrada. Mantenha o mesmo modo nas duas execuções. A CLI usa `--quiet` por padrão e ignora aplicativos sem um comando silencioso. Use `--interactive` para executar o desinstalador normal do fornecedor. Pipes e `--json` afetam apenas a saída. Itens ignorados retornam o código 3 mesmo durante a pré-visualização. Revise o `plan` e o relatório de limpeza antes de executar. Componentes do Windows exigem elevação, e a limpeza com exclusão na reinicialização também exige direitos de administrador. Requisitos específicos do fornecedor e bloqueios ativos ainda podem alterar o resultado.
+**Migração de scripts.** Faça uma simulação com `--dry-run` e depois substitua por `--yes` para autorizar `uninstall`, `startup enable/disable/delete`, `dead-registry`, `program-files --remove`, `quarantine restore/purge` ou `self-clean`. Para restaurações de HKLM com elevação, use `rbu quarantine restore BATCH_ID --machine --yes`. A confirmação ausente sai com código 2 sem solicitar entrada. Mantenha o mesmo modo nas duas execuções. A CLI usa `--quiet` por padrão e ignora aplicativos sem um comando silencioso. Use `--interactive` para executar o desinstalador normal do fornecedor. Pipes e `--json` afetam apenas a saída. Itens ignorados retornam o código 3 mesmo durante a pré-visualização. Revise o `plan` e o relatório de limpeza antes de executar. Componentes do Windows exigem elevação, e a limpeza com exclusão na reinicialização também exige direitos de administrador. Requisitos específicos do fornecedor e bloqueios ativos ainda podem alterar o resultado.
 
 </details>
 

@@ -61,7 +61,7 @@ RBU es una reescritura independiente en Rust, desarrollada desde cero, de [Bulk 
 
 ### Comparación entre RBU y BCU
 
-https://github.com/user-attachments/assets/6d4133b4-62cc-4216-a092-bf14dd74c99d
+https://github.com/user-attachments/assets/4cd813bf-65c1-43d3-8863-69e44eeb4fea
 
 ## Aspectos destacados
 
@@ -77,8 +77,8 @@ https://github.com/user-attachments/assets/6d4133b4-62cc-4216-a092-bf14dd74c99d
 Consulta las [instrucciones para informar de forma privada](../../SECURITY.md) antes de compartir detalles sensibles. Para correcciones habituales, consulta la [guía de contribución](../../CONTRIBUTING.md).
 
 - **Se inicia sin elevación** por diseño: solo se eleva para eliminar aplicaciones de todos los usuarios, claves de HKLM o crear un punto de restauración. La opción **Ajustes → General → Iniciar siempre como administrador**, que se activa manualmente, solicita UAC al abrir la GUI; si se cancela, continúa sin elevación.
-- **Cuarentena en el mismo volumen:** Los archivos y carpetas de restos del mismo volumen se mueven a la cuarentena verificada con SHA-256 en `%LOCALAPPDATA%\rbu\quarantine`; los restos de otro volumen se envían a la Papelera de reciclaje de Windows.
-- **Copias de seguridad del Registro:** Las claves del Registro se exportan a copias de seguridad `.reg` con manifiestos autenticados con SHA-256 antes de eliminarlas; las copias de seguridad heredadas alteradas, de puntos de reanálisis o no verificadas requieren confirmación explícita.
+- **Cuarentena:** Restaura con la misma cuenta y el mismo nivel de elevación. Las sesiones normales usan `%LOCALAPPDATA%\rbu\quarantine` para los datos de usuario. Las sesiones elevadas usan `%ProgramData%\RBU-Recovery-v1\<SID>\quarantine`. Los lotes de usuario antiguos no se pueden restaurar con elevación. La limpieza de varios volúmenes requiere una transferencia confirmada a la Papelera de reciclaje.
+- **Copias de seguridad del Registro:** Restaura HKCU sin elevación. Para HKLM, revisa el lote como administrador y confírmalo con `rbu quarantine restore BATCH_ID --machine --yes`. La restauración conserva la vista del Registro y omite los valores idénticos. Los valores en conflicto revierten el archivo afectado.
 - **Barreras estrictas:** Lista de exclusión de rutas del sistema, protección de restos compartidos, resguardos para nombres genéricos y bloqueos estrictos que impiden la acción Forzar desinstalación en entradas Protegidas, del sistema, Store/AppX, de lanzadores de juegos, MSI y de raíces del sistema.
 - **Seguridad de memoria:** `rbu-core`, `rbu-cli` y `rbu-gui` aplican `#![forbid(unsafe_code)]`; toda la FFI de Win32/WinRT está aislada en `rbu-win32`.
 <a id="installation"></a>
@@ -111,8 +111,8 @@ Descarga la versión más reciente desde [GitHub Releases](https://github.com/5w
 Compara el SHA-256 de la descarga con la entrada del nombre de archivo exacto en `SHA256SUMS.txt`. Una coincidencia comprueba la copia local. Para comprobar el origen de la compilación, verifica la atestación con el repositorio, el flujo de trabajo y la etiqueta de versión esperados. Sustituye la versión y el nombre de archivo que descargaste.
 
 ```powershell
-$tag = 'v0.9.1'
-$asset = 'rbu-0.9.1-x86_64-pc-windows-msvc.zip'
+$tag = 'v0.9.2'
+$asset = 'rbu-0.9.2-x86_64-pc-windows-msvc.zip'
 Get-FileHash -Algorithm SHA256 -LiteralPath $asset
 gh attestation verify $asset -R 5wi5wi/RBU-Rust-Bulk-Uninstaller --signer-workflow 5wi5wi/RBU-Rust-Bulk-Uninstaller/.github/workflows/release.yml --source-ref "refs/tags/$tag"
 ```
@@ -197,7 +197,7 @@ En las actualizaciones portátiles, el JSON informa `handed_off: true` cuando se
 
 **Comandos de Windows.** RBU ejecuta desinstaladores EXE nativos. Los nombres sin ruta solo se resuelven a un EXE en System32 o PATH. WinGet y Chocolatey requieren sus ejecutables nativos. Las instalaciones de Scoop que solo tienen un envoltorio CMD o PowerShell se omiten. Los archivos BAT, CMD, PS1 y MSI no se pueden iniciar directamente. Las eliminaciones de MSI usan msiexec.exe. Para un gancho personalizado de confianza, nombra explícitamente un EXE de intérprete y revisa el comando antes de aprobarlo en el asistente.
 
-**Migración de scripts.** Haz una vista previa con `--dry-run`; después, cambia esa opción por `--yes` para autorizar `uninstall`, `startup enable/disable/delete`, `dead-registry`, `program-files --remove` o `self-clean`. Si falta la confirmación, se sale con el código 2 sin mostrar ningún aviso. Mantén el mismo modo en ambas ejecuciones. La CLI usa `--quiet` de forma predeterminada y omite las aplicaciones que no tienen un comando silencioso. Usa `--interactive` para ejecutar el desinstalador normal del proveedor. Las canalizaciones y `--json` solo afectan a la salida. Las omisiones devuelven el código 3 incluso durante la vista previa. Revisa el `plan` y el informe de eliminación antes de ejecutarlo. Los componentes de Windows necesitan elevación y la eliminación al reiniciar también necesita derechos de administrador. Los requisitos específicos de cada proveedor y los bloqueos activos aún pueden cambiar el resultado.
+**Migración de scripts.** Haz una vista previa con `--dry-run`; después, cambia esa opción por `--yes` para autorizar `uninstall`, `startup enable/disable/delete`, `dead-registry`, `program-files --remove`, `quarantine restore/purge` o `self-clean`. Para restauraciones de HKLM con elevación, usa `rbu quarantine restore BATCH_ID --machine --yes`. Si falta la confirmación, se sale con el código 2 sin mostrar ningún aviso. Mantén el mismo modo en ambas ejecuciones. La CLI usa `--quiet` de forma predeterminada y omite las aplicaciones que no tienen un comando silencioso. Usa `--interactive` para ejecutar el desinstalador normal del proveedor. Las canalizaciones y `--json` solo afectan a la salida. Las omisiones devuelven el código 3 incluso durante la vista previa. Revisa el `plan` y el informe de eliminación antes de ejecutarlo. Los componentes de Windows necesitan elevación y la eliminación al reiniciar también necesita derechos de administrador. Los requisitos específicos de cada proveedor y los bloqueos activos aún pueden cambiar el resultado.
 
 </details>
 

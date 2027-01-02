@@ -61,7 +61,7 @@ RBU adalah penulisan ulang Rust clean-room yang independen dari [Bulk Crap Unins
 
 ### Perbandingan RBU vs BCU
 
-https://github.com/user-attachments/assets/6d4133b4-62cc-4216-a092-bf14dd74c99d
+https://github.com/user-attachments/assets/4cd813bf-65c1-43d3-8863-69e44eeb4fea
 
 ## Sorotan
 
@@ -77,8 +77,8 @@ https://github.com/user-attachments/assets/6d4133b4-62cc-4216-a092-bf14dd74c99d
 Baca [panduan pelaporan privat](../../SECURITY.md) sebelum membagikan detail sensitif. Untuk perbaikan biasa, lihat [panduan kontribusi](../../CONTRIBUTING.md).
 
 - **Dimulai tanpa elevasi** secara desain—tingkatkan hak hanya saat menghapus aplikasi semua pengguna, kunci HKLM, atau membuat titik pemulihan. Opsi **Pengaturan → Umum → Selalu luncurkan sebagai administrator** yang diaktifkan secara opsional meminta UAC saat GUI dibuka; membatalkannya akan tetap melanjutkan tanpa elevasi.
-- **Karantina volume yang sama:** Sisa file dan folder di volume yang sama dipindahkan ke karantina terverifikasi SHA-256 di bawah `%LOCALAPPDATA%\rbu\quarantine`; sisa lintas volume dialihkan ke Tempat Sampah Windows.
-- **Cadangan registri:** Kunci registri diekspor ke cadangan `.reg` dengan manifes terautentikasi SHA-256 sebelum penghapusan; cadangan lama yang dimanipulasi, berupa reparse point, atau tidak terverifikasi memerlukan konfirmasi eksplisit.
+- **Karantina:** Pulihkan dengan akun dan tingkat peningkatan hak yang sama. Sesi biasa menggunakan `%LOCALAPPDATA%\rbu\quarantine` untuk data pengguna. Sesi yang ditingkatkan menggunakan `%ProgramData%\RBU-Recovery-v1\<SID>\quarantine`. Batch pengguna lama tidak dapat dipulihkan dengan peningkatan hak. Pembersihan lintas volume memerlukan pemindahan terkonfirmasi ke Tempat Sampah.
+- **Cadangan registri:** Pulihkan HKCU tanpa peningkatan hak. Untuk HKLM, pratinjau batch sebagai administrator dan konfirmasi dengan `rbu quarantine restore BATCH_ID --machine --yes`. Pemulihan mempertahankan tampilan registri dan melewati nilai yang identik. Nilai yang bertentangan akan mengembalikan file terpengaruh ke keadaan sebelumnya.
 - **Pagar pengaman yang ketat:** Daftar tolak jalur sistem, perlindungan sisa bersama, penjaga nama generik, dan pemblokiran ketat Hapus instalan paksa untuk entri Dilindungi, Komponen sistem, Store/AppX, peluncur game, MSI, dan akar sistem.
 - **Keamanan memori:** `rbu-core`, `rbu-cli`, dan `rbu-gui` menegakkan `#![forbid(unsafe_code)]`; semua FFI Win32/WinRT diisolasi di `rbu-win32`.
 <a id="installation"></a>
@@ -111,8 +111,8 @@ Unduh rilis terbaru dari [Rilis GitHub](https://github.com/5wi5wi/RBU-Rust-Bulk-
 Bandingkan SHA-256 unduhan dengan entri untuk nama file persis tersebut di `SHA256SUMS.txt`. Kecocokan memeriksa salinan lokal. Untuk memeriksa asal-usul build, verifikasi atestasi terhadap repositori, alur kerja, dan tag versi yang diharapkan. Ganti versi dan nama file yang Anda unduh.
 
 ```powershell
-$tag = 'v0.9.1'
-$asset = 'rbu-0.9.1-x86_64-pc-windows-msvc.zip'
+$tag = 'v0.9.2'
+$asset = 'rbu-0.9.2-x86_64-pc-windows-msvc.zip'
 Get-FileHash -Algorithm SHA256 -LiteralPath $asset
 gh attestation verify $asset -R 5wi5wi/RBU-Rust-Bulk-Uninstaller --signer-workflow 5wi5wi/RBU-Rust-Bulk-Uninstaller/.github/workflows/release.yml --source-ref "refs/tags/$tag"
 ```
@@ -197,7 +197,7 @@ Untuk pembaruan portabel, JSON melaporkan `handed_off: true` saat program pemban
 
 **Perintah Windows.** RBU menjalankan penghapus instalan EXE native. Nama tanpa jalur hanya diselesaikan ke EXE di System32 atau PATH. WinGet dan Chocolatey memerlukan executable native masing-masing. Instalasi Scoop yang hanya memiliki shim CMD atau PowerShell dilewati. File BAT, CMD, PS1, dan MSI tidak dapat diluncurkan langsung. Penghapusan MSI menggunakan msiexec.exe. Untuk hook kustom yang tepercaya, sebutkan EXE interpreter secara eksplisit dan tinjau perintahnya sebelum menyetujuinya di wizard.
 
-**Migrasi skrip.** Pratinjau dengan `--dry-run`, lalu ganti dengan `--yes` untuk mengotorisasi `uninstall`, `startup enable/disable/delete`, `dead-registry`, `program-files --remove`, atau `self-clean`. Tanpa konfirmasi, proses keluar dengan kode 2 tanpa prompt. Pertahankan mode yang sama untuk kedua eksekusi. CLI secara default memakai `--quiet` dan melewati aplikasi tanpa perintah senyap. Gunakan `--interactive` untuk menjalankan penghapus instalan normal vendor. Pipa dan `--json` hanya memengaruhi keluaran. Aplikasi yang dilewati mengembalikan kode 3 bahkan selama pratinjau. Tinjau `plan` dan laporan pembersihan sebelum menjalankan. Komponen Windows memerlukan peningkatan hak dan pembersihan saat reboot juga memerlukan hak administrator. Persyaratan khusus vendor dan kunci aktif masih dapat mengubah hasil.
+**Migrasi skrip.** Pratinjau dengan `--dry-run`, lalu ganti dengan `--yes` untuk mengotorisasi `uninstall`, `startup enable/disable/delete`, `dead-registry`, `program-files --remove`, `quarantine restore/purge`, atau `self-clean`. Untuk pemulihan HKLM yang ditingkatkan, gunakan `rbu quarantine restore BATCH_ID --machine --yes`. Tanpa konfirmasi, proses keluar dengan kode 2 tanpa prompt. Pertahankan mode yang sama untuk kedua eksekusi. CLI secara default memakai `--quiet` dan melewati aplikasi tanpa perintah senyap. Gunakan `--interactive` untuk menjalankan penghapus instalan normal vendor. Pipa dan `--json` hanya memengaruhi keluaran. Aplikasi yang dilewati mengembalikan kode 3 bahkan selama pratinjau. Tinjau `plan` dan laporan pembersihan sebelum menjalankan. Komponen Windows memerlukan peningkatan hak dan pembersihan saat reboot juga memerlukan hak administrator. Persyaratan khusus vendor dan kunci aktif masih dapat mengubah hasil.
 
 </details>
 
